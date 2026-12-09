@@ -212,13 +212,27 @@ pub(super) fn load_user_seccomp_filter(
     flags: u32,
     args: u64,
 ) -> Result<seccomp::SeccompFilter, SyscallError> {
-    // Reject NEW_THREADS flag since we don't implement per-new-thread filtering.
-    if flags & seccomp::SeccompFlags::NEW_THREADS.bits() != 0 {
-        kprintln!("[sys_seccomp] NEW_THREADS not implemented, rejecting");
+    let filter_flags = seccomp::SeccompFlags::from_bits(flags).ok_or(SyscallError::EINVAL)?;
+    // Linux `kernel/seccomp.c:seccomp_set_mode_filter` flag combination rules:
+    // - TSYNC_ESRCH requires TSYNC.
+    // - NEW_LISTENER + TSYNC requires TSYNC_ESRCH (avoids ambiguous positive FD vs TID return).
+    // - WAIT_KILLABLE_RECV requires NEW_LISTENER.
+    if filter_flags.contains(seccomp::SeccompFlags::TSYNC_ESRCH)
+        && !filter_flags.contains(seccomp::SeccompFlags::TSYNC)
+    {
         return Err(SyscallError::EINVAL);
     }
-
-    let filter_flags = seccomp::SeccompFlags::from_bits(flags).ok_or(SyscallError::EINVAL)?;
+    if filter_flags.contains(seccomp::SeccompFlags::NEW_LISTENER)
+        && filter_flags.contains(seccomp::SeccompFlags::TSYNC)
+        && !filter_flags.contains(seccomp::SeccompFlags::TSYNC_ESRCH)
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    if filter_flags.contains(seccomp::SeccompFlags::WAIT_KILLABLE_RECV)
+        && !filter_flags.contains(seccomp::SeccompFlags::NEW_LISTENER)
+    {
+        return Err(SyscallError::EINVAL);
+    }
 
     // Read 16-byte program header from userspace (shared size by UserSeccompProg & Linux sock_fprog).
     let mut raw_hdr = [0u8; 16];
@@ -337,34 +351,33 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             }
 
             let filter = seccomp::try_strict_filter().map_err(seccomp_error_to_syscall)?;
-            let mut proc = proc_arc.lock();
-
-            // Re-check after reacquiring lock (race window between
-            // the initial check above and the re-acquire here).
-            if proc.seccomp_installing {
-                return Err(SyscallError::EBUSY);
-            }
-
-            // fail-closed isolation recount UNDER the held Process::inner.
-            // The R142-8 preflight ran lock-dropped and the re-check above verified
-            // ONLY seccomp_installing (fail-open for the isolation predicate). STRICT
-            // sandboxes the WHOLE address space, so re-verify via the registry txn
-            // using proc.tgid/proc.memory_space re-read under THIS lock (authoritative,
-            // not the stale preflight tuple). DEFENSE-IN-DEPTH (R181-3 uniformity):
-            // the 0-sibling preflight admits only the caller (mid-syscall), so no live
-            // actor can clone into the space — this is not a confirmed exploit fix, it
-            // removes the implicit non-local liveness assumption.
-            match crate::process::try_seccomp_isolation_recount_holding(
-                pid,
-                proc.tgid,
-                proc.memory_space,
-            ) {
-                Some((threads, vm_siblings)) if threads <= 1 && vm_siblings == 0 => {}
-                // Predicate failure → EPERM (matches this arm's preflight rejections).
-                Some(_) => return Err(SyscallError::EPERM),
-                // Table/PCB contention → EBUSY (transient; matches the installing vocab).
-                None => return Err(SyscallError::EBUSY),
-            }
+            let mut proc = {
+                let mut attempts = 0usize;
+                loop {
+                    let guard = proc_arc.lock();
+                    if guard.seccomp_installing {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    match crate::process::try_seccomp_isolation_recount_holding(
+                        pid,
+                        guard.tgid,
+                        guard.memory_space,
+                    ) {
+                        Some((threads, vm_siblings)) if threads <= 1 && vm_siblings == 0 => {
+                            break guard;
+                        }
+                        Some(_) => return Err(SyscallError::EPERM),
+                        None => {
+                            drop(guard);
+                            attempts += 1;
+                            if attempts >= 32 {
+                                return Err(SyscallError::EBUSY);
+                            }
+                            crate::scheduler_hook::force_reschedule();
+                        }
+                    }
+                }
+            };
 
             if proc.seccomp_generation == u64::MAX {
                 return Err(SyscallError::EOVERFLOW);
@@ -400,7 +413,13 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
         }
         SECCOMP_SET_MODE_FILTER => {
             // Load and validate the filter from userspace
-            let filter = load_user_seccomp_filter(flags, args)?;
+            let mut filter = load_user_seccomp_filter(flags, args)?;
+            let new_listener = filter.flags().contains(seccomp::SeccompFlags::NEW_LISTENER);
+            let tsync_requested = filter.flags().contains(seccomp::SeccompFlags::TSYNC);
+            let tsync_esrch = filter.flags().contains(seccomp::SeccompFlags::TSYNC_ESRCH);
+            let wait_killable_recv = filter
+                .flags()
+                .contains(seccomp::SeccompFlags::WAIT_KILLABLE_RECV);
 
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
@@ -411,14 +430,22 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // calling those helpers is a latent self-deadlock: the helpers
             // iterate PROCESS_TABLE and lock each Process entry, including
             // the caller's own entry → spin forever.
-            let (tgid, memory_space) = {
+            let (tgid, memory_space, caller_has_listener) = {
                 let proc = proc_arc.lock();
                 // Check if another thread is already installing
                 if proc.seccomp_installing {
                     return Err(SyscallError::EBUSY);
                 }
-                (proc.tgid, proc.memory_space)
+                let has_listener = new_listener
+                    && proc
+                        .seccomp_state
+                        .has_live_listener(crate::seccomp_notif::is_listener_live);
+                (proc.tgid, proc.memory_space, has_listener)
             }; // Process lock dropped
+
+            if caller_has_listener {
+                return Err(SyscallError::EBUSY);
+            }
 
             // Reject seccomp in multi-threaded processes without TSYNC
             // Correctly distinguish CLONE_THREAD vs pure CLONE_VM siblings.
@@ -427,7 +454,6 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let thread_count = crate::process::thread_group_size(tgid);
             let pure_vm_siblings =
                 crate::process::non_thread_group_vm_share_count(memory_space, tgid);
-            let tsync_requested = flags & seccomp::SeccompFlags::TSYNC.bits() != 0;
 
             // Reject if multi-threaded without TSYNC (partial sandboxing)
             if thread_count > 1 && !tsync_requested {
@@ -479,47 +505,76 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     if sib.seccomp_installing {
                         return Err(SyscallError::EBUSY);
                     }
+                    if new_listener
+                        && sib
+                            .seccomp_state
+                            .has_live_listener(crate::seccomp_notif::is_listener_live)
+                    {
+                        return Err(SyscallError::EBUSY);
+                    }
                     if !sib.seccomp_state.is_ancestor_of(&caller_pre) {
+                        if tsync_esrch {
+                            return Err(SyscallError::ESRCH);
+                        }
                         return Ok(sib.pid);
                     }
                 }
             }
 
-            let mut proc = proc_arc.lock();
+            // Pre-reserve the O_CLOEXEC listener FD & listener object BEFORE mutating
+            // `seccomp_state` so EMFILE/ENOMEM leaves zero seccomp state drift.
+            let listener_staging = if new_listener {
+                let prepared =
+                    crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                let fd_res = FdPublicationReservation::try_new(Arc::clone(&proc_arc), true)?;
+                let (listener_id, notif_file) =
+                    crate::seccomp_notif::create_listener(wait_killable_recv)?;
+                filter.set_notif_id(listener_id);
+                Some((prepared, fd_res, notif_file))
+            } else {
+                None
+            };
 
-            // Re-check after reacquiring lock
-            if proc.seccomp_installing {
-                return Err(SyscallError::EBUSY);
-            }
-
-            // fail-closed isolation recount UNDER the held Process::inner.
-            // Unlike STRICT, the TSYNC case has a REAL residual: with threads>1
-            // admitted, a live sibling on another CPU can clone(CLONE_VM w/o
-            // CLONE_THREAD) in the R142-8 lock-drop window. This recount NARROWS that
-            // window (it catches pure-VM siblings that published before the recount,
-            // which the relock missed) but does NOT close the TOCTOU: the caller's
-            // held lock never blocks a sibling clone, the clone gate checks only the
-            // cloning task's own seccomp_installing, and post-install an unfiltered
-            // TSYNC sibling can still clone a pure-VM task (TSYNC does not fan the
-            // filter out). R37-1 TSYNC residual stays OPEN (clone-side space-member
-            // gate). Defense-in-depth. Errno mirrors the preflight ORDER: threads-
-            // without-TSYNC → EPERM before vm_siblings → EBUSY;
-            // contention → EBUSY.
-            match crate::process::try_seccomp_isolation_recount_holding(
-                pid,
-                proc.tgid,
-                proc.memory_space,
-            ) {
-                Some((threads, vm_siblings)) => {
-                    if threads > 1 && !tsync_requested {
-                        return Err(SyscallError::EPERM);
-                    }
-                    if vm_siblings > 0 {
+            let mut proc = {
+                let mut attempts = 0usize;
+                loop {
+                    let guard = proc_arc.lock();
+                    if guard.seccomp_installing {
                         return Err(SyscallError::EBUSY);
                     }
+                    if new_listener
+                        && guard
+                            .seccomp_state
+                            .has_live_listener(crate::seccomp_notif::is_listener_live)
+                    {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    match crate::process::try_seccomp_isolation_recount_holding(
+                        pid,
+                        guard.tgid,
+                        guard.memory_space,
+                    ) {
+                        Some((threads, vm_siblings)) => {
+                            if threads > 1 && !tsync_requested {
+                                return Err(SyscallError::EPERM);
+                            }
+                            if vm_siblings > 0 {
+                                return Err(SyscallError::EBUSY);
+                            }
+                            break guard;
+                        }
+                        None => {
+                            drop(guard);
+                            attempts += 1;
+                            if attempts >= 32 {
+                                return Err(SyscallError::EBUSY);
+                            }
+                            crate::scheduler_hook::force_reschedule();
+                        }
+                    }
                 }
-                None => return Err(SyscallError::EBUSY),
-            }
+            };
 
             if proc.seccomp_generation == u64::MAX {
                 return Err(SyscallError::EOVERFLOW);
@@ -530,10 +585,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Make the install failure-atomic. Capture the LOG
             // intent, run the now-cap-fallible add_filter FIRST, and commit the
-            // sticky no_new_privs / log_violations state ONLY on success — so a
-            // chain-cap reject (ENOMEM) leaves no observable seccomp state drift
-            // (previously log_violations/no_new_privs were flipped before the
-            // fallible add_filter, persisting on a now attacker-reachable reject).
+            // sticky no_new_privs / log_violations state ONLY on success.
             let wants_log = filter.flags().contains(seccomp::SeccompFlags::LOG);
             // Fallible add_filter.
             if proc.seccomp_state.add_filter(filter).is_err() {
@@ -595,6 +647,18 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 pid,
                 total_filters
             );
+
+            if let Some((prepared, fd_res, notif_file)) = listener_staging {
+                let desc = prepared.finalize(notif_file);
+                let listener_fd = match fd_res.install(desc) {
+                    Ok(fd) => fd,
+                    Err(desc) => {
+                        drop(desc);
+                        return Err(SyscallError::EMFILE);
+                    }
+                };
+                return Ok(listener_fd as usize);
+            }
             Ok(0)
         }
         SECCOMP_GET_ACTION_AVAIL => {
@@ -614,6 +678,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     | seccomp::SECCOMP_RET_KILL_THREAD
                     | seccomp::SECCOMP_RET_TRAP
                     | seccomp::SECCOMP_RET_ERRNO
+                    | seccomp::SECCOMP_RET_USER_NOTIF
                     | seccomp::SECCOMP_RET_TRACE
                     | seccomp::SECCOMP_RET_LOG
                     | seccomp::SECCOMP_RET_ALLOW

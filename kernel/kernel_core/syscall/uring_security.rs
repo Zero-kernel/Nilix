@@ -5259,6 +5259,7 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
     enum Kind {
         Uffd(Arc<UserfaultfdState>),
         Perf(Arc<PerfEventState>),
+        SeccompNotif(Arc<crate::seccomp_notif::SeccompNotifListener>),
     }
     let kind = crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
@@ -5270,6 +5271,9 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
         if let Some(p) = any.downcast_ref::<PerfEventFile>() {
             return Some(Kind::Perf(Arc::clone(&p.owner.state)));
         }
+        if let Some(s) = any.downcast_ref::<crate::seccomp_notif::SeccompNotifFile>() {
+            return Some(Kind::SeccompNotif(Arc::clone(&s.listener)));
+        }
         None
     })
     .flatten()?;
@@ -5277,6 +5281,7 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
     let cmd = cmd & 0xffff_ffff;
     Some(match kind {
         Kind::Uffd(st) => handle_uffd_ioctl(&st, cmd, arg),
+        Kind::SeccompNotif(st) => crate::seccomp_notif::handle_seccomp_notif_ioctl(&st, cmd, arg),
         Kind::Perf(st) => match cmd {
             PERF_EVENT_IOC_ENABLE => {
                 if (arg & !PERF_IOC_FLAG_GROUP) != 0 {

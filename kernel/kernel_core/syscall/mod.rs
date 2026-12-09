@@ -63,7 +63,7 @@ mod exec;
 mod fs;
 mod fs_notify;
 mod futex;
-mod helpers;
+pub(crate) mod helpers;
 mod ipc_sysv;
 mod memory;
 mod modern;
@@ -6110,9 +6110,42 @@ fn syscall_dispatcher_full(
             // Use centralized terminate_self_and_halt().
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
         }
+        seccomp::SeccompAction::UserNotif => {
+            let pid = match entry_pid {
+                Some(pid) => pid,
+                None => panic!("seccomp UserNotif without a current process"),
+            };
+            // Drop cached ProcessArc before blocking on supervisor notification.
+            drop(entry_proc.take());
+            match crate::seccomp_notif::handle_seccomp_user_notif(
+                pid,
+                verdict.notif_id,
+                syscall_num,
+                &args,
+            ) {
+                crate::seccomp_notif::UserNotifOutcome::Continue => {
+                    entry_proc = get_process(pid);
+                    // Fall through to normal syscall dispatch.
+                }
+                crate::seccomp_notif::UserNotifOutcome::Return(ret_val) => {
+                    return finish_syscall_tail_raw(
+                        ret_val,
+                        false,
+                        None,
+                        get_process(pid),
+                        false,
+                        entry_event_seq,
+                    );
+                }
+                crate::seccomp_notif::UserNotifOutcome::Fatal(exit_code) => {
+                    increment_counter(TraceCounter::SyscallExit, 1);
+                    terminate_self_and_halt(pid, exit_code);
+                }
+            }
+        }
         seccomp::SeccompAction::Trace(_) => {
             // Without a `PTRACE_O_TRACESECCOMP` tracer, Linux fails SECCOMP_RET_TRACE
-            // with -ENOSYS (38).
+            // with -ENOSYS (-38).
             increment_counter(TraceCounter::SyscallDenied, 1);
             if let Some(creds) = entry_creds {
                 if let Some(pid) = entry_pid {
@@ -6127,7 +6160,7 @@ fn syscall_dispatcher_full(
                 }
             }
             return finish_syscall_tail_raw(
-                -(SyscallError::ENOSYS as i64),
+                SyscallError::ENOSYS.as_i64(),
                 false,
                 None,
                 entry_proc,

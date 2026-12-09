@@ -180,7 +180,7 @@ pub(crate) use crate::syscall_table::*;
 
 /// Action to take when a seccomp filter matches.
 ///
-/// Actions have a severity ordering: Kill > Trap > Errno > Trace > Log > Allow.
+/// Actions have a severity ordering: Kill > Trap > Errno > UserNotif > Trace > Log > Allow.
 /// When multiple filters are stacked, the most restrictive action wins (and among
 /// equal-precedence actions, the newest filter wins, matching Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +191,8 @@ pub enum SeccompAction {
     Log,
     /// Notify a tracer (`SECCOMP_RET_TRACE`); returns `ENOSYS` if untraced.
     Trace(u16),
+    /// Delegate syscall decision to a user-space supervisor (`SECCOMP_RET_USER_NOTIF`).
+    UserNotif,
     /// Return an error without executing the syscall.
     Errno(i32),
     /// Trigger a trap (SIGSYS with handler).
@@ -207,9 +209,10 @@ impl SeccompAction {
             SeccompAction::Allow => 0,
             SeccompAction::Log => 1,
             SeccompAction::Trace(_) => 2,
-            SeccompAction::Errno(_) => 3,
-            SeccompAction::Trap => 4,
-            SeccompAction::Kill => 5,
+            SeccompAction::UserNotif => 3,
+            SeccompAction::Errno(_) => 4,
+            SeccompAction::Trap => 5,
+            SeccompAction::Kill => 6,
         }
     }
 
@@ -233,6 +236,8 @@ pub struct SeccompVerdict {
     pub action: SeccompAction,
     /// Filter ID that produced this verdict (for logging).
     pub filter_id: u64,
+    /// Attached user-notification listener ID when `action == SeccompAction::UserNotif`.
+    pub notif_id: Option<u64>,
 }
 
 impl SeccompVerdict {
@@ -242,6 +247,7 @@ impl SeccompVerdict {
         Self {
             action: SeccompAction::Allow,
             filter_id: 0,
+            notif_id: None,
         }
     }
 
@@ -251,6 +257,7 @@ impl SeccompVerdict {
         Self {
             action: SeccompAction::Kill,
             filter_id,
+            notif_id: None,
         }
     }
 
@@ -260,6 +267,7 @@ impl SeccompVerdict {
         Self {
             action: SeccompAction::Errno(errno),
             filter_id,
+            notif_id: None,
         }
     }
 }
@@ -348,17 +356,21 @@ pub const MAX_FILTER_INSNS_TOTAL: usize = MAX_INSNS * 32; // = 2048
 // ============================================================================
 
 bitflags! {
-    /// Seccomp filter flags.
+    /// Seccomp filter flags (matching Linux `uapi/linux/seccomp.h`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SeccompFlags: u32 {
-        /// Synchronize filter across all threads in thread group (Linux `SECCOMP_FILTER_FLAG_TSYNC`).
+        /// Synchronize filter across all threads in thread group (`SECCOMP_FILTER_FLAG_TSYNC`).
         const TSYNC = 1 << 0;
-        /// Log non-allow actions (Linux `SECCOMP_FILTER_FLAG_LOG`).
+        /// Log non-allow actions (`SECCOMP_FILTER_FLAG_LOG`).
         const LOG = 1 << 1;
-        /// Disable Speculative Store Bypass mitigation (Linux `SECCOMP_FILTER_FLAG_SPEC_ALLOW`).
+        /// Disable Speculative Store Bypass mitigation (`SECCOMP_FILTER_FLAG_SPEC_ALLOW`).
         const SPEC_ALLOW = 1 << 2;
-        /// Legacy internal flag (rejected unless implemented).
-        const NEW_THREADS = 1 << 3;
+        /// Create and return an `O_CLOEXEC` user-notification listener FD (`SECCOMP_FILTER_FLAG_NEW_LISTENER`).
+        const NEW_LISTENER = 1 << 3;
+        /// With `TSYNC`, return `-ESRCH` instead of positive failing TID (`SECCOMP_FILTER_FLAG_TSYNC_ESRCH`).
+        const TSYNC_ESRCH = 1 << 4;
+        /// Wait killable once notification is received by supervisor (`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`).
+        const WAIT_KILLABLE_RECV = 1 << 5;
     }
 }
 
@@ -419,7 +431,8 @@ pub fn decode_linux_seccomp_action(ret: u32) -> SeccompAction {
             let err = (ret & SECCOMP_RET_DATA).min(SECCOMP_MAX_ERRNO) as i32;
             SeccompAction::Errno(err)
         }
-        // Trace has lower precedence than Errno (Linux: ERRNO > TRACE > LOG > ALLOW).
+        // Precedence matches Linux: ERRNO > USER_NOTIF > TRACE > LOG > ALLOW.
+        SECCOMP_RET_USER_NOTIF => SeccompAction::UserNotif,
         SECCOMP_RET_TRACE => SeccompAction::Trace((ret & SECCOMP_RET_DATA) as u16),
         SECCOMP_RET_TRAP => SeccompAction::Trap,
         SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS => SeccompAction::Kill,
@@ -473,8 +486,28 @@ pub struct SeccompFilter {
     id: u64,
     /// Filter flags.
     flags: SeccompFlags,
+    /// Optional user-notification listener ID (`SECCOMP_FILTER_FLAG_NEW_LISTENER`).
+    notif_id: Option<u64>,
     /// Complete lifetime charge for the program Vec backing and its Arc.
     _prog_heap_charge: Option<HeapCharge>,
+}
+
+static NOTIF_FILTER_DROP_HOOK: spin::Once<fn(u64)> = spin::Once::new();
+
+/// Register a callback invoked when the last reference to a `SeccompFilter` with
+/// an attached `SECCOMP_FILTER_FLAG_NEW_LISTENER` is dropped (all tracees exited).
+pub fn register_notif_filter_drop_hook(hook: fn(u64)) {
+    let _ = NOTIF_FILTER_DROP_HOOK.call_once(|| hook);
+}
+
+impl Drop for SeccompFilter {
+    fn drop(&mut self) {
+        if let Some(id) = self.notif_id {
+            if let Some(hook) = NOTIF_FILTER_DROP_HOOK.get().copied() {
+                hook(id);
+            }
+        }
+    }
 }
 
 impl SeccompFilter {
@@ -574,6 +607,7 @@ impl SeccompFilter {
             fast_allow,
             id,
             flags,
+            notif_id: None,
             _prog_heap_charge: Some(charge),
         })
     }
@@ -651,6 +685,7 @@ impl SeccompFilter {
             fast_allow,
             id,
             flags,
+            notif_id: None,
             _prog_heap_charge: Some(charge),
         })
     }
@@ -678,6 +713,18 @@ impl SeccompFilter {
     #[inline]
     pub fn flags(&self) -> SeccompFlags {
         self.flags
+    }
+
+    /// Attached user-notification listener ID, if installed with `NEW_LISTENER`.
+    #[inline]
+    pub fn notif_id(&self) -> Option<u64> {
+        self.notif_id
+    }
+
+    /// Attach a user-notification listener ID prior to filter installation.
+    #[inline]
+    pub fn set_notif_id(&mut self, id: u64) {
+        self.notif_id = Some(id);
     }
 
     /// Number of BPF instructions in this filter's validated program.
@@ -1493,6 +1540,11 @@ impl SeccompState {
                 result = SeccompVerdict {
                     action,
                     filter_id: filter.id,
+                    notif_id: if matches!(action, SeccompAction::UserNotif) {
+                        filter.notif_id
+                    } else {
+                        None
+                    },
                 };
             }
 
@@ -1558,7 +1610,16 @@ impl SeccompState {
         self.filters
             .iter()
             .zip(target.filters.iter())
-            .all(|(a, b)| a.id == b.id)
+            .all(|(a, b)| a.id == b.id && a.notif_id == b.notif_id)
+    }
+
+    /// Return `true` if any filter in this chain currently carries a listener ID
+    /// for which `is_live(id)` returns `true`.
+    pub fn has_live_listener<F: FnMut(u64) -> bool>(&self, mut is_live: F) -> bool {
+        self.filters
+            .iter()
+            .filter_map(|f| f.notif_id)
+            .any(&mut is_live)
     }
 
     /// Synchronize `self` to match `source`'s filter chain (for `SECCOMP_FILTER_FLAG_TSYNC`).
@@ -1820,6 +1881,7 @@ fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
                     fnv_byte(hash, b);
                 }
             }
+            SeccompAction::UserNotif => fnv_byte(hash, 6),
             SeccompAction::Errno(e) => {
                 fnv_byte(hash, 2);
                 fnv_i32(hash, e);
