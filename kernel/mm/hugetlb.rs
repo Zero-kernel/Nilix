@@ -330,7 +330,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             loop {
                 if let Some(done) = self.with_state(|st| {
                     let cur_target = st.target_nr.min(self.cap);
-                    if st.persistent_total() >= cur_target || st.total >= self.cap {
+                    if st.persistent_total() >= cur_target || st.persistent_total() >= self.cap {
                         Some(st.total)
                     } else {
                         None
@@ -356,13 +356,14 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                         .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                         .is_ok();
                     if st.persistent_total() < cur_target
-                        && st.total < self.cap
+                        && st.persistent_total() < self.cap
                         && checked_ok
                         && st.free_frames.try_reserve(1).is_ok()
                     {
                         st.free_frames.push(phys);
                         st.total += 1;
-                        if st.persistent_total() >= cur_target || st.total >= self.cap {
+                        if st.persistent_total() >= cur_target || st.persistent_total() >= self.cap
+                        {
                             Some(st.total)
                         } else {
                             None
@@ -632,7 +633,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 st.surplus -= 1;
                 st.total = st.total.saturating_sub(1);
                 Action::FreeUsed
-            } else if st.persistent_total() <= st.target_nr && st.total <= self.cap {
+            } else if st.persistent_total() <= st.target_nr && st.persistent_total() <= self.cap {
                 st.total = st.total.saturating_sub(1);
                 Action::ScrubAndReturn
             } else {
@@ -659,7 +660,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                         .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                         .is_ok();
                     if st.persistent_total() < st.target_nr
-                        && st.total < self.cap
+                        && st.persistent_total() < self.cap
                         && checked_ok
                         && st.free_frames.try_reserve(1).is_ok()
                     {
@@ -719,7 +720,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         }
         self.with_state(|st| {
             st.checked_out.contains(&phys_base)
-                || (st.persistent_total() < st.target_nr && st.total < self.cap)
+                || (st.persistent_total() < st.target_nr && st.persistent_total() < self.cap)
         })
     }
 
@@ -758,7 +759,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
                 st.checked_out.swap_remove(pos);
                 if st.persistent_total() <= st.target_nr
-                    && st.total <= self.cap
+                    && st.persistent_total() <= self.cap
                     && st.free_frames.try_reserve(1).is_ok()
                 {
                     st.free_frames.push(phys_base);
@@ -777,7 +778,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                 .is_ok();
             if st.persistent_total() < st.target_nr
-                && st.total < self.cap
+                && st.persistent_total() < self.cap
                 && checked_ok
                 && st.free_frames.try_reserve(1).is_ok()
             {
@@ -809,7 +810,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
                 st.checked_out.swap_remove(pos);
                 if st.persistent_total() <= st.target_nr
-                    && st.total <= self.cap
+                    && st.persistent_total() <= self.cap
                     && st.free_frames.len() < st.free_frames.capacity()
                 {
                     st.free_frames.push(phys_base);
@@ -819,7 +820,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 return false;
             }
             if st.persistent_total() < st.target_nr
-                && st.total < self.cap
+                && st.persistent_total() < self.cap
                 && st.free_frames.len() < st.free_frames.capacity()
                 && st.checked_out.len() < st.checked_out.capacity()
             {
@@ -850,11 +851,12 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         let want_scrub_and_keep = self.with_state(|st| {
             if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
                 st.checked_out.swap_remove(pos);
-                let keep = st.persistent_total() <= st.target_nr && st.total <= self.cap;
+                let keep =
+                    st.persistent_total() <= st.target_nr && st.persistent_total() <= self.cap;
                 st.total = st.total.saturating_sub(1);
                 keep
             } else {
-                st.persistent_total() < st.target_nr && st.total < self.cap
+                st.persistent_total() < st.target_nr && st.persistent_total() < self.cap
             }
         });
         if !want_scrub_and_keep {
@@ -873,7 +875,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                 .is_ok();
             if st.persistent_total() < st.target_nr
-                && st.total < self.cap
+                && st.persistent_total() < self.cap
                 && checked_ok
                 && st.free_frames.try_reserve(1).is_ok()
             {
@@ -1414,7 +1416,11 @@ mod tests {
 
     #[test]
     fn hugetlb_static_return_ignores_active_surplus_and_backing_enforces_bounds() {
-        let pool = PhysicalHugeTlbPool::new(MockHuge2MBackend::new(4), 2, 64);
+        // Set persistent cap = 1 so 1 persistent + 1 surplus pushes aggregate
+        // `st.total == 2 > self.cap == 1`, verifying all growth and return
+        // paths enforce `self.cap` against `persistent_total()` rather than
+        // aggregate `total`.
+        let pool = PhysicalHugeTlbPool::new(MockHuge2MBackend::new(4), 1, 64);
 
         // Configure 1 persistent static huge page, check it out to a mapping,
         // and also allocate 1 surplus page for hugetlbfs -> total=2, target_nr=1, surplus=1.
@@ -1428,8 +1434,22 @@ mod tests {
         assert_eq!(pool.stats().surplus, 1);
         assert_eq!(pool.stats().free, 0);
 
-        // Exiting the mapping MUST retain its static span (persistent_total=1 <= target_nr=1),
-        // even though total=2 > target_nr=1 due to the active surplus page.
+        // Prezeroed nonblocking return while total (2) > cap (1) must retain the static span.
+        assert_eq!(
+            unsafe { pool.try_return_prezeroed_nonblocking(static_span) },
+            Ok(true)
+        );
+        assert_eq!(pool.stats().free, 1);
+        let static_span = pool.pop_pooled().expect("re-pop static span");
+        // Prezeroed blocking return while total (2) > cap (1) must retain the static span.
+        assert!(unsafe { pool.try_return_prezeroed(static_span) });
+        assert_eq!(pool.stats().free, 1);
+        let static_span = pool
+            .pop_pooled()
+            .expect("re-pop static span for used return");
+
+        // Exiting the mapping MUST retain its static span (persistent_total=1 <= cap=1),
+        // even though total=2 > cap=1 due to the active surplus page.
         assert!(unsafe { pool.try_return_used(static_span) });
         assert_eq!(pool.stats().total, 2);
         assert_eq!(pool.stats().persistent(), 1);

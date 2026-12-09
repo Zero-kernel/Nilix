@@ -1292,48 +1292,89 @@ impl GlobalPageCache {
         (0, !out.exhausted)
     }
 
-    /// OOM-killer counterpart to [`Self::shrink_nonblocking`]: if the preceding
-    /// allocator reclaim passes already completed a full sweep and latched
-    /// `sweep_exhausted` (with no intervening page insertion or dirty-clear),
-    /// consumes the latch and immediately reports `(0, false)` so OOM proceeds
-    /// to victim selection instead of deferring indefinitely.
+    /// OOM-killer counterpart to [`Self::shrink_nonblocking`]: performs a live,
+    /// allocation-free nonblocking scan across all resident Inactive and Active
+    /// pages under `(index.try_write(), lru.try_lock())` in bounded stack
+    /// batches (dropping both locks before freeing physical frames).
+    ///
+    /// Because every resident page's `can_reclaim()` state is checked live
+    /// without relying on a cached exhaustion latch, dropping the last external
+    /// `Arc` to a clean page right before OOM is immediately reclaimed, and
+    /// concurrent `kswapd` scans of pinned pages cannot indefinitely defer OOM.
     pub fn shrink_nonblocking_for_oom(&self, nr_to_reclaim: usize) -> (usize, bool) {
-        let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
-        if resident == 0 {
+        if nr_to_reclaim == 0 || self.nr_pages.load(Ordering::Relaxed) == 0 {
             return (0, false);
         }
-        {
-            let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
-            let Some(mut lru) = self.lru.try_lock() else {
-                return (0, true);
-            };
-            if lru.sweep_exhausted {
-                let valid = lru.sweep_exhausted_epoch == now_epoch;
-                lru.reset_sweep();
-                if valid {
-                    return (0, false);
+
+        const BATCH_CAP: usize = 16;
+        let mut reclaimed = 0usize;
+
+        while reclaimed < nr_to_reclaim {
+            let mut batch: [Option<(Arc<PageCacheEntry>, Arc<PageCacheEntry>)>; BATCH_CAP] =
+                [const { None }; BATCH_CAP];
+            let mut batch_len = 0usize;
+
+            {
+                let Some(mut cache_index) = self.index.try_write() else {
+                    return (reclaimed, true);
+                };
+                let Some(mut lru) = self.lru.try_lock() else {
+                    return (reclaimed, true);
+                };
+
+                let want = (nr_to_reclaim - reclaimed).min(BATCH_CAP);
+                for &start_tail in &[lru.inactive_tail, lru.active_tail] {
+                    let mut cur = start_tail;
+                    while cur != u64::MAX && batch_len < want {
+                        let prev_idx = lru.entries[cur as usize].prev;
+                        let key_to_evict = lru.entries[cur as usize].entry.as_ref().and_then(|p| {
+                            let indexed = cache_index
+                                .get(&(p.inode_id, p.index))
+                                .map(|e| Arc::ptr_eq(e, p))
+                                .unwrap_or(false);
+                            if indexed && PageCacheEntry::can_reclaim(p) {
+                                Some((p.inode_id, p.index))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(key) = key_to_evict {
+                            if let Some(page) = lru.remove(cur) {
+                                let indexed = cache_index.remove(&key);
+                                debug_assert!(indexed.is_some());
+                                if let Some(idx_arc) = indexed {
+                                    batch[batch_len] = Some((idx_arc, page));
+                                    batch_len += 1;
+                                }
+                            }
+                        }
+                        cur = prev_idx;
+                    }
+                    if batch_len >= want {
+                        break;
+                    }
+                }
+
+                if batch_len > 0 {
+                    lru.reset_sweep();
+                    self.sync_lru_counts(&lru);
                 }
             }
+
+            if batch_len == 0 {
+                return (reclaimed, false);
+            }
+
+            for slot in batch.iter_mut().take(batch_len) {
+                drop(slot.take());
+                self.nr_pages.fetch_sub(1, Ordering::Relaxed);
+                self.release_slot();
+                reclaimed += 1;
+                PAGES_RECLAIMED_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            }
         }
-        let budget = nr_to_reclaim.saturating_mul(4).clamp(64, 512);
-        let out = self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true, true);
-        if out.reclaimed > 0 {
-            return (out.reclaimed, out.contended);
-        }
-        if out.contended {
-            return (0, true);
-        }
-        if out.exhausted {
-            let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
-            let Some(mut lru) = self.lru.try_lock() else {
-                return (0, true);
-            };
-            let valid = lru.sweep_exhausted && lru.sweep_exhausted_epoch == now_epoch;
-            lru.reset_sweep();
-            (0, !valid)
-        } else {
-            (0, true)
-        }
+
+        (reclaimed, false)
     }
 
     /// Bounded nonblocking reclaim for `kswapd0` / direct reclaim: scans strictly
@@ -1496,9 +1537,6 @@ impl GlobalPageCache {
                 // validation and publication. No allocation can occur here.
                 let mut lru = self.lru.lock();
                 lru.restore_detached(detached_idx, page);
-                if !persist_sweep && lru.sweep_phase != SweepPhase::Idle {
-                    self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
-                }
                 self.sync_lru_counts(&lru);
                 drop(lru);
                 drop(cache_index);
@@ -3200,11 +3238,21 @@ mod tests {
         assert_eq!(reclaimed_demoted, 1);
         assert_eq!(sweep_cache.active_inactive_counts(), (0, 90));
 
-        // Now all 90 remaining pages are pinned with no new admissions: bounded
-        // passes complete and latch exhaustion so an immediate
-        // `shrink_nonblocking_for_oom` returns `(0, false)`.
+        // Now all 90 remaining pages are pinned with no new admissions: even if
+        // kswapd scans pinned pages between allocator passes, bounded passes
+        // still converge cleanly and `shrink_nonblocking_for_oom` reports
+        // `(0, false)` immediately.
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
+        let _ = sweep_cache.shrink_nonblocking_budgeted(1, 60, false);
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, false));
+        assert_eq!(sweep_cache.shrink_nonblocking_for_oom(64), (0, false));
+
+        // Dropping the last external Arc to a clean page right after the
+        // allocator sweep reported exhaustion MUST be caught live by
+        // `shrink_nonblocking_for_oom` (never falsely letting OOM kill).
+        let unpinned = pinned_90.pop().expect("pop one pinned page");
+        drop(unpinned);
+        assert_eq!(sweep_cache.shrink_nonblocking_for_oom(64), (1, false));
         assert_eq!(sweep_cache.shrink_nonblocking_for_oom(64), (0, false));
         drop(pinned_90);
         sweep_cache.retire_inode(113);
