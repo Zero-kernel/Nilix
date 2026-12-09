@@ -1314,12 +1314,14 @@ impl GlobalPageCache {
             .saturating_mul(2)
             .max(16);
 
+        let start_epoch = self.sweep_epoch.load(Ordering::Acquire);
         let mut reclaimed = 0usize;
         // `phase == false`: Inactive list, `phase == true`: Active list.
         let mut phase_active = false;
         let mut cursor = u64::MAX;
         let mut phase_budget = 0usize;
         let mut phase_started = false;
+        let mut saw_unexamined_head = false;
 
         for _ in 0..max_lock_holds {
             if reclaimed >= nr_to_reclaim {
@@ -1380,6 +1382,9 @@ impl GlobalPageCache {
                     }
 
                     if cursor == u64::MAX || phase_budget == 0 {
+                        if cursor != u64::MAX {
+                            saw_unexamined_head = true;
+                        }
                         if !phase_active {
                             phase_active = true;
                             cursor = u64::MAX;
@@ -1439,7 +1444,16 @@ impl GlobalPageCache {
                 PAGES_RECLAIMED_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
             }
 
-            if done_all || reclaimed >= nr_to_reclaim {
+            if reclaimed >= nr_to_reclaim {
+                return (reclaimed, false);
+            }
+            if done_all {
+                if reclaimed == 0
+                    && (saw_unexamined_head
+                        || self.sweep_epoch.load(Ordering::Acquire) != start_epoch)
+                {
+                    return (0, true);
+                }
                 return (reclaimed, false);
             }
         }
