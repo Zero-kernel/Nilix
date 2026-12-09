@@ -2354,9 +2354,6 @@ impl PcpBuddyPool {
                 break;
             }
         }
-        if matches!(refill_result, Err(AllocError::Exhausted)) && transient_busy {
-            return Err(AllocError::Busy);
-        }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
             let mut reclaim_busy = false;
             let mut saw_reclaim_busy = false;
@@ -2385,13 +2382,17 @@ impl PcpBuddyPool {
                     break;
                 }
             }
-            if matches!(refill_result, Err(AllocError::Exhausted)) && reclaim_busy {
+            if matches!(refill_result, Err(AllocError::Exhausted))
+                && (reclaim_busy || transient_busy)
+            {
                 let _ = self.drain_all_pcp(cpu_limit);
                 refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
                 if matches!(refill_result, Err(AllocError::Exhausted)) {
                     return Err(AllocError::Busy);
                 }
             }
+        } else if matches!(refill_result, Err(AllocError::Exhausted)) && transient_busy {
+            return Err(AllocError::Busy);
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
             oom_killer::on_allocation_failure(1);
@@ -2782,9 +2783,6 @@ impl PcpBuddyPool {
                     break;
                 }
             }
-            if matches!(result, Err(AllocError::Exhausted)) && transient_busy {
-                break;
-            }
             if matches!(result, Err(AllocError::Exhausted)) && run_oom {
                 let mut reclaim_busy = false;
                 let mut saw_reclaim_busy = false;
@@ -2811,13 +2809,16 @@ impl PcpBuddyPool {
                         break;
                     }
                 }
-                if matches!(result, Err(AllocError::Exhausted)) && reclaim_busy {
+                if matches!(result, Err(AllocError::Exhausted)) && (reclaim_busy || transient_busy)
+                {
                     let _ = self.drain_all_pcp(cpu_limit);
                     result = alloc_direct(target);
                     if matches!(result, Err(AllocError::Exhausted)) {
                         break;
                     }
                 }
+            } else if matches!(result, Err(AllocError::Exhausted)) && transient_busy {
+                break;
             }
             if matches!(result, Err(AllocError::Exhausted)) && run_oom {
                 oom_killer::on_allocation_failure(remaining);
@@ -3046,16 +3047,16 @@ impl PcpBuddyPool {
                 break;
             }
         }
-        if transient_busy {
-            return Err(AllocError::Busy);
-        }
-
         if !run_oom {
-            return Err(AllocError::Exhausted);
+            return Err(if transient_busy {
+                AllocError::Busy
+            } else {
+                AllocError::Exhausted
+            });
         }
 
         // Direct reclaim of clean page-cache + cached empty slabs before
-        // escalating to OOM kill (runs strictly outside buddy locks).
+        // honoring `transient_busy` or escalating to OOM kill (strictly outside buddy locks).
         let mut reclaim_busy = false;
         let mut saw_reclaim_busy = false;
         for _ in 0..4 {
@@ -3085,7 +3086,7 @@ impl PcpBuddyPool {
                 break;
             }
         }
-        if reclaim_busy {
+        if reclaim_busy || transient_busy {
             let _ = self.drain_all_pcp(cpu_limit);
             match alloc_once() {
                 Ok(frame) => return Ok(frame),
