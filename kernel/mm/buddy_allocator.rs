@@ -2361,23 +2361,28 @@ impl PcpBuddyPool {
             let mut reclaim_busy = false;
             for _ in 0..4 {
                 let outcome = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
-                if outcome.reclaimed_pages > 0 {
-                    reclaim_busy = false;
+                if outcome.reclaimed_pages > 0 || outcome.busy {
                     let _ = self.drain_all_pcp(cpu_limit);
                     refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
                     if !matches!(refill_result, Err(AllocError::Exhausted)) {
+                        reclaim_busy = false;
                         break;
                     }
-                } else if outcome.busy {
+                }
+                if outcome.busy {
                     reclaim_busy = true;
                     core::hint::spin_loop();
-                } else {
+                } else if outcome.reclaimed_pages == 0 {
                     reclaim_busy = false;
                     break;
                 }
             }
             if matches!(refill_result, Err(AllocError::Exhausted)) && reclaim_busy {
-                return Err(AllocError::Busy);
+                let _ = self.drain_all_pcp(cpu_limit);
+                refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                if matches!(refill_result, Err(AllocError::Exhausted)) {
+                    return Err(AllocError::Busy);
+                }
             }
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
@@ -3013,24 +3018,29 @@ impl PcpBuddyPool {
         for _ in 0..4 {
             let outcome =
                 invoke_low_watermark_reclaim(pages_needed.max(LOW_WATERMARK_RECLAIM_BATCH));
-            if outcome.reclaimed_pages > 0 {
-                reclaim_busy = false;
+            if outcome.reclaimed_pages > 0 || outcome.busy {
                 let _ = self.drain_all_pcp(cpu_limit);
                 match alloc_once() {
                     Ok(frame) => return Ok(frame),
                     Err(AllocError::Exhausted) => {}
                     Err(err) => return Err(err),
                 }
-            } else if outcome.busy {
+            }
+            if outcome.busy {
                 reclaim_busy = true;
                 core::hint::spin_loop();
-            } else {
+            } else if outcome.reclaimed_pages == 0 {
                 reclaim_busy = false;
                 break;
             }
         }
         if reclaim_busy {
-            return Err(AllocError::Busy);
+            let _ = self.drain_all_pcp(cpu_limit);
+            match alloc_once() {
+                Ok(frame) => return Ok(frame),
+                Err(AllocError::Exhausted) => return Err(AllocError::Busy),
+                Err(err) => return Err(err),
+            }
         }
 
         oom_killer::on_allocation_failure(pages_needed);
@@ -3102,17 +3112,33 @@ impl PcpBuddyPool {
             return Err(AllocError::Exhausted);
         }
 
-        let outcome =
-            invoke_low_watermark_reclaim(HUGE_PAGE_2M_PAGES.max(LOW_WATERMARK_RECLAIM_BATCH));
-        if outcome.reclaimed_pages > 0 {
+        let mut reclaim_busy = false;
+        for _ in 0..4 {
+            let outcome =
+                invoke_low_watermark_reclaim(HUGE_PAGE_2M_PAGES.max(LOW_WATERMARK_RECLAIM_BATCH));
+            if outcome.reclaimed_pages > 0 || outcome.busy {
+                let _ = self.drain_all_pcp(cpu_limit);
+                match alloc_once() {
+                    Ok(pair) => return Ok(finish(pair)),
+                    Err(AllocError::Exhausted) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if outcome.busy {
+                reclaim_busy = true;
+                core::hint::spin_loop();
+            } else if outcome.reclaimed_pages == 0 {
+                reclaim_busy = false;
+                break;
+            }
+        }
+        if reclaim_busy {
             let _ = self.drain_all_pcp(cpu_limit);
             match alloc_once() {
                 Ok(pair) => return Ok(finish(pair)),
-                Err(AllocError::Exhausted) => {}
+                Err(AllocError::Exhausted) => return Err(AllocError::Busy),
                 Err(err) => return Err(err),
             }
-        } else if outcome.busy {
-            return Err(AllocError::Busy);
         }
 
         Err(AllocError::Exhausted)

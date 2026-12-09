@@ -839,7 +839,7 @@ fn buddy_low_watermark_reclaim(target_pages: usize) -> buddy_allocator::LowWater
     }
     buddy_allocator::LowWatermarkReclaimOutcome {
         reclaimed_pages: freed,
-        busy: pc_busy && freed == 0,
+        busy: pc_busy,
     }
 }
 
