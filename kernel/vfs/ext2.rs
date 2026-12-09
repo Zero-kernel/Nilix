@@ -18358,11 +18358,10 @@ impl Ext2Inode {
                             u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
                         let offset_in_block = (global_offset % block_size as u64) as usize;
 
-                        // Fallible block buffer allocation inside page cache loader (up to 64 KiB).
+                        // Fallible block buffer allocation inside page cache loader (up to 64 KiB),
+                        // retrying with bounded clean-page reclaim under memory pressure.
                         let mut block_buf = Vec::new();
-                        if block_buf.try_reserve_exact(block_size).is_err() {
-                            return Err(());
-                        }
+                        page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)?;
                         block_buf.resize(block_size, 0u8);
                         let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
                             Ok(Some(b)) => Some(b),
@@ -20481,9 +20480,7 @@ impl Inode for Ext2Inode {
                             u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
                         let offset_in_block = (global_offset % block_size as u64) as usize;
                         let mut block_buf = Vec::new();
-                        if block_buf.try_reserve_exact(block_size).is_err() {
-                            return Err(());
-                        }
+                        page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)?;
                         block_buf.resize(block_size, 0u8);
                         let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
                             Ok(Some(b)) => Some(b),

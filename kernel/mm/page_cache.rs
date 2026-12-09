@@ -1269,6 +1269,26 @@ pub fn alloc_page_cache_pfn() -> Option<u64> {
     }
 }
 
+/// Reserve `len` bytes in a filesystem I/O scratch buffer with bounded
+/// blocking page-cache reclaim on failure. Safe only when the caller holds
+/// neither `PAGE_CACHE.index` nor `PAGE_CACHE.lru` (e.g. inside `read_page`'s
+/// disk-fill callback).
+pub fn try_reserve_scratch_buf(buf: &mut alloc::vec::Vec<u8>, len: usize) -> Result<(), ()> {
+    if buf.try_reserve_exact(len).is_ok() {
+        return Ok(());
+    }
+    let pages_needed = len.div_ceil(PAGE_SIZE).max(1);
+    for _ in 0..4 {
+        if PAGE_CACHE.shrink(pages_needed) == 0 {
+            break;
+        }
+        if buf.try_reserve_exact(len).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(())
+}
+
 /// Find or create a page in the cache
 pub fn find_or_create_page<C, A>(
     inode_id: InodeId,
@@ -1342,12 +1362,30 @@ where
         return Some(page);
     }
 
+    // Pre-allocate the `Arc<PageCacheEntry>` box BEFORE requesting the physical
+    // frame, with bounded blocking clean-page reclaim if a slab refill hits
+    // contention/pressure while cache locks are released.
+    let mut page_slot = Arc::<PageCacheEntry>::try_new_uninit();
+    if page_slot.is_err() {
+        for _ in 0..4 {
+            if cache.shrink(1) == 0 {
+                break;
+            }
+            page_slot = Arc::<PageCacheEntry>::try_new_uninit();
+            if page_slot.is_ok() {
+                break;
+            }
+        }
+    }
+    let mut page_uninit = page_slot.ok()?;
+
     let pfn = alloc_pfn()?;
 
-    // `Arc::try_new` makes the last heap birth recoverable. On allocation
-    // failure it drops the value, whose Drop frees the frame and reverses the
-    // cgroup charge; the admission guard independently releases the slot.
-    let page = Arc::try_new(charge.into_entry(pfn, inode_id, index)).ok()?;
+    Arc::get_mut(&mut page_uninit)
+        .expect("unique uninit PageCacheEntry Arc")
+        .write(charge.into_entry(pfn, inode_id, index));
+    // SAFETY: The line immediately above initialized `page_uninit`.
+    let page = unsafe { page_uninit.assume_init() };
 
     // Try to add to cache
     match cache.add_to_cache(inode_id, index, page) {

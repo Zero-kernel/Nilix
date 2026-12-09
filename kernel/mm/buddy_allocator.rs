@@ -2370,8 +2370,8 @@ impl PcpBuddyPool {
                         break;
                     }
                 }
+                reclaim_busy = outcome.busy;
                 if outcome.busy {
-                    reclaim_busy = true;
                     saw_reclaim_busy = true;
                     core::hint::spin_loop();
                 } else if outcome.reclaimed_pages == 0 {
@@ -2382,7 +2382,6 @@ impl PcpBuddyPool {
                         let _ = self.drain_all_pcp(cpu_limit);
                         refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
                     }
-                    reclaim_busy = false;
                     break;
                 }
             }
@@ -3036,8 +3035,8 @@ impl PcpBuddyPool {
                     Err(err) => return Err(err),
                 }
             }
+            reclaim_busy = outcome.busy;
             if outcome.busy {
-                reclaim_busy = true;
                 saw_reclaim_busy = true;
                 core::hint::spin_loop();
             } else if outcome.reclaimed_pages == 0 {
@@ -3049,7 +3048,6 @@ impl PcpBuddyPool {
                         Err(err) => return Err(err),
                     }
                 }
-                reclaim_busy = false;
                 break;
             }
         }
@@ -3144,8 +3142,8 @@ impl PcpBuddyPool {
                     Err(err) => return Err(err),
                 }
             }
+            reclaim_busy = outcome.busy;
             if outcome.busy {
-                reclaim_busy = true;
                 saw_reclaim_busy = true;
                 core::hint::spin_loop();
             } else if outcome.reclaimed_pages == 0 {
@@ -3157,7 +3155,6 @@ impl PcpBuddyPool {
                         Err(err) => return Err(err),
                     }
                 }
-                reclaim_busy = false;
                 break;
             }
         }
