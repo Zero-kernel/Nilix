@@ -438,6 +438,50 @@ __zero_os_usercopy_copy_small:
 .Lex_cs_st1_x: .long .Lcs_fixup - .Lex_cs_st1_x
     .popsection
 
+    // Exception-table protected 1-byte probe read (used by eBPF probe_read_kernel
+    // and non-faulting probe_read_user). Returns 0 on success, 1 on fault.
+    .global __zero_os_usercopy_probe_get_u8
+    .hidden __zero_os_usercopy_probe_get_u8
+__zero_os_usercopy_probe_get_u8:
+    .global __zero_os_usercopy_probe_get_u8_access
+__zero_os_usercopy_probe_get_u8_access:
+.Lprobe_get_u8_access:
+    mov al, [rsi]
+    mov [rdi], al
+    xor eax, eax
+    ret
+.Lprobe_get_u8_fixup:
+    mov eax, 1
+    ret
+
+    .pushsection .ex_table,"a"
+    .balign 8
+.Lex_probe_get_u8_fault: .long .Lprobe_get_u8_access - .Lex_probe_get_u8_fault
+.Lex_probe_get_u8_fixup: .long .Lprobe_get_u8_fixup - .Lex_probe_get_u8_fixup
+    .popsection
+
+    // Exception-table protected aligned 8-byte probe read (used by lock-free CR3
+    // page-table validation in eBPF probe_read_kernel). Returns 0 on success, 1 on fault.
+    .global __zero_os_usercopy_probe_get_u64
+    .hidden __zero_os_usercopy_probe_get_u64
+__zero_os_usercopy_probe_get_u64:
+    .global __zero_os_usercopy_probe_get_u64_access
+__zero_os_usercopy_probe_get_u64_access:
+.Lprobe_get_u64_access:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    xor eax, eax
+    ret
+.Lprobe_get_u64_fixup:
+    mov eax, 1
+    ret
+
+    .pushsection .ex_table,"a"
+    .balign 8
+.Lex_probe_get_u64_fault: .long .Lprobe_get_u64_access - .Lex_probe_get_u64_fault
+.Lex_probe_get_u64_fixup: .long .Lprobe_get_u64_fixup - .Lex_probe_get_u64_fixup
+    .popsection
+
 "#
 );
 
@@ -490,6 +534,12 @@ extern "C" {
     /// no-fault readers run (labels inside the helpers; never read or called).
     static __zero_os_usercopy_get_u32_access: u8;
     static __zero_os_usercopy_cmpxchg_u32_access: u8;
+
+    /// Exception-table protected probe readers for eBPF `probe_read_{kernel,user}`.
+    fn __zero_os_usercopy_probe_get_u8(dst: *mut u8, src: *const u8) -> u32;
+    fn __zero_os_usercopy_probe_get_u64(dst: *mut u64, src: *const u64) -> u32;
+    static __zero_os_usercopy_probe_get_u8_access: u8;
+    static __zero_os_usercopy_probe_get_u64_access: u8;
 }
 
 /// Direct PC-relative call wrappers for bare-metal PIE builds: avoids GOT
@@ -3172,6 +3222,83 @@ pub fn nofault_usercopy_fault(fault_addr: usize, fault_ip: usize) -> bool {
         && percpu_usercopy_slot(current_cpu_id())
             .nofault
             .load(Ordering::Relaxed)
+}
+
+/// Whether a Ring-0 page fault at `(fault_addr, fault_ip)` originated from an
+/// `.ex_table`-protected eBPF probe helper (`probe_read_kernel` or non-faulting
+/// `probe_read_user`). The `#PF` handler rewrites `RIP` to the exception-table
+/// fixup immediately without taking any locks or invoking demand-paging.
+pub fn is_probe_access_fault(fault_addr: usize, fault_ip: usize) -> bool {
+    let probe_u8_ip = core::ptr::addr_of!(__zero_os_usercopy_probe_get_u8_access) as usize;
+    let probe_u64_ip = core::ptr::addr_of!(__zero_os_usercopy_probe_get_u64_access) as usize;
+    if fault_addr >= 0xffff_8000_0000_0000 {
+        return fault_ip == probe_u8_ip || fault_ip == probe_u64_ip;
+    }
+    fault_ip == probe_u8_ip
+        && try_handle_usercopy_fault(fault_addr)
+        && percpu_usercopy_slot(current_cpu_id())
+            .nofault
+            .load(Ordering::Relaxed)
+}
+
+/// Fault-safe single-byte kernel probe read backed by `.ex_table`.
+///
+/// Rejects non-canonical or lower-half addresses before touching memory.
+#[inline]
+pub fn probe_read_kernel_u8_ex(addr: usize) -> Option<u8> {
+    if addr < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    let mut val = 0u8;
+    let fault = unsafe { __zero_os_usercopy_probe_get_u8(&mut val, addr as *const u8) };
+    if fault == 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Fault-safe aligned 8-byte kernel probe read backed by `.ex_table` (used for
+/// lock-free page-table entry inspection).
+#[inline]
+pub fn probe_read_kernel_u64_ex(addr: usize) -> Option<u64> {
+    if addr < 0xffff_8000_0000_0000 || (addr & 7) != 0 {
+        return None;
+    }
+    let mut val = 0u64;
+    let fault = unsafe { __zero_os_usercopy_probe_get_u64(&mut val, addr as *const u64) };
+    if fault == 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Strictly non-faulting copy from user memory (`pagefault_disable` semantics).
+///
+/// Never triggers demand-paging, swap-in, COW resolution, or any lock acquisition
+/// in the `#PF` handler; any non-present user page immediately takes the
+/// `.ex_table` fixup and returns `Err(())`.
+pub fn copy_from_user_no_fault(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
+    let len = dst.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let src_base = src as usize;
+    if !validate_user_range(src_base, len) {
+        return Err(());
+    }
+    let _scope = UserCopyScope::enter_fast(src_base, len, true).ok_or(())?;
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let mut byte = 0u8;
+        let fault =
+            unsafe { __zero_os_usercopy_probe_get_u8(&mut byte, (src_base + i) as *const u8) };
+        if fault != 0 {
+            return Err(());
+        }
+        *slot = byte;
+    }
+    Ok(())
 }
 
 /// Maximum length for user-space C strings (paths, arguments)

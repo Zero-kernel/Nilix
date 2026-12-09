@@ -46,6 +46,8 @@ EXPECTED = {
     "copy_small_st2": bytes.fromhex("668907"),
     "copy_small_ld1": bytes.fromhex("8a06"),
     "copy_small_st1": bytes.fromhex("8807"),
+    "probe_get_u8": bytes.fromhex("8a06"),
+    "probe_get_u64": bytes.fromhex("488b06"),
 }
 def nofault_bindings(source):
     """Read the handler's binding list instead of maintaining a second list."""

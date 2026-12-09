@@ -654,8 +654,25 @@ fn refine_scalar_branch(
 /// - Register initialization & type safety (`R10` read-only, `R0` scalar at main `BPF_EXIT`).
 pub fn verify_ebpf_program<F>(
     raw_insns: &[[u8; 8]],
+    resolve_map_fd: F,
+    log: Option<&mut mm::AdmittedVec<u8>>,
+) -> Result<VerifiedEbpfProgram, SyscallError>
+where
+    F: FnMut(i32) -> Result<BpfMapMeta, SyscallError>,
+{
+    verify_ebpf_program_with_policy(raw_insns, resolve_map_fd, log, false)
+}
+
+/// Verify an eBPF program with explicit tracing helper privilege policy.
+///
+/// `allow_probe_read` must only be `true` for tracing program types
+/// (`KPROBE`/`TRACEPOINT`/`PERF_EVENT`/`LSM`) loaded by a caller holding
+/// `CAP_PERFMON` or `CAP_SYS_ADMIN`.
+pub fn verify_ebpf_program_with_policy<F>(
+    raw_insns: &[[u8; 8]],
     mut resolve_map_fd: F,
     mut log: Option<&mut mm::AdmittedVec<u8>>,
+    allow_probe_read: bool,
 ) -> Result<VerifiedEbpfProgram, SyscallError>
 where
     F: FnMut(i32) -> Result<BpfMapMeta, SyscallError>,
@@ -1829,6 +1846,13 @@ where
                             | BPF_FUNC_PROBE_READ_KERNEL
                             | BPF_FUNC_PROBE_READ_USER_STR
                             | BPF_FUNC_PROBE_READ_KERNEL_STR => {
+                                if !allow_probe_read {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: probe_read requires CAP_PERFMON/CAP_SYS_ADMIN and tracing prog_type\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
                                 let RegState::Scalar {
                                     const_val: Some(sz_raw),
                                     ..
@@ -2355,19 +2379,43 @@ where
 // Runtime Helper Interface & Scratchpad for Map Lookups
 // ============================================================================
 
+/// Result of executing one non-recursive eBPF hop (either finished with `u64`
+/// return value or transferring control via `bpf_tail_call` to the next program
+/// on an unwound `O(1)` kernel stack).
+pub enum BpfHopOutcome {
+    Done(u64),
+    TailCall {
+        target: Arc<dyn BpfTailCallTarget>,
+        ctx: [u8; BPF_STATIC_CTX_SIZE],
+        remaining_loop_iters: u64,
+    },
+}
+
 /// Tail-call target executable stored inside a `BPF_MAP_TYPE_PROG_ARRAY` slot.
 pub trait BpfTailCallTarget: Send + Sync {
     fn prog_type(&self) -> u32;
-    fn execute_tail_call(
+    /// Execute a single non-recursive hop of this program. Any nested
+    /// `bpf_tail_call` returns `BpfHopOutcome::TailCall` so the top-level
+    /// trampoline loop runs every hop with `O(1)` kernel stack usage.
+    fn execute_single_hop(
         &self,
         ctx: &[u8; BPF_STATIC_CTX_SIZE],
         parent_env: &BpfExecEnv<'_>,
-        next_tail_cnt: u32,
-    ) -> u64;
+        tail_call_cnt: u32,
+        remaining_loop_iters: u64,
+    ) -> BpfHopOutcome;
 }
 
 /// Abstract map operations table consumed by both the interpreter and the x86_64 JIT.
 pub trait BpfMapRuntime: Send + Sync {
+    /// Stable kernel-wide map object ID (`0` for anonymous test mocks).
+    fn map_id(&self) -> u32 {
+        0
+    }
+    /// Whether this map handle permits writes (`false` for `BPF_F_RDONLY` FDs).
+    fn can_write(&self) -> bool {
+        true
+    }
     fn map_type(&self) -> u32;
     fn key_size(&self) -> u32;
     fn value_size(&self) -> u32;
@@ -2408,10 +2456,18 @@ pub trait BpfMapRuntime: Send + Sync {
 
 struct LookupSlot {
     map_idx: usize,
+    map_id: u32,
     cpu_id: u32,
     key: mm::AdmittedVec<u8>,
     val: mm::AdmittedVec<u8>,
     active: bool,
+}
+
+impl LookupSlot {
+    #[inline]
+    fn matches_map(&self, map_idx: usize, map_id: u32) -> bool {
+        (map_id != 0 && self.map_id == map_id) || self.map_idx == map_idx
+    }
 }
 
 struct RingbufReserveSlot {
@@ -2446,6 +2502,9 @@ pub struct BpfExecEnv<'a> {
     comm: [u8; 16],
     probe_read_kernel_fn: Option<ProbeReadFn>,
     probe_read_user_fn: Option<ProbeReadFn>,
+    pub remaining_loop_iters: u64,
+    pending_tail_target: Option<Arc<dyn BpfTailCallTarget>>,
+    pending_tail_ctx: [u8; BPF_STATIC_CTX_SIZE],
 }
 
 const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
@@ -2474,6 +2533,9 @@ impl<'a> BpfExecEnv<'a> {
             comm: [0u8; 16],
             probe_read_kernel_fn: None,
             probe_read_user_fn: None,
+            remaining_loop_iters: BPF_MAX_LOOPS,
+            pending_tail_target: None,
+            pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
         }
     }
 
@@ -2509,11 +2571,67 @@ impl<'a> BpfExecEnv<'a> {
         child_maps: &'b [Arc<dyn BpfMapRuntime>],
         child_prog_type: u32,
         next_tail_cnt: u32,
+        remaining_loop_iters: u64,
     ) -> BpfExecEnv<'b> {
-        BpfExecEnv::new(child_maps, self.ktime_ns, self.pid_tgid, self.uid_gid)
+        let mut child = BpfExecEnv::new(child_maps, self.ktime_ns, self.pid_tgid, self.uid_gid)
             .with_context(self.cpu_id, self.cgroup_id, self.comm)
             .with_tail_call_meta(child_prog_type, next_tail_cnt)
-            .with_probe_readers(self.probe_read_kernel_fn, self.probe_read_user_fn)
+            .with_probe_readers(self.probe_read_kernel_fn, self.probe_read_user_fn);
+        child.remaining_loop_iters = remaining_loop_iters;
+        child
+    }
+
+    /// Take any pending tail call stashed by `helper_tail_call` during this hop.
+    pub fn take_pending_tail_call(
+        &mut self,
+    ) -> Option<(Arc<dyn BpfTailCallTarget>, [u8; BPF_STATIC_CTX_SIZE])> {
+        self.tail_active = 0;
+        self.pending_tail_target
+            .take()
+            .map(|target| (target, self.pending_tail_ctx))
+    }
+
+    /// Convert a finished single hop's return value into a [`BpfHopOutcome`].
+    pub fn into_hop_outcome(&mut self, ret: u64) -> BpfHopOutcome {
+        if let Some((target, ctx)) = self.take_pending_tail_call() {
+            BpfHopOutcome::TailCall {
+                target,
+                ctx,
+                remaining_loop_iters: self.remaining_loop_iters,
+            }
+        } else {
+            BpfHopOutcome::Done(ret)
+        }
+    }
+
+    /// Top-level `O(1)`-stack trampoline loop draining any chained `bpf_tail_call`
+    /// transfers after the initial hop unwinds all BPF/JIT frames.
+    pub fn finish_hop_with_trampoline(&mut self, mut ret: u64) -> u64 {
+        let mut tail_cnt = self.tail_call_cnt;
+        let mut rem_loops = self.remaining_loop_iters;
+        let mut pending = self.take_pending_tail_call();
+        while let Some((target, ctx_buf)) = pending {
+            if tail_cnt >= BPF_MAX_TAIL_CALLS {
+                break;
+            }
+            tail_cnt += 1;
+            match target.execute_single_hop(&ctx_buf, self, tail_cnt, rem_loops) {
+                BpfHopOutcome::Done(r) => {
+                    ret = r;
+                    break;
+                }
+                BpfHopOutcome::TailCall {
+                    target: next_target,
+                    ctx: next_ctx,
+                    remaining_loop_iters: next_rem,
+                } => {
+                    rem_loops = next_rem;
+                    pending = Some((next_target, next_ctx));
+                }
+            }
+        }
+        self.remaining_loop_iters = rem_loops;
+        ret
     }
 
     /// Flush any in-place modifications made to returned lookup pointers back into
@@ -2522,12 +2640,14 @@ impl<'a> BpfExecEnv<'a> {
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active {
                 if let Some(map) = self.maps.get(slot.map_idx) {
-                    let _ = map.update_copy_cpu(
-                        slot.key.as_slice(),
-                        slot.cpu_id,
-                        slot.val.as_slice(),
-                        0,
-                    );
+                    if map.can_write() {
+                        let _ = map.update_copy_cpu(
+                            slot.key.as_slice(),
+                            slot.cpu_id,
+                            slot.val.as_slice(),
+                            0,
+                        );
+                    }
                 }
                 slot.active = false;
             }
@@ -2549,21 +2669,32 @@ impl<'a> BpfExecEnv<'a> {
         if key_ptr.is_null() {
             return 0;
         }
+        let map_id = map.map_id();
+        let map_writable = map.can_write();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
         let Ok(mut key_buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz) else {
             return 0;
         };
         core::ptr::copy_nonoverlapping(key_ptr, key_buf.as_mut_slice().as_mut_ptr(), ksz);
-        // Reuse an existing active scratch slot for the same `(map_idx, cpu_id, key)` so
-        // repeated lookups within one execution observe in-place updates coherently
-        // and never clobber earlier writes during exit writeback.
+        // Reuse an existing active scratch slot for the same `(map_id|map_idx, cpu_id, key)` so
+        // repeated lookups (even across distinct FDs to the same map) observe in-place updates
+        // coherently and never clobber earlier writes during exit writeback.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active
-                && slot.map_idx == map_idx
+                && slot.matches_map(map_idx, map_id)
                 && slot.cpu_id == self.cpu_id
                 && slot.key.as_slice() == key_buf.as_slice()
             {
+                if map_writable
+                    && self
+                        .maps
+                        .get(slot.map_idx)
+                        .map(|m| !m.can_write())
+                        .unwrap_or(true)
+                {
+                    slot.map_idx = map_idx;
+                }
                 return slot.val.as_mut_slice().as_mut_ptr() as u64;
             }
         }
@@ -2581,6 +2712,7 @@ impl<'a> BpfExecEnv<'a> {
             .lookup_slots
             .try_push(LookupSlot {
                 map_idx,
+                map_id,
                 cpu_id: self.cpu_id,
                 key: key_buf,
                 val: val_buf,
@@ -2606,14 +2738,15 @@ impl<'a> BpfExecEnv<'a> {
         if key_ptr.is_null() || val_ptr.is_null() {
             return (-22i64) as u64;
         }
+        let map_id = map.map_id();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
-        // Deactivate any older lookup writeback for this exact (map_idx, cpu_id, key).
+        // Deactivate any older lookup writeback for this exact `(map_id|map_idx, cpu_id, key)`.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active
-                && slot.map_idx == map_idx
+                && slot.matches_map(map_idx, map_id)
                 && slot.cpu_id == self.cpu_id
                 && slot.key.as_slice() == key_slice
             {
@@ -2630,10 +2763,12 @@ impl<'a> BpfExecEnv<'a> {
         if key_ptr.is_null() {
             return (-22i64) as u64;
         }
+        let map_id = map.map_id();
         let ksz = map.key_size() as usize;
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
-            if slot.active && slot.map_idx == map_idx && slot.key.as_slice() == key_slice {
+            if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice
+            {
                 slot.active = false;
             }
         }
@@ -2641,10 +2776,7 @@ impl<'a> BpfExecEnv<'a> {
     }
 
     unsafe fn helper_tail_call(&mut self, ctx_ptr: *const u8, map_idx: usize, index: u64) -> u64 {
-        if ctx_ptr.is_null()
-            || self.tail_call_cnt >= BPF_MAX_TAIL_CALLS
-            || index > u64::from(u32::MAX)
-        {
+        if ctx_ptr.is_null() || self.tail_call_cnt >= BPF_MAX_TAIL_CALLS {
             return 0;
         }
         let Some(map) = self.maps.get(map_idx) else {
@@ -2653,6 +2785,7 @@ impl<'a> BpfExecEnv<'a> {
         if map.map_type() != BPF_MAP_TYPE_PROG_ARRAY {
             return 0;
         }
+        // Linux ABI truncates R3 to u32 for `bpf_tail_call(ctx, prog_array, u32 index)`.
         let Some(target) = map.lookup_tail_call(index as u32) else {
             return 0;
         };
@@ -2662,13 +2795,16 @@ impl<'a> BpfExecEnv<'a> {
         {
             return 0;
         }
-        // Commit any caller in-place map mutations before transferring control.
+        // Commit any caller in-place map mutations before unwinding to the trampoline.
         self.flush_lookup_writebacks();
-        let mut ctx_copy = [0u8; BPF_STATIC_CTX_SIZE];
-        core::ptr::copy_nonoverlapping(ctx_ptr, ctx_copy.as_mut_ptr(), BPF_STATIC_CTX_SIZE);
-        let ret = target.execute_tail_call(&ctx_copy, self, self.tail_call_cnt + 1);
+        core::ptr::copy_nonoverlapping(
+            ctx_ptr,
+            self.pending_tail_ctx.as_mut_ptr(),
+            BPF_STATIC_CTX_SIZE,
+        );
+        self.pending_tail_target = Some(target);
         self.tail_active = 1;
-        self.tail_ret = ret;
+        self.tail_ret = 0;
         1
     }
 
@@ -2893,17 +3029,20 @@ fn probe_read_str_via(dst: &mut [u8], src_addr: u64, reader: ProbeReadFn) -> Res
     Ok(dst.len() as i64)
 }
 
-/// Lock-free, panic-free kernel virtual memory probe reader (`bpf_probe_read_kernel`).
+/// Lock-free, `.ex_table`-protected kernel virtual memory probe reader (`bpf_probe_read_kernel`).
 ///
-/// Validates canonical higher-half kernel address range and walks the active CR3
-/// 4-level page tables to verify every touched page is PRESENT and cacheable (not MMIO).
+/// Pre-validates canonical higher-half kernel address range and walks active CR3
+/// page tables (using `.ex_table`-protected 64-bit loads) to reject unmapped or
+/// `NO_CACHE` (MMIO) pages, then performs each byte load through `.ex_table` so
+/// concurrent kernel unmaps cleanly return `-EFAULT` instead of panicking.
 pub fn default_probe_read_kernel(dst: &mut [u8], src_addr: u64) -> Result<(), i64> {
     #[cfg(target_os = "none")]
     {
-        use x86_64::structures::paging::{PageTable, PageTableFlags};
+        use x86_64::structures::paging::PageTableFlags;
         use x86_64::{PhysAddr, VirtAddr};
 
         const KERNEL_CANONICAL_BASE: u64 = 0xffff_8000_0000_0000;
+        const PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
         if dst.is_empty() {
             return Ok(());
         }
@@ -2917,42 +3056,46 @@ pub fn default_probe_read_kernel(dst: &mut [u8], src_addr: u64) -> Result<(), i6
         let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
         let cr3_phys = cr3_frame.start_address().as_u64();
 
+        let read_pte = |table_phys: u64, idx: usize| -> Option<(PageTableFlags, u64)> {
+            let table_va = mm::page_table::phys_to_virt(PhysAddr::new(table_phys)).as_u64();
+            let entry_va = table_va.checked_add((idx as u64) * 8)? as usize;
+            let raw = crate::usercopy::probe_read_kernel_u64_ex(entry_va)?;
+            Some((
+                PageTableFlags::from_bits_truncate(raw),
+                raw & PHYS_ADDR_MASK,
+            ))
+        };
+
         let check_kernel_page_readable = |va: u64| -> bool {
             let v = VirtAddr::new_truncate(va);
-            let p4_idx = usize::from(v.p4_index());
-            let p3_idx = usize::from(v.p3_index());
-            let p2_idx = usize::from(v.p2_index());
-            let p1_idx = usize::from(v.p1_index());
-            unsafe {
-                let p4 =
-                    &*(mm::page_table::phys_to_virt(PhysAddr::new(cr3_phys)).as_ptr::<PageTable>());
-                let e4 = &p4[p4_idx];
-                if !e4.flags().contains(PageTableFlags::PRESENT)
-                    || e4.flags().contains(PageTableFlags::HUGE_PAGE)
-                {
-                    return false;
-                }
-                let p3 = &*(mm::page_table::phys_to_virt(e4.addr()).as_ptr::<PageTable>());
-                let e3 = &p3[p3_idx];
-                if !e3.flags().contains(PageTableFlags::PRESENT) {
-                    return false;
-                }
-                if e3.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    return !e3.flags().contains(PageTableFlags::NO_CACHE);
-                }
-                let p2 = &*(mm::page_table::phys_to_virt(e3.addr()).as_ptr::<PageTable>());
-                let e2 = &p2[p2_idx];
-                if !e2.flags().contains(PageTableFlags::PRESENT) {
-                    return false;
-                }
-                if e2.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    return !e2.flags().contains(PageTableFlags::NO_CACHE);
-                }
-                let p1 = &*(mm::page_table::phys_to_virt(e2.addr()).as_ptr::<PageTable>());
-                let e1 = &p1[p1_idx];
-                e1.flags().contains(PageTableFlags::PRESENT)
-                    && !e1.flags().contains(PageTableFlags::NO_CACHE)
+            let Some((f4, p3_phys)) = read_pte(cr3_phys, usize::from(v.p4_index())) else {
+                return false;
+            };
+            if !f4.contains(PageTableFlags::PRESENT) || f4.contains(PageTableFlags::HUGE_PAGE) {
+                return false;
             }
+            let Some((f3, p2_phys)) = read_pte(p3_phys, usize::from(v.p3_index())) else {
+                return false;
+            };
+            if !f3.contains(PageTableFlags::PRESENT) {
+                return false;
+            }
+            if f3.contains(PageTableFlags::HUGE_PAGE) {
+                return !f3.contains(PageTableFlags::NO_CACHE);
+            }
+            let Some((f2, p1_phys)) = read_pte(p2_phys, usize::from(v.p2_index())) else {
+                return false;
+            };
+            if !f2.contains(PageTableFlags::PRESENT) {
+                return false;
+            }
+            if f2.contains(PageTableFlags::HUGE_PAGE) {
+                return !f2.contains(PageTableFlags::NO_CACHE);
+            }
+            let Some((f1, _)) = read_pte(p1_phys, usize::from(v.p1_index())) else {
+                return false;
+            };
+            f1.contains(PageTableFlags::PRESENT) && !f1.contains(PageTableFlags::NO_CACHE)
         };
 
         let mut page = src_addr & !0xfff;
@@ -2966,10 +3109,12 @@ pub fn default_probe_read_kernel(dst: &mut [u8], src_addr: u64) -> Result<(), i6
             }
             page = page.checked_add(0x1000).ok_or(-14i64)?;
         }
-        unsafe {
-            for (idx, slot) in dst.iter_mut().enumerate() {
-                *slot = core::ptr::read_volatile((src_addr as usize + idx) as *const u8);
-            }
+        for (idx, slot) in dst.iter_mut().enumerate() {
+            let Some(byte) = crate::usercopy::probe_read_kernel_u8_ex(src_addr as usize + idx)
+            else {
+                return Err(-14); // -EFAULT on concurrent kernel unmap
+            };
+            *slot = byte;
         }
         Ok(())
     }
@@ -2980,14 +3125,17 @@ pub fn default_probe_read_kernel(dst: &mut [u8], src_addr: u64) -> Result<(), i6
     }
 }
 
-/// Fault-safe user-space virtual memory probe reader (`bpf_probe_read_user`).
+/// Strictly non-faulting user-space probe reader (`bpf_probe_read_user`).
+///
+/// Uses `copy_from_user_no_fault` (`pagefault_disable` semantics) so eBPF programs
+/// never acquire `PROCESS_TABLE`/`MmState`/`PT_LOCK` or sleep on non-present pages.
 pub fn default_probe_read_user(dst: &mut [u8], src_addr: u64) -> Result<(), i64> {
     #[cfg(target_os = "none")]
     {
         if dst.is_empty() {
             return Ok(());
         }
-        crate::usercopy::copy_from_user_safe(dst, src_addr as *const u8).map_err(|_| -14i64)
+        crate::usercopy::copy_from_user_no_fault(dst, src_addr as *const u8).map_err(|_| -14i64)
     }
     #[cfg(not(target_os = "none"))]
     {
@@ -3145,7 +3293,7 @@ extern "C" fn jit_helper_probe_read(
 ) -> u64 {
     unsafe {
         let env = &*(env as *const BpfExecEnv<'_>);
-        if unsafe_ptr >= 0xffff_8000_0000_0000 || env.probe_read_kernel_fn.is_some() {
+        if unsafe_ptr >= 0xffff_8000_0000_0000 {
             env.helper_probe_read_kernel(dst_ptr as *mut u8, size, unsafe_ptr, false)
         } else {
             env.helper_probe_read_user(dst_ptr as *mut u8, size, unsafe_ptr, false)
@@ -3243,9 +3391,17 @@ extern "C" fn jit_helper_bpf_loop(
     }
     type JitSubprogFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, *mut ()) -> u64;
     let cb: JitSubprogFn = unsafe { core::mem::transmute(callback_addr as usize) };
+    let env_ref = unsafe { &mut *(env as *mut BpfExecEnv<'_>) };
     let mut done = 0u64;
     while done < nr {
+        if env_ref.remaining_loop_iters == 0 {
+            break;
+        }
+        env_ref.remaining_loop_iters -= 1;
         let rc = unsafe { cb(done, callback_ctx, 0, 0, 0, env) };
+        if env_ref.tail_active != 0 {
+            return 0;
+        }
         done += 1;
         if rc != 0 {
             break;
@@ -3620,6 +3776,10 @@ fn interpret_ebpf_at(
                         } else {
                             let mut done = 0u64;
                             while done < nr {
+                                if env.remaining_loop_iters == 0 {
+                                    break;
+                                }
+                                env.remaining_loop_iters -= 1;
                                 let rc = interpret_ebpf_at(
                                     prog,
                                     cb_pc,
@@ -3628,6 +3788,9 @@ fn interpret_ebpf_at(
                                     budget,
                                     depth + call_stack.len() + 1,
                                 );
+                                if env.tail_active != 0 {
+                                    return env.tail_ret;
+                                }
                                 done += 1;
                                 if rc != 0 || *budget == 0 {
                                     break;
@@ -3773,7 +3936,27 @@ fn interpret_ebpf_at(
     regs[0]
 }
 
-/// Execute a verified eBPF program in the reference interpreter.
+/// Execute a single non-recursive hop of a verified eBPF program in the reference interpreter.
+pub fn interpret_ebpf_single_hop(
+    prog: &VerifiedEbpfProgram,
+    ctx: &[u8; BPF_STATIC_CTX_SIZE],
+    env: &mut BpfExecEnv<'_>,
+) -> BpfHopOutcome {
+    let mut budget = BPF_MAX_RUNTIME_INSNS;
+    let ret = interpret_ebpf_at(
+        prog,
+        0,
+        [ctx.as_ptr() as usize as u64, 0, 0, 0, 0],
+        env,
+        &mut budget,
+        0,
+    );
+    env.flush_lookup_writebacks();
+    env.into_hop_outcome(ret)
+}
+
+/// Execute a verified eBPF program in the reference interpreter (including an
+/// `O(1)`-stack trampoline loop for any chained `bpf_tail_call` transfers).
 ///
 /// `ctx` must be at least `BPF_STATIC_CTX_SIZE` (64) bytes long.
 pub fn interpret_ebpf(
@@ -3791,7 +3974,7 @@ pub fn interpret_ebpf(
         0,
     );
     env.flush_lookup_writebacks();
-    ret
+    env.finish_hop_with_trampoline(ret)
 }
 
 // ============================================================================
@@ -4528,8 +4711,10 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
                                 e.mov_rr(true, HW_R9, HW_R12)?;
                                 e.mov_ri64(HW_RAX, fn_addr)?;
                                 e.emit_slice(&[0xff, 0xd0])?;
-                                if insn.imm == BPF_FUNC_TAIL_CALL {
-                                    // If tail call succeeded (`env.tail_active != 0`), return `env.tail_ret` immediately.
+                                if insn.imm == BPF_FUNC_TAIL_CALL
+                                    || (insn.imm == BPF_FUNC_LOOP && prog.has_tail_call)
+                                {
+                                    // If tail call succeeded (`env.tail_active != 0`), unwind immediately.
                                     e.emit_load(BPF_DW, HW_R11, HW_R12, 0)?;
                                     e.test_rr(true, HW_R11, HW_R11)?;
                                     let jz_skip = e.jcc_rel32_placeholder(0x4)?;
@@ -4682,13 +4867,27 @@ impl BpfJitImage {
         self.region.code_len() as u32
     }
 
-    /// Execute the sealed native x86_64 JIT image against `ctx` and `env`.
+    /// Execute a single non-recursive hop of the sealed native x86_64 JIT image.
+    pub fn execute_single_hop(
+        &self,
+        ctx: &[u8; BPF_STATIC_CTX_SIZE],
+        env: &mut BpfExecEnv<'_>,
+    ) -> BpfHopOutcome {
+        type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
+        let entry: JitEntryFn = unsafe { core::mem::transmute(self.region.entry_addr() as usize) };
+        let retval = unsafe { entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ()) };
+        env.flush_lookup_writebacks();
+        env.into_hop_outcome(retval)
+    }
+
+    /// Execute the sealed native x86_64 JIT image against `ctx` and `env`
+    /// (including an `O(1)`-stack trampoline loop for any chained `bpf_tail_call` transfers).
     pub fn execute(&self, ctx: &[u8; BPF_STATIC_CTX_SIZE], env: &mut BpfExecEnv<'_>) -> u64 {
         type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
         let entry: JitEntryFn = unsafe { core::mem::transmute(self.region.entry_addr() as usize) };
         let retval = unsafe { entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ()) };
         env.flush_lookup_writebacks();
-        retval
+        env.finish_hop_with_trampoline(retval)
     }
 }
 
@@ -5683,20 +5882,22 @@ mod tests {
             Some(SyscallError::EACCES)
         );
 
-        // 2. `BPF_MAP_TYPE_PROG_ARRAY` + `bpf_tail_call` (direct jump + 33-hop cap).
+        // 2. `BPF_MAP_TYPE_PROG_ARRAY` + `bpf_tail_call` (O(1) trampoline + 33-hop cap + u32 index truncation).
         struct StaticTailTarget(VerifiedEbpfProgram);
         impl BpfTailCallTarget for StaticTailTarget {
             fn prog_type(&self) -> u32 {
                 1
             }
-            fn execute_tail_call(
+            fn execute_single_hop(
                 &self,
                 ctx: &[u8; BPF_STATIC_CTX_SIZE],
                 parent_env: &BpfExecEnv<'_>,
-                next_tail_cnt: u32,
-            ) -> u64 {
-                let mut child_env = parent_env.child_for_tail_call(&[], 1, next_tail_cnt);
-                interpret_ebpf(&self.0, ctx, &mut child_env)
+                tail_call_cnt: u32,
+                remaining_loop_iters: u64,
+            ) -> BpfHopOutcome {
+                let mut child_env =
+                    parent_env.child_for_tail_call(&[], 1, tail_call_cnt, remaining_loop_iters);
+                interpret_ebpf_single_hop(&self.0, ctx, &mut child_env)
             }
         }
         struct TestProgArray(spin::Mutex<[Option<Arc<dyn BpfTailCallTarget>>; 2]>);
@@ -5770,6 +5971,80 @@ mod tests {
         let mut env_cap =
             BpfExecEnv::new(&maps_tc, 0, 1, 0).with_tail_call_meta(1, BPF_MAX_TAIL_CALLS);
         assert_eq!(interpret_ebpf(&v_caller, &ctx_idx0, &mut env_cap), 999);
+
+        // 2b. Self-tail-calling trampoline loop: verify 33 consecutive hops complete with
+        //     O(1) stack and terminate cleanly at `BPF_MAX_TAIL_CALLS` (plus dirty upper-32 R3 truncation).
+        struct SelfTailTarget {
+            prog: VerifiedEbpfProgram,
+            maps: [Arc<dyn BpfMapRuntime>; 1],
+            hops: core::sync::atomic::AtomicU32,
+        }
+        impl BpfTailCallTarget for SelfTailTarget {
+            fn prog_type(&self) -> u32 {
+                1
+            }
+            fn execute_single_hop(
+                &self,
+                ctx: &[u8; BPF_STATIC_CTX_SIZE],
+                parent_env: &BpfExecEnv<'_>,
+                tail_call_cnt: u32,
+                remaining_loop_iters: u64,
+            ) -> BpfHopOutcome {
+                let _ = self.hops.fetch_update(
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                    |v| v.checked_add(1),
+                );
+                let mut child_env = parent_env.child_for_tail_call(
+                    &self.maps,
+                    1,
+                    tail_call_cnt,
+                    remaining_loop_iters,
+                );
+                interpret_ebpf_single_hop(&self.prog, ctx, &mut child_env)
+            }
+        }
+        let self_tc_raw = [
+            insn(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_MAP_FD, 0, 9), // 0..1: r2 = prog_array
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_LD | BPF_DW | BPF_IMM, 3, 0, 0, 0), // 2..3: r3 = 0xdeadbeef_00000000 (upper 32 bits dirty!)
+            insn(0, 0, 0, 0, 0xdead_beefu32 as i32),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_TAIL_CALL), // 4: tail_call(ctx, prog_array, 0)
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 4242),      // 5: returned after 33rd hop cap
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),                  // 6
+        ];
+        let v_self_tc = verify_ebpf_program(
+            &self_tc_raw,
+            |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_PROG_ARRAY,
+                    key_size: 4,
+                    value_size: 4,
+                    can_read: true,
+                    can_write: true,
+                })
+            },
+            None,
+        )
+        .expect("self tail_call must verify");
+        let self_pa = Arc::new(TestProgArray(spin::Mutex::new([None, None])));
+        let self_target = Arc::new(SelfTailTarget {
+            prog: v_self_tc,
+            maps: [self_pa.clone()],
+            hops: core::sync::atomic::AtomicU32::new(0),
+        });
+        self_pa.0.lock()[0] = Some(self_target.clone());
+        let mut env_self_tc = BpfExecEnv::new(&self_target.maps, 0, 1, 0).with_tail_call_meta(1, 0);
+        assert_eq!(
+            interpret_ebpf(&self_target.prog, &ctx_idx0, &mut env_self_tc),
+            4242
+        );
+        assert_eq!(
+            self_target.hops.load(core::sync::atomic::Ordering::Relaxed),
+            BPF_MAX_TAIL_CALLS
+        );
+        self_pa.0.lock()[0] = None; // break test cycle
 
         // 3. `bpf_ringbuf_reserve` + direct `BPF_ST` + `submit` / `discard` + leak/UAF rejection.
         struct MockRb {
@@ -5957,8 +6232,13 @@ mod tests {
             insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 2, 0, 0), // 14
             insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 15
         ];
-        let v_probe = verify_ebpf_program(&probe_prog, no_maps, None)
-            .expect("probe_read_kernel/user must verify");
+        // Unprivileged / non-tracing policy (`allow_probe_read = false`) MUST reject probe_read_*.
+        assert_eq!(
+            verify_ebpf_program(&probe_prog, no_maps, None).err(),
+            Some(SyscallError::EACCES)
+        );
+        let v_probe = verify_ebpf_program_with_policy(&probe_prog, no_maps, None, true)
+            .expect("probe_read_kernel/user must verify with tracing policy");
         let _ = jit_compile_x86_64(&v_probe).expect("probe_read JIT must compile");
         let mut ctx_p = [0u8; BPF_STATIC_CTX_SIZE];
         ctx_p[0..8].copy_from_slice(&0xffff_8880_0000_1000u64.to_ne_bytes());
@@ -5966,6 +6246,19 @@ mod tests {
         let mut env_p = BpfExecEnv::new(&[], 0, 1, 0)
             .with_probe_readers(Some(mock_kern_read), Some(mock_user_read));
         assert_eq!(interpret_ebpf(&v_probe, &ctx_p, &mut env_p), 0x1234_5682);
+        // Generic `BPF_FUNC_PROBE_READ` must route low user addresses to `probe_read_user_fn`
+        // even when `probe_read_kernel_fn` is also installed (P2-1).
+        let mut probe_dst = [0u8; 4];
+        let rc_user = jit_helper_probe_read(
+            probe_dst.as_mut_ptr() as usize as u64,
+            4,
+            0x0000_7000_0000_0000,
+            0,
+            0,
+            &mut env_p as *mut BpfExecEnv<'_> as *mut (),
+        );
+        assert_eq!(rc_user, 0);
+        assert_eq!(u32::from_ne_bytes(probe_dst), 0x0000_000a);
         // Invalid addresses fault safely (-EFAULT) and zero-fill destination stack slots -> 0.
         let mut env_bad = BpfExecEnv::new(&[], 0, 1, 0);
         assert_eq!(interpret_ebpf(&v_probe, &ctx_p, &mut env_bad), 0);
