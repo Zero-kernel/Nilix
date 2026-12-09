@@ -6913,6 +6913,7 @@ fn sys_munmap_impl(
                                     let prefix_len = unmapped.huge_contig_len;
                                     unmapped.huge_contig_base = 0;
                                     unmapped.huge_contig_len = 0;
+                                    let mut prefix_flushed = false;
                                     for i in 0..prefix_len {
                                         let pf = PhysFrame::containing_address(
                                             x86_64::PhysAddr::new(prefix_base + (i as u64) * 4096),
@@ -6923,10 +6924,13 @@ fn sys_munmap_impl(
                                         } else if unmapped.overflow.try_reserve(1).is_ok() {
                                             unmapped.overflow.push(pf);
                                         } else {
-                                            mm::flush_current_as_range(
-                                                VirtAddr::new(chunk_addr as u64),
-                                                chunk_len,
-                                            );
+                                            if !prefix_flushed {
+                                                mm::flush_current_as_range(
+                                                    VirtAddr::new(chunk_addr as u64),
+                                                    chunk_len,
+                                                );
+                                                prefix_flushed = true;
+                                            }
                                             let pa = pf.start_address().as_u64() as usize;
                                             if PAGE_REF_COUNT.release(pa).should_free_unmapped() {
                                                 frame_alloc.deallocate_frame(pf);
@@ -8372,6 +8376,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                             let prefix_len = huge_contig_len;
                                             huge_contig_base = 0;
                                             huge_contig_len = 0;
+                                            let mut prefix_flushed = false;
                                             for i in 0..prefix_len {
                                                 let pf = PhysFrame::containing_address(
                                                     x86_64::PhysAddr::new(
@@ -8381,10 +8386,13 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                                 if unmapped_frames.try_reserve(1).is_ok() {
                                                     unmapped_frames.push(pf);
                                                 } else {
-                                                    mm::flush_current_as_range(
-                                                        VirtAddr::new(chunk_base as u64),
-                                                        chunk_len,
-                                                    );
+                                                    if !prefix_flushed {
+                                                        mm::flush_current_as_range(
+                                                            VirtAddr::new(chunk_base as u64),
+                                                            chunk_len,
+                                                        );
+                                                        prefix_flushed = true;
+                                                    }
                                                     let phys_addr =
                                                         pf.start_address().as_u64() as usize;
                                                     if PAGE_REF_COUNT
@@ -10969,6 +10977,7 @@ fn unmap_vma_pt_range(
                                     let prefix_len = unmapped.huge_contig_len;
                                     unmapped.huge_contig_base = 0;
                                     unmapped.huge_contig_len = 0;
+                                    let mut prefix_flushed = false;
                                     for i in 0..prefix_len {
                                         let pf = PhysFrame::containing_address(
                                             x86_64::PhysAddr::new(prefix_base + (i as u64) * 4096),
@@ -10979,10 +10988,13 @@ fn unmap_vma_pt_range(
                                         } else if unmapped.overflow.try_reserve(1).is_ok() {
                                             unmapped.overflow.push(pf);
                                         } else {
-                                            mm::flush_current_as_range(
-                                                VirtAddr::new(chunk_base as u64),
-                                                chunk_len,
-                                            );
+                                            if !prefix_flushed {
+                                                mm::flush_current_as_range(
+                                                    VirtAddr::new(chunk_base as u64),
+                                                    chunk_len,
+                                                );
+                                                prefix_flushed = true;
+                                            }
                                             let pa = pf.start_address().as_u64() as usize;
                                             if PAGE_REF_COUNT.release(pa).should_free_unmapped() {
                                                 frame_alloc.deallocate_frame(pf);

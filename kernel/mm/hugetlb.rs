@@ -501,7 +501,8 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
     }
 
     /// Release `count` previously reserved (unclaimed) 2 MiB hugepages and physically
-    /// free any surplus frames back to buddy strictly OUTSIDE `self.state.lock()`.
+    /// free both surplus frames and any newly unpinned static frames sitting above
+    /// `target_nr` back to buddy strictly OUTSIDE `self.state.lock()`.
     pub fn release(&self, mut remaining: usize) {
         while remaining > 0 {
             let mut to_free = [0u64; 32];
@@ -529,13 +530,33 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                     }
                 }
                 let rem_surplus_after = st.surplus.saturating_sub(st.hugetlbfs_frames.len());
-                if rem_surplus_after > 0 && free_count < rem {
+                let released_now = if rem_surplus_after > 0 && free_count < rem {
                     st.reserved -= free_count;
                     free_count
                 } else {
                     st.reserved -= rem;
                     rem
+                };
+
+                // Also trim newly unpinned static frames sitting above `target_nr`
+                // atomically in this lock hold so a deferred shrink completes
+                // immediately on reservation release without waiting for another resize.
+                let persistent = st.persistent_total();
+                let persistent_in_use = st.in_use().saturating_sub(st.surplus);
+                let effective_target = st.target_nr.max(persistent_in_use);
+                let pinned = st.pinned_in_free();
+                let excess_static = persistent
+                    .saturating_sub(effective_target)
+                    .min(st.free_frames.len().saturating_sub(pinned))
+                    .min(to_free.len().saturating_sub(free_count));
+                for slot in to_free.iter_mut().skip(free_count).take(excess_static) {
+                    if let Some(phys) = st.free_frames.pop() {
+                        *slot = phys;
+                        st.total = st.total.saturating_sub(1);
+                        free_count += 1;
+                    }
                 }
+                released_now
             });
             for &phys in to_free.iter().take(free_count) {
                 unsafe {
@@ -546,6 +567,37 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 break;
             }
             remaining -= released;
+        }
+        // Drain any remaining newly unpinned static frames above `target_nr` in
+        // bounded batches outside `self.state.lock()`.
+        loop {
+            let mut to_free = [0u64; 32];
+            let mut free_count = 0usize;
+            self.with_state(|st| {
+                let persistent = st.persistent_total();
+                let persistent_in_use = st.in_use().saturating_sub(st.surplus);
+                let effective_target = st.target_nr.max(persistent_in_use);
+                let pinned = st.pinned_in_free();
+                let excess_static = persistent
+                    .saturating_sub(effective_target)
+                    .min(st.free_frames.len().saturating_sub(pinned))
+                    .min(to_free.len());
+                for slot in to_free.iter_mut().take(excess_static) {
+                    if let Some(phys) = st.free_frames.pop() {
+                        *slot = phys;
+                        st.total = st.total.saturating_sub(1);
+                        free_count += 1;
+                    }
+                }
+            });
+            if free_count == 0 {
+                break;
+            }
+            for &phys in to_free.iter().take(free_count) {
+                unsafe {
+                    self.backend.free_2m(phys);
+                }
+            }
         }
     }
 
@@ -1350,9 +1402,11 @@ mod tests {
         // Shrink target to 0 -> frees only the 2 unreserved frames, keeping 2 reserved.
         assert_eq!(pool.set_nr_hugepages(0), Ok(2));
         assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 2);
-        // Release remaining 2 and shrink to 0 -> zero frames leaked.
+        // Release remaining 2 -> immediately trims the newly unpinned excess
+        // static pages above target_nr=0 back to buddy without another resize.
         pool.release(2);
-        assert_eq!(pool.set_nr_hugepages(0), Ok(0));
+        assert_eq!(pool.stats().total, 0);
+        assert_eq!(pool.stats().free, 0);
         assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 0);
     }
 

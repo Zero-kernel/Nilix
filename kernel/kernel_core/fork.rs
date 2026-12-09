@@ -4269,11 +4269,9 @@ pub fn handle_elf_demand_page_fault(
         core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
     }
 
-    let mut populated_from_file = false;
     if let Some((dst_off, file_off, copy_len)) =
         crate::elf_loader::compute_elf_page_slice(seg_vaddr, file_offset, filesz, page_base)
     {
-        populated_from_file = true;
         // SAFETY: `compute_elf_page_slice` guarantees `dst_off + copy_len <= 4096`,
         // and `frame` is freshly allocated and exclusively owned by this thread.
         let dst_slice = unsafe {
@@ -4390,7 +4388,8 @@ pub fn handle_elf_demand_page_fault(
                 }
                 let rmap_flags = match demand_source {
                     DemandSource::SharedFile { .. } => mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                    DemandSource::Elf if populated_from_file => mm::RMAP_FLAG_FILE,
+                    // Demand-loaded ELF frames are private buddy copies (matching the
+                    // eager loader's private copy classification), not shared file pages.
                     DemandSource::Elf => mm::RMAP_FLAG_ANON,
                 };
                 let map_res = unsafe {
