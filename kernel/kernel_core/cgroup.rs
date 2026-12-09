@@ -6974,6 +6974,10 @@ pub fn memory_protection_state(cgroup_id: CgroupId) -> MemoryProtection {
     let Some(origin) = try_lookup_cgroup(cgroup_id) else {
         return MemoryProtection::None;
     };
+    memory_protection_for_origin(origin)
+}
+
+fn memory_protection_for_origin(origin: CgroupArc) -> MemoryProtection {
     let origin_cur = origin.stats.memory_current.load(Ordering::Acquire);
     let mut eff_min = u64::MAX;
     let mut eff_low = u64::MAX;
@@ -7040,6 +7044,10 @@ pub fn on_oom_kill_event(cgroup_id: CgroupId, victim_pid: usize, exit_code: i32)
     let Some(origin) = try_lookup_cgroup(cgroup_id) else {
         return;
     };
+    on_oom_kill_event_for_origin(origin, victim_pid, exit_code);
+}
+
+fn on_oom_kill_event_for_origin(origin: CgroupArc, victim_pid: usize, exit_code: i32) {
     record_psi_stall_hierarchical(&origin, PsiResource::Memory, 2_000_000, 2_000_000);
 
     let mut oom_group_root: Option<CgroupArc> = None;
@@ -9648,10 +9656,8 @@ mod cgroup_limit_tests {
         assert_usage(0);
 
         // The deferred delta must land exactly once at both hierarchy levels.
-        assert_eq!(
-            charge_with_retry(child.id(), delta, now),
-            CpuQuotaStatus::Allowed
-        );
+        let status = charge_with_retry(child.id(), delta, now);
+        assert_eq!(status, CpuQuotaStatus::Allowed);
         assert_usage(delta);
 
         delete_cgroup(child.id()).expect("delete quota child");
@@ -9696,10 +9702,8 @@ mod cgroup_limit_tests {
         parent.set_frozen(false).expect("thaw parent");
         assert!(poll_throttle_replenishment(now));
         assert_eq!(throttle_with_retry(child.id(), now, None), None);
-        assert_eq!(
-            charge_with_retry(child.id(), 1_000_000, now),
-            CpuQuotaStatus::Unlimited
-        );
+        let status = charge_with_retry(child.id(), 1_000_000, now);
+        assert_eq!(status, CpuQuotaStatus::Unlimited);
         assert!(!poll_throttle_replenishment(50_000_000));
 
         delete_cgroup(child.id()).expect("delete freeze child");
@@ -9993,7 +9997,10 @@ mod cgroup_limit_tests {
 
         try_charge_memory(child.id(), 4096).expect("charge 4096");
         // Child has memory.min=0 while parent has 4096 -> hierarchical emin = 0 (unprotected)!
-        assert_eq!(memory_protection_state(child.id()), MemoryProtection::None);
+        assert_eq!(
+            memory_protection_for_origin(child.clone()),
+            MemoryProtection::None
+        );
         // Once child also sets memory.min=4096 (<= parent's 4096), both are within min -> MinProtected.
         child
             .set_limit(CgroupLimits {
@@ -10003,7 +10010,7 @@ mod cgroup_limit_tests {
             })
             .expect("set child memory min/low");
         assert_eq!(
-            memory_protection_state(child.id()),
+            memory_protection_for_origin(child.clone()),
             MemoryProtection::MinProtected
         );
         // Delegated boundary check must block raising memory.min/low above parent's protection,
@@ -10053,7 +10060,7 @@ mod cgroup_limit_tests {
         );
 
         // OOM kill event records memory_events_oom_kill hierarchically.
-        on_oom_kill_event(child.id(), 999_999, 137);
+        on_oom_kill_event_for_origin(child.clone(), 999_999, 137);
         assert!(child.get_stats().memory_events_oom_kill >= 1);
         assert!(parent.get_stats().memory_events_oom_kill >= 1);
 
