@@ -2140,3 +2140,399 @@ fn waitqueue_timer_tick() {
     let now = kernel_core::get_ticks();
     process_waitqueue_timeouts(now);
 }
+
+// =============================================================================
+// Writer-Fair Sleeping Read-Write Semaphore (`KRwSem`)
+// =============================================================================
+
+/// Bit layout of `KRwSem::state`:
+/// - `[0..32]`  : active reader count (max `RWSEM_MAX_READERS`)
+/// - `[32]`     : `RWSEM_WRITER_ACTIVE` (1 = exclusive writer holds lock)
+/// - `[33..63]` : `RWSEM_WRITER_WAITERS` count (blocks new readers to avoid writer starvation)
+const RWSEM_READER_MASK: u64 = 0xFFFF_FFFF;
+const RWSEM_MAX_READERS: u64 = 0x3FFF_FFFF;
+const RWSEM_WRITER_ACTIVE: u64 = 1u64 << 32;
+const RWSEM_WRITER_WAITERS_SHIFT: u32 = 33;
+const RWSEM_WRITER_WAITERS_UNIT: u64 = 1u64 << RWSEM_WRITER_WAITERS_SHIFT;
+const RWSEM_MAX_WRITER_WAITERS: u64 = 0x3FFF_FFFF;
+
+/// Writer-fair sleeping read-write semaphore (mirrors Linux `struct rw_semaphore`).
+///
+/// - Multiple concurrent readers may hold the lock simultaneously when no writer
+///   is active or waiting.
+/// - Queued writers block new readers from jumping ahead (preventing writer starvation).
+/// - Uses the lost-wakeup-free `prepare_to_wait` / re-check / `cancel_wait` /
+///   `finish_wait` protocol and a RAII [`WriterWaiterGuard`] so aborting/interrupted
+///   writers never strand blocked readers.
+pub struct KRwSem {
+    state: AtomicU64,
+    read_waitq: WaitQueue,
+    write_waitq: WaitQueue,
+    writer_owner: Mutex<Option<ProcessId>>,
+}
+
+/// RAII guard maintaining the `RWSEM_WRITER_WAITERS` counter while a writer is
+/// queued in `write_lock()`. If the last waiting writer exits while no writer
+/// holds the lock (e.g. interrupted by signal or resource exhaustion), Drop
+/// wakes blocked readers so they cannot remain stranded.
+struct WriterWaiterGuard<'a> {
+    sem: &'a KRwSem,
+}
+
+impl<'a> WriterWaiterGuard<'a> {
+    fn enter(sem: &'a KRwSem) -> Result<Self, WaitOutcome> {
+        loop {
+            let cur = sem.state.load(Ordering::Acquire);
+            let waiters = cur >> RWSEM_WRITER_WAITERS_SHIFT;
+            if waiters >= RWSEM_MAX_WRITER_WAITERS {
+                return Err(WaitOutcome::ResourceExhausted);
+            }
+            if sem
+                .state
+                .compare_exchange_weak(
+                    cur,
+                    cur + RWSEM_WRITER_WAITERS_UNIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(Self { sem });
+            }
+        }
+    }
+}
+
+impl Drop for WriterWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self
+            .sem
+            .state
+            .fetch_sub(RWSEM_WRITER_WAITERS_UNIT, Ordering::AcqRel);
+        let prev_waiters = prev >> RWSEM_WRITER_WAITERS_SHIFT;
+        debug_assert!(prev_waiters > 0, "KRwSem writer waiter count underflow");
+        if prev_waiters == 1 && (prev & RWSEM_WRITER_ACTIVE) == 0 {
+            // Last queued writer departed without acquiring (e.g. EINTR/OOM);
+            // release any readers that yielded to writer preference.
+            self.sem.read_waitq.wake_all();
+        }
+    }
+}
+
+/// RAII shared read guard for [`KRwSem`].
+pub struct KRwSemReadGuard<'a> {
+    sem: &'a KRwSem,
+}
+
+impl Drop for KRwSemReadGuard<'_> {
+    fn drop(&mut self) {
+        self.sem.read_unlock();
+    }
+}
+
+/// RAII exclusive write guard for [`KRwSem`].
+///
+/// Intentionally `!Send` (`PhantomData<*const ()>`) so safe code cannot transfer
+/// ownership to another task where `write_unlock`/`downgrade_write` would panic
+/// on the `writer_owner` check.
+pub struct KRwSemWriteGuard<'a> {
+    sem: &'a KRwSem,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl<'a> KRwSemWriteGuard<'a> {
+    /// Atomically downgrade this exclusive write lock to a shared read lock.
+    pub fn downgrade(self) -> KRwSemReadGuard<'a> {
+        let sem = self.sem;
+        core::mem::forget(self);
+        sem.downgrade_write();
+        KRwSemReadGuard { sem }
+    }
+}
+
+impl Drop for KRwSemWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.sem.write_unlock();
+    }
+}
+
+impl KRwSem {
+    /// Create a new unlocked sleeping read-write semaphore.
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            read_waitq: WaitQueue::new(HeapClass::Scheduler),
+            write_waitq: WaitQueue::new(HeapClass::Scheduler),
+            writer_owner: Mutex::new(None),
+        }
+    }
+
+    /// Non-blocking shared read acquisition.
+    ///
+    /// Fails if a writer is active, a writer is waiting (writer-fairness), or
+    /// the active reader count is at [`RWSEM_MAX_READERS`].
+    pub fn try_read(&self) -> bool {
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur & RWSEM_WRITER_ACTIVE) != 0 || (cur >> RWSEM_WRITER_WAITERS_SHIFT) != 0 {
+                return false;
+            }
+            let readers = cur & RWSEM_READER_MASK;
+            if readers >= RWSEM_MAX_READERS {
+                return false;
+            }
+            if self
+                .state
+                .compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Blocking shared read acquisition.
+    pub fn read_lock(&self) -> Result<(), WaitOutcome> {
+        loop {
+            if self.try_read() {
+                return Ok(());
+            }
+
+            self.read_waitq.prepare_to_wait()?;
+
+            if self.try_read() {
+                self.read_waitq.cancel_wait();
+                return Ok(());
+            }
+
+            self.read_waitq.finish_wait();
+        }
+    }
+
+    /// Acquire a shared read lock returning an RAII guard.
+    pub fn read(&self) -> Result<KRwSemReadGuard<'_>, WaitOutcome> {
+        self.read_lock()?;
+        Ok(KRwSemReadGuard { sem: self })
+    }
+
+    /// Release a shared read lock.
+    pub fn read_unlock(&self) {
+        let prev = self.state.fetch_sub(1, Ordering::Release);
+        let prev_readers = prev & RWSEM_READER_MASK;
+        assert!(
+            prev_readers > 0,
+            "KRwSem::read_unlock() without active reader"
+        );
+        if prev_readers == 1 && (prev >> RWSEM_WRITER_WAITERS_SHIFT) > 0 {
+            self.write_waitq.wake_one();
+        }
+    }
+
+    /// Non-blocking exclusive write acquisition.
+    pub fn try_write(&self) -> bool {
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur & (RWSEM_WRITER_ACTIVE | RWSEM_READER_MASK)) != 0 {
+                return false;
+            }
+            if self
+                .state
+                .compare_exchange_weak(
+                    cur,
+                    cur | RWSEM_WRITER_ACTIVE,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                if let Some(pid) = process::current_pid() {
+                    *self.writer_owner.lock() = Some(pid);
+                }
+                return true;
+            }
+        }
+    }
+
+    /// Blocking exclusive write acquisition with writer-fairness preference.
+    pub fn write_lock(&self) -> Result<(), WaitOutcome> {
+        if self.try_write() {
+            return Ok(());
+        }
+
+        let _waiter_guard = WriterWaiterGuard::enter(self)?;
+        loop {
+            if self.try_write() {
+                return Ok(());
+            }
+
+            self.write_waitq.prepare_to_wait()?;
+
+            if self.try_write() {
+                self.write_waitq.cancel_wait();
+                return Ok(());
+            }
+
+            self.write_waitq.finish_wait();
+        }
+    }
+
+    /// Acquire an exclusive write lock returning an RAII guard.
+    pub fn write(&self) -> Result<KRwSemWriteGuard<'_>, WaitOutcome> {
+        self.write_lock()?;
+        Ok(KRwSemWriteGuard {
+            sem: self,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// Release an exclusive write lock.
+    ///
+    /// Ownership is enforced in release builds (mirroring `KMutex::unlock`).
+    pub fn write_unlock(&self) {
+        let mut owner = self.writer_owner.lock();
+        if owner.is_some() && *owner != process::current_pid() {
+            panic!("KRwSem::write_unlock() called by non-owner");
+        }
+        *owner = None;
+        drop(owner);
+
+        let prev = self
+            .state
+            .fetch_and(!RWSEM_WRITER_ACTIVE, Ordering::Release);
+        assert!(
+            (prev & RWSEM_WRITER_ACTIVE) != 0,
+            "KRwSem::write_unlock() without active writer"
+        );
+        if (prev >> RWSEM_WRITER_WAITERS_SHIFT) > 0 {
+            self.write_waitq.wake_one();
+        } else {
+            self.read_waitq.wake_all();
+        }
+    }
+
+    /// Atomically downgrade an active exclusive write lock to a shared read lock.
+    pub fn downgrade_write(&self) {
+        let mut owner = self.writer_owner.lock();
+        if owner.is_some() && *owner != process::current_pid() {
+            panic!("KRwSem::downgrade_write() called by non-owner");
+        }
+        *owner = None;
+        drop(owner);
+
+        let prev = loop {
+            let cur = self.state.load(Ordering::Acquire);
+            assert!(
+                (cur & RWSEM_WRITER_ACTIVE) != 0,
+                "KRwSem::downgrade_write() without active writer"
+            );
+            assert_eq!(
+                cur & RWSEM_READER_MASK,
+                0,
+                "KRwSem::downgrade_write() observed active readers"
+            );
+            let next = (cur & !RWSEM_WRITER_ACTIVE) + 1;
+            if self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                break cur;
+            }
+        };
+
+        if (prev >> RWSEM_WRITER_WAITERS_SHIFT) == 0 {
+            self.read_waitq.wake_all();
+        }
+    }
+
+    /// Number of currently active readers.
+    #[inline]
+    pub fn reader_count(&self) -> u32 {
+        (self.state.load(Ordering::Relaxed) & RWSEM_READER_MASK) as u32
+    }
+
+    /// True if an exclusive writer currently holds the lock.
+    #[inline]
+    pub fn is_write_locked(&self) -> bool {
+        (self.state.load(Ordering::Relaxed) & RWSEM_WRITER_ACTIVE) != 0
+    }
+
+    /// Number of writers currently waiting for exclusive access.
+    #[inline]
+    pub fn waiting_writers(&self) -> u32 {
+        (self.state.load(Ordering::Relaxed) >> RWSEM_WRITER_WAITERS_SHIFT) as u32
+    }
+}
+
+impl Default for KRwSem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod rwsem_tests {
+    use super::*;
+
+    #[test]
+    fn rwsem_multiple_readers_exclude_writer() {
+        let sem = KRwSem::new();
+        assert!(sem.try_read());
+        assert!(sem.try_read());
+        assert_eq!(sem.reader_count(), 2);
+        assert!(!sem.is_write_locked());
+        assert!(!sem.try_write());
+
+        sem.read_unlock();
+        assert_eq!(sem.reader_count(), 1);
+        assert!(!sem.try_write());
+
+        sem.read_unlock();
+        assert_eq!(sem.reader_count(), 0);
+        assert!(sem.try_write());
+        assert!(sem.is_write_locked());
+        assert!(!sem.try_read());
+        assert!(!sem.try_write());
+
+        sem.write_unlock();
+        assert!(!sem.is_write_locked());
+    }
+
+    #[test]
+    fn rwsem_writer_preference_and_waiter_guard_drop() {
+        let sem = KRwSem::new();
+        assert!(sem.try_read());
+        {
+            let _wg = WriterWaiterGuard::enter(&sem).expect("enter waiter guard");
+            assert_eq!(sem.waiting_writers(), 1);
+            // New readers must yield while a writer is waiting.
+            assert!(!sem.try_read());
+        }
+        // Guard drop restored waiting_writers to 0 so readers can acquire again.
+        assert_eq!(sem.waiting_writers(), 0);
+        assert!(sem.try_read());
+        assert_eq!(sem.reader_count(), 2);
+        sem.read_unlock();
+        sem.read_unlock();
+    }
+
+    #[test]
+    fn rwsem_downgrade_write_to_read_and_guards() {
+        let sem = KRwSem::new();
+        let wguard = sem.write().expect("acquire write");
+        assert!(sem.is_write_locked());
+        assert_eq!(sem.reader_count(), 0);
+
+        let rguard = wguard.downgrade();
+        assert!(!sem.is_write_locked());
+        assert_eq!(sem.reader_count(), 1);
+        // Another reader may now enter concurrently.
+        assert!(sem.try_read());
+        assert_eq!(sem.reader_count(), 2);
+        sem.read_unlock();
+        drop(rguard);
+        assert_eq!(sem.reader_count(), 0);
+        assert!(sem.try_write());
+        sem.write_unlock();
+    }
+}

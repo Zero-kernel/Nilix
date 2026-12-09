@@ -489,6 +489,14 @@ pub fn register_cpu_kick(kick: fn(usize)) {
     KICK_CPU.call_once(|| kick);
 }
 
+/// Send a reschedule IPI to a specific target CPU if the scheduler kick hook is registered.
+#[inline]
+pub(crate) fn kick_target_cpu(cpu: usize) {
+    if let Some(kick) = KICK_CPU.get().copied() {
+        kick(cpu);
+    }
+}
+
 /// Register the scheduler's wake-affine placement hook.
 pub fn register_wake_affine_hook(hook: fn(usize, u64)) {
     WAKE_AFFINE_HOOK.call_once(|| hook);

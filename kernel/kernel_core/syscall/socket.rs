@@ -313,6 +313,7 @@ impl KernelSocketWaitHooks {
         queue: &net::WaitQueue,
         expected_epoch: Option<u64>,
         timeout_ns: Option<u64>,
+        interruptible: bool,
     ) -> net::WaitOutcome {
         if let Some(epoch) = expected_epoch {
             if queue.wake_epoch() != epoch {
@@ -416,7 +417,7 @@ impl KernelSocketWaitHooks {
                     // with Interrupted (mapped to EINTR at the recv/accept callers); remove our
                     // waiter (exact gen) below, after dropping the proc lock (waiters is the outer
                     // lock). Born-clean marker means no socket_timeout_marker cleanup is owed.
-                    if crate::signal::should_abort_pending_block(&proc) {
+                    if interruptible && crate::signal::should_abort_pending_block(&proc) {
                         drop(proc);
                         waiters.remove_waiter(queue_addr, pid, Some(my_gen));
                         return (my_gen, Some(net::WaitOutcome::Interrupted), false);
@@ -426,11 +427,15 @@ impl KernelSocketWaitHooks {
                 (my_gen, None, false)
             });
 
-        // R2: registry full — YIELD the CPU (release SOCKET_WAITERS first,
-        // which happened when the closure returned) so the tasks that would free a
-        // slot can run, THEN return the spurious Woken. Matches the stdin RegistryFull
-        // path; prevents a non-yielding busy-retry on a full registry.
+        // R2: registry full — for uninterruptible kernel waits, enter a real
+        // per-PCB scheduler-timed sleep (zero global slots) so even a
+        // SCHED_FIFO caller with a pending signal yields its CPU to lower-
+        // priority targets instead of spinning runnable. For interruptible
+        // socket waits, yield and return a spurious Woken (preserving R2).
         if registry_full {
+            if !interruptible {
+                return sleep_current_uninterruptible_step(pid, queue, expected_epoch, deadline);
+            }
             crate::force_reschedule();
             return net::WaitOutcome::Woken;
         }
@@ -456,41 +461,111 @@ impl KernelSocketWaitHooks {
         // ended the wait, so we can report Interrupted (EINTR) or consult ptrace below.
         let mut aborted_by_kill = false;
         let mut aborted_by_signal = false;
+        let mut reblock_registry_full = false;
         loop {
             let snapshot = crate::wait_kick::snapshot();
+            let mut reblocked = false;
             let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
-                // A pending kill must interrupt the blocking
-                // accept/recv FIRST. A kill flips Blocked->Ready, so the
-                // `state != Blocked` check below would otherwise return a spurious
-                // "Woken" and the caller (sys_accept / recv) would re-park forever.
-                // Dequeue our exact (pid, generation), mark Ready, flag aborted.
-                if wait_should_abort(pid) {
-                    SOCKET_WAITERS
-                        .lock()
-                        .remove_waiter(queue_addr, pid, Some(my_gen));
-                    if let Some(proc_arc) = get_process(pid) {
-                        proc_arc.lock().enter_ready_at(crate::get_ticks());
+                if interruptible {
+                    // A pending kill must interrupt the blocking
+                    // accept/recv FIRST. A kill flips Blocked->Ready, so the
+                    // `state != Blocked` check below would otherwise return a spurious
+                    // "Woken" and the caller (sys_accept / recv) would re-park forever.
+                    // Dequeue our exact (pid, generation), mark Ready, flag aborted.
+                    if wait_should_abort(pid) {
+                        SOCKET_WAITERS
+                            .lock()
+                            .remove_waiter(queue_addr, pid, Some(my_gen));
+                        if let Some(proc_arc) = get_process(pid) {
+                            proc_arc.lock().enter_ready_at(crate::get_ticks());
+                        }
+                        aborted_by_kill = true;
+                        return false;
                     }
-                    aborted_by_kill = true;
-                    return false;
-                }
-                // sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
-                // evaluated BEFORE the `state != Blocked` check below so the recv/accept
-                // caller does not re-park with its exact (pid, gen) waiter dequeued.
-                if crate::signal::has_deliverable_signal(pid) {
-                    SOCKET_WAITERS
-                        .lock()
-                        .remove_waiter(queue_addr, pid, Some(my_gen));
-                    if let Some(proc_arc) = get_process(pid) {
-                        proc_arc.lock().enter_ready_at(crate::get_ticks());
+                    // sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
+                    // evaluated BEFORE the `state != Blocked` check below so the recv/accept
+                    // caller does not re-park with its exact (pid, gen) waiter dequeued.
+                    if crate::signal::has_deliverable_signal(pid) {
+                        SOCKET_WAITERS
+                            .lock()
+                            .remove_waiter(queue_addr, pid, Some(my_gen));
+                        if let Some(proc_arc) = get_process(pid) {
+                            proc_arc.lock().enter_ready_at(crate::get_ticks());
+                        }
+                        aborted_by_signal = true;
+                        return false;
                     }
-                    aborted_by_signal = true;
-                    return false;
                 }
                 if let Some(proc_arc) = get_process(pid) {
                     let proc = proc_arc.lock();
                     if proc.state != ProcessState::Blocked {
-                        return false; // Woken up
+                        if interruptible {
+                            return false; // Woken up
+                        }
+                        let timed_out_now = deadline.is_some_and(|dl| crate::get_ticks() >= dl);
+                        let genuine_wake = queue.is_closed()
+                            || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
+                            || timed_out_now
+                            || proc
+                                .socket_timeout_marker
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                != 0
+                            || matches!(
+                                proc.state,
+                                ProcessState::Zombie | ProcessState::Terminated
+                            );
+                        drop(proc);
+                        if genuine_wake {
+                            let removed =
+                                SOCKET_WAITERS
+                                    .lock()
+                                    .remove_waiter(queue_addr, pid, Some(my_gen));
+                            if timed_out_now
+                                && removed
+                                && !queue.is_closed()
+                                && !expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
+                            {
+                                proc_arc.lock().socket_timeout_marker.store(
+                                    crate::process::pack_timeout_marker(my_gen),
+                                    core::sync::atomic::Ordering::Release,
+                                );
+                            }
+                            return false;
+                        }
+                        // Uninterruptible wait spuriously woken (e.g. signal flipped
+                        // Blocked -> Ready): re-arm waiter and re-enter Blocked so a
+                        // higher-priority caller yields the CPU until notification or timeout.
+                        let mut waiters = SOCKET_WAITERS.lock();
+                        if !waiters.add_or_refresh_waiter(queue_addr, pid, my_gen, deadline) {
+                            reblock_registry_full = true;
+                            return false;
+                        }
+                        if queue.is_closed()
+                            || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
+                            || deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                        {
+                            waiters.remove_waiter(queue_addr, pid, Some(my_gen));
+                            return false;
+                        }
+                        if let Some(proc_arc2) = get_process(pid) {
+                            let mut proc2 = proc_arc2.lock();
+                            if proc2
+                                .socket_timeout_marker
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                != 0
+                                || matches!(
+                                    proc2.state,
+                                    ProcessState::Zombie | ProcessState::Terminated
+                                )
+                            {
+                                drop(proc2);
+                                waiters.remove_waiter(queue_addr, pid, Some(my_gen));
+                                return false;
+                            }
+                            proc2.enter_blocked_at(crate::get_ticks());
+                        }
+                        reblocked = true;
+                        return true;
                     }
                 } else {
                     return false; // Process gone
@@ -549,9 +624,19 @@ impl KernelSocketWaitHooks {
                 break;
             }
 
+            if reblocked {
+                crate::force_reschedule();
+                continue;
+            }
+
             // Adaptive pre-halt poll + Dekker-ordered halt with cross-CPU IPI
             // wakeup (avoids 1 ms timer-tick stalls on cross-CPU socket wakes).
             crate::wait_kick::halt_blocked_wait(snapshot);
+        }
+
+        if reblock_registry_full {
+            crate::process::consume_socket_timeout(pid, my_gen);
+            return sleep_current_uninterruptible_step(pid, queue, expected_epoch, deadline);
         }
 
         // A pending-kill abort takes precedence over a coincident
@@ -582,7 +667,7 @@ impl KernelSocketWaitHooks {
             return net::WaitOutcome::TimedOut;
         }
 
-        if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+        if interruptible && super::ptrace::has_pending_ptrace_wait_stop(pid) {
             // Dequeue our exact `(queue_addr, pid, my_gen)` waiter BEFORE
             // parking for ptrace or returning so an abandoned wait never leaves
             // a stale slot on the socket wait queue.
@@ -605,7 +690,7 @@ impl KernelSocketWaitHooks {
 
 impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn wait(&self, queue: &net::WaitQueue, timeout_ns: Option<u64>) -> net::WaitOutcome {
-        self.wait_impl(queue, None, timeout_ns)
+        self.wait_impl(queue, None, timeout_ns, true)
     }
 
     fn wait_since(
@@ -614,7 +699,7 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
         expected_epoch: u64,
         timeout_ns: Option<u64>,
     ) -> net::WaitOutcome {
-        self.wait_impl(queue, Some(expected_epoch), timeout_ns)
+        self.wait_impl(queue, Some(expected_epoch), timeout_ns, true)
     }
 
     fn wake_one(&self, queue: &net::WaitQueue) {
@@ -659,11 +744,136 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
 /// Static instance of KernelSocketWaitHooks for registration.
 pub(super) static KERNEL_SOCKET_WAIT_HOOKS: KernelSocketWaitHooks = KernelSocketWaitHooks;
 
+/// Per-PCB uninterruptible scheduler-timed sleep fallback used when all 96
+/// `SOCKET_WAITERS` slots are occupied during an uninterruptible kernel wait.
+///
+/// Consumes zero global table slots and marks `Process::sleep_uninterruptible`
+/// so the scheduler treats the caller as sleeping (even for `SCHED_FIFO` with
+/// pending signals) until `queue` is notified/closed or the bounded tick expires.
+fn sleep_current_uninterruptible_step(
+    pid: ProcessId,
+    queue: &net::WaitQueue,
+    expected_epoch: Option<u64>,
+    deadline: Option<u64>,
+) -> net::WaitOutcome {
+    struct UninterruptibleSleepGuard {
+        pid: ProcessId,
+    }
+    impl UninterruptibleSleepGuard {
+        fn arm(&self, wake_tick: u64) {
+            let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                proc.sleep_uninterruptible
+                    .store(true, core::sync::atomic::Ordering::Release);
+                proc.sleep_until_tick
+                    .store(wake_tick, core::sync::atomic::Ordering::Release);
+            });
+            crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
+        }
+
+        fn disarm(&self) {
+            let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                proc.sleep_until_tick
+                    .store(0, core::sync::atomic::Ordering::Release);
+                proc.sleep_uninterruptible
+                    .store(false, core::sync::atomic::Ordering::Release);
+            });
+        }
+    }
+    impl Drop for UninterruptibleSleepGuard {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
+    let now = crate::get_ticks();
+    let wake_tick = match deadline {
+        Some(dl) if dl <= now => return net::WaitOutcome::TimedOut,
+        Some(dl) => dl.min(now.saturating_add(2)).max(now.saturating_add(1)),
+        None => now.saturating_add(2),
+    };
+    let guard = UninterruptibleSleepGuard { pid };
+    while crate::get_ticks() < wake_tick {
+        if queue.is_closed() {
+            drop(guard);
+            return net::WaitOutcome::Closed;
+        }
+        if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
+            drop(guard);
+            return net::WaitOutcome::Woken;
+        }
+        guard.arm(wake_tick);
+        crate::force_reschedule();
+        if queue.is_closed() {
+            drop(guard);
+            return net::WaitOutcome::Closed;
+        }
+        if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
+            drop(guard);
+            return net::WaitOutcome::Woken;
+        }
+        if crate::get_ticks() >= wake_tick {
+            break;
+        }
+        let snapshot = crate::wait_kick::snapshot();
+        if crate::get_ticks() < wake_tick
+            && !queue.is_closed()
+            && expected_epoch.is_none_or(|e| queue.wake_epoch() == e)
+        {
+            crate::wait_kick::halt_blocked_wait(snapshot);
+        }
+    }
+    drop(guard);
+    if queue.is_closed() {
+        net::WaitOutcome::Closed
+    } else if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
+        net::WaitOutcome::Woken
+    } else if deadline.is_some_and(|dl| crate::get_ticks() >= dl) {
+        net::WaitOutcome::TimedOut
+    } else {
+        net::WaitOutcome::Woken
+    }
+}
+
 /// Register socket wait hooks with the net crate.
 ///
 /// Called during kernel initialization after process module is ready.
 pub fn register_socket_hooks() {
     net::register_socket_wait_hooks(&KERNEL_SOCKET_WAIT_HOOKS);
+}
+
+/// Perform an epoch-aware uninterruptible wait on a [`net::WaitQueue`].
+///
+/// Unlike `net::WaitQueue::wait_since` (which aborts with `Interrupted` for
+/// userspace socket syscalls when a deliverable handler signal is pending),
+/// this helper transitions the caller into `ProcessState::Blocked` until
+/// `queue` is notified or `timeout_ns` expires even while a signal is pending.
+/// This prevents a `SCHED_FIFO` caller (e.g. `kthread_stop`, `Workqueue::flush`,
+/// `Workqueue::cancel_work_sync`) with a pending handler signal from remaining
+/// runnable and starving a lower-priority target thread on the same CPU.
+pub(crate) fn wait_queue_uninterruptible_since(
+    queue: &net::WaitQueue,
+    expected_epoch: u64,
+    timeout_ns: Option<u64>,
+) -> net::WaitOutcome {
+    if queue.is_closed() {
+        return net::WaitOutcome::Closed;
+    }
+    if timeout_ns == Some(0) {
+        return net::WaitOutcome::TimedOut;
+    }
+    if queue.wake_epoch() != expected_epoch {
+        return net::WaitOutcome::Woken;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        KERNEL_SOCKET_WAIT_HOOKS.wait_impl(queue, Some(expected_epoch), timeout_ns, false)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        queue.wait_since(expected_epoch, timeout_ns)
+    }
 }
 
 /// Kernel implementation of the per-cgroup ephemeral-port budget hooks.

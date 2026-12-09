@@ -436,6 +436,8 @@ pub enum SchedulerAddError {
 pub type SchedulerReserveCallback = fn(ProcessArc) -> Result<SchedulerAddToken, SchedulerAddError>;
 pub type SchedulerCommitCallback = fn(SchedulerAddToken);
 pub type SchedulerCancelCallback = fn(SchedulerAddToken);
+pub type SchedulerTryCommitCallback =
+    fn(SchedulerAddToken, Option<usize>) -> Result<usize, SchedulerAddError>;
 
 #[derive(Clone, Copy)]
 struct SchedulerAdmissionCallbacks {
@@ -457,6 +459,12 @@ pub struct SchedulerAddPermit {
 }
 
 impl SchedulerAddPermit {
+    /// Logical CPU ID whose ready queue holds this reserved slot.
+    #[inline]
+    pub(crate) fn reserved_cpu(&self) -> Option<usize> {
+        self.token.as_ref().map(|t| t.cpu_id)
+    }
+
     #[inline]
     pub fn commit(mut self) {
         let token = self
@@ -465,6 +473,37 @@ impl SchedulerAddPermit {
             .expect("scheduler admission permit consumed twice");
         (self.commit)(token);
         self.armed = false;
+    }
+
+    /// Fallible commit for long-lived reservations (such as `kthread_create` ->
+    /// `kthread_wake`) where `cpuset_set_cpus` may narrow the allowed CPU mask
+    /// before wake time.
+    ///
+    /// - When `strict_pin == Some(cpu)`: rejects with `NoEligibleCpu` (and
+    ///   cancels the stale reservation) if `cpu` is no longer allowed, preserving
+    ///   the explicit CPU pin without panicking.
+    /// - When `strict_pin == None`: relocates the reservation to a currently
+    ///   eligible CPU if the original reserved CPU was excluded.
+    #[inline]
+    pub fn try_commit(mut self, strict_pin: Option<usize>) -> Result<usize, SchedulerAddError> {
+        let token = self
+            .token
+            .take()
+            .expect("scheduler admission permit consumed twice");
+        self.armed = false;
+        if let Some(try_commit) = SCHEDULER_TRY_COMMIT.get() {
+            try_commit(token, strict_pin)
+        } else {
+            let cpu = token.cpu_id;
+            if let Some(want) = strict_pin {
+                if cpu != want {
+                    (self.cancel)(token);
+                    return Err(SchedulerAddError::NoEligibleCpu);
+                }
+            }
+            (self.commit)(token);
+            Ok(cpu)
+        }
     }
 }
 
@@ -6890,10 +6929,16 @@ pub struct Process {
     pub dl: crate::sched_policy::DeadlineEntity,
 
     /// Non-zero timer tick deadline while this task is sleeping in `nanosleep` /
-    /// `clock_nanosleep`. Treated as non-runnable by the scheduler until
-    /// `now_tick >= sleep_until_tick` (or a signal/kill/ptrace interrupts it),
-    /// allowing sleeping `SCHED_FIFO`/`SCHED_RR` tasks to yield the CPU cleanly.
+    /// `clock_nanosleep` or an uninterruptible kernel fallback sleep. Treated as
+    /// non-runnable by the scheduler until `now_tick >= sleep_until_tick` (or a
+    /// signal/kill/ptrace interrupts an interruptible sleep), allowing sleeping
+    /// `SCHED_FIFO`/`SCHED_RR` tasks to yield the CPU cleanly.
     pub sleep_until_tick: AtomicU64,
+
+    /// When `true`, `sleep_until_tick` represents an uninterruptible kernel wait
+    /// fallback (e.g. when the global waiter table is full) that must not wake
+    /// early on pending signals, kills, or ptrace stops.
+    pub sleep_uninterruptible: AtomicBool,
 
     /// Priority Inheritance: 未应用 PI 的动态优先级基线
     ///
@@ -7135,6 +7180,14 @@ pub struct Process {
 
     /// True if this process is a child subreaper (`PR_SET_CHILD_SUBREAPER`).
     pub is_child_subreaper: bool,
+
+    /// True if this task is a pure Ring-0 kernel thread (`PF_KTHREAD`).
+    pub is_kthread: bool,
+
+    /// Active stack-pinned workqueue teardown registrations (flush barriers,
+    /// running work items, teardown ownership, backing worker membership)
+    /// drained on task exit before stack reclamation.
+    pub(crate) wq_frames: crate::workqueue::TaskWqFrameList,
 
     /// Inherited hint indicating an ancestor in the same PID namespace is a subreaper.
     pub has_child_subreaper: bool,
@@ -8097,9 +8150,12 @@ impl Process {
                 eevdf: _,
                 dl: _,
                 sleep_until_tick: _,
+                sleep_uninterruptible: _,
                 oom_score_adj: _,
                 pdeathsig: _,
                 is_child_subreaper: _,
+                is_kthread: _,
+                wq_frames: _,
                 has_child_subreaper: _,
                 environ: _,
                 cmdline: _,
@@ -8303,9 +8359,12 @@ impl Process {
         ));
         addr_of_mut!((*dst).dl).write(crate::sched_policy::DeadlineEntity::default());
         addr_of_mut!((*dst).sleep_until_tick).write(AtomicU64::new(0));
+        addr_of_mut!((*dst).sleep_uninterruptible).write(AtomicBool::new(false));
         addr_of_mut!((*dst).oom_score_adj).write(0);
         addr_of_mut!((*dst).pdeathsig).write(0);
         addr_of_mut!((*dst).is_child_subreaper).write(false);
+        addr_of_mut!((*dst).is_kthread).write(false);
+        addr_of_mut!((*dst).wq_frames).write(crate::workqueue::TaskWqFrameList::new());
         addr_of_mut!((*dst).has_child_subreaper).write(false);
         addr_of_mut!((*dst).environ).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).cmdline).write(AdmittedVec::new(HeapClass::CoreProcess));
@@ -8993,12 +9052,16 @@ impl Process {
     }
 
     /// Returns `Some(wake_tick)` if this task is currently sleeping in `nanosleep` /
-    /// `clock_nanosleep` and has no pending kill, ptrace stop, or deliverable signal.
+    /// `clock_nanosleep` (and has no pending kill/ptrace/deliverable signal) or in
+    /// an uninterruptible kernel fallback sleep.
     #[inline]
     pub fn active_sleep_deadline(&self, now_tick: u64) -> Option<u64> {
         let wake = self.sleep_until_tick.load(Ordering::Acquire);
         if wake == 0 || now_tick >= wake {
             return None;
+        }
+        if self.sleep_uninterruptible.load(Ordering::Acquire) {
+            return Some(wake);
         }
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
@@ -10522,6 +10585,8 @@ static ROBUST_FUTEX_CLEANUP: spin::Once<RobustFutexCleanupCallback> = spin::Once
 /// Scheduler admission is registered as one atomic callback set so
 /// a permit can never be born without matching commit/cancel operations.
 static SCHEDULER_ADMISSION: spin::Once<SchedulerAdmissionCallbacks> = spin::Once::new();
+/// Optional fallible commit callback for long-lived reservations (`kthread_wake`).
+static SCHEDULER_TRY_COMMIT: spin::Once<SchedulerTryCommitCallback> = spin::Once::new();
 /// Futex 唤醒回调（用于 clear_child_tid）
 static FUTEX_WAKE: spin::Once<FutexWakeCallback> = spin::Once::new();
 /// futex parity (review F7): exec's futex key-space drop.
@@ -11617,9 +11682,12 @@ fn try_pop_recycled_pcb_for_fork(
                 eevdf: _,
                 dl: _,
                 sleep_until_tick: _,
+                sleep_uninterruptible: _,
                 oom_score_adj: _,
                 pdeathsig: _,
                 is_child_subreaper: _,
+                is_kthread: _,
+                wq_frames: _,
                 has_child_subreaper: _,
                 environ: _,
                 cmdline: _,
@@ -11797,9 +11865,12 @@ fn try_pop_recycled_pcb_for_fork(
             crate::sched_policy::EevdfEntity::new_initial(crate::sched_policy::NICE_0_LOAD);
         proc.dl.release_bandwidth();
         proc.sleep_until_tick.store(0, Ordering::Release);
+        proc.sleep_uninterruptible.store(false, Ordering::Release);
         proc.oom_score_adj = 0;
         proc.pdeathsig = 0;
         proc.is_child_subreaper = false;
+        proc.is_kthread = false;
+        proc.wq_frames = crate::workqueue::TaskWqFrameList::new();
         proc.has_child_subreaper = false;
         proc.environ = AdmittedVec::new(HeapClass::CoreProcess);
         proc.cmdline = AdmittedVec::new(HeapClass::CoreProcess);
@@ -11901,6 +11972,7 @@ fn allocate_global_pid(
     table: &[Option<ProcessArc>],
     table_capacity: usize,
     extend: bool,
+    reserve_pid1: bool,
 ) -> Result<ProcessId, ProcessCreateError> {
     let pid_max = PID_MAX.min(MAX_PID);
     // Lock order: NEXT_PID_HINT -> PROCESS_TABLE -> REAPING_PID_BITS.
@@ -11913,16 +11985,20 @@ fn allocate_global_pid(
         n if n > pid_max => 1,
         n => n,
     };
+    let effective_start = if reserve_pid1 && start == 1 { 2 } else { start };
     // PIDs below the table's current capacity cost no growth.
     let window = PID_REUSE_WINDOW.max(table_capacity);
     let is_free = |pid: ProcessId| {
-        table.get(pid).map(|slot| slot.is_none()).unwrap_or(true)
+        !(reserve_pid1 && pid == 1)
+            && table.get(pid).map(|slot| slot.is_none()).unwrap_or(true)
             && !reaping_pid_is_set(&reaping, pid)
             && !crate::rcu::is_stack_callback_pending(pid)
     };
-    let pid = pick_global_pid(start, window, pid_max, extend, is_free)
+    let pid = pick_global_pid(effective_start, window, pid_max, extend, is_free)
         .ok_or(ProcessCreateError::PidExhausted)?;
-    *hint = if pid == pid_max { 1 } else { pid + 1 };
+    if !(reserve_pid1 && start == 1 && table.get(1).is_none_or(|slot| slot.is_none())) {
+        *hint = if pid == pid_max { 1 } else { pid + 1 };
+    }
     Ok(pid)
 }
 
@@ -12171,12 +12247,30 @@ pub(crate) struct ThreadSharedSubArcs {
     pub fs: Arc<crate::fs_context::FsContextHandle>,
 }
 
+/// Pre-publication Ring-0 setup for `PF_KTHREAD` tasks so `is_kthread`,
+/// `memory_space == 0`, EEVDF `nice`/weight, `allowed_cpus`, and initial
+/// `Context` are committed before `PROCESS_TABLE` exposes the PID.
+pub(crate) struct KthreadPcbSetup {
+    pub entry_addr: u64,
+    pub kthread_id: u64,
+    pub pinned_cpu: Option<usize>,
+    pub nice: i8,
+}
+
+pub(crate) fn create_kthread_process_arc<N: IntoProcessNameSnapshot>(
+    name: N,
+    priority: Priority,
+    setup: KthreadPcbSetup,
+) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
+    create_process_arc_inner(name, 0, priority, None, None, false, None, &[], Some(setup))
+}
+
 pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     name: N,
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, false, None, &[])
+    create_process_arc_inner(name, ppid, priority, None, None, false, None, &[], None)
 }
 
 /// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
@@ -12188,7 +12282,8 @@ pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<ProcessId, ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, true, None, &[]).map(|(pid, _)| pid)
+    create_process_arc_inner(name, ppid, priority, None, None, true, None, &[], None)
+        .map(|(pid, _)| pid)
 }
 
 /// `clone3(set_tid)`-aware counterpart to [`create_process_for_clone`].
@@ -12212,6 +12307,7 @@ pub(crate) fn create_process_for_clone_with_set_tid<N: IntoProcessNameSnapshot>(
         true,
         None,
         set_tid,
+        None,
     )
 }
 
@@ -12237,6 +12333,7 @@ pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
         true,
         None,
         &[],
+        None,
     )
 }
 
@@ -12261,6 +12358,7 @@ pub(crate) fn create_process_arc_for_fork_with_set_tid<N: IntoProcessNameSnapsho
         true,
         None,
         set_tid,
+        None,
     )
 }
 
@@ -12287,6 +12385,7 @@ pub(crate) fn create_process_arc_for_thread<N: IntoProcessNameSnapshot>(
         true,
         Some(shared),
         &[],
+        None,
     )
 }
 
@@ -12312,6 +12411,7 @@ pub(crate) fn create_process_arc_for_thread_with_set_tid<N: IntoProcessNameSnaps
         true,
         Some(shared),
         set_tid,
+        None,
     )
 }
 
@@ -12327,6 +12427,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     procfs_unpublished: bool,
     shared_thread_arcs: Option<ThreadSharedSubArcs>,
     set_tid: &[ProcessId],
+    kthread_setup: Option<KthreadPcbSetup>,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
     let name = name.into_process_name_snapshot();
 
@@ -12411,7 +12512,13 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             // Leave the reuse window only after a window's worth of
             // candidates were busy with deferred stack reclamation.
             let extend = stack_retries >= PID_REUSE_WINDOW;
-            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend)?
+            allocate_global_pid(
+                &mut hint_guard,
+                &table,
+                table.capacity(),
+                extend,
+                kthread_setup.is_some(),
+            )?
         };
 
         match allocate_kernel_stack(pid) {
@@ -12490,7 +12597,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             }
         }
     };
-    if ppid == 0 {
+    if ppid == 0 && kthread_setup.is_none() {
         let result = process.lock().initialize_standard_fds();
         if let Err(error) = result {
             free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
@@ -12559,6 +12666,27 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                 proc.mount_ns_for_children = target_mnt_ns;
             }
             proc.procfs_unpublished = procfs_unpublished;
+            if let Some(setup) = kthread_setup {
+                proc.is_kthread = true;
+                proc.memory_space = 0;
+                proc.user_memory_space = 0;
+                proc.state = ProcessState::Ready;
+                proc.nice = setup.nice as i32;
+                proc.refresh_eevdf_weight();
+                if let Some(cpu_id) = setup.pinned_cpu {
+                    proc.allowed_cpus = 1u64 << cpu_id;
+                }
+                let initial_rsp = crate::kthread::compute_kthread_initial_rsp(stack_top.as_u64());
+                let mut ctx = Context::new_zeroed();
+                ctx.rip = setup.entry_addr;
+                ctx.rsp = initial_rsp;
+                ctx.rdi = setup.kthread_id;
+                ctx.rbp = 0;
+                ctx.cs = 0x08;
+                ctx.ss = 0x10;
+                ctx.rflags = 0x202;
+                proc.context = ctx;
+            }
             publication_sources
         }
         Err(e) => {
@@ -12697,7 +12825,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
             // Leave the reuse window only after a window's worth of
             // candidates were busy with deferred stack reclamation.
             let extend = stack_retries >= PID_REUSE_WINDOW;
-            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend)?
+            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend, false)?
         };
 
         match allocate_kernel_stack(pid) {
@@ -17120,7 +17248,9 @@ pub(crate) fn request_process_exit_locked(
     // selectable. Every consumer that can act on the request takes this PCB
     // guard, so it cannot observe the post-publication normalization half-done.
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
-    proc.sleep_until_tick.store(0, Ordering::Release);
+    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+        proc.sleep_until_tick.store(0, Ordering::Release);
+    }
     proc.pending_kill.store(true, Ordering::Release);
     bump_syscall_slow_event_seq();
 
@@ -17576,7 +17706,9 @@ pub fn resume_job_control_locked(
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
         || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
-    proc.sleep_until_tick.store(0, Ordering::Release);
+    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+        proc.sleep_until_tick.store(0, Ordering::Release);
+    }
     if make_ready {
         proc.enter_ready_at(crate::get_ticks());
     }
@@ -17611,7 +17743,9 @@ pub(crate) fn resume_ptrace_stop_locked(
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
         || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
-    proc.sleep_until_tick.store(0, Ordering::Release);
+    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+        proc.sleep_until_tick.store(0, Ordering::Release);
+    }
     if make_ready {
         proc.enter_ready_at(crate::get_ticks());
     }
@@ -20460,6 +20594,11 @@ pub fn register_scheduler_admission(
     });
 }
 
+/// Register the scheduler's fallible commit callback for long-lived reservations.
+pub fn register_scheduler_try_commit(callback: SchedulerTryCommitCallback) {
+    let _ = SCHEDULER_TRY_COMMIT.call_once(|| callback);
+}
+
 /// 注册 futex 唤醒回调，用于线程退出时唤醒等待者
 pub fn register_futex_wake(callback: FutexWakeCallback) {
     let _ = FUTEX_WAKE.call_once(|| callback);
@@ -20575,6 +20714,20 @@ fn prepare_clone_scheduler_add_process_with(
 #[cfg(test)]
 mod pid_window_tests {
     use super::*;
+
+    #[test]
+    fn kthread_pid_allocation_reserves_pid1_for_init() {
+        let empty: [Option<ProcessArc>; 4] = [None, None, None, None];
+        let mut hint: ProcessId = 1;
+        let kpid = allocate_global_pid(&mut hint, &empty, empty.len(), false, true)
+            .expect("allocate kthread pid");
+        assert_eq!(kpid, 2);
+        assert_eq!(hint, 1);
+
+        let init_pid = allocate_global_pid(&mut hint, &empty, empty.len(), false, false)
+            .expect("allocate init pid");
+        assert_eq!(init_pid, 1);
+    }
 
     #[test]
     fn pid_allocation_recycles_inside_the_window() {
@@ -22457,6 +22610,9 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 /// main-path LSM rollback) use `cleanup_unscheduled_process()` instead, which avoids
 /// cross-subsystem detach on never-joined cgroup/cpuset/IPC subsystems.
 pub fn terminate_process(pid: ProcessId, exit_code: i32) {
+    if current_pid() == Some(pid) {
+        crate::workqueue::on_task_terminate(pid);
+    }
     bump_syscall_slow_event_seq();
     bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
@@ -25239,6 +25395,17 @@ pub fn wait_process(pid: ProcessId) -> Option<i32> {
 ///   cleanup callbacks, and notify the scheduler. These callbacks may safely re-lock
 ///   `PROCESS_TABLE` since we no longer hold it.
 pub fn cleanup_zombie(pid: ProcessId) {
+    cleanup_zombie_inner(pid, None);
+}
+
+/// Generation-checked counterpart to [`cleanup_zombie`]: detaches and reaps
+/// `pid` ONLY if `PROCESS_TABLE[pid]` still holds `expected_generation` while
+/// `PROCESS_TABLE` and the PCB lock are held atomically.
+pub(crate) fn cleanup_zombie_with_generation(pid: ProcessId, expected_generation: u64) {
+    cleanup_zombie_inner(pid, Some(expected_generation));
+}
+
+fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
     // cleanup_zombie() is designed to be called by a reaper (parent
     // via waitpid), NOT by the zombie itself. Self-reaping frees the active CR3
     // page tables and kernel stack while the calling code is still executing.
@@ -25274,6 +25441,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
             if let Some(process) = slot.as_ref() {
                 let mut proc = process.lock();
                 if proc.state == ProcessState::Zombie
+                    && expected_generation.is_none_or(|g| proc.generation == g)
                     && proc.teardown_done.load(Ordering::Acquire)
                     && !proc.on_cpu.load(Ordering::Acquire)
                     && !proc.switch_reap_pending.load(Ordering::Acquire)
@@ -25341,6 +25509,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
                 if let Some(process) = slot.take() {
                     let mut proc = process.lock();
                     if proc.state == ProcessState::Zombie
+                        && expected_generation.is_none_or(|g| proc.generation == g)
                         && proc.teardown_done.load(Ordering::Acquire)
                     {
                         proc.state = ProcessState::Terminated;
@@ -25411,6 +25580,10 @@ pub fn cleanup_zombie(pid: ProcessId) {
         group_report,
     )) = reap_info
     {
+        // Drain any remaining task-scoped workqueue registrations (e.g. from a
+        // remote-terminated task) strictly AFTER `on_cpu == false` and BEFORE
+        // `free_process_resources()` can reclaim its kernel stack.
+        crate::workqueue::on_task_terminate_proc(&process);
         let report_group = group_report.map(|_| Arc::clone(&group));
         // Free kernel-internal resources (stack, mmap, fd_table, address space).
         // This is safe because the Arc we hold is the only remaining reference —
@@ -27476,7 +27649,7 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             nice: proc.nice,
             oom_score_adj: proc.oom_score_adj,
             has_mm: proc.memory_space != 0,
-            is_kernel_thread: proc.memory_space == 0,
+            is_kernel_thread: proc.is_kthread || proc.memory_space == 0,
         };
         let score = mm::score_oom_process(&candidate);
         match protection {

@@ -963,14 +963,14 @@ pub(super) fn kill_global_target(
         .lock()
         .tgid;
     let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
-    let target_tgid = {
+    let (target_tgid, target_is_kthread) = {
         let t = target_arc.lock();
         if let Some(exp_group) = expected_group {
             if !Arc::ptr_eq(&t.thread_group, exp_group) {
                 return Err(SyscallError::ESRCH);
             }
         }
-        t.tgid
+        (t.tgid, t.is_kthread)
     };
     let has_dac_permission = crate::signal::user_signal_dac_allowed(&target_arc)?;
     let mut namespace_init_supervisor = false;
@@ -1047,6 +1047,13 @@ pub(super) fn kill_global_target(
     // Signal 0 is used to test if a process exists and the caller has permission.
     // Placed after LSM check so MAC policy can deny existence probes.
     if sig == 0 {
+        return Ok(0);
+    }
+
+    // Linux PF_KTHREAD (SIGNAL_UNKILLABLE) semantics: kernel threads ignore
+    // all userspace-delivered signals after DAC/LSM validation.
+    if target_is_kthread {
+        let _ = Signal::from_raw(sig)?;
         return Ok(0);
     }
 

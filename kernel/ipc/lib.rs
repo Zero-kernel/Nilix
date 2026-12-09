@@ -48,7 +48,8 @@ pub use ipc::{
 pub use sync::{
     init_waitqueue_timers, run_blocking_sync_failure_self_test,
     run_futex_lost_wake_prepare_self_test, run_process_gen_stamp_self_test,
-    run_wq_timeout_drain_self_test, CondVar, KMutex, Semaphore, WaitOutcome, WaitQueue,
+    run_wq_timeout_drain_self_test, CondVar, KMutex, KRwSem, KRwSemReadGuard, KRwSemWriteGuard,
+    Semaphore, WaitOutcome, WaitQueue,
 };
 
 pub use pipe::{
