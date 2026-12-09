@@ -23,17 +23,24 @@ pub struct DirectoryParent {
 }
 
 /// Caching policy for VFS `dcache` and `icache`.
+///
+/// Backends opting into `WeakInode` or `StrongInode` MUST guarantee that
+/// `(fs_id(), inode.ino())` uniquely identifies each distinct inode object
+/// within the filesystem (e.g. `RamFs`/`TmpFs` monotonic allocator and
+/// `Ext2Fs`/`Ext4` inode table index). Backends whose `ino()` is not globally
+/// unique per filesystem object (such as multi-device CPIO `Initramfs` or
+/// `SquashFs` images) MUST remain `Disabled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfsCacheMode {
     /// Bypass VFS `dcache` and `icache` (dynamic, virtual, case-insensitive,
-    /// stacked, or userspace-blocking filesystems).
+    /// stacked, userspace-blocking, or non-unique-`ino()` filesystems).
     Disabled,
     /// Cache dentries and `Weak<dyn Inode>` handles (in-memory filesystems
     /// whose live directory tree already owns strong `Arc<dyn Inode>` edges,
     /// preventing any strong-ref pinning or `RamFs` byte accounting drift).
     WeakInode,
     /// Cache dentries and strong `Arc<dyn Inode>` handles (disk-backed
-    /// filesystems such as `Ext2Fs`/`SquashFs` so on-disk inodes stay resident
+    /// filesystems such as `Ext2Fs`/`Ext4` so on-disk inodes stay resident
     /// in RAM across close/reopen, cleaned up on unlink/umount/`Drop`).
     StrongInode,
 }

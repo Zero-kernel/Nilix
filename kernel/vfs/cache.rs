@@ -1926,4 +1926,112 @@ mod tests {
         invalidate_fs(strong_fs.fs_id());
         assert_eq!(Arc::strong_count(&strong_file), base_strong);
     }
+
+    #[test]
+    fn non_unique_ino_archive_filesystems_stay_disabled_for_vfs_cache() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        // Minimal valid newc CPIO archive with only the TRAILER!!! sentinel.
+        let mut cpio = alloc::vec::Vec::new();
+        cpio.extend_from_slice(
+            b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000TRAILER!!!\0\0\0\0",
+        );
+        let initramfs = crate::initramfs::Initramfs::from_cpio(&cpio).expect("initramfs");
+        assert_eq!(initramfs.vfs_cache_mode(), VfsCacheMode::Disabled);
+        assert!(!initramfs.supports_vfs_cache());
+    }
+
+    #[test]
+    fn overlay_setattr_copy_up_invalidates_cached_negative_upper_dentry() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let lower_ram = RamFs::try_new().expect("lower ramfs");
+        let upper_ram = RamFs::try_new().expect("upper ramfs");
+        let lower_fs: Arc<dyn FileSystem> = lower_ram.clone();
+        let upper_fs: Arc<dyn FileSystem> = upper_ram.clone();
+
+        let (upper_dir, work_dir) = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let _ = lower_fs
+                .create(
+                    &lower_fs.root_inode(),
+                    "file",
+                    FileMode::regular(0o644),
+                    &ctx,
+                )
+                .expect("create lower file");
+            let u = upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "upper",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .expect("create upperdir");
+            let w = upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "work",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .expect("create workdir");
+            (u, w)
+        };
+
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                lower_fs.clone(),
+                lower_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push lower");
+        let ovl = crate::overlayfs::OverlayFs::try_new(
+            lowers,
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_dir.clone(),
+            )),
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_dir,
+            )),
+        )
+        .expect("overlay mount");
+
+        // Cache a negative dentry `ENOENT` for `/upper/file` directly on the backing upper fs.
+        assert_eq!(
+            lookup_cached(&upper_fs, &upper_dir, "file").err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(
+            probe_dcache(upper_fs.fs_id(), upper_dir.ino(), b"file"),
+            Some(DcacheValue::Negative)
+        );
+
+        // Perform a metadata-only `setattr` (`chmod`) through OverlayFS under
+        // `topology::write_inode_metadata()`, which copies up `/upper/file`.
+        let merged_file = ovl
+            .lookup(&ovl.root_inode(), "file")
+            .expect("lookup merged file");
+        {
+            let guard = topology::write_inode_metadata();
+            let attr = crate::types::SetAttr {
+                mode: Some(0o600),
+                ..Default::default()
+            };
+            merged_file
+                .setattr(&attr, &guard.setup(0, 0))
+                .expect("overlay setattr copy-up");
+        }
+
+        // Backing upper dcache must NOT return the stale negative `ENOENT`!
+        let copied_up = lookup_cached(&upper_fs, &upper_dir, "file")
+            .expect("upper file must be visible immediately after overlay setattr copy-up");
+        assert_eq!(copied_up.stat().expect("upper stat").mode.perm, 0o600);
+
+        invalidate_fs(upper_fs.fs_id());
+        invalidate_fs(lower_fs.fs_id());
+    }
 }
