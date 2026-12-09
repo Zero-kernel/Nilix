@@ -386,7 +386,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // without an unbounded synchronous shrink so newly cleaned
                 // pages stay inside budgeted, accounted kswapd rounds.
                 let age_budget = target.min(KSWAPD_MAX_SCAN_PER_ROUND / 2);
-                let (aged_scanned, aged_demoted) = mm::page_cache::age_active_pages(age_budget);
+                let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
                 let evict_budget = KSWAPD_MAX_SCAN_PER_ROUND.saturating_sub(aged_scanned);
                 let out = mm::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
                 let mut freed = out.reclaimed;
@@ -395,7 +395,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 }
                 let now_ms = crate::time::current_timestamp_ms();
                 let _ = mm::page_cache::maybe_run_background_writeback_no_evict(now_ms);
-                let more_work = out.contended || !out.exhausted || aged_demoted > 0;
+                let more_work = out.contended || !out.exhausted || aged_scanned > 0;
                 (aged_scanned.saturating_add(out.scanned), freed, more_work)
             },
             || {
@@ -441,7 +441,9 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             // the 100 ms backoff only after an entire sweep yields zero reclaims.
             if remaining_sweep_budget == 0 {
                 let (act, inact) = mm::page_cache::active_inactive_file_counts();
-                remaining_sweep_budget = act.saturating_add(inact);
+                // Allow up to 2 passes over Active (clear reference bits, then
+                // demote) plus 1 pass over Inactive before entering backoff.
+                remaining_sweep_budget = act.saturating_mul(2).saturating_add(inact);
             }
             remaining_sweep_budget = remaining_sweep_budget.saturating_sub(scanned as usize);
             if remaining_sweep_budget > 0 {
