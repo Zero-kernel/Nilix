@@ -1125,6 +1125,10 @@ pub fn kthread_exit(code: i32) -> ! {
         let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_live_by_pid(pid));
         let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
         if let Some(p) = pid {
+            // Retire any active workqueue `RunningWork` slot and stack-pinned
+            // flush barrier owned by this kthread BEFORE terminating and
+            // abandoning its kernel stack.
+            crate::workqueue::retire_kthread_work_state(p);
             terminate_process(p, code);
         }
         if let Some(c) = ctrl {

@@ -39,6 +39,7 @@ use crate::kthread::{
     kthread_should_stop, kthread_stop, KthreadError, KthreadHandle, KTHREAD_DEFAULT_PRIORITY,
     KTHREAD_HIGHPRI_PRIORITY,
 };
+use crate::process::{current_pid, ProcessId};
 use crate::time;
 use crate::wait_key::{notify_wait_key, WaitKey};
 
@@ -47,10 +48,6 @@ pub const WQ_MAX_WORKERS: usize = 16;
 
 /// Fixed inline capacity for simultaneously active work items (zero heap alloc at dispatch).
 const MAX_RUNNING_SLOTS: usize = WQ_MAX_WORKERS + 1;
-
-/// Fixed zero-allocation inline capacity for active `flush()` barriers; additional
-/// concurrent flushers spill into an admitted vector (or an OOM min-barrier fallback).
-const MAX_INLINE_FLUSH_BARRIERS: usize = 32;
 
 /// Default maximum pending immediate work items per workqueue.
 pub const WQ_DEFAULT_MAX_PENDING: usize = 1024;
@@ -207,6 +204,7 @@ struct RunningWork {
     id: WorkId,
     seq: u64,
     eligible_at_ms: u64,
+    runner_pid: Option<ProcessId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -331,159 +329,160 @@ impl DelayedMinHeap {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ActiveBarrier {
-    id: u64,
-    seq: u64,
-    cutoff_ms: u64,
+struct BarrierNode {
+    barrier: FlushBarrier,
+    owner_pid: Option<ProcessId>,
+    prev: *mut BarrierNode,
+    next: *mut BarrierNode,
+    linked: bool,
 }
 
-/// Value-owned collection of active `flush()` barriers protected by `Workqueue::inner`.
+impl BarrierNode {
+    const fn new(barrier: FlushBarrier, owner_pid: Option<ProcessId>) -> Self {
+        Self {
+            barrier,
+            owner_pid,
+            prev: core::ptr::null_mut(),
+            next: core::ptr::null_mut(),
+            linked: false,
+        }
+    }
+}
+
+/// Sorted intrusive doubly-linked list of active `flush()` barriers owned by
+/// `WorkqueueInner` (protected by `Workqueue::inner` mutex).
 ///
-/// Stores barriers strictly by value (zero raw stack pointers and zero `unsafe`)
-/// so even an unwinding-skipped `kthread_exit()` inside a workerless flush callback
-/// can never leave a dangling stack pointer. Satisfied barriers auto-prune since
-/// `next_seq` is strictly monotonic.
-struct ActiveBarrierSet {
-    inline: [Option<ActiveBarrier>; MAX_INLINE_FLUSH_BARRIERS],
-    overflow: AdmittedVec<ActiveBarrier>,
-    /// Zero-allocation fallback if >32 concurrent flushers arrive under total heap OOM.
-    oom_fallback: Option<FlushBarrier>,
-    oom_count: usize,
-    next_id: u64,
+/// Nodes are stack-pinned in `flush_inner` and unlinked deterministically either
+/// by `FlushBarrierGuard::drop` on normal/unwind return OR by
+/// [`retire_kthread_work_state`] inside `kthread_exit()` BEFORE the kthread
+/// abandons its stack, preserving every distinct barrier under arbitrary
+/// concurrency and total heap OOM with zero heap allocation.
+struct ActiveBarrierList {
+    head: *mut BarrierNode,
+    tail: *mut BarrierNode,
     count: usize,
 }
 
-impl ActiveBarrierSet {
-    fn new() -> Self {
+// SAFETY: All accesses to `ActiveBarrierList` and its linked `BarrierNode`s
+// occur strictly under `Workqueue::inner: Mutex<WorkqueueInner>`, and every
+// node is unlinked under that same mutex before its owning stack frame exits
+// or is abandoned via `kthread_exit()`.
+unsafe impl Send for ActiveBarrierList {}
+
+impl ActiveBarrierList {
+    const fn new() -> Self {
         Self {
-            inline: [None; MAX_INLINE_FLUSH_BARRIERS],
-            overflow: AdmittedVec::new(HeapClass::Scheduler),
-            oom_fallback: None,
-            oom_count: 0,
-            next_id: 1,
+            head: core::ptr::null_mut(),
+            tail: core::ptr::null_mut(),
             count: 0,
         }
     }
 
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.count == 0
-    }
+    /// Insert `node` in ascending `(seq, cutoff_ms)` order (O(1) tail append
+    /// in the common monotonic case).
+    ///
+    /// # Safety
+    /// `node` must remain pinned at a stable address and not be dropped or
+    /// reclaimed until `unlink(node)` or `unlink_by_owner(pid)` runs under the
+    /// same `Workqueue::inner` lock.
+    unsafe fn insert(&mut self, node: *mut BarrierNode) {
+        let key = {
+            let n = &mut *node;
+            debug_assert!(!n.linked);
+            n.prev = core::ptr::null_mut();
+            n.next = core::ptr::null_mut();
+            n.linked = true;
+            (n.barrier.seq, n.barrier.cutoff_ms)
+        };
 
-    fn insert(&mut self, seq: u64, cutoff_ms: u64) -> Option<u64> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let entry = ActiveBarrier { id, seq, cutoff_ms };
+        let mut cur = self.tail;
+        while !cur.is_null() {
+            let cur_b = (*cur).barrier;
+            if (cur_b.seq, cur_b.cutoff_ms) <= key {
+                break;
+            }
+            cur = (*cur).prev;
+        }
 
-        for slot in self.inline.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(entry);
-                self.count += 1;
-                return Some(id);
+        if cur.is_null() {
+            (*node).next = self.head;
+            if !self.head.is_null() {
+                (*self.head).prev = node;
+            } else {
+                self.tail = node;
+            }
+            self.head = node;
+        } else {
+            let after = (*cur).next;
+            (*node).prev = cur;
+            (*node).next = after;
+            (*cur).next = node;
+            if !after.is_null() {
+                (*after).prev = node;
+            } else {
+                self.tail = node;
             }
         }
-        if self.overflow.try_push(entry).is_ok() {
-            self.count += 1;
-            return Some(id);
-        }
-        // Total OOM with >32 concurrent flushers: preserve earliest barrier in-place.
-        self.oom_count += 1;
         self.count += 1;
-        let candidate = FlushBarrier { seq, cutoff_ms };
-        self.oom_fallback = Some(match self.oom_fallback {
-            Some(cur) if (cur.seq, cur.cutoff_ms) <= (candidate.seq, candidate.cutoff_ms) => cur,
-            _ => candidate,
-        });
-        None
     }
 
-    fn remove(&mut self, id: Option<u64>) -> bool {
-        let Some(target_id) = id else {
-            if self.oom_count > 0 {
-                self.oom_count -= 1;
-                self.count = self.count.saturating_sub(1);
-                if self.oom_count == 0 {
-                    self.oom_fallback = None;
-                }
-                return true;
-            }
-            return false;
-        };
-
-        for slot in self.inline.iter_mut() {
-            if slot.is_some_and(|b| b.id == target_id) {
-                *slot = None;
-                self.count = self.count.saturating_sub(1);
-                return true;
-            }
+    /// Unlink `node` in O(1).
+    ///
+    /// # Safety
+    /// `node` must be a valid pointer previously inserted into this list (or unlinked).
+    unsafe fn unlink(&mut self, node: *mut BarrierNode) {
+        if !(*node).linked {
+            return;
         }
-        if let Some(pos) = self.overflow.iter().position(|b| b.id == target_id) {
-            let last = self.overflow.len() - 1;
-            if pos != last {
-                self.overflow.as_mut_slice().swap(pos, last);
-            }
-            let _ = self.overflow.pop();
-            self.count = self.count.saturating_sub(1);
-            return true;
+        let prev = (*node).prev;
+        let next = (*node).next;
+        if !prev.is_null() {
+            (*prev).next = next;
+        } else {
+            self.head = next;
         }
-        false
+        if !next.is_null() {
+            (*next).prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        (*node).prev = core::ptr::null_mut();
+        (*node).next = core::ptr::null_mut();
+        (*node).linked = false;
+        self.count = self.count.saturating_sub(1);
     }
 
-    /// Return the next earliest barrier `(seq, cutoff_ms)` strictly greater than `after`.
-    /// Zero allocation and works across inline, overflow, and OOM fallback entries.
-    fn next_earliest_after(&self, after: Option<(u64, u64)>) -> Option<FlushBarrier> {
-        let mut best: Option<FlushBarrier> = None;
-        let mut consider = |b: FlushBarrier| {
-            let key = (b.seq, b.cutoff_ms);
-            if let Some(prev) = after {
-                if key <= prev {
-                    return;
+    /// Unlink every barrier owned by `pid` (called from `kthread_exit()` before
+    /// the kthread abandons its kernel stack). Returns the count unlinked.
+    fn unlink_by_owner(&mut self, pid: ProcessId) -> usize {
+        let mut removed = 0usize;
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: `Workqueue::inner` mutex is held and all linked nodes are live.
+            let next = unsafe { (*cur).next };
+            let matches = unsafe { (*cur).owner_pid == Some(pid) };
+            if matches {
+                unsafe {
+                    self.unlink(cur);
                 }
+                removed += 1;
             }
-            if best.is_none_or(|cur| key < (cur.seq, cur.cutoff_ms)) {
-                best = Some(b);
-            }
-        };
-
-        for b in self.inline.iter().flatten() {
-            consider(FlushBarrier {
-                seq: b.seq,
-                cutoff_ms: b.cutoff_ms,
-            });
+            cur = next;
         }
-        for b in self.overflow.iter() {
-            consider(FlushBarrier {
-                seq: b.seq,
-                cutoff_ms: b.cutoff_ms,
-            });
-        }
-        if let Some(b) = self.oom_fallback {
-            consider(b);
-        }
-        best
+        removed
     }
 
     #[inline]
     fn max_cutoff(&self) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
         let mut max_cutoff = 0u64;
-        for b in self.inline.iter().flatten() {
-            if b.cutoff_ms > max_cutoff {
-                max_cutoff = b.cutoff_ms;
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: `Workqueue::inner` mutex is held and all linked nodes remain live.
+            let cutoff = unsafe { (*cur).barrier.cutoff_ms };
+            if cutoff > max_cutoff {
+                max_cutoff = cutoff;
             }
-        }
-        for b in self.overflow.iter() {
-            if b.cutoff_ms > max_cutoff {
-                max_cutoff = b.cutoff_ms;
-            }
-        }
-        if let Some(b) = self.oom_fallback {
-            if b.cutoff_ms > max_cutoff {
-                max_cutoff = b.cutoff_ms;
-            }
+            cur = unsafe { (*cur).next };
         }
         max_cutoff
     }
@@ -491,19 +490,25 @@ impl ActiveBarrierSet {
 
 struct FlushBarrierGuard<'a> {
     wq: &'a Workqueue,
-    token: Option<Option<u64>>,
+    node: *mut BarrierNode,
 }
 
 impl Drop for FlushBarrierGuard<'_> {
     fn drop(&mut self) {
-        if let Some(id_opt) = self.token.take() {
-            let removed = {
-                let mut inner = self.wq.inner.lock();
-                inner.active_barriers.remove(id_opt)
-            };
-            if removed {
-                self.wq.notify_waiters();
+        let unlinked = {
+            let mut inner = self.wq.inner.lock();
+            // SAFETY: `self.node` is pinned in the caller's stack frame and
+            // outlives `self` because the node local is declared before this guard.
+            let was_linked = unsafe { (*self.node).linked };
+            if was_linked {
+                unsafe {
+                    inner.active_barriers.unlink(self.node);
+                }
             }
+            was_linked
+        };
+        if unlinked {
+            self.wq.notify_waiters();
         }
     }
 }
@@ -515,8 +520,9 @@ struct WorkqueueInner {
     /// (essential for `WQ_MEM_RECLAIM` forward progress under OOM).
     running: [Option<RunningWork>; MAX_RUNNING_SLOTS],
     running_count: usize,
-    /// Value-owned active `flush()` barriers propagated to worker and inline dispatch.
-    active_barriers: ActiveBarrierSet,
+    /// Unlimited, zero-allocation sorted list of active `flush()` barriers
+    /// propagated to worker and inline dispatch.
+    active_barriers: ActiveBarrierList,
     workers: AdmittedVec<KthreadHandle>,
     next_seq: u64,
     completed: u64,
@@ -531,7 +537,7 @@ impl WorkqueueInner {
             delayed: DelayedMinHeap::new(),
             running: [None; MAX_RUNNING_SLOTS],
             running_count: 0,
-            active_barriers: ActiveBarrierSet::new(),
+            active_barriers: ActiveBarrierList::new(),
             workers: AdmittedVec::new(HeapClass::Scheduler),
             next_seq: 0,
             completed: 0,
@@ -540,46 +546,32 @@ impl WorkqueueInner {
         }
     }
 
-    /// Prune any active barriers that are already completely satisfied across
-    /// `pending`, `running`, and `delayed`. Because `next_seq` is strictly
-    /// monotonic, no future item can ever match a satisfied barrier again, so
-    /// this also safely reclaims slots if a workerless callback called `kthread_exit`.
-    fn prune_satisfied_barriers(&mut self) {
-        if self.active_barriers.is_empty() {
-            return;
-        }
-        for i in 0..MAX_INLINE_FLUSH_BARRIERS {
-            if let Some(b) = self.active_barriers.inline[i] {
-                if self.barrier_satisfied(b.seq, b.cutoff_ms) {
-                    self.active_barriers.inline[i] = None;
-                    self.active_barriers.count = self.active_barriers.count.saturating_sub(1);
-                }
+    #[inline]
+    fn has_queued_for_barrier(&self, max_seq: u64, cutoff_ms: u64) -> bool {
+        self.pending
+            .iter()
+            .any(|w| w.seq <= max_seq && w.eligible_at_ms <= cutoff_ms)
+            || self
+                .delayed
+                .iter()
+                .any(|d| d.seq <= max_seq && d.deadline_ms <= cutoff_ms)
+    }
+
+    /// Retire any `RunningWork` slot and active flush barrier owned by an
+    /// exiting kthread `pid`. Returns `true` if any state changed.
+    fn retire_pid(&mut self, pid: ProcessId) -> bool {
+        let mut changed = false;
+        for slot in self.running.iter_mut() {
+            if slot.is_some_and(|r| r.runner_pid == Some(pid)) {
+                *slot = None;
+                self.running_count = self.running_count.saturating_sub(1);
+                changed = true;
             }
         }
-        let mut idx = 0usize;
-        while idx < self.active_barriers.overflow.len() {
-            let b = *self.active_barriers.overflow.get(idx).unwrap();
-            if self.barrier_satisfied(b.seq, b.cutoff_ms) {
-                let last = self.active_barriers.overflow.len() - 1;
-                if idx != last {
-                    self.active_barriers.overflow.as_mut_slice().swap(idx, last);
-                }
-                let _ = self.active_barriers.overflow.pop();
-                self.active_barriers.count = self.active_barriers.count.saturating_sub(1);
-            } else {
-                idx += 1;
-            }
+        if self.active_barriers.unlink_by_owner(pid) > 0 {
+            changed = true;
         }
-        if let Some(b) = self.active_barriers.oom_fallback {
-            if self.barrier_satisfied(b.seq, b.cutoff_ms) {
-                self.active_barriers.oom_fallback = None;
-                self.active_barriers.count = self
-                    .active_barriers
-                    .count
-                    .saturating_sub(self.active_barriers.oom_count);
-                self.active_barriers.oom_count = 0;
-            }
-        }
+        changed
     }
 
     /// Exact dispatchability predicate shared by dequeue and worker wait recheck.
@@ -669,18 +661,29 @@ impl WorkqueueInner {
         None
     }
 
-    /// Pop one item for an inline `flush()` caller bounded by `(max_seq, cutoff_ms)`,
-    /// strictly preferring any older active barrier's eligible work within the
-    /// caller's own sequence and cutoff bounds so two concurrent inline flushers
-    /// on an ordered workerless queue can never deadlock.
+    /// Pop one item for an inline `flush()` caller bounded by `(max_seq, cutoff_ms)`.
+    ///
+    /// Strictly prefers any older active barrier's eligible work within the
+    /// caller's own sequence and cutoff bounds. If an older barrier (`b.seq < max_seq`)
+    /// still has queued eligible work outside this caller's `cutoff_ms`, returns
+    /// `None` to leave the ordered slot available for that older flusher rather
+    /// than running a later callback ahead of it.
     fn pop_for_inline_barrier(&mut self, max_seq: u64, cutoff_ms: u64) -> Option<PendingWork> {
-        let mut cursor: Option<(u64, u64)> = None;
-        while let Some(b) = self.active_barriers.next_earliest_after(cursor) {
-            cursor = Some((b.seq, b.cutoff_ms));
+        let mut cur = self.active_barriers.head;
+        while !cur.is_null() {
+            // SAFETY: `Workqueue::inner` mutex is held and all linked nodes remain live.
+            let b = unsafe { (*cur).barrier };
+            cur = unsafe { (*cur).next };
+            if b.seq > max_seq {
+                break;
+            }
             let eff_seq = b.seq.min(max_seq);
             let eff_cutoff = b.cutoff_ms.min(cutoff_ms);
             if let Some(work) = self.pop_for_barrier(eff_seq, eff_cutoff) {
                 return Some(work);
+            }
+            if b.seq < max_seq && self.has_queued_for_barrier(b.seq, b.cutoff_ms) {
+                return None;
             }
         }
         self.pop_for_barrier(max_seq, cutoff_ms)
@@ -693,9 +696,11 @@ impl WorkqueueInner {
     /// timer nor a post-barrier immediate item can ever block a single-worker
     /// `flush()`.
     fn pop_next_for_worker(&mut self, now_ms: u64) -> Option<PendingWork> {
-        let mut cursor: Option<(u64, u64)> = None;
-        while let Some(b) = self.active_barriers.next_earliest_after(cursor) {
-            cursor = Some((b.seq, b.cutoff_ms));
+        let mut cur = self.active_barriers.head;
+        while !cur.is_null() {
+            // SAFETY: `Workqueue::inner` mutex is held and all linked nodes remain live.
+            let b = unsafe { (*cur).barrier };
+            cur = unsafe { (*cur).next };
             if let Some(work) = self.pop_for_barrier(b.seq, b.cutoff_ms) {
                 return Some(work);
             }
@@ -1325,6 +1330,7 @@ impl Workqueue {
                             id: work.id,
                             seq: work.seq,
                             eligible_at_ms: work.eligible_at_ms,
+                            runner_pid: current_pid(),
                         });
                         debug_assert!(ok, "inline running table must have free slot");
                         Some(work)
@@ -1345,7 +1351,6 @@ impl Workqueue {
                 let mut inner = self.inner.lock();
                 inner.remove_running(work.id);
                 inner.completed = inner.completed.saturating_add(1);
-                inner.prune_satisfied_barriers();
             }
             self.notify_waiters();
             executed += 1;
@@ -1395,28 +1400,51 @@ impl Workqueue {
         false
     }
 
-    /// Wait until all immediate items queued before this call AND all pre-barrier
-    /// delayed items already due at `cutoff_ms` have completed.
+    /// Core flush implementation. When `cutoff_override` is `None` (`flush()`),
+    /// samples the monotonic clock INSIDE `self.inner.lock()` alongside `next_seq`
+    /// so concurrent `flush()` calls always produce mutually monotonic
+    /// `(seq, cutoff_ms)` barriers.
     ///
-    /// Atomically publishes a value-owned active barrier under `self.inner` at
-    /// sequence-capture time (zero raw stack pointers) so workers and concurrent
-    /// inline flushers prioritize barrier-eligible work across both `pending`
-    /// and `delayed`, and even a non-unwinding `kthread_exit()` inside a
-    /// workerless callback can never leave a dangling pointer or leaked slot.
-    pub fn flush_at(&self, cutoff_ms: u64) {
-        let (barrier_seq, token) = {
+    /// Atomically links a stack-pinned [`BarrierNode`] tagged with `current_pid()`
+    /// into `active_barriers` under `self.inner`:
+    /// - Zero heap allocation under arbitrary concurrency and total heap OOM.
+    /// - Preserves every distinct barrier verbatim.
+    /// - Unlinked deterministically on normal return (`FlushBarrierGuard::drop`)
+    ///   OR by [`retire_kthread_work_state`] inside `kthread_exit()` before the
+    ///   flushing kthread can abandon its stack.
+    fn flush_inner(&self, cutoff_override: Option<u64>) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut barrier_node = BarrierNode::new(
+            FlushBarrier {
+                seq: 0,
+                cutoff_ms: 0,
+            },
+            current_pid(),
+        );
+        let node_ptr: *mut BarrierNode = &mut barrier_node;
+        let _barrier_guard = FlushBarrierGuard {
+            wq: self,
+            node: node_ptr,
+        };
+
+        let (barrier_seq, cutoff_ms) = {
             let mut inner = self.inner.lock();
-            inner.prune_satisfied_barriers();
             let seq = inner.next_seq;
             if seq == 0 {
                 return;
             }
-            let id_opt = inner.active_barriers.insert(seq, cutoff_ms);
-            (seq, id_opt)
-        };
-        let _barrier_guard = FlushBarrierGuard {
-            wq: self,
-            token: Some(token),
+            let cutoff_ms = cutoff_override.unwrap_or_else(time::current_timestamp_ms);
+            // SAFETY: `barrier_node` outlives `_barrier_guard` in this stack frame
+            // and is unlinked by `FlushBarrierGuard::drop` (or by
+            // `retire_kthread_work_state(pid)` inside `kthread_exit()`) before the
+            // stack can ever be reclaimed.
+            unsafe {
+                (*node_ptr).barrier = FlushBarrier { seq, cutoff_ms };
+                inner.active_barriers.insert(node_ptr);
+            }
+            (seq, cutoff_ms)
         };
         self.notify_waiters();
 
@@ -1424,6 +1452,9 @@ impl Workqueue {
             if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
                 return;
             }
+            // Capture wake epoch BEFORE attempting inline dispatch so a concurrent
+            // older flusher completing during our deferral wakes us immediately.
+            let epoch = self.wait_q.wake_epoch();
             if !self.workers_started.load(Ordering::Acquire) {
                 let promoted = self.poll_delayed_work(cutoff_ms);
                 let ran = self.run_pending_inline_up_to(16, Some((barrier_seq, cutoff_ms)));
@@ -1439,7 +1470,6 @@ impl Workqueue {
                     return;
                 }
             }
-            let epoch = self.wait_q.wake_epoch();
             if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
                 return;
             }
@@ -1447,9 +1477,15 @@ impl Workqueue {
         }
     }
 
+    /// Wait until all immediate items queued before this call AND all pre-barrier
+    /// delayed items already due at `cutoff_ms` have completed.
+    pub fn flush_at(&self, cutoff_ms: u64) {
+        self.flush_inner(Some(cutoff_ms));
+    }
+
     /// Wait until all immediate and already-due work queued prior to this call finishes.
     pub fn flush(&self) {
-        self.flush_at(time::current_timestamp_ms());
+        self.flush_inner(None);
     }
 
     /// Reject new submissions, wait for any concurrent `start_workers()` to finish,
@@ -1711,6 +1747,40 @@ pub fn workqueue_timer_tick() {
 ///   minimum back with `fetch_min` so any earlier deadline published concurrently
 ///   on another CPU is never overwritten.
 /// - Reaps detached exited kthread zombies safely after their final context switch.
+/// Retire any active `RunningWork` slots and stack-pinned flush barriers owned
+/// by an exiting kthread `pid` BEFORE `kthread_exit()` terminates the PCB and
+/// abandons its kernel stack.
+///
+/// Uses a zero-allocation stack snapshot of live workqueues so `DELAYED_WQ_REGISTRY`
+/// is never held across any `Workqueue::inner` lock.
+pub(crate) fn retire_kthread_work_state(pid: ProcessId) {
+    let mut live: [Option<Arc<Workqueue>>; MAX_DELAYED_WORKQUEUES] =
+        [const { None }; MAX_DELAYED_WORKQUEUES];
+    let mut count = 0usize;
+    {
+        let mut reg = DELAYED_WQ_REGISTRY.lock();
+        for slot in reg.slots.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(strong) = weak.upgrade() {
+                    if count < MAX_DELAYED_WORKQUEUES {
+                        live[count] = Some(strong);
+                        count += 1;
+                    }
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    for wq in live.iter().take(count).flatten() {
+        let changed = wq.inner.lock().retire_pid(pid);
+        if changed {
+            wq.notify_waiters();
+        }
+    }
+}
+
 pub fn poll_all_delayed_work() {
     // lint-fetch-add: allow
     DELAYED_POLL_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -2143,11 +2213,21 @@ mod tests {
             .expect("timer seq=1");
         let _i2 = wq.queue_work(record_val_22, log_ptr).expect("imm seq=2");
 
-        let b1_tok = wq.inner.lock().active_barriers.insert(2, 10);
+        let mut b1_node = BarrierNode::new(
+            FlushBarrier {
+                seq: 2,
+                cutoff_ms: 10,
+            },
+            None,
+        );
+        let b1_ptr: *mut BarrierNode = &mut b1_node;
         let b1_guard = FlushBarrierGuard {
             wq: &wq,
-            token: Some(b1_tok),
+            node: b1_ptr,
         };
+        unsafe {
+            wq.inner.lock().active_barriers.insert(b1_ptr);
+        }
 
         assert_eq!(wq.run_pending_inline_at(1, None, 60), 1);
         assert_eq!(log.items.lock()[0], 22);
@@ -2177,11 +2257,21 @@ mod tests {
         let _pre_timer = wq2
             .queue_delayed_work_at(record_val_11, log2_ptr, 0, 10)
             .expect("pre timer seq=1");
-        let b2_tok = wq2.inner.lock().active_barriers.insert(1, 10);
+        let mut b2_node = BarrierNode::new(
+            FlushBarrier {
+                seq: 1,
+                cutoff_ms: 10,
+            },
+            None,
+        );
+        let b2_ptr: *mut BarrierNode = &mut b2_node;
         let b2_guard = FlushBarrierGuard {
             wq: &wq2,
-            token: Some(b2_tok),
+            node: b2_ptr,
         };
+        unsafe {
+            wq2.inner.lock().active_barriers.insert(b2_ptr);
+        }
         let _post_imm = wq2
             .queue_work(record_val_22, log2_ptr)
             .expect("post imm seq=2");
@@ -2195,7 +2285,8 @@ mod tests {
     }
 
     #[test]
-    fn workqueue_inline_flusher_respects_older_active_barrier_over_pending_successor() {
+    fn workqueue_inline_flusher_respects_older_active_barrier_and_defers_for_higher_cutoff() {
+        // Part A: older active barrier within caller's cutoff -> inline flusher runs it first.
         let cfg = WorkqueueConfig {
             name: "test_inline_older_barrier",
             flags: WorkqueueFlags::ORDERED,
@@ -2216,11 +2307,21 @@ mod tests {
             .expect("timer seq=1");
         let _i2 = wq.queue_work(noop_work, 0).expect("imm seq=2");
         assert_eq!(wq.run_pending_inline_at(1, Some((2, 10)), 10), 1);
-        let f1_tok = wq.inner.lock().active_barriers.insert(2, 10);
+        let mut f1_node = BarrierNode::new(
+            FlushBarrier {
+                seq: 2,
+                cutoff_ms: 10,
+            },
+            None,
+        );
+        let f1_ptr: *mut BarrierNode = &mut f1_node;
         let flush1_guard = FlushBarrierGuard {
             wq: &wq,
-            token: Some(f1_tok),
+            node: f1_ptr,
         };
+        unsafe {
+            wq.inner.lock().active_barriers.insert(f1_ptr);
+        }
         let _succ3 = wq.queue_work(record_val_22, log_ptr).expect("succ seq=3");
 
         assert_eq!(wq.run_pending_inline_at(1, Some((3, 10)), 10), 1);
@@ -2230,15 +2331,64 @@ mod tests {
         drop(flush1_guard);
         assert_eq!(wq.run_pending_inline_at(1, Some((3, 10)), 10), 1);
         assert_eq!(log.items.lock()[1], 22);
+
+        // Part B: older active barrier at cutoff=100 has timer due at 100; newer
+        // flusher at cutoff=50 must defer instead of running seq=2 ahead of it.
+        let cfg_b = WorkqueueConfig {
+            name: "test_inline_defer_cutoff",
+            flags: WorkqueueFlags::ORDERED,
+            max_workers: 1,
+            max_pending: 1,
+            max_delayed: 4,
+            pinned_cpu: None,
+        };
+        let wq_b = Workqueue::try_new(cfg_b).expect("create b");
+        let log_b = TestOrderLog {
+            items: Mutex::new([0; 8]),
+            idx: AtomicUsize::new(0),
+        };
+        let log_b_ptr = &log_b as *const TestOrderLog as usize;
+
+        let _timer_100 = wq_b
+            .queue_delayed_work_at(record_val_11, log_b_ptr, 0, 100)
+            .expect("timer seq=1 due 100");
+        let mut older_node = BarrierNode::new(
+            FlushBarrier {
+                seq: 1,
+                cutoff_ms: 100,
+            },
+            None,
+        );
+        let older_ptr: *mut BarrierNode = &mut older_node;
+        let older_guard = FlushBarrierGuard {
+            wq: &wq_b,
+            node: older_ptr,
+        };
+        unsafe {
+            wq_b.inner.lock().active_barriers.insert(older_ptr);
+        }
+        let _imm_2 = wq_b
+            .queue_work(record_val_22, log_b_ptr)
+            .expect("imm seq=2");
+
+        // Newer flusher (seq=2, cutoff=50) MUST defer so ordered slot stays free for older flusher.
+        assert_eq!(wq_b.run_pending_inline_at(1, Some((2, 50)), 50), 0);
+        // Older flusher (seq=1, cutoff=100) runs timer seq=1 and finishes.
+        assert_eq!(wq_b.run_pending_inline_at(1, Some((1, 100)), 100), 1);
+        assert_eq!(log_b.items.lock()[0], 11);
+        drop(older_guard);
+        // Now newer flusher (seq=2, cutoff=50) runs imm seq=2 cleanly.
+        assert_eq!(wq_b.run_pending_inline_at(1, Some((2, 50)), 50), 1);
+        assert_eq!(log_b.items.lock()[1], 22);
     }
 
     #[test]
-    fn workqueue_unbounded_active_barriers_preserve_33rd_flusher_priority() {
+    fn workqueue_unbounded_active_barriers_preserve_distinct_33rd_and_34th_flushers() {
         let cfg = WorkqueueConfig {
-            name: "test_33_barriers",
+            name: "test_34_barriers",
             flags: WorkqueueFlags::UNBOUND,
             max_workers: 1,
-            max_pending: 1,
+            max_pending: 4,
             max_delayed: 4,
             pinned_cpu: None,
         };
@@ -2249,43 +2399,129 @@ mod tests {
         };
         let log_ptr = &log as *const TestOrderLog as usize;
 
-        let mut tokens = [None; 33];
-        for tok in tokens.iter_mut().take(32) {
-            *tok = wq.inner.lock().active_barriers.insert(1, 10);
+        let mut nodes = [const {
+            BarrierNode::new(
+                FlushBarrier {
+                    seq: 1,
+                    cutoff_ms: 10,
+                },
+                None,
+            )
+        }; 34];
+        for n in nodes.iter_mut().take(32) {
+            unsafe {
+                wq.inner
+                    .lock()
+                    .active_barriers
+                    .insert(n as *mut BarrierNode);
+            }
         }
-        let _t = wq
-            .queue_delayed_work_at(record_val_11, log_ptr, 0, 20)
-            .expect("due timer seq=1");
-        tokens[32] = wq.inner.lock().active_barriers.insert(1, 20);
-        let _post = wq
-            .queue_work(record_val_22, log_ptr)
-            .expect("post imm seq=2");
+        // 33rd flusher captures seq=1 (cutoff=10), 34th captures seq=2 (cutoff=20),
+        // then post-34th callback seq=3 sits ahead of promoted timer seq=2 in pending.
+        let _i1 = wq.queue_work(noop_work, 0).expect("seq=1");
+        nodes[32] = BarrierNode::new(
+            FlushBarrier {
+                seq: 1,
+                cutoff_ms: 10,
+            },
+            None,
+        );
+        unsafe {
+            wq.inner
+                .lock()
+                .active_barriers
+                .insert(&mut nodes[32] as *mut BarrierNode);
+        }
 
+        let _t2 = wq
+            .queue_delayed_work_at(record_val_11, log_ptr, 0, 20)
+            .expect("due timer seq=2");
+        nodes[33] = BarrierNode::new(
+            FlushBarrier {
+                seq: 2,
+                cutoff_ms: 20,
+            },
+            None,
+        );
+        unsafe {
+            wq.inner
+                .lock()
+                .active_barriers
+                .insert(&mut nodes[33] as *mut BarrierNode);
+        }
+        let _post3 = wq
+            .queue_work(record_val_22, log_ptr)
+            .expect("post imm seq=3");
+        assert_eq!(wq.poll_delayed_work(20), 1);
+
+        // First runs seq=1 (33rd barrier), next MUST run seq=2 (34th distinct barrier)
+        // ahead of post-barrier seq=3!
+        assert_eq!(wq.run_pending_inline_at(1, None, 20), 1);
         assert_eq!(wq.run_pending_inline_at(1, None, 20), 1);
         assert_eq!(log.items.lock()[0], 11);
 
-        for tok in tokens.iter() {
-            let _ = wq.inner.lock().active_barriers.remove(*tok);
+        {
+            let mut inner = wq.inner.lock();
+            for n in nodes.iter_mut() {
+                unsafe {
+                    inner.active_barriers.unlink(n as *mut BarrierNode);
+                }
+            }
+            assert_eq!(inner.active_barriers.count, 0);
         }
-        assert_eq!(wq.inner.lock().active_barriers.count, 0);
         assert_eq!(wq.run_pending_inline_at(1, None, 20), 1);
         assert_eq!(log.items.lock()[1], 22);
     }
 
     #[test]
-    fn workqueue_value_barriers_auto_prune_without_guard_drop() {
-        let wq = Workqueue::try_new(WorkqueueConfig::ordered("test_prune")).expect("create");
-        let _ = wq.queue_work(noop_work, 0).expect("queue");
-        // Insert barrier without a Drop guard (simulating non-unwinding `kthread_exit`).
-        let _orphaned = wq.inner.lock().active_barriers.insert(1, 0);
-        assert_eq!(wq.inner.lock().active_barriers.count, 1);
+    fn workqueue_retire_kthread_work_state_clears_running_and_barrier() {
+        let wq =
+            Workqueue::try_new(WorkqueueConfig::ordered("test_retire_kthread")).expect("create");
+        let acc = TestAccum {
+            total: AtomicUsize::new(0),
+        };
+        let acc_ptr = &acc as *const TestAccum as usize;
+        let _ = wq.queue_work(add_10_to_ptr, acc_ptr).expect("queue");
 
-        assert_eq!(wq.run_pending_inline(1), 1);
-        assert_eq!(
-            wq.inner.lock().active_barriers.count,
-            0,
-            "satisfied value-owned barriers must auto-prune on completion"
+        let dying_pid: ProcessId = 7777;
+        let mut b_node = BarrierNode::new(
+            FlushBarrier {
+                seq: 1,
+                cutoff_ms: 0,
+            },
+            Some(dying_pid),
         );
+        {
+            let mut inner = wq.inner.lock();
+            assert!(inner.insert_running(RunningWork {
+                id: WorkId(999_999),
+                seq: 1,
+                eligible_at_ms: 0,
+                runner_pid: Some(dying_pid),
+            }));
+            unsafe {
+                inner
+                    .active_barriers
+                    .insert(&mut b_node as *mut BarrierNode);
+            }
+            assert_eq!(inner.running_count, 1);
+            assert_eq!(inner.active_barriers.count, 1);
+            // Ordered queue cannot dispatch while `running_count > 0`.
+            assert!(!inner.can_dispatch_now(WorkqueueFlags::ORDERED));
+        }
+
+        // Simulate `kthread_exit()` retiring work state before abandoning the stack.
+        retire_kthread_work_state(dying_pid);
+
+        {
+            let inner = wq.inner.lock();
+            assert_eq!(inner.running_count, 0);
+            assert_eq!(inner.active_barriers.count, 0);
+            assert!(!b_node.linked);
+            assert!(inner.can_dispatch_now(WorkqueueFlags::ORDERED));
+        }
+        assert_eq!(wq.run_pending_inline(1), 1);
+        assert_eq!(acc.total.load(Ordering::SeqCst), 10);
     }
 
     #[test]
