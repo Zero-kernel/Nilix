@@ -1092,6 +1092,40 @@ impl SignalTable {
         }
     }
 
+    /// Copy signal dispositions from `source` for `clone3(CLONE_CLEAR_SIGHAND)`:
+    /// resets all caught signal handlers to `SIG_DFL` while preserving `SIG_IGN`,
+    /// matching Linux `kernel/fork.c:copy_sighand`.
+    pub fn copy_from_clearing_handlers(&self, source: &SignalTable, notify_slow_seq: bool) {
+        if core::ptr::eq(self, source) {
+            return;
+        }
+        if !source.was_mutated() && !self.was_mutated() {
+            return;
+        }
+        let mut snapshot = *source.lock();
+        for act in snapshot.iter_mut() {
+            if act.handler == SIG_IGN {
+                act.flags = 0;
+                act.restorer = 0;
+                act.mask = 0;
+            } else {
+                *act = SigAction::default_action();
+            }
+        }
+        let mask = compute_non_dfl_mask(&snapshot);
+        let mut dst = self.lock();
+        *dst = snapshot;
+        self.has_custom_handler.store(false, Ordering::Release);
+        self.non_dfl_mask.store(mask, Ordering::Release);
+        self.mutated.store(mask != 0, Ordering::Release);
+        drop(dst);
+        // Diagnostic mutation counter, never an identity. lint-fetch-add: allow
+        self.generation.fetch_add(1, Ordering::Release);
+        if notify_slow_seq {
+            crate::process::bump_syscall_slow_event_seq();
+        }
+    }
+
     /// Overwrite this table with a previously captured snapshot.
     pub fn store_all(&self, snapshot: &[SigAction; NSIG]) {
         let any = snapshot.iter().any(SigAction::is_handler);

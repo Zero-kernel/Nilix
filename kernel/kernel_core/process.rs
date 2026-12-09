@@ -2023,6 +2023,10 @@ pub enum ProcessCreateError {
     OutOfMemory,
     /// PID namespace chain assignment failed
     NamespaceError,
+    /// Requested `clone3(set_tid)` PID is already in use.
+    PidAlreadyExists,
+    /// Requested `clone3(set_tid)` PID is invalid or out of range.
+    InvalidPid,
 }
 
 /// Maximum PID before kernel stack address overflow
@@ -12170,7 +12174,7 @@ pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, false, None)
+    create_process_arc_inner(name, ppid, priority, None, None, false, None, &[])
 }
 
 /// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
@@ -12182,7 +12186,31 @@ pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<ProcessId, ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, true, None).map(|(pid, _)| pid)
+    create_process_arc_inner(name, ppid, priority, None, None, true, None, &[]).map(|(pid, _)| pid)
+}
+
+/// `clone3(set_tid)`-aware counterpart to [`create_process_for_clone`].
+pub(crate) fn create_process_for_clone_with_set_tid<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    parent_process: &ProcessArc,
+    parent_ns: (
+        crate::pid_namespace::PidNamespaceArc,
+        Arc<crate::mount_namespace::MountNamespace>,
+    ),
+    set_tid: &[ProcessId],
+) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
+    create_process_arc_inner(
+        name,
+        ppid,
+        priority,
+        Some(parent_process),
+        Some(parent_ns),
+        true,
+        None,
+        set_tid,
+    )
 }
 
 /// Fast path for `sys_fork_with_parent` which already holds `parent_process`
@@ -12206,6 +12234,31 @@ pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
         Some(parent_ns),
         true,
         None,
+        &[],
+    )
+}
+
+/// `clone3(set_tid)`-aware counterpart to [`create_process_arc_for_fork`].
+pub(crate) fn create_process_arc_for_fork_with_set_tid<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    parent_process: &ProcessArc,
+    parent_ns: (
+        crate::pid_namespace::PidNamespaceArc,
+        Arc<crate::mount_namespace::MountNamespace>,
+    ),
+    set_tid: &[ProcessId],
+) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
+    create_process_arc_inner(
+        name,
+        ppid,
+        priority,
+        Some(parent_process),
+        Some(parent_ns),
+        true,
+        None,
+        set_tid,
     )
 }
 
@@ -12231,6 +12284,32 @@ pub(crate) fn create_process_arc_for_thread<N: IntoProcessNameSnapshot>(
         Some(parent_ns),
         true,
         Some(shared),
+        &[],
+    )
+}
+
+/// `clone3(set_tid)`-aware counterpart to [`create_process_arc_for_thread`].
+pub(crate) fn create_process_arc_for_thread_with_set_tid<N: IntoProcessNameSnapshot>(
+    name: N,
+    ppid: ProcessId,
+    priority: Priority,
+    parent_process: &ProcessArc,
+    parent_ns: (
+        crate::pid_namespace::PidNamespaceArc,
+        Arc<crate::mount_namespace::MountNamespace>,
+    ),
+    shared: ThreadSharedSubArcs,
+    set_tid: &[ProcessId],
+) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
+    create_process_arc_inner(
+        name,
+        ppid,
+        priority,
+        Some(parent_process),
+        Some(parent_ns),
+        true,
+        Some(shared),
+        set_tid,
     )
 }
 
@@ -12245,8 +12324,46 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     )>,
     procfs_unpublished: bool,
     shared_thread_arcs: Option<ThreadSharedSubArcs>,
+    set_tid: &[ProcessId],
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
     let name = name.into_process_name_snapshot();
+
+    // Resolve target PID & mount namespaces up front so `clone3(set_tid)` can
+    // inspect `target_ns.level()` and select the requested root global PID
+    // atomically before kernel stack allocation.
+    let (target_ns, target_mnt_ns) = if let Some(ns) = parent_ns {
+        ns
+    } else if ppid == 0 {
+        (
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+            crate::mount_namespace::ROOT_MNT_NAMESPACE.clone(),
+        )
+    } else {
+        let table = PROCESS_TABLE.lock();
+        if let Some(Some(parent)) = table.get(ppid) {
+            let p = parent.lock();
+            (
+                p.pid_ns_for_children.clone(),
+                p.mount_ns_for_children.clone(),
+            )
+        } else {
+            (
+                crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+                crate::mount_namespace::ROOT_MNT_NAMESPACE.clone(),
+            )
+        }
+    };
+
+    let root_level = target_ns.level() as usize;
+    if set_tid.len() > root_level + 1 {
+        return Err(ProcessCreateError::InvalidPid);
+    }
+    let requested_root_pid = set_tid.get(root_level).copied().unwrap_or(0);
+    let pid_max = PID_MAX.min(MAX_PID);
+    if requested_root_pid > pid_max {
+        return Err(ProcessCreateError::InvalidPid);
+    }
+
     // Reserve parent child slot BEFORE allocating any resources.
     // If reservation fails, return ENOMEM with no cleanup needed.
     if let Some(parent_arc) = parent_process {
@@ -12266,22 +12383,28 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     }
     let mut slot_guard = ChildSlotGuard::new(ppid);
 
-    // Allocate PID via recycling scan.
+    // Allocate PID via recycling scan (or honor explicit `clone3(set_tid)` root PID).
     // Lock ordering: NEXT_PID_HINT → PROCESS_TABLE (consistent with all paths).
-    //
-    // Kernel stack deallocation is deferred via call_rcu(), so a recycled PID's
-    // stack slot may still be mapped. If allocate_kernel_stack returns AlreadyMapped,
-    // advance the hint past that PID and retry with the next candidate.
     let mut hint_guard = NEXT_PID_HINT.lock();
 
-    // A PID may be free in PROCESS_TABLE while its old stack callback is still
-    // queued. Scan the complete bounded PID space so one busy recycled PID (or
-    // even a large teardown wave) never becomes a false global admission failure.
     const MAX_STACK_RETRIES: usize = PID_MAX;
     let mut stack_retries = 0;
     let mut flushed_pending_stacks = false;
     let (pid, stack_base, stack_top, stack_phys, stack_rcu) = loop {
-        let pid = {
+        let pid = if requested_root_pid != 0 {
+            let table = PROCESS_TABLE.read();
+            let reaping = REAPING_PID_STATE.lock();
+            let is_free = table
+                .get(requested_root_pid)
+                .map(|slot| slot.is_none())
+                .unwrap_or(true)
+                && !reaping_pid_is_set(&reaping, requested_root_pid)
+                && !crate::rcu::is_stack_callback_pending(requested_root_pid);
+            if !is_free {
+                return Err(ProcessCreateError::PidAlreadyExists);
+            }
+            requested_root_pid
+        } else {
             let table = PROCESS_TABLE.read();
             // Leave the reuse window only after a window's worth of
             // candidates were busy with deferred stack reclamation.
@@ -12292,6 +12415,9 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         match allocate_kernel_stack(pid) {
             Ok((base, top, phys, permit)) => break (pid, base, top, phys, permit),
             Err(KernelStackError::AlreadyMapped | KernelStackError::ReclaimPending) => {
+                if requested_root_pid != 0 {
+                    return Err(ProcessCreateError::PidAlreadyExists);
+                }
                 // Stack slot still mapped from RCU-deferred free; skip this PID.
                 stack_retries += 1;
                 if stack_retries >= MAX_STACK_RETRIES {
@@ -12303,12 +12429,6 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                         KernelStackError::AlreadyMapped,
                     ));
                 }
-                // Advance hint past the stale PID so the next scan starts beyond it.
-                // The slot is None in PROCESS_TABLE, so the allocator will normally
-                // return it again on wrap-around. However, with forward-scanning and
-                // a large PID space (32768), the RCU grace period will almost certainly
-                // complete before the allocator wraps back to this PID.
-                let pid_max = PID_MAX.min(MAX_PID);
                 *hint_guard = if pid >= pid_max { 1 } else { pid + 1 };
                 continue;
             }
@@ -12318,9 +12438,6 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                         || crate::kstack_flush::cached_frame_count() > 0)
                     && x86_64::instructions::interrupts::are_enabled() =>
             {
-                // Under memory pressure, reclaim frames held in the batched
-                // kernel-stack TLB flush queue before failing process creation.
-                // Drop `NEXT_PID_HINT` before invoking the cross-CPU flush.
                 flushed_pending_stacks = true;
                 drop(hint_guard);
                 crate::kstack_flush::complete_now();
@@ -12379,104 +12496,89 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         }
     }
 
-    // PID Namespace & Mount Namespace: inherit from caller snapshot when provided
-    // (`fork` fast path) or in ONE PROCESS_TABLE + parent PCB lock acquisition.
-    let (target_ns, target_mnt_ns) = if let Some(ns) = parent_ns {
-        ns
-    } else if ppid == 0 {
-        (
-            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
-            crate::mount_namespace::ROOT_MNT_NAMESPACE.clone(),
-        )
-    } else {
-        let table = PROCESS_TABLE.lock();
-        if let Some(Some(parent)) = table.get(ppid) {
-            let p = parent.lock();
-            (
-                p.pid_ns_for_children.clone(),
-                p.mount_ns_for_children.clone(),
-            )
-        } else {
-            (
-                crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
-                crate::mount_namespace::ROOT_MNT_NAMESPACE.clone(),
-            )
-        }
-    };
-
     // Assign PID chain and populate kernel stack + namespaces + root creds in ONE PCB lock.
-    let pid_publication_sources =
-        match crate::pid_namespace::assign_pid_chain(target_ns.clone(), pid) {
-            Ok(chain) => {
-                let Some(publication_sources) =
-                    crate::pid_namespace::PidPublicationSources::from_chain(&chain)
-                else {
-                    let mut proc = process.lock();
-                    proc.kernel_stack = stack_base;
-                    proc.kernel_stack_top = stack_top;
-                    proc.kernel_stack_phys = Some(stack_phys);
-                    proc.kernel_stack_rcu = Some(stack_rcu);
-                    proc.pid_ns_chain = chain;
-                    drop(proc);
-                    cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
-                    return Err(ProcessCreateError::NamespaceError);
-                };
-                // Observability: Register watchdog before taking `process.lock()`
-                // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
-                // extra post-publish `process.lock()` on every fork/clone). On any
-                // publish failure, `cleanup_unpublished_process_resources` unregisters it.
-                let now_ms = time::current_timestamp_ms();
-                let cfg = WatchdogConfig {
-                    task_id: pid as u64,
-                    timeout_ms: WATCHDOG_TIMEOUT_MS,
-                };
-                let wd_handle = match register_watchdog(cfg, now_ms) {
-                    Ok(handle) => Some(handle),
-                    Err(_) => {
-                        kprintln!(
-                            "  Warning: Failed to register watchdog for PID {} (slots full)",
-                            pid
-                        );
-                        None
-                    }
-                };
+    let pid_publication_sources = match crate::pid_namespace::assign_pid_chain_with_requested(
+        target_ns.clone(),
+        pid,
+        set_tid,
+    ) {
+        Ok(chain) => {
+            let Some(publication_sources) =
+                crate::pid_namespace::PidPublicationSources::from_chain(&chain)
+            else {
                 let mut proc = process.lock();
                 proc.kernel_stack = stack_base;
                 proc.kernel_stack_top = stack_top;
                 proc.kernel_stack_phys = Some(stack_phys);
                 proc.kernel_stack_rcu = Some(stack_rcu);
-                proc.watchdog_handle = wd_handle;
-                if ppid == 0 {
-                    proc.credentials
-                        .replace_unpublished(Credentials::with_ids(0, 0, 0, 0));
-                }
                 proc.pid_ns_chain = chain;
-                if !Arc::ptr_eq(&proc.pid_ns_for_children, &target_ns) {
-                    proc.pid_ns_for_children = target_ns;
-                }
-                if !Arc::ptr_eq(&proc.mount_ns, &target_mnt_ns) {
-                    proc.mount_ns = target_mnt_ns.clone();
-                }
-                bump_fs_ctx_mutation_seq();
-                if !Arc::ptr_eq(&proc.mount_ns_for_children, &target_mnt_ns) {
-                    proc.mount_ns_for_children = target_mnt_ns;
-                }
-                proc.procfs_unpublished = procfs_unpublished;
-                publication_sources
-            }
-            Err(e) => {
-                kprintln!("Error: Failed to assign PID namespace chain: {:?}", e);
-                let _ = e;
-                let mut proc = process.lock();
-                proc.kernel_stack = stack_base;
-                proc.kernel_stack_top = stack_top;
-                proc.kernel_stack_phys = Some(stack_phys);
-                proc.kernel_stack_rcu = Some(stack_rcu);
                 drop(proc);
                 cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
                 return Err(ProcessCreateError::NamespaceError);
+            };
+            // Observability: Register watchdog before taking `process.lock()`
+            // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
+            // extra post-publish `process.lock()` on every fork/clone). On any
+            // publish failure, `cleanup_unpublished_process_resources` unregisters it.
+            let now_ms = time::current_timestamp_ms();
+            let cfg = WatchdogConfig {
+                task_id: pid as u64,
+                timeout_ms: WATCHDOG_TIMEOUT_MS,
+            };
+            let wd_handle = match register_watchdog(cfg, now_ms) {
+                Ok(handle) => Some(handle),
+                Err(_) => {
+                    kprintln!(
+                        "  Warning: Failed to register watchdog for PID {} (slots full)",
+                        pid
+                    );
+                    None
+                }
+            };
+            let mut proc = process.lock();
+            proc.kernel_stack = stack_base;
+            proc.kernel_stack_top = stack_top;
+            proc.kernel_stack_phys = Some(stack_phys);
+            proc.kernel_stack_rcu = Some(stack_rcu);
+            proc.watchdog_handle = wd_handle;
+            if ppid == 0 {
+                proc.credentials
+                    .replace_unpublished(Credentials::with_ids(0, 0, 0, 0));
             }
-        };
+            proc.pid_ns_chain = chain;
+            if !Arc::ptr_eq(&proc.pid_ns_for_children, &target_ns) {
+                proc.pid_ns_for_children = target_ns;
+            }
+            if !Arc::ptr_eq(&proc.mount_ns, &target_mnt_ns) {
+                proc.mount_ns = target_mnt_ns.clone();
+            }
+            bump_fs_ctx_mutation_seq();
+            if !Arc::ptr_eq(&proc.mount_ns_for_children, &target_mnt_ns) {
+                proc.mount_ns_for_children = target_mnt_ns;
+            }
+            proc.procfs_unpublished = procfs_unpublished;
+            publication_sources
+        }
+        Err(e) => {
+            kprintln!("Error: Failed to assign PID namespace chain: {:?}", e);
+            let mut proc = process.lock();
+            proc.kernel_stack = stack_base;
+            proc.kernel_stack_top = stack_top;
+            proc.kernel_stack_phys = Some(stack_phys);
+            proc.kernel_stack_rcu = Some(stack_rcu);
+            drop(proc);
+            cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
+            return Err(match e {
+                crate::pid_namespace::PidNamespaceError::PidAlreadyExists => {
+                    ProcessCreateError::PidAlreadyExists
+                }
+                crate::pid_namespace::PidNamespaceError::InvalidPid => {
+                    ProcessCreateError::InvalidPid
+                }
+                _ => ProcessCreateError::NamespaceError,
+            });
+        }
+    };
 
     // Namespace mapping and PCB publication are one lifecycle
     // transaction. Lock order is namespace sources (root->leaf) ->

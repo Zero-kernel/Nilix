@@ -2642,6 +2642,12 @@ impl CgroupNode {
         *self.delegate_uid.lock()
     }
 
+    /// Returns `true` if this cgroup has started deletion (`rmdir`).
+    #[inline]
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::Acquire)
+    }
+
     /// Returns `true` if this cgroup (or any ancestor) is delegated to `uid`.
     ///
     /// Walks the ancestor chain upward; stops at the first match.
@@ -4046,6 +4052,17 @@ pub fn attach_task_by_id(id: CgroupId, task: TaskId) -> Result<(), CgroupError> 
     } else {
         Ok(())
     }
+}
+
+/// Strict variant of [`attach_task_by_id`] for `clone3(CLONE_INTO_CGROUP)`:
+/// fails with [`CgroupError::NotFound`] if the target cgroup was deleted or
+/// does not exist rather than silently succeeding.
+pub fn attach_task_strict(id: CgroupId, task: TaskId) -> Result<(), CgroupError> {
+    if id == 0 {
+        return ROOT_CGROUP.attach_task(task);
+    }
+    let cg = lookup_cgroup(id).ok_or(CgroupError::NotFound)?;
+    cg.attach_task(task)
 }
 
 /// Zero-`Arc::clone` task detach for root cgroup (`id == 0`) on exit hot paths.
