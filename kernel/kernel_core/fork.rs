@@ -3512,6 +3512,10 @@ pub struct SharedPage {
     /// Bitmask of additional kernel linear aliases (`SECRET_ALIAS_LOW`,
     /// `SECRET_ALIAS_BOOT_ID`) unmapped for `memfd_secret(447)` pages.
     pub secret_aliases: u8,
+    /// True when this slot mirrors an earlier physical frame in the same
+    /// `SharedAnonPages` (e.g. eBPF `BPF_MAP_TYPE_RINGBUF` double-mapped data ring):
+    /// holds its own `PAGE_REF_COUNT` pin without a duplicate cgroup charge.
+    pub is_alias: bool,
 }
 
 /// Result of attempting to resolve a non-present shared-anonymous or demand page.
@@ -4785,6 +4789,7 @@ unsafe fn handle_shared_page_fault_locked(
                         phys_addr: frame.start_address().as_u64() as usize,
                         owner: proc.cgroup_id,
                         secret_aliases: 0,
+                        is_alias: false,
                     });
                 }
                 charge.commit();
@@ -5549,6 +5554,7 @@ impl SharedAnonPages {
                 phys_addr,
                 owner,
                 secret_aliases,
+                is_alias: false,
             });
             charge.commit();
         }
@@ -5584,10 +5590,71 @@ impl SharedAnonPages {
                 phys_addr,
                 owner,
                 secret_aliases: 0,
+                is_alias: false,
             });
             charge.commit();
         }
         Ok(())
+    }
+
+    /// Allocate a double-mapped ring-buffer `SharedAnonPages` object containing
+    /// `prefix_pages` metadata pages followed by `data_pages` physical data frames
+    /// mapped twice consecutively (`prefix_pages + 2 * data_pages` total virtual pages),
+    /// matching Linux `BPF_MAP_TYPE_RINGBUF`'s contiguous wraparound `mmap` layout.
+    pub fn try_new_ringbuf_double_mapped(
+        prefix_pages: usize,
+        data_pages: usize,
+        owner: crate::cgroup::CgroupId,
+    ) -> Result<Arc<Self>, ()> {
+        if data_pages == 0 || !data_pages.is_power_of_two() {
+            return Err(());
+        }
+        let primary_pages = prefix_pages.checked_add(data_pages).ok_or(())?;
+        let total_pages = primary_pages.checked_add(data_pages).ok_or(())?;
+        let total_bytes = total_pages.checked_mul(0x1000).ok_or(())?;
+        let backing = Self::try_new(total_bytes)?;
+        {
+            let mut pages = backing.pages.lock();
+            let mut allocator = FrameAllocator::new();
+            // 1. Allocate primary physical frames for `[0 .. prefix_pages + data_pages)`.
+            for idx in 0..primary_pages {
+                let charge =
+                    crate::cgroup::FaultMemoryCharge::try_new(owner, 0x1000).map_err(|_| ())?;
+                let frame = allocator.allocate_frame().ok_or(())?;
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
+                    allocator.deallocate_frame(frame);
+                    return Err(());
+                }
+                let virt = mm::page_table::phys_to_virt(frame.start_address());
+                // lint-repr-c-copy: allow (zero-fill freshly allocated 4 KiB shared ringbuf frame)
+                let page_slice =
+                    unsafe { core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), 4096) };
+                page_slice.fill(0);
+                pages[idx] = Some(SharedPage {
+                    phys_addr,
+                    owner,
+                    secret_aliases: 0,
+                    is_alias: false,
+                });
+                charge.commit();
+            }
+            // 2. Populate mirror slots `[prefix_pages + data_pages .. prefix_pages + 2*data_pages)`
+            //    aliasing the exact same physical data frames with an extra `PAGE_REF_COUNT` pin.
+            for i in 0..data_pages {
+                let primary_phys = pages[prefix_pages + i].as_ref().ok_or(())?.phys_addr;
+                PAGE_REF_COUNT
+                    .acquire_shared_mapping(primary_phys)
+                    .map_err(|_| ())?;
+                pages[primary_pages + i] = Some(SharedPage {
+                    phys_addr: primary_phys,
+                    owner,
+                    secret_aliases: 0,
+                    is_alias: true,
+                });
+            }
+        }
+        Ok(backing)
     }
 
     /// Read bytes from materialized shared backing pages at `offset`.
@@ -5782,7 +5849,9 @@ impl Drop for SharedAnonPages {
                     allocator.deallocate_frame(frame);
                 }
             }
-            crate::cgroup::uncharge_memory(page.owner, 0x1000);
+            if !page.is_alias {
+                crate::cgroup::uncharge_memory(page.owner, 0x1000);
+            }
             #[cfg(feature = "syscall_test")]
             if let Some(epoch) = release_epoch {
                 released += 1;
@@ -7629,6 +7698,7 @@ pub fn run_cow_refcount_self_test() {
                 phys_addr: shared_phys,
                 owner,
                 secret_aliases: 0,
+                is_alias: false,
             });
         })
         .expect("shared probe slot lock");

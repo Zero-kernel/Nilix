@@ -5388,6 +5388,34 @@ pub(super) fn sys_mmap(
                 None,
             );
         }
+        // Check `BPF_MAP_TYPE_RINGBUF` consumer/producer/data ring mmap outside PCB lock.
+        let bpf_rb_extract = {
+            let proc = held_proc.as_ref().expect("held_proc initialized");
+            super::uring_security::extract_bpf_ringbuf_for_mmap(proc, fd)
+        };
+        if let Some((map_state, can_read, owner_cgroup)) = bpf_rb_extract {
+            drop(held_proc);
+            let (backing, page_offset) = super::uring_security::init_bpf_ringbuf_mmap_backing(
+                &map_state,
+                can_read,
+                owner_cgroup,
+                offset as u64,
+                length_aligned,
+                is_shared,
+                prot,
+            )?;
+            drop(map_state);
+            return mmap_attach_shared_backing_slice(
+                addr,
+                length_aligned,
+                prot,
+                shape.fixed || shape.exact,
+                shape.fixed && !shape.exact,
+                backing,
+                page_offset,
+                None,
+            );
+        }
         // Check `memfd_secret(447)` backing outside PCB/MmState locks.
         let secretmem_extract = {
             let proc = held_proc.as_ref().expect("held_proc initialized");
