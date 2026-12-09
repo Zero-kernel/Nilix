@@ -1052,42 +1052,37 @@ impl GlobalPageCache {
         let max_scan = self.nr_pages.load(Ordering::Relaxed) as usize;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
-            // Phase 1: Pop candidate from LRU. Allocator-triggered reclaim uses
-            // try_lock to avoid self-deadlock if a slab/buddy refill runs while
-            // this CPU holds LRU; ordinary admission waits on brief contention.
-            let (detached_idx, page) = {
-                let mut lru = if nonblocking {
-                    let Some(guard) = self.lru.try_lock() else {
-                        contended = true;
-                        break;
-                    };
-                    guard
-                } else {
-                    self.lru.lock()
-                };
-                match lru.detach_tail() {
-                    Some(detached) => detached,
-                    None => break,
-                }
-            };
-            // LRU lock released here
-            scanned += 1;
-
-            // Phase 2: under the index write lock, verify both identity and
-            // reclaimability. Allocator-triggered reclaim uses try_write so a
-            // slab refill invoked while `add_to_cache` holds `self.index.write()`
-            // never self-deadlocks, while ordinary admission waits on readers.
-            let mut cache_index = if nonblocking {
-                let Some(guard) = self.index.try_write() else {
-                    let mut lru = self.lru.lock();
-                    lru.restore_detached(detached_idx, page);
+            // Phase 1 & 2 lock acquisition:
+            // - On the nonblocking allocator-reclaim path, acquire `index.try_write()`
+            //   then `lru.try_lock()` (canonical `index -> lru` order) BEFORE detaching
+            //   the tail so lock contention never disturbs LRU order.
+            // - On the blocking admission path, detach under `lru.lock()`, release
+            //   `lru`, then wait for `index.write()`.
+            let (mut cache_index, detached_idx, page) = if nonblocking {
+                let Some(cache_index) = self.index.try_write() else {
                     contended = true;
                     break;
                 };
-                guard
+                let Some(mut lru) = self.lru.try_lock() else {
+                    contended = true;
+                    break;
+                };
+                let Some((detached_idx, page)) = lru.detach_tail() else {
+                    break;
+                };
+                drop(lru);
+                (cache_index, detached_idx, page)
             } else {
-                self.index.write()
+                let (detached_idx, page) = {
+                    let mut lru = self.lru.lock();
+                    match lru.detach_tail() {
+                        Some(detached) => detached,
+                        None => break,
+                    }
+                };
+                (self.index.write(), detached_idx, page)
             };
+            scanned += 1;
             let still_indexed = cache_index
                 .get(&(page.inode_id, page.index))
                 .map(|indexed| Arc::ptr_eq(indexed, &page))
@@ -1279,11 +1274,12 @@ pub fn try_reserve_scratch_buf(buf: &mut alloc::vec::Vec<u8>, len: usize) -> Res
     }
     let pages_needed = len.div_ceil(PAGE_SIZE).max(1);
     for _ in 0..4 {
-        if PAGE_CACHE.shrink(pages_needed) == 0 {
-            break;
-        }
+        let shrunk = PAGE_CACHE.shrink(pages_needed);
         if buf.try_reserve_exact(len).is_ok() {
             return Ok(());
+        }
+        if shrunk == 0 {
+            break;
         }
     }
     Err(())
@@ -1362,28 +1358,27 @@ where
         return Some(page);
     }
 
-    // Pre-allocate the `Arc<PageCacheEntry>` box BEFORE requesting the physical
-    // frame, with bounded blocking clean-page reclaim if a slab refill hits
-    // contention/pressure while cache locks are released.
+    // Reserve the physical data frame FIRST so a slab refill for the metadata
+    // `Arc` cannot consume the sole evictable data frame ahead of `alloc_pfn`.
+    // Holding `entry` on the stack guarantees its `Drop` frees the frame and
+    // reverses the cgroup charge if the `Arc` allocation ultimately fails.
+    let pfn = alloc_pfn()?;
+    let entry = charge.into_entry(pfn, inode_id, index);
+
     let mut page_slot = Arc::<PageCacheEntry>::try_new_uninit();
     if page_slot.is_err() {
         for _ in 0..4 {
-            if cache.shrink(1) == 0 {
-                break;
-            }
+            let shrunk = cache.shrink(1);
             page_slot = Arc::<PageCacheEntry>::try_new_uninit();
-            if page_slot.is_ok() {
+            if page_slot.is_ok() || shrunk == 0 {
                 break;
             }
         }
     }
     let mut page_uninit = page_slot.ok()?;
-
-    let pfn = alloc_pfn()?;
-
     Arc::get_mut(&mut page_uninit)
         .expect("unique uninit PageCacheEntry Arc")
-        .write(charge.into_entry(pfn, inode_id, index));
+        .write(entry);
     // SAFETY: The line immediately above initialized `page_uninit`.
     let page = unsafe { page_uninit.assume_init() };
 
@@ -2342,14 +2337,20 @@ mod tests {
     #[test]
     fn page_cache_nonblocking_shrink_reports_contention_and_restores_lru() {
         let cache = GlobalPageCache::new(8);
-        let p = find_or_create_page_in(&cache, 108, 0, 1, |_, _| true, noop_uncharge, || Some(202))
-            .expect("insert page");
-        p.set_state(PageState::Uptodate);
-        drop(p);
+        let cold =
+            find_or_create_page_in(&cache, 108, 0, 1, |_, _| true, noop_uncharge, || Some(202))
+                .expect("insert cold page");
+        cold.set_state(PageState::Uptodate);
+        drop(cold);
+        let hot =
+            find_or_create_page_in(&cache, 108, 1, 1, |_, _| true, noop_uncharge, || Some(203))
+                .expect("insert hot page");
+        hot.set_state(PageState::Uptodate);
+        drop(hot);
 
         // Holding `index.read()` simulates a concurrent lookup on another CPU:
-        // nonblocking reclaim must report `contended = true` and restore the
-        // detached LRU entry intact so the page remains reclaimable afterward.
+        // nonblocking reclaim must report `contended = true` WITHOUT disturbing
+        // LRU order (cold page 0 must stay at the tail behind hot page 1).
         let index_reader = cache.index.read();
         assert_eq!(cache.shrink_nonblocking(1), (0, true));
         drop(index_reader);
@@ -2359,7 +2360,11 @@ mod tests {
         assert_eq!(cache.shrink_nonblocking(1), (0, true));
         drop(lru_guard);
 
-        // Once locks are released, the restored clean page reclaims normally.
+        // Once locks are released, reclaiming 1 page must evict the cold tail
+        // (index 0) and keep the newer hot page (index 1) resident.
+        assert_eq!(cache.shrink_nonblocking(1), (1, false));
+        assert!(cache.find_get_page(108, 0).is_none());
+        assert!(cache.find_get_page(108, 1).is_some());
         assert_eq!(cache.shrink_nonblocking(1), (1, false));
         assert_eq!(cache.stats().nr_pages, 0);
     }
