@@ -2888,28 +2888,49 @@ impl Vfs {
                 if !is_rw_overlay {
                     mount_flags |= MS_RDONLY;
                 }
-                // Linux `ovl_fs_params_verify`: `metacopy=on` requires redirect following
-                // (and redirect creation on writable mounts unless read-only).
-                let redirect_dir_mode = match (metacopy_opt, redirect_dir_explicit) {
-                    (true, Some(crate::overlayfs::RedirectDirMode::NoFollow)) => {
+                // Linux `ovl_fs_params_verify`:
+                // - `userxattr` is incompatible with `metacopy=on` and any redirect mode
+                //   other than `nofollow` (defaults to `nofollow` when unspecified).
+                // - `metacopy=on` requires `redirect_dir=on` on writable mounts and
+                //   redirect following (`follow` or `on` or RO default) on read-only mounts.
+                let redirect_dir_mode = if userxattr_opt {
+                    if metacopy_opt {
                         return Err(SyscallError::EINVAL);
                     }
-                    (true, Some(crate::overlayfs::RedirectDirMode::Off)) if is_rw_overlay => {
-                        return Err(SyscallError::EINVAL);
-                    }
-                    (true, None) => {
-                        if is_rw_overlay {
-                            crate::overlayfs::RedirectDirMode::On
-                        } else {
-                            crate::overlayfs::RedirectDirMode::Follow
+                    match redirect_dir_explicit {
+                        None | Some(crate::overlayfs::RedirectDirMode::NoFollow) => {
+                            crate::overlayfs::RedirectDirMode::NoFollow
                         }
+                        Some(_) => return Err(SyscallError::EINVAL),
                     }
-                    (_, Some(mode)) => mode,
-                    (false, None) => {
-                        if is_rw_overlay {
-                            crate::overlayfs::RedirectDirMode::Off
-                        } else {
-                            crate::overlayfs::RedirectDirMode::Follow
+                } else {
+                    match (metacopy_opt, redirect_dir_explicit) {
+                        (true, Some(crate::overlayfs::RedirectDirMode::NoFollow)) => {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        (
+                            true,
+                            Some(
+                                crate::overlayfs::RedirectDirMode::Off
+                                | crate::overlayfs::RedirectDirMode::Follow,
+                            ),
+                        ) if is_rw_overlay => {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        (true, None) => {
+                            if is_rw_overlay {
+                                crate::overlayfs::RedirectDirMode::On
+                            } else {
+                                crate::overlayfs::RedirectDirMode::Follow
+                            }
+                        }
+                        (_, Some(mode)) => mode,
+                        (false, None) => {
+                            if is_rw_overlay {
+                                crate::overlayfs::RedirectDirMode::Off
+                            } else {
+                                crate::overlayfs::RedirectDirMode::Follow
+                            }
                         }
                     }
                 };

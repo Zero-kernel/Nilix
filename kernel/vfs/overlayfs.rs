@@ -601,12 +601,20 @@ impl OverlayFs {
         if lowers.is_empty() || lowers.len() > MAX_LOWER_LAYERS {
             return Err(FsError::Invalid);
         }
-        // Linux `ovl_fs_params_verify`: metacopy requires redirect following (and creation if rw).
+        // Linux `ovl_fs_params_verify`:
+        // - `userxattr` is incompatible with `metacopy=on` and any redirect mode other
+        //   than `NoFollow` (unprivileged users can set `user.overlay.*` xattrs).
+        // - `metacopy=on` requires `redirect_dir=on` on writable mounts and redirect
+        //   following on read-only mounts.
+        if config.userxattr && (config.metacopy || config.redirect_dir != RedirectDirMode::NoFollow)
+        {
+            return Err(FsError::Invalid);
+        }
         if config.metacopy {
             if config.redirect_dir == RedirectDirMode::NoFollow {
                 return Err(FsError::Invalid);
             }
-            if upper.is_some() && config.redirect_dir == RedirectDirMode::Off {
+            if upper.is_some() && config.redirect_dir != RedirectDirMode::On {
                 return Err(FsError::Invalid);
             }
         }
@@ -3916,12 +3924,18 @@ impl Inode for OverlayInode {
                 return Ok(prepared.finalize_fifo(inode, flags, end));
             }
             FileType::Regular => {
-                // Only writable opens of regular files trigger full data copy-up
-                // (including lazy data copy-up for `metacopy` upper files; `O_TRUNC`
-                // avoids copying discarded lower bytes).
+                // Writable opens without `O_TRUNC` trigger full data copy-up here
+                // (including lazy data copy-up for `metacopy` upper files).
+                // For `O_TRUNC`, defer copy-up/truncation until `finish_open_using()`
+                // calls `truncate(0)` after LSM, Landlock, swap-file, and FD/cap checks
+                // succeed (KSA-004 atomic open contract), failing fast only on RO mounts.
                 if flags.is_writable() {
                     let fs = self.upgrade_fs()?;
-                    fs.copy_up_data_standalone(&self, flags.is_truncate())?;
+                    if flags.is_truncate() {
+                        let _ = fs.upper_layer()?;
+                    } else {
+                        fs.copy_up_data_standalone(&self, false)?;
+                    }
                 }
             }
             FileType::Directory | FileType::Symlink => {}
@@ -5333,5 +5347,159 @@ mod tests {
             ovl_ro_nometa.lookup(&r_ro, "hardened.bin"),
             Err(FsError::Io)
         ));
+
+        // 5. Verify Linux `ovl_fs_params_verify` option guards:
+        //    - `metacopy=on,redirect_dir=follow` rejected on writable mount.
+        //    - `userxattr` rejected with `metacopy=on` or `redirect_dir != NoFollow`.
+        //    - `userxattr` + `RedirectDirMode::NoFollow` isolates `user.overlay.opaque`
+        //      from `trusted.overlay.opaque`.
+        let ufs2 = RamFs::try_new().expect("ufs2");
+        let ur2 = make_ramfs_dir(&ufs2, &ufs2.root_inode(), "u");
+        let wr2 = make_ramfs_dir(&ufs2, &ufs2.root_inode(), "w");
+        assert!(matches!(
+            OverlayFs::try_new_with_config(
+                layers(&[OverlayLayer::standalone(
+                    lower1.clone(),
+                    lower1.root_inode()
+                )]),
+                Some(OverlayLayer::standalone(ufs2.clone(), ur2.clone())),
+                Some(OverlayLayer::standalone(ufs2.clone(), wr2.clone())),
+                OverlayConfig {
+                    redirect_dir: RedirectDirMode::Follow,
+                    metacopy: true,
+                    userxattr: false,
+                },
+            ),
+            Err(FsError::Invalid)
+        ));
+        for bad_cfg in [
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::NoFollow,
+                metacopy: true,
+                userxattr: true,
+            },
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::On,
+                metacopy: false,
+                userxattr: true,
+            },
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Follow,
+                metacopy: false,
+                userxattr: true,
+            },
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Off,
+                metacopy: false,
+                userxattr: true,
+            },
+        ] {
+            assert!(matches!(
+                OverlayFs::try_new_with_config(
+                    layers(&[OverlayLayer::standalone(
+                        lower1.clone(),
+                        lower1.root_inode()
+                    )]),
+                    Some(OverlayLayer::standalone(ufs2.clone(), ur2.clone())),
+                    Some(OverlayLayer::standalone(ufs2.clone(), wr2.clone())),
+                    bad_cfg,
+                ),
+                Err(FsError::Invalid)
+            ));
+        }
+
+        // `userxattr` + `NoFollow` uses `user.overlay.opaque` (ignoring `trusted.overlay.opaque`).
+        let user_cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::NoFollow,
+            metacopy: false,
+            userxattr: true,
+        };
+        let ovl_user = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(
+                lower1.clone(),
+                lower1.root_inode(),
+            )]),
+            Some(OverlayLayer::standalone(ufs2.clone(), ur2.clone())),
+            Some(OverlayLayer::standalone(ufs2.clone(), wr2.clone())),
+            user_cfg,
+        )
+        .expect("userxattr nofollow mount");
+        let ur_root = ovl_user.root_inode();
+        // Recreate `deep` in userxattr overlay -> sets `user.overlay.opaque`, NOT `trusted.overlay.opaque`.
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let deep_node = ovl_user.lookup(&ur_root, "deep").expect("lookup deep");
+            let orig_dir = ovl_user.lookup(&deep_node, "orig").expect("lookup orig");
+            let b_file = ovl_user.lookup(&orig_dir, "b.txt").expect("lookup b.txt");
+            ovl_user
+                .unlink(&orig_dir, "b.txt", b_file.ino(), Some(false), &ctx)
+                .expect("unlink b.txt");
+            ovl_user
+                .unlink(&deep_node, "orig", orig_dir.ino(), Some(true), &ctx)
+                .expect("rmdir orig");
+            ovl_user
+                .unlink(&ur_root, "deep", deep_node.ino(), Some(true), &ctx)
+                .expect("rmdir deep");
+            let _ = ovl_user
+                .create(&ur_root, "deep", FileMode::directory(0o755), &ctx)
+                .expect("mkdir opaque deep");
+        }
+        let up_deep = ufs2.lookup(&ur2, "deep").expect("upper deep");
+        assert!(
+            crate::xattr::store_getxattr(ufs2.fs_id(), up_deep.ino(), OPAQUE_XATTR_USER, None)
+                .is_ok()
+        );
+        assert!(crate::xattr::store_getxattr(
+            ufs2.fs_id(),
+            up_deep.ino(),
+            OPAQUE_XATTR_TRUSTED,
+            None
+        )
+        .is_err());
+
+        // 6. Verify `OverlayInode::open(O_WRONLY | O_TRUNC)` does NOT prematurely truncate
+        //    pure-lower or metacopy files before `finish_open` calls `truncate(0)`.
+        let orig_ro = ovl_user.lookup(&ur_root, "orig.bin").expect("orig.bin");
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepare handle")
+            .bind_filesystem(ovl_user.clone() as Arc<dyn FileSystem>);
+        let _fd = orig_ro
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                prepared,
+            )
+            .expect("open O_WRONLY|O_TRUNC");
+        assert!(
+            ufs2.lookup(&ur2, "orig.bin").is_err(),
+            "open(O_TRUNC) must not copy-up or truncate before finish_open authorization"
+        );
+        assert_eq!(read_all(&orig_ro), b"secret-lower1-data");
+        // Subsequent `truncate(0)` (invoked by `finish_open_using`) creates 0-byte upper file.
+        orig_ro.truncate(0).expect("deferred truncate(0)");
+        assert_eq!(orig_ro.stat().expect("truncated stat").size, 0);
+        assert_eq!(read_all(&orig_ro), b"");
+
+        // Also verify `open(O_WRONLY | O_TRUNC)` on a metacopy upper file does not clear
+        // `metacopy` or lose data before `truncate(0)` is called.
+        let prepared_mc = PreparedFileHandle::try_new()
+            .expect("prepare mc handle")
+            .bind_filesystem(ovl2.clone() as Arc<dyn FileSystem>);
+        let _fd_mc = b2
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                prepared_mc,
+            )
+            .expect("open metacopy O_WRONLY|O_TRUNC");
+        assert_eq!(
+            read_all(&b2),
+            b"from-lower1-deep",
+            "open(O_TRUNC) on metacopy file must preserve lower data until finish_open truncates"
+        );
+        b2.truncate(0).expect("deferred truncate(0) on metacopy");
+        assert_eq!(b2.stat().expect("b2 truncated stat").size, 0);
+        assert_eq!(read_all(&b2), b"");
     }
 }
