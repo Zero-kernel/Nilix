@@ -730,6 +730,48 @@ impl LruList {
         (None, scanned)
     }
 
+    /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*`):
+    /// walks `Inactive` or `Active` from tail toward head without unlinking,
+    /// demoting, or clearing `referenced` on entries owned by other cgroups.
+    ///
+    /// Returns `(detached_candidate, extra_scanned, reached_end)`.
+    fn detach_owner_reclaim_candidate(
+        &mut self,
+        from_active: bool,
+        owner_cgroup_id: u64,
+        scan_budget: usize,
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
+        let mut scanned = 0usize;
+        let mut cur = if from_active {
+            self.active_tail
+        } else {
+            self.inactive_tail
+        };
+        while cur != u64::MAX && scanned < scan_budget {
+            let prev_idx = self.entries[cur as usize].prev;
+            let owner_matches = self.entries[cur as usize]
+                .entry
+                .as_ref()
+                .map(|p| p.owner_cgroup_id == owner_cgroup_id)
+                .unwrap_or(false);
+            if !owner_matches {
+                scanned += 1;
+                cur = prev_idx;
+                continue;
+            }
+            if self.entries[cur as usize].referenced {
+                scanned += 1;
+                self.unlink_node(cur);
+                self.entries[cur as usize].referenced = false;
+                self.link_front(cur, true);
+                cur = prev_idx;
+                continue;
+            }
+            return (self.detach(cur).map(|page| (cur, page)), scanned, false);
+        }
+        (None, scanned, cur == u64::MAX)
+    }
+
     /// Detach the coldest tail entry (Inactive first, Active fallback) for self-tests.
     fn detach_tail(&mut self) -> Option<(u64, Arc<PageCacheEntry>)> {
         let idx = if self.inactive_tail != u64::MAX {
@@ -1359,6 +1401,11 @@ impl GlobalPageCache {
                         && lru.entries[c].active == phase_active
                         && lru.entries[c].next == cursor_expected_next;
                     if !still_valid {
+                        // A concurrent reclaim/removal moved or detached the saved
+                        // cursor node (e.g. moving an Active entry to Inactive after
+                        // Inactive was already scanned): mark drift so OOM rechecks
+                        // before ever certifying exhaustion.
+                        saw_list_drift = true;
                         cursor = if phase_active {
                             lru.active_tail
                         } else {
@@ -1566,6 +1613,7 @@ impl GlobalPageCache {
                         &mut lru,
                         remaining_budget,
                         allow_active_demote,
+                        owner_cgroup_id,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
                     )
@@ -1587,6 +1635,7 @@ impl GlobalPageCache {
                         &mut lru,
                         remaining_budget,
                         allow_active_demote,
+                        owner_cgroup_id,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
                     );
@@ -1675,6 +1724,7 @@ impl GlobalPageCache {
         lru: &mut LruList,
         remaining_budget: usize,
         allow_active_demote: bool,
+        owner_cgroup_id: Option<u64>,
         local_inactive_rem: &mut Option<usize>,
         local_active_rem: &mut Option<usize>,
     ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
@@ -1687,15 +1737,16 @@ impl GlobalPageCache {
             let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
             if rem_inact > 0 {
                 let step_budget = budget.min(rem_inact);
-                let (cand, extra) = lru.detach_reclaim_candidate(step_budget, false);
+                let (cand, extra, reached_end) = if let Some(owner) = owner_cgroup_id {
+                    lru.detach_owner_reclaim_candidate(false, owner, step_budget)
+                } else {
+                    let (c, e) = lru.detach_reclaim_candidate(step_budget, false);
+                    (c, e, lru.inactive_tail == u64::MAX)
+                };
                 total_extra = total_extra.saturating_add(extra);
                 let consumed = extra.saturating_add(usize::from(cand.is_some()));
                 let next_rem = rem_inact.saturating_sub(consumed);
-                *local_inactive_rem = Some(if lru.inactive_tail == u64::MAX {
-                    0
-                } else {
-                    next_rem
-                });
+                *local_inactive_rem = Some(if reached_end { 0 } else { next_rem });
                 if cand.is_some() {
                     return (cand, total_extra, false);
                 }
@@ -1711,15 +1762,30 @@ impl GlobalPageCache {
             if rem_act == 0 || lru.active_count == 0 {
                 return (None, total_extra, true);
             }
-            let (cand, extra) = lru.detach_active_reclaim_candidate(budget);
+            let (cand, extra, reached_end) = if let Some(owner) = owner_cgroup_id {
+                lru.detach_owner_reclaim_candidate(true, owner, budget.min(rem_act))
+            } else {
+                let (c, e) = lru.detach_active_reclaim_candidate(budget);
+                (c, e, lru.active_tail == u64::MAX)
+            };
             total_extra = total_extra.saturating_add(extra);
             if cand.is_some() {
-                *local_active_rem = Some(rem_act.saturating_sub(1));
+                *local_active_rem = Some(rem_act.saturating_sub(if owner_cgroup_id.is_some() {
+                    extra.saturating_add(1)
+                } else {
+                    1
+                }));
                 return (cand, total_extra, false);
             }
-            if lru.active_tail == u64::MAX {
+            if reached_end {
                 *local_active_rem = Some(0);
                 return (None, total_extra, true);
+            }
+            if owner_cgroup_id.is_some() {
+                *local_active_rem = Some(rem_act.saturating_sub(extra));
+                if *local_active_rem == Some(0) {
+                    return (None, total_extra, true);
+                }
             }
             return (None, total_extra, false);
         }

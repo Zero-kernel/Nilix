@@ -95,6 +95,9 @@ struct RmapSlot {
 }
 
 impl RmapSlot {
+    /// Zero-initialized representation so the static global `KERNEL_RMAP` lives
+    /// completely in `.bss` (0 bytes in ELF `.data`). `RmapShard::ensure_init()`
+    /// initializes sentinel links before the first insertion.
     const fn empty() -> Self {
         Self {
             phys_addr: 0,
@@ -102,8 +105,8 @@ impl RmapSlot {
             va: 0,
             flags: 0,
             in_use: false,
-            hash_next: NONE_SLOT,
-            free_next: NONE_SLOT,
+            hash_next: 0,
+            free_next: 0,
         }
     }
 }
@@ -123,8 +126,8 @@ impl RmapShard {
             initialized: false,
             count: 0,
             overflow_drops: 0,
-            free_head: NONE_SLOT,
-            buckets: [NONE_SLOT; RMAP_BUCKETS_PER_SHARD],
+            free_head: 0,
+            buckets: [0; RMAP_BUCKETS_PER_SHARD],
             slots: [RmapSlot::empty(); RMAP_SLOTS_PER_SHARD],
         }
     }
@@ -134,7 +137,9 @@ impl RmapShard {
         if self.initialized {
             return;
         }
+        self.buckets.fill(NONE_SLOT);
         for i in 0..RMAP_SLOTS_PER_SHARD {
+            self.slots[i].hash_next = NONE_SLOT;
             self.slots[i].free_next = if i + 1 < RMAP_SLOTS_PER_SHARD {
                 (i + 1) as u16
             } else {
