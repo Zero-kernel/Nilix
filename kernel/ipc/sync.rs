@@ -2231,8 +2231,13 @@ impl Drop for KRwSemReadGuard<'_> {
 }
 
 /// RAII exclusive write guard for [`KRwSem`].
+///
+/// Intentionally `!Send` (`PhantomData<*const ()>`) so safe code cannot transfer
+/// ownership to another task where `write_unlock`/`downgrade_write` would panic
+/// on the `writer_owner` check.
 pub struct KRwSemWriteGuard<'a> {
     sem: &'a KRwSem,
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl<'a> KRwSemWriteGuard<'a> {
@@ -2374,7 +2379,10 @@ impl KRwSem {
     /// Acquire an exclusive write lock returning an RAII guard.
     pub fn write(&self) -> Result<KRwSemWriteGuard<'_>, WaitOutcome> {
         self.write_lock()?;
-        Ok(KRwSemWriteGuard { sem: self })
+        Ok(KRwSemWriteGuard {
+            sem: self,
+            _not_send: core::marker::PhantomData,
+        })
     }
 
     /// Release an exclusive write lock.

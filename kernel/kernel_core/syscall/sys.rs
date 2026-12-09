@@ -445,6 +445,11 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     // Update PCB and get info needed for reschedule decision
     let proc_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
     let mut proc = proc_arc.lock();
+    // Protect PF_KTHREAD (Linux PF_NO_SETAFFINITY) and tasks holding a live
+    // scheduler admission reservation (`Provisioning`) from affinity mutation.
+    if proc.is_kthread || proc.state == ProcessState::Provisioning {
+        return Err(SyscallError::EINVAL);
+    }
     // Global CBS admission covers all online CPUs; disallow narrowing a
     // SCHED_DEADLINE task's affinity below the online CPU set (matching Linux).
     let online_mask = crate::process::sched_online_cpu_mask();

@@ -12178,12 +12178,30 @@ pub(crate) struct ThreadSharedSubArcs {
     pub fs: Arc<crate::fs_context::FsContextHandle>,
 }
 
+/// Pre-publication Ring-0 setup for `PF_KTHREAD` tasks so `is_kthread`,
+/// `memory_space == 0`, EEVDF `nice`/weight, `allowed_cpus`, and initial
+/// `Context` are committed before `PROCESS_TABLE` exposes the PID.
+pub(crate) struct KthreadPcbSetup {
+    pub entry_addr: u64,
+    pub kthread_id: u64,
+    pub pinned_cpu: Option<usize>,
+    pub nice: i8,
+}
+
+pub(crate) fn create_kthread_process_arc<N: IntoProcessNameSnapshot>(
+    name: N,
+    priority: Priority,
+    setup: KthreadPcbSetup,
+) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
+    create_process_arc_inner(name, 0, priority, None, None, false, None, &[], Some(setup))
+}
+
 pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     name: N,
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, false, None, &[])
+    create_process_arc_inner(name, ppid, priority, None, None, false, None, &[], None)
 }
 
 /// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
@@ -12195,7 +12213,8 @@ pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
     ppid: ProcessId,
     priority: Priority,
 ) -> Result<ProcessId, ProcessCreateError> {
-    create_process_arc_inner(name, ppid, priority, None, None, true, None, &[]).map(|(pid, _)| pid)
+    create_process_arc_inner(name, ppid, priority, None, None, true, None, &[], None)
+        .map(|(pid, _)| pid)
 }
 
 /// `clone3(set_tid)`-aware counterpart to [`create_process_for_clone`].
@@ -12219,6 +12238,7 @@ pub(crate) fn create_process_for_clone_with_set_tid<N: IntoProcessNameSnapshot>(
         true,
         None,
         set_tid,
+        None,
     )
 }
 
@@ -12244,6 +12264,7 @@ pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
         true,
         None,
         &[],
+        None,
     )
 }
 
@@ -12268,6 +12289,7 @@ pub(crate) fn create_process_arc_for_fork_with_set_tid<N: IntoProcessNameSnapsho
         true,
         None,
         set_tid,
+        None,
     )
 }
 
@@ -12294,6 +12316,7 @@ pub(crate) fn create_process_arc_for_thread<N: IntoProcessNameSnapshot>(
         true,
         Some(shared),
         &[],
+        None,
     )
 }
 
@@ -12319,6 +12342,7 @@ pub(crate) fn create_process_arc_for_thread_with_set_tid<N: IntoProcessNameSnaps
         true,
         Some(shared),
         set_tid,
+        None,
     )
 }
 
@@ -12334,6 +12358,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     procfs_unpublished: bool,
     shared_thread_arcs: Option<ThreadSharedSubArcs>,
     set_tid: &[ProcessId],
+    kthread_setup: Option<KthreadPcbSetup>,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
     let name = name.into_process_name_snapshot();
 
@@ -12566,6 +12591,27 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                 proc.mount_ns_for_children = target_mnt_ns;
             }
             proc.procfs_unpublished = procfs_unpublished;
+            if let Some(setup) = kthread_setup {
+                proc.is_kthread = true;
+                proc.memory_space = 0;
+                proc.user_memory_space = 0;
+                proc.state = ProcessState::Ready;
+                proc.nice = setup.nice as i32;
+                proc.refresh_eevdf_weight();
+                if let Some(cpu_id) = setup.pinned_cpu {
+                    proc.allowed_cpus = 1u64 << cpu_id;
+                }
+                let initial_rsp = crate::kthread::compute_kthread_initial_rsp(stack_top.as_u64());
+                let mut ctx = Context::new_zeroed();
+                ctx.rip = setup.entry_addr;
+                ctx.rsp = initial_rsp;
+                ctx.rdi = setup.kthread_id;
+                ctx.rbp = 0;
+                ctx.cs = 0x08;
+                ctx.ss = 0x10;
+                ctx.rflags = 0x202;
+                proc.context = ctx;
+            }
             publication_sources
         }
         Err(e) => {

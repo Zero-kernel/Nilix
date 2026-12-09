@@ -3,24 +3,26 @@
 //! Provides Linux-style deferred work execution built on [`crate::kthread`] and
 //! heap-admitted bounded queues (`mm::AdmittedDeque` / `mm::AdmittedVec`):
 //! - Dedicated or global system workqueues (`system_wq`, `system_highpri_wq`,
-//!   `system_unbound_wq`) backed by kernel worker threads (or cooperative inline
-//!   soft-progress fallback before workers are started).
+//!   `system_unbound_wq`) backed by kernel worker threads (lazily spawned in
+//!   task context on first submission for auto-starting system queues so boot
+//!   PID-1 reservation is undisturbed while callbacks never execute under
+//!   `SoftProgressGuard`).
 //! - Immediate work (`queue_work`) and timer-driven delayed work
-//!   (`queue_delayed_work`), with automatic promotion via [`poll_all_delayed_work`].
+//!   (`queue_delayed_work`), with a lock-free timer hook ([`workqueue_timer_tick`])
+//!   arming soft-progress promotion ([`poll_all_delayed_work`]).
+//! - Zero-allocation dispatch bookkeeping: running slots live in a fixed inline
+//!   array (`[Option<RunningWork>; WQ_MAX_WORKERS + 1]`) so `WQ_MEM_RECLAIM`
+//!   callbacks can always be dispatched even under heap exhaustion.
 //! - Synchronous cancellation (`cancel_work_sync`) and flush barriers (`flush`),
-//!   matching Linux `cancel_work_sync()` / `flush_workqueue()` guarantees.
-//! - Strict backpressure (`max_pending`, `max_delayed`) and fallible heap admission
-//!   so work floods return `Err(WorkqueueError::QueueFull | OutOfMemory)` instead
-//!   of panicking the kernel.
+//!   matching Linux `cancel_work_sync()` / `flush_workqueue()` guarantees without
+//!   prematurely firing un-expired delayed timers.
 //!
 //! # Lock Ordering
 //!
 //! - `Workqueue::inner` is a **strict leaf spinlock**: it is NEVER held while
-//!   executing a work callback, calling `notify_wait_key`, waking kthreads, or
-//!   waiting in `flush()` / `cancel_work_sync()`.
-//! - `DELAYED_WQ_REGISTRY` is a **strict leaf spinlock**: `poll_all_delayed_work`
-//!   snapshots live `Arc<Workqueue>`s into a fixed stack array, releases the lock,
-//!   and polls each queue independently.
+//!   executing a work callback, calling `notify_wait_key`, waking/spawning/stopping
+//!   kthreads, or waiting in `flush()` / `cancel_work_sync()`.
+//! - `DELAYED_WQ_REGISTRY` and `WORKER_PASS_TABLE` are **strict leaf spinlocks**.
 
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +39,9 @@ use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
 /// Maximum number of worker kthreads per workqueue.
 pub const WQ_MAX_WORKERS: usize = 16;
 
+/// Fixed inline capacity for simultaneously active work items (zero heap alloc at dispatch).
+const MAX_RUNNING_SLOTS: usize = WQ_MAX_WORKERS + 1;
+
 /// Default maximum pending immediate work items per workqueue.
 pub const WQ_DEFAULT_MAX_PENDING: usize = 1024;
 
@@ -44,7 +49,7 @@ pub const WQ_DEFAULT_MAX_PENDING: usize = 1024;
 pub const WQ_DEFAULT_MAX_DELAYED: usize = 512;
 
 /// Maximum workqueues tracked for timer-driven delayed work polling.
-const MAX_DELAYED_WORKQUEUES: usize = 32;
+pub const MAX_DELAYED_WORKQUEUES: usize = 32;
 
 /// Work callback function pointer (zero heap allocation per item).
 pub type WorkFn = fn(usize);
@@ -61,11 +66,11 @@ impl WorkqueueFlags {
     pub const EMPTY: Self = Self(0);
     /// Workers are not pinned to a single CPU.
     pub const UNBOUND: Self = Self(1 << 0);
-    /// Workers run at elevated kernel priority.
+    /// Workers run at elevated kernel priority (EEVDF nice -10).
     pub const HIGHPRI: Self = Self(1 << 1);
     /// Work items may consume substantial CPU time.
     pub const CPU_INTENSIVE: Self = Self(1 << 2);
-    /// Workqueue participates in memory reclaim and reserves at least one rescuer worker.
+    /// Workqueue participates in memory reclaim and reserves dispatch headroom.
     pub const MEM_RECLAIM: Self = Self(1 << 3);
     /// Strictly serialize execution (`max_active == 1`, FIFO order).
     pub const ORDERED: Self = Self(1 << 4);
@@ -192,7 +197,10 @@ struct RunningWork {
 struct WorkqueueInner {
     pending: AdmittedDeque<PendingWork>,
     delayed: AdmittedVec<DelayedWork>,
-    running: AdmittedVec<RunningWork>,
+    /// Fixed inline running table so dispatch NEVER allocates heap memory
+    /// (essential for `WQ_MEM_RECLAIM` forward progress under OOM).
+    running: [Option<RunningWork>; MAX_RUNNING_SLOTS],
+    running_count: usize,
     workers: AdmittedVec<KthreadHandle>,
     next_seq: u64,
     completed: u64,
@@ -205,7 +213,8 @@ impl WorkqueueInner {
         Self {
             pending: AdmittedDeque::new(HeapClass::Scheduler),
             delayed: AdmittedVec::new(HeapClass::Scheduler),
-            running: AdmittedVec::new(HeapClass::Scheduler),
+            running: [None; MAX_RUNNING_SLOTS],
+            running_count: 0,
             workers: AdmittedVec::new(HeapClass::Scheduler),
             next_seq: 0,
             completed: 0,
@@ -214,16 +223,43 @@ impl WorkqueueInner {
         }
     }
 
-    /// True if all items with `seq <= barrier_seq` have finished (neither pending,
-    /// nor delayed, nor currently running).
+    fn insert_running(&mut self, item: RunningWork) -> bool {
+        for slot in self.running.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(item);
+                self.running_count += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove_running(&mut self, id: WorkId) {
+        for slot in self.running.iter_mut() {
+            if slot.is_some_and(|r| r.id == id) {
+                *slot = None;
+                self.running_count = self.running_count.saturating_sub(1);
+                return;
+            }
+        }
+    }
+
+    /// True if all immediate/promoted items with `seq <= barrier_seq` have finished.
+    ///
+    /// Un-expired `delayed` timers are intentionally NOT part of the immediate
+    /// flush barrier (matching Linux `flush_workqueue` semantics: future timers
+    /// are never fired prematurely).
     fn barrier_satisfied(&self, barrier_seq: u64) -> bool {
         !self.pending.iter().any(|w| w.seq <= barrier_seq)
-            && !self.delayed.iter().any(|w| w.seq <= barrier_seq)
-            && !self.running.iter().any(|w| w.seq <= barrier_seq)
+            && !self.running.iter().flatten().any(|w| w.seq <= barrier_seq)
     }
 
     fn is_running(&self, id: WorkId) -> bool {
-        self.running.iter().any(|w| w.id == id)
+        self.running.iter().flatten().any(|w| w.id == id)
+    }
+
+    fn earliest_delayed_deadline(&self) -> Option<u64> {
+        self.delayed.iter().map(|d| d.deadline_ms).min()
     }
 }
 
@@ -233,30 +269,40 @@ pub struct Workqueue {
     config: WorkqueueConfig,
     inner: Mutex<WorkqueueInner>,
     workers_started: AtomicBool,
+    /// Serializes `start_workers()` against `drain_and_destroy()`.
+    starting_workers: AtomicBool,
     _heap_charge: HeapCharge,
 }
 
 static NEXT_WQ_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WORK_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Earliest known delayed-work deadline across all registered workqueues
+/// (`u64::MAX` when no delayed work is armed). Read lock-free from timer IRQ.
+static NEXT_DELAYED_DEADLINE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
 #[inline]
-fn alloc_wq_id() -> u64 {
-    loop {
-        let id = NEXT_WQ_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
+fn alloc_wq_id() -> Result<u64, WorkqueueError> {
+    NEXT_WQ_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| WorkqueueError::QueueFull)
 }
 
 #[inline]
-fn alloc_work_id() -> WorkId {
-    loop {
-        let id = NEXT_WORK_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return WorkId(id);
-        }
-    }
+fn alloc_work_id() -> Result<WorkId, WorkqueueError> {
+    NEXT_WORK_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map(WorkId)
+        .map_err(|_| WorkqueueError::QueueFull)
+}
+
+#[inline]
+fn publish_earlier_deadline(deadline_ms: u64) {
+    let _ = NEXT_DELAYED_DEADLINE_MS.fetch_min(deadline_ms, Ordering::AcqRel);
 }
 
 struct DelayedWqRegistry {
@@ -270,14 +316,14 @@ impl DelayedWqRegistry {
         }
     }
 
-    fn register(&mut self, wq: &Arc<Workqueue>) {
+    fn register(&mut self, wq: &Arc<Workqueue>) -> Result<(), WorkqueueError> {
         let mut free_slot: Option<usize> = None;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             match slot {
                 Some(existing) => {
                     if let Some(strong) = existing.upgrade() {
                         if Arc::ptr_eq(&strong, wq) {
-                            return;
+                            return Ok(());
                         }
                     } else {
                         *slot = None;
@@ -293,8 +339,25 @@ impl DelayedWqRegistry {
                 }
             }
         }
-        if let Some(idx) = free_slot {
-            self.slots[idx] = Some(Arc::downgrade(wq));
+        let Some(idx) = free_slot else {
+            return Err(WorkqueueError::QueueFull);
+        };
+        self.slots[idx] = Some(Arc::downgrade(wq));
+        Ok(())
+    }
+
+    fn unregister_by_id(&mut self, id: u64) {
+        for slot in self.slots.iter_mut() {
+            let matches = match slot {
+                Some(w) => match w.upgrade() {
+                    Some(strong) => strong.id == id,
+                    None => true,
+                },
+                None => false,
+            };
+            if matches {
+                *slot = None;
+            }
         }
     }
 }
@@ -321,6 +384,9 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
 
         let executed = wq.run_pending_inline(8);
         if executed > 0 {
+            // Cooperative Ring-0 scheduling point between batches so self-requeueing
+            // callbacks cannot monopolize a CPU.
+            crate::scheduler_hook::cond_resched();
             continue;
         }
 
@@ -346,42 +412,72 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
 impl Workqueue {
     /// Allocate a new [`Workqueue`] without spawning worker kthreads yet.
     ///
-    /// Call [`Workqueue::start_workers`] once the scheduler is active, or drive
-    /// work deterministically via [`Workqueue::run_pending_inline`].
+    /// Fails closed with [`WorkqueueError::QueueFull`] if all
+    /// [`MAX_DELAYED_WORKQUEUES`] registry slots are occupied.
     pub fn try_new(config: WorkqueueConfig) -> Result<Arc<Self>, WorkqueueError> {
         config.validate()?;
+        let id = alloc_wq_id()?;
         let charge_bytes = arc_charge_bytes::<Self>().map_err(|_| WorkqueueError::OutOfMemory)?;
         let heap_charge = try_reserve_heap(HeapClass::Scheduler, charge_bytes)
             .map_err(|_| WorkqueueError::OutOfMemory)?
             .commit()
             .map_err(|_| WorkqueueError::OutOfMemory)?;
+
+        let mut inner = WorkqueueInner::new();
+        // Pre-reserve minimal pending headroom for `WQ_MEM_RECLAIM` so at least
+        // one reclaim work item can be queued/dispatched even under OOM.
+        if config.flags.contains(WorkqueueFlags::MEM_RECLAIM) {
+            inner
+                .pending
+                .try_reserve(1)
+                .map_err(|_| WorkqueueError::OutOfMemory)?;
+        }
+
         let wq = Arc::new(Self {
-            id: alloc_wq_id(),
+            id,
             config,
-            inner: Mutex::new(WorkqueueInner::new()),
+            inner: Mutex::new(inner),
             workers_started: AtomicBool::new(false),
+            starting_workers: AtomicBool::new(false),
             _heap_charge: heap_charge,
         });
-        DELAYED_WQ_REGISTRY.lock().register(&wq);
+        DELAYED_WQ_REGISTRY.lock().register(&wq)?;
         Ok(wq)
     }
 
     /// Spawn up to `config.max_workers` backing kernel threads for this workqueue.
+    ///
+    /// Serialized against [`Workqueue::drain_and_destroy`] so teardown can never
+    /// race with in-flight worker startup or leak a `WORKER_PASS_TABLE` slot.
     pub fn start_workers(self: &Arc<Self>) -> Result<usize, WorkqueueError> {
-        if self.workers_started.swap(true, Ordering::AcqRel) {
+        // Acquire exclusive startup gate.
+        if self
+            .starting_workers
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Ok(self.inner.lock().workers.len());
         }
 
-        // Pre-reserve worker handle storage BEFORE spawning any kthread so no
-        // spawned handle can ever be lost to an OOM push failure.
+        // Guard ensuring `starting_workers` is cleared on every return path.
+        struct StartGate<'a>(&'a AtomicBool);
+        impl Drop for StartGate<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _gate = StartGate(&self.starting_workers);
+
+        if self.workers_started.load(Ordering::Acquire) {
+            return Ok(self.inner.lock().workers.len());
+        }
+
         {
             let mut inner = self.inner.lock();
             if inner.draining {
-                self.workers_started.store(false, Ordering::Release);
                 return Err(WorkqueueError::Draining);
             }
             if inner.workers.try_reserve(self.config.max_workers).is_err() {
-                self.workers_started.store(false, Ordering::Release);
                 return Err(WorkqueueError::OutOfMemory);
             }
         }
@@ -399,9 +495,15 @@ impl Workqueue {
             chosen
         };
         let Some(pass_slot) = pass_slot else {
-            self.workers_started.store(false, Ordering::Release);
             return Err(WorkqueueError::QueueFull);
         };
+
+        // Re-check draining after installing pass_slot so a concurrent destroy
+        // that started before our `starting_workers` check cannot miss us.
+        if self.inner.lock().draining {
+            WORKER_PASS_TABLE.lock()[pass_slot] = None;
+            return Err(WorkqueueError::Draining);
+        }
 
         let priority = if self.config.flags.contains(WorkqueueFlags::HIGHPRI) {
             KTHREAD_HIGHPRI_PRIORITY
@@ -411,6 +513,9 @@ impl Workqueue {
 
         let mut spawned = 0usize;
         for _ in 0..self.config.max_workers {
+            if self.inner.lock().draining {
+                break;
+            }
             let handle = match kthread_run_with_options(
                 self.config.name,
                 priority,
@@ -422,20 +527,34 @@ impl Workqueue {
                 Err(err) => {
                     if spawned == 0 {
                         WORKER_PASS_TABLE.lock()[pass_slot] = None;
-                        self.workers_started.store(false, Ordering::Release);
                         return Err(WorkqueueError::KthreadFailed(err));
                     }
                     break;
                 }
             };
-            let push_res = self.inner.lock().workers.push_reserved(handle);
-            if let Err(untracked) = push_res {
+
+            let store_res = {
+                let mut inner = self.inner.lock();
+                if inner.draining {
+                    Err(handle)
+                } else {
+                    inner.workers.push_reserved(handle)
+                }
+            };
+            if let Err(untracked) = store_res {
                 let _ = kthread_stop(untracked);
                 break;
             }
             spawned += 1;
         }
 
+        if spawned == 0 {
+            WORKER_PASS_TABLE.lock()[pass_slot] = None;
+            return Err(WorkqueueError::Draining);
+        }
+
+        self.workers_started.store(true, Ordering::Release);
+        notify_wait_key(self.wait_key());
         Ok(spawned)
     }
 
@@ -478,7 +597,7 @@ impl Workqueue {
     fn next_delayed_wait_ns(&self, now_ms: u64) -> u64 {
         const DEFAULT_IDLE_NS: u64 = 20_000_000;
         let g = self.inner.lock();
-        let Some(min_deadline) = g.delayed.iter().map(|d| d.deadline_ms).min() else {
+        let Some(min_deadline) = g.earliest_delayed_deadline() else {
             return DEFAULT_IDLE_NS;
         };
         let delta_ms = min_deadline.saturating_sub(now_ms);
@@ -491,7 +610,7 @@ impl Workqueue {
 
     /// Enqueue an immediate work item. Fallible under backpressure or heap exhaustion.
     pub fn queue_work(&self, func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
-        let id = alloc_work_id();
+        let id = alloc_work_id()?;
         {
             let mut inner = self.inner.lock();
             if inner.draining {
@@ -522,7 +641,7 @@ impl Workqueue {
         if delay_ms == 0 {
             return self.queue_work(func, arg);
         }
-        let id = alloc_work_id();
+        let id = alloc_work_id()?;
         let deadline_ms = now_ms.saturating_add(delay_ms);
         {
             let mut inner = self.inner.lock();
@@ -545,6 +664,10 @@ impl Workqueue {
                 })
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
+        publish_earlier_deadline(deadline_ms);
+        if deadline_ms <= now_ms {
+            crate::scheduler_hook::request_soft_progress_from_irq();
+        }
         notify_wait_key(self.wait_key());
         Ok(id)
     }
@@ -561,10 +684,10 @@ impl Workqueue {
 
     /// Promote all delayed items with `deadline_ms <= now_ms` into the ready queue.
     ///
-    /// Returns the number of promoted items.
-    pub fn poll_delayed_work(&self, now_ms: u64) -> usize {
+    /// Returns `(promoted_count, earliest_remaining_deadline)`.
+    pub fn poll_delayed_work_with_next(&self, now_ms: u64) -> (usize, Option<u64>) {
         let mut promoted = 0usize;
-        {
+        let next_deadline = {
             let mut inner = self.inner.lock();
             let mut idx = 0usize;
             while idx < inner.delayed.len() {
@@ -595,32 +718,42 @@ impl Workqueue {
                     idx += 1;
                 }
             }
-        }
+            inner.earliest_delayed_deadline()
+        };
         if promoted > 0 {
             notify_wait_key(self.wait_key());
         }
-        promoted
+        (promoted, next_deadline)
+    }
+
+    /// Promote all delayed items with `deadline_ms <= now_ms` into the ready queue.
+    pub fn poll_delayed_work(&self, now_ms: u64) -> usize {
+        self.poll_delayed_work_with_next(now_ms).0
     }
 
     /// Execute up to `budget` ready work items inline in the caller's context.
     ///
-    /// Strictly respects `ORDERED` serialization, pre-reserves `running` before
-    /// popping from `pending`, and drops `inner` before invoking each callback.
+    /// Uses zero-allocation inline running slots so dispatch never fails under
+    /// heap exhaustion, strictly respects `ORDERED` serialization, and drops
+    /// `inner` before invoking each callback.
     pub fn run_pending_inline(&self, budget: usize) -> usize {
         let mut executed = 0usize;
         for _ in 0..budget {
             let item = {
                 let mut inner = self.inner.lock();
-                let ordered_busy = self.config.flags.contains(WorkqueueFlags::ORDERED)
-                    && !inner.running.is_empty();
-                if ordered_busy || inner.pending.is_empty() || inner.running.try_reserve(1).is_err()
+                let ordered_busy =
+                    self.config.flags.contains(WorkqueueFlags::ORDERED) && inner.running_count > 0;
+                if ordered_busy
+                    || inner.pending.is_empty()
+                    || inner.running_count >= MAX_RUNNING_SLOTS
                 {
                     None
                 } else if let Some(work) = inner.pending.pop_front_retaining_capacity() {
-                    let _ = inner.running.push_reserved(RunningWork {
+                    let ok = inner.insert_running(RunningWork {
                         id: work.id,
                         seq: work.seq,
                     });
+                    debug_assert!(ok, "inline running table must have free slot");
                     Some(work)
                 } else {
                     None
@@ -636,9 +769,7 @@ impl Workqueue {
 
             {
                 let mut inner = self.inner.lock();
-                if let Some(pos) = inner.running.iter().position(|r| r.id == work.id) {
-                    let _ = inner.running.remove_retaining_capacity(pos);
-                }
+                inner.remove_running(work.id);
                 inner.completed = inner.completed.saturating_add(1);
             }
             notify_wait_key(self.wait_key());
@@ -695,10 +826,11 @@ impl Workqueue {
         false
     }
 
-    /// Wait until all work items queued prior to this call have completed.
+    /// Wait until all immediate/due work items queued prior to this call have completed.
     ///
-    /// If no worker kthreads are running (e.g. early boot or hosted tests),
-    /// drives pending work inline to guarantee forward progress.
+    /// Preserves future delayed deadlines (never promotes items whose deadline
+    /// has not yet elapsed). On a workerless queue, drives ready items inline in
+    /// the caller's task context.
     pub fn flush(&self) {
         let barrier_seq = self.inner.lock().next_seq;
         if barrier_seq == 0 {
@@ -711,7 +843,9 @@ impl Workqueue {
                 return;
             }
             if !self.workers_started.load(Ordering::Acquire) {
-                let _ = self.poll_delayed_work(u64::MAX);
+                // Only promote timers that are actually due right now — never
+                // prematurely fire future delayed items.
+                let _ = self.poll_delayed_work(time::current_timestamp_ms());
                 if self.run_pending_inline(16) == 0
                     && self.inner.lock().barrier_satisfied(barrier_seq)
                 {
@@ -731,7 +865,8 @@ impl Workqueue {
         }
     }
 
-    /// Reject new submissions, flush all queued work, and stop all backing kthreads.
+    /// Reject new submissions, flush all queued immediate work, wait for any
+    /// concurrent `start_workers()` to finish, and stop all backing kthreads.
     pub fn drain_and_destroy(&self) {
         {
             let mut inner = self.inner.lock();
@@ -741,9 +876,15 @@ impl Workqueue {
             inner.canceled = inner.canceled.saturating_add(delayed_canceled);
         }
         notify_wait_key(self.wait_key());
+
+        // Wait for any concurrent `start_workers()` to finish or abort before
+        // draining workers and clearing `WORKER_PASS_TABLE`.
+        while self.starting_workers.load(Ordering::Acquire) {
+            crate::force_reschedule();
+        }
+
         self.flush();
 
-        // Extract worker handles outside the lock before calling kthread_stop.
         let mut workers = AdmittedVec::new(HeapClass::Scheduler);
         {
             let mut inner = self.inner.lock();
@@ -753,12 +894,15 @@ impl Workqueue {
             let _ = kthread_stop(handle);
         }
 
-        let mut table = WORKER_PASS_TABLE.lock();
-        for slot in table.iter_mut() {
-            if slot.as_ref().is_some_and(|w| w.id == self.id) {
-                *slot = None;
+        {
+            let mut table = WORKER_PASS_TABLE.lock();
+            for slot in table.iter_mut() {
+                if slot.as_ref().is_some_and(|w| w.id == self.id) {
+                    *slot = None;
+                }
             }
         }
+        DELAYED_WQ_REGISTRY.lock().unregister_by_id(self.id);
         self.workers_started.store(false, Ordering::Release);
     }
 
@@ -768,7 +912,7 @@ impl Workqueue {
         WorkqueueStats {
             pending: inner.pending.len(),
             delayed: inner.delayed.len(),
-            running: inner.running.len(),
+            running: inner.running_count,
             workers: inner.workers.len(),
             submitted: inner.next_seq,
             completed: inner.completed,
@@ -779,7 +923,7 @@ impl Workqueue {
 }
 
 // ============================================================================
-// Global System Workqueues & Timer Polling Hook
+// Global System Workqueues & Timer / Soft-Progress Promotion Hooks
 // ============================================================================
 
 static SYSTEM_WQ: Once<Arc<Workqueue>> = Once::new();
@@ -789,10 +933,10 @@ static DELAYED_POLL_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Initialize the global system workqueue objects.
 ///
-/// Worker kthreads are NOT eagerly spawned during early boot so PID-1
-/// reservation for Ring-3 init remains undisturbed; pending work is still
-/// progressed via [`poll_all_delayed_work`] until callers invoke
-/// [`Workqueue::start_workers`] (or [`start_system_workqueue_workers`]).
+/// Worker kthreads are lazily spawned in process context when `schedule_work` /
+/// `schedule_delayed_work` is first invoked (or explicitly via
+/// [`start_system_workqueue_workers`]), preserving PID-1 for Ring-3 init at boot
+/// while guaranteeing callbacks always execute in real task context.
 pub fn init_system_workqueues() -> Result<(), WorkqueueError> {
     let online = cpu_local::max_cpus().clamp(1, 4);
 
@@ -848,6 +992,20 @@ pub fn start_system_workqueue_workers() -> usize {
     started
 }
 
+/// Lazily start backing kthread workers for a system workqueue when called from
+/// task context with interrupts enabled.
+#[inline]
+fn ensure_system_workers_started(wq: &Arc<Workqueue>) {
+    if !wq.workers_started() {
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        if x86_64::instructions::interrupts::are_enabled()
+            && crate::scheduler_hook::process_deferred_work_ready()
+        {
+            let _ = wq.start_workers();
+        }
+    }
+}
+
 #[inline]
 pub fn system_wq() -> Option<&'static Arc<Workqueue>> {
     SYSTEM_WQ.get()
@@ -866,6 +1024,7 @@ pub fn system_unbound_wq() -> Option<&'static Arc<Workqueue>> {
 /// Queue a work item on the default global [`system_wq`].
 pub fn schedule_work(func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
     let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
+    ensure_system_workers_started(wq);
     wq.queue_work(func, arg)
 }
 
@@ -876,20 +1035,33 @@ pub fn schedule_delayed_work(
     delay_ms: u64,
 ) -> Result<WorkId, WorkqueueError> {
     let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
+    ensure_system_workers_started(wq);
     wq.queue_delayed_work(func, arg, delay_ms)
 }
 
-/// Flush all work currently queued on [`system_wq`].
+/// Flush all immediate work currently queued on [`system_wq`].
 pub fn flush_scheduled_work() {
     if let Some(wq) = system_wq() {
         wq.flush();
     }
 }
 
-/// Soft-progress callback invoked periodically with `IF = 1` to promote expired
-/// delayed work across all live workqueues (and cooperatively drain bounded
-/// batches on workqueues whose dedicated worker kthreads are not yet started).
+/// Lock-free timer IRQ callback: checks the earliest armed delayed-work deadline
+/// and requests soft-progress promotion as soon as any timer expires.
+pub fn workqueue_timer_tick() {
+    let next = NEXT_DELAYED_DEADLINE_MS.load(Ordering::Acquire);
+    if next != u64::MAX && time::current_timestamp_ms() >= next {
+        crate::scheduler_hook::request_soft_progress_from_irq();
+    }
+}
+
+/// Soft-progress callback invoked with `IF = 1` under `SoftProgressGuard`.
+///
+/// Strictly promotes expired delayed items and wakes worker kthreads via
+/// `WaitKey` — NEVER invokes arbitrary (potentially sleeping) work callbacks
+/// while `SoftProgressGuard` is held.
 pub fn poll_all_delayed_work() {
+    // lint-fetch-add: allow
     DELAYED_POLL_CALLS.fetch_add(1, Ordering::Relaxed);
     let now_ms = time::current_timestamp_ms();
 
@@ -912,12 +1084,16 @@ pub fn poll_all_delayed_work() {
         }
     }
 
+    let mut min_remaining = u64::MAX;
     for entry in live.iter().take(count).flatten() {
-        let _ = entry.poll_delayed_work(now_ms);
-        if !entry.workers_started() {
-            let _ = entry.run_pending_inline(4);
+        let (_, next_opt) = entry.poll_delayed_work_with_next(now_ms);
+        if let Some(dl) = next_opt {
+            if dl < min_remaining {
+                min_remaining = dl;
+            }
         }
     }
+    NEXT_DELAYED_DEADLINE_MS.store(min_remaining, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -935,16 +1111,19 @@ mod tests {
 
     fn add_10_to_ptr(ptr: usize) {
         let acc = unsafe { &*(ptr as *const TestAccum) };
+        // lint-fetch-add: allow
         acc.total.fetch_add(10, Ordering::SeqCst);
     }
 
     fn add_20_to_ptr(ptr: usize) {
         let acc = unsafe { &*(ptr as *const TestAccum) };
+        // lint-fetch-add: allow
         acc.total.fetch_add(20, Ordering::SeqCst);
     }
 
     fn add_100_to_ptr(ptr: usize) {
         let acc = unsafe { &*(ptr as *const TestAccum) };
+        // lint-fetch-add: allow
         acc.total.fetch_add(100, Ordering::SeqCst);
     }
 
@@ -952,6 +1131,7 @@ mod tests {
 
     fn record_val_11(ptr: usize) {
         let log = unsafe { &*(ptr as *const TestOrderLog) };
+        // lint-fetch-add: allow
         let i = log.idx.fetch_add(1, Ordering::SeqCst);
         let mut guard = log.items.lock();
         if i < guard.len() {
@@ -961,6 +1141,7 @@ mod tests {
 
     fn record_val_22(ptr: usize) {
         let log = unsafe { &*(ptr as *const TestOrderLog) };
+        // lint-fetch-add: allow
         let i = log.idx.fetch_add(1, Ordering::SeqCst);
         let mut guard = log.items.lock();
         if i < guard.len() {
@@ -970,6 +1151,7 @@ mod tests {
 
     fn record_val_33(ptr: usize) {
         let log = unsafe { &*(ptr as *const TestOrderLog) };
+        // lint-fetch-add: allow
         let i = log.idx.fetch_add(1, Ordering::SeqCst);
         let mut guard = log.items.lock();
         if i < guard.len() {
@@ -1027,10 +1209,11 @@ mod tests {
         assert_eq!(wq.stats().pending, 0);
         assert_eq!(wq.stats().completed, 3);
         assert_eq!(&log.items.lock()[..3], &[11, 22, 33]);
+        wq.drain_and_destroy();
     }
 
     #[test]
-    fn workqueue_delayed_promotion_and_cancel_sync() {
+    fn workqueue_delayed_promotion_cancel_and_flush_preserves_future_deadlines() {
         let acc = TestAccum {
             total: AtomicUsize::new(0),
         };
@@ -1043,8 +1226,8 @@ mod tests {
         let id_cancel = wq
             .queue_delayed_work_at(add_100_to_ptr, ptr, 1000, 100)
             .expect("d2");
-        let id_late = wq
-            .queue_delayed_work_at(add_20_to_ptr, ptr, 1000, 200)
+        let id_future = wq
+            .queue_delayed_work_at(add_20_to_ptr, ptr, u64::MAX / 2, 10_000)
             .expect("d3");
 
         assert_eq!(wq.stats().delayed, 3);
@@ -1053,16 +1236,20 @@ mod tests {
         assert_eq!(wq.stats().delayed, 2);
         assert_eq!(wq.stats().canceled, 1);
 
+        // Flushing immediate work must NOT fire un-expired future delayed work.
+        let _ = wq.queue_work(add_10_to_ptr, ptr).expect("immediate");
+        wq.flush();
+        assert_eq!(acc.total.load(Ordering::SeqCst), 10);
+        assert_eq!(wq.stats().delayed, 2);
+
         assert_eq!(wq.poll_delayed_work(1049), 0);
         assert_eq!(wq.poll_delayed_work(1050), 1);
         assert_eq!(wq.run_pending_inline(4), 1);
-        assert_eq!(acc.total.load(Ordering::SeqCst), 10);
+        assert_eq!(acc.total.load(Ordering::SeqCst), 20);
 
         assert!(!wq.cancel_work_sync(id_early));
-        assert_eq!(wq.poll_delayed_work(1200), 1);
-        assert_eq!(wq.run_pending_inline(4), 1);
-        assert_eq!(acc.total.load(Ordering::SeqCst), 30);
-        assert!(!wq.cancel_work_sync(id_late));
+        assert!(wq.cancel_work_sync(id_future));
+        wq.drain_and_destroy();
     }
 
     #[test]
@@ -1096,5 +1283,50 @@ mod tests {
         );
         assert_eq!(wq.stats().pending, 0);
         assert_eq!(wq.stats().delayed, 0);
+    }
+
+    #[test]
+    fn workqueue_delayed_registry_reports_queue_full() {
+        let mut reg = DelayedWqRegistry::new();
+        let mut held: alloc::vec::Vec<Arc<Workqueue>> = alloc::vec::Vec::new();
+        for _ in 0..MAX_DELAYED_WORKQUEUES {
+            let charge_bytes = arc_charge_bytes::<Workqueue>().expect("charge bytes");
+            let charge = try_reserve_heap(HeapClass::Scheduler, charge_bytes)
+                .expect("reserve")
+                .commit()
+                .expect("commit");
+            let wq = Arc::new(Workqueue {
+                id: alloc_wq_id().expect("id"),
+                config: WorkqueueConfig::ordered("reg_test"),
+                inner: Mutex::new(WorkqueueInner::new()),
+                workers_started: AtomicBool::new(false),
+                starting_workers: AtomicBool::new(false),
+                _heap_charge: charge,
+            });
+            assert_eq!(reg.register(&wq), Ok(()));
+            held.push(wq);
+        }
+
+        let charge_bytes = arc_charge_bytes::<Workqueue>().expect("charge bytes");
+        let charge = try_reserve_heap(HeapClass::Scheduler, charge_bytes)
+            .expect("reserve")
+            .commit()
+            .expect("commit");
+        let extra = Arc::new(Workqueue {
+            id: alloc_wq_id().expect("id"),
+            config: WorkqueueConfig::ordered("reg_overflow"),
+            inner: Mutex::new(WorkqueueInner::new()),
+            workers_started: AtomicBool::new(false),
+            starting_workers: AtomicBool::new(false),
+            _heap_charge: charge,
+        });
+        assert_eq!(reg.register(&extra), Err(WorkqueueError::QueueFull));
+
+        // Dropping one queue frees its weak slot cleanly.
+        let dropped = held.pop().unwrap();
+        let dropped_id = dropped.id();
+        drop(dropped);
+        reg.unregister_by_id(dropped_id);
+        assert_eq!(reg.register(&extra), Ok(()));
     }
 }

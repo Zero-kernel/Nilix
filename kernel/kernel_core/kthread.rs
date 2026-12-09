@@ -3,14 +3,17 @@
 //! Provides Linux-style pure Ring-0 kernel threads (`PF_KTHREAD`):
 //! - Runs exclusively in kernel mode (`memory_space == 0`, boot kernel CR3,
 //!   `cs = 0x08`, `ss = 0x10`, `rflags = 0x202`) with its own guarded kernel stack.
-//! - Immune to userspace signals (`Process::is_kthread = true`) and skipped by the
-//!   OOM killer.
+//! - Immune to userspace signals (`Process::is_kthread = true`, set before
+//!   `PROCESS_TABLE` publication), rejected by `sched_setaffinity`, and skipped
+//!   by the OOM killer.
 //! - Transactional creation (`kthread_create` / `kthread_create_on_cpu`) reserves
-//!   scheduler admission up front so `kthread_wake` is infallible; `kthread_run`
-//!   creates and starts in one call.
+//!   scheduler admission up front so `kthread_wake` is infallible; dropping an
+//!   unwoken [`KthreadHandle`] automatically retires the reservation, registry
+//!   slot, and PCB.
 //! - Cooperative lifecycle control: `kthread_should_stop()`, `kthread_park()` /
-//!   `kthread_parkme()` / `kthread_unpark()`, and `kthread_stop()` with
-//!   generation-checked, once-only zombie reaping and self-stop deadlock guard.
+//!   `kthread_parkme()` / `kthread_unpark()`, and `kthread_stop()` which waits
+//!   until the kthread has exited its CPU and its matching-generation PCB is
+//!   fully reaped before returning its exit code.
 //!
 //! # Lock Ordering
 //!
@@ -26,9 +29,9 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::process::{
-    cleanup_zombie, create_process_arc, current_pid, get_process, prepare_scheduler_add_process,
-    terminate_process, Priority, ProcessArc, ProcessId, ProcessState, SchedulerAddError,
-    SchedulerAddPermit,
+    cleanup_zombie, create_kthread_process_arc, current_pid, get_process,
+    prepare_scheduler_add_process, terminate_process, KthreadPcbSetup, Priority, ProcessArc,
+    ProcessId, SchedulerAddError, SchedulerAddPermit,
 };
 use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
 
@@ -40,6 +43,12 @@ pub const KTHREAD_DEFAULT_PRIORITY: Priority = 100;
 
 /// Elevated scheduling priority for `HIGHPRI` / reclaim kernel threads.
 pub const KTHREAD_HIGHPRI_PRIORITY: Priority = 40;
+
+/// Default EEVDF nice value for normal kernel threads.
+pub const KTHREAD_DEFAULT_NICE: i8 = 0;
+
+/// Elevated EEVDF nice value for `HIGHPRI` kernel threads (higher EEVDF weight).
+pub const KTHREAD_HIGHPRI_NICE: i8 = -10;
 
 /// Entry function signature for a kernel thread. Returns an integer exit code.
 pub type KthreadEntry = fn(usize) -> i32;
@@ -113,6 +122,7 @@ pub struct KthreadControl {
     entry: KthreadEntry,
     arg: usize,
     pinned_cpu: Option<usize>,
+    nice: i8,
     state: AtomicU8,
     should_stop: AtomicBool,
     park_requested: AtomicBool,
@@ -141,6 +151,11 @@ impl KthreadControl {
     }
 
     #[inline]
+    pub fn nice(&self) -> i8 {
+        self.nice
+    }
+
+    #[inline]
     pub fn state(&self) -> KthreadState {
         KthreadState::from_u8(self.state.load(Ordering::Acquire))
     }
@@ -160,17 +175,59 @@ impl KthreadControl {
         WaitKey::Kthread(self.id)
     }
 
-    /// Reap the zombie PCB at most once, and only if `PROCESS_TABLE[pid]` still
-    /// matches this kthread's exact `generation`.
-    fn reap_once_checked(&self) {
-        if self.reaped.swap(true, Ordering::AcqRel) {
+    /// True if `PROCESS_TABLE[self.pid]` still holds the PCB belonging to this
+    /// exact kthread generation.
+    #[inline]
+    fn pcb_still_present(&self) -> bool {
+        get_process(self.pid).is_some_and(|p| p.lock().generation == self.generation)
+    }
+
+    /// Repeatedly attempt `cleanup_zombie(self.pid)` until the kthread has left
+    /// its CPU, finished teardown, and disappeared from `PROCESS_TABLE`.
+    ///
+    /// Unlike a single fire-and-forget call (which silently returns if the
+    /// exiting CPU has not yet completed its final context switch), this waits
+    /// until the matching-generation PCB is genuinely gone before marking
+    /// `reaped = true`.
+    fn wait_and_reap_checked(&self) {
+        if self.reaped.load(Ordering::Acquire) {
             return;
         }
-        let still_ours =
-            get_process(self.pid).is_some_and(|p| p.lock().generation == self.generation);
-        if still_ours {
+        let key = self.wait_key();
+        let guard = PollWaitGuard::try_acquire(&[key]);
+        while self.pcb_still_present() {
             cleanup_zombie(self.pid);
+            if !self.pcb_still_present() {
+                break;
+            }
+            if let Some(ref g) = guard {
+                g.prepare_scan();
+                if !self.pcb_still_present() {
+                    break;
+                }
+                let _ = g.wait_with_timeout(Some(1_000_000)); // 1 ms bounded retry
+            } else {
+                crate::force_reschedule();
+            }
         }
+        self.reaped.store(true, Ordering::Release);
+    }
+
+    /// Retire an unwoken (`Created`) thread whose permit was never committed.
+    fn retire_unwoken(&self, permit: SchedulerAddPermit) {
+        self.should_stop.store(true, Ordering::Release);
+        self.park_requested.store(false, Ordering::Release);
+        drop(permit);
+        self.exit_code.store(0, Ordering::Release);
+        self.state
+            .store(KthreadState::Exited as u8, Ordering::Release);
+        self.exited.store(true, Ordering::Release);
+        let _ = KTHREAD_REGISTRY.lock().remove_by_id(self.id);
+        notify_wait_key(self.wait_key());
+        if self.pcb_still_present() {
+            terminate_process(self.pid, 0);
+        }
+        self.wait_and_reap_checked();
     }
 }
 
@@ -178,35 +235,64 @@ impl KthreadControl {
 /// [`kthread_run`].
 ///
 /// Intentionally non-`Clone` so only one owner can call [`kthread_stop`] and
-/// reap the underlying PCB.
+/// reap the underlying PCB. If dropped while the kthread is still unwoken
+/// (`Created`), [`Drop`] cancels its scheduler reservation and retires the
+/// registry slot and PCB so abandoned creates never leak slots.
 pub struct KthreadHandle {
-    ctrl: Arc<KthreadControl>,
+    ctrl: Option<Arc<KthreadControl>>,
 }
 
 impl KthreadHandle {
     #[inline]
+    fn ctrl(&self) -> &Arc<KthreadControl> {
+        self.ctrl
+            .as_ref()
+            .expect("KthreadHandle accessed after consumption")
+    }
+
+    #[inline]
     pub fn id(&self) -> u64 {
-        self.ctrl.id
+        self.ctrl().id
     }
 
     #[inline]
     pub fn pid(&self) -> ProcessId {
-        self.ctrl.pid
+        self.ctrl().pid
+    }
+
+    #[inline]
+    pub fn nice(&self) -> i8 {
+        self.ctrl().nice
     }
 
     #[inline]
     pub fn state(&self) -> KthreadState {
-        self.ctrl.state()
+        self.ctrl().state()
     }
 
     #[inline]
     pub fn is_exited(&self) -> bool {
-        self.ctrl.is_exited()
+        self.ctrl().is_exited()
     }
 
     #[inline]
     pub fn pinned_cpu(&self) -> Option<usize> {
-        self.ctrl.pinned_cpu
+        self.ctrl().pinned_cpu
+    }
+}
+
+impl Drop for KthreadHandle {
+    fn drop(&mut self) {
+        let Some(ctrl) = self.ctrl.take() else {
+            return;
+        };
+        // If the thread was created but never woken, retire its reservation,
+        // registry slot, and PCB immediately so early-error callers cannot leak
+        // MAX_KTHREADS slots.
+        let permit = ctrl.pending_permit.lock().take();
+        if let Some(permit) = permit {
+            ctrl.retire_unwoken(permit);
+        }
     }
 }
 
@@ -258,13 +344,12 @@ static KTHREAD_REGISTRY: Mutex<KthreadRegistry> = Mutex::new(KthreadRegistry::ne
 static TOTAL_KTHREADS_SPAWNED: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-fn alloc_kthread_id() -> u64 {
-    loop {
-        let id = NEXT_KTHREAD_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
-    }
+fn alloc_kthread_id() -> Result<u64, KthreadError> {
+    NEXT_KTHREAD_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| KthreadError::RegistryFull)
 }
 
 /// Compute the initial x86_64 SysV-ABI-aligned stack pointer (`rsp % 16 == 8`)
@@ -272,6 +357,17 @@ fn alloc_kthread_id() -> u64 {
 #[inline]
 pub(crate) fn compute_kthread_initial_rsp(kernel_stack_top: u64) -> u64 {
     (kernel_stack_top & !0xFu64).saturating_sub(8)
+}
+
+/// Map legacy kernel priority to effective EEVDF nice value so high-priority
+/// kernel threads receive higher EEVDF load weight.
+#[inline]
+pub(crate) const fn effective_kthread_nice(priority: Priority) -> i8 {
+    if priority <= KTHREAD_HIGHPRI_PRIORITY {
+        KTHREAD_HIGHPRI_NICE
+    } else {
+        KTHREAD_DEFAULT_NICE
+    }
 }
 
 /// Validate a requested CPU pin against the runtime maximum CPU count.
@@ -291,23 +387,28 @@ fn validate_pinned_cpu(cpu: Option<usize>) -> Result<Option<usize>, KthreadError
 ///
 /// `switch_context` restores `rdi = ctx.rdi = kthread_id` and enters this
 /// function via `ret` with `rsp % 16 == 8` and `IF = 1`.
+///
+/// Note: The `Arc<KthreadControl>` is explicitly dropped BEFORE invoking `entry`
+/// so that an entry function calling `kthread_exit()` directly never leaves a
+/// leaked `Arc` (or `HeapCharge`) stranded on the abandoned kernel stack.
 #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
 extern "C" fn kthread_entry_trampoline(kthread_id: usize) -> ! {
-    let ctrl = KTHREAD_REGISTRY.lock().get_by_id(kthread_id as u64);
-    let Some(ctrl) = ctrl else {
+    let dispatch = {
+        let ctrl = KTHREAD_REGISTRY.lock().get_by_id(kthread_id as u64);
+        ctrl.map(|c| {
+            c.state
+                .store(KthreadState::Running as u8, Ordering::Release);
+            notify_wait_key(c.wait_key());
+            let should_stop = c.should_stop.load(Ordering::Acquire);
+            (c.entry, c.arg, should_stop)
+        })
+    };
+    let Some((entry, arg, should_stop)) = dispatch else {
         kthread_exit(-1);
     };
 
-    ctrl.state
-        .store(KthreadState::Running as u8, Ordering::Release);
-    notify_wait_key(ctrl.wait_key());
-
-    let code = if ctrl.should_stop.load(Ordering::Acquire) {
-        0
-    } else {
-        (ctrl.entry)(ctrl.arg)
-    };
-    kthread_exit_with_ctrl(Some(ctrl), code);
+    let code = if should_stop { 0 } else { entry(arg) };
+    kthread_exit(code);
 }
 
 #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
@@ -326,7 +427,14 @@ pub fn kthread_create(
     entry: KthreadEntry,
     arg: usize,
 ) -> Result<KthreadHandle, KthreadError> {
-    kthread_create_with_options(name, KTHREAD_DEFAULT_PRIORITY, None, entry, arg)
+    kthread_create_with_options(
+        name,
+        KTHREAD_DEFAULT_PRIORITY,
+        KTHREAD_DEFAULT_NICE,
+        None,
+        entry,
+        arg,
+    )
 }
 
 /// Create a pure Ring-0 kernel thread pinned to a specific CPU.
@@ -336,20 +444,29 @@ pub fn kthread_create_on_cpu(
     entry: KthreadEntry,
     arg: usize,
 ) -> Result<KthreadHandle, KthreadError> {
-    kthread_create_with_options(name, KTHREAD_DEFAULT_PRIORITY, Some(cpu_id), entry, arg)
+    kthread_create_with_options(
+        name,
+        KTHREAD_DEFAULT_PRIORITY,
+        KTHREAD_DEFAULT_NICE,
+        Some(cpu_id),
+        entry,
+        arg,
+    )
 }
 
-/// Create a pure Ring-0 kernel thread with explicit priority and optional CPU pin.
+/// Create a pure Ring-0 kernel thread with explicit priority, effective EEVDF
+/// nice value, and optional CPU pin.
 pub fn kthread_create_with_options(
     name: &str,
     priority: Priority,
+    nice: i8,
     pinned_cpu: Option<usize>,
     entry: KthreadEntry,
     arg: usize,
 ) -> Result<KthreadHandle, KthreadError> {
     let pinned_cpu = validate_pinned_cpu(pinned_cpu)?;
+    let clamped_nice = nice.clamp(-20, 19);
 
-    // Fast fail-closed check before creating a PCB if registry is full.
     {
         let reg = KTHREAD_REGISTRY.lock();
         if reg.active >= MAX_KTHREADS {
@@ -364,34 +481,25 @@ pub fn kthread_create_with_options(
         .commit()
         .map_err(|_| KthreadError::OutOfMemory)?;
 
-    let kthread_id = alloc_kthread_id();
+    let kthread_id = alloc_kthread_id()?;
+    let entry_addr = kthread_entry_trampoline as *const () as usize as u64;
 
-    let (pid, proc_arc): (ProcessId, ProcessArc) =
-        create_process_arc(name, 0, priority).map_err(|_| KthreadError::ProcessCreateFailed)?;
+    // Configure `is_kthread`, `memory_space == 0`, EEVDF `nice`/weight,
+    // `allowed_cpus`, and initial Ring-0 `Context` BEFORE `PROCESS_TABLE`
+    // publication so no concurrent signal or `sched_setaffinity` can race.
+    let (pid, proc_arc): (ProcessId, ProcessArc) = create_kthread_process_arc(
+        name,
+        priority,
+        KthreadPcbSetup {
+            entry_addr,
+            kthread_id,
+            pinned_cpu,
+            nice: clamped_nice,
+        },
+    )
+    .map_err(|_| KthreadError::ProcessCreateFailed)?;
 
-    // Configure the PCB strictly as a Ring-0 kernel thread before scheduler admission.
-    let generation = {
-        let mut proc = proc_arc.lock();
-        proc.is_kthread = true;
-        proc.memory_space = 0;
-        proc.user_memory_space = 0;
-        proc.state = ProcessState::Ready;
-        if let Some(cpu_id) = pinned_cpu {
-            proc.allowed_cpus = 1u64 << cpu_id;
-        }
-        let initial_rsp = compute_kthread_initial_rsp(proc.kernel_stack_top.as_u64());
-        let entry_addr = kthread_entry_trampoline as *const () as usize as u64;
-        let mut ctx = crate::process::Context::new_zeroed();
-        ctx.rip = entry_addr;
-        ctx.rsp = initial_rsp;
-        ctx.rdi = kthread_id;
-        ctx.rbp = 0;
-        ctx.cs = 0x08;
-        ctx.ss = 0x10;
-        ctx.rflags = 0x202;
-        proc.context = ctx;
-        proc.generation
-    };
+    let generation = proc_arc.lock().generation;
 
     let permit = match prepare_scheduler_add_process(Arc::clone(&proc_arc)) {
         Ok(permit) => permit,
@@ -413,6 +521,7 @@ pub fn kthread_create_with_options(
         entry,
         arg,
         pinned_cpu,
+        nice: clamped_nice,
         state: AtomicU8::new(KthreadState::Created as u8),
         should_stop: AtomicBool::new(false),
         park_requested: AtomicBool::new(false),
@@ -424,47 +533,47 @@ pub fn kthread_create_with_options(
     });
 
     if let Err(err) = KTHREAD_REGISTRY.lock().insert(Arc::clone(&ctrl)) {
-        // Drop the reserved scheduler permit (auto-cancels via Drop) and tear down PCB.
-        drop(ctrl.pending_permit.lock().take());
-        terminate_process(pid, -1);
-        ctrl.reap_once_checked();
+        let permit = ctrl.pending_permit.lock().take();
+        if let Some(p) = permit {
+            ctrl.retire_unwoken(p);
+        }
         return Err(err);
     }
 
+    // lint-fetch-add: allow
     TOTAL_KTHREADS_SPAWNED.fetch_add(1, Ordering::Relaxed);
-    Ok(KthreadHandle { ctrl })
+    Ok(KthreadHandle { ctrl: Some(ctrl) })
 }
 
 /// Wake a newly created or parked kernel thread so it enters the scheduler runqueue.
 ///
 /// Returns `true` if a wakeup or initial scheduler commit was performed.
 pub fn kthread_wake(handle: &KthreadHandle) -> bool {
-    if handle.ctrl.exited.load(Ordering::Acquire) {
+    let ctrl = handle.ctrl();
+    if ctrl.exited.load(Ordering::Acquire) {
         return false;
     }
 
-    // First wake commits the pre-reserved scheduler permit (infallible).
-    let permit = handle.ctrl.pending_permit.lock().take();
+    let permit = ctrl.pending_permit.lock().take();
     if let Some(p) = permit {
-        let _ = handle.ctrl.state.compare_exchange(
+        let _ = ctrl.state.compare_exchange(
             KthreadState::Created as u8,
             KthreadState::Running as u8,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
         p.commit();
-        if let Some(cpu_id) = handle.ctrl.pinned_cpu {
+        if let Some(cpu_id) = ctrl.pinned_cpu {
             crate::wait_kick::kick_target_cpu(cpu_id);
         } else {
             crate::signal::trigger_kick_all();
         }
-        notify_wait_key(handle.ctrl.wait_key());
+        notify_wait_key(ctrl.wait_key());
         return true;
     }
 
-    // Already scheduled: notify its WaitKey (wakes parked/sleeping kthread).
-    notify_wait_key(handle.ctrl.wait_key());
-    if let Some(cpu_id) = handle.ctrl.pinned_cpu {
+    notify_wait_key(ctrl.wait_key());
+    if let Some(cpu_id) = ctrl.pinned_cpu {
         crate::wait_kick::kick_target_cpu(cpu_id);
     }
     true
@@ -493,7 +602,7 @@ pub fn kthread_run_on_cpu(
     Ok(handle)
 }
 
-/// Create and immediately start a kernel thread with custom priority and CPU pin.
+/// Create and immediately start a kernel thread with custom priority, EEVDF nice, and CPU pin.
 pub fn kthread_run_with_options(
     name: &str,
     priority: Priority,
@@ -501,7 +610,8 @@ pub fn kthread_run_with_options(
     entry: KthreadEntry,
     arg: usize,
 ) -> Result<KthreadHandle, KthreadError> {
-    let handle = kthread_create_with_options(name, priority, pinned_cpu, entry, arg)?;
+    let nice = effective_kthread_nice(priority);
+    let handle = kthread_create_with_options(name, priority, nice, pinned_cpu, entry, arg)?;
     let _ = kthread_wake(&handle);
     Ok(handle)
 }
@@ -542,18 +652,20 @@ pub fn is_current_kthread() -> bool {
 
 /// Request that a kernel thread cooperatively park inside [`kthread_parkme`].
 pub fn kthread_park(handle: &KthreadHandle) -> Result<(), KthreadError> {
-    if handle.ctrl.exited.load(Ordering::Acquire) {
+    let ctrl = handle.ctrl();
+    if ctrl.exited.load(Ordering::Acquire) {
         return Err(KthreadError::AlreadyStopped);
     }
-    handle.ctrl.park_requested.store(true, Ordering::Release);
-    notify_wait_key(handle.ctrl.wait_key());
+    ctrl.park_requested.store(true, Ordering::Release);
+    notify_wait_key(ctrl.wait_key());
     Ok(())
 }
 
 /// Clear a park request and wake the kernel thread.
 pub fn kthread_unpark(handle: &KthreadHandle) {
-    handle.ctrl.park_requested.store(false, Ordering::Release);
-    let _ = handle.ctrl.state.compare_exchange(
+    let ctrl = handle.ctrl();
+    ctrl.park_requested.store(false, Ordering::Release);
+    let _ = ctrl.state.compare_exchange(
         KthreadState::Parked as u8,
         KthreadState::Running as u8,
         Ordering::AcqRel,
@@ -583,7 +695,7 @@ pub fn kthread_parkme() {
             {
                 break;
             }
-            let _ = g.wait_with_timeout(Some(10_000_000)); // 10 ms bounded safety wakeup
+            let _ = g.wait_with_timeout(Some(10_000_000));
         } else {
             crate::force_reschedule();
         }
@@ -594,31 +706,25 @@ pub fn kthread_parkme() {
     }
 }
 
-/// Request a kernel thread to stop, wait for it to exit, reap its zombie PCB,
-/// and return its exit code.
+/// Request a kernel thread to stop, wait for it to exit its CPU and become
+/// fully reaped, and return its exit code.
 ///
 /// Fails closed with [`KthreadError::WouldDeadlock`] if a kthread tries to stop itself.
-pub fn kthread_stop(handle: KthreadHandle) -> Result<i32, KthreadError> {
-    if current_pid() == Some(handle.ctrl.pid) {
+pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
+    let ctrl = handle.ctrl.take().ok_or(KthreadError::NotFound)?;
+
+    if current_pid() == Some(ctrl.pid) {
+        // Put handle back on error? Self-stop is a bug; caller drops handle without
+        // disturbing the running thread because pending_permit is already None.
         return Err(KthreadError::WouldDeadlock);
     }
 
-    let ctrl = handle.ctrl;
     ctrl.should_stop.store(true, Ordering::Release);
     ctrl.park_requested.store(false, Ordering::Release);
 
-    // If the kthread was never woken, dropping its reserved permit cancels
-    // scheduler admission cleanly without blocking.
-    if let Some(permit) = ctrl.pending_permit.lock().take() {
-        drop(permit);
-        ctrl.exit_code.store(0, Ordering::Release);
-        ctrl.state
-            .store(KthreadState::Exited as u8, Ordering::Release);
-        ctrl.exited.store(true, Ordering::Release);
-        let _ = KTHREAD_REGISTRY.lock().remove_by_id(ctrl.id);
-        notify_wait_key(ctrl.wait_key());
-        terminate_process(ctrl.pid, 0);
-        ctrl.reap_once_checked();
+    let pending = ctrl.pending_permit.lock().take();
+    if let Some(permit) = pending {
+        ctrl.retire_unwoken(permit);
         return Ok(0);
     }
 
@@ -643,7 +749,6 @@ pub fn kthread_stop(handle: KthreadHandle) -> Result<i32, KthreadError> {
         crate::signal::trigger_kick_all();
     }
 
-    // Wait for cooperative exit.
     let guard = PollWaitGuard::try_acquire(&[key]);
     while !ctrl.exited.load(Ordering::Acquire) {
         if let Some(ref g) = guard {
@@ -651,7 +756,7 @@ pub fn kthread_stop(handle: KthreadHandle) -> Result<i32, KthreadError> {
             if ctrl.exited.load(Ordering::Acquire) {
                 break;
             }
-            let _ = g.wait_with_timeout(Some(5_000_000)); // 5 ms safety bound
+            let _ = g.wait_with_timeout(Some(5_000_000));
         } else {
             crate::force_reschedule();
         }
@@ -660,28 +765,43 @@ pub fn kthread_stop(handle: KthreadHandle) -> Result<i32, KthreadError> {
 
     let code = ctrl.exit_code.load(Ordering::Acquire);
     let _ = KTHREAD_REGISTRY.lock().remove_by_id(ctrl.id);
-    ctrl.reap_once_checked();
+    // Wait until the exiting kthread has finished its terminal context switch
+    // and `cleanup_zombie` actually removed the matching-generation PCB.
+    ctrl.wait_and_reap_checked();
     Ok(code)
 }
 
 /// Terminate the currently executing kernel thread with `code`. Never returns.
 pub fn kthread_exit(code: i32) -> ! {
-    let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_by_pid(pid));
-    kthread_exit_with_ctrl(ctrl, code)
-}
+    let pid_and_key = {
+        let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_by_pid(pid));
+        let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
+        // Mark the PCB Zombie FIRST so any stopper observing `exited == true`
+        // sees a Zombie task rather than a still-running PCB.
+        if let Some(p) = pid {
+            terminate_process(p, code);
+        }
+        let key = if let Some(c) = ctrl {
+            c.exit_code.store(code, Ordering::Release);
+            c.state.store(KthreadState::Exited as u8, Ordering::Release);
+            c.exited.store(true, Ordering::Release);
+            let _ = KTHREAD_REGISTRY.lock().remove_by_id(c.id);
+            let k = c.wait_key();
+            // Explicitly drop `Arc<KthreadControl>` BEFORE entering the permanent
+            // reschedule loop so the control block and its `HeapCharge` are never
+            // leaked on the abandoned kernel stack.
+            drop(c);
+            Some(k)
+        } else {
+            None
+        };
+        (pid, key)
+    };
 
-fn kthread_exit_with_ctrl(ctrl: Option<Arc<KthreadControl>>, code: i32) -> ! {
-    let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
-    if let Some(ref c) = ctrl {
-        c.exit_code.store(code, Ordering::Release);
-        c.state.store(KthreadState::Exited as u8, Ordering::Release);
-        c.exited.store(true, Ordering::Release);
-        let _ = KTHREAD_REGISTRY.lock().remove_by_id(c.id);
-        notify_wait_key(c.wait_key());
+    if let Some(key) = pid_and_key.1 {
+        notify_wait_key(key);
     }
-    if let Some(pid) = pid {
-        terminate_process(pid, code);
-    }
+
     loop {
         crate::force_reschedule();
         #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
@@ -746,6 +866,7 @@ mod tests {
             entry: dummy_entry,
             arg: 42,
             pinned_cpu,
+            nice: KTHREAD_DEFAULT_NICE,
             state: AtomicU8::new(KthreadState::Created as u8),
             should_stop: AtomicBool::new(false),
             park_requested: AtomicBool::new(false),
@@ -778,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn kthread_cpu_pin_validation_enforces_bounds() {
+    fn kthread_cpu_pin_validation_and_highpri_nice_mapping() {
         assert_eq!(validate_pinned_cpu(None), Ok(None));
         assert_eq!(validate_pinned_cpu(Some(0)), Ok(Some(0)));
         assert_eq!(
@@ -788,6 +909,14 @@ mod tests {
         assert_eq!(
             validate_pinned_cpu(Some(usize::MAX)),
             Err(KthreadError::InvalidCpu)
+        );
+        assert_eq!(
+            effective_kthread_nice(KTHREAD_HIGHPRI_PRIORITY),
+            KTHREAD_HIGHPRI_NICE
+        );
+        assert_eq!(
+            effective_kthread_nice(KTHREAD_DEFAULT_PRIORITY),
+            KTHREAD_DEFAULT_NICE
         );
     }
 
@@ -822,7 +951,7 @@ mod tests {
     fn kthread_park_unpark_and_exit_state_transitions() {
         let ctrl = make_mock_ctrl(501, 5010, Some(0));
         let handle = KthreadHandle {
-            ctrl: Arc::clone(&ctrl),
+            ctrl: Some(Arc::clone(&ctrl)),
         };
         assert_eq!(handle.state(), KthreadState::Created);
         assert!(!handle.is_exited());

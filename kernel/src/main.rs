@@ -1230,6 +1230,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         .expect("NET_RX_SOFTIRQ deferred progress callback slots exhausted");
     kernel_core::register_soft_progress_callback(kernel_core::workqueue::poll_all_delayed_work)
         .expect("Workqueue deferred poll callback slots exhausted");
+    kernel_core::register_timer_callback(kernel_core::workqueue::workqueue_timer_tick)
+        .expect("Workqueue timer callback slots exhausted");
     net::register_net_rx_softirq_hook(kernel_core::request_soft_progress_from_irq);
 
     match iommu::init(rsdp_phys) {
