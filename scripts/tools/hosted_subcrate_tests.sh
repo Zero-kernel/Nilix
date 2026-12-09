@@ -296,7 +296,7 @@ run_suite security-wxorx 6 16 \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- wxorx::tests
 
-run_suite mitigation-mappings 5 405 \
+run_suite mitigation-mappings 5 407 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \
