@@ -2786,6 +2786,40 @@ impl PcpBuddyPool {
                 break;
             }
             if matches!(result, Err(AllocError::Exhausted)) && run_oom {
+                let mut reclaim_busy = false;
+                let mut saw_reclaim_busy = false;
+                for _ in 0..4 {
+                    let outcome =
+                        invoke_low_watermark_reclaim(remaining.max(LOW_WATERMARK_RECLAIM_BATCH));
+                    if outcome.reclaimed_pages > 0 || outcome.busy {
+                        let _ = self.drain_all_pcp(cpu_limit);
+                        result = alloc_direct(target);
+                        if !matches!(result, Err(AllocError::Exhausted)) {
+                            reclaim_busy = false;
+                            break;
+                        }
+                    }
+                    reclaim_busy = outcome.busy;
+                    if outcome.busy {
+                        saw_reclaim_busy = true;
+                        core::hint::spin_loop();
+                    } else if outcome.reclaimed_pages == 0 {
+                        if saw_reclaim_busy {
+                            let _ = self.drain_all_pcp(cpu_limit);
+                            result = alloc_direct(target);
+                        }
+                        break;
+                    }
+                }
+                if matches!(result, Err(AllocError::Exhausted)) && reclaim_busy {
+                    let _ = self.drain_all_pcp(cpu_limit);
+                    result = alloc_direct(target);
+                    if matches!(result, Err(AllocError::Exhausted)) {
+                        break;
+                    }
+                }
+            }
+            if matches!(result, Err(AllocError::Exhausted)) && run_oom {
                 oom_killer::on_allocation_failure(remaining);
                 oom_killer::poll_and_handle_oom();
                 let _ = self.drain_all_pcp(cpu_limit);
