@@ -832,12 +832,15 @@ pub fn init() {
 
 /// Buddy low-watermark reclaim hook — evicts clean LRU page-cache
 /// pages first, then flushes cached empty slab pages if more frames are needed.
-fn buddy_low_watermark_reclaim(target_pages: usize) -> usize {
-    let mut freed = crate::page_cache::reclaim_pages(target_pages);
+fn buddy_low_watermark_reclaim(target_pages: usize) -> buddy_allocator::LowWatermarkReclaimOutcome {
+    let (mut freed, pc_busy) = crate::page_cache::reclaim_pages_with_status(target_pages);
     if freed < target_pages {
         freed = freed.saturating_add(crate::slab::reclaim_empty_slabs());
     }
-    freed
+    buddy_allocator::LowWatermarkReclaimOutcome {
+        reclaimed_pages: freed,
+        busy: pc_busy && freed == 0,
+    }
 }
 
 /// Scale kernel heap admission ceilings and

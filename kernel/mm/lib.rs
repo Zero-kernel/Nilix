@@ -55,7 +55,8 @@ pub use buddy_allocator::{
     alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, low_watermark_pages,
     low_watermark_reclaim_stats, register_low_watermark_reclaim_hook,
     try_alloc_2m_huge_frame_as_order0_nonblocking, LowWatermarkReclaimHook,
-    LowWatermarkReclaimStats, HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES, HUGE_PAGE_2M_SIZE,
+    LowWatermarkReclaimOutcome, LowWatermarkReclaimStats, HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES,
+    HUGE_PAGE_2M_SIZE,
 };
 pub use capabilities::{
     run_memory_capability_self_test, NumaAllocation, NumaAllocator, NumaError, SlabCache,

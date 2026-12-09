@@ -2358,10 +2358,26 @@ impl PcpBuddyPool {
             return Err(AllocError::Busy);
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
-            let reclaimed = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
-            if reclaimed > 0 {
-                let _ = self.drain_all_pcp(cpu_limit);
-                refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+            let mut reclaim_busy = false;
+            for _ in 0..4 {
+                let outcome = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
+                if outcome.reclaimed_pages > 0 {
+                    reclaim_busy = false;
+                    let _ = self.drain_all_pcp(cpu_limit);
+                    refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                    if !matches!(refill_result, Err(AllocError::Exhausted)) {
+                        break;
+                    }
+                } else if outcome.busy {
+                    reclaim_busy = true;
+                    core::hint::spin_loop();
+                } else {
+                    reclaim_busy = false;
+                    break;
+                }
+            }
+            if matches!(refill_result, Err(AllocError::Exhausted)) && reclaim_busy {
+                return Err(AllocError::Busy);
             }
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
@@ -2993,14 +3009,28 @@ impl PcpBuddyPool {
 
         // Direct reclaim of clean page-cache + cached empty slabs before
         // escalating to OOM kill (runs strictly outside buddy locks).
-        let reclaimed = invoke_low_watermark_reclaim(pages_needed.max(LOW_WATERMARK_RECLAIM_BATCH));
-        if reclaimed > 0 {
-            let _ = self.drain_all_pcp(cpu_limit);
-            match alloc_once() {
-                Ok(frame) => return Ok(frame),
-                Err(AllocError::Exhausted) => {}
-                Err(err) => return Err(err),
+        let mut reclaim_busy = false;
+        for _ in 0..4 {
+            let outcome =
+                invoke_low_watermark_reclaim(pages_needed.max(LOW_WATERMARK_RECLAIM_BATCH));
+            if outcome.reclaimed_pages > 0 {
+                reclaim_busy = false;
+                let _ = self.drain_all_pcp(cpu_limit);
+                match alloc_once() {
+                    Ok(frame) => return Ok(frame),
+                    Err(AllocError::Exhausted) => {}
+                    Err(err) => return Err(err),
+                }
+            } else if outcome.busy {
+                reclaim_busy = true;
+                core::hint::spin_loop();
+            } else {
+                reclaim_busy = false;
+                break;
             }
+        }
+        if reclaim_busy {
+            return Err(AllocError::Busy);
         }
 
         oom_killer::on_allocation_failure(pages_needed);
@@ -3072,15 +3102,17 @@ impl PcpBuddyPool {
             return Err(AllocError::Exhausted);
         }
 
-        let reclaimed =
+        let outcome =
             invoke_low_watermark_reclaim(HUGE_PAGE_2M_PAGES.max(LOW_WATERMARK_RECLAIM_BATCH));
-        if reclaimed > 0 {
+        if outcome.reclaimed_pages > 0 {
             let _ = self.drain_all_pcp(cpu_limit);
             match alloc_once() {
                 Ok(pair) => return Ok(finish(pair)),
                 Err(AllocError::Exhausted) => {}
                 Err(err) => return Err(err),
             }
+        } else if outcome.busy {
+            return Err(AllocError::Busy);
         }
 
         Err(AllocError::Exhausted)
@@ -3611,10 +3643,18 @@ impl PcpBuddyPool {
     }
 }
 
+/// Outcome of a low-watermark reclaim pass.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct LowWatermarkReclaimOutcome {
+    pub reclaimed_pages: usize,
+    pub busy: bool,
+}
+
 /// Low-watermark reclaim callback invoked outside any buddy lock
 /// when free physical pages drop below the RAM-scaled low watermark or before
-/// escalating to OOM. Returns the number of 4 KiB pages freed back to buddy.
-pub type LowWatermarkReclaimHook = fn(usize) -> usize;
+/// escalating to OOM. Returns reclaimed 4 KiB pages plus whether reclaim
+/// encountered transient cache-lock contention.
+pub type LowWatermarkReclaimHook = fn(usize) -> LowWatermarkReclaimOutcome;
 
 /// Reclaim batch target (pages) on proactive low-watermark pressure.
 pub const LOW_WATERMARK_RECLAIM_BATCH: usize = 32;
@@ -3686,41 +3726,44 @@ pub fn low_watermark_reclaim_stats() -> LowWatermarkReclaimStats {
 /// Invoke the registered low-watermark reclaim hook safely outside any buddy
 /// lock. Non-reentrant and skipped in IRQ/soft-progress context so reclaim
 /// cannot deadlock on page-cache or slab locks.
-fn invoke_low_watermark_reclaim(target_pages: usize) -> usize {
+fn invoke_low_watermark_reclaim(target_pages: usize) -> LowWatermarkReclaimOutcome {
     if target_pages == 0 {
-        return 0;
+        return LowWatermarkReclaimOutcome::default();
     }
     let hook_addr = LOW_WATERMARK_RECLAIM_HOOK.load(Ordering::Acquire);
     if hook_addr == 0 {
-        return 0;
+        return LowWatermarkReclaimOutcome::default();
     }
     #[cfg(not(feature = "host_harness"))]
     {
         if !x86_64::instructions::interrupts::are_enabled()
             || crate::page_table::pt_lock_held_by_current_cpu()
         {
-            return 0;
+            return LowWatermarkReclaimOutcome::default();
         }
         let cpu = cpu_local::current_cpu();
         if cpu.in_irq() || cpu.in_soft_progress() {
-            return 0;
+            return LowWatermarkReclaimOutcome::default();
         }
     }
     if LOW_WATERMARK_RECLAIM_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return 0;
+        return LowWatermarkReclaimOutcome {
+            reclaimed_pages: 0,
+            busy: true,
+        };
     }
     // SAFETY: `hook_addr` was stored from a valid `LowWatermarkReclaimHook` fn pointer.
     let hook: LowWatermarkReclaimHook = unsafe { core::mem::transmute(hook_addr) };
-    let freed = hook(target_pages);
+    let outcome = hook(target_pages);
     LOW_WATERMARK_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
-    if freed > 0 {
-        LOW_WATERMARK_PAGES_RECLAIMED.fetch_add(freed as u64, Ordering::Relaxed);
+    if outcome.reclaimed_pages > 0 {
+        LOW_WATERMARK_PAGES_RECLAIMED.fetch_add(outcome.reclaimed_pages as u64, Ordering::Relaxed);
     }
     LOW_WATERMARK_RECLAIM_ACTIVE.store(false, Ordering::Release);
-    freed
+    outcome
 }
 
 /// 全局 Buddy + PCP 物理页分配器实例
@@ -5090,19 +5133,34 @@ mod tests {
         assert_eq!(compute_low_watermark_pages(1024 * 1024), 4096); // 4 GiB -> 16 MiB cap
 
         static REENTRANT_CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn reentrant_hook(target: usize) -> usize {
+        fn reentrant_hook(target: usize) -> LowWatermarkReclaimOutcome {
             REENTRANT_CALLS.fetch_add(1, Ordering::AcqRel);
-            // Nested call must be suppressed by the non-reentrancy guard!
-            assert_eq!(invoke_low_watermark_reclaim(target), 0);
-            target
+            // Nested call must be suppressed by the non-reentrancy guard and report busy!
+            assert_eq!(
+                invoke_low_watermark_reclaim(target),
+                LowWatermarkReclaimOutcome {
+                    reclaimed_pages: 0,
+                    busy: true,
+                }
+            );
+            LowWatermarkReclaimOutcome {
+                reclaimed_pages: target,
+                busy: false,
+            }
         }
 
         let prev_hook = LOW_WATERMARK_RECLAIM_HOOK.load(Ordering::Acquire);
         REENTRANT_CALLS.store(0, Ordering::Release);
         register_low_watermark_reclaim_hook(reentrant_hook);
         let before = low_watermark_reclaim_stats();
-        let freed = invoke_low_watermark_reclaim(16);
-        assert_eq!(freed, 16);
+        let outcome = invoke_low_watermark_reclaim(16);
+        assert_eq!(
+            outcome,
+            LowWatermarkReclaimOutcome {
+                reclaimed_pages: 16,
+                busy: false,
+            }
+        );
         assert_eq!(REENTRANT_CALLS.load(Ordering::Acquire), 1);
         let after = low_watermark_reclaim_stats();
         assert!(after.invocations >= before.invocations + 1);

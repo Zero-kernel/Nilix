@@ -201,11 +201,13 @@ pub fn poll_and_handle_oom() {
         return;
     }
 
-    if transient.busy || pc_contended {
-        // Reclaimable blocks remained behind a contended transient-cache,
-        // page-cache, or buddy lock; rearm and defer victim selection rather
-        // than killing a task prematurely on transient lock contention.
-        rearm_pending(nr_pages_needed);
+    if reclaimed > 0 || transient.busy || pc_contended {
+        // Reclaim either just freed pages that buddy should retry before
+        // killing a process, or clean reclaimable pages remained behind a
+        // contended transient-cache, page-cache, or buddy lock.
+        if transient.busy || pc_contended {
+            rearm_pending(nr_pages_needed);
+        }
         OOM_RUNNING.store(false, Ordering::Release);
         return;
     }
