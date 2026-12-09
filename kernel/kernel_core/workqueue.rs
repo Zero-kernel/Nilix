@@ -1009,12 +1009,13 @@ impl WorkqueueInner {
 
 /// Perform one uninterruptible wait step on a workqueue-owned [`net::WaitQueue`].
 ///
-/// Independent of the 64-slot shared `PollWaitGuard` pool so idle workqueue
-/// workers still sleep cleanly in `ProcessState::Blocked` even when 64+
-/// userspace `poll`/`select` waiters occupy every shared slot.
+/// Uses [`crate::syscall::wait_queue_uninterruptible_since`] so idle workers,
+/// `flush()`, `cancel_work_sync()`, and `drain_and_destroy()` callers truly
+/// enter `ProcessState::Blocked` even when all 64 shared `PollWaitGuard` slots
+/// are occupied OR when the caller has a pending deliverable handler signal.
 #[inline]
 fn wait_queue_uninterruptible_step(wait_q: &net::WaitQueue, epoch: u64, timeout_ns: u64) {
-    match wait_q.wait_since(epoch, Some(timeout_ns)) {
+    match crate::syscall::wait_queue_uninterruptible_since(wait_q, epoch, Some(timeout_ns)) {
         net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
         _ => crate::force_reschedule(),
     }

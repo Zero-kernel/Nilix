@@ -120,12 +120,14 @@ pub struct KthreadInfo {
 
 /// Perform one uninterruptible wait step on a kthread-owned [`net::WaitQueue`].
 ///
-/// Independent of the 64-slot shared `PollWaitGuard` pool so parked kthreads and
-/// `kthread_stop()` callers truly enter `ProcessState::Blocked` (yielding the
-/// CPU even for `SCHED_FIFO` stoppers or when all 64 poll/select slots are held).
+/// Uses [`crate::syscall::wait_queue_uninterruptible_since`] so parked kthreads
+/// and `kthread_stop()` callers truly enter `ProcessState::Blocked` even when
+/// all 64 shared poll/select slots are held OR when the caller has a pending
+/// deliverable handler signal (preventing a `SCHED_FIFO` stopper from starving
+/// a lower-priority target kthread pinned to the same CPU).
 #[inline]
 fn kthread_wait_step(wait_q: &net::WaitQueue, epoch: u64, timeout_ns: u64) {
-    match wait_q.wait_since(epoch, Some(timeout_ns)) {
+    match crate::syscall::wait_queue_uninterruptible_since(wait_q, epoch, Some(timeout_ns)) {
         net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
         _ => crate::force_reschedule(),
     }
