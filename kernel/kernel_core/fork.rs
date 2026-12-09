@@ -3177,48 +3177,69 @@ static DEFERRED_HUGE_FREES: [core::sync::atomic::AtomicU64; 16] =
 static DEFERRED_4K_FREES: [core::sync::atomic::AtomicU64; 32] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 32];
 
-/// Return or enqueue an untouched pre-zeroed 2 MiB span aborted inside `#PF`
-/// without ever leaving a buddy-freed address stranded in `POOL_2M.checked_out`:
-/// 1. Try returning directly to `POOL_2M` via the lock-free/nonblocking leaf path.
-/// 2. If `POOL_2M` is transiently contended, enqueue in `DEFERRED_HUGE_FREES` for
-///    process-context drain.
-/// 3. If all 16 deferred slots are also full, spin-retry the nanosecond leaf
-///    return until either `POOL_2M` absorbs/untracks the span or a deferred slot
-///    opens, so buddy release NEVER leaves a stale `checked_out` entry.
-unsafe fn defer_free_prezeroed_2m_huge_span(base_frame: PhysFrame<Size4KiB>) {
-    let phys = base_frame.start_address().as_u64();
-    loop {
-        match mm::hugetlb::try_return_prezeroed_2m_hugepage_nonblocking(base_frame) {
-            Ok(true) => return,
-            Ok(false) => {
-                // Span is untracked by `POOL_2M` (or was cleanly removed from
-                // `checked_out`); defer buddy release if a slot is available.
-                if phys != 0 {
-                    for slot in DEFERRED_HUGE_FREES.iter() {
-                        if slot
-                            .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Relaxed)
-                            .is_ok()
-                        {
-                            return;
-                        }
-                    }
-                }
-                free_prezeroed_2m_huge_span(base_frame);
-                return;
+/// Sentinel stored in `DEFERRED_HUGE_FREES` while an in-flight `#PF` huge-page
+/// fault has reserved rollback capacity prior to checking out a 2 MiB frame.
+/// Distinct from `0` (empty) and any valid 2 MiB-aligned physical address (`>= 2 MiB`).
+const DEFERRED_HUGE_SLOT_RESERVED: u64 = 1;
+
+/// RAII reservation of one slot in `DEFERRED_HUGE_FREES` claimed BEFORE checking
+/// out a 2 MiB huge page inside `#PF` (`IF=0`), guaranteeing rollback never spins
+/// or blocks even if `POOL_2M` is transiently contended.
+struct DeferredHugeSlotGuard {
+    slot_idx: Option<usize>,
+}
+
+impl DeferredHugeSlotGuard {
+    #[inline]
+    fn try_reserve() -> Option<Self> {
+        for (idx, slot) in DEFERRED_HUGE_FREES.iter().enumerate() {
+            if slot
+                .compare_exchange(
+                    0,
+                    DEFERRED_HUGE_SLOT_RESERVED,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return Some(Self {
+                    slot_idx: Some(idx),
+                });
             }
-            Err(_) => {
-                if phys != 0 {
-                    for slot in DEFERRED_HUGE_FREES.iter() {
-                        if slot
-                            .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Relaxed)
-                            .is_ok()
-                        {
-                            return;
-                        }
-                    }
-                }
-                core::hint::spin_loop();
-            }
+        }
+        None
+    }
+
+    /// Return an untouched pre-zeroed 2 MiB span aborted inside `#PF` without
+    /// ever spinning, blocking, or leaving a buddy-freed address in `checked_out`:
+    /// tries one nonblocking direct return to `POOL_2M`, and otherwise hands the
+    /// span into the pre-reserved `DEFERRED_HUGE_FREES` slot for process-context
+    /// drain.
+    ///
+    /// # Safety
+    ///
+    /// Caller must transfer exclusive ownership of an untouched, pre-zeroed 2 MiB
+    /// span with zero page-table mappings.
+    unsafe fn rollback_span(mut self, base_frame: PhysFrame<Size4KiB>) {
+        let idx = match self.slot_idx.take() {
+            Some(i) => i,
+            None => return,
+        };
+        if let Ok(true) = mm::hugetlb::try_return_prezeroed_2m_hugepage_nonblocking(base_frame) {
+            DEFERRED_HUGE_FREES[idx].store(0, Ordering::Release);
+            return;
+        }
+        let phys = base_frame.start_address().as_u64();
+        debug_assert!(phys >= mm::HUGE_PAGE_2M_SIZE as u64);
+        DEFERRED_HUGE_FREES[idx].store(phys, Ordering::Release);
+    }
+}
+
+impl Drop for DeferredHugeSlotGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot_idx.take() {
+            DEFERRED_HUGE_FREES[idx].store(0, Ordering::Release);
         }
     }
 }
@@ -3248,8 +3269,12 @@ fn return_unused_zeroed_4k_in_pf(frame: PhysFrame<Size4KiB>) {
 /// context (`IF=1`, no locks held).
 pub(crate) fn drain_deferred_huge_frees() {
     for slot in DEFERRED_HUGE_FREES.iter() {
-        let phys = slot.swap(0, Ordering::AcqRel);
-        if phys != 0 {
+        let phys = slot.load(Ordering::Acquire);
+        if phys >= mm::HUGE_PAGE_2M_SIZE as u64
+            && slot
+                .compare_exchange(phys, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
             // SAFETY: only exclusively owned, untouched pre-zeroed 2 MiB spans are enqueued.
             if !unsafe { mm::hugetlb::try_return_prezeroed_2m_hugepage(frame) } {
@@ -3333,6 +3358,8 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
     let mut pt_slot = Some(pt_frame);
     let mut used = [None; 3];
     let split_outcome = try_with_current_manager(VirtAddr::new(0), |manager| {
+        // SAFETY: `pt_frame` was freshly allocated exclusively for this split by
+        // `try_alloc_zeroed_order0_nonblocking()` and has no other references.
         let res = manager.try_split_user_2m_to_4k_no_flush(virt, &mut pt_slot);
         if let Ok(mm::page_table::Split2mNonblockingOutcome::Split(pt)) = res {
             used[0] = Some(pt);
@@ -5147,6 +5174,12 @@ unsafe fn handle_private_anon_page_fault_locked(
             }
         };
         if let Some(mut charge) = maybe_charge {
+            // Claim a deferred rollback slot BEFORE checking out a 2 MiB frame so
+            // any rollback under `#PF` (`IF=0`) completes in O(1) without ever
+            // spinning on `POOL_2M`.
+            let Some(rollback_slot) = DeferredHugeSlotGuard::try_reserve() else {
+                return SharedFaultResult::Busy;
+            };
             let alloc_huge = if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
                 mm::hugetlb::try_alloc_2m_hugepage_nonblocking()
             } else {
@@ -5189,6 +5222,7 @@ unsafe fn handle_private_anon_page_fault_locked(
                     }
                     match mapped {
                         Some(Ok(used_count)) => {
+                            drop(rollback_slot);
                             mm_state.lazy_anon_resident_bytes = mm_state
                                 .lazy_anon_resident_bytes
                                 .saturating_add(mm::HUGE_PAGE_2M_SIZE as u64);
@@ -5203,11 +5237,11 @@ unsafe fn handle_private_anon_page_fault_locked(
                             return SharedFaultResult::Handled;
                         }
                         None => {
-                            defer_free_prezeroed_2m_huge_span(huge_frame);
+                            rollback_slot.rollback_span(huge_frame);
                             return SharedFaultResult::Busy;
                         }
                         Some(Err(MapError::PageAlreadyMapped)) => {
-                            defer_free_prezeroed_2m_huge_span(huge_frame);
+                            rollback_slot.rollback_span(huge_frame);
                             // Either a sibling already populated this 2 MiB span or
                             // a 4 KiB PT already exists in this PDE; verify leaf
                             // permissions and otherwise fall through to the 4 KiB path.
@@ -5232,7 +5266,7 @@ unsafe fn handle_private_anon_page_fault_locked(
                             }
                         }
                         Some(Err(_)) => {
-                            defer_free_prezeroed_2m_huge_span(huge_frame);
+                            rollback_slot.rollback_span(huge_frame);
                             if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
                                 return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
                             }

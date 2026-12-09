@@ -3669,7 +3669,15 @@ impl PageTableManager {
     /// `pt_slot` or publishing the split PDE so pool-lock contention returns
     /// `Ok(Split2mNonblockingOutcome::Busy)` with the 2 MiB PDE and `pt_slot`
     /// completely intact.
-    pub fn try_split_user_2m_to_4k_no_flush(
+    ///
+    /// # Safety
+    ///
+    /// If `pt_slot` is `Some(frame)`, the caller must hold exclusive writable
+    /// ownership of that physical 4 KiB frame (not mapped or referenced anywhere
+    /// else); on [`Split2mNonblockingOutcome::Split`] this method overwrites all
+    /// 4 KiB of `frame` through the direct map and transfers ownership into the
+    /// address space's page-table hierarchy.
+    pub unsafe fn try_split_user_2m_to_4k_no_flush(
         &mut self,
         addr: VirtAddr,
         pt_slot: &mut Option<PhysFrame<Size4KiB>>,
