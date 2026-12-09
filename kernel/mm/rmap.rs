@@ -346,13 +346,42 @@ fn with_shard_lock<R>(shard: &AlignedRmapShard, f: impl FnOnce(&mut RmapShard) -
     }
 }
 
+/// Packed `split_state` layout: lower 16 bits hold the count of active
+/// concurrent `split_huge_2m` writers, upper 48 bits hold a monotonic split
+/// generation incremented on every writer entry and exit. Unlike an odd/even
+/// seqlock counter, two overlapping writers keep `active == 2 != 0` so checked
+/// readers never mistake an overlapping multi-writer window for a quiescent
+/// even sequence.
+const SPLIT_ACTIVE_MASK: u64 = 0xffff;
+const SPLIT_GEN_INC: u64 = 1u64 << 16;
+
+struct SplitWriterGuard<'a>(&'a AtomicU64);
+
+impl<'a> SplitWriterGuard<'a> {
+    #[inline]
+    fn enter(state: &'a AtomicU64) -> Self {
+        let prev = state.fetch_add(SPLIT_GEN_INC | 1, Ordering::SeqCst);
+        debug_assert!((prev & SPLIT_ACTIVE_MASK) < SPLIT_ACTIVE_MASK);
+        Self(state)
+    }
+}
+
+impl Drop for SplitWriterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Adding `(SPLIT_GEN_INC - 1)` increments the upper generation by 1 and
+        // decrements the active writer count (guaranteed >= 1) by 1 atomically.
+        self.0.fetch_add(SPLIT_GEN_INC - 1, Ordering::SeqCst);
+    }
+}
+
 /// Sharded O(1) physical reverse-mapping table.
 pub struct RmapTable {
     shards: [AlignedRmapShard; RMAP_SHARDS],
-    /// Seqlock-style counter bumped to odd while a 2 MiB -> 512 × 4 KiB split
-    /// is updating both shards, and back to even on completion, so checked
-    /// interior-frame lookups never miss a mapping across a concurrent split.
-    split_seq: AtomicU64,
+    /// Packed `(generation << 16) | active_writers` counter updated across
+    /// 2 MiB -> 512 × 4 KiB splits so checked interior-frame lookups detect any
+    /// overlapping single- or multi-CPU split and retry or report `incomplete`.
+    split_state: AtomicU64,
     active_entries: AtomicUsize,
     inserts: AtomicU64,
     removals: AtomicU64,
@@ -364,7 +393,7 @@ impl RmapTable {
     pub const fn new() -> Self {
         Self {
             shards: [const { AlignedRmapShard::new() }; RMAP_SHARDS],
-            split_seq: AtomicU64::new(0),
+            split_state: AtomicU64::new(0),
             active_entries: AtomicUsize::new(0),
             inserts: AtomicU64::new(0),
             removals: AtomicU64::new(0),
@@ -458,16 +487,17 @@ impl RmapTable {
     }
 
     /// Atomically replace a single 2 MiB huge reverse-mapping entry with 512
-    /// equivalent 4 KiB entries under `split_seq` protection: inserts the 512
-    /// subpage entries before removing the huge head entry, and brackets both
-    /// phases with `split_seq` odd/even transitions so concurrent checked
-    /// interior-frame lookups either retry cleanly or observe `incomplete = true`.
+    /// equivalent 4 KiB entries under `split_state` protection: inserts the 512
+    /// subpage entries before removing the huge head entry, while tracking both
+    /// active split writers and generation transitions so concurrent checked
+    /// interior-frame lookups either retry cleanly or observe `incomplete = true`
+    /// even when multiple CPUs split huge pages simultaneously.
     pub fn split_huge_2m(&self, base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u8) {
         let base_aligned = base_phys & !0x1f_ffff;
         let va_aligned = va_2m & !0x1f_ffff;
         let leaf_flags = sub_flags & !RMAP_FLAG_HUGE_2M;
 
-        self.split_seq.fetch_add(1, Ordering::AcqRel);
+        let _guard = SplitWriterGuard::enter(&self.split_state);
         // Install subpages 1..512 FIRST, then replace the head entry (page 0)
         // in place by removing the huge entry and adding the 4 KiB head entry.
         for i in 1..512usize {
@@ -480,7 +510,6 @@ impl RmapTable {
         }
         let _ = self.remove(base_aligned, as_id, va_aligned);
         let _ = self.add(base_aligned, as_id, va_aligned, leaf_flags);
-        self.split_seq.fetch_add(1, Ordering::Release);
     }
 
     /// Copy up to `out.len()` reverse mappings for `phys_addr` (including any
@@ -502,7 +531,11 @@ impl RmapTable {
 
         const MAX_SPLIT_RETRIES: usize = 4;
         for _ in 0..MAX_SPLIT_RETRIES {
-            let seq1 = self.split_seq.load(Ordering::Acquire);
+            let s1 = self.split_state.load(Ordering::SeqCst);
+            if (s1 & SPLIT_ACTIVE_MASK) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
             let mut written = 0usize;
             let (mut total_matching, mut incomplete) =
                 with_shard_lock(self.shard_for(phys_aligned), |shard| {
@@ -524,8 +557,8 @@ impl RmapTable {
                 total_matching += huge_matched;
                 incomplete |= huge_incomplete;
             }
-            let seq2 = self.split_seq.load(Ordering::Acquire);
-            if (seq1 & 1) == 0 && seq1 == seq2 {
+            let s2 = self.split_state.load(Ordering::SeqCst);
+            if s1 == s2 {
                 if total_matching > out.len() {
                     incomplete = true;
                 }
@@ -574,7 +607,11 @@ impl RmapTable {
 
         const MAX_SPLIT_RETRIES: usize = 4;
         for _ in 0..MAX_SPLIT_RETRIES {
-            let seq1 = self.split_seq.load(Ordering::Acquire);
+            let s1 = self.split_state.load(Ordering::SeqCst);
+            if (s1 & SPLIT_ACTIVE_MASK) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
             let (mut count, mut incomplete) =
                 with_shard_lock(self.shard_for(phys_aligned), |shard| {
                     shard.count_matching(phys_aligned, false)
@@ -587,8 +624,8 @@ impl RmapTable {
                 count += huge_count;
                 incomplete |= huge_incomplete;
             }
-            let seq2 = self.split_seq.load(Ordering::Acquire);
-            if (seq1 & 1) == 0 && seq1 == seq2 {
+            let s2 = self.split_state.load(Ordering::SeqCst);
+            if s1 == s2 {
                 return RmapCountResult { count, incomplete };
             }
             core::hint::spin_loop();
@@ -789,15 +826,46 @@ mod tests {
         assert_eq!(after_split.count, 2);
         assert!(!after_split.incomplete);
 
-        // An overlapping in-progress split (odd `split_seq`) MUST surface
-        // `incomplete = true` on both checked lookup APIs.
-        table.split_seq.fetch_add(1, Ordering::AcqRel);
-        assert!(table.mapping_count_checked(sub_phys).incomplete);
+        // Single AND two overlapping in-progress split writers (where an even/odd
+        // counter would have wrapped back to even) MUST both surface
+        // `incomplete = true` on both checked lookup APIs, then clear once all
+        // writers finish.
+        {
+            let _w1 = SplitWriterGuard::enter(&table.split_state);
+            assert!(table.mapping_count_checked(sub_phys).incomplete);
+            assert!(
+                table
+                    .collect_for_frame_checked(sub_phys, &mut two)
+                    .incomplete
+            );
+            {
+                let _w2 = SplitWriterGuard::enter(&table.split_state);
+                assert_eq!(
+                    table.split_state.load(Ordering::SeqCst) & SPLIT_ACTIVE_MASK,
+                    2
+                );
+                assert!(table.mapping_count_checked(sub_phys).incomplete);
+                assert!(
+                    table
+                        .collect_for_frame_checked(sub_phys, &mut two)
+                        .incomplete
+                );
+            }
+            assert_eq!(
+                table.split_state.load(Ordering::SeqCst) & SPLIT_ACTIVE_MASK,
+                1
+            );
+            assert!(table.mapping_count_checked(sub_phys).incomplete);
+        }
+        assert_eq!(
+            table.split_state.load(Ordering::SeqCst) & SPLIT_ACTIVE_MASK,
+            0
+        );
+        assert!(!table.mapping_count_checked(sub_phys).incomplete);
         assert!(
-            table
+            !table
                 .collect_for_frame_checked(sub_phys, &mut two)
                 .incomplete
         );
-        table.split_seq.fetch_add(1, Ordering::Release);
     }
 }
