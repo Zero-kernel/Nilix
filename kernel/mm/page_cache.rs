@@ -1037,9 +1037,12 @@ impl GlobalPageCache {
         let max_scan = self.nr_pages.load(Ordering::Relaxed) as usize;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
-            // Phase 1: Pop candidate from LRU (with LRU lock)
+            // Phase 1: Pop candidate from LRU (try_lock avoids self-deadlock if
+            // a slab/buddy refill triggers reclaim while this CPU holds LRU).
             let (detached_idx, page) = {
-                let mut lru = self.lru.lock();
+                let Some(mut lru) = self.lru.try_lock() else {
+                    break;
+                };
                 match lru.detach_tail() {
                     Some(detached) => detached,
                     None => break,
@@ -1049,10 +1052,13 @@ impl GlobalPageCache {
             scanned += 1;
 
             // Phase 2: under the index write lock, verify both identity and
-            // reclaimability. The latter must be checked while new lookup
-            // clones are excluded, or detached Arcs could outlive a slot that
-            // has already been reused by another admission.
-            let mut cache_index = self.index.write();
+            // reclaimability. Use try_write so a slab refill invoked while
+            // `add_to_cache` holds `self.index.write()` never self-deadlocks.
+            let Some(mut cache_index) = self.index.try_write() else {
+                let mut lru = self.lru.lock();
+                lru.restore_detached(detached_idx, page);
+                break;
+            };
             let still_indexed = cache_index
                 .get(&(page.inode_id, page.index))
                 .map(|indexed| Arc::ptr_eq(indexed, &page))

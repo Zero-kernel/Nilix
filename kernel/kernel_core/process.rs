@@ -3270,16 +3270,20 @@ impl MmState {
         }
 
         let search_window = |lo: usize, cursor_limit: usize, end_limit: usize| -> Option<usize> {
-            let mut cursor = align_up(lo)?;
-            if cursor >= cursor_limit {
+            let initial_cursor = align_up(lo)?;
+            if initial_cursor >= cursor_limit {
                 return None;
             }
+            let mut cursor = initial_cursor;
 
-            // Single O(log N) predecessor probe at the start of the window.
-            if let Some((&base, &entry)) = self.mmap_regions.range(..=cursor).next_back() {
+            // Single O(log N) predecessor probe at the original aligned start
+            // position. Any VMA with `base > initial_cursor` is visited by
+            // `vma_iter` below even if alignment rounds `cursor` past its base.
+            if let Some((&base, &entry)) = self.mmap_regions.range(..=initial_cursor).next_back() {
                 let region_end = base.checked_add(entry.len())?;
-                if region_end > cursor {
-                    cursor = align_up(region_end)?;
+                if region_end > cursor || base == cursor {
+                    let next_min = region_end.max(base.saturating_add(0x1000));
+                    cursor = align_up(next_min)?;
                 }
             }
             if cursor >= cursor_limit {
@@ -3348,12 +3352,14 @@ impl MmState {
                 }
             };
 
-            // Single ordered forward walk over VMAs in `[cursor, end_limit)`:
+            // Single ordered forward walk over all VMAs strictly after
+            // `initial_cursor` (anchored independently of the advancing
+            // `cursor` so 2 MiB alignment rounding never skips a spanning VMA):
             // O(log N) initial seek plus O(1) amortized step per skipped VMA.
             let mut vma_iter = self
                 .mmap_regions
                 .range((
-                    core::ops::Bound::Included(cursor),
+                    core::ops::Bound::Excluded(initial_cursor),
                     core::ops::Bound::Excluded(end_limit),
                 ))
                 .peekable();
@@ -28651,6 +28657,21 @@ mod process_hotpath_tests {
             mm.find_free_vma_gap(min, align_2m, align_2m, min, max, &exclusions),
             Some(min + 2 * align_2m),
             "2 MiB aligned gap search must skip occupied 2 MiB slots cleanly"
+        );
+
+        // Regression test: a 4 KiB VMA at a 2 MiB-aligned start `S`, immediately
+        // followed by a 2 MiB VMA `[S + 4 KiB, S + 2 MiB + 4 KiB)`. Predecessor
+        // alignment advances `cursor` to `S + 2 MiB`, and the iterator anchored
+        // at `Excluded(S)` must still see the spanning second VMA and land at
+        // `S + 4 MiB`.
+        let mut mm2 = MmState::new(min);
+        let spanning = crate::syscall::MmapEntry::from_len_flags(align_2m, 0);
+        mm2.mmap_regions.try_insert(min, small).unwrap();
+        mm2.mmap_regions.try_insert(min + 0x1000, spanning).unwrap();
+        assert_eq!(
+            mm2.find_free_vma_gap(min, align_2m, align_2m, min, max, &[]),
+            Some(min + 2 * align_2m),
+            "2 MiB alignment jump past predecessor must not skip a spanning VMA starting below S + 2 MiB"
         );
     }
 
