@@ -247,7 +247,10 @@ impl KthreadControl {
             }
             self.reaped.store(true, Ordering::Release);
         }
-        let _ = KTHREAD_REGISTRY.lock().remove_by_id(self.id);
+        let removed = KTHREAD_REGISTRY.lock().remove_by_id(self.id);
+        if removed.is_some() {
+            crate::workqueue::notify_respawn_manager();
+        }
     }
 
     /// Retire an unwoken (`Created`) thread whose permit was never committed.
@@ -561,6 +564,10 @@ pub fn drain_detached_kthread_zombies() -> usize {
         }
     }
 
+    if reaped_count > 0 {
+        crate::workqueue::notify_respawn_manager();
+    }
+
     if still_pending {
         crate::scheduler_hook::request_soft_progress_from_irq();
     }
@@ -796,14 +803,7 @@ pub fn kthread_create_with_options(
     Ok(KthreadHandle { ctrl: Some(ctrl) })
 }
 
-/// Wake a newly created or parked kernel thread so it enters the scheduler runqueue.
-///
-/// Returns `false` without panicking if the kthread has already exited or if a
-/// cpuset change excluded its explicit CPU pin at wake time (leaving the kthread
-/// cleanly in `Created` so a later wake can retry or `kthread_stop`/handle drop
-/// can retire it).
-pub fn kthread_wake(handle: &KthreadHandle) -> bool {
-    let ctrl = handle.ctrl();
+fn wake_kthread_ctrl(ctrl: &Arc<KthreadControl>) -> bool {
     if ctrl.exited.load(Ordering::Acquire) {
         return false;
     }
@@ -900,6 +900,25 @@ pub fn kthread_wake(handle: &KthreadHandle) -> bool {
         crate::wait_kick::kick_target_cpu(cpu_id);
     }
     true
+}
+
+/// Wake a newly created or parked kernel thread so it enters the scheduler runqueue.
+///
+/// Returns `false` without panicking if the kthread has already exited or if a
+/// cpuset change excluded its explicit CPU pin at wake time (leaving the kthread
+/// cleanly in `Created` so a later wake can retry or `kthread_stop`/handle drop
+/// can retire it).
+pub fn kthread_wake(handle: &KthreadHandle) -> bool {
+    wake_kthread_ctrl(handle.ctrl())
+}
+
+/// Wake a registered kernel thread by PID after its owning [`KthreadHandle`]
+/// has already been published into a subsystem table (e.g. `Workqueue::start_workers`).
+pub(crate) fn kthread_wake_by_pid(pid: ProcessId) -> bool {
+    let Some(ctrl) = KTHREAD_REGISTRY.lock().get_live_by_pid(pid) else {
+        return false;
+    };
+    wake_kthread_ctrl(&ctrl)
 }
 
 /// Create and immediately start a kernel thread.
