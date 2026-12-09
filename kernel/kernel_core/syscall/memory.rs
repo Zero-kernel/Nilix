@@ -1289,11 +1289,14 @@ fn has_enough_free_pages_after_slab_reclaim(needed_pages: usize) -> bool {
     if stats.free_pages >= needed_pages {
         return true;
     }
-    if mm::reclaim_slab_caches() > 0 {
-        return mm::buddy_allocator::get_allocator_stats()
-            .is_none_or(|refreshed| refreshed.free_pages >= needed_pages);
+    // Requests exceeding total managed RAM can never be satisfied by slab reclaim;
+    // avoid evicting active per-CPU slabs across CPUs for an impossible mapping.
+    if needed_pages > stats.total_pages {
+        return false;
     }
-    false
+    let _ = mm::reclaim_slab_caches();
+    mm::buddy_allocator::get_allocator_stats()
+        .is_none_or(|refreshed| refreshed.free_pages >= needed_pages)
 }
 
 /// Live physical-RAM overcommit check for lazy private-anonymous `mmap`/`mremap`.
@@ -1307,27 +1310,35 @@ fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
     if mm::buddy_allocator::has_at_least_free_pages(requested_pages) {
         return true;
     }
-    let check_once = || {
+    let check_once = || -> (bool, usize) {
         let Some((free_pages, total_pages)) = mm::buddy_allocator::free_and_total_pages() else {
-            return true;
+            return (true, usize::MAX);
         };
         let pc = mm::PAGE_CACHE.stats();
         let reclaimable = pc.nr_pages.saturating_sub(pc.nr_dirty) as usize;
-        check_overcommit_admission(
+        let ok = check_overcommit_admission(
             policy,
             requested_pages,
             free_pages,
             reclaimable,
             total_pages,
-        )
+        );
+        (ok, total_pages)
     };
-    if check_once() {
+    let (admitted, total_pages) = check_once();
+    if admitted {
         return true;
     }
-    if mm::reclaim_slab_caches() > 0 {
-        return check_once();
+    // Skip global slab drain when no amount of reclaimed RAM could satisfy the
+    // active overcommit policy (`Always` depends only on `total_pages`; `Never`
+    // caps at `total_pages`; `Heuristic` caps at `total_pages + total_pages / 2`).
+    if matches!(policy, OvercommitPolicy::Always)
+        || !check_overcommit_admission(policy, requested_pages, total_pages, 0, total_pages)
+    {
+        return false;
     }
-    false
+    let _ = mm::reclaim_slab_caches();
+    check_once().0
 }
 
 #[inline]
@@ -4037,8 +4048,13 @@ impl crate::populate::PopulateBackend for EagerPopulator {
         mm::buddy_allocator::get_allocator_stats().map(|stats| stats.free_pages)
     }
 
-    fn reclaim_for_precheck(&mut self) -> bool {
-        mm::reclaim_slab_caches() > 0
+    fn reclaim_for_precheck(&mut self, pages: usize) -> bool {
+        if mm::buddy_allocator::get_allocator_stats().is_some_and(|stats| pages > stats.total_pages)
+        {
+            return false;
+        }
+        let _ = mm::reclaim_slab_caches();
+        true
     }
 
     fn fatal_signal_pending(&mut self) -> bool {
