@@ -67,6 +67,41 @@ static const char *tid_clear_observe(struct tid_clear_state *state, unsigned rea
     }
 }
 
+/* Direct Linux x86-64 SYS_clone trampoline for raw CLONE_VM probes that pass
+ * CLONE_CHILD_CLEARTID or CLONE_SETTLS (which musl >= 1.2.6's clone(3) wrapper
+ * rejects with EINVAL before reaching the kernel). */
+static pid_t raw_clone_x86_64(int (*fn)(void *), void *stack_top, int flags,
+                              void *arg, void *ptid, void *tls, void *ctid) {
+    uintptr_t sp = ((uintptr_t)stack_top & ~(uintptr_t)15u) - 16u;
+    ((void **)sp)[0] = (void *)(uintptr_t)fn;
+    ((void **)sp)[1] = arg;
+    long ret;
+    register void *r10_ctid __asm__("r10") = ctid;
+    register void *r8_tls __asm__("r8") = tls;
+    __asm__ volatile(
+        "syscall\n\t"
+        "test %%eax, %%eax\n\t"
+        "jnz 1f\n\t"
+        "xor %%ebp, %%ebp\n\t"
+        "pop %%rax\n\t"
+        "pop %%rdi\n\t"
+        "call *%%rax\n\t"
+        "mov %%eax, %%edi\n\t"
+        "mov $60, %%eax\n\t"
+        "syscall\n\t"
+        "hlt\n\t"
+        "1:\n\t"
+        : "=a"(ret)
+        : "0"((long)SYS_clone), "D"((long)(unsigned int)flags), "S"(sp),
+          "d"(ptid), "r"(r10_ctid), "r"(r8_tls)
+        : "rcx", "r11", "memory");
+    if (ret < 0) {
+        errno = (int)(-ret);
+        return -1;
+    }
+    return (pid_t)ret;
+}
+
 static int tid_clear_reap(pid_t child, int *status) {
     for (unsigned attempt = 0; attempt < 1200; ++attempt) {
         pid_t result = waitpid(child, status, WNOHANG);
@@ -120,8 +155,9 @@ static int tid_clear_smoke(void) {
         __atomic_store_n(&state.word, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&state.reader_ready, 0, __ATOMIC_RELAXED);
         /* Zero-OS accepts no CSIGNAL bits; wait4 selects this ordinary child. */
-        pid_t child = clone(tid_clear_child, stack + TID_CLEAR_STACK_BYTES,
-                            CLONE_VM | CLONE_CHILD_CLEARTID, &state, NULL, NULL, &state.word);
+        pid_t child = raw_clone_x86_64(tid_clear_child, stack + TID_CLEAR_STACK_BYTES,
+                                       CLONE_VM | CLONE_CHILD_CLEARTID, &state, NULL, NULL,
+                                       &state.word);
         if (child < 0) {
             failure = "clone";
             break;
