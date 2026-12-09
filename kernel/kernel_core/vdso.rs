@@ -668,9 +668,18 @@ pub unsafe fn switch_vdso_to_timens_in_as(
     if old_phys == new_phys {
         return false;
     }
+    let inherited_flags = mm::rmap_lookup_flags(old_phys as u64, child_pml4_phys as u64, vdso_va)
+        .unwrap_or(mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED);
     p1e.set_frame(
         timens_frame,
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+    );
+    let _ = mm::rmap_remove(old_phys as u64, child_pml4_phys as u64, vdso_va);
+    let _ = mm::rmap_add(
+        new_phys as u64,
+        child_pml4_phys as u64,
+        vdso_va,
+        inherited_flags,
     );
     let _ = PAGE_REF_COUNT.release(old_phys);
     true
