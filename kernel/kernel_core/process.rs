@@ -7178,6 +7178,11 @@ pub struct Process {
     /// True if this task is a pure Ring-0 kernel thread (`PF_KTHREAD`).
     pub is_kthread: bool,
 
+    /// Active stack-pinned workqueue teardown registrations (flush barriers,
+    /// running work items, teardown ownership, backing worker membership)
+    /// drained on task exit before stack reclamation.
+    pub(crate) wq_frames: crate::workqueue::TaskWqFrameList,
+
     /// Inherited hint indicating an ancestor in the same PID namespace is a subreaper.
     pub has_child_subreaper: bool,
 
@@ -8143,6 +8148,7 @@ impl Process {
                 pdeathsig: _,
                 is_child_subreaper: _,
                 is_kthread: _,
+                wq_frames: _,
                 has_child_subreaper: _,
                 environ: _,
                 cmdline: _,
@@ -8350,6 +8356,7 @@ impl Process {
         addr_of_mut!((*dst).pdeathsig).write(0);
         addr_of_mut!((*dst).is_child_subreaper).write(false);
         addr_of_mut!((*dst).is_kthread).write(false);
+        addr_of_mut!((*dst).wq_frames).write(crate::workqueue::TaskWqFrameList::new());
         addr_of_mut!((*dst).has_child_subreaper).write(false);
         addr_of_mut!((*dst).environ).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).cmdline).write(AdmittedVec::new(HeapClass::CoreProcess));
@@ -11667,6 +11674,7 @@ fn try_pop_recycled_pcb_for_fork(
                 pdeathsig: _,
                 is_child_subreaper: _,
                 is_kthread: _,
+                wq_frames: _,
                 has_child_subreaper: _,
                 environ: _,
                 cmdline: _,
@@ -11848,6 +11856,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.pdeathsig = 0;
         proc.is_child_subreaper = false;
         proc.is_kthread = false;
+        proc.wq_frames = crate::workqueue::TaskWqFrameList::new();
         proc.has_child_subreaper = false;
         proc.environ = AdmittedVec::new(HeapClass::CoreProcess);
         proc.cmdline = AdmittedVec::new(HeapClass::CoreProcess);
@@ -22581,6 +22590,9 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 /// main-path LSM rollback) use `cleanup_unscheduled_process()` instead, which avoids
 /// cross-subsystem detach on never-joined cgroup/cpuset/IPC subsystems.
 pub fn terminate_process(pid: ProcessId, exit_code: i32) {
+    if current_pid() == Some(pid) {
+        crate::workqueue::on_task_terminate(pid);
+    }
     bump_syscall_slow_event_seq();
     bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
@@ -25548,6 +25560,10 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
         group_report,
     )) = reap_info
     {
+        // Drain any remaining task-scoped workqueue registrations (e.g. from a
+        // remote-terminated task) strictly AFTER `on_cpu == false` and BEFORE
+        // `free_process_resources()` can reclaim its kernel stack.
+        crate::workqueue::on_task_terminate_proc(&process);
         let report_group = group_report.map(|_| Arc::clone(&group));
         // Free kernel-internal resources (stack, mmap, fd_table, address space).
         // This is safe because the Arc we hold is the only remaining reference —
