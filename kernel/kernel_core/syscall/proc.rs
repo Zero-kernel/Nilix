@@ -701,6 +701,15 @@ mod clone_contract_tests {
             .err(),
             Some(crate::pid_namespace::PidNamespaceError::InvalidPid)
         );
+        assert_eq!(
+            crate::pid_namespace::assign_pid_chain_with_requested(
+                crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+                12_000,
+                &[0],
+            )
+            .err(),
+            Some(crate::pid_namespace::PidNamespaceError::InvalidPid)
+        );
         let chain1 = crate::pid_namespace::assign_pid_chain_with_requested(
             Arc::clone(&child_ns),
             12_001,

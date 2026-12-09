@@ -1451,7 +1451,8 @@ pub fn assign_pid_chain(
 
 /// Assign PID chain for a new process, honoring optional per-level `clone3(set_tid)`
 /// requested PIDs ordered from innermost (`set_tid_leaf_to_root[0]`) to outermost.
-/// A `0` entry at any level requests normal automatic PID allocation at that level.
+/// Any explicit `0` entry is rejected with `PidNamespaceError::InvalidPid`; omitted
+/// trailing levels (`index >= set_tid_leaf_to_root.len()`) use normal automatic allocation.
 pub fn assign_pid_chain_with_requested(
     leaf: PidNamespaceArc,
     global_pid: ProcessId,
@@ -1464,7 +1465,10 @@ pub fn assign_pid_chain_with_requested(
     // detached-prepare transaction whenever either map is full.
     if leaf.is_root() && set_tid_leaf_to_root.len() <= 1 {
         if let Some(&req) = set_tid_leaf_to_root.first() {
-            if req != 0 && req != global_pid {
+            if req == 0 {
+                return Err(PidNamespaceError::InvalidPid);
+            }
+            if req != global_pid {
                 return Err(PidNamespaceError::MappingConflict);
             }
         }
