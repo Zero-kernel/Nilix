@@ -1021,27 +1021,45 @@ impl GlobalPageCache {
     /// Lock ordering: index lock -> LRU lock (same as find_get_page/add_to_cache).
     /// To avoid deadlock, we release LRU before acquiring the index lock.
     pub fn shrink(&self, nr_to_reclaim: usize) -> usize {
-        self.shrink_matching(nr_to_reclaim, None)
+        self.shrink_matching(nr_to_reclaim, None, false)
+    }
+
+    /// Nonblocking variant for allocator-triggered low-watermark/OOM reclaim:
+    /// bails out cleanly if `self.lru` or `self.index` is currently held (for
+    /// example by `add_to_cache` growing the index on the same CPU).
+    pub fn shrink_nonblocking(&self, nr_to_reclaim: usize) -> usize {
+        self.shrink_matching(nr_to_reclaim, None, true)
     }
 
     /// Reclaim only pages charged to one origin cgroup. Used after a memory.max
     /// refusal so a tenant can replace its own clean working set without
     /// evicting another tenant merely to retry the same charge.
     fn shrink_owner(&self, owner_cgroup_id: u64, nr_to_reclaim: usize) -> usize {
-        self.shrink_matching(nr_to_reclaim, Some(owner_cgroup_id))
+        self.shrink_matching(nr_to_reclaim, Some(owner_cgroup_id), false)
     }
 
-    fn shrink_matching(&self, nr_to_reclaim: usize, owner_cgroup_id: Option<u64>) -> usize {
+    fn shrink_matching(
+        &self,
+        nr_to_reclaim: usize,
+        owner_cgroup_id: Option<u64>,
+        nonblocking: bool,
+    ) -> usize {
         let mut reclaimed = 0;
         let mut scanned = 0usize;
         let max_scan = self.nr_pages.load(Ordering::Relaxed) as usize;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
-            // Phase 1: Pop candidate from LRU (try_lock avoids self-deadlock if
-            // a slab/buddy refill triggers reclaim while this CPU holds LRU).
+            // Phase 1: Pop candidate from LRU. Allocator-triggered reclaim uses
+            // try_lock to avoid self-deadlock if a slab/buddy refill runs while
+            // this CPU holds LRU; ordinary admission waits on brief contention.
             let (detached_idx, page) = {
-                let Some(mut lru) = self.lru.try_lock() else {
-                    break;
+                let mut lru = if nonblocking {
+                    let Some(guard) = self.lru.try_lock() else {
+                        break;
+                    };
+                    guard
+                } else {
+                    self.lru.lock()
                 };
                 match lru.detach_tail() {
                     Some(detached) => detached,
@@ -1052,12 +1070,18 @@ impl GlobalPageCache {
             scanned += 1;
 
             // Phase 2: under the index write lock, verify both identity and
-            // reclaimability. Use try_write so a slab refill invoked while
-            // `add_to_cache` holds `self.index.write()` never self-deadlocks.
-            let Some(mut cache_index) = self.index.try_write() else {
-                let mut lru = self.lru.lock();
-                lru.restore_detached(detached_idx, page);
-                break;
+            // reclaimability. Allocator-triggered reclaim uses try_write so a
+            // slab refill invoked while `add_to_cache` holds `self.index.write()`
+            // never self-deadlocks, while ordinary admission waits on readers.
+            let mut cache_index = if nonblocking {
+                let Some(guard) = self.index.try_write() else {
+                    let mut lru = self.lru.lock();
+                    lru.restore_detached(detached_idx, page);
+                    break;
+                };
+                guard
+            } else {
+                self.index.write()
             };
             let still_indexed = cache_index
                 .get(&(page.inode_id, page.index))
@@ -1692,7 +1716,7 @@ pub fn reclaim_pages(nr_to_reclaim: usize) -> usize {
     if nr_to_reclaim == 0 {
         return 0;
     }
-    let reclaimed = PAGE_CACHE.shrink(nr_to_reclaim);
+    let reclaimed = PAGE_CACHE.shrink_nonblocking(nr_to_reclaim);
     if reclaimed < nr_to_reclaim
         && (PAGE_CACHE.nr_dirty.load(Ordering::Relaxed) > 0
             || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
