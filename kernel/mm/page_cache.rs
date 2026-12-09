@@ -1294,25 +1294,42 @@ impl GlobalPageCache {
 
     /// OOM-killer counterpart to [`Self::shrink_nonblocking`]: performs a live,
     /// allocation-free nonblocking scan across all resident Inactive and Active
-    /// pages under `(index.try_write(), lru.try_lock())` in bounded stack
-    /// batches (dropping both locks before freeing physical frames).
+    /// pages in bounded lock-hold micro-batches (`LOCK_HOLD_SCAN_BUDGET = 64`
+    /// examined entries and up to `BATCH_CAP = 16` evictions per lock hold,
+    /// dropping both locks before freeing physical frames).
     ///
-    /// Because every resident page's `can_reclaim()` state is checked live
-    /// without relying on a cached exhaustion latch, dropping the last external
-    /// `Arc` to a clean page right before OOM is immediately reclaimed, and
-    /// concurrent `kswapd` scans of pinned pages cannot indefinitely defer OOM.
+    /// Preserves the traversal cursor across lock holds so a long pinned tail is
+    /// not rescanned between batches, checks `can_reclaim()` before touching
+    /// `cache_index`, and never relies on a stale exhaustion latch.
     pub fn shrink_nonblocking_for_oom(&self, nr_to_reclaim: usize) -> (usize, bool) {
-        if nr_to_reclaim == 0 || self.nr_pages.load(Ordering::Relaxed) == 0 {
+        let resident_start = self.nr_pages.load(Ordering::Relaxed) as usize;
+        if nr_to_reclaim == 0 || resident_start == 0 {
             return (0, false);
         }
 
         const BATCH_CAP: usize = 16;
-        let mut reclaimed = 0usize;
+        const LOCK_HOLD_SCAN_BUDGET: usize = 64;
+        let max_lock_holds = (resident_start / LOCK_HOLD_SCAN_BUDGET)
+            .saturating_add(4)
+            .saturating_mul(2)
+            .max(16);
 
-        while reclaimed < nr_to_reclaim {
+        let mut reclaimed = 0usize;
+        // `phase == false`: Inactive list, `phase == true`: Active list.
+        let mut phase_active = false;
+        let mut cursor = u64::MAX;
+        let mut phase_budget = 0usize;
+        let mut phase_started = false;
+
+        for _ in 0..max_lock_holds {
+            if reclaimed >= nr_to_reclaim {
+                return (reclaimed, false);
+            }
+
             let mut batch: [Option<(Arc<PageCacheEntry>, Arc<PageCacheEntry>)>; BATCH_CAP] =
                 [const { None }; BATCH_CAP];
             let mut batch_len = 0usize;
+            let mut done_all = false;
 
             {
                 let Some(mut cache_index) = self.index.try_write() else {
@@ -1323,35 +1340,88 @@ impl GlobalPageCache {
                 };
 
                 let want = (nr_to_reclaim - reclaimed).min(BATCH_CAP);
-                for &start_tail in &[lru.inactive_tail, lru.active_tail] {
-                    let mut cur = start_tail;
-                    while cur != u64::MAX && batch_len < want {
-                        let prev_idx = lru.entries[cur as usize].prev;
-                        let key_to_evict = lru.entries[cur as usize].entry.as_ref().and_then(|p| {
-                            let indexed = cache_index
-                                .get(&(p.inode_id, p.index))
-                                .map(|e| Arc::ptr_eq(e, p))
-                                .unwrap_or(false);
-                            if indexed && PageCacheEntry::can_reclaim(p) {
-                                Some((p.inode_id, p.index))
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(key) = key_to_evict {
-                            if let Some(page) = lru.remove(cur) {
-                                let indexed = cache_index.remove(&key);
-                                debug_assert!(indexed.is_some());
-                                if let Some(idx_arc) = indexed {
-                                    batch[batch_len] = Some((idx_arc, page));
-                                    batch_len += 1;
-                                }
+                let mut examined = 0usize;
+
+                // Validate saved cursor once upon reacquiring locks; if the node
+                // was removed or moved between lock holds, restart this list from
+                // its tail so no reclaimable entry is ever skipped.
+                if phase_started && cursor != u64::MAX {
+                    let c = cursor as usize;
+                    let still_valid = c < lru.entries.len()
+                        && lru.entries[c].entry.is_some()
+                        && lru.entries[c].active == phase_active;
+                    if !still_valid {
+                        cursor = if phase_active {
+                            lru.active_tail
+                        } else {
+                            lru.inactive_tail
+                        };
+                        phase_budget = if phase_active {
+                            lru.active_count
+                        } else {
+                            lru.inactive_count
+                        };
+                    }
+                }
+
+                while examined < LOCK_HOLD_SCAN_BUDGET && batch_len < want {
+                    if !phase_started {
+                        cursor = if phase_active {
+                            lru.active_tail
+                        } else {
+                            lru.inactive_tail
+                        };
+                        phase_budget = if phase_active {
+                            lru.active_count
+                        } else {
+                            lru.inactive_count
+                        };
+                        phase_started = true;
+                    }
+
+                    if cursor == u64::MAX || phase_budget == 0 {
+                        if !phase_active {
+                            phase_active = true;
+                            cursor = u64::MAX;
+                            phase_budget = 0;
+                            phase_started = false;
+                            continue;
+                        } else {
+                            done_all = true;
+                            break;
+                        }
+                    }
+
+                    let cur = cursor;
+                    let prev_idx = lru.entries[cur as usize].prev;
+                    cursor = prev_idx;
+                    phase_budget = phase_budget.saturating_sub(1);
+                    examined += 1;
+
+                    let key_to_evict = lru.entries[cur as usize].entry.as_ref().and_then(|p| {
+                        // Cheap refcount/dirty/IO check BEFORE touching `cache_index`.
+                        if !PageCacheEntry::can_reclaim(p) {
+                            return None;
+                        }
+                        let indexed = cache_index
+                            .get(&(p.inode_id, p.index))
+                            .map(|e| Arc::ptr_eq(e, p))
+                            .unwrap_or(false);
+                        if indexed {
+                            Some((p.inode_id, p.index))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(key) = key_to_evict {
+                        if let Some(page) = lru.remove(cur) {
+                            let indexed = cache_index.remove(&key);
+                            debug_assert!(indexed.is_some());
+                            if let Some(idx_arc) = indexed {
+                                batch[batch_len] = Some((idx_arc, page));
+                                batch_len += 1;
                             }
                         }
-                        cur = prev_idx;
-                    }
-                    if batch_len >= want {
-                        break;
                     }
                 }
 
@@ -1361,10 +1431,6 @@ impl GlobalPageCache {
                 }
             }
 
-            if batch_len == 0 {
-                return (reclaimed, false);
-            }
-
             for slot in batch.iter_mut().take(batch_len) {
                 drop(slot.take());
                 self.nr_pages.fetch_sub(1, Ordering::Relaxed);
@@ -1372,9 +1438,15 @@ impl GlobalPageCache {
                 reclaimed += 1;
                 PAGES_RECLAIMED_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
             }
+
+            if done_all || reclaimed >= nr_to_reclaim {
+                return (reclaimed, false);
+            }
         }
 
-        (reclaimed, false)
+        // Concurrent churn repeatedly invalidated the cursor across all lock holds:
+        // report incomplete so OOM retries rather than prematurely killing.
+        (reclaimed, true)
     }
 
     /// Bounded nonblocking reclaim for `kswapd0` / direct reclaim: scans strictly
