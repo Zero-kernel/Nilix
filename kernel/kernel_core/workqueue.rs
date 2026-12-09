@@ -1038,9 +1038,13 @@ struct WorkqueueCore {
     /// Set when the last backing worker exited abnormally while work remained,
     /// prompting task-context recovery to spawn a replacement executor.
     needs_worker_respawn: AtomicBool,
-    /// Monotonic generation bumped on every respawn request so an older
-    /// `start_workers()` completion can never clear a newer replacement request.
+    /// Monotonic generation bumped on every respawn request under `RESPAWN_QUEUE`
+    /// so an older `start_workers()` completion can never clear a newer request
+    /// and concurrent submitters always publish generations in strict order.
     respawn_gen: AtomicU64,
+    /// Permanently set under `RESPAWN_QUEUE` during `drain_and_destroy()` so a
+    /// stale submitter/worker can never republish a torn-down queue into a slot.
+    respawn_closed: AtomicBool,
     /// Serializes concurrent `drain_and_destroy()` callers through final worker join.
     destroying: AtomicBool,
     destroyed: AtomicBool,
@@ -1090,25 +1094,36 @@ pub(crate) fn notify_respawn_manager() {
 }
 
 /// Durably enqueue `core` for replacement worker startup in normal task context.
-/// Returns the monotonic respawn generation recorded for this request.
+///
+/// Generation assignment, queue publication, `needs_worker_respawn`, and closure
+/// checks are all serialized under `RESPAWN_QUEUE` so:
+/// - generations publish strictly in order (an older submitter can never
+///   overwrite a newer worker-exit generation), and
+/// - a torn-down queue (`respawn_closed`) can never consume a slot after
+///   `drain_and_destroy()` releases its timer registry slot.
+///
+/// Returns the monotonic respawn generation recorded for this request, or `0` if
+/// respawn is already closed for this queue.
 fn enqueue_worker_respawn(core: &Arc<WorkqueueCore>) -> u64 {
-    let new_gen = core
-        .respawn_gen
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| g.checked_add(1))
-        .map(|prev| prev + 1)
-        .unwrap_or(u64::MAX);
-    {
+    let new_gen = {
         let mut q = RESPAWN_QUEUE.lock();
+        if core.respawn_closed.load(Ordering::Acquire) || core.destroyed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let gen = core
+            .respawn_gen
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| g.checked_add(1))
+            .map(|prev| prev + 1)
+            .unwrap_or(u64::MAX);
         let mut free_slot: Option<usize> = None;
+        let mut updated = false;
         for (idx, slot) in q.iter_mut().enumerate() {
             match slot {
                 Some(entry) => {
                     if entry.core.id == core.id {
-                        entry.gen = new_gen;
-                        drop(q);
-                        core.needs_worker_respawn.store(true, Ordering::Release);
-                        respawn_wait_q().wake_all();
-                        return new_gen;
+                        entry.gen = gen;
+                        updated = true;
+                        break;
                     }
                 }
                 None => {
@@ -1118,21 +1133,24 @@ fn enqueue_worker_respawn(core: &Arc<WorkqueueCore>) -> u64 {
                 }
             }
         }
-        if let Some(idx) = free_slot {
-            q[idx] = Some(RespawnEntry {
-                core: Arc::clone(core),
-                gen: new_gen,
-            });
+        if !updated {
+            if let Some(idx) = free_slot {
+                q[idx] = Some(RespawnEntry {
+                    core: Arc::clone(core),
+                    gen,
+                });
+            }
         }
-    }
-    core.needs_worker_respawn.store(true, Ordering::Release);
+        core.needs_worker_respawn.store(true, Ordering::Release);
+        gen
+    };
     respawn_wait_q().wake_all();
     new_gen
 }
 
 /// Acknowledge and remove a respawn request ONLY if its generation still matches
-/// `expected_gen`, so an older `start_workers()` completion never erases a newer
-/// replacement request queued by a newly exited worker.
+/// `expected_gen`, clearing `needs_worker_respawn` under the same `RESPAWN_QUEUE`
+/// lock so an older `start_workers()` completion never erases a newer request.
 fn remove_worker_respawn_if_gen(wq_id: u64, expected_gen: u64) -> bool {
     let mut dropped: Option<Arc<WorkqueueCore>> = None;
     let mut removed = false;
@@ -1144,6 +1162,12 @@ fn remove_worker_respawn_if_gen(wq_id: u64, expected_gen: u64) -> bool {
                 .is_some_and(|e| e.core.id == wq_id && e.gen == expected_gen)
             {
                 if let Some(entry) = slot.take() {
+                    if entry.core.respawn_gen.load(Ordering::Acquire) == expected_gen {
+                        entry
+                            .core
+                            .needs_worker_respawn
+                            .store(false, Ordering::Release);
+                    }
                     dropped = Some(entry.core);
                     removed = true;
                 }
@@ -1156,13 +1180,16 @@ fn remove_worker_respawn_if_gen(wq_id: u64, expected_gen: u64) -> bool {
     removed
 }
 
-/// Unconditionally cancel any respawn entry for `wq_id` (used only on teardown).
-fn remove_worker_respawn_all(wq_id: u64) {
+/// Permanently close respawn insertion for `core` and remove any queued entry
+/// atomically under `RESPAWN_QUEUE` (used on teardown / draining).
+fn close_worker_respawn(core: &WorkqueueCore) {
     let mut dropped: Option<Arc<WorkqueueCore>> = None;
     {
         let mut q = RESPAWN_QUEUE.lock();
+        core.respawn_closed.store(true, Ordering::Release);
+        core.needs_worker_respawn.store(false, Ordering::Release);
         for slot in q.iter_mut() {
-            if slot.as_ref().is_some_and(|e| e.core.id == wq_id) {
+            if slot.as_ref().is_some_and(|e| e.core.id == core.id) {
                 if let Some(entry) = slot.take() {
                     dropped = Some(entry.core);
                 }
@@ -1210,30 +1237,20 @@ fn process_worker_respawn_pass() -> bool {
             (dead, needed)
         };
         if draining_or_destroyed {
-            remove_worker_respawn_all(core.id);
-            core.needs_worker_respawn.store(false, Ordering::Release);
+            close_worker_respawn(core);
             continue;
         }
         if !still_needed {
-            if remove_worker_respawn_if_gen(core.id, *captured_gen)
-                && core.respawn_gen.load(Ordering::Acquire) == *captured_gen
-            {
-                core.needs_worker_respawn.store(false, Ordering::Release);
-            }
+            let _ = remove_worker_respawn_if_gen(core.id, *captured_gen);
             continue;
         }
 
         match core.start_workers() {
             Ok(n) if n > 0 => {
-                if remove_worker_respawn_if_gen(core.id, *captured_gen)
-                    && core.respawn_gen.load(Ordering::Acquire) == *captured_gen
-                {
-                    core.needs_worker_respawn.store(false, Ordering::Release);
-                }
+                let _ = remove_worker_respawn_if_gen(core.id, *captured_gen);
             }
             Err(WorkqueueError::Draining) => {
-                remove_worker_respawn_all(core.id);
-                core.needs_worker_respawn.store(false, Ordering::Release);
+                close_worker_respawn(core);
             }
             _ => {
                 // Keep strong `RespawnEntry` queued and retry with backoff until
@@ -1557,6 +1574,7 @@ impl WorkqueueCore {
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
             respawn_gen: AtomicU64::new(0),
+            respawn_closed: AtomicBool::new(false),
             destroying: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             _heap_charge: heap_charge,
@@ -1639,7 +1657,10 @@ impl WorkqueueCore {
             return Err(WorkqueueError::Draining);
         }
 
-        let start_gen = self.respawn_gen.load(Ordering::Acquire);
+        let start_gen = {
+            let _q = RESPAWN_QUEUE.lock();
+            self.respawn_gen.load(Ordering::Acquire)
+        };
         let priority = if self.config.flags.contains(WorkqueueFlags::HIGHPRI) {
             KTHREAD_HIGHPRI_PRIORITY
         } else {
@@ -1753,11 +1774,7 @@ impl WorkqueueCore {
         // Only acknowledge the respawn generation captured BEFORE waking workers;
         // if a newly spawned worker already exited and bumped `respawn_gen`, leave
         // the newer request intact for `kworker/manager`.
-        if remove_worker_respawn_if_gen(self.id, start_gen)
-            && self.respawn_gen.load(Ordering::Acquire) == start_gen
-        {
-            self.needs_worker_respawn.store(false, Ordering::Release);
-        }
+        let _ = remove_worker_respawn_if_gen(self.id, start_gen);
         self.notify_waiters();
         Ok(live_now)
     }
@@ -2239,8 +2256,7 @@ impl WorkqueueCore {
             inner.delayed.clear();
             inner.canceled = inner.canceled.saturating_add(delayed_canceled);
         }
-        self.needs_worker_respawn.store(false, Ordering::Release);
-        remove_worker_respawn_all(self.id);
+        close_worker_respawn(self);
         self.notify_waiters();
 
         while self.starting_workers.load(Ordering::Acquire) {
@@ -2586,6 +2602,44 @@ pub fn workqueue_timer_tick() {
     }
 }
 
+/// Scan all live workqueues in `registry` at explicit monotonic time `now_ms`,
+/// pruning dead weak slots and returning the earliest remaining deadline.
+fn poll_delayed_registry_at(registry: &Mutex<DelayedWqRegistry>, now_ms: u64) -> Option<u64> {
+    let mut live: [Option<Arc<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES] =
+        [const { None }; MAX_DELAYED_WORKQUEUES];
+    let mut count = 0usize;
+    {
+        let mut reg = registry.lock();
+        for slot in reg.slots.iter_mut() {
+            if let Some(weak) = slot {
+                if let Some(strong) = weak.upgrade() {
+                    if count < MAX_DELAYED_WORKQUEUES {
+                        live[count] = Some(strong);
+                        count += 1;
+                    }
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    let mut min_remaining = u64::MAX;
+    for entry in live.iter().take(count).flatten() {
+        let (_, next_opt) = entry.poll_delayed_work_with_next(now_ms);
+        if let Some(dl) = next_opt {
+            if dl < min_remaining {
+                min_remaining = dl;
+            }
+        }
+    }
+    if min_remaining != u64::MAX {
+        Some(min_remaining)
+    } else {
+        None
+    }
+}
+
 /// Soft-progress callback invoked with `IF = 1` under `SoftProgressGuard`.
 ///
 /// - Reaps detached exited kthread zombies safely after their final context switch.
@@ -2612,35 +2666,7 @@ pub fn poll_all_delayed_work() {
 
     NEXT_DELAYED_DEADLINE_MS.store(u64::MAX, Ordering::Release);
 
-    let mut live: [Option<Arc<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES] =
-        [const { None }; MAX_DELAYED_WORKQUEUES];
-    let mut count = 0usize;
-    {
-        let mut reg = DELAYED_WQ_REGISTRY.lock();
-        for slot in reg.slots.iter_mut() {
-            if let Some(weak) = slot {
-                if let Some(strong) = weak.upgrade() {
-                    if count < MAX_DELAYED_WORKQUEUES {
-                        live[count] = Some(strong);
-                        count += 1;
-                    }
-                } else {
-                    *slot = None;
-                }
-            }
-        }
-    }
-
-    let mut min_remaining = u64::MAX;
-    for entry in live.iter().take(count).flatten() {
-        let (_, next_opt) = entry.poll_delayed_work_with_next(now_ms);
-        if let Some(dl) = next_opt {
-            if dl < min_remaining {
-                min_remaining = dl;
-            }
-        }
-    }
-    if min_remaining != u64::MAX {
+    if let Some(min_remaining) = poll_delayed_registry_at(&DELAYED_WQ_REGISTRY, now_ms) {
         publish_earlier_deadline(min_remaining);
         if min_remaining <= now_ms {
             crate::scheduler_hook::request_soft_progress_from_irq();
@@ -2967,6 +2993,7 @@ mod tests {
                 starting_workers: AtomicBool::new(false),
                 needs_worker_respawn: AtomicBool::new(false),
                 respawn_gen: AtomicU64::new(0),
+                respawn_closed: AtomicBool::new(false),
                 destroying: AtomicBool::new(false),
                 destroyed: AtomicBool::new(false),
                 _heap_charge: charge,
@@ -2990,6 +3017,7 @@ mod tests {
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
             respawn_gen: AtomicU64::new(0),
+            respawn_closed: AtomicBool::new(false),
             destroying: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             _heap_charge: charge,
@@ -3543,6 +3571,39 @@ mod tests {
     }
 
     #[test]
+    fn workqueue_closed_respawn_cannot_republish_after_drain_and_destroy() {
+        let wq =
+            Workqueue::try_new(WorkqueueConfig::ordered("test_closed_respawn")).expect("create");
+        let wq_id = wq.id();
+        let _ = wq.queue_work(noop_work, 0).expect("queue");
+        let gen1 = enqueue_worker_respawn(&wq.core);
+        assert!(gen1 > 0);
+
+        wq.drain_and_destroy();
+        assert!(!wq.core.needs_worker_respawn.load(Ordering::Acquire));
+        assert!(
+            !RESPAWN_QUEUE
+                .lock()
+                .iter()
+                .flatten()
+                .any(|e| e.core.id == wq_id),
+            "drain_and_destroy must remove existing respawn slot"
+        );
+
+        // Late submitter/worker attempting to enqueue after teardown must be ignored.
+        assert_eq!(enqueue_worker_respawn(&wq.core), 0);
+        assert!(!wq.core.needs_worker_respawn.load(Ordering::Acquire));
+        assert!(
+            !RESPAWN_QUEUE
+                .lock()
+                .iter()
+                .flatten()
+                .any(|e| e.core.id == wq_id),
+            "torn-down queue must never republish into RESPAWN_QUEUE"
+        );
+    }
+
+    #[test]
     fn workqueue_delayed_registration_survives_arc_try_unwrap_and_rewrap() {
         let cfg = WorkqueueConfig {
             name: "test_move_timer",
@@ -3553,17 +3614,26 @@ mod tests {
             pinned_cpu: None,
         };
         let orig = Workqueue::try_new(cfg).expect("create");
+        // Register in a test-local registry BEFORE `Arc::try_unwrap` + rewrap so
+        // this test is independent of global `TICK_COUNT` and parallel tests.
+        let local_reg = Mutex::new(DelayedWqRegistry::new());
+        local_reg
+            .lock()
+            .register(&orig.core)
+            .expect("register local");
+
         let unwrapped = Arc::try_unwrap(orig).ok().expect("sole owner unwrap");
         let wq = Arc::new(unwrapped);
 
-        // Queue a timer due in the past (deadline = 1), then invoke global timer poll.
-        // Because DELAYED_WQ_REGISTRY tracks the heap-pinned `WorkqueueCore`, the
-        // registration survives `Arc::try_unwrap` + rewrap and promotes the timer!
+        // Queue a timer due at tick 1, then scan the local registry at explicit
+        // `now_ms = 1`. Because the registry tracks the heap-pinned `WorkqueueCore`,
+        // the registration survives `Arc::try_unwrap` + rewrap and promotes the timer.
         let _ = wq
             .queue_delayed_work_at(noop_work, 0, 0, 1)
             .expect("queue delayed 1");
-        publish_earlier_deadline(0);
-        poll_all_delayed_work();
+        assert_eq!(poll_delayed_registry_at(&local_reg, 0), Some(1));
+        assert_eq!(wq.stats().delayed, 1);
+        assert_eq!(poll_delayed_registry_at(&local_reg, 1), None);
         assert_eq!(wq.stats().delayed, 0);
         assert_eq!(wq.stats().pending, 1);
 
@@ -3571,6 +3641,7 @@ mod tests {
         let _ = wq
             .queue_delayed_work_at(noop_work, 0, 1_000_000_000, 100)
             .expect("second delayed after promotion");
+        local_reg.lock().unregister_by_id(wq.id());
         wq.drain_and_destroy();
     }
 
