@@ -1872,6 +1872,7 @@ mod tests {
         let read_str = |inode: &Arc<dyn Inode>| -> alloc::string::String {
             let mut buf = [0u8; 1024];
             let n = inode.read_at(0, &mut buf).expect("read");
+            // lint-fallible: BOUNDED(test-only UTF-8 fixture, at most 1024 bytes)
             alloc::string::String::from(core::str::from_utf8(&buf[..n]).expect("utf8"))
         };
 
