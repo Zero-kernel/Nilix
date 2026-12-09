@@ -494,14 +494,14 @@ impl ActiveBarrierList {
 }
 
 struct FlushBarrierGuard<'a> {
-    wq: &'a Workqueue,
+    core: &'a WorkqueueCore,
     node: *mut BarrierNode,
 }
 
 impl Drop for FlushBarrierGuard<'_> {
     fn drop(&mut self) {
         let unlinked = {
-            let mut inner = self.wq.inner.lock();
+            let mut inner = self.core.inner.lock();
             // SAFETY: `self.node` is pinned in the caller's stack frame and
             // outlives `self` because the node local is declared before this guard.
             let was_linked = unsafe { (*self.node).linked };
@@ -513,32 +513,32 @@ impl Drop for FlushBarrierGuard<'_> {
             was_linked
         };
         if unlinked {
-            self.wq.notify_waiters();
+            self.core.notify_waiters();
         }
     }
 }
 
 /// Kind of active stack-pinned workqueue state tracked on a task's [`Process::wq_frames`].
 enum TaskWqFrameKind {
-    /// Active stack-pinned flush barrier linked in `wq.inner.active_barriers`.
+    /// Active stack-pinned flush barrier linked in `core.inner.active_barriers`.
     FlushBarrier(*mut BarrierNode),
-    /// Active running work slot in `wq.inner.running`.
+    /// Active running work slot in `core.inner.running`.
     RunningWork(WorkId),
-    /// Ownership of `wq.destroying` during `drain_and_destroy`.
+    /// Ownership of `core.destroying` during `drain_and_destroy`.
     DestroyOwner,
-    /// Active backing worker kthread for `wq`, pointing to its stack-owned
-    /// `Option<Arc<Workqueue>>` so abnormal exit releases the cloned `Arc`,
+    /// Active backing worker kthread for `core`, pointing to its stack-owned
+    /// `Option<Arc<WorkqueueCore>>` so abnormal exit releases the cloned `Arc`,
     /// detaches the dead worker handle, updates `workers_started`, and arranges
     /// an executor for already-accepted work.
     BackingWorker {
-        wq_slot: *mut Option<Arc<Workqueue>>,
+        wq_slot: *mut Option<Arc<WorkqueueCore>>,
         worker_pid: ProcessId,
     },
 }
 
 /// Stack-pinned teardown registration linked into [`Process::wq_frames`].
 struct TaskWqFrame {
-    wq: *const Workqueue,
+    core: *const WorkqueueCore,
     kind: TaskWqFrameKind,
     prev: *mut TaskWqFrame,
     next: *mut TaskWqFrame,
@@ -546,9 +546,9 @@ struct TaskWqFrame {
 }
 
 impl TaskWqFrame {
-    const fn new(wq: *const Workqueue, kind: TaskWqFrameKind) -> Self {
+    const fn new(core: *const WorkqueueCore, kind: TaskWqFrameKind) -> Self {
         Self {
-            wq,
+            core,
             kind,
             prev: core::ptr::null_mut(),
             next: core::ptr::null_mut(),
@@ -661,20 +661,20 @@ impl Drop for TaskWqFrameGuard {
 
 /// Retire a single popped [`TaskWqFrame`] in LIFO order outside the PCB lock.
 unsafe fn retire_task_wq_frame(frame: *mut TaskWqFrame) {
-    let wq = &*(*frame).wq;
+    let core = &*(*frame).core;
     match (*frame).kind {
         TaskWqFrameKind::RunningWork(work_id) => {
             let removed = {
-                let mut inner = wq.inner.lock();
+                let mut inner = core.inner.lock();
                 inner.remove_running(work_id)
             };
             if removed {
-                wq.notify_waiters();
+                core.notify_waiters();
             }
         }
         TaskWqFrameKind::FlushBarrier(node_ptr) => {
             let unlinked = {
-                let mut inner = wq.inner.lock();
+                let mut inner = core.inner.lock();
                 let was_linked = (*node_ptr).linked;
                 if was_linked {
                     inner.active_barriers.unlink(node_ptr);
@@ -682,13 +682,13 @@ unsafe fn retire_task_wq_frame(frame: *mut TaskWqFrame) {
                 was_linked
             };
             if unlinked {
-                wq.notify_waiters();
+                core.notify_waiters();
             }
         }
         TaskWqFrameKind::DestroyOwner => {
-            if !wq.destroyed.load(Ordering::Acquire) {
-                wq.destroying.store(false, Ordering::Release);
-                wq.notify_waiters();
+            if !core.destroyed.load(Ordering::Acquire) {
+                core.destroying.store(false, Ordering::Release);
+                core.notify_waiters();
             }
         }
         TaskWqFrameKind::BackingWorker {
@@ -696,9 +696,9 @@ unsafe fn retire_task_wq_frame(frame: *mut TaskWqFrame) {
             worker_pid,
         } => {
             let wq_arc_ref = (*wq_slot).as_ref();
-            wq.retire_backing_worker(worker_pid, wq_arc_ref);
-            // Drop the worker's cloned `Arc<Workqueue>` off its abandoned stack
-            // strictly LAST, after all `wq` operations above have finished.
+            core.retire_backing_worker(worker_pid, wq_arc_ref);
+            // Drop the worker's cloned `Arc<WorkqueueCore>` off its abandoned stack
+            // strictly LAST, after all `core` operations above have finished.
             let dropped_arc = (*wq_slot).take();
             drop(dropped_arc);
         }
@@ -745,16 +745,12 @@ struct WorkqueueInner {
     active_barriers: ActiveBarrierList,
     workers: AdmittedVec<KthreadHandle>,
     /// Number of currently live backing worker kthreads (synced with `workers_started`
-    /// under `Workqueue::inner`).
+    /// under `WorkqueueCore::inner`).
     live_workers: usize,
     /// True once `start_workers` has ever installed workers on this queue, so a
     /// subsequent submission racing with the last worker's exit establishes a
-    /// durable replacement request atomically under `Workqueue::inner`.
+    /// durable replacement request atomically under `WorkqueueCore::inner`.
     ever_started_workers: bool,
-    /// Weak pointer to the live `Arc<Workqueue>` (refreshed in `start_workers`
-    /// and `retire_backing_worker`) so durable replacement requests retain the
-    /// exact live queue identity even after `Arc::try_unwrap` + rewrap.
-    self_weak: Weak<Workqueue>,
     /// Set when `poll_delayed_work_with_next` encountered due timers blocked by a
     /// full `pending` queue so draining a pending slot immediately rearms promotion.
     delayed_backpressured: bool,
@@ -775,7 +771,6 @@ impl WorkqueueInner {
             workers: AdmittedVec::new(HeapClass::Scheduler),
             live_workers: 0,
             ever_started_workers: false,
-            self_weak: Weak::new(),
             delayed_backpressured: false,
             next_seq: 0,
             completed: 0,
@@ -1025,8 +1020,10 @@ fn wait_queue_uninterruptible_step(wait_q: &net::WaitQueue, epoch: u64, timeout_
     }
 }
 
-/// A concurrency-managed kernel workqueue.
-pub struct Workqueue {
+/// Heap-pinned core state of a [`Workqueue`], giving timer registration,
+/// worker pass slots, respawn entries, and task teardown frames a stable
+/// identity even if a caller moves or unwraps/rewraps the outer `Workqueue`.
+struct WorkqueueCore {
     id: u64,
     config: WorkqueueConfig,
     /// True for global system queues (`system_wq`, `system_highpri_wq`, `system_unbound_wq`)
@@ -1039,12 +1036,20 @@ pub struct Workqueue {
     workers_started: AtomicBool,
     starting_workers: AtomicBool,
     /// Set when the last backing worker exited abnormally while work remained,
-    /// prompting soft-progress recovery to spawn a replacement executor.
+    /// prompting task-context recovery to spawn a replacement executor.
     needs_worker_respawn: AtomicBool,
+    /// Monotonic generation bumped on every respawn request so an older
+    /// `start_workers()` completion can never clear a newer replacement request.
+    respawn_gen: AtomicU64,
     /// Serializes concurrent `drain_and_destroy()` callers through final worker join.
     destroying: AtomicBool,
     destroyed: AtomicBool,
     _heap_charge: HeapCharge,
+}
+
+/// A concurrency-managed kernel workqueue.
+pub struct Workqueue {
+    core: Arc<WorkqueueCore>,
 }
 
 static NEXT_WQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -1054,12 +1059,17 @@ static NEXT_WORK_ID: AtomicU64 = AtomicU64::new(1);
 /// (`u64::MAX` when no delayed work is armed). Read lock-free from timer IRQ.
 static NEXT_DELAYED_DEADLINE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Durable replacement queue storing `Weak<Workqueue>` directly for every queue
-/// that lost its last backing worker while work remained (or received work as
-/// its last worker exited). Entries remain queued and retry with backoff in the
-/// dedicated task-context `kworker/manager` kthread until a worker is live or
-/// destruction takes over — NEVER inside `SoftProgressGuard`.
-static RESPAWN_QUEUE: Mutex<[Option<Weak<Workqueue>>; MAX_DELAYED_WORKQUEUES]> =
+struct RespawnEntry {
+    core: Arc<WorkqueueCore>,
+    gen: u64,
+}
+
+/// Durable replacement queue holding a strong `Arc<WorkqueueCore>` and request
+/// generation for every queue awaiting worker replacement in the task-context
+/// `kworker/manager` kthread (NEVER inside `SoftProgressGuard`). Strong
+/// ownership keeps already-accepted callbacks alive across transient startup
+/// failures (e.g. `RegistryFull`) even if the caller dropped its `Arc<Workqueue>`.
+static RESPAWN_QUEUE: Mutex<[Option<RespawnEntry>; MAX_DELAYED_WORKQUEUES]> =
     Mutex::new([const { None }; MAX_DELAYED_WORKQUEUES]);
 static RESPAWN_WAIT_Q: Once<net::WaitQueue> = Once::new();
 static RESPAWN_MANAGER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -1079,26 +1089,28 @@ pub(crate) fn notify_respawn_manager() {
     }
 }
 
-/// Durably enqueue `wq` for replacement worker startup in normal task context.
-fn enqueue_worker_respawn(wq: &Arc<Workqueue>) {
+/// Durably enqueue `core` for replacement worker startup in normal task context.
+/// Returns the monotonic respawn generation recorded for this request.
+fn enqueue_worker_respawn(core: &Arc<WorkqueueCore>) -> u64 {
+    let new_gen = core
+        .respawn_gen
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| g.checked_add(1))
+        .map(|prev| prev + 1)
+        .unwrap_or(u64::MAX);
     {
         let mut q = RESPAWN_QUEUE.lock();
         let mut free_slot: Option<usize> = None;
         for (idx, slot) in q.iter_mut().enumerate() {
             match slot {
-                Some(weak) => match weak.upgrade() {
-                    Some(strong) => {
-                        if Arc::ptr_eq(&strong, wq) {
-                            return;
-                        }
+                Some(entry) => {
+                    if entry.core.id == core.id {
+                        entry.gen = new_gen;
+                        drop(q);
+                        core.needs_worker_respawn.store(true, Ordering::Release);
+                        respawn_wait_q().wake_all();
+                        return new_gen;
                     }
-                    None => {
-                        *slot = None;
-                        if free_slot.is_none() {
-                            free_slot = Some(idx);
-                        }
-                    }
-                },
+                }
                 None => {
                     if free_slot.is_none() {
                         free_slot = Some(idx);
@@ -1107,27 +1119,58 @@ fn enqueue_worker_respawn(wq: &Arc<Workqueue>) {
             }
         }
         if let Some(idx) = free_slot {
-            q[idx] = Some(Arc::downgrade(wq));
+            q[idx] = Some(RespawnEntry {
+                core: Arc::clone(core),
+                gen: new_gen,
+            });
         }
     }
-    wq.needs_worker_respawn.store(true, Ordering::Release);
+    core.needs_worker_respawn.store(true, Ordering::Release);
     respawn_wait_q().wake_all();
+    new_gen
 }
 
-fn remove_worker_respawn(wq_id: u64) {
-    let mut q = RESPAWN_QUEUE.lock();
-    for slot in q.iter_mut() {
-        let remove = match slot {
-            Some(weak) => match weak.upgrade() {
-                Some(strong) => strong.id == wq_id,
-                None => true,
-            },
-            None => false,
-        };
-        if remove {
-            *slot = None;
+/// Acknowledge and remove a respawn request ONLY if its generation still matches
+/// `expected_gen`, so an older `start_workers()` completion never erases a newer
+/// replacement request queued by a newly exited worker.
+fn remove_worker_respawn_if_gen(wq_id: u64, expected_gen: u64) -> bool {
+    let mut dropped: Option<Arc<WorkqueueCore>> = None;
+    let mut removed = false;
+    {
+        let mut q = RESPAWN_QUEUE.lock();
+        for slot in q.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|e| e.core.id == wq_id && e.gen == expected_gen)
+            {
+                if let Some(entry) = slot.take() {
+                    dropped = Some(entry.core);
+                    removed = true;
+                }
+                break;
+            }
         }
     }
+    // Drop `Arc<WorkqueueCore>` strictly outside `RESPAWN_QUEUE` lock.
+    drop(dropped);
+    removed
+}
+
+/// Unconditionally cancel any respawn entry for `wq_id` (used only on teardown).
+fn remove_worker_respawn_all(wq_id: u64) {
+    let mut dropped: Option<Arc<WorkqueueCore>> = None;
+    {
+        let mut q = RESPAWN_QUEUE.lock();
+        for slot in q.iter_mut() {
+            if slot.as_ref().is_some_and(|e| e.core.id == wq_id) {
+                if let Some(entry) = slot.take() {
+                    dropped = Some(entry.core);
+                }
+                break;
+            }
+        }
+    }
+    drop(dropped);
 }
 
 fn has_pending_respawns() -> bool {
@@ -1139,56 +1182,62 @@ fn has_pending_respawns() -> bool {
 /// (outside `SoftProgressGuard`). Returns `true` if any queue hit a transient
 /// startup failure and remains queued for retry.
 fn process_worker_respawn_pass() -> bool {
-    let mut pending: [Option<Arc<Workqueue>>; MAX_DELAYED_WORKQUEUES] =
+    let mut pending: [Option<(Arc<WorkqueueCore>, u64)>; MAX_DELAYED_WORKQUEUES] =
         [const { None }; MAX_DELAYED_WORKQUEUES];
     let mut count = 0usize;
     {
-        let mut q = RESPAWN_QUEUE.lock();
-        for slot in q.iter_mut() {
-            if let Some(weak) = slot.as_ref() {
-                if let Some(strong) = weak.upgrade() {
-                    if count < MAX_DELAYED_WORKQUEUES {
-                        pending[count] = Some(strong);
-                        count += 1;
-                    }
-                } else {
-                    *slot = None;
-                }
+        let q = RESPAWN_QUEUE.lock();
+        for entry in q.iter().flatten() {
+            if count < MAX_DELAYED_WORKQUEUES {
+                pending[count] = Some((Arc::clone(&entry.core), entry.gen));
+                count += 1;
             }
         }
     }
 
     let mut any_retry = false;
-    for wq in pending.iter().take(count).flatten() {
+    for (core, captured_gen) in pending.iter().take(count).flatten() {
         // Reap any detached dead worker zombies first so their kthread slots
         // are available before calling `start_workers()`.
         let _ = drain_detached_kthread_zombies();
 
-        let still_needed = {
-            let inner = wq.inner.lock();
-            !inner.draining
-                && !wq.destroyed.load(Ordering::Acquire)
+        let (draining_or_destroyed, still_needed) = {
+            let inner = core.inner.lock();
+            let dead = inner.draining || core.destroyed.load(Ordering::Acquire);
+            let needed = !dead
                 && inner.live_workers == 0
-                && (!inner.pending.is_empty() || !inner.delayed.is_empty())
+                && (!inner.pending.is_empty() || !inner.delayed.is_empty());
+            (dead, needed)
         };
+        if draining_or_destroyed {
+            remove_worker_respawn_all(core.id);
+            core.needs_worker_respawn.store(false, Ordering::Release);
+            continue;
+        }
         if !still_needed {
-            remove_worker_respawn(wq.id);
-            wq.needs_worker_respawn.store(false, Ordering::Release);
+            if remove_worker_respawn_if_gen(core.id, *captured_gen)
+                && core.respawn_gen.load(Ordering::Acquire) == *captured_gen
+            {
+                core.needs_worker_respawn.store(false, Ordering::Release);
+            }
             continue;
         }
 
-        match wq.start_workers() {
+        match core.start_workers() {
             Ok(n) if n > 0 => {
-                remove_worker_respawn(wq.id);
-                wq.needs_worker_respawn.store(false, Ordering::Release);
+                if remove_worker_respawn_if_gen(core.id, *captured_gen)
+                    && core.respawn_gen.load(Ordering::Acquire) == *captured_gen
+                {
+                    core.needs_worker_respawn.store(false, Ordering::Release);
+                }
             }
             Err(WorkqueueError::Draining) => {
-                remove_worker_respawn(wq.id);
-                wq.needs_worker_respawn.store(false, Ordering::Release);
+                remove_worker_respawn_all(core.id);
+                core.needs_worker_respawn.store(false, Ordering::Release);
             }
             _ => {
-                // Keep entry queued and retry with backoff until a worker is
-                // installed or destruction takes over.
+                // Keep strong `RespawnEntry` queued and retry with backoff until
+                // a worker is installed or explicit destruction takes over.
                 any_retry = true;
             }
         }
@@ -1216,34 +1265,48 @@ fn workqueue_respawn_manager_main(_arg: usize) -> i32 {
     0
 }
 
-/// Ensure the dedicated task-context respawn manager kthread is running.
-/// Called strictly from normal task context (inside `start_workers`), NEVER
-/// under `SoftProgressGuard`.
-fn ensure_respawn_manager_started() {
+/// Ensure the dedicated task-context respawn manager kthread is running before
+/// installing backing workers. Serializes concurrent starters so no worker can
+/// steal the manager's kthread slot, and fails closed if manager startup fails.
+fn ensure_respawn_manager_started() -> Result<(), WorkqueueError> {
     #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
     {
-        if RESPAWN_MANAGER_STARTED.load(Ordering::Acquire) {
-            return;
-        }
-        if !x86_64::instructions::interrupts::are_enabled()
-            || !crate::scheduler_hook::process_deferred_work_ready()
-        {
-            return;
-        }
-        if RESPAWN_MANAGER_STARTING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        if !RESPAWN_MANAGER_STARTED.load(Ordering::Acquire) {
-            if let Ok(handle) = kthread_run("kworker/manager", workqueue_respawn_manager_main, 0) {
+        loop {
+            if RESPAWN_MANAGER_STARTED.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if !x86_64::instructions::interrupts::are_enabled()
+                || !crate::scheduler_hook::process_deferred_work_ready()
+            {
+                return Err(WorkqueueError::NotInitialized);
+            }
+            if RESPAWN_MANAGER_STARTING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                struct ManagerStartGate<'a>(&'a AtomicBool);
+                impl Drop for ManagerStartGate<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _gate = ManagerStartGate(&RESPAWN_MANAGER_STARTING);
+                if RESPAWN_MANAGER_STARTED.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let handle = kthread_run("kworker/manager", workqueue_respawn_manager_main, 0)
+                    .map_err(WorkqueueError::KthreadFailed)?;
                 RESPAWN_MANAGER_STARTED.store(true, Ordering::Release);
                 // Detach handle: manager lives for kernel lifetime.
                 drop(handle);
+                return Ok(());
             }
+            crate::force_reschedule();
         }
-        RESPAWN_MANAGER_STARTING.store(false, Ordering::Release);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        Ok(())
     }
 }
 
@@ -1272,7 +1335,7 @@ fn publish_earlier_deadline(deadline_ms: u64) {
 }
 
 struct DelayedWqRegistry {
-    slots: [Option<Weak<Workqueue>>; MAX_DELAYED_WORKQUEUES],
+    slots: [Option<Weak<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES],
 }
 
 impl DelayedWqRegistry {
@@ -1282,13 +1345,13 @@ impl DelayedWqRegistry {
         }
     }
 
-    fn register(&mut self, wq: &Arc<Workqueue>) -> Result<(), WorkqueueError> {
+    fn register(&mut self, core: &Arc<WorkqueueCore>) -> Result<(), WorkqueueError> {
         let mut free_slot: Option<usize> = None;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             match slot {
                 Some(existing) => {
                     if let Some(strong) = existing.upgrade() {
-                        if Arc::ptr_eq(&strong, wq) {
+                        if Arc::ptr_eq(&strong, core) {
                             return Ok(());
                         }
                     } else {
@@ -1308,7 +1371,7 @@ impl DelayedWqRegistry {
         let Some(idx) = free_slot else {
             return Err(WorkqueueError::QueueFull);
         };
-        self.slots[idx] = Some(Arc::downgrade(wq));
+        self.slots[idx] = Some(Arc::downgrade(core));
         Ok(())
     }
 
@@ -1329,24 +1392,24 @@ impl DelayedWqRegistry {
 }
 
 static DELAYED_WQ_REGISTRY: Mutex<DelayedWqRegistry> = Mutex::new(DelayedWqRegistry::new());
-static WORKER_PASS_TABLE: Mutex<[Option<Arc<Workqueue>>; MAX_DELAYED_WORKQUEUES]> =
+static WORKER_PASS_TABLE: Mutex<[Option<Arc<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES]> =
     Mutex::new([const { None }; MAX_DELAYED_WORKQUEUES]);
 
-/// Worker kthread main loop for a [`Workqueue`].
+/// Worker kthread main loop for a [`WorkqueueCore`].
 fn workqueue_worker_main(slot_idx: usize) -> i32 {
     let mut wq_slot = {
         let table = WORKER_PASS_TABLE.lock();
         table.get(slot_idx).and_then(|s| s.as_ref().cloned())
     };
-    let Some(wq_ptr) = wq_slot.as_ref().map(Arc::as_ptr) else {
+    let Some(core_ptr) = wq_slot.as_ref().map(Arc::as_ptr) else {
         return -1;
     };
 
     let worker_pid = current_pid().unwrap_or(0);
     let mut worker_frame = TaskWqFrame::new(
-        wq_ptr,
+        core_ptr,
         TaskWqFrameKind::BackingWorker {
-            wq_slot: &mut wq_slot as *mut Option<Arc<Workqueue>>,
+            wq_slot: &mut wq_slot as *mut Option<Arc<WorkqueueCore>>,
             worker_pid,
         },
     );
@@ -1355,44 +1418,44 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
     // frame (releasing `wq_slot`) before stack abandonment on abnormal exit.
     let _worker_guard = unsafe { TaskWqFrameGuard::link_current(&mut worker_frame) };
 
-    // SAFETY: `wq_slot` holds a strong `Arc<Workqueue>` for the duration of this loop.
-    let wq: &Workqueue = unsafe { &*wq_ptr };
+    // SAFETY: `wq_slot` holds a strong `Arc<WorkqueueCore>` for the duration of this loop.
+    let core: &WorkqueueCore = unsafe { &*core_ptr };
     while !kthread_should_stop() {
         let now_ms = time::current_timestamp_ms();
-        let _ = wq.poll_delayed_work(now_ms);
+        let _ = core.poll_delayed_work(now_ms);
 
-        let executed = wq.run_pending_inline(8);
+        let executed = core.run_pending_inline(8);
         if executed > 0 {
             crate::scheduler_hook::cond_resched();
             continue;
         }
 
-        if wq.is_draining_and_empty() {
+        if core.is_draining_and_empty() {
             break;
         }
 
-        let epoch = wq.wait_q.wake_epoch();
+        let epoch = core.wait_q.wake_epoch();
         let now_ms = time::current_timestamp_ms();
         // Use the exact same dispatchability predicate as dequeue so an ORDERED
         // worker sleeps cleanly while an inline caller holds the slot, and never
         // spins even if the shared `poll`/`select` wait pool is full.
         if kthread_should_stop()
-            || wq.is_draining_and_empty()
-            || wq.has_dispatchable_work_at(now_ms)
+            || core.is_draining_and_empty()
+            || core.has_dispatchable_work_at(now_ms)
         {
             continue;
         }
-        let wait_ns = wq.next_delayed_wait_ns(now_ms);
-        wait_queue_uninterruptible_step(&wq.wait_q, epoch, wait_ns);
+        let wait_ns = core.next_delayed_wait_ns(now_ms);
+        wait_queue_uninterruptible_step(&core.wait_q, epoch, wait_ns);
     }
 
     drop(_worker_guard);
-    wq.retire_backing_worker(worker_pid, wq_slot.as_ref());
+    core.retire_backing_worker(worker_pid, wq_slot.as_ref());
     drop(wq_slot);
     0
 }
 
-impl Workqueue {
+impl WorkqueueCore {
     /// Retire a backing worker kthread (on either normal or abnormal callback exit).
     ///
     /// - When `inner.draining == true`: preserves the worker's `KthreadHandle`
@@ -1401,14 +1464,11 @@ impl Workqueue {
     /// - When `inner.draining == false` (abnormal callback exit): removes and
     ///   detaches the dead worker's `KthreadHandle` (outside `self.inner`) so
     ///   detached zombie reaping reclaims its PCB, clears `workers_started` when
-    ///   no live workers remain, and durably enqueues the exact live queue onto
-    ///   `RESPAWN_QUEUE` for the task-context `kworker/manager` if work remains.
-    fn retire_backing_worker(&self, worker_pid: ProcessId, wq_arc: Option<&Arc<Workqueue>>) {
+    ///   no live workers remain, and durably enqueues a strong `Arc<WorkqueueCore>`
+    ///   onto `RESPAWN_QUEUE` for the task-context `kworker/manager` if work remains.
+    fn retire_backing_worker(&self, worker_pid: ProcessId, core_arc: Option<&Arc<WorkqueueCore>>) {
         let (removed_handle, respawn_target) = {
             let mut inner = self.inner.lock();
-            if let Some(arc) = wq_arc {
-                inner.self_weak = Arc::downgrade(arc);
-            }
             let removed = if !inner.draining && worker_pid != 0 {
                 if let Some(pos) = inner.workers.iter().position(|h| h.pid() == worker_pid) {
                     let last = inner.workers.len() - 1;
@@ -1427,10 +1487,7 @@ impl Workqueue {
             if inner.live_workers == 0 {
                 self.workers_started.store(false, Ordering::Release);
                 if !inner.draining && (!inner.pending.is_empty() || !inner.delayed.is_empty()) {
-                    respawn = wq_arc
-                        .cloned()
-                        .or_else(|| inner.self_weak.upgrade())
-                        .or_else(|| system_wq_by_id(self.id).cloned());
+                    respawn = core_arc.cloned();
                 }
             }
             (removed, respawn)
@@ -1439,7 +1496,7 @@ impl Workqueue {
         // never nests locks.
         drop(removed_handle);
         if let Some(ref target) = respawn_target {
-            enqueue_worker_respawn(target);
+            let _ = enqueue_worker_respawn(target);
         }
         self.notify_waiters();
     }
@@ -1470,8 +1527,14 @@ impl Workqueue {
     ) -> Result<Arc<Self>, WorkqueueError> {
         config.validate()?;
         let id = alloc_wq_id()?;
-        let charge_bytes = arc_charge_bytes::<Self>().map_err(|_| WorkqueueError::OutOfMemory)?;
-        let heap_charge = try_reserve_heap(HeapClass::Scheduler, charge_bytes)
+        let core_bytes =
+            arc_charge_bytes::<WorkqueueCore>().map_err(|_| WorkqueueError::OutOfMemory)?;
+        let outer_bytes =
+            arc_charge_bytes::<Workqueue>().map_err(|_| WorkqueueError::OutOfMemory)?;
+        let total_bytes = core_bytes
+            .checked_add(outer_bytes)
+            .ok_or(WorkqueueError::OutOfMemory)?;
+        let heap_charge = try_reserve_heap(HeapClass::Scheduler, total_bytes)
             .map_err(|_| WorkqueueError::OutOfMemory)?
             .commit()
             .map_err(|_| WorkqueueError::OutOfMemory)?;
@@ -1484,7 +1547,7 @@ impl Workqueue {
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
 
-        let wq = Arc::new(Self {
+        let core = Arc::new(Self {
             id,
             config,
             auto_start_workers,
@@ -1493,28 +1556,20 @@ impl Workqueue {
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
+            respawn_gen: AtomicU64::new(0),
             destroying: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             _heap_charge: heap_charge,
         });
-        wq.inner.lock().self_weak = Arc::downgrade(&wq);
-        DELAYED_WQ_REGISTRY.lock().register(&wq)?;
-        Ok(wq)
-    }
-
-    /// Allocate a new [`Workqueue`] without spawning worker kthreads yet.
-    ///
-    /// Fails closed with [`WorkqueueError::QueueFull`] if all
-    /// [`MAX_DELAYED_WORKQUEUES`] registry slots are occupied.
-    pub fn try_new(config: WorkqueueConfig) -> Result<Arc<Self>, WorkqueueError> {
-        Self::try_new_inner(config, false)
+        DELAYED_WQ_REGISTRY.lock().register(&core)?;
+        Ok(core)
     }
 
     /// Spawn up to `config.max_workers` backing kernel threads for this workqueue.
-    pub fn start_workers(self: &Arc<Self>) -> Result<usize, WorkqueueError> {
+    fn start_workers(self: &Arc<Self>) -> Result<usize, WorkqueueError> {
         loop {
             if self.workers_started.load(Ordering::Acquire) {
-                return Ok(self.inner.lock().workers.len());
+                return Ok(self.inner.lock().live_workers);
             }
             if self
                 .starting_workers
@@ -1535,31 +1590,31 @@ impl Workqueue {
         let _gate = StartGate(&self.starting_workers);
 
         if self.workers_started.load(Ordering::Acquire) {
-            return Ok(self.inner.lock().workers.len());
+            return Ok(self.inner.lock().live_workers);
         }
+
+        // Fail closed unless the dedicated task-context respawn manager is live.
+        ensure_respawn_manager_started()?;
 
         {
             let mut inner = self.inner.lock();
             if inner.draining {
                 return Err(WorkqueueError::Draining);
             }
-            inner.self_weak = Arc::downgrade(self);
             if inner.workers.try_reserve(self.config.max_workers).is_err() {
                 return Err(WorkqueueError::OutOfMemory);
             }
         }
 
-        ensure_respawn_manager_started();
-
-        let pass_slot = {
+        let (pass_slot, reused_pass_slot) = {
             let mut table = WORKER_PASS_TABLE.lock();
             let mut chosen = None;
-            // Reuse an existing slot for this workqueue ID (e.g. after worker respawn)
-            // before claiming a new empty slot.
+            let mut reused = false;
             for (idx, slot) in table.iter_mut().enumerate() {
                 if slot.as_ref().is_some_and(|w| w.id == self.id) {
                     *slot = Some(Arc::clone(self));
                     chosen = Some(idx);
+                    reused = true;
                     break;
                 }
             }
@@ -1572,17 +1627,19 @@ impl Workqueue {
                     }
                 }
             }
-            chosen
+            (chosen, reused)
         };
         let Some(pass_slot) = pass_slot else {
             return Err(WorkqueueError::QueueFull);
         };
 
         if self.inner.lock().draining {
-            WORKER_PASS_TABLE.lock()[pass_slot] = None;
+            let dropped = WORKER_PASS_TABLE.lock()[pass_slot].take();
+            drop(dropped);
             return Err(WorkqueueError::Draining);
         }
 
+        let start_gen = self.respawn_gen.load(Ordering::Acquire);
         let priority = if self.config.flags.contains(WorkqueueFlags::HIGHPRI) {
             KTHREAD_HIGHPRI_PRIORITY
         } else {
@@ -1636,10 +1693,12 @@ impl Workqueue {
             }
 
             if !kthread_wake_by_pid(worker_pid) {
-                let unwoken = {
+                let (unwoken, need_respawn) = {
                     let mut inner = self.inner.lock();
                     inner.live_workers = inner.live_workers.saturating_sub(1);
-                    if let Some(pos) = inner.workers.iter().position(|h| h.pid() == worker_pid) {
+                    let removed = if let Some(pos) =
+                        inner.workers.iter().position(|h| h.pid() == worker_pid)
+                    {
                         let last = inner.workers.len() - 1;
                         if pos != last {
                             inner.workers.as_mut_slice().swap(pos, last);
@@ -1647,36 +1706,58 @@ impl Workqueue {
                         inner.workers.pop()
                     } else {
                         None
-                    }
+                    };
+                    let respawn = inner.live_workers == 0
+                        && !inner.draining
+                        && (!inner.pending.is_empty() || !inner.delayed.is_empty());
+                    (removed, respawn)
                 };
                 drop(unwoken);
+                if need_respawn {
+                    let _ = enqueue_worker_respawn(self);
+                }
                 last_err = KthreadError::InvalidCpu;
                 break;
             }
             spawned += 1;
         }
 
-        let live_now = {
+        let (live_now, is_draining, need_recovery) = {
             let inner = self.inner.lock();
             if inner.live_workers > 0 {
                 self.workers_started.store(true, Ordering::Release);
             }
-            inner.live_workers
+            let recover = inner.live_workers == 0
+                && !inner.draining
+                && (self.auto_start_workers || inner.ever_started_workers)
+                && (!inner.pending.is_empty() || !inner.delayed.is_empty());
+            (inner.live_workers, inner.draining, recover)
         };
 
         if live_now == 0 {
-            if self.inner.lock().draining {
-                WORKER_PASS_TABLE.lock()[pass_slot] = None;
+            if is_draining {
+                let dropped = WORKER_PASS_TABLE.lock()[pass_slot].take();
+                drop(dropped);
                 return Err(WorkqueueError::Draining);
             }
-            if spawned == 0 {
-                WORKER_PASS_TABLE.lock()[pass_slot] = None;
+            if need_recovery {
+                let _ = enqueue_worker_respawn(self);
+            }
+            if spawned == 0 && !reused_pass_slot {
+                let dropped = WORKER_PASS_TABLE.lock()[pass_slot].take();
+                drop(dropped);
             }
             return Err(WorkqueueError::KthreadFailed(last_err));
         }
 
-        self.needs_worker_respawn.store(false, Ordering::Release);
-        remove_worker_respawn(self.id);
+        // Only acknowledge the respawn generation captured BEFORE waking workers;
+        // if a newly spawned worker already exited and bumped `respawn_gen`, leave
+        // the newer request intact for `kworker/manager`.
+        if remove_worker_respawn_if_gen(self.id, start_gen)
+            && self.respawn_gen.load(Ordering::Acquire) == start_gen
+        {
+            self.needs_worker_respawn.store(false, Ordering::Release);
+        }
         self.notify_waiters();
         Ok(live_now)
     }
@@ -1742,21 +1823,19 @@ impl Workqueue {
     /// For auto-starting global system queues (`system_wq`, `system_highpri_wq`,
     /// `system_unbound_wq`), guarantee a live worker executor before accepting work.
     #[inline]
-    fn ensure_auto_workers(&self) -> Result<(), WorkqueueError> {
+    fn ensure_auto_workers(self: &Arc<Self>) -> Result<(), WorkqueueError> {
         if !self.auto_start_workers || self.workers_started.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(global_arc) = system_wq_by_id(self.id) {
-            ensure_system_workers_started(global_arc)?;
-        }
+        ensure_system_workers_started(self)?;
         Ok(())
     }
 
     /// Enqueue an immediate work item. Fallible under backpressure or heap exhaustion.
-    pub fn queue_work(&self, func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
+    fn queue_work(self: &Arc<Self>, func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
         self.ensure_auto_workers()?;
         let id = alloc_work_id()?;
-        let respawn_target = {
+        let need_respawn = {
             let mut inner = self.inner.lock();
             if inner.draining {
                 return Err(WorkqueueError::Draining);
@@ -1778,25 +1857,18 @@ impl Workqueue {
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
             // Atomically detect if the last backing worker exited between
             // `ensure_auto_workers()` and publishing this item under `inner`.
-            if inner.live_workers == 0 && (self.auto_start_workers || inner.ever_started_workers) {
-                inner
-                    .self_weak
-                    .upgrade()
-                    .or_else(|| system_wq_by_id(self.id).cloned())
-            } else {
-                None
-            }
+            inner.live_workers == 0 && (self.auto_start_workers || inner.ever_started_workers)
         };
-        if let Some(ref target) = respawn_target {
-            enqueue_worker_respawn(target);
+        if need_respawn {
+            let _ = enqueue_worker_respawn(self);
         }
         self.notify_waiters();
         Ok(id)
     }
 
     /// Enqueue a delayed work item to become runnable at `now_ms + delay_ms`.
-    pub fn queue_delayed_work_at(
-        &self,
+    fn queue_delayed_work_at(
+        self: &Arc<Self>,
         func: WorkFn,
         arg: usize,
         now_ms: u64,
@@ -1808,7 +1880,7 @@ impl Workqueue {
         self.ensure_auto_workers()?;
         let id = alloc_work_id()?;
         let deadline_ms = now_ms.saturating_add(delay_ms);
-        let respawn_target = {
+        let need_respawn = {
             let mut inner = self.inner.lock();
             if inner.draining {
                 return Err(WorkqueueError::Draining);
@@ -1825,17 +1897,10 @@ impl Workqueue {
                 func,
                 arg,
             })?;
-            if inner.live_workers == 0 && (self.auto_start_workers || inner.ever_started_workers) {
-                inner
-                    .self_weak
-                    .upgrade()
-                    .or_else(|| system_wq_by_id(self.id).cloned())
-            } else {
-                None
-            }
+            inner.live_workers == 0 && (self.auto_start_workers || inner.ever_started_workers)
         };
-        if let Some(ref target) = respawn_target {
-            enqueue_worker_respawn(target);
+        if need_respawn {
+            let _ = enqueue_worker_respawn(self);
         }
         publish_earlier_deadline(deadline_ms);
         if deadline_ms <= now_ms {
@@ -1846,8 +1911,8 @@ impl Workqueue {
     }
 
     /// Enqueue a delayed work item relative to the current monotonic clock.
-    pub fn queue_delayed_work(
-        &self,
+    fn queue_delayed_work(
+        self: &Arc<Self>,
         func: WorkFn,
         arg: usize,
         delay_ms: u64,
@@ -1971,7 +2036,7 @@ impl Workqueue {
             // exit (`kthread_exit` or fatal self-signal) inside `(work.func)`
             // retires the running slot immediately before stack abandonment.
             let mut run_frame = TaskWqFrame::new(
-                self as *const Workqueue,
+                self as *const WorkqueueCore,
                 TaskWqFrameKind::RunningWork(work.id),
             );
             // SAFETY: `run_frame` outlives `_run_guard` in this loop iteration.
@@ -2061,11 +2126,11 @@ impl Workqueue {
         );
         let node_ptr: *mut BarrierNode = &mut barrier_node;
         let _barrier_guard = FlushBarrierGuard {
-            wq: self,
+            core: self,
             node: node_ptr,
         };
         let mut barrier_frame = TaskWqFrame::new(
-            self as *const Workqueue,
+            self as *const WorkqueueCore,
             TaskWqFrameKind::FlushBarrier(node_ptr),
         );
         // SAFETY: `barrier_node` and `barrier_frame` outlive `_barrier_frame_guard`
@@ -2160,7 +2225,7 @@ impl Workqueue {
         }
 
         let mut destroy_frame =
-            TaskWqFrame::new(self as *const Workqueue, TaskWqFrameKind::DestroyOwner);
+            TaskWqFrame::new(self as *const WorkqueueCore, TaskWqFrameKind::DestroyOwner);
         // SAFETY: `destroy_frame` outlives `_destroy_guard`; if this task exits
         // abnormally before `destroyed.store(true)`, `on_task_terminate*` clears
         // `destroying` and wakes waiting callers to finish teardown.
@@ -2175,7 +2240,7 @@ impl Workqueue {
             inner.canceled = inner.canceled.saturating_add(delayed_canceled);
         }
         self.needs_worker_respawn.store(false, Ordering::Release);
-        remove_worker_respawn(self.id);
+        remove_worker_respawn_all(self.id);
         self.notify_waiters();
 
         while self.starting_workers.load(Ordering::Acquire) {
@@ -2197,14 +2262,23 @@ impl Workqueue {
             let _ = kthread_stop(handle);
         }
 
+        let mut cleared_pass: [Option<Arc<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES] =
+            [const { None }; MAX_DELAYED_WORKQUEUES];
+        let mut cleared_count = 0usize;
         {
             let mut table = WORKER_PASS_TABLE.lock();
             for slot in table.iter_mut() {
                 if slot.as_ref().is_some_and(|w| w.id == self.id) {
-                    *slot = None;
+                    if let Some(entry) = slot.take() {
+                        if cleared_count < MAX_DELAYED_WORKQUEUES {
+                            cleared_pass[cleared_count] = Some(entry);
+                            cleared_count += 1;
+                        }
+                    }
                 }
             }
         }
+        drop(cleared_pass);
         DELAYED_WQ_REGISTRY.lock().unregister_by_id(self.id);
         self.workers_started.store(false, Ordering::Release);
         self.destroyed.store(true, Ordering::Release);
@@ -2213,7 +2287,7 @@ impl Workqueue {
     }
 
     /// Capture point-in-time queue statistics.
-    pub fn stats(&self) -> WorkqueueStats {
+    fn stats(&self) -> WorkqueueStats {
         let inner = self.inner.lock();
         WorkqueueStats {
             pending: inner.pending.len(),
@@ -2228,6 +2302,138 @@ impl Workqueue {
     }
 }
 
+impl Workqueue {
+    fn try_new_inner(
+        config: WorkqueueConfig,
+        auto_start_workers: bool,
+    ) -> Result<Arc<Self>, WorkqueueError> {
+        let core = WorkqueueCore::try_new_inner(config, auto_start_workers)?;
+        Ok(Arc::new(Self { core }))
+    }
+
+    /// Allocate a new [`Workqueue`] without spawning worker kthreads yet.
+    ///
+    /// Fails closed with [`WorkqueueError::QueueFull`] if all
+    /// [`MAX_DELAYED_WORKQUEUES`] registry slots are occupied.
+    pub fn try_new(config: WorkqueueConfig) -> Result<Arc<Self>, WorkqueueError> {
+        Self::try_new_inner(config, false)
+    }
+
+    /// Spawn up to `config.max_workers` backing kernel threads for this workqueue.
+    pub fn start_workers(self: &Arc<Self>) -> Result<usize, WorkqueueError> {
+        self.core.start_workers()
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.core.id()
+    }
+
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        self.core.name()
+    }
+
+    #[inline]
+    pub fn flags(&self) -> WorkqueueFlags {
+        self.core.flags()
+    }
+
+    #[inline]
+    pub fn wait_key(&self) -> WaitKey {
+        self.core.wait_key()
+    }
+
+    #[inline]
+    pub fn workers_started(&self) -> bool {
+        self.core.workers_started()
+    }
+
+    /// Enqueue an immediate work item. Fallible under backpressure or heap exhaustion.
+    pub fn queue_work(&self, func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
+        self.core.queue_work(func, arg)
+    }
+
+    /// Enqueue a delayed work item to become runnable at `now_ms + delay_ms`.
+    pub fn queue_delayed_work_at(
+        &self,
+        func: WorkFn,
+        arg: usize,
+        now_ms: u64,
+        delay_ms: u64,
+    ) -> Result<WorkId, WorkqueueError> {
+        self.core.queue_delayed_work_at(func, arg, now_ms, delay_ms)
+    }
+
+    /// Enqueue a delayed work item relative to the current monotonic clock.
+    pub fn queue_delayed_work(
+        &self,
+        func: WorkFn,
+        arg: usize,
+        delay_ms: u64,
+    ) -> Result<WorkId, WorkqueueError> {
+        self.core.queue_delayed_work(func, arg, delay_ms)
+    }
+
+    /// Promote all delayed items with `deadline_ms <= now_ms` into the ready queue
+    /// from the `(deadline_ms, seq)` min-heap in O(K log N) time.
+    pub fn poll_delayed_work_with_next(&self, now_ms: u64) -> (usize, Option<u64>) {
+        self.core.poll_delayed_work_with_next(now_ms)
+    }
+
+    /// Promote all delayed items with `deadline_ms <= now_ms` into the ready queue.
+    pub fn poll_delayed_work(&self, now_ms: u64) -> usize {
+        self.core.poll_delayed_work(now_ms)
+    }
+
+    /// Execute up to `budget` ready work items inline.
+    pub fn run_pending_inline_up_to(&self, budget: usize, barrier: Option<(u64, u64)>) -> usize {
+        self.core.run_pending_inline_up_to(budget, barrier)
+    }
+
+    /// Deterministic core for inline/worker dispatch at monotonic time `now_ms`.
+    pub fn run_pending_inline_at(
+        &self,
+        budget: usize,
+        barrier: Option<(u64, u64)>,
+        now_ms: u64,
+    ) -> usize {
+        self.core.run_pending_inline_at(budget, barrier, now_ms)
+    }
+
+    /// Execute up to `budget` ready work items inline in the caller's context.
+    pub fn run_pending_inline(&self, budget: usize) -> usize {
+        self.core.run_pending_inline(budget)
+    }
+
+    /// Cancel a pending or delayed work item, or wait if it is already executing.
+    pub fn cancel_work_sync(&self, id: WorkId) -> bool {
+        self.core.cancel_work_sync(id)
+    }
+
+    /// Wait until all immediate items queued before this call AND all pre-barrier
+    /// delayed items already due at `cutoff_ms` have completed.
+    pub fn flush_at(&self, cutoff_ms: u64) {
+        self.core.flush_at(cutoff_ms)
+    }
+
+    /// Wait until all immediate and already-due work queued prior to this call finishes.
+    pub fn flush(&self) {
+        self.core.flush()
+    }
+
+    /// Reject new submissions, wait for any concurrent `start_workers()` to finish,
+    /// flush all queued work, and stop all backing kthreads.
+    pub fn drain_and_destroy(&self) {
+        self.core.drain_and_destroy()
+    }
+
+    /// Capture point-in-time queue statistics.
+    pub fn stats(&self) -> WorkqueueStats {
+        self.core.stats()
+    }
+}
+
 // ============================================================================
 // Global System Workqueues & Timer / Soft-Progress Promotion Hooks
 // ============================================================================
@@ -2236,26 +2442,6 @@ static SYSTEM_WQ: Once<Arc<Workqueue>> = Once::new();
 static SYSTEM_HIGHPRI_WQ: Once<Arc<Workqueue>> = Once::new();
 static SYSTEM_UNBOUND_WQ: Once<Arc<Workqueue>> = Once::new();
 static DELAYED_POLL_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-#[inline]
-fn system_wq_by_id(id: u64) -> Option<&'static Arc<Workqueue>> {
-    if let Some(wq) = SYSTEM_WQ.get() {
-        if wq.id == id {
-            return Some(wq);
-        }
-    }
-    if let Some(wq) = SYSTEM_HIGHPRI_WQ.get() {
-        if wq.id == id {
-            return Some(wq);
-        }
-    }
-    if let Some(wq) = SYSTEM_UNBOUND_WQ.get() {
-        if wq.id == id {
-            return Some(wq);
-        }
-    }
-    None
-}
 
 /// Initialize the global system workqueue objects.
 ///
@@ -2328,8 +2514,8 @@ pub fn start_system_workqueue_workers() -> usize {
 /// Ensure the target system workqueue has a live worker executor before
 /// accepting a submission. Fails closed if workers cannot be started yet.
 #[inline]
-fn ensure_system_workers_started(wq: &Arc<Workqueue>) -> Result<(), WorkqueueError> {
-    if wq.workers_started() {
+fn ensure_system_workers_started(core: &Arc<WorkqueueCore>) -> Result<(), WorkqueueError> {
+    if core.workers_started() {
         return Ok(());
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
@@ -2339,7 +2525,7 @@ fn ensure_system_workers_started(wq: &Arc<Workqueue>) -> Result<(), WorkqueueErr
         {
             return Err(WorkqueueError::NotInitialized);
         }
-        let started = wq.start_workers()?;
+        let started = core.start_workers()?;
         if started == 0 {
             return Err(WorkqueueError::NotInitialized);
         }
@@ -2347,7 +2533,7 @@ fn ensure_system_workers_started(wq: &Arc<Workqueue>) -> Result<(), WorkqueueErr
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     {
-        let _ = wq;
+        let _ = core;
         Ok(())
     }
 }
@@ -2426,7 +2612,7 @@ pub fn poll_all_delayed_work() {
 
     NEXT_DELAYED_DEADLINE_MS.store(u64::MAX, Ordering::Release);
 
-    let mut live: [Option<Arc<Workqueue>>; MAX_DELAYED_WORKQUEUES] =
+    let mut live: [Option<Arc<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES] =
         [const { None }; MAX_DELAYED_WORKQUEUES];
     let mut count = 0usize;
     {
@@ -2764,14 +2950,14 @@ mod tests {
     #[test]
     fn workqueue_delayed_registry_reports_queue_full() {
         let mut reg = DelayedWqRegistry::new();
-        let mut held: alloc::vec::Vec<Arc<Workqueue>> = alloc::vec::Vec::new();
+        let mut held: alloc::vec::Vec<Arc<WorkqueueCore>> = alloc::vec::Vec::new();
         for _ in 0..MAX_DELAYED_WORKQUEUES {
-            let charge_bytes = arc_charge_bytes::<Workqueue>().expect("charge bytes");
+            let charge_bytes = arc_charge_bytes::<WorkqueueCore>().expect("charge bytes");
             let charge = try_reserve_heap(HeapClass::Scheduler, charge_bytes)
                 .expect("reserve")
                 .commit()
                 .expect("commit");
-            let wq = Arc::new(Workqueue {
+            let wq = Arc::new(WorkqueueCore {
                 id: alloc_wq_id().expect("id"),
                 config: WorkqueueConfig::ordered("reg_test"),
                 auto_start_workers: false,
@@ -2780,6 +2966,7 @@ mod tests {
                 workers_started: AtomicBool::new(false),
                 starting_workers: AtomicBool::new(false),
                 needs_worker_respawn: AtomicBool::new(false),
+                respawn_gen: AtomicU64::new(0),
                 destroying: AtomicBool::new(false),
                 destroyed: AtomicBool::new(false),
                 _heap_charge: charge,
@@ -2788,12 +2975,12 @@ mod tests {
             held.push(wq);
         }
 
-        let charge_bytes = arc_charge_bytes::<Workqueue>().expect("charge bytes");
+        let charge_bytes = arc_charge_bytes::<WorkqueueCore>().expect("charge bytes");
         let charge = try_reserve_heap(HeapClass::Scheduler, charge_bytes)
             .expect("reserve")
             .commit()
             .expect("commit");
-        let extra = Arc::new(Workqueue {
+        let extra = Arc::new(WorkqueueCore {
             id: alloc_wq_id().expect("id"),
             config: WorkqueueConfig::ordered("reg_overflow"),
             auto_start_workers: false,
@@ -2802,6 +2989,7 @@ mod tests {
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
+            respawn_gen: AtomicU64::new(0),
             destroying: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             _heap_charge: charge,
@@ -2851,16 +3039,16 @@ mod tests {
         );
         let b1_ptr: *mut BarrierNode = &mut b1_node;
         let b1_guard = FlushBarrierGuard {
-            wq: &wq,
+            core: &wq.core,
             node: b1_ptr,
         };
         unsafe {
-            wq.inner.lock().active_barriers.insert(b1_ptr);
+            wq.core.inner.lock().active_barriers.insert(b1_ptr);
         }
 
         assert_eq!(wq.run_pending_inline_at(1, None, 60), 1);
         assert_eq!(log.items.lock()[0], 22);
-        assert!(wq.inner.lock().barrier_satisfied(2, 10));
+        assert!(wq.core.inner.lock().barrier_satisfied(2, 10));
 
         drop(b1_guard);
         assert_eq!(wq.run_pending_inline_at(1, None, 60), 1);
@@ -2895,11 +3083,11 @@ mod tests {
         );
         let b2_ptr: *mut BarrierNode = &mut b2_node;
         let b2_guard = FlushBarrierGuard {
-            wq: &wq2,
+            core: &wq2.core,
             node: b2_ptr,
         };
         unsafe {
-            wq2.inner.lock().active_barriers.insert(b2_ptr);
+            wq2.core.inner.lock().active_barriers.insert(b2_ptr);
         }
         let _post_imm = wq2
             .queue_work(record_val_22, log2_ptr)
@@ -2945,17 +3133,17 @@ mod tests {
         );
         let f1_ptr: *mut BarrierNode = &mut f1_node;
         let flush1_guard = FlushBarrierGuard {
-            wq: &wq,
+            core: &wq.core,
             node: f1_ptr,
         };
         unsafe {
-            wq.inner.lock().active_barriers.insert(f1_ptr);
+            wq.core.inner.lock().active_barriers.insert(f1_ptr);
         }
         let _succ3 = wq.queue_work(record_val_22, log_ptr).expect("succ seq=3");
 
         assert_eq!(wq.run_pending_inline_at(1, Some((3, 10)), 10), 1);
         assert_eq!(log.items.lock()[0], 11);
-        assert!(wq.inner.lock().barrier_satisfied(2, 10));
+        assert!(wq.core.inner.lock().barrier_satisfied(2, 10));
 
         drop(flush1_guard);
         assert_eq!(wq.run_pending_inline_at(1, Some((3, 10)), 10), 1);
@@ -2990,11 +3178,11 @@ mod tests {
         );
         let older_ptr: *mut BarrierNode = &mut older_node;
         let older_guard = FlushBarrierGuard {
-            wq: &wq_b,
+            core: &wq_b.core,
             node: older_ptr,
         };
         unsafe {
-            wq_b.inner.lock().active_barriers.insert(older_ptr);
+            wq_b.core.inner.lock().active_barriers.insert(older_ptr);
         }
         let _imm_2 = wq_b
             .queue_work(record_val_22, log_b_ptr)
@@ -3039,7 +3227,8 @@ mod tests {
         }; 34];
         for n in nodes.iter_mut().take(32) {
             unsafe {
-                wq.inner
+                wq.core
+                    .inner
                     .lock()
                     .active_barriers
                     .insert(n as *mut BarrierNode);
@@ -3056,7 +3245,8 @@ mod tests {
             None,
         );
         unsafe {
-            wq.inner
+            wq.core
+                .inner
                 .lock()
                 .active_barriers
                 .insert(&mut nodes[32] as *mut BarrierNode);
@@ -3073,7 +3263,8 @@ mod tests {
             None,
         );
         unsafe {
-            wq.inner
+            wq.core
+                .inner
                 .lock()
                 .active_barriers
                 .insert(&mut nodes[33] as *mut BarrierNode);
@@ -3090,7 +3281,7 @@ mod tests {
         assert_eq!(log.items.lock()[0], 11);
 
         {
-            let mut inner = wq.inner.lock();
+            let mut inner = wq.core.inner.lock();
             for n in nodes.iter_mut() {
                 unsafe {
                     inner.active_barriers.unlink(n as *mut BarrierNode);
@@ -3104,9 +3295,6 @@ mod tests {
 
     #[test]
     fn workqueue_task_frame_teardown_retires_running_barrier_destroy_and_worker() {
-        // Unwrap and rewrap `Arc<Workqueue>` so `DELAYED_WQ_REGISTRY`'s Weak
-        // pointer is dead, verifying task-owned `TaskWqFrameList` still retires
-        // all state cleanly without relying on the global registry.
         let orig =
             Workqueue::try_new(WorkqueueConfig::ordered("test_task_teardown")).expect("create");
         let unwrapped = Arc::try_unwrap(orig).ok().expect("sole owner unwrap");
@@ -3119,7 +3307,7 @@ mod tests {
         let _ = wq.queue_work(add_10_to_ptr, acc_ptr).expect("queue");
 
         let mut list = TaskWqFrameList::new();
-        let mut worker_wq_slot = Some(Arc::clone(&wq));
+        let mut worker_wq_slot = Some(Arc::clone(&wq.core));
         let mut b_node = BarrierNode::new(
             FlushBarrier {
                 seq: 1,
@@ -3128,26 +3316,27 @@ mod tests {
             Some(7777),
         );
 
-        let wq_ptr = Arc::as_ptr(&wq);
+        let core_ptr = Arc::as_ptr(&wq.core);
         let mut f_worker = TaskWqFrame::new(
-            wq_ptr,
+            core_ptr,
             TaskWqFrameKind::BackingWorker {
-                wq_slot: &mut worker_wq_slot as *mut Option<Arc<Workqueue>>,
+                wq_slot: &mut worker_wq_slot as *mut Option<Arc<WorkqueueCore>>,
                 worker_pid: 7777,
             },
         );
-        let mut f_destroy = TaskWqFrame::new(wq_ptr, TaskWqFrameKind::DestroyOwner);
+        let mut f_destroy = TaskWqFrame::new(core_ptr, TaskWqFrameKind::DestroyOwner);
         let mut f_barrier = TaskWqFrame::new(
-            wq_ptr,
+            core_ptr,
             TaskWqFrameKind::FlushBarrier(&mut b_node as *mut BarrierNode),
         );
-        let mut f_running = TaskWqFrame::new(wq_ptr, TaskWqFrameKind::RunningWork(WorkId(999_999)));
+        let mut f_running =
+            TaskWqFrame::new(core_ptr, TaskWqFrameKind::RunningWork(WorkId(999_999)));
 
         {
-            let mut inner = wq.inner.lock();
+            let mut inner = wq.core.inner.lock();
             inner.live_workers = 1;
-            wq.workers_started.store(true, Ordering::Release);
-            wq.destroying.store(true, Ordering::Release);
+            wq.core.workers_started.store(true, Ordering::Release);
+            wq.core.destroying.store(true, Ordering::Release);
             assert!(inner.insert_running(RunningWork {
                 id: WorkId(999_999),
                 seq: 1,
@@ -3181,15 +3370,15 @@ mod tests {
             "workers_started must clear when last worker exits"
         );
         assert!(
-            wq.needs_worker_respawn.load(Ordering::Acquire),
+            wq.core.needs_worker_respawn.load(Ordering::Acquire),
             "orphaned non-draining queue with pending work must request replacement worker"
         );
         assert!(
-            !wq.destroying.load(Ordering::Acquire),
+            !wq.core.destroying.load(Ordering::Acquire),
             "destroying ownership must be recoverable when teardown owner exits"
         );
         {
-            let inner = wq.inner.lock();
+            let inner = wq.core.inner.lock();
             assert_eq!(inner.running_count, 0);
             assert_eq!(inner.active_barriers.count, 0);
             assert!(!b_node.linked);
@@ -3198,7 +3387,7 @@ mod tests {
         // Subsequent caller can now complete `drain_and_destroy` and execute queued work.
         wq.drain_and_destroy();
         assert_eq!(acc.total.load(Ordering::SeqCst), 10);
-        assert!(wq.destroyed.load(Ordering::Acquire));
+        assert!(wq.core.destroyed.load(Ordering::Acquire));
     }
 
     #[test]
@@ -3230,11 +3419,11 @@ mod tests {
         );
         let older_ptr: *mut BarrierNode = &mut older_node;
         let older_guard = FlushBarrierGuard {
-            wq: &wq,
+            core: &wq.core,
             node: older_ptr,
         };
         unsafe {
-            wq.inner.lock().active_barriers.insert(older_ptr);
+            wq.core.inner.lock().active_barriers.insert(older_ptr);
         }
         let _imm_2 = wq.queue_work(record_val_22, log_ptr).expect("imm seq=2");
 
@@ -3268,11 +3457,11 @@ mod tests {
             Some(100 + DELAYED_BACKPRESSURE_BACKOFF_MS),
             "full pending queue must back off past now_ms to avoid syscall safe-point churn"
         );
-        assert!(wq.inner.lock().delayed_backpressured);
+        assert!(wq.core.inner.lock().delayed_backpressured);
 
         // Draining the pending slot must clear the backpressure latch and rearm immediately.
         assert_eq!(wq.run_pending_inline_at(1, None, 10), 1);
-        assert!(!wq.inner.lock().delayed_backpressured);
+        assert!(!wq.core.inner.lock().delayed_backpressured);
         let (promoted2, next_dl2) = wq.poll_delayed_work_with_next(100);
         assert_eq!(promoted2, 1);
         assert_eq!(next_dl2, None);
@@ -3280,22 +3469,19 @@ mod tests {
 
     #[test]
     fn workqueue_submission_after_last_worker_exit_records_durable_respawn_even_when_rewrapped() {
-        // Rewrap custom queue so global registry Weak is dead; simulate a queue
-        // whose last worker exited while empty, then a racing submission arrives.
         let orig =
             Workqueue::try_new(WorkqueueConfig::ordered("test_submit_race")).expect("create");
         let unwrapped = Arc::try_unwrap(orig).ok().expect("sole owner unwrap");
         let wq = Arc::new(unwrapped);
         {
-            let mut inner = wq.inner.lock();
-            inner.self_weak = Arc::downgrade(&wq);
+            let mut inner = wq.core.inner.lock();
             inner.ever_started_workers = true;
             inner.live_workers = 0;
         }
 
         let _ = wq.queue_work(noop_work, 0).expect("queue immediate");
         assert!(
-            wq.needs_worker_respawn.load(Ordering::Acquire),
+            wq.core.needs_worker_respawn.load(Ordering::Acquire),
             "submission observing live_workers==0 must durably request worker respawn"
         );
         assert!(
@@ -3305,7 +3491,7 @@ mod tests {
 
         // Destruction clears the durable respawn entry cleanly.
         wq.drain_and_destroy();
-        assert!(!wq.needs_worker_respawn.load(Ordering::Acquire));
+        assert!(!wq.core.needs_worker_respawn.load(Ordering::Acquire));
     }
 
     #[test]
@@ -3313,19 +3499,79 @@ mod tests {
         let wq =
             Workqueue::try_new(WorkqueueConfig::ordered("test_drain_preserve")).expect("create");
         {
-            let mut inner = wq.inner.lock();
+            let mut inner = wq.core.inner.lock();
             inner.draining = true;
             inner.live_workers = 1;
         }
-        wq.workers_started.store(true, Ordering::Release);
+        wq.core.workers_started.store(true, Ordering::Release);
 
         // Retiring while `draining == true` must NOT request respawn and must
         // clear `workers_started` cleanly while leaving any stored worker handle
         // intact for `drain_and_destroy` to join.
-        wq.retire_backing_worker(4242, Some(&wq));
+        wq.core.retire_backing_worker(4242, Some(&wq.core));
         assert!(!wq.workers_started());
-        assert!(!wq.needs_worker_respawn.load(Ordering::Acquire));
-        assert_eq!(wq.inner.lock().live_workers, 0);
+        assert!(!wq.core.needs_worker_respawn.load(Ordering::Acquire));
+        assert_eq!(wq.core.inner.lock().live_workers, 0);
+    }
+
+    #[test]
+    fn workqueue_respawn_generation_does_not_clear_newer_request_and_retains_strong_ref() {
+        let wq = Workqueue::try_new(WorkqueueConfig::ordered("test_respawn_gen")).expect("create");
+        let wq_id = wq.id();
+        let weak_core = Arc::downgrade(&wq.core);
+        let _ = wq.queue_work(noop_work, 0).expect("queue");
+
+        let gen1 = enqueue_worker_respawn(&wq.core);
+        let gen2 = enqueue_worker_respawn(&wq.core);
+        assert!(gen2 > gen1);
+
+        // Drop the caller's outer Arc<Workqueue>: RESPAWN_QUEUE must still hold
+        // a strong Arc<WorkqueueCore> keeping accepted callbacks alive!
+        drop(wq);
+        assert!(
+            weak_core.upgrade().is_some(),
+            "RESPAWN_QUEUE must retain strong ownership until recovery or destruction"
+        );
+
+        // Acknowledging stale gen1 MUST NOT remove the newer gen2 request!
+        assert!(!remove_worker_respawn_if_gen(wq_id, gen1));
+        assert!(weak_core.upgrade().is_some());
+
+        // Acknowledging matching gen2 removes the entry and releases the strong ref.
+        assert!(remove_worker_respawn_if_gen(wq_id, gen2));
+        assert!(weak_core.upgrade().is_none());
+    }
+
+    #[test]
+    fn workqueue_delayed_registration_survives_arc_try_unwrap_and_rewrap() {
+        let cfg = WorkqueueConfig {
+            name: "test_move_timer",
+            flags: WorkqueueFlags::UNBOUND,
+            max_workers: 1,
+            max_pending: 4,
+            max_delayed: 1,
+            pinned_cpu: None,
+        };
+        let orig = Workqueue::try_new(cfg).expect("create");
+        let unwrapped = Arc::try_unwrap(orig).ok().expect("sole owner unwrap");
+        let wq = Arc::new(unwrapped);
+
+        // Queue a timer due in the past (deadline = 1), then invoke global timer poll.
+        // Because DELAYED_WQ_REGISTRY tracks the heap-pinned `WorkqueueCore`, the
+        // registration survives `Arc::try_unwrap` + rewrap and promotes the timer!
+        let _ = wq
+            .queue_delayed_work_at(noop_work, 0, 0, 1)
+            .expect("queue delayed 1");
+        publish_earlier_deadline(0);
+        poll_all_delayed_work();
+        assert_eq!(wq.stats().delayed, 0);
+        assert_eq!(wq.stats().pending, 1);
+
+        // Second delayed submission now succeeds (no stale QueueFull).
+        let _ = wq
+            .queue_delayed_work_at(noop_work, 0, 1_000_000_000, 100)
+            .expect("second delayed after promotion");
+        wq.drain_and_destroy();
     }
 
     #[test]
@@ -3395,15 +3641,15 @@ mod tests {
     #[test]
     fn workqueue_owned_wait_queue_wakes_independently_of_poll_pool() {
         let wq = Workqueue::try_new(WorkqueueConfig::ordered("test_wq_waitq")).expect("create");
-        let e0 = wq.wait_q.wake_epoch();
+        let e0 = wq.core.wait_q.wake_epoch();
         let _ = wq.queue_work(noop_work, 0).expect("queue");
-        let e1 = wq.wait_q.wake_epoch();
+        let e1 = wq.core.wait_q.wake_epoch();
         assert_ne!(
             e0, e1,
             "queue_work must wake workqueue-owned WaitQueue independently of PollWaitGuard"
         );
         assert_eq!(wq.run_pending_inline(1), 1);
-        let e2 = wq.wait_q.wake_epoch();
+        let e2 = wq.core.wait_q.wake_epoch();
         assert_ne!(
             e1, e2,
             "work completion must advance workqueue WaitQueue epoch"
