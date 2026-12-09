@@ -3863,6 +3863,36 @@ pub fn alloc_physical_pages(count: usize) -> Option<PhysFrame> {
     }
 }
 
+/// Allocate `count` contiguous physical pages without invoking the global OOM
+/// killer (still drains PCP and nonblocking transient caches on exhaustion).
+pub fn alloc_physical_pages_no_oom(count: usize) -> Option<PhysFrame> {
+    if count == 0 {
+        return None;
+    }
+    let pages_needed = count.checked_next_power_of_two()?;
+    let order = pages_needed.trailing_zeros() as usize;
+    if order >= ORDER_COUNT {
+        return None;
+    }
+    let res = if order == 0 {
+        GLOBAL_BUDDY.try_alloc_order0_with(
+            current_pcp_cpu_id(),
+            cpu_local::max_cpus(),
+            scrub_frame_phys,
+            false,
+        )
+    } else {
+        GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), false)
+    };
+    match res {
+        Ok(frame) => Some(frame),
+        Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
+            panic!("physical allocator metadata is corrupt/poisoned")
+        }
+        Err(_) => None,
+    }
+}
+
 /// Allocate up to `out.len()` pre-zeroed order-0 physical frames in batched
 /// PCP and buddy holds, returning how many slots in `out` were filled.
 pub fn alloc_physical_pages_batch(out: &mut [PhysFrame]) -> usize {

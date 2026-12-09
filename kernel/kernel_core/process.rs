@@ -2839,6 +2839,10 @@ pub struct MmState {
     /// Current program break
     pub brk: usize,
 
+    /// Randomized initial mmap placement floor (inherited across `fork()` and
+    /// re-randomized on `execve()`), used as the lower wrap-around boundary.
+    pub mmap_base: usize,
+
     /// Next auto-allocated mmap start address
     pub next_mmap_addr: usize,
 
@@ -3211,8 +3215,33 @@ impl MmState {
         Ok(())
     }
 
+    /// Return `true` if `[start, end)` overlaps any loaded ELF `PT_LOAD`
+    /// segment (main executable or dynamic linker, eager or demand-paged).
+    #[inline]
+    pub fn has_elf_segment_overlap(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        if let Some(segs) = self.elf_segments.as_deref() {
+            for &(seg_start, seg_end) in segs {
+                if seg_start < seg_end && start < seg_end && end > seg_start {
+                    return true;
+                }
+            }
+        }
+        if let Some(dsegs) = self.elf_demand_segments.as_deref() {
+            for seg in dsegs {
+                if seg.page_base < seg.page_end && start < seg.page_end && end > seg.page_base {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Find an unmapped, `align`-aligned half-open gap `[base, base + len)`
-    /// inside `[min_addr, max_addr)` that avoids all VMAs in `self.mmap_regions`
+    /// inside `[min_addr, max_addr)` that avoids all VMAs in `self.mmap_regions`,
+    /// all loaded ELF segments (`self.elf_segments` / `self.elf_demand_segments`),
     /// and every active `(ex_lo, ex_hi)` range in `exclusions`.
     ///
     /// Searches bottom-up from `start_hint` up to `max_addr`, then wraps around
@@ -3258,6 +3287,34 @@ impl MmState {
                 }
                 if advanced {
                     continue;
+                }
+
+                if let Some(segs) = self.elf_segments.as_deref() {
+                    for &(seg_start, seg_end) in segs {
+                        if seg_start < seg_end && cursor < seg_end && cand_end > seg_start {
+                            cursor = align_up(seg_end)?;
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if advanced {
+                        continue;
+                    }
+                }
+                if let Some(dsegs) = self.elf_demand_segments.as_deref() {
+                    for seg in dsegs {
+                        if seg.page_base < seg.page_end
+                            && cursor < seg.page_end
+                            && cand_end > seg.page_base
+                        {
+                            cursor = align_up(seg.page_end)?;
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if advanced {
+                        continue;
+                    }
                 }
 
                 if let Some((&base, &entry)) = self.mmap_regions.range(..=cursor).next_back() {
@@ -3981,6 +4038,7 @@ impl MmState {
             saved_auxv: None,
             brk_start: 0,
             brk: 0,
+            mmap_base: next_mmap_addr,
             next_mmap_addr,
             vm_charged_bytes: 0,
             lazy_anon_resident_bytes: 0,
@@ -28537,5 +28595,56 @@ mod process_hotpath_tests {
             Some(min + 2 * align_2m),
             "2 MiB aligned gap search must skip occupied 2 MiB slots cleanly"
         );
+    }
+
+    #[test]
+    fn mm_vma_tree_find_free_gap_excludes_elf_and_demand_segments() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let min = DEFAULT_MMAP_BASE;
+        let max = min + 0x20_000;
+        let page = 0x1000usize;
+
+        // Record a loaded ELF / interpreter segment right at `[min, min + 0x6000)`.
+        mm.elf_segments = Some(Arc::new(alloc::vec![(min, min + 0x6000)]));
+        assert!(mm.has_elf_segment_overlap(min + 0x2000, min + 0x3000));
+        assert!(!mm.has_elf_segment_overlap(min + 0x6000, min + 0x7000));
+        assert_eq!(
+            mm.find_free_vma_gap(min, 0x2000, page, min, max, &[]),
+            Some(min + 0x6000),
+            "automatic gap search must skip loaded ELF / PT_INTERP segments"
+        );
+    }
+
+    #[test]
+    fn mm_vma_tree_wrap_preserves_randomized_mmap_base_and_resumes_cursor() {
+        let aslr_base = DEFAULT_MMAP_BASE + 0x0012_3000;
+        let mut mm = MmState::new(aslr_base);
+        assert_eq!(mm.mmap_base, aslr_base);
+        assert_eq!(mm.next_mmap_addr, aslr_base);
+
+        let page = 0x1000usize;
+        let max = aslr_base + 0x10_000;
+        // Fill upper half `[aslr_base + 0x4000, max)` and exhaust `next_mmap_addr` at `max`.
+        let upper = crate::syscall::MmapEntry::from_len_flags(0xc000, 0);
+        mm.mmap_regions
+            .try_insert(aslr_base + 0x4000, upper)
+            .unwrap();
+        mm.next_mmap_addr = max;
+
+        // First wrapped allocation must start at randomized `mm.mmap_base`, NOT `DEFAULT_MMAP_BASE`.
+        let first = mm
+            .find_free_vma_gap(mm.next_mmap_addr, page, page, mm.mmap_base, max, &[])
+            .expect("first wrapped allocation");
+        assert_eq!(first, aslr_base);
+        mm.mmap_regions
+            .try_insert(first, crate::syscall::MmapEntry::from_len_flags(page, 0))
+            .unwrap();
+        // Advancing `next_mmap_addr` to the end of the wrapped allocation lets the
+        // next search resume immediately at `aslr_base + page`.
+        mm.next_mmap_addr = first + page;
+        let second = mm
+            .find_free_vma_gap(mm.next_mmap_addr, page, page, mm.mmap_base, max, &[])
+            .expect("second wrapped allocation");
+        assert_eq!(second, aslr_base + page);
     }
 }

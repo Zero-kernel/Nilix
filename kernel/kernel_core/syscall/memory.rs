@@ -4520,9 +4520,12 @@ pub(super) fn auto_mmap_base_aligned(
         vvar_ex,
         vdso_ex,
     ];
-    let min_addr = crate::process::DEFAULT_MMAP_BASE
-        .min(candidate)
-        .max(crate::usercopy::MMAP_MIN_ADDR);
+    let floor = if mm.mmap_base != 0 {
+        mm.mmap_base
+    } else {
+        crate::process::DEFAULT_MMAP_BASE
+    };
+    let min_addr = floor.max(crate::usercopy::MMAP_MIN_ADDR);
     if let Some(found) = mm.find_free_vma_gap(
         candidate,
         length,
@@ -4578,6 +4581,12 @@ pub(super) fn check_mmap_range(
     // (TOCTOU-free); the automatic candidate has already skipped it.
     let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
     if base < win_end && end > win_start {
+        return Err(MmapRangeError::Occupied);
+    }
+
+    // Reject mappings intersecting recorded ELF / dynamic-linker PT_LOAD segments
+    // (including unfaulted demand-paged segments that have no present PTE yet).
+    if mm.has_elf_segment_overlap(base, end) {
         return Err(MmapRangeError::Occupied);
     }
 
@@ -4927,7 +4936,7 @@ pub(crate) fn mmap_attach_shared_backing_slice(
         mm.reclaim_empty_shared_fault_pt_capacity();
         return Err(SyscallError::ENOMEM);
     }
-    if update_next && mm.next_mmap_addr < end {
+    if update_next {
         mm.next_mmap_addr = end;
     }
     mm.clear_madv_flags_range(base, end);
@@ -5021,9 +5030,7 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
         mm.note_lazy_anon_inserted(base, LENGTH);
         mm.clear_madv_flags_range(base, end);
         mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(LENGTH as u64);
-        if mm.next_mmap_addr < end {
-            mm.next_mmap_addr = end;
-        }
+        mm.next_mmap_addr = end;
         Some(Ok(base))
     })?
 }
@@ -5733,7 +5740,7 @@ pub(super) fn sys_mmap(
             if lock_future {
                 mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
             }
-            if mm.next_mmap_addr < end {
+            if update_next || mm.next_mmap_addr < end {
                 mm.next_mmap_addr = end;
             }
             drop(mm);
@@ -5858,9 +5865,10 @@ pub(super) fn sys_mmap(
             mm.clear_madv_flags_range(base, end);
         }
 
-        // Advance next_mmap_addr early so concurrent auto-mmaps don't collide.
+        // Advance next_mmap_addr early so concurrent auto-mmaps don't collide
+        // and wrapped automatic allocations resume directly after `end`.
         let old_next_mmap_addr = mm.next_mmap_addr;
-        if update_next && mm.next_mmap_addr < end {
+        if update_next {
             mm.next_mmap_addr = end;
         }
 
@@ -5915,7 +5923,7 @@ pub(super) fn sys_mmap(
                     );
                     SyscallError::ENOMEM
                 })?;
-            if mm.next_mmap_addr < end {
+            if !update_next && mm.next_mmap_addr < end {
                 mm.next_mmap_addr = end;
             }
         }
@@ -6198,7 +6206,7 @@ pub(super) fn sys_mmap(
         if lock_future {
             mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
         }
-        if mm.next_mmap_addr < end {
+        if !update_next && mm.next_mmap_addr < end {
             mm.next_mmap_addr = end;
         }
         // Record the page-table-frame kmem (forced soft charge) under this
@@ -9047,6 +9055,9 @@ pub(super) fn sys_mremap(
                 {
                     return Ok(false);
                 }
+                if mm.has_elf_segment_overlap(base, end) {
+                    return Ok(false);
+                }
                 if mm
                     .has_vma_overlap_checked(base, end)
                     .map_err(|()| SyscallError::EFAULT)?
@@ -9238,14 +9249,12 @@ pub(super) fn sys_mremap(
 
             let moved = new_base != old_base;
             let mut next_advanced = false;
-            // Keep the auto-placement cursor at or past the new end for EVERY
-            // grow, in place or relocated.  sys_mmap advances it to each
-            // auto-placed region's end, so a grow that left it behind the grown
-            // region would make the NEXT hint-less mmap select an address that
-            // overlaps this mapping and fail spuriously with EINVAL.
-            if mm.next_mmap_addr < new_end {
+            // Keep the auto-placement cursor at the relocated end (so wrapped
+            // placements resume without re-scanning) or at least past an in-place
+            // grow's new end.
+            if moved || mm.next_mmap_addr < new_end {
                 mm.next_mmap_addr = new_end;
-                next_advanced = true;
+                next_advanced = mm.next_mmap_addr != old_next_mmap_addr;
             }
 
             Some(MremapTx {
@@ -9713,7 +9722,7 @@ pub(super) fn sys_mremap(
                     tx.old_base,
                     MmapEntry::from_len_flags(tx.old_len, tx.committed_flags),
                 );
-                if tx.next_advanced {
+                if tx.next_advanced && mm.next_mmap_addr == tx.new_base.saturating_add(tx.new_len) {
                     mm.next_mmap_addr = tx.old_next_mmap_addr;
                 }
                 // LEAD-MREMAP-MIGRATE-1: the reservation is gone with its lane.

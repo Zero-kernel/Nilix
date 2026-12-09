@@ -228,6 +228,12 @@ pub const fn large_alloc_pages(layout: Layout) -> Option<(usize, usize)> {
 pub trait PageBackend: Sync {
     /// Allocate `pages` (power of two) contiguous pages aligned to `pages * 4096`.
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>>;
+    /// Non-OOM variant that attempts page allocation without invoking the
+    /// global OOM killer, allowing callers to recover cached same-class slab
+    /// slots from remote CPUs before escalating to OOM.
+    fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
+        self.alloc_pages(pages)
+    }
     /// Free `pages` previously returned by [`Self::alloc_pages`].
     unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize);
 }
@@ -239,6 +245,14 @@ impl PageBackend for BuddyPageBackend {
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
         debug_assert!(pages > 0 && pages.is_power_of_two());
         let frame = crate::buddy_allocator::alloc_physical_pages(pages)?;
+        let len = (pages * SLAB_PAGE_SIZE) as u64;
+        let virt = crate::page_table::try_phys_to_virt(frame.start_address(), len)?;
+        NonNull::new(virt.as_mut_ptr())
+    }
+
+    fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
+        debug_assert!(pages > 0 && pages.is_power_of_two());
+        let frame = crate::buddy_allocator::alloc_physical_pages_no_oom(pages)?;
         let len = (pages * SLAB_PAGE_SIZE) as u64;
         let virt = crate::page_table::try_phys_to_virt(frame.start_address(), len)?;
         NonNull::new(virt.as_mut_ptr())
@@ -784,6 +798,87 @@ impl<B: PageBackend> SlabHeap<B> {
         }
     }
 
+    /// Try to satisfy a `class_idx` allocation from the local CPU's active slab
+    /// or the global `SlabBin` (strict lock order `CpuSlab -> SlabBin`).
+    fn try_alloc_from_cpu_or_bin(&self, class_idx: usize) -> Option<NonNull<u8>> {
+        let spec = SLAB_CLASSES[class_idx];
+        let (maybe_ptr, fast_hit, reclaim_page) =
+            with_local_cpu_slab_lock(&self.per_cpu, class_idx, |cpu, cs| unsafe {
+                if let Some(page) = cs.active {
+                    if (*page).in_use < (*page).capacity {
+                        return (Some(alloc_slot_from_page(page)), true, None);
+                    }
+                }
+                // Active slab is absent or full: swap against global bin
+                // preserving strict lock order `CpuSlab -> SlabBin`.
+                let mut bin = self.bins[class_idx].0.lock();
+                let mut reclaimed = None;
+                if let Some(old) = cs.active.take() {
+                    self.set_cpu_active_bit(class_idx, cpu, false);
+                    reclaimed = bin.return_cpu_slab(old, class_idx);
+                }
+                if let Some(new_page) = bin.pop_for_cpu(cpu as u16) {
+                    cs.active = Some(new_page);
+                    self.set_cpu_active_bit(class_idx, cpu, true);
+                    let ptr = alloc_slot_from_page(new_page);
+                    (Some(ptr), false, reclaimed)
+                } else {
+                    (None, false, reclaimed)
+                }
+            });
+
+        if let Some(page) = reclaim_page {
+            unsafe {
+                self.backend.free_pages(page, spec.pages_per_slab);
+            }
+            self.backing_pages
+                .fetch_sub(spec.pages_per_slab, Ordering::Relaxed);
+            self.reclaimed_pages
+                .fetch_add(spec.pages_per_slab, Ordering::Relaxed);
+        }
+
+        if let Some(ptr) = maybe_ptr {
+            self.class_live_objects[class_idx].fetch_add(1, Ordering::Relaxed);
+            if fast_hit {
+                self.per_cpu_alloc_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(ptr);
+        }
+        None
+    }
+
+    /// Return any per-CPU active slabs of `class_idx` that still have free
+    /// slots back to `bins[class_idx]` so a miss on another CPU can reuse them
+    /// before escalating a page refill to the OOM-capable backend.
+    fn recover_class_slabs_from_other_cpus(&self, class_idx: usize) {
+        let pages = SLAB_CLASSES[class_idx].pages_per_slab;
+        let mut mask = self.per_cpu_active_mask[class_idx].load(Ordering::Acquire);
+        while mask != 0 {
+            let cpu = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if cpu >= MAX_SLAB_CPUS {
+                break;
+            }
+            let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].0[class_idx], |cs| unsafe {
+                let header = cs.active?;
+                if (*header).in_use >= (*header).capacity {
+                    return None;
+                }
+                cs.active = None;
+                self.set_cpu_active_bit(class_idx, cpu, false);
+                let mut bin = self.bins[class_idx].0.lock();
+                bin.return_cpu_slab(header, class_idx)
+            });
+            if let Some(page) = maybe_page {
+                unsafe {
+                    self.backend.free_pages(page, pages);
+                }
+                self.backing_pages.fetch_sub(pages, Ordering::Relaxed);
+                self.reclaimed_pages.fetch_add(pages, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Allocate `layout` from either a slab class (per-CPU active slab fast
     /// path -> global bin -> buddy refill) or the large-page buddy path.
     pub fn alloc(&self, layout: Layout, early_used_bytes: usize) -> Option<NonNull<u8>> {
@@ -802,54 +897,36 @@ impl<B: PageBackend> SlabHeap<B> {
 
             // Fast + medium path under `CpuSlab[cpu][class]` (and `SlabBin` only
             // when the active slab is missing or full).
-            let (maybe_ptr, fast_hit, reclaim_page) =
-                with_local_cpu_slab_lock(&self.per_cpu, class_idx, |cpu, cs| unsafe {
-                    if let Some(page) = cs.active {
-                        if (*page).in_use < (*page).capacity {
-                            return (Some(alloc_slot_from_page(page)), true, None);
-                        }
-                    }
-                    // Active slab is absent or full: swap against global bin
-                    // preserving strict lock order `CpuSlab -> SlabBin`.
-                    let mut bin = self.bins[class_idx].0.lock();
-                    let mut reclaimed = None;
-                    if let Some(old) = cs.active.take() {
-                        self.set_cpu_active_bit(class_idx, cpu, false);
-                        reclaimed = bin.return_cpu_slab(old, class_idx);
-                    }
-                    if let Some(new_page) = bin.pop_for_cpu(cpu as u16) {
-                        cs.active = Some(new_page);
-                        self.set_cpu_active_bit(class_idx, cpu, true);
-                        let ptr = alloc_slot_from_page(new_page);
-                        (Some(ptr), false, reclaimed)
-                    } else {
-                        (None, false, reclaimed)
-                    }
-                });
-
-            if let Some(page) = reclaim_page {
-                unsafe {
-                    self.backend.free_pages(page, spec.pages_per_slab);
-                }
-                self.backing_pages
-                    .fetch_sub(spec.pages_per_slab, Ordering::Relaxed);
-                self.reclaimed_pages
-                    .fetch_add(spec.pages_per_slab, Ordering::Relaxed);
-            }
-
-            if let Some(ptr) = maybe_ptr {
-                self.class_live_objects[class_idx].fetch_add(1, Ordering::Relaxed);
-                if fast_hit {
-                    self.per_cpu_alloc_hits.fetch_add(1, Ordering::Relaxed);
-                }
+            if let Some(ptr) = self.try_alloc_from_cpu_or_bin(class_idx) {
                 return Some(ptr);
             }
 
             // Cold path: allocate a fresh slab page OUTSIDE both locks so
-            // CpuSlab/SlabBin and BuddyAllocator locks never nest.
-            let Some(raw_page) = self.backend.alloc_pages(spec.pages_per_slab) else {
-                self.release_live(spec.slot_size);
-                return None;
+            // CpuSlab/SlabBin and BuddyAllocator locks never nest. Try non-OOM
+            // refill first; if frames are tight, recover same-class partial/empty
+            // slabs from other CPUs and retry before escalating to OOM.
+            let raw_page = match self.backend.alloc_pages_no_oom(spec.pages_per_slab) {
+                Some(page) => page,
+                None => {
+                    self.recover_class_slabs_from_other_cpus(class_idx);
+                    if let Some(ptr) = self.try_alloc_from_cpu_or_bin(class_idx) {
+                        return Some(ptr);
+                    }
+                    match self.backend.alloc_pages(spec.pages_per_slab) {
+                        Some(page) => page,
+                        None => {
+                            // OOM/reclaim callbacks may have returned a partially
+                            // occupied slab of this class to `bin.partial` while
+                            // reporting zero reclaimed frames; retry once before
+                            // failing the allocation.
+                            if let Some(ptr) = self.try_alloc_from_cpu_or_bin(class_idx) {
+                                return Some(ptr);
+                            }
+                            self.release_live(spec.slot_size);
+                            return None;
+                        }
+                    }
+                }
             };
             self.backing_pages
                 .fetch_add(spec.pages_per_slab, Ordering::Relaxed);
@@ -1139,6 +1216,8 @@ mod tests {
     struct HostPageBackend {
         allocated_pages: AtomicUsize,
         fail_alloc: AtomicBool,
+        no_oom_calls: AtomicUsize,
+        oom_calls: AtomicUsize,
     }
 
     impl HostPageBackend {
@@ -1146,12 +1225,12 @@ mod tests {
             Self {
                 allocated_pages: AtomicUsize::new(0),
                 fail_alloc: AtomicBool::new(false),
+                no_oom_calls: AtomicUsize::new(0),
+                oom_calls: AtomicUsize::new(0),
             }
         }
-    }
 
-    impl PageBackend for HostPageBackend {
-        fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+        fn alloc_pages_inner(&self, pages: usize) -> Option<NonNull<u8>> {
             if self.fail_alloc.load(Ordering::Acquire) {
                 return None;
             }
@@ -1161,6 +1240,18 @@ mod tests {
             let nn = NonNull::new(ptr)?;
             self.allocated_pages.fetch_add(pages, Ordering::AcqRel);
             Some(nn)
+        }
+    }
+
+    impl PageBackend for HostPageBackend {
+        fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+            self.oom_calls.fetch_add(1, Ordering::Relaxed);
+            self.alloc_pages_inner(pages)
+        }
+
+        fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
+            self.no_oom_calls.fetch_add(1, Ordering::Relaxed);
+            self.alloc_pages_inner(pages)
         }
 
         unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
@@ -1478,5 +1569,48 @@ mod tests {
         let _ = heap.reclaim_empty_slabs();
         assert_eq!(heap.backing_pages(), 0);
         assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn slab_refill_recovers_remote_cpu_partial_slab_before_oom() {
+        let heap = SlabHeap::new(HostPageBackend::new());
+        heap.activate(4 * 1024 * 1024);
+        let layout = Layout::from_size_align(64, 64).unwrap();
+
+        // CPU 0 allocates 1 slot, leaving dozens of free slots on CPU 0's active slab.
+        TEST_SLAB_CPU_ID.with(|c| c.set(0));
+        let p0 = heap.alloc(layout, 0).expect("cpu0 initial alloc");
+        assert_eq!(heap.backend.oom_calls.load(Ordering::Relaxed), 0);
+
+        // Simulate frame exhaustion: backend refuses new pages.
+        heap.backend.fail_alloc.store(true, Ordering::Release);
+
+        // CPU 1 misses its own active slot and global bin, attempts non-OOM
+        // refill, recovers CPU 0's partial slab, and allocates a slot WITHOUT
+        // ever invoking the OOM-capable `alloc_pages()` path.
+        TEST_SLAB_CPU_ID.with(|c| c.set(1));
+        let p1 = heap
+            .alloc(layout, 0)
+            .expect("cpu1 must recover cpu0 partial slab before OOM");
+        assert_eq!(
+            (p0.as_ptr() as usize) & !0xFFF,
+            (p1.as_ptr() as usize) & !0xFFF,
+            "cpu1 must reuse cpu0's recovered partial slab page"
+        );
+        assert_eq!(
+            heap.backend.oom_calls.load(Ordering::Relaxed),
+            0,
+            "OOM-capable backend must not be invoked while same-class slots are recoverable"
+        );
+        assert!(heap.backend.no_oom_calls.load(Ordering::Relaxed) >= 2);
+
+        unsafe {
+            heap.dealloc(p0.as_ptr(), layout);
+            heap.dealloc(p1.as_ptr(), layout);
+        }
+        assert_eq!(heap.reclaim_empty_slabs(), 1);
+        assert_eq!(heap.backing_pages(), 0);
+        assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+        TEST_SLAB_CPU_ID.with(|c| c.set(0));
     }
 }
