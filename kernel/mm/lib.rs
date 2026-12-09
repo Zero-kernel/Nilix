@@ -40,6 +40,8 @@ pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
 pub mod reclaim;
+/// Sharded O(1) physical reverse-mapping (`rmap`) table.
+pub mod rmap;
 /// buddy-backed slab + large-page kernel heap allocator.
 pub mod slab;
 pub mod tlb_shootdown;
@@ -121,6 +123,11 @@ pub use page_table::{
     BPF_JIT_REGION_END, BPF_JIT_REGION_PAGES, DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX,
     KERNEL_VIRT_BASE, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
     MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
+};
+pub use rmap::{
+    rmap_add, rmap_collect_for_frame, rmap_mapping_count, rmap_remove, rmap_remove_all_for_frame,
+    rmap_stats, RmapEntry, RmapStats, RmapTable, RMAP_FLAG_ANON, RMAP_FLAG_FILE, RMAP_FLAG_HUGE_2M,
+    RMAP_FLAG_SHARED,
 };
 pub use slab::{SlabPerCpuStats, SlabStats};
 pub use tlb_shootdown::{

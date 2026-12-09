@@ -3192,8 +3192,10 @@ pub(crate) fn drain_deferred_huge_frees() {
         let phys = slot.swap(0, Ordering::AcqRel);
         if phys != 0 {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-            // SAFETY: only untouched pre-zeroed 2 MiB spans are enqueued.
-            unsafe { free_prezeroed_2m_huge_span(frame) };
+            if !mm::hugetlb::try_return_prezeroed_2m_hugepage(frame) {
+                // SAFETY: only untouched pre-zeroed 2 MiB spans are enqueued.
+                unsafe { free_prezeroed_2m_huge_span(frame) };
+            }
         }
     }
     let mut batch = [PhysFrame::containing_address(PhysAddr::new(0)); 16];
@@ -5069,7 +5071,12 @@ unsafe fn handle_private_anon_page_fault_locked(
             }
         };
         if let Some(mut charge) = maybe_charge {
-            match mm::buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking() {
+            let alloc_huge = if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
+                mm::hugetlb::try_alloc_2m_hugepage_nonblocking()
+            } else {
+                mm::buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking()
+            };
+            match alloc_huge {
                 Ok(huge_frame) => {
                     if entry.is_unfaulted() {
                         if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {

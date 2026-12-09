@@ -10530,7 +10530,7 @@ fn populate_huge_2m_pages(
 
     while mapped_bytes < length_aligned {
         let va_2m = base + mapped_bytes;
-        let huge_frame = match mm::buddy_allocator::alloc_2m_huge_frame_as_order0() {
+        let huge_frame = match mm::hugetlb::alloc_2m_hugepage() {
             Ok(f) => f,
             Err(_) => {
                 let rollback_tables = if mapped_bytes > 0 {
@@ -10591,7 +10591,9 @@ fn populate_huge_2m_pages(
                 }
             }
             Err(_) => {
-                unsafe { crate::fork::free_prezeroed_2m_huge_span(huge_frame) };
+                if !mm::hugetlb::try_return_prezeroed_2m_hugepage(huge_frame) {
+                    unsafe { crate::fork::free_prezeroed_2m_huge_span(huge_frame) };
+                }
                 let rollback_tables = if mapped_bytes > 0 {
                     unmap_vma_pt_range(base, mapped_bytes, true)
                         .map(|(_, t)| t)

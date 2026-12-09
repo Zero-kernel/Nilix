@@ -326,8 +326,11 @@ impl PageCacheEntry {
 // This prevents memory leaks when pages are evicted from the cache during shrink().
 impl Drop for PageCacheEntry {
     fn drop(&mut self) {
-        // Free the physical frame back to the buddy allocator
+        // Untrack from global 2-list LRU before returning the frame to buddy so
+        // a concurrent reuse of `phys_addr` cannot race with untracking.
         let phys_addr = self.pfn * PAGE_SIZE as u64;
+        let _ = crate::reclaim::lru_untrack_page(phys_addr);
+        // Free the physical frame back to the buddy allocator
         let frame = PhysFrame::containing_address(PhysAddr::new(phys_addr));
         buddy_allocator::free_physical_pages(frame, 1);
 
@@ -763,20 +766,26 @@ impl GlobalPageCache {
         inode_id: InodeId,
         index: PageIndex,
     ) -> Option<Arc<PageCacheEntry>> {
-        let cache_index = self.index.read();
+        let found = {
+            let cache_index = self.index.read();
 
-        if let Some(page) = cache_index.get(&(inode_id, index)) {
-            // Touch LRU (mark as recently used)
-            let lru_idx = page.lru_index.load(Ordering::Acquire);
-            if lru_idx != u64::MAX {
-                let mut lru = self.lru.lock();
-                lru.touch(lru_idx);
+            if let Some(page) = cache_index.get(&(inode_id, index)) {
+                // Touch LRU (mark as recently used)
+                let lru_idx = page.lru_index.load(Ordering::Acquire);
+                if lru_idx != u64::MAX {
+                    let mut lru = self.lru.lock();
+                    lru.touch(lru_idx);
+                }
+
+                Some(page.clone())
+            } else {
+                None
             }
-
-            Some(page.clone())
-        } else {
-            None
+        };
+        if let Some(ref page) = found {
+            let _ = crate::reclaim::lru_mark_accessed(page.physical_address());
         }
+        found
     }
 
     /// Publish a pre-charged page after an admission slot has been reserved.
@@ -829,6 +838,12 @@ impl GlobalPageCache {
                 self.nr_pages.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                 drop(lru);
                 drop(cache_index);
+                // Safe outside page-cache locks: `page` stays strongly referenced
+                // here, so `PageCacheEntry::drop` cannot race ahead of tracking.
+                crate::reclaim::lru_track_page(
+                    page.physical_address(),
+                    crate::reclaim::LruPageKind::File,
+                );
                 CacheInsertResult::Inserted(page)
             }
             // Exclusive index ownership plus the duplicate check above makes

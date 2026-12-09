@@ -1,0 +1,487 @@
+//! Physical Reverse-Mapping (`rmap`) Table
+//!
+//! Maps physical 4 KiB frame addresses to the set of `(as_id, va, flags)` user
+//! mappings currently referencing that frame, enabling `kswapd`/reclaim/compaction
+//! to locate all page-table entries referencing a candidate frame without
+//! linearly scanning every process's address space.
+//!
+//! # Locking & Allocation Invariants
+//!
+//! - Backed entirely by fixed-size `.bss` shards (`RMAP_SHARDS = 16`,
+//!   `RMAP_SLOTS_PER_SHARD = 256`, 4096 total tracked mappings) — zero heap
+//!   allocation inside any `rmap` call.
+//! - Each shard is protected by a cache-line-aligned strict leaf spinlock
+//!   (acquired with interrupts disabled on bare-metal). Callers NEVER hold an
+//!   `rmap` shard lock while acquiring `AS_PT_LOCKS`, `MmState`, or `BuddyAllocator`:
+//!   [`rmap_collect_for_frame`] copies out a bounded snapshot and drops the shard
+//!   lock before any page-table walk.
+//! - On shard saturation, [`rmap_add`] fails closed (increments `overflow_drops`
+//!   and returns `false`) without panicking or blocking.
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use spin::Mutex;
+
+/// Number of cache-line-isolated `rmap` hash shards (power of two).
+pub const RMAP_SHARDS: usize = 16;
+
+/// Fixed slot capacity per shard (total 4096 live reverse mappings across 16 shards).
+pub const RMAP_SLOTS_PER_SHARD: usize = 256;
+
+/// Hash bucket count per shard (power of two).
+const RMAP_BUCKETS_PER_SHARD: usize = 256;
+
+const NONE_SLOT: u16 = u16::MAX;
+
+/// Reverse-mapping entry classification flags.
+pub const RMAP_FLAG_ANON: u8 = 1 << 0;
+pub const RMAP_FLAG_FILE: u8 = 1 << 1;
+pub const RMAP_FLAG_SHARED: u8 = 1 << 2;
+pub const RMAP_FLAG_HUGE_2M: u8 = 1 << 3;
+
+/// One `(as_id, va, flags)` mapping referencing a physical frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RmapEntry {
+    pub phys_addr: u64,
+    pub as_id: u64,
+    pub va: usize,
+    pub flags: u8,
+}
+
+/// Point-in-time telemetry snapshot of the reverse-mapping table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RmapStats {
+    pub active_entries: usize,
+    pub inserts: u64,
+    pub removals: u64,
+    pub lookups: u64,
+    pub overflow_drops: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RmapSlot {
+    phys_addr: u64,
+    as_id: u64,
+    va: usize,
+    flags: u8,
+    in_use: bool,
+    /// Next slot in the per-bucket hash chain (or `NONE_SLOT`).
+    hash_next: u16,
+    /// Next free slot when `!in_use` (or `NONE_SLOT`).
+    free_next: u16,
+}
+
+impl RmapSlot {
+    const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            as_id: 0,
+            va: 0,
+            flags: 0,
+            in_use: false,
+            hash_next: NONE_SLOT,
+            free_next: NONE_SLOT,
+        }
+    }
+}
+
+struct RmapShard {
+    initialized: bool,
+    count: usize,
+    free_head: u16,
+    buckets: [u16; RMAP_BUCKETS_PER_SHARD],
+    slots: [RmapSlot; RMAP_SLOTS_PER_SHARD],
+}
+
+impl RmapShard {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            count: 0,
+            free_head: NONE_SLOT,
+            buckets: [NONE_SLOT; RMAP_BUCKETS_PER_SHARD],
+            slots: [RmapSlot::empty(); RMAP_SLOTS_PER_SHARD],
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        for i in 0..RMAP_SLOTS_PER_SHARD {
+            self.slots[i].free_next = if i + 1 < RMAP_SLOTS_PER_SHARD {
+                (i + 1) as u16
+            } else {
+                NONE_SLOT
+            };
+        }
+        self.free_head = 0;
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn bucket_idx(phys_addr: u64) -> usize {
+        let pfn = phys_addr >> 12;
+        // SplitMix64 finalizer step for uniform bucket distribution across PFNs.
+        let h = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 27)) as usize) & (RMAP_BUCKETS_PER_SHARD - 1)
+    }
+
+    fn insert(&mut self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> Result<bool, ()> {
+        self.ensure_init();
+        let b = Self::bucket_idx(phys_addr);
+        // Check for existing `(phys_addr, as_id, va)` entry (idempotent update).
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &mut self.slots[cur as usize];
+            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                slot.flags = flags;
+                return Ok(false);
+            }
+            cur = slot.hash_next;
+        }
+
+        let idx = self.free_head;
+        if idx == NONE_SLOT {
+            return Err(());
+        }
+        let slot = &mut self.slots[idx as usize];
+        self.free_head = slot.free_next;
+        slot.phys_addr = phys_addr;
+        slot.as_id = as_id;
+        slot.va = va;
+        slot.flags = flags;
+        slot.in_use = true;
+        slot.free_next = NONE_SLOT;
+        slot.hash_next = self.buckets[b];
+        self.buckets[b] = idx;
+        self.count += 1;
+        Ok(true)
+    }
+
+    fn remove(&mut self, phys_addr: u64, as_id: u64, va: usize) -> bool {
+        if !self.initialized || self.count == 0 {
+            return false;
+        }
+        let b = Self::bucket_idx(phys_addr);
+        let mut prev = NONE_SLOT;
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let next = self.slots[cur as usize].hash_next;
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                if prev == NONE_SLOT {
+                    self.buckets[b] = next;
+                } else {
+                    self.slots[prev as usize].hash_next = next;
+                }
+                let slot_mut = &mut self.slots[cur as usize];
+                slot_mut.in_use = false;
+                slot_mut.hash_next = NONE_SLOT;
+                slot_mut.free_next = self.free_head;
+                self.free_head = cur;
+                self.count -= 1;
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
+    }
+
+    fn remove_all_for_frame(&mut self, phys_addr: u64) -> usize {
+        if !self.initialized || self.count == 0 {
+            return 0;
+        }
+        let b = Self::bucket_idx(phys_addr);
+        let mut removed = 0usize;
+        let mut prev = NONE_SLOT;
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let next = self.slots[cur as usize].hash_next;
+            if self.slots[cur as usize].phys_addr == phys_addr {
+                if prev == NONE_SLOT {
+                    self.buckets[b] = next;
+                } else {
+                    self.slots[prev as usize].hash_next = next;
+                }
+                let slot_mut = &mut self.slots[cur as usize];
+                slot_mut.in_use = false;
+                slot_mut.hash_next = NONE_SLOT;
+                slot_mut.free_next = self.free_head;
+                self.free_head = cur;
+                self.count -= 1;
+                removed += 1;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        removed
+    }
+
+    fn collect_for_frame(&self, phys_addr: u64, out: &mut [RmapEntry]) -> usize {
+        if !self.initialized || self.count == 0 || out.is_empty() {
+            return 0;
+        }
+        let b = Self::bucket_idx(phys_addr);
+        let mut n = 0usize;
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT && n < out.len() {
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == phys_addr {
+                out[n] = RmapEntry {
+                    phys_addr: slot.phys_addr,
+                    as_id: slot.as_id,
+                    va: slot.va,
+                    flags: slot.flags,
+                };
+                n += 1;
+            }
+            cur = slot.hash_next;
+        }
+        n
+    }
+
+    fn mapping_count(&self, phys_addr: u64) -> usize {
+        if !self.initialized || self.count == 0 {
+            return 0;
+        }
+        let b = Self::bucket_idx(phys_addr);
+        let mut n = 0usize;
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == phys_addr {
+                n += 1;
+            }
+            cur = slot.hash_next;
+        }
+        n
+    }
+}
+
+#[repr(align(64))]
+struct AlignedRmapShard(Mutex<RmapShard>);
+
+impl AlignedRmapShard {
+    const fn new() -> Self {
+        Self(Mutex::new(RmapShard::new()))
+    }
+}
+
+#[inline]
+fn with_shard_lock<R>(shard: &AlignedRmapShard, f: impl FnOnce(&mut RmapShard) -> R) -> R {
+    #[cfg(feature = "host_harness")]
+    {
+        let mut guard = shard.0.lock();
+        f(&mut guard)
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut guard = shard.0.lock();
+            f(&mut guard)
+        })
+    }
+}
+
+/// Sharded O(1) physical reverse-mapping table.
+pub struct RmapTable {
+    shards: [AlignedRmapShard; RMAP_SHARDS],
+    active_entries: AtomicUsize,
+    inserts: AtomicU64,
+    removals: AtomicU64,
+    lookups: AtomicU64,
+    overflow_drops: AtomicU64,
+}
+
+impl RmapTable {
+    pub const fn new() -> Self {
+        Self {
+            shards: [const { AlignedRmapShard::new() }; RMAP_SHARDS],
+            active_entries: AtomicUsize::new(0),
+            inserts: AtomicU64::new(0),
+            removals: AtomicU64::new(0),
+            lookups: AtomicU64::new(0),
+            overflow_drops: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, phys_addr: u64) -> &AlignedRmapShard {
+        let pfn = phys_addr >> 12;
+        let idx = ((pfn ^ (pfn >> 7)) as usize) & (RMAP_SHARDS - 1);
+        &self.shards[idx]
+    }
+
+    /// Record that address space `as_id` maps physical frame `phys_addr` at `va`.
+    /// Returns `true` on insert or idempotent update, `false` on shard overflow.
+    pub fn add(&self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        let va_aligned = va & !0xfff;
+        let res = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.insert(phys_aligned, as_id, va_aligned, flags)
+        });
+        match res {
+            Ok(inserted_new) => {
+                if inserted_new {
+                    self.active_entries.fetch_add(1, Ordering::Relaxed);
+                    self.inserts.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+            Err(()) => {
+                self.overflow_drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Remove the reverse mapping `(phys_addr, as_id, va)`.
+    pub fn remove(&self, phys_addr: u64, as_id: u64, va: usize) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        let va_aligned = va & !0xfff;
+        let removed = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.remove(phys_aligned, as_id, va_aligned)
+        });
+        if removed {
+            self.active_entries.fetch_sub(1, Ordering::Relaxed);
+            self.removals.fetch_add(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Remove all reverse mappings referencing `phys_addr` (e.g., on final frame free).
+    pub fn remove_all_for_frame(&self, phys_addr: u64) -> usize {
+        let phys_aligned = phys_addr & !0xfff;
+        let removed = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.remove_all_for_frame(phys_aligned)
+        });
+        if removed > 0 {
+            self.active_entries.fetch_sub(removed, Ordering::Relaxed);
+            self.removals.fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Copy up to `out.len()` reverse mappings for `phys_addr` into `out` and
+    /// drop the leaf shard lock before returning so callers can safely inspect
+    /// or unmap page tables without lock inversion.
+    pub fn collect_for_frame(&self, phys_addr: u64, out: &mut [RmapEntry]) -> usize {
+        let phys_aligned = phys_addr & !0xfff;
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.collect_for_frame(phys_aligned, out)
+        })
+    }
+
+    /// Return the exact count of tracked mappings referencing `phys_addr`.
+    pub fn mapping_count(&self, phys_addr: u64) -> usize {
+        let phys_aligned = phys_addr & !0xfff;
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.mapping_count(phys_aligned)
+        })
+    }
+
+    pub fn stats(&self) -> RmapStats {
+        RmapStats {
+            active_entries: self.active_entries.load(Ordering::Acquire),
+            inserts: self.inserts.load(Ordering::Relaxed),
+            removals: self.removals.load(Ordering::Relaxed),
+            lookups: self.lookups.load(Ordering::Relaxed),
+            overflow_drops: self.overflow_drops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Global kernel physical reverse-mapping table (`.bss`, zero heap).
+static KERNEL_RMAP: RmapTable = RmapTable::new();
+
+#[inline]
+pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
+    KERNEL_RMAP.add(phys_addr, as_id, va, flags)
+}
+
+#[inline]
+pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
+    KERNEL_RMAP.remove(phys_addr, as_id, va)
+}
+
+#[inline]
+pub fn rmap_remove_all_for_frame(phys_addr: u64) -> usize {
+    KERNEL_RMAP.remove_all_for_frame(phys_addr)
+}
+
+#[inline]
+pub fn rmap_collect_for_frame(phys_addr: u64, out: &mut [RmapEntry]) -> usize {
+    KERNEL_RMAP.collect_for_frame(phys_addr, out)
+}
+
+#[inline]
+pub fn rmap_mapping_count(phys_addr: u64) -> usize {
+    KERNEL_RMAP.mapping_count(phys_addr)
+}
+
+#[inline]
+pub fn rmap_stats() -> RmapStats {
+    KERNEL_RMAP.stats()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmap_add_dedup_collect_and_remove_multi_as_mappings() {
+        let table = RmapTable::new();
+        let frame = 0x0020_0000u64;
+
+        assert!(table.add(frame, 10, 0x4000_0000, RMAP_FLAG_ANON));
+        assert!(table.add(frame, 20, 0x5000_0000, RMAP_FLAG_ANON | RMAP_FLAG_SHARED));
+        // Duplicate `(frame, as_id, va)` updates flags idempotently without growing count.
+        assert!(table.add(frame, 10, 0x4000_0000, RMAP_FLAG_ANON | RMAP_FLAG_SHARED));
+        assert_eq!(table.mapping_count(frame), 2);
+        assert_eq!(table.stats().active_entries, 2);
+
+        let mut out = [RmapEntry::default(); 4];
+        let n = table.collect_for_frame(frame, &mut out);
+        assert_eq!(n, 2);
+        assert!(out[..n].iter().any(|e| e.as_id == 10
+            && e.va == 0x4000_0000
+            && e.flags == (RMAP_FLAG_ANON | RMAP_FLAG_SHARED)));
+        assert!(out[..n]
+            .iter()
+            .any(|e| e.as_id == 20 && e.va == 0x5000_0000));
+
+        assert!(table.remove(frame, 10, 0x4000_0000));
+        assert!(!table.remove(frame, 10, 0x4000_0000));
+        assert_eq!(table.mapping_count(frame), 1);
+
+        assert_eq!(table.remove_all_for_frame(frame), 1);
+        assert_eq!(table.mapping_count(frame), 0);
+        assert_eq!(table.stats().active_entries, 0);
+    }
+
+    #[test]
+    fn rmap_shard_overflow_fails_closed_and_reclaims_slots() {
+        let table = RmapTable::new();
+        let frame = 0x0040_0000u64;
+        for i in 0..RMAP_SLOTS_PER_SHARD {
+            assert!(table.add(frame, 1, 0x1000_0000 + i * 0x1000, RMAP_FLAG_ANON));
+        }
+        // Shard is now saturated: next insert fails closed without panicking.
+        assert!(!table.add(frame, 2, 0x9000_0000, RMAP_FLAG_ANON));
+        assert_eq!(table.stats().overflow_drops, 1);
+        assert_eq!(table.mapping_count(frame), RMAP_SLOTS_PER_SHARD);
+
+        // Removing one entry frees a slot for immediate reuse.
+        assert!(table.remove(frame, 1, 0x1000_0000));
+        assert!(table.add(frame, 2, 0x9000_0000, RMAP_FLAG_ANON));
+        assert_eq!(table.mapping_count(frame), RMAP_SLOTS_PER_SHARD);
+
+        assert_eq!(table.remove_all_for_frame(frame), RMAP_SLOTS_PER_SHARD);
+        assert_eq!(table.stats().active_entries, 0);
+    }
+}

@@ -1164,6 +1164,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ✓ Kernel workqueues initialized (system_wq, highpri, unbound)");
     }
 
+    if let Err(err) = kernel_core::kswapd::init_kswapd() {
+        klog!(Warn, "      ! kswapd0 initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background page reclaim kthread started (kswapd0)");
+    }
+
     // Initialize cpuset subsystem after CPU enumeration
     sched::cpuset::init();
     klog_always!("      ✓ Cpuset CPU isolation initialized");

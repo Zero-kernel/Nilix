@@ -1,18 +1,23 @@
-//! Background Page Reclaim (`kswapd`), Active/Inactive 2-List LRU, & Memory Compaction
+//! Background Page Reclaim (`kswapd`), O(1) Active/Inactive 2-List LRU, & Memory Compaction
 //!
 //! Implements Linux memory-pressure reclaim and defragmentation primitives:
 //! - [`ZoneWatermarks`]: `min` / `low` / `high` free-page watermarks per zone
-//! - [`ActiveInactiveLru`]: Linux-style 2-list Active/Inactive page LRU with
-//!   second-chance reference promotion, active aging demotion, and cold-tail eviction
-//! - [`kswapd_poll_reclaim`] & [`direct_reclaim`]: Background and synchronous
-//!   reclaim passes reclaiming cold page-cache pages via [`crate::page_cache::reclaim_pages`]
+//! - [`ActiveInactiveLru`]: O(1) Linux-style 2-list Active/Inactive page LRU backed
+//!   by intrusive doubly-linked lists + O(1) hash lookup with second-chance
+//!   reference promotion, active aging demotion, O(1) page removal, and cold-tail
+//!   eviction
+//! - Zero-heap `.bss` [`GLOBAL_LRU`] wired to the page cache so `/proc/vmstat`
+//!   reflects live active/inactive residency
+//! - [`wakeup_kswapd`] / [`maybe_run_kswapd`] & [`direct_reclaim`]: Real `kswapd`
+//!   kthread wakeup hook plus synchronous direct reclaim fallback
 //! - [`MemoryCompactor`]: Two-pointer compaction scanner (upward movable-page
 //!   migration scanner + downward free-page scanner) to coalesce high-order blocks
 //!   for 2 MiB THP / `MAP_HUGETLB`
 //! - [`VmStatSnapshot`]: `/proc/vmstat` telemetry counters
 
-use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Zone free-page watermarks (`min < low < high`).
@@ -67,9 +72,10 @@ impl ZoneWatermarks {
 
 /// Page residency class inside [`ActiveInactiveLru`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum LruPageKind {
-    Anon,
-    File,
+    Anon = 0,
+    File = 1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,131 +85,556 @@ pub struct LruPage {
     pub referenced: bool,
 }
 
-/// Two-list Active/Inactive LRU with second-chance promotion and cold-tail eviction.
-pub struct ActiveInactiveLru {
-    inactive: VecDeque<LruPage>,
-    active: VecDeque<LruPage>,
-    max_entries: usize,
+const LRU_NONE: u32 = u32::MAX;
+const LIST_FREE: u8 = 0;
+const LIST_INACTIVE: u8 = 1;
+const LIST_ACTIVE: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct LruNode {
+    phys_addr: u64,
+    prev: u32,
+    next: u32,
+    hash_next: u32,
+    kind: LruPageKind,
+    list: u8,
+    referenced: bool,
 }
 
-impl ActiveInactiveLru {
-    pub fn new(max_entries: usize) -> Self {
+impl LruNode {
+    const fn empty() -> Self {
         Self {
-            inactive: VecDeque::new(),
-            active: VecDeque::new(),
-            max_entries: max_entries.max(8),
-        }
-    }
-
-    #[inline]
-    pub fn inactive_len(&self) -> usize {
-        self.inactive.len()
-    }
-
-    #[inline]
-    pub fn active_len(&self) -> usize {
-        self.active.len()
-    }
-
-    /// Insert a newly faulted page at the head (MRU) of the Inactive list.
-    pub fn add_new_page(&mut self, phys_addr: u64, kind: LruPageKind) {
-        if self.inactive.len() + self.active.len() >= self.max_entries {
-            let _ = self.evict_cold(1);
-        }
-        self.inactive.push_front(LruPage {
-            phys_addr,
-            kind,
+            phys_addr: 0,
+            prev: LRU_NONE,
+            next: LRU_NONE,
+            hash_next: LRU_NONE,
+            kind: LruPageKind::File,
+            list: LIST_FREE,
             referenced: false,
-        });
+        }
+    }
+}
+
+/// Shared O(1) intrusive 2-list Active/Inactive LRU metadata.
+///
+/// Operates over caller-provided `nodes` and power-of-two `buckets` slices so
+/// both dynamically sized [`ActiveInactiveLru`] instances and the zero-heap
+/// `.bss` [`GLOBAL_LRU`] share one verified implementation.
+struct LruCore {
+    initialized: bool,
+    free_head: u32,
+    inactive_head: u32,
+    inactive_tail: u32,
+    active_head: u32,
+    active_tail: u32,
+    active_anon: usize,
+    inactive_anon: usize,
+    active_file: usize,
+    inactive_file: usize,
+}
+
+impl LruCore {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            free_head: LRU_NONE,
+            inactive_head: LRU_NONE,
+            inactive_tail: LRU_NONE,
+            active_head: LRU_NONE,
+            active_tail: LRU_NONE,
+            active_anon: 0,
+            inactive_anon: 0,
+            active_file: 0,
+            inactive_file: 0,
+        }
     }
 
-    /// Record a hardware/software access on `phys_addr` (second-chance promotion):
-    /// - Inactive + unreferenced -> mark referenced
-    /// - Inactive + referenced -> promote to Active head
-    /// - Active -> mark referenced & move to Active head
-    pub fn mark_accessed(&mut self, phys_addr: u64) -> bool {
-        if let Some(pos) = self.inactive.iter().position(|p| p.phys_addr == phys_addr) {
-            if let Some(mut page) = self.inactive.remove(pos) {
-                if page.referenced {
-                    page.referenced = false;
-                    self.active.push_front(page);
-                } else {
-                    page.referenced = true;
-                    self.inactive.push_front(page);
-                }
-                return true;
-            }
+    #[inline]
+    fn ensure_init(&mut self, nodes: &mut [LruNode], buckets: &mut [u32]) {
+        if self.initialized {
+            return;
         }
-        if let Some(pos) = self.active.iter().position(|p| p.phys_addr == phys_addr) {
-            if let Some(mut page) = self.active.remove(pos) {
-                page.referenced = true;
-                self.active.push_front(page);
-                return true;
-            }
+        for b in buckets.iter_mut() {
+            *b = LRU_NONE;
         }
-        false
-    }
-
-    /// Age the Active list: move unreferenced cold tail pages from Active -> Inactive,
-    /// giving referenced pages one more rotation on Active.
-    pub fn shrink_active_list(&mut self, nr_to_scan: usize) -> usize {
-        let mut demoted = 0usize;
-        let scan = nr_to_scan.min(self.active.len());
-        for _ in 0..scan {
-            let Some(mut page) = self.active.pop_back() else {
-                break;
-            };
-            if page.referenced {
-                page.referenced = false;
-                self.active.push_front(page);
+        let len = nodes.len();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            *node = LruNode::empty();
+            node.next = if i + 1 < len {
+                (i + 1) as u32
             } else {
-                self.inactive.push_front(page);
+                LRU_NONE
+            };
+        }
+        self.free_head = if len > 0 { 0 } else { LRU_NONE };
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn inactive_len(&self) -> usize {
+        self.inactive_anon + self.inactive_file
+    }
+
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.active_anon + self.active_file
+    }
+
+    #[inline]
+    fn counts_by_kind(&self) -> (usize, usize, usize, usize) {
+        (
+            self.active_anon,
+            self.inactive_anon,
+            self.active_file,
+            self.inactive_file,
+        )
+    }
+
+    #[inline]
+    fn bucket_idx(phys_addr: u64, bucket_len: usize) -> usize {
+        let pfn = phys_addr >> 12;
+        let h = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 27)) as usize) & (bucket_len - 1)
+    }
+
+    #[inline]
+    fn inc_counter(&mut self, list: u8, kind: LruPageKind) {
+        match (list, kind) {
+            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon += 1,
+            (LIST_ACTIVE, LruPageKind::File) => self.active_file += 1,
+            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon += 1,
+            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file += 1,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dec_counter(&mut self, list: u8, kind: LruPageKind) {
+        match (list, kind) {
+            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon -= 1,
+            (LIST_ACTIVE, LruPageKind::File) => self.active_file -= 1,
+            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon -= 1,
+            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file -= 1,
+            _ => {}
+        }
+    }
+
+    fn hash_find(&self, nodes: &[LruNode], buckets: &[u32], phys_addr: u64) -> Option<u32> {
+        if !self.initialized || buckets.is_empty() {
+            return None;
+        }
+        let b = Self::bucket_idx(phys_addr, buckets.len());
+        let mut cur = buckets[b];
+        while cur != LRU_NONE {
+            let node = &nodes[cur as usize];
+            if node.phys_addr == phys_addr {
+                return Some(cur);
+            }
+            cur = node.hash_next;
+        }
+        None
+    }
+
+    fn hash_insert(&self, nodes: &mut [LruNode], buckets: &mut [u32], idx: u32, phys_addr: u64) {
+        let b = Self::bucket_idx(phys_addr, buckets.len());
+        nodes[idx as usize].hash_next = buckets[b];
+        buckets[b] = idx;
+    }
+
+    fn hash_remove(&self, nodes: &mut [LruNode], buckets: &mut [u32], idx: u32, phys_addr: u64) {
+        let b = Self::bucket_idx(phys_addr, buckets.len());
+        let mut prev = LRU_NONE;
+        let mut cur = buckets[b];
+        while cur != LRU_NONE {
+            let next = nodes[cur as usize].hash_next;
+            if cur == idx {
+                if prev == LRU_NONE {
+                    buckets[b] = next;
+                } else {
+                    nodes[prev as usize].hash_next = next;
+                }
+                nodes[cur as usize].hash_next = LRU_NONE;
+                return;
+            }
+            prev = cur;
+            cur = next;
+        }
+    }
+
+    fn list_unlink(&mut self, nodes: &mut [LruNode], idx: u32) {
+        let node = nodes[idx as usize];
+        let prev = node.prev;
+        let next = node.next;
+        let (head, tail) = match node.list {
+            LIST_INACTIVE => (&mut self.inactive_head, &mut self.inactive_tail),
+            LIST_ACTIVE => (&mut self.active_head, &mut self.active_tail),
+            _ => return,
+        };
+        if prev != LRU_NONE {
+            nodes[prev as usize].next = next;
+        } else {
+            *head = next;
+        }
+        if next != LRU_NONE {
+            nodes[next as usize].prev = prev;
+        } else {
+            *tail = prev;
+        }
+        nodes[idx as usize].prev = LRU_NONE;
+        nodes[idx as usize].next = LRU_NONE;
+        nodes[idx as usize].list = LIST_FREE;
+        self.dec_counter(node.list, node.kind);
+    }
+
+    fn list_push_front(&mut self, nodes: &mut [LruNode], idx: u32, target_list: u8) {
+        let kind = nodes[idx as usize].kind;
+        let (head, tail) = match target_list {
+            LIST_INACTIVE => (&mut self.inactive_head, &mut self.inactive_tail),
+            LIST_ACTIVE => (&mut self.active_head, &mut self.active_tail),
+            _ => return,
+        };
+        let old_head = *head;
+        nodes[idx as usize].prev = LRU_NONE;
+        nodes[idx as usize].next = old_head;
+        nodes[idx as usize].list = target_list;
+        if old_head != LRU_NONE {
+            nodes[old_head as usize].prev = idx;
+        } else {
+            *tail = idx;
+        }
+        *head = idx;
+        self.inc_counter(target_list, kind);
+    }
+
+    fn free_slot(&mut self, nodes: &mut [LruNode], buckets: &mut [u32], idx: u32) {
+        let phys = nodes[idx as usize].phys_addr;
+        self.list_unlink(nodes, idx);
+        self.hash_remove(nodes, buckets, idx, phys);
+        nodes[idx as usize] = LruNode::empty();
+        nodes[idx as usize].next = self.free_head;
+        self.free_head = idx;
+    }
+
+    fn add_new_page(
+        &mut self,
+        nodes: &mut [LruNode],
+        buckets: &mut [u32],
+        phys_addr: u64,
+        kind: LruPageKind,
+    ) {
+        self.ensure_init(nodes, buckets);
+        let phys_aligned = phys_addr & !0xfff;
+
+        // Idempotent on duplicate physical address: update kind and move to Inactive head.
+        if let Some(existing) = self.hash_find(nodes, buckets, phys_aligned) {
+            self.list_unlink(nodes, existing);
+            nodes[existing as usize].kind = kind;
+            nodes[existing as usize].referenced = false;
+            self.list_push_front(nodes, existing, LIST_INACTIVE);
+            return;
+        }
+
+        if self.free_head == LRU_NONE {
+            let _ = self.evict_cold(nodes, buckets, 1, None);
+            // If every single page was referenced and promoted on the first pass,
+            // force-evict the oldest tail so capacity strictly bounds residency.
+            if self.free_head == LRU_NONE {
+                let victim = if self.inactive_tail != LRU_NONE {
+                    self.inactive_tail
+                } else {
+                    self.active_tail
+                };
+                if victim != LRU_NONE {
+                    self.free_slot(nodes, buckets, victim);
+                }
+            }
+        }
+        let idx = self.free_head;
+        if idx == LRU_NONE {
+            return;
+        }
+        self.free_head = nodes[idx as usize].next;
+        nodes[idx as usize] = LruNode {
+            phys_addr: phys_aligned,
+            prev: LRU_NONE,
+            next: LRU_NONE,
+            hash_next: LRU_NONE,
+            kind,
+            list: LIST_FREE,
+            referenced: false,
+        };
+        self.hash_insert(nodes, buckets, idx, phys_aligned);
+        self.list_push_front(nodes, idx, LIST_INACTIVE);
+    }
+
+    fn mark_accessed(&mut self, nodes: &mut [LruNode], buckets: &[u32], phys_addr: u64) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        let Some(idx) = self.hash_find(nodes, buckets, phys_aligned) else {
+            return false;
+        };
+        let list = nodes[idx as usize].list;
+        let was_ref = nodes[idx as usize].referenced;
+        self.list_unlink(nodes, idx);
+        match list {
+            LIST_INACTIVE => {
+                if was_ref {
+                    nodes[idx as usize].referenced = false;
+                    self.list_push_front(nodes, idx, LIST_ACTIVE);
+                } else {
+                    nodes[idx as usize].referenced = true;
+                    self.list_push_front(nodes, idx, LIST_INACTIVE);
+                }
+                true
+            }
+            LIST_ACTIVE => {
+                nodes[idx as usize].referenced = true;
+                self.list_push_front(nodes, idx, LIST_ACTIVE);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn remove_page(&mut self, nodes: &mut [LruNode], buckets: &mut [u32], phys_addr: u64) -> bool {
+        let phys_aligned = phys_addr & !0xfff;
+        let Some(idx) = self.hash_find(nodes, buckets, phys_aligned) else {
+            return false;
+        };
+        self.free_slot(nodes, buckets, idx);
+        true
+    }
+
+    fn shrink_active_list(&mut self, nodes: &mut [LruNode], nr_to_scan: usize) -> usize {
+        let mut demoted = 0usize;
+        let scan = nr_to_scan.min(self.active_len());
+        for _ in 0..scan {
+            let idx = self.active_tail;
+            if idx == LRU_NONE {
+                break;
+            }
+            let was_ref = nodes[idx as usize].referenced;
+            self.list_unlink(nodes, idx);
+            if was_ref {
+                nodes[idx as usize].referenced = false;
+                self.list_push_front(nodes, idx, LIST_ACTIVE);
+            } else {
+                self.list_push_front(nodes, idx, LIST_INACTIVE);
                 demoted += 1;
             }
         }
         demoted
     }
 
-    /// Reclaim up to `nr_to_reclaim` cold pages from the tail of the Inactive list
-    /// (giving referenced inactive pages a second chance by promoting them to Active).
-    pub fn evict_cold(&mut self, nr_to_reclaim: usize) -> usize {
+    fn evict_cold(
+        &mut self,
+        nodes: &mut [LruNode],
+        buckets: &mut [u32],
+        nr_to_reclaim: usize,
+        mut out: Option<&mut [LruPage]>,
+    ) -> usize {
+        if nr_to_reclaim == 0 {
+            return 0;
+        }
+        let target = match out.as_ref() {
+            Some(buf) => nr_to_reclaim.min(buf.len()),
+            None => nr_to_reclaim,
+        };
         let mut evicted = 0usize;
-        let max_scan = self.inactive.len().saturating_mul(2).max(nr_to_reclaim);
+        let max_scan = self
+            .inactive_len()
+            .saturating_add(self.active_len())
+            .saturating_mul(2)
+            .max(target);
         let mut scanned = 0usize;
-        while evicted < nr_to_reclaim && scanned < max_scan {
-            let Some(mut page) = self.inactive.pop_back() else {
-                // Refill inactive list from active list if active has pages.
-                if self.active.is_empty() || self.shrink_active_list(nr_to_reclaim.max(4)) == 0 {
+        while evicted < target && scanned < max_scan {
+            let idx = self.inactive_tail;
+            if idx == LRU_NONE {
+                if self.active_len() == 0 || self.shrink_active_list(nodes, target.max(4)) == 0 {
                     break;
                 }
                 continue;
-            };
+            }
             scanned += 1;
+            let page = LruPage {
+                phys_addr: nodes[idx as usize].phys_addr,
+                kind: nodes[idx as usize].kind,
+                referenced: nodes[idx as usize].referenced,
+            };
             if page.referenced {
-                page.referenced = false;
-                self.active.push_front(page);
+                self.list_unlink(nodes, idx);
+                nodes[idx as usize].referenced = false;
+                self.list_push_front(nodes, idx, LIST_ACTIVE);
             } else {
+                self.free_slot(nodes, buckets, idx);
+                if let Some(buf) = out.as_deref_mut() {
+                    buf[evicted] = page;
+                }
                 evicted += 1;
             }
         }
         evicted
     }
+}
 
-    pub fn counts_by_kind(&self) -> (usize, usize, usize, usize) {
-        let active_anon = self
-            .active
-            .iter()
-            .filter(|p| p.kind == LruPageKind::Anon)
-            .count();
-        let active_file = self.active.len() - active_anon;
-        let inactive_anon = self
-            .inactive
-            .iter()
-            .filter(|p| p.kind == LruPageKind::Anon)
-            .count();
-        let inactive_file = self.inactive.len() - inactive_anon;
-        (active_anon, inactive_anon, active_file, inactive_file)
+/// O(1) Two-list Active/Inactive LRU with second-chance promotion, O(1) page
+/// removal, and cold-tail eviction.
+pub struct ActiveInactiveLru {
+    core: LruCore,
+    nodes: Vec<LruNode>,
+    buckets: Vec<u32>,
+}
+
+impl ActiveInactiveLru {
+    pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(8);
+        let bucket_count = cap.next_power_of_two();
+        let mut lru = Self {
+            core: LruCore::new(),
+            nodes: vec![LruNode::empty(); cap],
+            buckets: vec![LRU_NONE; bucket_count],
+        };
+        lru.core.ensure_init(&mut lru.nodes, &mut lru.buckets);
+        lru
     }
+
+    #[inline]
+    pub fn inactive_len(&self) -> usize {
+        self.core.inactive_len()
+    }
+
+    #[inline]
+    pub fn active_len(&self) -> usize {
+        self.core.active_len()
+    }
+
+    /// Insert a newly faulted/cached page at the head (MRU) of the Inactive list in O(1).
+    pub fn add_new_page(&mut self, phys_addr: u64, kind: LruPageKind) {
+        self.core
+            .add_new_page(&mut self.nodes, &mut self.buckets, phys_addr, kind);
+    }
+
+    /// Record a hardware/software access on `phys_addr` in O(1) (second-chance promotion):
+    /// - Inactive + unreferenced -> mark referenced & move to Inactive head
+    /// - Inactive + referenced -> promote to Active head
+    /// - Active -> mark referenced & move to Active head
+    pub fn mark_accessed(&mut self, phys_addr: u64) -> bool {
+        self.core
+            .mark_accessed(&mut self.nodes, &self.buckets, phys_addr)
+    }
+
+    /// Remove `phys_addr` from whichever list it occupies in O(1).
+    pub fn remove_page(&mut self, phys_addr: u64) -> bool {
+        self.core
+            .remove_page(&mut self.nodes, &mut self.buckets, phys_addr)
+    }
+
+    /// Age the Active list: move unreferenced cold tail pages from Active -> Inactive,
+    /// giving referenced pages one more rotation on Active.
+    pub fn shrink_active_list(&mut self, nr_to_scan: usize) -> usize {
+        self.core.shrink_active_list(&mut self.nodes, nr_to_scan)
+    }
+
+    /// Reclaim up to `nr_to_reclaim` cold pages from the tail of the Inactive list
+    /// (giving referenced inactive pages a second chance by promoting them to Active).
+    pub fn evict_cold(&mut self, nr_to_reclaim: usize) -> usize {
+        self.core
+            .evict_cold(&mut self.nodes, &mut self.buckets, nr_to_reclaim, None)
+    }
+
+    /// Reclaim up to `out.len()` cold pages from the Inactive tail and return the
+    /// evicted page descriptors in `out`.
+    pub fn evict_cold_collect(&mut self, out: &mut [LruPage]) -> usize {
+        self.core
+            .evict_cold(&mut self.nodes, &mut self.buckets, out.len(), Some(out))
+    }
+
+    /// O(1) residency breakdown `(active_anon, inactive_anon, active_file, inactive_file)`.
+    #[inline]
+    pub fn counts_by_kind(&self) -> (usize, usize, usize, usize) {
+        self.core.counts_by_kind()
+    }
+}
+
+/// Fixed-capacity `.bss` global LRU backing `/proc/vmstat` and `kswapd` aging
+/// with zero heap allocation.
+const GLOBAL_LRU_CAPACITY: usize = 2048;
+const GLOBAL_LRU_BUCKETS: usize = 2048;
+
+struct StaticGlobalLru {
+    core: LruCore,
+    nodes: [LruNode; GLOBAL_LRU_CAPACITY],
+    buckets: [u32; GLOBAL_LRU_BUCKETS],
+}
+
+impl StaticGlobalLru {
+    const fn new() -> Self {
+        Self {
+            core: LruCore::new(),
+            nodes: [LruNode::empty(); GLOBAL_LRU_CAPACITY],
+            buckets: [LRU_NONE; GLOBAL_LRU_BUCKETS],
+        }
+    }
+}
+
+static GLOBAL_LRU: Mutex<StaticGlobalLru> = Mutex::new(StaticGlobalLru::new());
+
+#[inline]
+fn with_global_lru<R>(f: impl FnOnce(&mut StaticGlobalLru) -> R) -> R {
+    #[cfg(feature = "host_harness")]
+    {
+        let mut guard = GLOBAL_LRU.lock();
+        f(&mut guard)
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut guard = GLOBAL_LRU.lock();
+            f(&mut guard)
+        })
+    }
+}
+
+#[inline]
+fn try_with_global_lru<R>(f: impl FnOnce(&mut StaticGlobalLru) -> R) -> Option<R> {
+    #[cfg(feature = "host_harness")]
+    {
+        let mut guard = GLOBAL_LRU.try_lock()?;
+        Some(f(&mut guard))
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut guard = GLOBAL_LRU.try_lock()?;
+            Some(f(&mut guard))
+        })
+    }
+}
+
+/// Track a newly cached/faulted physical frame in the global 2-list LRU
+/// (nonblocking leaf lock; skips cleanly on transient contention).
+pub fn lru_track_page(phys_addr: u64, kind: LruPageKind) {
+    let _ = try_with_global_lru(|g| {
+        g.core
+            .add_new_page(&mut g.nodes, &mut g.buckets, phys_addr, kind);
+    });
+}
+
+/// Record an access to `phys_addr` in the global 2-list LRU (second-chance promotion).
+pub fn lru_mark_accessed(phys_addr: u64) -> bool {
+    try_with_global_lru(|g| g.core.mark_accessed(&mut g.nodes, &g.buckets, phys_addr))
+        .unwrap_or(false)
+}
+
+/// Remove `phys_addr` from the global 2-list LRU when freed or evicted.
+/// Uses the IRQ-safe leaf lock so freed frames never leave stale entries.
+pub fn lru_untrack_page(phys_addr: u64) -> bool {
+    with_global_lru(|g| g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr))
+}
+
+/// Age up to `nr_to_scan` pages from the global Active list into Inactive
+/// (invoked by `kswapd` during background reclaim cycles).
+pub fn lru_age_active(nr_to_scan: usize) -> usize {
+    try_with_global_lru(|g| g.core.shrink_active_list(&mut g.nodes, nr_to_scan)).unwrap_or(0)
 }
 
 /// Page compaction state for a single frame in a contiguous zone bitmap.
@@ -324,8 +755,52 @@ static COMPACT_FAIL: AtomicU64 = AtomicU64::new(0);
 static COMPACT_MIGRATE_SCANNED: AtomicU64 = AtomicU64::new(0);
 static COMPACT_FREE_SCANNED: AtomicU64 = AtomicU64::new(0);
 static LAST_KSWAPD_MS: AtomicU64 = AtomicU64::new(0);
+static KSWAPD_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-static GLOBAL_LRU: Mutex<Option<ActiveInactiveLru>> = Mutex::new(None);
+/// Hook signature registered by `kernel_core::kswapd` to wake the background
+/// `kswapd0` kernel thread when free pages drop below the low watermark.
+pub type KswapdWakeupHook = fn();
+
+/// Register the active `kswapd0` kthread wakeup callback.
+pub fn register_kswapd_wakeup_hook(hook: KswapdWakeupHook) {
+    KSWAPD_WAKEUP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Clear the `kswapd0` wakeup callback (e.g., on `kswapd` shutdown).
+pub fn clear_kswapd_wakeup_hook() {
+    KSWAPD_WAKEUP_HOOK.store(0, Ordering::Release);
+}
+
+/// Return `true` when the background `kswapd0` kernel thread is active.
+#[inline]
+pub fn kswapd_is_active() -> bool {
+    KSWAPD_WAKEUP_HOOK.load(Ordering::Acquire) != 0
+}
+
+/// Wake the background `kswapd0` kernel thread if registered (lock-free,
+/// nonblocking, safe from allocator slow paths and process-context ticks).
+#[inline]
+pub fn wakeup_kswapd() -> bool {
+    let addr = KSWAPD_WAKEUP_HOOK.load(Ordering::Acquire);
+    if addr == 0 {
+        return false;
+    }
+    // SAFETY: `addr` was published by `register_kswapd_wakeup_hook` from a valid `fn()`.
+    let hook: KswapdWakeupHook = unsafe { core::mem::transmute(addr) };
+    hook();
+    true
+}
+
+/// Record scanned and reclaimed page counts performed by the `kswapd0` kthread.
+#[inline]
+pub fn record_kswapd_scan(scanned: u64, stolen: u64) {
+    if scanned > 0 {
+        PGSCAN_KSWAPD.fetch_add(scanned, Ordering::Relaxed);
+    }
+    if stolen > 0 {
+        PGSTEAL_KSWAPD.fetch_add(stolen, Ordering::Relaxed);
+    }
+}
 
 /// Snapshot of `/proc/vmstat` reclaim & compaction counters.
 #[derive(Debug, Clone, Copy, Default)]
@@ -346,10 +821,8 @@ pub struct VmStatSnapshot {
 
 /// Return a point-in-time snapshot of VM reclaim and compaction telemetry for `/proc/vmstat`.
 pub fn vmstat_snapshot() -> VmStatSnapshot {
-    let (aa, ia, af, inf) = GLOBAL_LRU
-        .try_lock()
-        .and_then(|g| g.as_ref().map(ActiveInactiveLru::counts_by_kind))
-        .unwrap_or((0, 0, 0, 0));
+    let (aa, ia, af, inf) =
+        try_with_global_lru(|g| g.core.counts_by_kind()).unwrap_or((0, 0, 0, 0));
     VmStatSnapshot {
         nr_active_anon: aa,
         nr_inactive_anon: ia,
@@ -366,11 +839,16 @@ pub fn vmstat_snapshot() -> VmStatSnapshot {
     }
 }
 
-/// Non-blocking `kswapd` background reclaim pass invoked periodically from
-/// process-context housekeeping (throttled to at most once every 250 ms).
+/// Non-blocking `kswapd` background reclaim trigger invoked periodically from
+/// process-context housekeeping. When the real `kswapd0` kthread is running,
+/// wakes it asynchronously; otherwise falls back to a throttled (250 ms)
+/// inline clean-page reclaim pass.
 pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> usize {
     let wm = ZoneWatermarks::from_total_pages(total_pages);
     if !wm.needs_kswapd(free_pages) {
+        return 0;
+    }
+    if wakeup_kswapd() {
         return 0;
     }
     let last = LAST_KSWAPD_MS.load(Ordering::Relaxed);
@@ -384,8 +862,12 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
         return 0;
     }
     let target = wm.kswapd_target(free_pages).clamp(1, 64);
+    let _ = lru_age_active(target);
     PGSCAN_KSWAPD.fetch_add(target as u64, Ordering::Relaxed);
-    let reclaimed = crate::page_cache::reclaim_pages(target);
+    let mut reclaimed = crate::page_cache::reclaim_pages(target);
+    if reclaimed < target {
+        reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());
+    }
     PGSTEAL_KSWAPD.fetch_add(reclaimed as u64, Ordering::Relaxed);
     reclaimed
 }
@@ -393,13 +875,17 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
 /// Synchronous direct reclaim under acute memory pressure (`free_pages < min`).
 pub fn direct_reclaim(target_pages: usize) -> usize {
     let target = target_pages.clamp(1, 128);
+    let _ = wakeup_kswapd();
+    let _ = lru_age_active(target);
     PGSCAN_DIRECT.fetch_add(target as u64, Ordering::Relaxed);
     let mut reclaimed = crate::page_cache::reclaim_pages(target);
     if reclaimed < target {
-        let _ = crate::memory::reclaim_slab_caches();
-        reclaimed = reclaimed.saturating_add(crate::page_cache::reclaim_pages(
-            target.saturating_sub(reclaimed),
-        ));
+        reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());
+        if reclaimed < target {
+            reclaimed = reclaimed.saturating_add(crate::page_cache::reclaim_pages(
+                target.saturating_sub(reclaimed),
+            ));
+        }
     }
     PGSTEAL_DIRECT.fetch_add(reclaimed as u64, Ordering::Relaxed);
     reclaimed
@@ -416,6 +902,7 @@ mod tests {
         lru.add_new_page(0x2000, LruPageKind::Anon);
         assert_eq!(lru.inactive_len(), 2);
         assert_eq!(lru.active_len(), 0);
+        assert_eq!(lru.counts_by_kind(), (0, 1, 0, 1));
 
         // First access marks referenced; second access promotes to Active!
         assert!(lru.mark_accessed(0x1000));
@@ -423,18 +910,62 @@ mod tests {
         assert!(lru.mark_accessed(0x1000));
         assert_eq!(lru.active_len(), 1);
         assert_eq!(lru.inactive_len(), 1);
+        assert_eq!(lru.counts_by_kind(), (0, 1, 1, 0));
 
         // Cold eviction reclaims unreferenced 0x2000 first while sparing active 0x1000.
-        assert_eq!(lru.evict_cold(1), 1);
+        let mut evicted = [LruPage {
+            phys_addr: 0,
+            kind: LruPageKind::File,
+            referenced: false,
+        }; 2];
+        assert_eq!(lru.evict_cold_collect(&mut evicted[..1]), 1);
+        assert_eq!(evicted[0].phys_addr, 0x2000);
+        assert_eq!(evicted[0].kind, LruPageKind::Anon);
         assert_eq!(lru.inactive_len(), 0);
         assert_eq!(lru.active_len(), 1);
+        assert_eq!(lru.counts_by_kind(), (0, 0, 1, 0));
 
         // Aging demotes 0x1000 back to Inactive, after which it can be evicted.
         assert_eq!(lru.shrink_active_list(4), 1);
         assert_eq!(lru.active_len(), 0);
         assert_eq!(lru.inactive_len(), 1);
+        assert_eq!(lru.counts_by_kind(), (0, 0, 0, 1));
         assert_eq!(lru.evict_cold(1), 1);
         assert_eq!(lru.inactive_len(), 0);
+        assert_eq!(lru.counts_by_kind(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn active_inactive_lru_o1_remove_dedup_and_capacity_bound() {
+        let mut lru = ActiveInactiveLru::new(8);
+        for i in 0..8u64 {
+            let kind = if i % 2 == 0 {
+                LruPageKind::File
+            } else {
+                LruPageKind::Anon
+            };
+            lru.add_new_page((i + 1) * 0x1000, kind);
+        }
+        assert_eq!(lru.inactive_len(), 8);
+        assert_eq!(lru.counts_by_kind(), (0, 4, 0, 4));
+
+        // Duplicate insert updates in place without exceeding capacity or duplicating counts.
+        lru.add_new_page(0x3000, LruPageKind::Anon);
+        assert_eq!(lru.inactive_len(), 8);
+        assert_eq!(lru.counts_by_kind(), (0, 5, 0, 3));
+
+        // O(1) remove head, middle, and tail cleanly.
+        assert!(lru.remove_page(0x3000));
+        assert!(lru.remove_page(0x1000));
+        assert!(lru.remove_page(0x8000));
+        assert!(!lru.remove_page(0x3000));
+        assert_eq!(lru.inactive_len(), 5);
+
+        // Inserting beyond capacity evicts coldest entries and stays strictly bounded at 8.
+        for i in 20..32u64 {
+            lru.add_new_page(i * 0x1000, LruPageKind::File);
+        }
+        assert_eq!(lru.inactive_len() + lru.active_len(), 8);
     }
 
     #[test]
