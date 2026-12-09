@@ -1306,6 +1306,7 @@ fn ensure_respawn_manager_started() -> Result<(), WorkqueueError> {
                 impl Drop for ManagerStartGate<'_> {
                     fn drop(&mut self) {
                         self.0.store(false, Ordering::Release);
+                        respawn_wait_q().wake_all();
                     }
                 }
                 let _gate = ManagerStartGate(&RESPAWN_MANAGER_STARTING);
@@ -1319,7 +1320,14 @@ fn ensure_respawn_manager_started() -> Result<(), WorkqueueError> {
                 drop(handle);
                 return Ok(());
             }
-            crate::force_reschedule();
+            let wait_q = respawn_wait_q();
+            let epoch = wait_q.wake_epoch();
+            if RESPAWN_MANAGER_STARTED.load(Ordering::Acquire)
+                || !RESPAWN_MANAGER_STARTING.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            wait_queue_uninterruptible_step(wait_q, epoch, 5_000_000);
         }
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
@@ -1597,16 +1605,23 @@ impl WorkqueueCore {
             {
                 break;
             }
-            crate::force_reschedule();
+            let epoch = self.wait_q.wake_epoch();
+            if self.workers_started.load(Ordering::Acquire)
+                || !self.starting_workers.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
         }
 
-        struct StartGate<'a>(&'a AtomicBool);
+        struct StartGate<'a>(&'a WorkqueueCore);
         impl Drop for StartGate<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                self.0.starting_workers.store(false, Ordering::Release);
+                self.0.notify_waiters();
             }
         }
-        let _gate = StartGate(&self.starting_workers);
+        let _gate = StartGate(self);
 
         if self.workers_started.load(Ordering::Acquire) {
             return Ok(self.inner.lock().live_workers);
@@ -2261,7 +2276,11 @@ impl WorkqueueCore {
         self.notify_waiters();
 
         while self.starting_workers.load(Ordering::Acquire) {
-            crate::force_reschedule();
+            let epoch = self.wait_q.wake_epoch();
+            if !self.starting_workers.load(Ordering::Acquire) {
+                break;
+            }
+            wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
         }
 
         // Submissions are closed and `delayed` is already cleared, so an unbounded
