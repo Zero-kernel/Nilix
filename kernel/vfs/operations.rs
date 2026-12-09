@@ -4700,7 +4700,7 @@ impl Vfs {
         };
         let prepared = PreparedFileHandle::try_new()?;
         let (mount, inode, writer_guard) = {
-            let topology = topology::write();
+            let topology = topology::write_targeted();
             let view = table.view.read();
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
@@ -4739,12 +4739,14 @@ impl Vfs {
                 eff_perm &= !0o6000;
             }
             let mutation = topology.setup(euid, egid);
+            crate::cache::invalidate_for_create(&parent.mount.fs, parent.inode.ino(), leaf);
             let inode = parent.mount.fs.create(
                 &parent.inode,
                 leaf,
                 FileMode::regular(eff_perm),
                 &mutation,
             )?;
+            crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
             parent.mount.clear_expire_mark();
             (parent.mount, inode, writer_guard)
         };
@@ -4774,7 +4776,7 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -4799,12 +4801,14 @@ impl Vfs {
         }
         let eff_perm = ((mode as u16) & 0o7777) & !umask;
         let mutation = topology.setup(euid, egid);
-        let _ = parent.mount.fs.create(
+        crate::cache::invalidate_for_create(&parent.mount.fs, parent.inode.ino(), leaf);
+        let created = parent.mount.fs.create(
             &parent.inode,
             leaf,
             FileMode::directory(eff_perm),
             &mutation,
         )?;
+        crate::cache::on_inode_created(&parent.mount.fs, created.ino(), created.is_dir());
         parent.mount.clear_expire_mark();
         Ok(Some(()))
     }
@@ -5176,7 +5180,7 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -5212,6 +5216,13 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let victim_ino = victim.ino();
+        crate::cache::invalidate_for_unlink(
+            &parent.mount.fs,
+            parent.inode.ino(),
+            leaf,
+            victim_ino,
+            victim_is_dir,
+        );
         drop(victim);
         let mutation = topology.setup(euid, egid);
         parent
@@ -5249,7 +5260,7 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -5337,6 +5348,7 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let mutation = topology.setup(euid, egid);
+        crate::cache::invalidate_for_create(&new_parent.mount.fs, new_parent.inode.ino(), new_name);
         new_parent
             .mount
             .fs
@@ -5364,7 +5376,7 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -5473,6 +5485,16 @@ impl Vfs {
             None
         };
         let mutation = topology.setup(euid, egid);
+        crate::cache::invalidate_for_rename(
+            &old_parent.mount.fs,
+            old_parent.inode.ino(),
+            old_name,
+            new_parent.inode.ino(),
+            new_name,
+            dest.as_ref()
+                .filter(|d| d.ino() != source.ino())
+                .map(|d| (d.ino(), d.is_dir())),
+        );
         old_parent.mount.fs.rename(
             &old_parent.inode,
             old_name,

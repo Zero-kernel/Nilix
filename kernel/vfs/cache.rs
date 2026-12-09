@@ -452,29 +452,29 @@ impl DcacheShard {
                     self.pop_free().expect("just released dcache victim")
                 } else if let Some(free) = self.pop_free() {
                     free
-                } else {
-                    let victim = if self.neg_lru_tail != NONE {
-                        self.neg_lru_tail
-                    } else {
-                        self.pos_lru_tail
-                    };
+                } else if self.neg_lru_tail != NONE {
+                    let victim = self.neg_lru_tail;
                     self.release_slot(victim);
                     evicted = true;
                     self.pop_free().expect("just released dcache victim")
+                } else {
+                    // Shard is completely occupied by positive dentries: skip
+                    // caching this negative entry rather than evicting the
+                    // active positive working set.
+                    return false;
                 }
             }
             DentryState::Positive => {
                 if let Some(free) = self.pop_free() {
                     free
                 } else {
-                    let victim = if self.neg_lru_tail != NONE
-                        && usize::from(self.neg_count) > DCACHE_MAX_NEGATIVE_PER_SHARD / 2
-                    {
+                    // Always reclaim an idle negative entry before evicting any
+                    // positive entry so a full positive working set stays
+                    // resident across repeated passes.
+                    let victim = if self.neg_lru_tail != NONE {
                         self.neg_lru_tail
-                    } else if self.pos_lru_tail != NONE {
-                        self.pos_lru_tail
                     } else {
-                        self.neg_lru_tail
+                        self.pos_lru_tail
                     };
                     self.release_slot(victim);
                     evicted = true;
@@ -2033,5 +2033,87 @@ mod tests {
 
         invalidate_fs(upper_fs.fs_id());
         invalidate_fs(lower_fs.fs_id());
+    }
+
+    #[test]
+    fn dcache_full_positive_working_set_is_preserved_against_negative_probes() {
+        let mut shard = DcacheShard::new();
+        let fs_id = 0x2002;
+        let parent_ino = 7;
+
+        // Fill all 64 slots of the shard with positive entries.
+        for i in 0..DCACHE_ENTRIES_PER_SHARD as u64 {
+            let name = format!("hot_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            shard.put(
+                fs_id,
+                parent_ino,
+                name.as_bytes(),
+                h,
+                b,
+                DcacheValue::Positive(1000 + i),
+            );
+        }
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD);
+        assert_eq!(shard.neg_count, 0);
+
+        // Probing missing names into a 100%-positive shard must NOT evict any positive entry!
+        for i in 0..16u64 {
+            let name = format!("miss_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            assert!(!shard.put(
+                fs_id,
+                parent_ino,
+                name.as_bytes(),
+                h,
+                b,
+                DcacheValue::Negative,
+            ));
+        }
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD);
+        assert_eq!(shard.neg_count, 0);
+        for i in 0..DCACHE_ENTRIES_PER_SHARD as u64 {
+            let name = format!("hot_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            assert_eq!(
+                shard.lookup(fs_id, parent_ino, name.as_bytes(), h, b),
+                Some(DcacheValue::Positive(1000 + i))
+            );
+        }
+
+        // Remove 1 positive, insert 1 negative, then re-insert the 64th positive:
+        // positive pressure must reclaim the single idle negative entry!
+        let h0 = hash_dentry_key(fs_id, parent_ino, b"hot_0");
+        let (_, b0) = dcache_shard_and_bucket(h0);
+        assert!(shard.remove_one(fs_id, parent_ino, b"hot_0", h0, b0));
+        let hm = hash_dentry_key(fs_id, parent_ino, b"idle_neg");
+        let (_, bm) = dcache_shard_and_bucket(hm);
+        shard.put(
+            fs_id,
+            parent_ino,
+            b"idle_neg",
+            hm,
+            bm,
+            DcacheValue::Negative,
+        );
+        assert_eq!(shard.neg_count, 1);
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD - 1);
+
+        assert!(shard.put(
+            fs_id,
+            parent_ino,
+            b"hot_0",
+            h0,
+            b0,
+            DcacheValue::Positive(1000),
+        ));
+        assert_eq!(shard.neg_count, 0);
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD);
+        assert!(shard
+            .lookup(fs_id, parent_ino, b"idle_neg", hm, bm)
+            .is_none());
     }
 }
