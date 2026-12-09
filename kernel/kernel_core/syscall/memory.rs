@@ -2524,13 +2524,10 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // brk_in_progress. This closes the TOCTOU window where a CLONE_VM sibling's
         // sys_mmap could race between the old two-lock sequence.
         if new_top_val > old_top_val {
-            // Check for overlap with existing mmap regions
-            for (&region_base, &region_len_with_flags) in mm.mmap_regions.iter() {
-                let region_end = region_base.saturating_add(mmap_region_len(region_len_with_flags));
-                if old_top_val < region_end && new_top_val > region_base {
-                    // Overlap detected - return current brk unchanged (Linux semantics)
-                    return Ok(old_brk_val);
-                }
+            // Check for overlap with existing mmap regions (O(log N) VMA tree probe).
+            if mm.has_vma_overlap(old_top_val, new_top_val) {
+                // Overlap detected - return current brk unchanged (Linux semantics)
+                return Ok(old_brk_val);
             }
             // The heap starts in the ELF window
             // (4-6 MiB) and the identity map's supervisor 2 MiB leaves begin
@@ -4483,11 +4480,15 @@ pub(super) fn mmap_range_errno(arm: MmapArm, error: MmapRangeError) -> Option<Sy
     })
 }
 
-/// The automatic arm's candidate: the bump pointer, page aligned, at least
-/// `MMAP_MIN_ADDR`, moved past the reserved stack window.
-pub(super) fn auto_mmap_base(
+/// Select an automatic placement candidate aligned to `align` (power of two
+/// `>= PAGE_SIZE`), starting from `mm.next_mmap_addr`, skipping occupied VMAs
+/// and reserved kernel/user windows in O(log N) and wrapping around to reclaim
+/// freed `munmap` holes before falling back to the raw bump candidate so
+/// `check_mmap_range` preserves exact Linux/boot-oracle errnos.
+pub(super) fn auto_mmap_base_aligned(
     mm: &crate::process::MmState,
     length: usize,
+    align: usize,
 ) -> Result<usize, SyscallError> {
     let candidate = mm
         .next_mmap_addr
@@ -4495,17 +4496,58 @@ pub(super) fn auto_mmap_base(
         .ok_or(SyscallError::EINVAL)?
         & !0xfff;
     let candidate = candidate.max(crate::usercopy::MMAP_MIN_ADDR);
-    // (SLICE 1): auto-placement must SKIP the reserved stack window,
-    // not fail INSIDE it. A single large PROT_NONE reservation (no RAM, no cgroup
-    // charge) can advance next_mmap_addr up to the window base in ONE VMA (Codex
-    // impl-diff: reachable, not the theoretical 128-TiB case), so without this a
-    // later small auto-mmap would get a FALSE ENOMEM while the tail gap
-    // [USER_STACK_TOP, USER_SPACE_TOP) is still free. Jump past the window; an
-    // over-large request is still rejected by the USER_SPACE_TOP check.
     let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
-    Ok(resolve_auto_mmap_base(
-        candidate, length, win_start, win_end,
-    ))
+    let brk_end = page_align_up(mm.brk);
+    let brk_ex = if mm.brk_start != 0 && brk_end > mm.brk_start {
+        (mm.brk_start, brk_end)
+    } else {
+        (0, 0)
+    };
+    let vvar_ex = if mm.vvar_va != 0 {
+        (mm.vvar_va, mm.vvar_va.saturating_add(0x1000))
+    } else {
+        (0, 0)
+    };
+    let vdso_ex = if mm.vdso_va != 0 {
+        (mm.vdso_va, mm.vdso_va.saturating_add(0x1000))
+    } else {
+        (0, 0)
+    };
+    let exclusions = [
+        (win_start, win_end),
+        (mm.brk_grow_resv_lo, mm.brk_grow_resv_hi),
+        brk_ex,
+        vvar_ex,
+        vdso_ex,
+    ];
+    let min_addr = crate::process::DEFAULT_MMAP_BASE
+        .min(candidate)
+        .max(crate::usercopy::MMAP_MIN_ADDR);
+    if let Some(found) = mm.find_free_vma_gap(
+        candidate,
+        length,
+        align,
+        min_addr,
+        USER_SPACE_TOP,
+        &exclusions,
+    ) {
+        return Ok(found);
+    }
+    let fallback = resolve_auto_mmap_base(candidate, length, win_start, win_end);
+    if align > 0x1000 {
+        let mask = align - 1;
+        Ok(fallback.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask)
+    } else {
+        Ok(fallback)
+    }
+}
+
+/// The automatic arm's 4 KiB-aligned placement candidate.
+pub(super) fn auto_mmap_base(
+    mm: &crate::process::MmState,
+    length: usize,
+) -> Result<usize, SyscallError> {
+    auto_mmap_base_aligned(mm, length, 0x1000)
 }
 
 /// Whether `[base, base + len)` can take a new mapping; its end.
@@ -4540,31 +4582,13 @@ pub(super) fn check_mmap_range(
     }
 
     // Existing mappings (non-overlapping half-open intervals sorted by base):
-    // O(log N) predecessor + successor probes in the BTreeMap replace an O(N)
+    // O(log N) predecessor + successor probes in the VMA tree replace an O(N)
     // full-map scan on every `mmap()`.
-    if let Some((&region_base, &region_len_with_flags)) = mm.mmap_regions.range(..=base).next_back()
+    if mm
+        .has_vma_overlap_checked(base, end)
+        .map_err(|()| MmapRangeError::Corrupt)?
     {
-        let region_end = region_base
-            .checked_add(mmap_region_len(region_len_with_flags))
-            .ok_or(MmapRangeError::Corrupt)?;
-        if base < region_end && end > region_base {
-            return Err(MmapRangeError::Occupied);
-        }
-    }
-    if let Some((&region_base, &region_len_with_flags)) = mm
-        .mmap_regions
-        .range((
-            core::ops::Bound::Excluded(base),
-            core::ops::Bound::Excluded(end),
-        ))
-        .next()
-    {
-        let region_end = region_base
-            .checked_add(mmap_region_len(region_len_with_flags))
-            .ok_or(MmapRangeError::Corrupt)?;
-        if base < region_end && end > region_base {
-            return Err(MmapRangeError::Occupied);
-        }
+        return Err(MmapRangeError::Occupied);
     }
 
     // A sibling sys_brk grow on this shared MmState (CLONE_VM /
@@ -5601,16 +5625,12 @@ pub(super) fn sys_mmap(
 
         // Place the mapping.
         let pick_auto = |mm: &crate::process::MmState| -> Result<usize, SyscallError> {
-            let raw = auto_mmap_base(mm, length_aligned)?;
-            if shape.hugetlb {
-                let mask = mm::HUGE_PAGE_2M_SIZE - 1;
-                let aligned = raw.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask;
-                let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
-                let resolved = resolve_auto_mmap_base(aligned, length_aligned, win_start, win_end);
-                Ok(resolved.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask)
+            let align = if shape.hugetlb {
+                mm::HUGE_PAGE_2M_SIZE
             } else {
-                Ok(raw)
-            }
+                0x1000
+            };
+            auto_mmap_base_aligned(mm, length_aligned, align)
         };
         let first = match arm {
             MmapArm::Auto => pick_auto(&mm)?,
@@ -7398,45 +7418,42 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             return Err(SyscallError::EPERM);
         }
 
-        // First validate every overlapping shared VMA
+        // First validate every overlapping shared VMA (O(log N + K))
         // and the MAX_MAP_COUNT ceiling BEFORE mutating any SharedFilePages
         // writability state; then upgrade shared file VMAs with rollback if a
         // later VMA is write-sealed (EPERM).
         let mdwe_flags = mm.mdwe_flags;
-        for (&base, &entry) in mm.mmap_regions.iter() {
-            let region_len = mmap_region_len(entry);
-            let region_end = base.saturating_add(region_len);
-            if base < end && region_end > addr {
-                check_mprotect_wx_policy(
-                    strict_wx,
-                    mdwe_flags,
-                    prot,
-                    entry.prot_exec(),
-                    !entry.is_shared() && !entry.is_file(),
-                )?;
-                if entry.is_file() && (prot & PROT_EXEC) != 0 {
+        mm.for_each_overlapping_vma(addr, end, |base, entry| {
+            check_mprotect_wx_policy(
+                strict_wx,
+                mdwe_flags,
+                prot,
+                entry.prot_exec(),
+                !entry.is_shared() && !entry.is_file(),
+            )?;
+            if entry.is_file() && (prot & PROT_EXEC) != 0 {
+                let Some(fr) = mm.file_regions.get(&base) else {
+                    return Err(SyscallError::EACCES);
+                };
+                if !fr.backing.allows_exec() {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            if entry.is_shared() {
+                if !entry.is_file() || is_target_prot_none {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if (prot & PROT_WRITE) != 0 {
                     let Some(fr) = mm.file_regions.get(&base) else {
                         return Err(SyscallError::EACCES);
                     };
-                    if !fr.backing.allows_exec() {
+                    if !fr.backing.is_writable() {
                         return Err(SyscallError::EACCES);
                     }
                 }
-                if entry.is_shared() {
-                    if !entry.is_file() || is_target_prot_none {
-                        return Err(SyscallError::EOPNOTSUPP);
-                    }
-                    if (prot & PROT_WRITE) != 0 {
-                        let Some(fr) = mm.file_regions.get(&base) else {
-                            return Err(SyscallError::EACCES);
-                        };
-                        if !fr.backing.is_writable() {
-                            return Err(SyscallError::EACCES);
-                        }
-                    }
-                }
             }
-        }
+            Ok(())
+        })?;
 
         // Split regions that partially overlap [addr, end) at the
         // boundary points. This ensures the classification loop below only sees
@@ -7450,10 +7467,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
 
         if (prot & PROT_WRITE) != 0 {
             let mut upgraded_bases: vec::Vec<usize> = vec::Vec::new();
-            for (&base, &entry) in mm.mmap_regions.iter() {
-                let region_len = mmap_region_len(entry);
-                let region_end = base.saturating_add(region_len);
-                if entry.is_shared() && entry.is_file() && base < end && region_end > addr {
+            mm.for_each_overlapping_vma(addr, end, |base, entry| {
+                if entry.is_shared() && entry.is_file() {
                     if let Some(ref sp) = mm
                         .file_regions
                         .get(&base)
@@ -7463,7 +7478,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             Ok(true) => {
                                 if upgraded_bases.try_reserve(1).is_err() {
                                     sp.rollback_writable();
-                                    for b in upgraded_bases {
+                                    for b in upgraded_bases.drain(..) {
                                         if let Some(ref prev) = mm
                                             .file_regions
                                             .get(&b)
@@ -7478,7 +7493,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             }
                             Ok(false) => {}
                             Err(err) => {
-                                for b in upgraded_bases {
+                                for b in upgraded_bases.drain(..) {
                                     if let Some(ref prev) = mm
                                         .file_regions
                                         .get(&b)
@@ -7492,7 +7507,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
 
         // Classification metadata is fallible, so reserve it before
@@ -9031,13 +9047,11 @@ pub(super) fn sys_mremap(
                 {
                     return Ok(false);
                 }
-                for (&region_base, &region_entry) in mm.mmap_regions.iter() {
-                    let region_end = region_base
-                        .checked_add(mmap_region_len(region_entry))
-                        .ok_or(SyscallError::EFAULT)?;
-                    if base < region_end && end > region_base {
-                        return Ok(false);
-                    }
+                if mm
+                    .has_vma_overlap_checked(base, end)
+                    .map_err(|()| SyscallError::EFAULT)?
+                {
+                    return Ok(false);
                 }
                 // + LEAD-MMAP-OWN-1: nor may it reach a
                 // translation no VMA records: the identity map, the ELF image
@@ -9097,20 +9111,8 @@ pub(super) fn sys_mremap(
                         return Err(SyscallError::ENOMEM);
                     }
                     MremapPlacement::Relocate => {
-                        // Auto-place exactly like sys_mmap's hint-less arm.
-                        let candidate = mm
-                            .next_mmap_addr
-                            .checked_add(0xfff)
-                            .ok_or(SyscallError::EINVAL)?
-                            & !0xfff;
-                        let candidate = if candidate < crate::usercopy::MMAP_MIN_ADDR {
-                            crate::usercopy::MMAP_MIN_ADDR
-                        } else {
-                            candidate
-                        };
-                        let (win_start, win_end) =
-                            crate::elf_loader::user_mapping_reserved_window();
-                        let base = resolve_auto_mmap_base(candidate, new_len, win_start, win_end);
+                        // Auto-place via O(log N) VMA gap search like sys_mmap's hint-less arm.
+                        let base = auto_mmap_base(&mm, new_len)?;
                         let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
                         if !range_is_free(&mm, base, end)? {
                             return Err(SyscallError::ENOMEM);

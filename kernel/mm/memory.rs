@@ -1998,6 +1998,18 @@ pub fn slab_stats() -> crate::slab::SlabStats {
     crate::slab::stats()
 }
 
+/// Observability snapshot of SLUB per-CPU active-slab hit counters.
+#[inline]
+pub fn slab_per_cpu_stats() -> crate::slab::SlabPerCpuStats {
+    crate::slab::per_cpu_stats()
+}
+
+/// Drain per-CPU active slab slots back to their global size-class bins.
+#[inline]
+pub fn drain_slab_per_cpu_caches() -> usize {
+    crate::slab::drain_per_cpu_caches()
+}
+
 /// Flush cached empty slab pages back to the buddy allocator.
 #[inline]
 pub fn reclaim_slab_caches() -> usize {
