@@ -4917,6 +4917,34 @@ pub(super) fn extract_perf_event_for_mmap(
     Some((Arc::clone(&perf.owner), proc.cgroup_id))
 }
 
+/// Arm hardware PMU overflow sampling on a `PERF_TYPE_HARDWARE` event if a
+/// positive sample period is configured and no CPU counter is armed yet.
+fn arm_hw_pmu_if_needed(state: &Arc<PerfEventState>) {
+    if state.ev_type != PERF_TYPE_HARDWARE {
+        return;
+    }
+    let period = state.sample_period.load(Ordering::Acquire);
+    if period > 0
+        && state
+            .hw_pmu_cpu
+            .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
+            (cb.arm)(
+                state.config,
+                period,
+                state.exclude_user,
+                state.exclude_kernel,
+            )
+        });
+        match armed_cpu {
+            Some(cpu) => state.hw_pmu_cpu.store(cpu as i32, Ordering::Release),
+            None => state.hw_pmu_cpu.store(-1, Ordering::Release),
+        }
+    }
+}
+
 /// Initialize (or re-attach to) a `perf_event` shared mmap ring strictly outside `Process` lock.
 pub(super) fn init_perf_event_mmap_backing(
     owner: &Arc<PerfEventFdOwner>,
@@ -4947,28 +4975,7 @@ pub(super) fn init_perf_event_mmap_backing(
         return Err(SyscallError::EINVAL);
     }
     register_active_perf_sampler(state)?;
-    if state.ev_type == PERF_TYPE_HARDWARE {
-        let period = state.sample_period.load(Ordering::Acquire);
-        if period > 0
-            && state
-                .hw_pmu_cpu
-                .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let armed_cpu = PMU_HW_CALLBACKS.get().and_then(|cb| {
-                (cb.arm)(
-                    state.config,
-                    period,
-                    state.exclude_user,
-                    state.exclude_kernel,
-                )
-            });
-            match armed_cpu {
-                Some(cpu) => state.hw_pmu_cpu.store(cpu as i32, Ordering::Release),
-                None => state.hw_pmu_cpu.store(-1, Ordering::Release),
-            }
-        }
-    }
+    arm_hw_pmu_if_needed(state);
     Ok(Arc::clone(&backing.pages))
 }
 
@@ -5553,12 +5560,12 @@ pub(super) fn sys_perf_event_open(
     // Wrap in `PerfEventFdOwner` immediately so any subsequent error (group add,
     // sampler registration, FD table install) disarms `armed_probe_slot_id`,
     // releases the tracepoint subscriber, and unregisters cleanly.
+    // Note (P1-3): If `Arc::try_new` itself fails with OOM, `PerfEventFdOwner::drop`
+    // has ALREADY run inside `Arc::try_new` and released both `probe_slot_id` and
+    // `Tracepoint::perf_subscribers`, so we must NOT call `rollback_open` again.
     let owner = match Arc::try_new(PerfEventFdOwner { state }) {
         Ok(o) => o,
-        Err(_) => {
-            rollback_open(armed_probe_slot_id);
-            return Err(SyscallError::ENOMEM);
-        }
+        Err(_) => return Err(SyscallError::ENOMEM),
     };
     if let Some(ref leader) = group_leader {
         leader.add_group_member(&owner.state)?;
@@ -5684,13 +5691,26 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                         if !compatible {
                             Err(SyscallError::EINVAL)
                         } else {
-                            let mut guard = st.attached_bpf.lock();
-                            if guard.is_some() {
-                                Err(SyscallError::EEXIST)
-                            } else {
+                            {
+                                let mut guard = st.attached_bpf.lock();
+                                if guard.is_some() {
+                                    return Some(Err(SyscallError::EEXIST));
+                                }
                                 *guard = Some(prog);
-                                Ok(0)
                             }
+                            // P1-5: Activate software/hardware perf sampling even when
+                            // the caller attached `BPF_PROG_TYPE_PERF_EVENT` without `mmap`.
+                            if matches!(
+                                st.ev_type,
+                                PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
+                            ) {
+                                if let Err(e) = register_active_perf_sampler(&st) {
+                                    *st.attached_bpf.lock() = None;
+                                    return Some(Err(e));
+                                }
+                                arm_hw_pmu_if_needed(&st);
+                            }
+                            Ok(0)
                         }
                     }
                     Err(e) => Err(e),
@@ -7696,6 +7716,12 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         {
             return SyscallError::EINVAL as i64;
         }
+        if self.is_array_like() {
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            if idx >= self.max_entries {
+                return SyscallError::E2BIG as i64;
+            }
+        }
         let Some(mut entries) = self.entries.try_lock() else {
             return SyscallError::EAGAIN as i64;
         };
@@ -8579,6 +8605,33 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             let can_read = (map_flags & BPF_F_WRONLY) == 0;
             let can_write = (map_flags & BPF_F_RDONLY) == 0;
+            let mut entries: mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if matches!(map_type, BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY) {
+                // P1-2: Pre-allocate zeroed slots for all `0..max_entries` at
+                // `BPF_MAP_CREATE` time (Linux `array_map_alloc` semantics) so
+                // `#BP`/IRQ tracing eBPF `update_copy_cpu_irq` updates in place
+                // with zero heap allocation and never drops writes with `-EAGAIN`.
+                let val_storage_len = if map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+                    bpf_percpu_stride(value_size).saturating_mul(num_cpus.max(1) as usize)
+                } else {
+                    value_size as usize
+                };
+                entries
+                    .try_reserve(max_entries as usize)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for idx in 0..max_entries {
+                    let k = mm::AdmittedVec::try_copy_from_slice(
+                        mm::HeapClass::CoreProcess,
+                        &idx.to_ne_bytes(),
+                    )
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                    let v =
+                        mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, val_storage_len)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    entries.try_push((k, v)).map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
             let mut prog_slots: mm::AdmittedVec<Option<Arc<BpfProgState>>> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             if map_type == BPF_MAP_TYPE_PROG_ARRAY {
@@ -8612,7 +8665,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 num_cpus,
                 uref: AtomicUsize::new(0),
                 owner_prog_type: AtomicU32::new(0),
-                entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                entries: spin::Mutex::new(entries),
                 prog_slots: spin::Mutex::new(prog_slots),
                 ringbuf: ringbuf_once,
                 ringbuf_bytes: AtomicU64::new(0),

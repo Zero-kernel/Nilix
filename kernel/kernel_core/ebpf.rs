@@ -2781,8 +2781,9 @@ impl<'a> BpfExecEnv<'a> {
     /// their backing maps, and defense-in-depth discard any leaked ringbuf slots.
     pub fn flush_lookup_writebacks(&mut self) {
         if !self.irq_scratch.is_null() {
-            let scratch = unsafe { &mut *self.irq_scratch };
-            for slot in scratch.lookup_slots.iter_mut() {
+            let lookup_slots =
+                unsafe { &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots) };
+            for slot in lookup_slots.iter_mut() {
                 if slot.active {
                     if let Some(map) = self.maps.get(slot.map_idx) {
                         if map.can_write() {
@@ -2799,7 +2800,9 @@ impl<'a> BpfExecEnv<'a> {
                     slot.active = false;
                 }
             }
-            for rb in scratch.ringbuf_slots.iter_mut() {
+            let ringbuf_slots =
+                unsafe { &mut *core::ptr::addr_of_mut!((*self.irq_scratch).ringbuf_slots) };
+            for rb in ringbuf_slots.iter_mut() {
                 if rb.active {
                     if let Some(map) = self.maps.get(rb.map_idx) {
                         map.ringbuf_discard_irq(rb.rec_pos, u32::from(rb.len), 0);
@@ -2850,8 +2853,10 @@ impl<'a> BpfExecEnv<'a> {
                 return 0;
             }
             let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-            let scratch = &mut *self.irq_scratch;
-            for slot in scratch.lookup_slots.iter_mut() {
+            // Project only the disjoint `lookup_slots` field so `&mut` never
+            // aliases `interp_stacks` backing `key_slice` (P1-1).
+            let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+            for slot in lookup_slots.iter_mut() {
                 if slot.active
                     && slot.matches_map(map_idx, map_id)
                     && slot.cpu_id == self.cpu_id
@@ -2870,7 +2875,7 @@ impl<'a> BpfExecEnv<'a> {
                     return slot.val.as_mut_ptr() as u64;
                 }
             }
-            for slot in scratch.lookup_slots.iter_mut() {
+            for slot in lookup_slots.iter_mut() {
                 if !slot.active {
                     slot.key[..ksz].copy_from_slice(key_slice);
                     slot.val[..vsz].fill(0);
@@ -2960,8 +2965,9 @@ impl<'a> BpfExecEnv<'a> {
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
         if !self.irq_scratch.is_null() {
-            let scratch = &mut *self.irq_scratch;
-            for slot in scratch.lookup_slots.iter_mut() {
+            // Project only the disjoint `lookup_slots` field (P1-1).
+            let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+            for slot in lookup_slots.iter_mut() {
                 if slot.active
                     && slot.matches_map(map_idx, map_id)
                     && slot.cpu_id == self.cpu_id
@@ -2997,8 +3003,9 @@ impl<'a> BpfExecEnv<'a> {
         let ksz = map.key_size() as usize;
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         if !self.irq_scratch.is_null() {
-            let scratch = &mut *self.irq_scratch;
-            for slot in scratch.lookup_slots.iter_mut() {
+            // Project only the disjoint `lookup_slots` field (P1-1).
+            let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+            for slot in lookup_slots.iter_mut() {
                 if slot.active
                     && slot.matches_map(map_idx, map_id)
                     && slot.key_len as usize == ksz
@@ -3174,8 +3181,8 @@ impl<'a> BpfExecEnv<'a> {
             if sz > BPF_IRQ_RINGBUF_MAX_SIZE {
                 return 0;
             }
-            let scratch = &mut *self.irq_scratch;
-            let Some(slot) = scratch.ringbuf_slots.iter_mut().find(|s| !s.active) else {
+            let ringbuf_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).ringbuf_slots);
+            let Some(slot) = ringbuf_slots.iter_mut().find(|s| !s.active) else {
                 return 0;
             };
             let Some(rec_pos) = map.ringbuf_reserve_irq(size as u32, flags) else {
@@ -3243,8 +3250,8 @@ impl<'a> BpfExecEnv<'a> {
         }
         let target_addr = data_ptr as usize;
         if !self.irq_scratch.is_null() {
-            let scratch = &mut *self.irq_scratch;
-            for slot in scratch.ringbuf_slots.iter_mut() {
+            let ringbuf_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).ringbuf_slots);
+            for slot in ringbuf_slots.iter_mut() {
                 if slot.active && (slot.buf.as_ptr() as usize) == target_addr {
                     slot.active = false;
                     let len = slot.len as usize;
@@ -3859,7 +3866,12 @@ fn interpret_ebpf_at(
     let insns = prog.insns.as_slice();
     let irq_scratch = env.irq_scratch;
     let (mut cur_stack, init_r10) = if !irq_scratch.is_null() {
-        let frame_slice = unsafe { &mut (*irq_scratch).interp_stacks[depth] };
+        let frame_slice = unsafe {
+            let ptr = core::ptr::addr_of_mut!((*irq_scratch).interp_stacks)
+                .cast::<[u8; BPF_STACK_SIZE]>()
+                .add(depth);
+            &mut *ptr
+        };
         frame_slice.fill(0);
         let r10 = unsafe { frame_slice.as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64 };
         (InterpStackBuf::IrqStatic(depth), r10)
@@ -4051,8 +4063,12 @@ fn interpret_ebpf_at(
                             return 0;
                         }
                         let (new_stack, new_r10) = if !irq_scratch.is_null() {
-                            let frame_slice =
-                                unsafe { &mut (*irq_scratch).interp_stacks[next_depth] };
+                            let frame_slice = unsafe {
+                                let ptr = core::ptr::addr_of_mut!((*irq_scratch).interp_stacks)
+                                    .cast::<[u8; BPF_STACK_SIZE]>()
+                                    .add(next_depth);
+                                &mut *ptr
+                            };
                             frame_slice.fill(0);
                             let r10 = unsafe {
                                 frame_slice.as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64

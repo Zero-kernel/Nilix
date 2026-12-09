@@ -474,6 +474,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             drop(parent);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
+            // P0-1: Clear any `cow_readonly_flag()` left on parent's uprobe PTEs
+            // if `fork_inner` failed after `copy_page_table_cow`.
+            crate::probes::reclaim_parent_uprobe_cow_for_tgid(parent_tgid);
             return Err(error);
         }
     };
@@ -483,6 +486,21 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     // scheduler may inspect process state through independent locks.
     drop(parent);
     drop(displaced_fs_state);
+
+    // P0-1 / P0-5 / P1-1: Immediately break CoW and restore `orig_byte` in the
+    // child for every uprobe armed on `parent_tgid`, AND reclaim uniqueness
+    // (clearing `cow_readonly_flag()`) on the parent's uprobe PTEs right after
+    // `fork_inner` releases the parent lock. On OOM, roll back cleanly before
+    // `CLONE_PARENT_SETTID`/`CLONE_PIDFD`/`CLONE_PARENT` and reclaim parent CoW.
+    if crate::probes::cleanup_uprobes_on_fork_child(parent_tgid, child_pid).is_err() {
+        drop(charge_guard);
+        parent_process.lock().children.retain(|&p| p != child_pid);
+        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
+        drop(scheduler_permit);
+        cleanup_partial_child(child_pid);
+        crate::probes::reclaim_parent_uprobe_cow_for_tgid(parent_tgid);
+        return Err(ForkError::MemoryAllocationFailed);
+    }
 
     // Write CLONE_PARENT_SETTID BEFORE reparenting or committing cgroup/cpuset/
     // scheduler ownership so a faulting `parent_tid` rolls back cleanly with
@@ -694,21 +712,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             cleanup_partial_child(child_pid);
             return Err(err);
         }
-    }
-
-    // P0-5 / P1-1: Unconditionally break CoW and restore `orig_byte` in the
-    // child for every uprobe armed on `parent_tgid` BEFORE committing pidfd,
-    // cgroup charges, or scheduler runnability so an OOM rolls back cleanly.
-    if crate::probes::cleanup_uprobes_on_fork_child(parent_tgid, child_pid).is_err() {
-        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
-            crate::event_fd::close_pidfd(pfd.id);
-        }
-        drop(charge_guard);
-        parent_process.lock().children.retain(|&p| p != child_pid);
-        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
-        drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
-        return Err(ForkError::MemoryAllocationFailed);
     }
 
     // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and

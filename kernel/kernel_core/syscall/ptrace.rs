@@ -1379,7 +1379,7 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
 pub(crate) fn patch_user_uprobe_byte_cow(
     target_pid: ProcessId,
     user_va: u64,
-    new_byte: u8,
+    new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
 ) -> Result<(u8, u64), SyscallError> {
@@ -1606,14 +1606,19 @@ pub(crate) fn patch_user_uprobe_byte_cow(
 
                                         let final_phys =
                                             frame_out.start_address() + page_off as u64;
-                                        let Some(direct) = mm::try_phys_to_virt(final_phys, 1)
-                                        else {
-                                            return (StepOutcome::Err(SyscallError::EIO), false);
-                                        };
-                                        let byte_atom =
-                                            direct.as_ptr::<core::sync::atomic::AtomicU8>();
-                                        (*byte_atom)
-                                            .store(new_byte, core::sync::atomic::Ordering::SeqCst);
+                                        if let Some(nb) = new_byte {
+                                            let Some(direct) = mm::try_phys_to_virt(final_phys, 1)
+                                            else {
+                                                return (
+                                                    StepOutcome::Err(SyscallError::EIO),
+                                                    false,
+                                                );
+                                            };
+                                            let byte_atom =
+                                                direct.as_ptr::<core::sync::atomic::AtomicU8>();
+                                            (*byte_atom)
+                                                .store(nb, core::sync::atomic::Ordering::SeqCst);
+                                        }
                                         (StepOutcome::Done(orig_byte, final_phys.as_u64()), false)
                                     },
                                 )

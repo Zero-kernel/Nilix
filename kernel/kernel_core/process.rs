@@ -20308,6 +20308,29 @@ pub fn try_with_process_ref<R>(
     Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
 }
 
+/// Find any live (non-Zombie, non-Terminated) thread ID belonging to thread group `tgid`.
+/// Used by uprobe disarm / CoW-reclaim paths when the thread-group leader exited while
+/// sibling threads in the same address space are still alive (P0-3).
+pub fn find_live_tid_for_tgid(tgid: ProcessId) -> Option<ProcessId> {
+    let table = PROCESS_TABLE.read();
+    if let Some(Some(leader)) = table.get(tgid) {
+        let p = leader.lock();
+        if p.tgid == tgid && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+            return Some(tgid);
+        }
+    }
+    for (idx, slot) in table.iter().enumerate() {
+        if let Some(proc_arc) = slot.as_ref() {
+            let p = proc_arc.lock();
+            if p.tgid == tgid && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 /// runtime probe: verify `try_get_process` never blocks when
 /// `PROCESS_TABLE` is held (as on a timer IRQ interrupting a table writer on
 /// the same CPU) and distinguishes contended (`None`) from absent (`Some(None)`).
