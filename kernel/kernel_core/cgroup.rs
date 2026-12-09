@@ -9669,24 +9669,24 @@ mod cgroup_limit_tests {
         parent.set_frozen(true).expect("freeze parent");
         let now = 10_000_000;
 
-        let (probe, scheduler, charge) = {
+        let (scheduler, charge) = {
             let _writer = CGROUP_REGISTRY.write();
-            (
+            assert_eq!(
                 try_cpu_quota_is_throttled_for_cpu(child.id(), now, Some(0), true),
+                Err(())
+            );
+            assert!(!poll_throttle_replenishment(u64::MAX));
+            (
                 cpu_quota_is_throttled_for_cpu(child.id(), now, Some(0)),
                 charge_cpu_quota(child.id(), 1_000_000, now),
             )
         };
-        assert_eq!(probe, Err(()));
         assert_eq!(scheduler, Some(11_000_000));
         assert_eq!(charge, CpuQuotaStatus::ContentionDeferred(20_000_000));
         assert!(!poll_throttle_replenishment(10_999_999));
         assert!(poll_throttle_replenishment(11_000_000));
 
-        assert_eq!(
-            throttle_with_retry(child.id(), now, Some(0)),
-            Some(u64::MAX)
-        );
+        assert_eq!(throttle_with_retry(child.id(), now, Some(0)), Some(u64::MAX));
         assert!(!poll_throttle_replenishment(50_000_000));
         assert_eq!(
             charge_with_retry(child.id(), 1_000_000, now),
@@ -9789,7 +9789,10 @@ mod cgroup_limit_tests {
         assert!(!poll_throttle_replenishment(199_000_000));
         assert!(poll_throttle_replenishment(200_000_000));
         // Window refreshes cleanly at 200ms -> child unthrottled and cpu.stat updated!
-        assert_eq!(throttle_with_retry(child.id(), 200_000_000, Some(0)), None);
+        retry_hosted_contention(|| {
+            assert_eq!(throttle_with_retry(child.id(), 200_000_000, Some(0)), None);
+            (child.get_stats().cpu_nr_periods >= 2).then_some(())
+        });
         let child_stats = child.get_stats();
         assert!(child_stats.cpu_nr_periods >= 2);
         assert_eq!(child_stats.cpu_nr_throttled, 1);
