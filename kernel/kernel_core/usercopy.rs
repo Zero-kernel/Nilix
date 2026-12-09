@@ -3274,11 +3274,128 @@ pub fn probe_read_kernel_u64_ex(addr: usize) -> Option<u64> {
     }
 }
 
+/// Reentrant, IRQ-disabled RAII guard for non-faulting user probes.
+///
+/// Saves and restores the per-CPU `UserCopyState` and hardware `RFLAGS.{IF,AC}`
+/// so tracing/eBPF probes can safely execute even if they nest inside an active
+/// `UserCopyScope` or inside an IRQ handler whose IDT entry executed `clac`.
+struct NoFaultProbeScope {
+    slot: &'static UserCopyState,
+    prev_active: bool,
+    prev_nofault: bool,
+    prev_pid: usize,
+    prev_start: usize,
+    prev_end: usize,
+    prev_last_fault_addr: usize,
+    did_stac: bool,
+    restore_interrupts: bool,
+}
+
+impl NoFaultProbeScope {
+    #[inline]
+    fn enter(src_base: usize, len: usize) -> Option<Self> {
+        const RFLAGS_IF: u64 = 1 << 9;
+        const RFLAGS_AC: u64 = 1 << 18;
+
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let saved_rflags: u64 = {
+            let flags: u64;
+            unsafe {
+                core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
+            }
+            if (flags & RFLAGS_IF) != 0 {
+                x86_64::instructions::interrupts::disable();
+            }
+            flags
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let saved_rflags: u64 = 0;
+
+        let restore_interrupts = (saved_rflags & RFLAGS_IF) != 0;
+        let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
+        if !ensure_user_address_space_active(cpu_id) {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            if restore_interrupts {
+                x86_64::instructions::interrupts::enable();
+            }
+            return None;
+        }
+        let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
+        let slot = percpu_usercopy_slot(cpu_id);
+
+        let prev_active = slot.active.load(Ordering::Acquire);
+        let prev_nofault = slot.nofault.load(Ordering::Relaxed);
+        let prev_pid = slot.pid.load(Ordering::Relaxed);
+        let prev_start = slot.start.load(Ordering::Relaxed);
+        let prev_end = slot.end.load(Ordering::Relaxed);
+        let prev_last_fault_addr = slot.last_fault_addr.load(Ordering::Relaxed);
+
+        slot.pid.store(pid, Ordering::Relaxed);
+        slot.start.store(src_base, Ordering::Relaxed);
+        slot.end
+            .store(src_base.saturating_add(len), Ordering::Relaxed);
+        slot.last_fault_addr.store(0, Ordering::Relaxed);
+        slot.nofault.store(true, Ordering::Relaxed);
+        slot.active.store(true, Ordering::Release);
+        compiler_fence(Ordering::SeqCst);
+
+        let did_stac = smap_enabled_cached() && (saved_rflags & RFLAGS_AC) == 0;
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if did_stac {
+            unsafe {
+                core::arch::asm!("stac", options(nostack, nomem));
+            }
+        }
+
+        Some(Self {
+            slot,
+            prev_active,
+            prev_nofault,
+            prev_pid,
+            prev_start,
+            prev_end,
+            prev_last_fault_addr,
+            did_stac,
+            restore_interrupts,
+        })
+    }
+}
+
+impl Drop for NoFaultProbeScope {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if self.did_stac {
+            unsafe {
+                core::arch::asm!("clac", options(nostack, nomem));
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.slot.active.store(false, Ordering::Release);
+        self.slot.pid.store(self.prev_pid, Ordering::Relaxed);
+        self.slot.start.store(self.prev_start, Ordering::Relaxed);
+        self.slot.end.store(self.prev_end, Ordering::Relaxed);
+        self.slot
+            .last_fault_addr
+            .store(self.prev_last_fault_addr, Ordering::Relaxed);
+        self.slot
+            .nofault
+            .store(self.prev_nofault, Ordering::Relaxed);
+        self.slot.active.store(self.prev_active, Ordering::Release);
+        compiler_fence(Ordering::SeqCst);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if self.restore_interrupts {
+            x86_64::instructions::interrupts::enable();
+        }
+    }
+}
+
 /// Strictly non-faulting copy from user memory (`pagefault_disable` semantics).
 ///
 /// Never triggers demand-paging, swap-in, COW resolution, or any lock acquisition
 /// in the `#PF` handler; any non-present user page immediately takes the
-/// `.ex_table` fixup and returns `Err(())`.
+/// `.ex_table` fixup and returns `Err(())`. Safe to nest inside an active
+/// `UserCopyScope` or IRQ context without clobbering outer usercopy or SMAP state.
 pub fn copy_from_user_no_fault(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
     let len = dst.len();
     if len == 0 {
@@ -3288,7 +3405,7 @@ pub fn copy_from_user_no_fault(dst: &mut [u8], src: *const u8) -> Result<(), ()>
     if !validate_user_range(src_base, len) {
         return Err(());
     }
-    let _scope = UserCopyScope::enter_fast(src_base, len, true).ok_or(())?;
+    let _scope = NoFaultProbeScope::enter(src_base, len).ok_or(())?;
     for (i, slot) in dst.iter_mut().enumerate() {
         let mut byte = 0u8;
         let fault =

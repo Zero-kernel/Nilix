@@ -3057,7 +3057,8 @@ pub fn default_probe_read_kernel(dst: &mut [u8], src_addr: u64) -> Result<(), i6
         let cr3_phys = cr3_frame.start_address().as_u64();
 
         let read_pte = |table_phys: u64, idx: usize| -> Option<(PageTableFlags, u64)> {
-            let table_va = mm::page_table::phys_to_virt(PhysAddr::new(table_phys)).as_u64();
+            let phys = PhysAddr::try_new(table_phys).ok()?;
+            let table_va = mm::page_table::try_phys_to_virt(phys, 4096)?.as_u64();
             let entry_va = table_va.checked_add((idx as u64) * 8)? as usize;
             let raw = crate::usercopy::probe_read_kernel_u64_ex(entry_va)?;
             Some((
@@ -3391,15 +3392,19 @@ extern "C" fn jit_helper_bpf_loop(
     }
     type JitSubprogFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, *mut ()) -> u64;
     let cb: JitSubprogFn = unsafe { core::mem::transmute(callback_addr as usize) };
-    let env_ref = unsafe { &mut *(env as *mut BpfExecEnv<'_>) };
+    let env_typed = env as *mut BpfExecEnv<'_>;
     let mut done = 0u64;
     while done < nr {
-        if env_ref.remaining_loop_iters == 0 {
+        // Use raw pointer accesses so no `&mut BpfExecEnv` is held live across `cb(...)`
+        // when nested helpers re-borrow `env`.
+        let rem_ptr = unsafe { core::ptr::addr_of_mut!((*env_typed).remaining_loop_iters) };
+        let rem = unsafe { *rem_ptr };
+        if rem == 0 {
             break;
         }
-        env_ref.remaining_loop_iters -= 1;
+        unsafe { *rem_ptr = rem - 1 };
         let rc = unsafe { cb(done, callback_ctx, 0, 0, 0, env) };
-        if env_ref.tail_active != 0 {
+        if unsafe { *core::ptr::addr_of!((*env_typed).tail_active) } != 0 {
             return 0;
         }
         done += 1;
