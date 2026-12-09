@@ -1,0 +1,2119 @@
+//! VFS Directory Entry Cache (`dcache`) and Inode Cache (`icache`)
+//!
+//! Provides Linux-style bounded, sharded O(1) path-component and inode caching:
+//! - **`dcache`**: 16 shards x 64 entries (1,024 dentries) keyed by
+//!   `(fs_id, parent_ino, name)` (inline names up to 64 bytes), supporting both
+//!   positive `(child_ino)` and negative (`ENOENT`) entries with dual intrusive
+//!   LRU lists so a negative-lookup flood can never evict hot positive dentries.
+//! - **`icache`**: 16 shards x 64 entries (1,024 live `Arc<dyn Inode>` handles)
+//!   keyed by `(fs_id, ino)` with O(1) intrusive hash chains and O(1) LRU
+//!   eviction. Only `icache` holds strong `Arc<dyn Inode>` references, keeping
+//!   inode ownership centralized and making `dcache` eviction/invalidation pure
+//!   POD work.
+//! - **Zero dynamic heap allocation**: Fixed `.bss` pools avoid OOM paths,
+//!   satisfy `lint-fallible`, and never perturb `HeapClass::Vfs` budgets.
+//! - **Strict lock ordering**: Every shard mutex is a strict leaf lock — never
+//!   held across `FileSystem::lookup`, `TOPOLOGY`, `MountTable`, or dropping an
+//!   evicted/invalidated `Arc<dyn Inode>`.
+//! - **Exact coherence**:
+//!   - Dynamic/virtual/case-insensitive/stacked/userspace filesystems
+//!     (`procfs`, `sysfs`, `devfs`, `devpts`, `cgroup2`, `tracefs`, `bpffs`,
+//!     `fuse`, `virtiofs`, `overlay`, `vfat`, `hugetlbfs`) bypass caching.
+//!   - Disk-backed filesystems with an I/O fault latch (`Ext2Fs`) bypass cache
+//!     hits when `!fs.is_cache_healthy()` so `FsError::Io` is always reported.
+//!   - Targeted VFS mutations (`create`, `mkdir`, `mknod`, `symlink`, `link`,
+//!     `unlink`, `rmdir`, `rename`) invalidate only the affected entries under
+//!     `topology::write_targeted()` strictly BEFORE `Arc::strong_count` checks
+//!     and `fs.*` calls, keeping unrelated hot entries warm.
+//!   - Untargeted writes (`mount`, `umount`, `pivot_root`, `setup()`, OverlayFS
+//!     mutations) flush the caches cleanly, and `MountNamespace` destruction
+//!     evicts every filesystem in the destroyed namespace before dropping mounts.
+
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use spin::Mutex;
+
+use crate::traits::{FileSystem, Inode, VfsCacheMode};
+use crate::types::FsError;
+
+/// Number of independent hash shards in `dcache`.
+pub const DCACHE_SHARDS: usize = 16;
+/// Maximum dentries per shard (`16 * 64 = 1,024` total).
+pub const DCACHE_ENTRIES_PER_SHARD: usize = 64;
+/// Hash buckets per `dcache` shard (power of two).
+const DCACHE_BUCKETS_PER_SHARD: usize = 64;
+/// Maximum negative dentries per shard (half of shard capacity so negative
+/// lookup floods can never evict the hot positive working set).
+pub const DCACHE_MAX_NEGATIVE_PER_SHARD: usize = 32;
+/// Maximum inline component name length cached in `dcache`.
+pub const DCACHE_MAX_NAME_LEN: usize = 64;
+
+/// Number of independent hash shards in `icache`.
+pub const ICACHE_SHARDS: usize = 16;
+/// Maximum cached inodes per shard (`16 * 64 = 1,024` total).
+pub const ICACHE_ENTRIES_PER_SHARD: usize = 64;
+/// Hash buckets per `icache` shard (power of two).
+const ICACHE_BUCKETS_PER_SHARD: usize = 64;
+
+const NONE: u16 = u16::MAX;
+
+/// Point-in-time diagnostic counters for the VFS `dcache` and `icache`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VfsCacheStats {
+    pub dcache_hits: u64,
+    pub dcache_neg_hits: u64,
+    pub dcache_misses: u64,
+    pub dcache_evictions: u64,
+    pub dcache_entries: usize,
+    pub dcache_neg_entries: usize,
+    pub icache_hits: u64,
+    pub icache_misses: u64,
+    pub icache_evictions: u64,
+    pub icache_entries: usize,
+}
+
+static DCACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static DCACHE_NEG_HITS: AtomicU64 = AtomicU64::new(0);
+static DCACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static DCACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+static ICACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static ICACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static ICACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Exact bitmask of non-empty `dcache` shards (bit `s` set iff shard `s` has >= 1
+/// entry; updated strictly while holding `DCACHE_SHARDS_ARR[s]`).
+static DCACHE_NONEMPTY_MASK: AtomicU16 = AtomicU16::new(0);
+/// Exact bitmask of non-empty `icache` shards (bit `s` set iff shard `s` has >= 1
+/// entry; updated strictly while holding `ICACHE_SHARDS_ARR[s]`).
+static ICACHE_NONEMPTY_MASK: AtomicU16 = AtomicU16::new(0);
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_dentry_key(fs_id: u64, parent_ino: u64, name: &[u8]) -> u64 {
+    let mut h: u64 =
+        0xcbf2_9ce4_8422_2325 ^ splitmix64(fs_id) ^ splitmix64(parent_ino.rotate_left(17));
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    splitmix64(h)
+}
+
+#[inline]
+fn hash_inode_key(fs_id: u64, ino: u64) -> u64 {
+    splitmix64(fs_id ^ splitmix64(ino))
+}
+
+#[inline]
+fn dcache_shard_and_bucket(hash: u64) -> (usize, usize) {
+    let shard = (hash as usize) & (DCACHE_SHARDS - 1);
+    let bucket = ((hash >> 8) as usize) & (DCACHE_BUCKETS_PER_SHARD - 1);
+    (shard, bucket)
+}
+
+#[inline]
+fn icache_shard_and_bucket(hash: u64) -> (usize, usize) {
+    let shard = (hash as usize) & (ICACHE_SHARDS - 1);
+    let bucket = ((hash >> 8) as usize) & (ICACHE_BUCKETS_PER_SHARD - 1);
+    (shard, bucket)
+}
+
+// ============================================================================
+// Directory Entry Cache (`Dcache`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum DentryState {
+    Free = 0,
+    Positive = 1,
+    Negative = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DcacheValue {
+    Positive(u64),
+    Negative,
+}
+
+#[derive(Clone, Copy)]
+struct DentrySlot {
+    fs_id: u64,
+    parent_ino: u64,
+    child_ino: u64,
+    hash: u64,
+    name: [u8; DCACHE_MAX_NAME_LEN],
+    name_len: u8,
+    state: DentryState,
+    bucket: u8,
+    hash_prev: u16,
+    hash_next: u16,
+    lru_prev: u16,
+    lru_next: u16,
+}
+
+impl DentrySlot {
+    const fn empty() -> Self {
+        Self {
+            fs_id: 0,
+            parent_ino: 0,
+            child_ino: 0,
+            hash: 0,
+            name: [0u8; DCACHE_MAX_NAME_LEN],
+            name_len: 0,
+            state: DentryState::Free,
+            bucket: 0,
+            hash_prev: NONE,
+            hash_next: NONE,
+            lru_prev: NONE,
+            lru_next: NONE,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, fs_id: u64, parent_ino: u64, name: &[u8], hash: u64) -> bool {
+        self.state != DentryState::Free
+            && self.hash == hash
+            && self.fs_id == fs_id
+            && self.parent_ino == parent_ino
+            && usize::from(self.name_len) == name.len()
+            && &self.name[..name.len()] == name
+    }
+}
+
+struct DcacheShard {
+    initialized: bool,
+    slots: [DentrySlot; DCACHE_ENTRIES_PER_SHARD],
+    buckets: [u16; DCACHE_BUCKETS_PER_SHARD],
+    free_head: u16,
+    pos_lru_head: u16,
+    pos_lru_tail: u16,
+    neg_lru_head: u16,
+    neg_lru_tail: u16,
+    pos_count: u16,
+    neg_count: u16,
+}
+
+impl DcacheShard {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            slots: [DentrySlot::empty(); DCACHE_ENTRIES_PER_SHARD],
+            buckets: [NONE; DCACHE_BUCKETS_PER_SHARD],
+            free_head: NONE,
+            pos_lru_head: NONE,
+            pos_lru_tail: NONE,
+            neg_lru_head: NONE,
+            neg_lru_tail: NONE,
+            pos_count: 0,
+            neg_count: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.reset_all();
+        self.initialized = true;
+    }
+
+    fn reset_all(&mut self) {
+        self.buckets = [NONE; DCACHE_BUCKETS_PER_SHARD];
+        for i in 0..DCACHE_ENTRIES_PER_SHARD {
+            self.slots[i] = DentrySlot::empty();
+            self.slots[i].lru_next = if i + 1 < DCACHE_ENTRIES_PER_SHARD {
+                (i + 1) as u16
+            } else {
+                NONE
+            };
+        }
+        self.free_head = 0;
+        self.pos_lru_head = NONE;
+        self.pos_lru_tail = NONE;
+        self.neg_lru_head = NONE;
+        self.neg_lru_tail = NONE;
+        self.pos_count = 0;
+        self.neg_count = 0;
+    }
+
+    #[inline]
+    fn total_count(&self) -> usize {
+        usize::from(self.pos_count) + usize::from(self.neg_count)
+    }
+
+    fn unlink_hash(&mut self, idx: u16) {
+        let s = self.slots[usize::from(idx)];
+        let prev = s.hash_prev;
+        let next = s.hash_next;
+        let bucket = usize::from(s.bucket);
+        if prev != NONE {
+            self.slots[usize::from(prev)].hash_next = next;
+        } else {
+            self.buckets[bucket] = next;
+        }
+        if next != NONE {
+            self.slots[usize::from(next)].hash_prev = prev;
+        }
+        self.slots[usize::from(idx)].hash_prev = NONE;
+        self.slots[usize::from(idx)].hash_next = NONE;
+    }
+
+    fn link_hash_head(&mut self, idx: u16, bucket: usize) {
+        let old_head = self.buckets[bucket];
+        self.slots[usize::from(idx)].bucket = bucket as u8;
+        self.slots[usize::from(idx)].hash_prev = NONE;
+        self.slots[usize::from(idx)].hash_next = old_head;
+        if old_head != NONE {
+            self.slots[usize::from(old_head)].hash_prev = idx;
+        }
+        self.buckets[bucket] = idx;
+    }
+
+    fn unlink_lru(&mut self, idx: u16) {
+        let s = self.slots[usize::from(idx)];
+        let prev = s.lru_prev;
+        let next = s.lru_next;
+        let (head, tail, count) = match s.state {
+            DentryState::Positive => (
+                &mut self.pos_lru_head,
+                &mut self.pos_lru_tail,
+                &mut self.pos_count,
+            ),
+            DentryState::Negative => (
+                &mut self.neg_lru_head,
+                &mut self.neg_lru_tail,
+                &mut self.neg_count,
+            ),
+            DentryState::Free => return,
+        };
+        if prev != NONE {
+            self.slots[usize::from(prev)].lru_next = next;
+        } else {
+            *head = next;
+        }
+        if next != NONE {
+            self.slots[usize::from(next)].lru_prev = prev;
+        } else {
+            *tail = prev;
+        }
+        *count = count.saturating_sub(1);
+        self.slots[usize::from(idx)].lru_prev = NONE;
+        self.slots[usize::from(idx)].lru_next = NONE;
+    }
+
+    fn link_lru_head(&mut self, idx: u16, state: DentryState) {
+        let (head, tail, count) = match state {
+            DentryState::Positive => (
+                &mut self.pos_lru_head,
+                &mut self.pos_lru_tail,
+                &mut self.pos_count,
+            ),
+            DentryState::Negative => (
+                &mut self.neg_lru_head,
+                &mut self.neg_lru_tail,
+                &mut self.neg_count,
+            ),
+            DentryState::Free => return,
+        };
+        let old_head = *head;
+        self.slots[usize::from(idx)].lru_prev = NONE;
+        self.slots[usize::from(idx)].lru_next = old_head;
+        if old_head != NONE {
+            self.slots[usize::from(old_head)].lru_prev = idx;
+        } else {
+            *tail = idx;
+        }
+        *head = idx;
+        *count = count.saturating_add(1);
+    }
+
+    fn release_slot(&mut self, idx: u16) {
+        self.unlink_hash(idx);
+        self.unlink_lru(idx);
+        self.slots[usize::from(idx)].state = DentryState::Free;
+        self.slots[usize::from(idx)].fs_id = 0;
+        self.slots[usize::from(idx)].parent_ino = 0;
+        self.slots[usize::from(idx)].child_ino = 0;
+        self.slots[usize::from(idx)].name_len = 0;
+        self.slots[usize::from(idx)].lru_next = self.free_head;
+        self.free_head = idx;
+    }
+
+    fn pop_free(&mut self) -> Option<u16> {
+        let idx = self.free_head;
+        if idx == NONE {
+            return None;
+        }
+        self.free_head = self.slots[usize::from(idx)].lru_next;
+        self.slots[usize::from(idx)].lru_next = NONE;
+        Some(idx)
+    }
+
+    fn find_slot(
+        &self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+    ) -> Option<u16> {
+        let mut cur = self.buckets[bucket];
+        while cur != NONE {
+            let slot = &self.slots[usize::from(cur)];
+            if slot.matches(fs_id, parent_ino, name, hash) {
+                return Some(cur);
+            }
+            cur = slot.hash_next;
+        }
+        None
+    }
+
+    fn lookup(
+        &mut self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+    ) -> Option<DcacheValue> {
+        if !self.initialized || self.total_count() == 0 {
+            return None;
+        }
+        let idx = self.find_slot(fs_id, parent_ino, name, hash, bucket)?;
+        let state = self.slots[usize::from(idx)].state;
+        let child_ino = self.slots[usize::from(idx)].child_ino;
+        // Promote to LRU head in O(1).
+        self.unlink_lru(idx);
+        self.link_lru_head(idx, state);
+        match state {
+            DentryState::Positive => Some(DcacheValue::Positive(child_ino)),
+            DentryState::Negative => Some(DcacheValue::Negative),
+            DentryState::Free => None,
+        }
+    }
+
+    fn put(
+        &mut self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+        value: DcacheValue,
+    ) -> bool {
+        self.ensure_init();
+        let new_state = match value {
+            DcacheValue::Positive(_) => DentryState::Positive,
+            DcacheValue::Negative => DentryState::Negative,
+        };
+        let new_child_ino = match value {
+            DcacheValue::Positive(ino) => ino,
+            DcacheValue::Negative => 0,
+        };
+
+        if let Some(idx) = self.find_slot(fs_id, parent_ino, name, hash, bucket) {
+            let old_state = self.slots[usize::from(idx)].state;
+            self.unlink_lru(idx);
+            if new_state == DentryState::Negative
+                && old_state != DentryState::Negative
+                && usize::from(self.neg_count) >= DCACHE_MAX_NEGATIVE_PER_SHARD
+                && self.neg_lru_tail != NONE
+            {
+                let victim = self.neg_lru_tail;
+                self.release_slot(victim);
+                // lint-fetch-add: allow
+                DCACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            self.slots[usize::from(idx)].state = new_state;
+            self.slots[usize::from(idx)].child_ino = new_child_ino;
+            self.link_lru_head(idx, new_state);
+            return false;
+        }
+
+        let mut evicted = false;
+        let idx = match new_state {
+            DentryState::Negative => {
+                if usize::from(self.neg_count) >= DCACHE_MAX_NEGATIVE_PER_SHARD
+                    && self.neg_lru_tail != NONE
+                {
+                    let victim = self.neg_lru_tail;
+                    self.release_slot(victim);
+                    evicted = true;
+                    self.pop_free().expect("just released dcache victim")
+                } else if let Some(free) = self.pop_free() {
+                    free
+                } else if self.neg_lru_tail != NONE {
+                    let victim = self.neg_lru_tail;
+                    self.release_slot(victim);
+                    evicted = true;
+                    self.pop_free().expect("just released dcache victim")
+                } else {
+                    // Shard is completely occupied by positive dentries: skip
+                    // caching this negative entry rather than evicting the
+                    // active positive working set.
+                    return false;
+                }
+            }
+            DentryState::Positive => {
+                if let Some(free) = self.pop_free() {
+                    free
+                } else {
+                    // Always reclaim an idle negative entry before evicting any
+                    // positive entry so a full positive working set stays
+                    // resident across repeated passes.
+                    let victim = if self.neg_lru_tail != NONE {
+                        self.neg_lru_tail
+                    } else {
+                        self.pos_lru_tail
+                    };
+                    self.release_slot(victim);
+                    evicted = true;
+                    self.pop_free().expect("just released dcache victim")
+                }
+            }
+            DentryState::Free => return false,
+        };
+
+        let slot = &mut self.slots[usize::from(idx)];
+        slot.fs_id = fs_id;
+        slot.parent_ino = parent_ino;
+        slot.child_ino = new_child_ino;
+        slot.hash = hash;
+        slot.name[..name.len()].copy_from_slice(name);
+        slot.name_len = name.len() as u8;
+        slot.state = new_state;
+        self.link_hash_head(idx, bucket);
+        self.link_lru_head(idx, new_state);
+        evicted
+    }
+
+    fn remove_one(
+        &mut self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+    ) -> bool {
+        if !self.initialized || self.total_count() == 0 {
+            return false;
+        }
+        let Some(idx) = self.find_slot(fs_id, parent_ino, name, hash, bucket) else {
+            return false;
+        };
+        self.release_slot(idx);
+        true
+    }
+
+    fn remove_by_parent(&mut self, fs_id: u64, parent_ino: u64) -> usize {
+        if !self.initialized || self.total_count() == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for i in 0..DCACHE_ENTRIES_PER_SHARD {
+            if self.slots[i].state != DentryState::Free
+                && self.slots[i].fs_id == fs_id
+                && self.slots[i].parent_ino == parent_ino
+            {
+                self.release_slot(i as u16);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn remove_by_fs(&mut self, fs_id: u64) -> usize {
+        if !self.initialized || self.total_count() == 0 {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for i in 0..DCACHE_ENTRIES_PER_SHARD {
+            if self.slots[i].state != DentryState::Free && self.slots[i].fs_id == fs_id {
+                self.release_slot(i as u16);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn clear(&mut self) -> usize {
+        if !self.initialized {
+            return 0;
+        }
+        let prev = self.total_count();
+        if prev > 0 {
+            self.reset_all();
+        }
+        prev
+    }
+
+    fn shrink(&mut self, max_evict: usize) -> usize {
+        if !self.initialized || self.total_count() == 0 || max_evict == 0 {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        while evicted < max_evict && self.neg_lru_tail != NONE {
+            let victim = self.neg_lru_tail;
+            self.release_slot(victim);
+            evicted += 1;
+        }
+        while evicted < max_evict && self.pos_lru_tail != NONE {
+            let victim = self.pos_lru_tail;
+            self.release_slot(victim);
+            evicted += 1;
+        }
+        evicted
+    }
+}
+
+// ============================================================================
+// Inode Cache (`Icache`)
+// ============================================================================
+
+enum CachedInode {
+    Strong(Arc<dyn Inode>),
+    Weak(Weak<dyn Inode>),
+}
+
+impl CachedInode {
+    #[inline]
+    fn from_mode(inode: Arc<dyn Inode>, mode: VfsCacheMode) -> Self {
+        match mode {
+            VfsCacheMode::StrongInode => Self::Strong(inode),
+            VfsCacheMode::WeakInode | VfsCacheMode::Disabled => Self::Weak(Arc::downgrade(&inode)),
+        }
+    }
+
+    #[inline]
+    fn upgrade(&self) -> Option<Arc<dyn Inode>> {
+        match self {
+            Self::Strong(arc) => Some(Arc::clone(arc)),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+}
+
+struct InodeSlot {
+    fs_id: u64,
+    ino: u64,
+    inode: Option<CachedInode>,
+    bucket: u8,
+    hash_prev: u16,
+    hash_next: u16,
+    lru_prev: u16,
+    lru_next: u16,
+}
+
+impl InodeSlot {
+    const fn empty() -> Self {
+        Self {
+            fs_id: 0,
+            ino: 0,
+            inode: None,
+            bucket: 0,
+            hash_prev: NONE,
+            hash_next: NONE,
+            lru_prev: NONE,
+            lru_next: NONE,
+        }
+    }
+}
+
+struct IcacheShard {
+    initialized: bool,
+    slots: [InodeSlot; ICACHE_ENTRIES_PER_SHARD],
+    buckets: [u16; ICACHE_BUCKETS_PER_SHARD],
+    free_head: u16,
+    lru_head: u16,
+    lru_tail: u16,
+    count: u16,
+}
+
+impl IcacheShard {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            slots: [const { InodeSlot::empty() }; ICACHE_ENTRIES_PER_SHARD],
+            buckets: [NONE; ICACHE_BUCKETS_PER_SHARD],
+            free_head: NONE,
+            lru_head: NONE,
+            lru_tail: NONE,
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.buckets = [NONE; ICACHE_BUCKETS_PER_SHARD];
+        for i in 0..ICACHE_ENTRIES_PER_SHARD {
+            self.slots[i].lru_next = if i + 1 < ICACHE_ENTRIES_PER_SHARD {
+                (i + 1) as u16
+            } else {
+                NONE
+            };
+        }
+        self.free_head = 0;
+        self.lru_head = NONE;
+        self.lru_tail = NONE;
+        self.count = 0;
+        self.initialized = true;
+    }
+
+    fn unlink_hash(&mut self, idx: u16) {
+        let prev = self.slots[usize::from(idx)].hash_prev;
+        let next = self.slots[usize::from(idx)].hash_next;
+        let bucket = usize::from(self.slots[usize::from(idx)].bucket);
+        if prev != NONE {
+            self.slots[usize::from(prev)].hash_next = next;
+        } else {
+            self.buckets[bucket] = next;
+        }
+        if next != NONE {
+            self.slots[usize::from(next)].hash_prev = prev;
+        }
+        self.slots[usize::from(idx)].hash_prev = NONE;
+        self.slots[usize::from(idx)].hash_next = NONE;
+    }
+
+    fn link_hash_head(&mut self, idx: u16, bucket: usize) {
+        let old_head = self.buckets[bucket];
+        self.slots[usize::from(idx)].bucket = bucket as u8;
+        self.slots[usize::from(idx)].hash_prev = NONE;
+        self.slots[usize::from(idx)].hash_next = old_head;
+        if old_head != NONE {
+            self.slots[usize::from(old_head)].hash_prev = idx;
+        }
+        self.buckets[bucket] = idx;
+    }
+
+    fn unlink_lru(&mut self, idx: u16) {
+        let prev = self.slots[usize::from(idx)].lru_prev;
+        let next = self.slots[usize::from(idx)].lru_next;
+        if prev != NONE {
+            self.slots[usize::from(prev)].lru_next = next;
+        } else {
+            self.lru_head = next;
+        }
+        if next != NONE {
+            self.slots[usize::from(next)].lru_prev = prev;
+        } else {
+            self.lru_tail = prev;
+        }
+        self.count = self.count.saturating_sub(1);
+        self.slots[usize::from(idx)].lru_prev = NONE;
+        self.slots[usize::from(idx)].lru_next = NONE;
+    }
+
+    fn link_lru_head(&mut self, idx: u16) {
+        let old_head = self.lru_head;
+        self.slots[usize::from(idx)].lru_prev = NONE;
+        self.slots[usize::from(idx)].lru_next = old_head;
+        if old_head != NONE {
+            self.slots[usize::from(old_head)].lru_prev = idx;
+        } else {
+            self.lru_tail = idx;
+        }
+        self.lru_head = idx;
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn release_slot(&mut self, idx: u16) -> Option<CachedInode> {
+        self.unlink_hash(idx);
+        self.unlink_lru(idx);
+        let removed = self.slots[usize::from(idx)].inode.take();
+        self.slots[usize::from(idx)].fs_id = 0;
+        self.slots[usize::from(idx)].ino = 0;
+        self.slots[usize::from(idx)].lru_next = self.free_head;
+        self.free_head = idx;
+        removed
+    }
+
+    fn pop_free(&mut self) -> Option<u16> {
+        let idx = self.free_head;
+        if idx == NONE {
+            return None;
+        }
+        self.free_head = self.slots[usize::from(idx)].lru_next;
+        self.slots[usize::from(idx)].lru_next = NONE;
+        Some(idx)
+    }
+
+    fn find_slot(&self, fs_id: u64, ino: u64, bucket: usize) -> Option<u16> {
+        let mut cur = self.buckets[bucket];
+        while cur != NONE {
+            let slot = &self.slots[usize::from(cur)];
+            if slot.inode.is_some() && slot.fs_id == fs_id && slot.ino == ino {
+                return Some(cur);
+            }
+            cur = slot.hash_next;
+        }
+        None
+    }
+
+    fn lookup(&mut self, fs_id: u64, ino: u64, bucket: usize) -> Option<Arc<dyn Inode>> {
+        if !self.initialized || self.count == 0 {
+            return None;
+        }
+        let idx = self.find_slot(fs_id, ino, bucket)?;
+        let upgraded = self.slots[usize::from(idx)]
+            .inode
+            .as_ref()
+            .and_then(CachedInode::upgrade);
+        if let Some(arc) = upgraded {
+            self.unlink_lru(idx);
+            self.link_lru_head(idx);
+            Some(arc)
+        } else {
+            // Weak entry expired: prune dead slot immediately (drops only Weak).
+            let _ = self.release_slot(idx);
+            None
+        }
+    }
+
+    fn put(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        bucket: usize,
+        inode: CachedInode,
+    ) -> (Option<CachedInode>, bool) {
+        self.ensure_init();
+        if let Some(idx) = self.find_slot(fs_id, ino, bucket) {
+            let old = self.slots[usize::from(idx)].inode.replace(inode);
+            self.unlink_lru(idx);
+            self.link_lru_head(idx);
+            return (old, false);
+        }
+
+        let mut evicted_arc = None;
+        let mut evicted = false;
+        let idx = if let Some(free) = self.pop_free() {
+            free
+        } else {
+            let victim = self.lru_tail;
+            evicted_arc = self.release_slot(victim);
+            evicted = true;
+            self.pop_free().expect("just released icache victim")
+        };
+
+        let slot = &mut self.slots[usize::from(idx)];
+        slot.fs_id = fs_id;
+        slot.ino = ino;
+        slot.inode = Some(inode);
+        self.link_hash_head(idx, bucket);
+        self.link_lru_head(idx);
+        (evicted_arc, evicted)
+    }
+
+    fn remove_one(&mut self, fs_id: u64, ino: u64, bucket: usize) -> Option<CachedInode> {
+        if !self.initialized || self.count == 0 {
+            return None;
+        }
+        let idx = self.find_slot(fs_id, ino, bucket)?;
+        self.release_slot(idx)
+    }
+
+    fn remove_by_fs(
+        &mut self,
+        fs_id: u64,
+        out: &mut [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD],
+    ) -> usize {
+        if !self.initialized || self.count == 0 {
+            return 0;
+        }
+        let mut written = 0usize;
+        for i in 0..ICACHE_ENTRIES_PER_SHARD {
+            if self.slots[i].inode.is_some() && self.slots[i].fs_id == fs_id {
+                if let Some(entry) = self.release_slot(i as u16) {
+                    if written < out.len() {
+                        out[written] = Some(entry);
+                        written += 1;
+                    }
+                }
+            }
+        }
+        written
+    }
+
+    fn clear(&mut self, out: &mut [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD]) -> usize {
+        if !self.initialized || self.count == 0 {
+            return 0;
+        }
+        let mut written = 0usize;
+        for i in 0..ICACHE_ENTRIES_PER_SHARD {
+            if let Some(entry) = self.slots[i].inode.take() {
+                if written < out.len() {
+                    out[written] = Some(entry);
+                    written += 1;
+                }
+            }
+            self.slots[i].fs_id = 0;
+            self.slots[i].ino = 0;
+            self.slots[i].bucket = 0;
+            self.slots[i].hash_prev = NONE;
+            self.slots[i].hash_next = NONE;
+            self.slots[i].lru_prev = NONE;
+            self.slots[i].lru_next = if i + 1 < ICACHE_ENTRIES_PER_SHARD {
+                (i + 1) as u16
+            } else {
+                NONE
+            };
+        }
+        self.buckets = [NONE; ICACHE_BUCKETS_PER_SHARD];
+        self.free_head = 0;
+        self.lru_head = NONE;
+        self.lru_tail = NONE;
+        self.count = 0;
+        written
+    }
+
+    fn shrink(
+        &mut self,
+        max_evict: usize,
+        out: &mut [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD],
+    ) -> usize {
+        if !self.initialized || self.count == 0 || max_evict == 0 {
+            return 0;
+        }
+        let mut written = 0usize;
+        while written < max_evict && written < out.len() && self.lru_tail != NONE {
+            let victim = self.lru_tail;
+            if let Some(entry) = self.release_slot(victim) {
+                out[written] = Some(entry);
+                written += 1;
+            }
+        }
+        written
+    }
+}
+
+static DCACHE: [Mutex<DcacheShard>; DCACHE_SHARDS] =
+    [const { Mutex::new(DcacheShard::new()) }; DCACHE_SHARDS];
+static ICACHE: [Mutex<IcacheShard>; ICACHE_SHARDS] =
+    [const { Mutex::new(IcacheShard::new()) }; ICACHE_SHARDS];
+
+#[inline]
+fn sync_dcache_bit(shard_idx: usize, count: usize) {
+    let bit = 1u16 << shard_idx;
+    if count == 0 {
+        DCACHE_NONEMPTY_MASK.fetch_and(!bit, Ordering::Release);
+    } else if (DCACHE_NONEMPTY_MASK.load(Ordering::Relaxed) & bit) == 0 {
+        DCACHE_NONEMPTY_MASK.fetch_or(bit, Ordering::Release);
+    }
+}
+
+#[inline]
+fn sync_icache_bit(shard_idx: usize, count: usize) {
+    let bit = 1u16 << shard_idx;
+    if count == 0 {
+        ICACHE_NONEMPTY_MASK.fetch_and(!bit, Ordering::Release);
+    } else if (ICACHE_NONEMPTY_MASK.load(Ordering::Relaxed) & bit) == 0 {
+        ICACHE_NONEMPTY_MASK.fetch_or(bit, Ordering::Release);
+    }
+}
+
+// ============================================================================
+// Core Cache Operations
+// ============================================================================
+
+#[inline]
+fn probe_dcache(fs_id: u64, parent_ino: u64, name: &[u8]) -> Option<DcacheValue> {
+    let hash = hash_dentry_key(fs_id, parent_ino, name);
+    let (shard_idx, bucket) = dcache_shard_and_bucket(hash);
+    if (DCACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return None;
+    }
+    DCACHE[shard_idx]
+        .lock()
+        .lookup(fs_id, parent_ino, name, hash, bucket)
+}
+
+#[inline]
+fn insert_dcache(fs_id: u64, parent_ino: u64, name: &[u8], value: DcacheValue) {
+    if name.is_empty() || name == b"." || name == b".." || name.len() > DCACHE_MAX_NAME_LEN {
+        return;
+    }
+    let hash = hash_dentry_key(fs_id, parent_ino, name);
+    let (shard_idx, bucket) = dcache_shard_and_bucket(hash);
+    let evicted = {
+        let mut shard = DCACHE[shard_idx].lock();
+        let ev = shard.put(fs_id, parent_ino, name, hash, bucket, value);
+        sync_dcache_bit(shard_idx, shard.total_count());
+        ev
+    };
+    if evicted {
+        // lint-fetch-add: allow
+        DCACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn probe_icache(fs_id: u64, ino: u64) -> Option<Arc<dyn Inode>> {
+    let hash = hash_inode_key(fs_id, ino);
+    let (shard_idx, bucket) = icache_shard_and_bucket(hash);
+    if (ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return None;
+    }
+    let mut shard = ICACHE[shard_idx].lock();
+    let res = shard.lookup(fs_id, ino, bucket);
+    if res.is_none() {
+        sync_icache_bit(shard_idx, usize::from(shard.count));
+    }
+    res
+}
+
+#[inline]
+pub(crate) fn insert_icache(fs_id: u64, ino: u64, inode: Arc<dyn Inode>, mode: VfsCacheMode) {
+    let entry = CachedInode::from_mode(inode, mode);
+    let hash = hash_inode_key(fs_id, ino);
+    let (shard_idx, bucket) = icache_shard_and_bucket(hash);
+    let (evicted_arc, evicted) = {
+        let mut shard = ICACHE[shard_idx].lock();
+        let res = shard.put(fs_id, ino, bucket, entry);
+        sync_icache_bit(shard_idx, usize::from(shard.count));
+        res
+    };
+    // Drop any evicted/replaced entry strictly outside the shard lock.
+    drop(evicted_arc);
+    if evicted {
+        // lint-fetch-add: allow
+        ICACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Resolve one directory component `(fs, parent, name)` through `dcache` and
+/// `icache`, falling back to `fs.lookup(parent, name)` on miss or bypass.
+///
+/// Safety invariants:
+/// - Caller holds `topology::read()` (or `topology::write()`) for every
+///   cache-eligible filesystem (`!fs.is_userspace_blocking()`).
+/// - Dynamic/virtual/stacked/case-insensitive filesystems bypass both caches.
+/// - Unhealthy filesystems (`!fs.is_cache_healthy()`, e.g. faulted `Ext2Fs`)
+///   bypass cache hits so `FsError::Io` is always observed.
+/// - During untargeted `topology::write()` transactions (e.g. `umount` path
+///   resolution), lookups never populate the caches.
+pub(crate) fn lookup_cached(
+    fs: &Arc<dyn FileSystem>,
+    parent: &Arc<dyn Inode>,
+    name: &str,
+) -> Result<Arc<dyn Inode>, FsError> {
+    let mode = fs.vfs_cache_mode();
+    if mode == VfsCacheMode::Disabled || !fs.is_cache_healthy() {
+        return fs.lookup(parent, name);
+    }
+    let fs_id = fs.fs_id();
+    if !parent.is_dir() || parent.fs_id() != fs_id {
+        return fs.lookup(parent, name);
+    }
+    let name_bytes = name.as_bytes();
+    if name_bytes.is_empty()
+        || name_bytes == b"."
+        || name_bytes == b".."
+        || name_bytes.len() > DCACHE_MAX_NAME_LEN
+    {
+        return fs.lookup(parent, name);
+    }
+    let parent_ino = parent.ino();
+
+    match probe_dcache(fs_id, parent_ino, name_bytes) {
+        Some(DcacheValue::Negative) => {
+            // lint-fetch-add: allow
+            DCACHE_NEG_HITS.fetch_add(1, Ordering::Relaxed);
+            return Err(FsError::NotFound);
+        }
+        Some(DcacheValue::Positive(child_ino)) => {
+            if let Some(inode) = probe_icache(fs_id, child_ino) {
+                if inode.fs_id() == fs_id && inode.ino() == child_ino {
+                    // lint-fetch-add: allow
+                    DCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    // lint-fetch-add: allow
+                    ICACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(inode);
+                }
+            }
+            // lint-fetch-add: allow
+            ICACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            // lint-fetch-add: allow
+            DCACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let allow_populate = !crate::topology::is_untargeted_write_active();
+    match fs.lookup(parent, name) {
+        Ok(inode) => {
+            if allow_populate && fs.is_cache_healthy() && inode.fs_id() == fs_id {
+                let child_ino = inode.ino();
+                insert_icache(fs_id, child_ino, Arc::clone(&inode), mode);
+                insert_dcache(
+                    fs_id,
+                    parent_ino,
+                    name_bytes,
+                    DcacheValue::Positive(child_ino),
+                );
+            }
+            Ok(inode)
+        }
+        Err(FsError::NotFound) => {
+            if allow_populate && fs.is_cache_healthy() {
+                insert_dcache(fs_id, parent_ino, name_bytes, DcacheValue::Negative);
+            }
+            Err(FsError::NotFound)
+        }
+        Err(err) => {
+            invalidate_dentry_raw(fs_id, parent_ino, name_bytes);
+            Err(err)
+        }
+    }
+}
+
+// ============================================================================
+// Targeted & Global Invalidation
+// ============================================================================
+
+#[inline]
+fn invalidate_dentry_raw(fs_id: u64, parent_ino: u64, name: &[u8]) {
+    if name.is_empty() || name.len() > DCACHE_MAX_NAME_LEN {
+        return;
+    }
+    let hash = hash_dentry_key(fs_id, parent_ino, name);
+    let (shard_idx, bucket) = dcache_shard_and_bucket(hash);
+    if (DCACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return;
+    }
+    let mut shard = DCACHE[shard_idx].lock();
+    if shard.remove_one(fs_id, parent_ino, name, hash, bucket) {
+        sync_dcache_bit(shard_idx, shard.total_count());
+    }
+}
+
+#[inline]
+fn invalidate_inode_raw(fs_id: u64, ino: u64) {
+    let hash = hash_inode_key(fs_id, ino);
+    let (shard_idx, bucket) = icache_shard_and_bucket(hash);
+    if (ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return;
+    }
+    let removed = {
+        let mut shard = ICACHE[shard_idx].lock();
+        let r = shard.remove_one(fs_id, ino, bucket);
+        if r.is_some() {
+            sync_icache_bit(shard_idx, usize::from(shard.count));
+        }
+        r
+    };
+    drop(removed);
+}
+
+fn invalidate_parent_raw(fs_id: u64, parent_ino: u64) {
+    let mut mask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while mask != 0 {
+        let shard_idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if shard_idx >= DCACHE_SHARDS {
+            break;
+        }
+        let mut shard = DCACHE[shard_idx].lock();
+        if shard.remove_by_parent(fs_id, parent_ino) > 0 {
+            sync_dcache_bit(shard_idx, shard.total_count());
+        }
+    }
+}
+
+/// Invalidate a single `(fs, parent_ino, name)` entry before `create`, `mkdir`,
+/// `mknod`, `symlink`, or `link`. If `fs` is an OverlayFS (which mutates
+/// underlying upperdir/workdir filesystems with distinct `fs_id`s), performs a
+/// full cache invalidation so underlying mounts never observe stale entries.
+pub(crate) fn invalidate_for_create(fs: &Arc<dyn FileSystem>, parent_ino: u64, name: &str) {
+    if fs.overlay_stack_depth() > 0 {
+        invalidate_all();
+        return;
+    }
+    if !fs.supports_vfs_cache() {
+        return;
+    }
+    invalidate_dentry_raw(fs.fs_id(), parent_ino, name.as_bytes());
+}
+
+/// Clear any leftover `icache` or child-dentry state for a newly allocated inode
+/// number (guards against on-disk inode number reuse after `unlink`/`rmdir`).
+pub(crate) fn on_inode_created(fs: &Arc<dyn FileSystem>, child_ino: u64, is_dir: bool) {
+    if !fs.supports_vfs_cache() {
+        return;
+    }
+    let fs_id = fs.fs_id();
+    invalidate_inode_raw(fs_id, child_ino);
+    if is_dir {
+        invalidate_parent_raw(fs_id, child_ino);
+    }
+}
+
+/// Invalidate affected `dcache` and `icache` entries strictly BEFORE calling
+/// `fs.unlink(...)` and BEFORE checking `Arc::strong_count(&victim) == 1`.
+pub(crate) fn invalidate_for_unlink(
+    fs: &Arc<dyn FileSystem>,
+    parent_ino: u64,
+    name: &str,
+    victim_ino: u64,
+    victim_is_dir: bool,
+) {
+    if fs.overlay_stack_depth() > 0 {
+        invalidate_all();
+        return;
+    }
+    if !fs.supports_vfs_cache() {
+        return;
+    }
+    let fs_id = fs.fs_id();
+    invalidate_dentry_raw(fs_id, parent_ino, name.as_bytes());
+    invalidate_inode_raw(fs_id, victim_ino);
+    if victim_is_dir {
+        invalidate_parent_raw(fs_id, victim_ino);
+    }
+}
+
+/// Invalidate affected `dcache` and `icache` entries strictly BEFORE calling
+/// `fs.rename(...)`.
+pub(crate) fn invalidate_for_rename(
+    fs: &Arc<dyn FileSystem>,
+    old_parent_ino: u64,
+    old_name: &str,
+    new_parent_ino: u64,
+    new_name: &str,
+    overwritten_dest: Option<(u64, bool)>,
+) {
+    if fs.overlay_stack_depth() > 0 {
+        invalidate_all();
+        return;
+    }
+    if !fs.supports_vfs_cache() {
+        return;
+    }
+    let fs_id = fs.fs_id();
+    invalidate_dentry_raw(fs_id, old_parent_ino, old_name.as_bytes());
+    invalidate_dentry_raw(fs_id, new_parent_ino, new_name.as_bytes());
+    if let Some((dest_ino, dest_is_dir)) = overwritten_dest {
+        invalidate_inode_raw(fs_id, dest_ino);
+        if dest_is_dir {
+            invalidate_parent_raw(fs_id, dest_ino);
+        }
+    }
+}
+
+/// Evict every `dcache` and `icache` entry belonging to `fs_id` (used on
+/// unmount and `MountNamespace` destruction before dropping mounts).
+pub(crate) fn invalidate_fs(fs_id: u64) {
+    let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while dmask != 0 {
+        let shard_idx = dmask.trailing_zeros() as usize;
+        dmask &= dmask - 1;
+        if shard_idx >= DCACHE_SHARDS {
+            break;
+        }
+        let mut shard = DCACHE[shard_idx].lock();
+        if shard.remove_by_fs(fs_id) > 0 {
+            sync_dcache_bit(shard_idx, shard.total_count());
+        }
+    }
+
+    let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while imask != 0 {
+        let shard_idx = imask.trailing_zeros() as usize;
+        imask &= imask - 1;
+        if shard_idx >= ICACHE_SHARDS {
+            break;
+        }
+        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
+            [const { None }; ICACHE_ENTRIES_PER_SHARD];
+        let count = {
+            let mut shard = ICACHE[shard_idx].lock();
+            let n = shard.remove_by_fs(fs_id, &mut drained);
+            if n > 0 {
+                sync_icache_bit(shard_idx, usize::from(shard.count));
+            }
+            n
+        };
+        for slot in drained.iter_mut().take(count) {
+            drop(slot.take());
+        }
+    }
+}
+
+/// Flush all entries from both `dcache` and `icache`.
+///
+/// Drops every cached `Arc<dyn Inode>` strictly outside all shard locks.
+pub(crate) fn invalidate_all() {
+    let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while dmask != 0 {
+        let shard_idx = dmask.trailing_zeros() as usize;
+        dmask &= dmask - 1;
+        if shard_idx >= DCACHE_SHARDS {
+            break;
+        }
+        let mut shard = DCACHE[shard_idx].lock();
+        if shard.clear() > 0 {
+            sync_dcache_bit(shard_idx, 0);
+        }
+    }
+
+    let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while imask != 0 {
+        let shard_idx = imask.trailing_zeros() as usize;
+        imask &= imask - 1;
+        if shard_idx >= ICACHE_SHARDS {
+            break;
+        }
+        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
+            [const { None }; ICACHE_ENTRIES_PER_SHARD];
+        let count = {
+            let mut shard = ICACHE[shard_idx].lock();
+            let n = shard.clear(&mut drained);
+            if n > 0 {
+                sync_icache_bit(shard_idx, 0);
+            }
+            n
+        };
+        for slot in drained.iter_mut().take(count) {
+            drop(slot.take());
+        }
+    }
+}
+
+// ============================================================================
+// Public Shrinker & Introspection API
+// ============================================================================
+
+/// Evict up to `target` least-recently-used dentries (preferring negative
+/// dentries first). Returns the number of dentries actually evicted.
+pub fn shrink_dcache(target: usize) -> usize {
+    if target == 0 {
+        return 0;
+    }
+    let mut evicted = 0usize;
+    let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while dmask != 0 && evicted < target {
+        let shard_idx = dmask.trailing_zeros() as usize;
+        dmask &= dmask - 1;
+        if shard_idx >= DCACHE_SHARDS {
+            break;
+        }
+        let mut shard = DCACHE[shard_idx].lock();
+        let n = shard.shrink(target - evicted);
+        if n > 0 {
+            sync_dcache_bit(shard_idx, shard.total_count());
+            evicted += n;
+        }
+    }
+    if evicted > 0 {
+        // lint-fetch-add: allow
+        DCACHE_EVICTIONS.fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+    evicted
+}
+
+/// Evict up to `target` least-recently-used cached inodes, dropping their
+/// `Arc<dyn Inode>` handles strictly outside all shard locks.
+pub fn shrink_icache(target: usize) -> usize {
+    if target == 0 {
+        return 0;
+    }
+    let mut evicted = 0usize;
+    let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while imask != 0 && evicted < target {
+        let shard_idx = imask.trailing_zeros() as usize;
+        imask &= imask - 1;
+        if shard_idx >= ICACHE_SHARDS {
+            break;
+        }
+        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
+            [const { None }; ICACHE_ENTRIES_PER_SHARD];
+        let count = {
+            let mut shard = ICACHE[shard_idx].lock();
+            let n = shard.shrink(target - evicted, &mut drained);
+            if n > 0 {
+                sync_icache_bit(shard_idx, usize::from(shard.count));
+            }
+            n
+        };
+        for slot in drained.iter_mut().take(count) {
+            drop(slot.take());
+        }
+        evicted += count;
+    }
+    if evicted > 0 {
+        // lint-fetch-add: allow
+        ICACHE_EVICTIONS.fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+    evicted
+}
+
+/// Drop all cached dentries and inodes (Linux `/proc/sys/vm/drop_caches` analog).
+pub fn drop_caches() {
+    invalidate_all();
+}
+
+/// Capture a point-in-time snapshot of VFS `dcache` and `icache` statistics.
+pub fn cache_stats() -> VfsCacheStats {
+    let mut dcache_entries = 0usize;
+    let mut dcache_neg_entries = 0usize;
+    let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while dmask != 0 {
+        let shard_idx = dmask.trailing_zeros() as usize;
+        dmask &= dmask - 1;
+        if shard_idx >= DCACHE_SHARDS {
+            break;
+        }
+        let shard = DCACHE[shard_idx].lock();
+        dcache_entries += shard.total_count();
+        dcache_neg_entries += usize::from(shard.neg_count);
+    }
+
+    let mut icache_entries = 0usize;
+    let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while imask != 0 {
+        let shard_idx = imask.trailing_zeros() as usize;
+        imask &= imask - 1;
+        if shard_idx >= ICACHE_SHARDS {
+            break;
+        }
+        let shard = ICACHE[shard_idx].lock();
+        icache_entries += usize::from(shard.count);
+    }
+
+    VfsCacheStats {
+        dcache_hits: DCACHE_HITS.load(Ordering::Relaxed),
+        dcache_neg_hits: DCACHE_NEG_HITS.load(Ordering::Relaxed),
+        dcache_misses: DCACHE_MISSES.load(Ordering::Relaxed),
+        dcache_evictions: DCACHE_EVICTIONS.load(Ordering::Relaxed),
+        dcache_entries,
+        dcache_neg_entries,
+        icache_hits: ICACHE_HITS.load(Ordering::Relaxed),
+        icache_misses: ICACHE_MISSES.load(Ordering::Relaxed),
+        icache_evictions: ICACHE_EVICTIONS.load(Ordering::Relaxed),
+        icache_entries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ramfs::RamFs;
+    use crate::topology;
+    use crate::types::FileMode;
+    use alloc::format;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct CountingCacheFs {
+        inner: Arc<RamFs>,
+        lookups: AtomicUsize,
+        healthy: AtomicBool,
+        mode: VfsCacheMode,
+    }
+
+    impl CountingCacheFs {
+        fn new(cacheable: bool) -> Arc<Self> {
+            Self::with_mode(if cacheable {
+                VfsCacheMode::WeakInode
+            } else {
+                VfsCacheMode::Disabled
+            })
+        }
+
+        fn with_mode(mode: VfsCacheMode) -> Arc<Self> {
+            // lint-fallible: INFALLIBLE-OK(unit-test fixture only)
+            Arc::new(Self {
+                inner: RamFs::try_new().expect("ramfs"),
+                lookups: AtomicUsize::new(0),
+                healthy: AtomicBool::new(true),
+                mode,
+            })
+        }
+    }
+
+    impl FileSystem for CountingCacheFs {
+        fn fs_id(&self) -> u64 {
+            self.inner.fs_id()
+        }
+        fn fs_type(&self) -> &'static str {
+            self.inner.fs_type()
+        }
+        fn vfs_cache_mode(&self) -> VfsCacheMode {
+            self.mode
+        }
+        fn is_cache_healthy(&self) -> bool {
+            self.healthy.load(Ordering::Acquire)
+        }
+        fn root_inode(&self) -> Arc<dyn Inode> {
+            self.inner.root_inode()
+        }
+        fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+            // lint-fetch-add: allow
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if !self.healthy.load(Ordering::Acquire) {
+                return Err(FsError::Io);
+            }
+            self.inner.lookup(parent, name)
+        }
+        fn create(
+            &self,
+            parent: &Arc<dyn Inode>,
+            name: &str,
+            mode: FileMode,
+            context: &crate::topology::MutationContext<'_>,
+        ) -> Result<Arc<dyn Inode>, FsError> {
+            self.inner.create(parent, name, mode, context)
+        }
+        fn unlink(
+            &self,
+            parent: &Arc<dyn Inode>,
+            name: &str,
+            expected_ino: u64,
+            must_be_dir: Option<bool>,
+            context: &crate::topology::MutationContext<'_>,
+        ) -> Result<(), FsError> {
+            self.inner
+                .unlink(parent, name, expected_ino, must_be_dir, context)
+        }
+    }
+
+    #[test]
+    fn dcache_and_icache_serve_positive_and_negative_hits_without_backend_lookup() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let cfs = CountingCacheFs::new(true);
+        let fs: Arc<dyn FileSystem> = cfs.clone();
+        let root = fs.root_inode();
+
+        let created = {
+            let guard = topology::write();
+            fs.create(&root, "alpha", FileMode::regular(0o644), &guard.setup(0, 0))
+                .expect("create alpha")
+        };
+
+        // First positive lookup misses cache and calls backend once.
+        let hit1 = lookup_cached(&fs, &root, "alpha").expect("lookup alpha 1");
+        assert_eq!(hit1.ino(), created.ino());
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 1);
+
+        // Subsequent positive lookups are served completely from dcache+icache.
+        let hit2 = lookup_cached(&fs, &root, "alpha").expect("lookup alpha 2");
+        assert_eq!(hit2.ino(), created.ino());
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 1);
+
+        // First negative lookup misses cache and calls backend once.
+        assert_eq!(
+            lookup_cached(&fs, &root, "missing").err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 2);
+
+        // Repeated negative lookup hits negative dcache without calling backend.
+        assert_eq!(
+            lookup_cached(&fs, &root, "missing").err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 2);
+
+        invalidate_fs(fs.fs_id());
+    }
+
+    #[test]
+    fn dcache_negative_flood_never_evicts_hot_positive_entries() {
+        let mut shard = DcacheShard::new();
+        let fs_id = 0x1001;
+        let parent_ino = 1;
+
+        // Populate 16 hot positive entries into this single shard.
+        for i in 0..16u64 {
+            let name = format!("pos_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            shard.put(
+                fs_id,
+                parent_ino,
+                name.as_bytes(),
+                h,
+                b,
+                DcacheValue::Positive(100 + i),
+            );
+        }
+        assert_eq!(shard.pos_count, 16);
+
+        // Flood 200 distinct negative lookups into the same shard.
+        for i in 0..200u64 {
+            let name = format!("neg_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            shard.put(
+                fs_id,
+                parent_ino,
+                name.as_bytes(),
+                h,
+                b,
+                DcacheValue::Negative,
+            );
+        }
+
+        assert_eq!(usize::from(shard.neg_count), DCACHE_MAX_NEGATIVE_PER_SHARD);
+        assert_eq!(shard.pos_count, 16);
+        // Every single hot positive entry must still be present!
+        for i in 0..16u64 {
+            let name = format!("pos_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            assert_eq!(
+                shard.lookup(fs_id, parent_ino, name.as_bytes(), h, b),
+                Some(DcacheValue::Positive(100 + i))
+            );
+        }
+    }
+
+    #[test]
+    fn dcache_targeted_invalidation_preserves_unrelated_hot_entries() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let cfs = CountingCacheFs::new(true);
+        let fs: Arc<dyn FileSystem> = cfs.clone();
+        let root = fs.root_inode();
+
+        let (keep, victim) = {
+            let guard = topology::write();
+            let a = fs
+                .create(&root, "keep", FileMode::regular(0o644), &guard.setup(0, 0))
+                .expect("create keep");
+            let b = fs
+                .create(
+                    &root,
+                    "victim",
+                    FileMode::regular(0o644),
+                    &guard.setup(0, 0),
+                )
+                .expect("create victim");
+            (a, b)
+        };
+
+        assert_eq!(lookup_cached(&fs, &root, "keep").unwrap().ino(), keep.ino());
+        assert_eq!(
+            lookup_cached(&fs, &root, "victim").unwrap().ino(),
+            victim.ino()
+        );
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 2);
+
+        // Targeted unlink invalidates ONLY `victim` (releasing its icache ref
+        // before `fs.unlink`), while `keep` stays hot in dcache + icache!
+        {
+            let guard = topology::write_targeted();
+            invalidate_for_unlink(&fs, root.ino(), "victim", victim.ino(), false);
+            assert!(probe_icache(fs.fs_id(), victim.ino()).is_none());
+            let victim_ino = victim.ino();
+            drop(victim);
+            fs.unlink(&root, "victim", victim_ino, Some(false), &guard.setup(0, 0))
+                .expect("unlink victim");
+        }
+
+        // `keep` is still a cache hit (backend lookup counter unchanged)!
+        assert_eq!(lookup_cached(&fs, &root, "keep").unwrap().ino(), keep.ino());
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 2);
+
+        // `victim` misses cache and reports NotFound.
+        assert_eq!(
+            lookup_cached(&fs, &root, "victim").err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 3);
+
+        invalidate_fs(fs.fs_id());
+    }
+
+    #[test]
+    fn dcache_bypasses_unhealthy_and_non_cacheable_filesystems() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let cfs = CountingCacheFs::new(true);
+        let fs: Arc<dyn FileSystem> = cfs.clone();
+        let root = fs.root_inode();
+
+        {
+            let guard = topology::write();
+            let _ = fs
+                .create(
+                    &root,
+                    "iofile",
+                    FileMode::regular(0o644),
+                    &guard.setup(0, 0),
+                )
+                .expect("create iofile");
+        }
+        assert!(lookup_cached(&fs, &root, "iofile").is_ok());
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 1);
+
+        // Simulate Ext2Fs I/O fault latch: cache must NOT serve stale hit!
+        cfs.healthy.store(false, Ordering::Release);
+        assert_eq!(lookup_cached(&fs, &root, "iofile").err(), Some(FsError::Io));
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 2);
+        cfs.healthy.store(true, Ordering::Release);
+        invalidate_fs(fs.fs_id());
+
+        // Non-cacheable dynamic filesystem must always call backend.
+        let dyn_cfs = CountingCacheFs::new(false);
+        let dyn_fs: Arc<dyn FileSystem> = dyn_cfs.clone();
+        let dyn_root = dyn_fs.root_inode();
+        {
+            let guard = topology::write();
+            let _ = dyn_fs
+                .create(
+                    &dyn_root,
+                    "proc_entry",
+                    FileMode::regular(0o444),
+                    &guard.setup(0, 0),
+                )
+                .expect("create proc_entry");
+        }
+        assert!(lookup_cached(&dyn_fs, &dyn_root, "proc_entry").is_ok());
+        assert!(lookup_cached(&dyn_fs, &dyn_root, "proc_entry").is_ok());
+        assert_eq!(dyn_cfs.lookups.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dcache_and_icache_shrink_and_invalidate_fs_release_entries() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let cfs = CountingCacheFs::new(true);
+        let fs: Arc<dyn FileSystem> = cfs.clone();
+        let root = fs.root_inode();
+        let fs_id = fs.fs_id();
+
+        let mut inodes = alloc::vec::Vec::new();
+        {
+            let guard = topology::write();
+            for i in 0..8 {
+                let name = format!("f_{}", i);
+                let node = fs
+                    .create(&root, &name, FileMode::regular(0o644), &guard.setup(0, 0))
+                    .expect("create");
+                inodes.push(node);
+            }
+        }
+
+        // Exercise shard-local shrink deterministically (independent of parallel tests).
+        let mut dshard = DcacheShard::new();
+        let mut ishard = IcacheShard::new();
+        for (i, node) in inodes.iter().enumerate() {
+            let name = format!("f_{}", i);
+            let dh = hash_dentry_key(fs_id, root.ino(), name.as_bytes());
+            let (_, db) = dcache_shard_and_bucket(dh);
+            dshard.put(
+                fs_id,
+                root.ino(),
+                name.as_bytes(),
+                dh,
+                db,
+                DcacheValue::Positive(node.ino()),
+            );
+            let ih = hash_inode_key(fs_id, node.ino());
+            let (_, ib) = icache_shard_and_bucket(ih);
+            let (ev, _) = ishard.put(fs_id, node.ino(), ib, CachedInode::Strong(Arc::clone(node)));
+            assert!(ev.is_none());
+        }
+        // Add 2 negative dentries: shrink must evict negatives first before positives.
+        for i in 0..2 {
+            let name = format!("neg_{}", i);
+            let dh = hash_dentry_key(fs_id, root.ino(), name.as_bytes());
+            let (_, db) = dcache_shard_and_bucket(dh);
+            dshard.put(
+                fs_id,
+                root.ino(),
+                name.as_bytes(),
+                dh,
+                db,
+                DcacheValue::Negative,
+            );
+        }
+        assert_eq!(dshard.total_count(), 10);
+        assert_eq!(dshard.neg_count, 2);
+        assert_eq!(dshard.shrink(3), 3);
+        assert_eq!(dshard.neg_count, 0);
+        assert_eq!(dshard.pos_count, 7);
+
+        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
+            [const { None }; ICACHE_ENTRIES_PER_SHARD];
+        assert_eq!(ishard.shrink(3, &mut drained), 3);
+        assert_eq!(ishard.count, 5);
+        drop(drained);
+
+        // Verify global `invalidate_fs` drops every reference for `fs_id`.
+        for i in 0..8 {
+            let name = format!("f_{}", i);
+            assert!(lookup_cached(&fs, &root, &name).is_ok());
+        }
+        assert!(probe_icache(fs_id, inodes[0].ino()).is_some());
+        invalidate_fs(fs_id);
+        for node in &inodes {
+            assert!(probe_icache(fs_id, node.ino()).is_none());
+        }
+    }
+
+    #[test]
+    fn dcache_rename_invalidation_clears_old_new_and_overwritten_dest() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let cfs = CountingCacheFs::new(true);
+        let fs: Arc<dyn FileSystem> = cfs.clone();
+        let root = fs.root_inode();
+
+        let (src, dst, keep) = {
+            let guard = topology::write();
+            let s = fs
+                .create(&root, "src", FileMode::regular(0o644), &guard.setup(0, 0))
+                .expect("create src");
+            let d = fs
+                .create(&root, "dst", FileMode::regular(0o644), &guard.setup(0, 0))
+                .expect("create dst");
+            let k = fs
+                .create(&root, "keep", FileMode::regular(0o644), &guard.setup(0, 0))
+                .expect("create keep");
+            (s, d, k)
+        };
+
+        assert_eq!(lookup_cached(&fs, &root, "src").unwrap().ino(), src.ino());
+        assert_eq!(lookup_cached(&fs, &root, "dst").unwrap().ino(), dst.ino());
+        assert_eq!(lookup_cached(&fs, &root, "keep").unwrap().ino(), keep.ino());
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 3);
+
+        invalidate_for_rename(
+            &fs,
+            root.ino(),
+            "src",
+            root.ino(),
+            "dst",
+            Some((dst.ino(), false)),
+        );
+        assert!(probe_dcache(fs.fs_id(), root.ino(), b"src").is_none());
+        assert!(probe_dcache(fs.fs_id(), root.ino(), b"dst").is_none());
+        assert!(probe_icache(fs.fs_id(), dst.ino()).is_none());
+        // Source inode and unrelated `keep` stay warm!
+        assert!(probe_icache(fs.fs_id(), src.ino()).is_some());
+        assert_eq!(lookup_cached(&fs, &root, "keep").unwrap().ino(), keep.ino());
+        assert_eq!(cfs.lookups.load(Ordering::SeqCst), 3);
+
+        invalidate_fs(fs.fs_id());
+    }
+
+    #[test]
+    fn icache_lru_evicts_oldest_and_drops_outside_shard_lock() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        let ram = RamFs::try_new().expect("ramfs");
+        let fs: Arc<dyn FileSystem> = ram.clone();
+        let root = fs.root_inode();
+        let mut shard = IcacheShard::new();
+        let fs_id = fs.fs_id();
+
+        let mut inodes = alloc::vec::Vec::new();
+        {
+            let guard = topology::write();
+            for i in 0..(ICACHE_ENTRIES_PER_SHARD + 2) {
+                let name = format!("ino_{}", i);
+                let node = fs
+                    .create(&root, &name, FileMode::regular(0o644), &guard.setup(0, 0))
+                    .expect("create");
+                inodes.push(node);
+            }
+        }
+
+        // Fill shard to exact capacity (64 entries).
+        for node in inodes.iter().take(ICACHE_ENTRIES_PER_SHARD) {
+            let h = hash_inode_key(fs_id, node.ino());
+            let (_, b) = icache_shard_and_bucket(h);
+            let (evicted, did_evict) =
+                shard.put(fs_id, node.ino(), b, CachedInode::Strong(Arc::clone(node)));
+            assert!(evicted.is_none());
+            assert!(!did_evict);
+        }
+        assert_eq!(usize::from(shard.count), ICACHE_ENTRIES_PER_SHARD);
+
+        // Touch slot 0 so slot 1 becomes the LRU tail!
+        let h0 = hash_inode_key(fs_id, inodes[0].ino());
+        let (_, b0) = icache_shard_and_bucket(h0);
+        assert!(shard.lookup(fs_id, inodes[0].ino(), b0).is_some());
+
+        // Inserting entry 64 must evict slot 1 (NOT slot 0)!
+        let n64 = &inodes[ICACHE_ENTRIES_PER_SHARD];
+        let h64 = hash_inode_key(fs_id, n64.ino());
+        let (_, b64) = icache_shard_and_bucket(h64);
+        let (evicted, did_evict) =
+            shard.put(fs_id, n64.ino(), b64, CachedInode::Strong(Arc::clone(n64)));
+        assert!(did_evict);
+        assert_eq!(
+            evicted
+                .expect("evicted entry")
+                .upgrade()
+                .expect("live")
+                .ino(),
+            inodes[1].ino()
+        );
+        assert!(shard.lookup(fs_id, inodes[0].ino(), b0).is_some());
+
+        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
+            [const { None }; ICACHE_ENTRIES_PER_SHARD];
+        let n = shard.clear(&mut drained);
+        assert_eq!(n, ICACHE_ENTRIES_PER_SHARD);
+        drop(drained);
+    }
+
+    #[test]
+    fn icache_weak_mode_does_not_inflate_strong_count_and_strong_mode_retains_inode() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+
+        // WeakInode mode (RamFs/Initramfs): icache never adds a strong Arc ref.
+        let weak_cfs = CountingCacheFs::with_mode(VfsCacheMode::WeakInode);
+        let weak_fs: Arc<dyn FileSystem> = weak_cfs.clone();
+        let weak_root = weak_fs.root_inode();
+        let weak_file = {
+            let guard = topology::write();
+            weak_fs
+                .create(
+                    &weak_root,
+                    "w",
+                    FileMode::regular(0o644),
+                    &guard.setup(0, 0),
+                )
+                .expect("create w")
+        };
+        let base_strong = Arc::strong_count(&weak_file);
+        let found = lookup_cached(&weak_fs, &weak_root, "w").expect("lookup w");
+        drop(found);
+        assert_eq!(
+            Arc::strong_count(&weak_file),
+            base_strong,
+            "WeakInode mode must not inflate strong_count"
+        );
+        assert!(probe_icache(weak_fs.fs_id(), weak_file.ino()).is_some());
+        invalidate_fs(weak_fs.fs_id());
+
+        // StrongInode mode (Ext2Fs/SquashFs): icache holds a strong ref until invalidated.
+        let strong_cfs = CountingCacheFs::with_mode(VfsCacheMode::StrongInode);
+        let strong_fs: Arc<dyn FileSystem> = strong_cfs.clone();
+        let strong_root = strong_fs.root_inode();
+        let strong_file = {
+            let guard = topology::write();
+            strong_fs
+                .create(
+                    &strong_root,
+                    "s",
+                    FileMode::regular(0o644),
+                    &guard.setup(0, 0),
+                )
+                .expect("create s")
+        };
+        let base_strong = Arc::strong_count(&strong_file);
+        let found = lookup_cached(&strong_fs, &strong_root, "s").expect("lookup s");
+        drop(found);
+        assert_eq!(
+            Arc::strong_count(&strong_file),
+            base_strong + 1,
+            "StrongInode mode must keep disk inode resident in icache"
+        );
+        invalidate_fs(strong_fs.fs_id());
+        assert_eq!(Arc::strong_count(&strong_file), base_strong);
+    }
+
+    #[test]
+    fn non_unique_ino_archive_filesystems_stay_disabled_for_vfs_cache() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        // Minimal valid newc CPIO archive with only the TRAILER!!! sentinel.
+        let mut cpio = alloc::vec::Vec::new();
+        cpio.extend_from_slice(
+            b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000TRAILER!!!\0\0\0\0",
+        );
+        let initramfs = crate::initramfs::Initramfs::from_cpio(&cpio).expect("initramfs");
+        assert_eq!(initramfs.vfs_cache_mode(), VfsCacheMode::Disabled);
+        assert!(!initramfs.supports_vfs_cache());
+    }
+
+    #[test]
+    fn overlay_setattr_copy_up_invalidates_cached_negative_upper_dentry() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let lower_ram = RamFs::try_new().expect("lower ramfs");
+        let upper_ram = RamFs::try_new().expect("upper ramfs");
+        let lower_fs: Arc<dyn FileSystem> = lower_ram.clone();
+        let upper_fs: Arc<dyn FileSystem> = upper_ram.clone();
+
+        let (upper_dir, work_dir) = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let _ = lower_fs
+                .create(
+                    &lower_fs.root_inode(),
+                    "file",
+                    FileMode::regular(0o644),
+                    &ctx,
+                )
+                .expect("create lower file");
+            let u = upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "upper",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .expect("create upperdir");
+            let w = upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "work",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .expect("create workdir");
+            (u, w)
+        };
+
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                lower_fs.clone(),
+                lower_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push lower");
+        let ovl = crate::overlayfs::OverlayFs::try_new(
+            lowers,
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_dir.clone(),
+            )),
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_dir,
+            )),
+        )
+        .expect("overlay mount");
+
+        // Cache a negative dentry `ENOENT` for `/upper/file` directly on the backing upper fs.
+        assert_eq!(
+            lookup_cached(&upper_fs, &upper_dir, "file").err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(
+            probe_dcache(upper_fs.fs_id(), upper_dir.ino(), b"file"),
+            Some(DcacheValue::Negative)
+        );
+
+        // Perform a metadata-only `setattr` (`chmod`) through OverlayFS under
+        // `topology::write_inode_metadata()`, which copies up `/upper/file`.
+        let merged_file = ovl
+            .lookup(&ovl.root_inode(), "file")
+            .expect("lookup merged file");
+        {
+            let guard = topology::write_inode_metadata();
+            let attr = crate::types::SetAttr {
+                mode: Some(0o600),
+                ..Default::default()
+            };
+            merged_file
+                .setattr(&attr, &guard.setup(0, 0))
+                .expect("overlay setattr copy-up");
+        }
+
+        // Backing upper dcache must NOT return the stale negative `ENOENT`!
+        let copied_up = lookup_cached(&upper_fs, &upper_dir, "file")
+            .expect("upper file must be visible immediately after overlay setattr copy-up");
+        assert_eq!(copied_up.stat().expect("upper stat").mode.perm, 0o600);
+
+        invalidate_fs(upper_fs.fs_id());
+        invalidate_fs(lower_fs.fs_id());
+    }
+
+    #[test]
+    fn dcache_full_positive_working_set_is_preserved_against_negative_probes() {
+        let mut shard = DcacheShard::new();
+        let fs_id = 0x2002;
+        let parent_ino = 7;
+
+        // Fill all 64 slots of the shard with positive entries.
+        for i in 0..DCACHE_ENTRIES_PER_SHARD as u64 {
+            let name = format!("hot_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            shard.put(
+                fs_id,
+                parent_ino,
+                name.as_bytes(),
+                h,
+                b,
+                DcacheValue::Positive(1000 + i),
+            );
+        }
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD);
+        assert_eq!(shard.neg_count, 0);
+
+        // Probing missing names into a 100%-positive shard must NOT evict any positive entry!
+        for i in 0..16u64 {
+            let name = format!("miss_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            assert!(!shard.put(
+                fs_id,
+                parent_ino,
+                name.as_bytes(),
+                h,
+                b,
+                DcacheValue::Negative,
+            ));
+        }
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD);
+        assert_eq!(shard.neg_count, 0);
+        for i in 0..DCACHE_ENTRIES_PER_SHARD as u64 {
+            let name = format!("hot_{}", i);
+            let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
+            let (_, b) = dcache_shard_and_bucket(h);
+            assert_eq!(
+                shard.lookup(fs_id, parent_ino, name.as_bytes(), h, b),
+                Some(DcacheValue::Positive(1000 + i))
+            );
+        }
+
+        // Remove 1 positive, insert 1 negative, then re-insert the 64th positive:
+        // positive pressure must reclaim the single idle negative entry!
+        let h0 = hash_dentry_key(fs_id, parent_ino, b"hot_0");
+        let (_, b0) = dcache_shard_and_bucket(h0);
+        assert!(shard.remove_one(fs_id, parent_ino, b"hot_0", h0, b0));
+        let hm = hash_dentry_key(fs_id, parent_ino, b"idle_neg");
+        let (_, bm) = dcache_shard_and_bucket(hm);
+        shard.put(
+            fs_id,
+            parent_ino,
+            b"idle_neg",
+            hm,
+            bm,
+            DcacheValue::Negative,
+        );
+        assert_eq!(shard.neg_count, 1);
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD - 1);
+
+        assert!(shard.put(
+            fs_id,
+            parent_ino,
+            b"hot_0",
+            h0,
+            b0,
+            DcacheValue::Positive(1000),
+        ));
+        assert_eq!(shard.neg_count, 0);
+        assert_eq!(usize::from(shard.pos_count), DCACHE_ENTRIES_PER_SHARD);
+        assert!(shard
+            .lookup(fs_id, parent_ino, b"idle_neg", hm, bm)
+            .is_none());
+    }
+}

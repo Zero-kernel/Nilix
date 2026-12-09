@@ -1029,6 +1029,37 @@ impl Vfs {
 
     pub fn remove_namespace_id(&self, id: NamespaceId) {
         let removed = self.mount_tables.write().remove(&id);
+        if let Some(ref table) = removed {
+            let mut fs_ids = [0u64; 64];
+            let mut count = 0usize;
+            let mut overflow = false;
+            {
+                let view = table.view.read();
+                for mount in view.mounts.values() {
+                    if !mount.fs.supports_vfs_cache() {
+                        continue;
+                    }
+                    let fs_id = mount.fs.fs_id();
+                    if fs_ids[..count].contains(&fs_id) {
+                        continue;
+                    }
+                    if count < fs_ids.len() {
+                        fs_ids[count] = fs_id;
+                        count += 1;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+            if overflow {
+                crate::cache::invalidate_all();
+            } else {
+                for &fs_id in &fs_ids[..count] {
+                    crate::cache::invalidate_fs(fs_id);
+                }
+            }
+        }
         drop(removed);
     }
 
@@ -4669,7 +4700,7 @@ impl Vfs {
         };
         let prepared = PreparedFileHandle::try_new()?;
         let (mount, inode, writer_guard) = {
-            let topology = topology::write();
+            let topology = topology::write_targeted();
             let view = table.view.read();
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
@@ -4708,12 +4739,14 @@ impl Vfs {
                 eff_perm &= !0o6000;
             }
             let mutation = topology.setup(euid, egid);
+            crate::cache::invalidate_for_create(&parent.mount.fs, parent.inode.ino(), leaf);
             let inode = parent.mount.fs.create(
                 &parent.inode,
                 leaf,
                 FileMode::regular(eff_perm),
                 &mutation,
             )?;
+            crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
             parent.mount.clear_expire_mark();
             (parent.mount, inode, writer_guard)
         };
@@ -4743,7 +4776,7 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -4768,12 +4801,14 @@ impl Vfs {
         }
         let eff_perm = ((mode as u16) & 0o7777) & !umask;
         let mutation = topology.setup(euid, egid);
-        let _ = parent.mount.fs.create(
+        crate::cache::invalidate_for_create(&parent.mount.fs, parent.inode.ino(), leaf);
+        let created = parent.mount.fs.create(
             &parent.inode,
             leaf,
             FileMode::directory(eff_perm),
             &mutation,
         )?;
+        crate::cache::on_inode_created(&parent.mount.fs, created.ino(), created.is_dir());
         parent.mount.clear_expire_mark();
         Ok(Some(()))
     }
@@ -5145,7 +5180,7 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -5181,6 +5216,13 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let victim_ino = victim.ino();
+        crate::cache::invalidate_for_unlink(
+            &parent.mount.fs,
+            parent.inode.ino(),
+            leaf,
+            victim_ino,
+            victim_is_dir,
+        );
         drop(victim);
         let mutation = topology.setup(euid, egid);
         parent
@@ -5218,7 +5260,7 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -5306,6 +5348,7 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let mutation = topology.setup(euid, egid);
+        crate::cache::invalidate_for_create(&new_parent.mount.fs, new_parent.inode.ino(), new_name);
         new_parent
             .mount
             .fs
@@ -5333,7 +5376,7 @@ impl Vfs {
         let Some(table) = self.root_mount_table.get() else {
             return Ok(None);
         };
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let view = table.view.read();
         if kernel_core::process::syscall_slow_event_seq() != event_seq {
             return Ok(None);
@@ -5442,6 +5485,16 @@ impl Vfs {
             None
         };
         let mutation = topology.setup(euid, egid);
+        crate::cache::invalidate_for_rename(
+            &old_parent.mount.fs,
+            old_parent.inode.ino(),
+            old_name,
+            new_parent.inode.ino(),
+            new_name,
+            dest.as_ref()
+                .filter(|d| d.ino() != source.ino())
+                .map(|d| (d.ino(), d.is_dir())),
+        );
         old_parent.mount.fs.rename(
             &old_parent.inode,
             old_name,
@@ -6273,7 +6326,7 @@ impl Vfs {
                 None,
             )
         } else {
-            let topology = topology::write();
+            let topology = topology::write_targeted();
             let mutation = topology.context(&context);
             let view = table.view.read();
             context.revalidate()?;
@@ -6336,10 +6389,12 @@ impl Vfs {
                     open_parent_dir = Some(Arc::clone(&parent.inode));
                     let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
                     let parent_ino = parent.inode.ino();
+                    crate::cache::invalidate_for_create(&parent.mount.fs, parent_ino, &name);
                     let inode = parent
                         .mount
                         .fs
                         .create(&parent.inode, &name, mode, &mutation)?;
+                    crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
                     (
                         ResolvedPath {
                             mount: parent.mount,
@@ -6680,7 +6735,7 @@ impl Vfs {
             Some((parent, name, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -6717,11 +6772,13 @@ impl Vfs {
         let fs_id = current.inode.fs_id();
         let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
+        crate::cache::invalidate_for_create(&current.mount.fs, parent_ino, &current_name);
         let created = current
             .mount
             .fs
             .create(&current.inode, &current_name, mode, &mutation)?;
         let child_ino = created.ino();
+        crate::cache::on_inode_created(&current.mount.fs, child_ino, created.is_dir());
         let obj = crate::traits::make_fanotify_object(&current.mount, &created);
         drop(view);
         drop(mutation);
@@ -6803,7 +6860,7 @@ impl Vfs {
             return Ok(());
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -6830,11 +6887,13 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        current
+        crate::cache::invalidate_for_create(&current.mount.fs, current.inode.ino(), &name);
+        let sym = current
             .mount
             .fs
-            .symlink(&current.inode, &name, target, &mutation)
-            .map(|_| ())
+            .symlink(&current.inode, &name, target, &mutation)?;
+        crate::cache::on_inode_created(&current.mount.fs, sym.ino(), false);
+        Ok(())
     }
     pub fn symlink(&self, name: &str, target: &str) -> Result<(), FsError> {
         self.symlink_using(name, target, OperationContext::current()?)
@@ -6976,7 +7035,7 @@ impl Vfs {
             Some((parent, name, victim, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -7025,6 +7084,13 @@ impl Vfs {
         let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
         let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
         let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
+        crate::cache::invalidate_for_unlink(
+            &current.mount.fs,
+            parent_ino,
+            &current_name,
+            victim_ino,
+            victim_is_dir,
+        );
         let victim_exclusive = Arc::strong_count(&current_victim) == 1;
         drop(current_victim);
         current.mount.fs.unlink(
@@ -7248,7 +7314,7 @@ impl Vfs {
             ))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -7331,6 +7397,17 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
+        crate::cache::invalidate_for_rename(
+            &current_old.mount.fs,
+            current_old.inode.ino(),
+            &current_old_name,
+            current_new.inode.ino(),
+            &current_new_name,
+            current_dest
+                .as_ref()
+                .filter(|d| d.ino() != current_source.ino())
+                .map(|d| (d.ino(), d.is_dir())),
+        );
         current_old.mount.fs.rename(
             &current_old.inode,
             &current_old_name,
@@ -9470,7 +9547,7 @@ impl Vfs {
             return Ok(());
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -9500,6 +9577,13 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
+        crate::cache::invalidate_for_unlink(
+            &current.mount.fs,
+            current.inode.ino(),
+            &name,
+            expected_ino,
+            false,
+        );
         drop(current_victim);
         drop(victim);
         current
@@ -9633,7 +9717,7 @@ impl Vfs {
             Some((parent, name, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -9674,6 +9758,7 @@ impl Vfs {
         let fs_id = current.inode.fs_id();
         let mount_id = current.mount.id;
         let parent_ino = current.inode.ino();
+        crate::cache::invalidate_for_create(&current.mount.fs, parent_ino, &current_name);
         let created = match rdev {
             Some(dev) => current.mount.fs.mknod_device(
                 &current.inode,
@@ -9688,6 +9773,7 @@ impl Vfs {
                 .create(&current.inode, &current_name, mode, &mutation)?,
         };
         let child_ino = created.ino();
+        crate::cache::on_inode_created(&current.mount.fs, child_ino, created.is_dir());
         let obj = crate::traits::make_fanotify_object(&current.mount, &created);
         drop(view);
         drop(mutation);
@@ -9806,7 +9892,7 @@ impl Vfs {
             Some((parent, name, victim, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -9850,6 +9936,13 @@ impl Vfs {
         let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
         let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
         let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
+        crate::cache::invalidate_for_unlink(
+            &current.mount.fs,
+            parent_ino,
+            &current_name,
+            victim_ino,
+            victim_is_dir,
+        );
         let victim_exclusive = Arc::strong_count(&current_victim) == 1;
         drop(current_victim);
         current.mount.fs.unlink(
@@ -10079,7 +10172,7 @@ impl Vfs {
             ))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -10162,6 +10255,17 @@ impl Vfs {
             return Err(FsError::ReadOnly);
         }
         let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
+        crate::cache::invalidate_for_rename(
+            &current_old.mount.fs,
+            current_old.inode.ino(),
+            &current_old_name,
+            current_new.inode.ino(),
+            &current_new_name,
+            current_dest
+                .as_ref()
+                .filter(|d| d.ino() != current_source.ino())
+                .map(|d| (d.ino(), d.is_dir())),
+        );
         current_old.mount.fs.rename(
             &current_old.inode,
             &current_old_name,
@@ -10294,7 +10398,7 @@ impl Vfs {
             return Ok(());
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -10326,11 +10430,13 @@ impl Vfs {
         if current.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
-        current
+        crate::cache::invalidate_for_create(&current.mount.fs, current.inode.ino(), &name);
+        let sym = current
             .mount
             .fs
-            .symlink(&current.inode, &name, target, &mutation)
-            .map(|_| ())
+            .symlink(&current.inode, &name, target, &mutation)?;
+        crate::cache::on_inode_created(&current.mount.fs, sym.ino(), false);
+        Ok(())
     }
 
     pub fn readlink_at(&self, dirfd: i32, name: &str) -> Result<String, FsError> {
@@ -12679,7 +12785,7 @@ impl Vfs {
             Some((target, new_parent, new_name, touched_blocking))
         };
         let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write();
+        let topology = topology::write_targeted();
         let mutation = topology.context(&context);
         let view = table.view.read();
         context.revalidate()?;
@@ -12707,6 +12813,11 @@ impl Vfs {
         if cur_parent.mount.is_readonly() {
             return Err(FsError::ReadOnly);
         }
+        crate::cache::invalidate_for_create(
+            &cur_parent.mount.fs,
+            cur_parent.inode.ino(),
+            &cur_name,
+        );
         cur_parent
             .mount
             .fs

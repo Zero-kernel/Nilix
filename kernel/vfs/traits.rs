@@ -22,6 +22,29 @@ pub struct DirectoryParent {
     pub attached: bool,
 }
 
+/// Caching policy for VFS `dcache` and `icache`.
+///
+/// Backends opting into `WeakInode` or `StrongInode` MUST guarantee that
+/// `(fs_id(), inode.ino())` uniquely identifies each distinct inode object
+/// within the filesystem (e.g. `RamFs`/`TmpFs` monotonic allocator and
+/// `Ext2Fs`/`Ext4` inode table index). Backends whose `ino()` is not globally
+/// unique per filesystem object (such as multi-device CPIO `Initramfs` or
+/// `SquashFs` images) MUST remain `Disabled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VfsCacheMode {
+    /// Bypass VFS `dcache` and `icache` (dynamic, virtual, case-insensitive,
+    /// stacked, userspace-blocking, or non-unique-`ino()` filesystems).
+    Disabled,
+    /// Cache dentries and `Weak<dyn Inode>` handles (in-memory filesystems
+    /// whose live directory tree already owns strong `Arc<dyn Inode>` edges,
+    /// preventing any strong-ref pinning or `RamFs` byte accounting drift).
+    WeakInode,
+    /// Cache dentries and strong `Arc<dyn Inode>` handles (disk-backed
+    /// filesystems such as `Ext2Fs`/`Ext4` so on-disk inodes stay resident
+    /// in RAM across close/reopen, cleaned up on unlink/umount/`Drop`).
+    StrongInode,
+}
+
 /// Filesystem trait
 ///
 /// Each mounted filesystem implements this trait. The VFS uses these methods
@@ -33,6 +56,25 @@ pub trait FileSystem: Send + Sync {
 
     /// Get filesystem type name (e.g., "devfs", "ramfs")
     fn fs_type(&self) -> &'static str;
+
+    /// VFS `dcache`/`icache` policy for this filesystem.
+    fn vfs_cache_mode(&self) -> VfsCacheMode {
+        VfsCacheMode::Disabled
+    }
+
+    /// Whether directory component lookups (`dcache`) and inode lookups (`icache`)
+    /// may be served from the VFS caches for this filesystem.
+    #[inline]
+    fn supports_vfs_cache(&self) -> bool {
+        self.vfs_cache_mode() != VfsCacheMode::Disabled
+    }
+
+    /// Whether this filesystem is currently healthy for VFS cache hits.
+    /// Disk-backed filesystems with an I/O fault latch (e.g. `Ext2Fs`) return
+    /// `false` once faulted so lookups fall through to report `FsError::Io`.
+    fn is_cache_healthy(&self) -> bool {
+        true
+    }
 
     /// Whether this filesystem stores extended attributes in the volatile
     /// in-memory VFS xattr store (`RamFs` / `TmpFs`). Persistent filesystems

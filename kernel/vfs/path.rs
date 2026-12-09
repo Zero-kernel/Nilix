@@ -2424,7 +2424,7 @@ fn resolve_from_start_fast_tracked(
         if component == ".." {
             return Ok(None);
         }
-        let inode = current.mount.fs.lookup(&current.inode, component)?;
+        let inode = crate::cache::lookup_cached(&current.mount.fs, &current.inode, component)?;
         if inode.fs_id() != current.mount.fs.fs_id() {
             return Err(FsError::CrossDev);
         }
@@ -3516,7 +3516,7 @@ fn resolve_at_inner(
             .map_err(|_| FsError::PermDenied)?;
         }
         let inode = match locks.with_released_if(cur_blocking, || {
-            current.mount.fs.lookup(&current.inode, component)
+            crate::cache::lookup_cached(&current.mount.fs, &current.inode, component)
         }) {
             Ok(inode) => inode,
             Err(FsError::NotFound) if allow_missing && is_last && !trailing_slash => {

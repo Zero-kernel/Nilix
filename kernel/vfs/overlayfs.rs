@@ -4074,7 +4074,38 @@ impl Inode for OverlayInode {
 
     fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
         let fs = self.upgrade_fs()?;
-        let upper = if fs.config.metacopy && self.file_type == FileType::Regular {
+        let use_metacopy = fs.config.metacopy && self.file_type == FileType::Regular;
+        let may_mutate_upper = {
+            let guard = self.inner.read();
+            guard.upper.is_none() || (guard.metacopy && !use_metacopy)
+        };
+        struct UpperCacheInvalidateGuard<'a> {
+            fs: &'a OverlayFs,
+            active: bool,
+        }
+        impl Drop for UpperCacheInvalidateGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(upper_layer) = self.fs.upper_layer() {
+                    if upper_layer.fs.overlay_stack_depth() > 0 {
+                        crate::cache::invalidate_all();
+                    } else {
+                        crate::cache::invalidate_fs(upper_layer.fs.fs_id());
+                    }
+                }
+            }
+        }
+        // Invalidate the backing upper filesystem's dcache/icache on any copy-up
+        // (including partial copy-up failures that created parent dirs) under the
+        // caller's active topology write lock so direct lookups of `/upper/...`
+        // never observe a stale `ENOENT`.
+        let _invalidate_upper = UpperCacheInvalidateGuard {
+            fs: &fs,
+            active: may_mutate_upper,
+        };
+        let upper = if use_metacopy {
             fs.copy_up_meta_with_context(self, context)?
         } else {
             fs.copy_up_full_with_context(self, context)?
