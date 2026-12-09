@@ -168,6 +168,7 @@ const MAX_NFT_DATAPATH_NAMESPACES: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NftError {
     Invalid,
+    Loop,
     NoMemory,
     NoSpace,
 }
@@ -181,13 +182,17 @@ pub enum NftVerdict {
 }
 
 /// Packet metadata and zero-copy header slices presented to [`evaluate_hook`].
+///
+/// The network-layer packet is represented as a zero-copy split `(l3_hdr, l4)`
+/// pair so callers with parsed IPv4/IPv6 headers and arbitrary-length payloads
+/// never truncate packets into a fixed stack staging buffer.
 pub struct NftPacket<'a> {
     /// Address family of this packet (`NFPROTO_IPV4` or `NFPROTO_IPV6`).
     pub family: u8,
-    /// Full network-layer bytes (IPv4 or IPv6 header + payload).
-    pub l3: &'a [u8],
-    /// Byte offset inside `l3` where the L4 transport header starts.
-    pub l4_offset: usize,
+    /// Network-layer header bytes (IPv4 header + options, or IPv6 header + extension headers).
+    pub l3_hdr: &'a [u8],
+    /// Full L4 transport header + payload bytes following `l3_hdr`.
+    pub l4: &'a [u8],
     /// Optional L2 Ethernet header bytes (if available).
     pub ll: &'a [u8],
     /// L4 protocol number (`6` TCP, `17` UDP, `1` ICMP, `58` ICMPv6, ...).
@@ -196,7 +201,7 @@ pub struct NftPacket<'a> {
     pub iif: u32,
     /// Egress interface index (`0` on ingress before routing).
     pub oif: u32,
-    /// Optional ingress interface name (e.g., `"lo"`, `"eth0"`).
+    /// Optional ingress interface name (e.g., `"lo"`, `"eth0"`, `"veth0"`).
     pub iifname: &'a str,
     /// Optional egress interface name.
     pub oifname: &'a str,
@@ -204,6 +209,14 @@ pub struct NftPacket<'a> {
     pub mark: u32,
     /// Conntrack state bitmask (`NF_CT_STATE_*_BIT`, or `0` if untracked).
     pub ct_state_bits: u32,
+}
+
+impl<'a> NftPacket<'a> {
+    /// Total IP packet length in bytes (`l3_hdr.len() + l4.len()`).
+    #[inline]
+    pub fn total_l3_len(&self) -> usize {
+        self.l3_hdr.len().saturating_add(self.l4.len())
+    }
 }
 
 /// Control-plane description of one table for snapshot compilation.
@@ -317,8 +330,8 @@ enum CompiledExpr {
 struct CompiledRule {
     handle: u64,
     exprs: AdmittedVec<CompiledExpr>,
-    /// Optional primary counter handle for `read_rule_counter`.
-    counter: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    /// All counter handles in expression order for `read_rule_counters` & preservation.
+    counters: AdmittedVec<(Arc<AtomicU64>, Arc<AtomicU64>)>,
 }
 
 struct CompiledChain {
@@ -342,6 +355,7 @@ pub struct NsNftSnapshot {
 }
 
 static NFT_ACTIVE_BASE_CHAINS: AtomicUsize = AtomicUsize::new(0);
+static NFT_SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
 static NFT_DATAPATH: RwLock<FallibleOrderedMap<u64, Arc<NsNftSnapshot>>> =
     RwLock::new(FallibleOrderedMap::new());
 
@@ -349,6 +363,14 @@ static NFT_DATAPATH: RwLock<FallibleOrderedMap<u64, Arc<NsNftSnapshot>>> =
 #[inline]
 pub fn has_active_hooks() -> bool {
     NFT_ACTIVE_BASE_CHAINS.load(Ordering::Acquire) > 0
+}
+
+/// Monotonic snapshot generation bumped whenever any namespace's `nf_tables`
+/// datapath changes. Used by deferred/prepared reply paths to avoid double-firing
+/// hooks when the ruleset has not changed while still re-evaluating on mutation.
+#[inline]
+pub fn current_generation() -> u64 {
+    NFT_SNAPSHOT_GEN.load(Ordering::Acquire)
 }
 
 // ============================================================================
@@ -744,7 +766,7 @@ fn compile_single_expr(
             let op = op.ok_or(NftError::Invalid)?;
             let len = len.ok_or(NftError::Invalid)? as usize;
             let size = size.ok_or(NftError::Invalid)? as usize;
-            if op > NFT_BYTEORDER_HTON || (size != 2 && size != 4) || len % size != 0 {
+            if op > NFT_BYTEORDER_HTON || (size != 2 && size != 4 && size != 8) || len % size != 0 {
                 return Err(NftError::Invalid);
             }
             let sreg_off = validate_reg_offset(sreg, len)?;
@@ -763,16 +785,17 @@ fn compile_single_expr(
 
 fn compile_rule_exprs_internal(
     raw_exprs: &[u8],
-    preserved_counter: Option<&(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    preserved_counters: Option<&[(Arc<AtomicU64>, Arc<AtomicU64>)]>,
 ) -> Result<
     (
         AdmittedVec<CompiledExpr>,
-        Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+        AdmittedVec<(Arc<AtomicU64>, Arc<AtomicU64>)>,
     ),
     NftError,
 > {
     let mut out = AdmittedVec::new(HeapClass::NetnsConfig);
-    let mut rule_counter: Option<(Arc<AtomicU64>, Arc<AtomicU64>)> = None;
+    let mut rule_counters = AdmittedVec::new(HeapClass::NetnsConfig);
+    let mut counter_ordinal = 0usize;
     for elem in NlaSliceIter::new(raw_exprs) {
         let (ty, elem_val) = elem?;
         if ty != NFTA_LIST_ELEM {
@@ -792,8 +815,10 @@ fn compile_rule_exprs_internal(
             }
         }
         let name = expr_name.ok_or(NftError::Invalid)?;
-        let use_preserved = if name == "counter" && rule_counter.is_none() {
-            preserved_counter
+        let use_preserved = if name == "counter" {
+            let p = preserved_counters.and_then(|s| s.get(counter_ordinal));
+            counter_ordinal += 1;
+            p
         } else {
             None
         };
@@ -803,13 +828,13 @@ fn compile_rule_exprs_internal(
             ref bytes,
         } = compiled
         {
-            if rule_counter.is_none() {
-                rule_counter = Some((Arc::clone(packets), Arc::clone(bytes)));
-            }
+            rule_counters
+                .try_push((Arc::clone(packets), Arc::clone(bytes)))
+                .map_err(|_| NftError::NoMemory)?;
         }
         out.try_push(compiled).map_err(|_| NftError::NoMemory)?;
     }
-    Ok((out, rule_counter))
+    Ok((out, rule_counters))
 }
 
 /// Validate a raw `NFTA_RULE_EXPRESSIONS` netlink byte slice at `NFT_MSG_NEWRULE` time.
@@ -828,35 +853,108 @@ pub fn validate_rule_expressions(raw_exprs: &[u8]) -> Result<(), NftError> {
 // Namespace Snapshot Compilation & Publication
 // ============================================================================
 
-fn find_preserved_counter(
+fn find_preserved_counters(
     old: Option<&NsNftSnapshot>,
     rule_handle: u64,
-) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
+) -> Option<&[(Arc<AtomicU64>, Arc<AtomicU64>)]> {
     let snap = old?;
     for c in snap.chains.as_slice() {
         for r in c.rules.as_slice() {
             if r.handle == rule_handle {
-                if let Some((ref p, ref b)) = r.counter {
-                    return Some((Arc::clone(p), Arc::clone(b)));
-                }
+                return Some(r.counters.as_slice());
             }
         }
     }
     None
 }
 
+/// Validate that the resolved `JUMP`/`GOTO` call graph across `chains` is acyclic
+/// and never exceeds `MAX_NFT_JUMP_DEPTH` (matching Linux `nft_check_loops`).
+fn validate_chain_call_graph(chains: &[CompiledChain]) -> Result<(), NftError> {
+    #[derive(Clone, Copy)]
+    struct Frame {
+        chain_idx: usize,
+        rule_idx: usize,
+        expr_idx: usize,
+    }
+    let mut stack = [Frame {
+        chain_idx: 0,
+        rule_idx: 0,
+        expr_idx: 0,
+    }; MAX_NFT_JUMP_DEPTH + 1];
+
+    for start in 0..chains.len() {
+        let mut sp = 1usize;
+        stack[0] = Frame {
+            chain_idx: start,
+            rule_idx: 0,
+            expr_idx: 0,
+        };
+        while sp > 0 {
+            let top = &mut stack[sp - 1];
+            let rules = chains[top.chain_idx].rules.as_slice();
+            if top.rule_idx >= rules.len() {
+                sp -= 1;
+                continue;
+            }
+            let exprs = rules[top.rule_idx].exprs.as_slice();
+            if top.expr_idx >= exprs.len() {
+                top.rule_idx += 1;
+                top.expr_idx = 0;
+                continue;
+            }
+            let expr = &exprs[top.expr_idx];
+            top.expr_idx += 1;
+            let target = match *expr {
+                CompiledExpr::ImmediateVerdict {
+                    verdict: CompiledVerdict::Jump(idx) | CompiledVerdict::Goto(idx),
+                    ..
+                } => idx,
+                _ => continue,
+            };
+            if target >= chains.len() {
+                return Err(NftError::Invalid);
+            }
+            // Cycle check against active DFS path.
+            for frame in &stack[..sp] {
+                if frame.chain_idx == target {
+                    return Err(NftError::Loop);
+                }
+            }
+            // Depth bound check (sp == 1 means depth 0 at `start`; pushing reaches depth `sp`).
+            if sp >= MAX_NFT_JUMP_DEPTH {
+                return Err(NftError::Loop);
+            }
+            stack[sp] = Frame {
+                chain_idx: target,
+                rule_idx: 0,
+                expr_idx: 0,
+            };
+            sp += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Compile and publish an updated `nf_tables` datapath snapshot for `ns_id`.
 ///
-/// Existing rule `(packets, bytes)` counters are preserved by `rule.handle`
+/// Existing rule `(packets, bytes)` counters are preserved by `(rule.handle, ordinal)`
 /// across control-plane updates. Base chains are pre-sorted in ascending
-/// `(priority, handle)` order per hook, and `NFT_ACTIVE_BASE_CHAINS` is updated
-/// atomically.
+/// `(priority, handle)` order per hook, cyclic or overly deep jump graphs are
+/// rejected with `NftError::Loop`, and `NFT_ACTIVE_BASE_CHAINS` / `NFT_SNAPSHOT_GEN`
+/// are updated atomically.
 pub fn sync_namespace(
     ns_id: u64,
     tables: &[NftTableSpec<'_>],
     chains: &[NftChainSpec<'_>],
     rules: &[NftRuleSpec<'_>],
 ) -> Result<(), NftError> {
+    // Zero-allocation fast path when deleting the final table/chain in a namespace.
+    if chains.is_empty() {
+        remove_ns(ns_id);
+        return Ok(());
+    }
+
     let prev_snap = { NFT_DATAPATH.read().get(&ns_id).cloned() };
 
     let mut compiled_chains: AdmittedVec<CompiledChain> = AdmittedVec::new(HeapClass::NetnsConfig);
@@ -870,14 +968,13 @@ pub fn sync_namespace(
         let mut chain_rules: AdmittedVec<CompiledRule> = AdmittedVec::new(HeapClass::NetnsConfig);
         for r in rules {
             if r.family == c.family && r.table == c.table && r.chain == c.name {
-                let preserved = find_preserved_counter(prev_snap.as_deref(), r.handle);
-                let (exprs, counter) =
-                    compile_rule_exprs_internal(r.expressions, preserved.as_ref())?;
+                let preserved = find_preserved_counters(prev_snap.as_deref(), r.handle);
+                let (exprs, counters) = compile_rule_exprs_internal(r.expressions, preserved)?;
                 chain_rules
                     .try_push(CompiledRule {
                         handle: r.handle,
                         exprs,
-                        counter,
+                        counters,
                     })
                     .map_err(|_| NftError::NoMemory)?;
             }
@@ -942,6 +1039,9 @@ pub fn sync_namespace(
         }
     }
 
+    // Reject cyclic or overly deep JUMP/GOTO graphs at rule-insert time (`ELOOP`).
+    validate_chain_call_graph(compiled_chains.as_slice())?;
+
     // Build pre-sorted per-hook base-chain index lists.
     let mut hooks: [AdmittedVec<usize>; NF_INET_NUMHOOKS] = [
         AdmittedVec::new(HeapClass::NetnsConfig),
@@ -980,36 +1080,55 @@ pub fn sync_namespace(
     })
     .map_err(|_| NftError::NoMemory)?;
 
-    let mut reg = NFT_DATAPATH.write();
-    if reg.get(&ns_id).is_none() && reg.len() >= MAX_NFT_DATAPATH_NAMESPACES {
-        return Err(NftError::NoSpace);
-    }
-    let old_count = reg.get(&ns_id).map(|s| s.active_base_chains).unwrap_or(0);
-    if active_base_chains == 0 && snapshot.chains.is_empty() {
-        let _ = reg.remove(&ns_id);
-    } else {
-        reg.try_insert(ns_id, snapshot)
+    // Swap snapshot under write lock and drop the previous `Arc<NsNftSnapshot>`
+    // strictly outside the lock so heap frees never run under `NFT_DATAPATH`.
+    let replaced: Option<Arc<NsNftSnapshot>> = {
+        let mut reg = NFT_DATAPATH.write();
+        if reg.get(&ns_id).is_none() && reg.len() >= MAX_NFT_DATAPATH_NAMESPACES {
+            return Err(NftError::NoSpace);
+        }
+        let prev = reg
+            .try_insert(ns_id, snapshot)
             .map_err(|_| NftError::NoMemory)?;
-    }
-    let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
-    let _ = old_count;
-    NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+        let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
+        NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+        // Monotonic ruleset generation counter (not a security identity). lint-fetch-add: allow
+        NFT_SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
+        prev
+    };
+    drop(replaced);
+    drop(prev_snap);
     Ok(())
 }
 
-/// Read the live `(packets, bytes)` counter for `rule_handle` in `ns_id`, if any.
-pub fn read_rule_counter(ns_id: u64, rule_handle: u64) -> Option<(u64, u64)> {
-    let snap = { NFT_DATAPATH.read().get(&ns_id).cloned() }?;
+/// Read all live `(packets, bytes)` counters for `rule_handle` in `ns_id` into `out`.
+/// Returns the number of counters written (preserving expression order).
+pub fn read_rule_counters(ns_id: u64, rule_handle: u64, out: &mut [(u64, u64)]) -> usize {
+    let Some(snap) = ({ NFT_DATAPATH.read().get(&ns_id).cloned() }) else {
+        return 0;
+    };
     for c in snap.chains.as_slice() {
         for r in c.rules.as_slice() {
             if r.handle == rule_handle {
-                if let Some((ref p, ref b)) = r.counter {
-                    return Some((p.load(Ordering::Relaxed), b.load(Ordering::Relaxed)));
+                let n = r.counters.len().min(out.len());
+                for (i, (p, b)) in r.counters.as_slice()[..n].iter().enumerate() {
+                    out[i] = (p.load(Ordering::Relaxed), b.load(Ordering::Relaxed));
                 }
+                return n;
             }
         }
     }
-    None
+    0
+}
+
+/// Read the first live `(packets, bytes)` counter for `rule_handle` in `ns_id`, if any.
+pub fn read_rule_counter(ns_id: u64, rule_handle: u64) -> Option<(u64, u64)> {
+    let mut one = [(0u64, 0u64); 1];
+    if read_rule_counters(ns_id, rule_handle, &mut one) >= 1 {
+        Some(one[0])
+    } else {
+        None
+    }
 }
 
 /// Remove all `nf_tables` datapath state when network namespace `ns_id` is destroyed.
@@ -1019,6 +1138,10 @@ pub fn remove_ns(ns_id: u64) {
         let old = reg.remove(&ns_id);
         let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
         NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+        if old.is_some() {
+            // Monotonic ruleset generation counter (not a security identity). lint-fetch-add: allow
+            NFT_SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
+        }
         old
     };
     drop(removed);
@@ -1055,8 +1178,46 @@ enum RuleVerdict {
     Goto(usize),
 }
 
+/// Zero-pad trailing bytes up to the next 4-byte register word boundary
+/// (matching Linux `nft_reg_store*` semantics so stale bytes from prior
+/// expressions never leak into subsequent sub-word loads/comparisons).
+#[inline]
+fn zero_pad_reg_word(regs: &mut [u8; MAX_NFT_REG_BYTES], roff: usize, n: usize) {
+    let end = roff + n;
+    let word_end = ((end + 3) & !3).min(MAX_NFT_REG_BYTES);
+    for b in &mut regs[end..word_end] {
+        *b = 0;
+    }
+}
+
+/// Copy `dst.len()` bytes starting at `start` from the logical concatenation
+/// `l3_hdr ++ l4` without intermediate staging buffers.
+#[inline]
+fn copy_network_bytes(l3_hdr: &[u8], l4: &[u8], start: usize, dst: &mut [u8]) -> bool {
+    let n = dst.len();
+    let Some(end) = start.checked_add(n) else {
+        return false;
+    };
+    let total = l3_hdr.len().saturating_add(l4.len());
+    if end > total {
+        return false;
+    }
+    if end <= l3_hdr.len() {
+        dst.copy_from_slice(&l3_hdr[start..end]);
+    } else if start >= l3_hdr.len() {
+        let l4_start = start - l3_hdr.len();
+        dst.copy_from_slice(&l4[l4_start..l4_start + n]);
+    } else {
+        let first = l3_hdr.len() - start;
+        dst[..first].copy_from_slice(&l3_hdr[start..]);
+        dst[first..].copy_from_slice(&l4[..n - first]);
+    }
+    true
+}
+
 fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
     let mut regs = [0u8; MAX_NFT_REG_BYTES];
+    let total_l3_len = pkt.total_l3_len();
     for expr in rule.exprs.as_slice() {
         match *expr {
             CompiledExpr::Payload {
@@ -1065,42 +1226,43 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                 offset,
                 len,
             } => {
-                let src_slice = match base as u32 {
-                    NFT_PAYLOAD_LL_HEADER => pkt.ll,
-                    NFT_PAYLOAD_NETWORK_HEADER => pkt.l3,
-                    NFT_PAYLOAD_TRANSPORT_HEADER => {
-                        if pkt.l4_offset <= pkt.l3.len() {
-                            &pkt.l3[pkt.l4_offset..]
-                        } else {
+                let start = offset as usize;
+                let n = len as usize;
+                let roff = dreg_off as usize;
+                match base as u32 {
+                    NFT_PAYLOAD_LL_HEADER => {
+                        let Some(end) = start.checked_add(n) else {
+                            return RuleVerdict::Break;
+                        };
+                        if end > pkt.ll.len() {
+                            return RuleVerdict::Break;
+                        }
+                        regs[roff..roff + n].copy_from_slice(&pkt.ll[start..end]);
+                    }
+                    NFT_PAYLOAD_NETWORK_HEADER => {
+                        if !copy_network_bytes(pkt.l3_hdr, pkt.l4, start, &mut regs[roff..roff + n])
+                        {
                             return RuleVerdict::Break;
                         }
                     }
-                    _ => return RuleVerdict::Break,
-                };
-                let start = offset as usize;
-                let n = len as usize;
-                let Some(end) = start.checked_add(n) else {
-                    return RuleVerdict::Break;
-                };
-                if end > src_slice.len() {
-                    return RuleVerdict::Break;
-                }
-                let roff = dreg_off as usize;
-                // Zero-pad the trailing bytes of the 4-byte word just like Linux
-                // `nft_payload_eval` so 4-byte comparisons against 1/2-byte fields work.
-                let word_end = (roff + n + 3) & !3;
-                if word_end <= MAX_NFT_REG_BYTES {
-                    for b in &mut regs[roff..word_end] {
-                        *b = 0;
+                    NFT_PAYLOAD_TRANSPORT_HEADER => {
+                        let Some(end) = start.checked_add(n) else {
+                            return RuleVerdict::Break;
+                        };
+                        if end > pkt.l4.len() {
+                            return RuleVerdict::Break;
+                        }
+                        regs[roff..roff + n].copy_from_slice(&pkt.l4[start..end]);
                     }
+                    _ => return RuleVerdict::Break,
                 }
-                regs[roff..roff + n].copy_from_slice(&src_slice[start..end]);
+                zero_pad_reg_word(&mut regs, roff, n);
             }
             CompiledExpr::Meta { dreg_off, key } => {
                 let roff = dreg_off as usize;
                 match key {
                     NFT_META_LEN => {
-                        let v = (pkt.l3.len().min(u32::MAX as usize) as u32).to_ne_bytes();
+                        let v = (total_l3_len.min(u32::MAX as usize) as u32).to_ne_bytes();
                         regs[roff..roff + 4].copy_from_slice(&v);
                     }
                     NFT_META_PROTOCOL => {
@@ -1110,6 +1272,7 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                             0x0800
                         };
                         regs[roff..roff + 2].copy_from_slice(&ethertype.to_be_bytes());
+                        zero_pad_reg_word(&mut regs, roff, 2);
                     }
                     NFT_META_PRIORITY => {
                         regs[roff..roff + 4].copy_from_slice(&0u32.to_ne_bytes());
@@ -1139,9 +1302,11 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                     }
                     NFT_META_NFPROTO => {
                         regs[roff] = pkt.family;
+                        zero_pad_reg_word(&mut regs, roff, 1);
                     }
                     NFT_META_L4PROTO => {
                         regs[roff] = pkt.l4_proto;
+                        zero_pad_reg_word(&mut regs, roff, 1);
                     }
                     _ => return RuleVerdict::Break,
                 }
@@ -1173,6 +1338,7 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                     tmp[i] = (regs[soff + i] & mask[i]) ^ xor[i];
                 }
                 regs[doff..doff + n].copy_from_slice(&tmp[..n]);
+                zero_pad_reg_word(&mut regs, doff, n);
             }
             CompiledExpr::ImmediateValue {
                 dreg_off,
@@ -1182,6 +1348,7 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                 let doff = dreg_off as usize;
                 let n = len as usize;
                 regs[doff..doff + n].copy_from_slice(&data[..n]);
+                zero_pad_reg_word(&mut regs, doff, n);
             }
             CompiledExpr::ImmediateVerdict { verdict, .. } => match verdict {
                 CompiledVerdict::Accept => return RuleVerdict::Accept,
@@ -1200,7 +1367,7 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                 // Non-identity packet/byte stats counter. lint-fetch-add: allow
                 packets.fetch_add(1, Ordering::Relaxed);
                 // Non-identity packet/byte stats counter. lint-fetch-add: allow
-                bytes.fetch_add(pkt.l3.len() as u64, Ordering::Relaxed);
+                bytes.fetch_add(total_l3_len as u64, Ordering::Relaxed);
             }
             CompiledExpr::Ct { dreg_off, key } => {
                 let roff = dreg_off as usize;
@@ -1210,9 +1377,11 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                     }
                     NFT_CT_L3PROTOCOL => {
                         regs[roff] = pkt.family;
+                        zero_pad_reg_word(&mut regs, roff, 1);
                     }
                     NFT_CT_PROTOCOL => {
                         regs[roff] = pkt.l4_proto;
+                        zero_pad_reg_word(&mut regs, roff, 1);
                     }
                     _ => return RuleVerdict::Break,
                 }
@@ -1243,7 +1412,7 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                     if s == 2 {
                         let v = u16::from_be_bytes([regs[soff + i], regs[soff + i + 1]]);
                         tmp[i..i + 2].copy_from_slice(&v.to_ne_bytes());
-                    } else {
+                    } else if s == 4 {
                         let v = u32::from_be_bytes([
                             regs[soff + i],
                             regs[soff + i + 1],
@@ -1251,10 +1420,23 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                             regs[soff + i + 3],
                         ]);
                         tmp[i..i + 4].copy_from_slice(&v.to_ne_bytes());
+                    } else {
+                        let v = u64::from_be_bytes([
+                            regs[soff + i],
+                            regs[soff + i + 1],
+                            regs[soff + i + 2],
+                            regs[soff + i + 3],
+                            regs[soff + i + 4],
+                            regs[soff + i + 5],
+                            regs[soff + i + 6],
+                            regs[soff + i + 7],
+                        ]);
+                        tmp[i..i + 8].copy_from_slice(&v.to_ne_bytes());
                     }
                     i += s;
                 }
                 regs[doff..doff + n].copy_from_slice(&tmp[..n]);
+                zero_pad_reg_word(&mut regs, doff, n);
             }
         }
     }
@@ -1559,8 +1741,8 @@ mod tests {
 
         let meta_drop = NftPacket {
             family: NFPROTO_IPV4,
-            l3: &pkt_drop,
-            l4_offset: 20,
+            l3_hdr: &pkt_drop[..20],
+            l4: &pkt_drop[20..],
             ll: &[],
             l4_proto: 6,
             iif: 2,
@@ -1580,7 +1762,8 @@ mod tests {
         let mut pkt_ok = pkt_drop;
         pkt_ok[22..24].copy_from_slice(&443u16.to_be_bytes());
         let meta_ok = NftPacket {
-            l3: &pkt_ok,
+            l3_hdr: &pkt_ok[..20],
+            l4: &pkt_ok[20..],
             ..meta_drop
         };
         assert_eq!(
@@ -1601,6 +1784,141 @@ mod tests {
             evaluate_hook(ns_id, NF_INET_LOCAL_IN, &meta_drop),
             NftVerdict::Accept
         );
+
+        remove_ns(ns_id);
+    }
+
+    #[test]
+    fn nftables_rejects_jump_cycles_and_supports_large_split_packets_and_multi_counters() {
+        mm::publish_heap_budgets();
+        let ns_id = 91_002u64;
+        remove_ns(ns_id);
+
+        // 1. Cyclic JUMP graph (`a -> b -> a`) MUST fail with `NftError::Loop`.
+        let tables = [NftTableSpec {
+            family: NFPROTO_INET,
+            name: "t",
+            flags: 0,
+        }];
+        let chains = [
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                name: "in",
+                hook: Some((NF_INET_LOCAL_IN, 0)),
+                policy: NF_ACCEPT,
+                handle: 1,
+            },
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                name: "a",
+                hook: None,
+                policy: NF_ACCEPT,
+                handle: 2,
+            },
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                name: "b",
+                hook: None,
+                policy: NF_ACCEPT,
+                handle: 3,
+            },
+        ];
+        let j_a = expr_verdict(NFT_JUMP, Some("a"));
+        let j_b = expr_verdict(NFT_JUMP, Some("b"));
+        let cyclic_rules = [
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                chain: "in",
+                handle: 10,
+                expressions: &j_a,
+            },
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                chain: "a",
+                handle: 11,
+                expressions: &j_b,
+            },
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                chain: "b",
+                handle: 12,
+                expressions: &j_a,
+            },
+        ];
+        assert_eq!(
+            sync_namespace(ns_id, &tables, &chains, &cyclic_rules),
+            Err(NftError::Loop)
+        );
+
+        // 2. Large split packet (>120 bytes), deep L4 offset (100), and dual counters.
+        let mut r_big = Vec::new();
+        r_big.extend_from_slice(&expr_counter());
+        r_big.extend_from_slice(&expr_payload(
+            NFT_REG_1,
+            NFT_PAYLOAD_TRANSPORT_HEADER,
+            100,
+            4,
+        ));
+        r_big.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_EQ, b"MAGI"));
+        r_big.extend_from_slice(&expr_counter());
+        r_big.extend_from_slice(&expr_verdict(NF_DROP as i32, None));
+        let rules = [NftRuleSpec {
+            family: NFPROTO_INET,
+            table: "t",
+            chain: "in",
+            handle: 20,
+            expressions: &r_big,
+        }];
+        sync_namespace(ns_id, &tables, &chains[..1], &rules).expect("sync big");
+
+        let l3_hdr = [0u8; 20];
+        let mut l4_match = [0u8; 120];
+        l4_match[100..104].copy_from_slice(b"MAGI");
+        let pkt_match = NftPacket {
+            family: NFPROTO_IPV4,
+            l3_hdr: &l3_hdr,
+            l4: &l4_match,
+            ll: &[],
+            l4_proto: 17,
+            iif: 2,
+            oif: 0,
+            iifname: "eth0",
+            oifname: "",
+            mark: 0,
+            ct_state_bits: 0,
+        };
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_IN, &pkt_match),
+            NftVerdict::Drop
+        );
+
+        let l4_miss = [0u8; 120];
+        let pkt_miss = NftPacket {
+            l4: &l4_miss,
+            ..pkt_match
+        };
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_IN, &pkt_miss),
+            NftVerdict::Accept
+        );
+
+        let mut cbuf = [(0u64, 0u64); 4];
+        assert_eq!(read_rule_counters(ns_id, 20, &mut cbuf), 2);
+        // First counter saw both 140-byte packets; second counter saw only the matching one.
+        assert_eq!(cbuf[0], (2, 280));
+        assert_eq!(cbuf[1], (1, 140));
+
+        // Re-sync preserves BOTH counters independently.
+        sync_namespace(ns_id, &tables, &chains[..1], &rules).expect("resync big");
+        assert_eq!(read_rule_counters(ns_id, 20, &mut cbuf), 2);
+        assert_eq!(cbuf[0], (2, 280));
+        assert_eq!(cbuf[1], (1, 140));
 
         remove_ns(ns_id);
     }

@@ -616,6 +616,22 @@ pub fn lookup_veth_by_index(ns_id: u64, ifindex: u32) -> Result<VethLinkSnapshot
     reg.snapshot_endpoint(ep)
 }
 
+/// Copy the `veth` interface name for `(ns_id, ifindex)` into `out` without heap allocation.
+pub fn copy_veth_name(ns_id: u64, ifindex: u32, out: &mut [u8; 16]) -> usize {
+    let reg = VETH_REGISTRY.read();
+    let Some(ep) = reg
+        .endpoints
+        .get(&ifindex)
+        .filter(|ep| ep.net_ns_id == ns_id)
+    else {
+        return 0;
+    };
+    let bytes = ep.name.as_bytes();
+    let n = bytes.len().min(15);
+    out[..n].copy_from_slice(&bytes[..n]);
+    n
+}
+
 /// Look up a single `veth` endpoint snapshot in `ns_id` by interface name.
 pub fn lookup_veth_by_name(ns_id: u64, name: &str) -> Result<VethLinkSnapshot, VethError> {
     let reg = VETH_REGISTRY.read();

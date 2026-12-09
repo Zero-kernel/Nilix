@@ -1218,7 +1218,6 @@ impl Drop for NetNamespace {
             // Clean up per-namespace firewall table and netfilter control-plane state
             // to prevent unbounded growth across container lifecycles.
             net::firewall::firewall_remove_ns(self.id.0);
-            net::nftables::remove_ns(self.id.0);
             crate::netlink::netfilter_drain_ns(self.id.0);
             // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
             net::nat::nat_drain_ns(self.id.0);
