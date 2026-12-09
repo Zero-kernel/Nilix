@@ -4536,12 +4536,15 @@ pub(super) fn auto_mmap_base_aligned(
     ) {
         return Ok(found);
     }
-    let fallback = resolve_auto_mmap_base(candidate, length, win_start, win_end);
     if align > 0x1000 {
         let mask = align - 1;
-        Ok(fallback.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask)
+        let aligned = candidate.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask;
+        let resolved = resolve_auto_mmap_base(aligned, length, win_start, win_end);
+        Ok(resolved.checked_add(mask).ok_or(SyscallError::ENOMEM)? & !mask)
     } else {
-        Ok(fallback)
+        Ok(resolve_auto_mmap_base(
+            candidate, length, win_start, win_end,
+        ))
     }
 }
 
@@ -10749,6 +10752,12 @@ fn evict_map_fixed_overlaps(
             return Err(SyscallError::ENOMEM);
         }
         if mm.brk > mm.brk_start && base < mm.brk && end > mm.brk_start {
+            return Err(SyscallError::ENOMEM);
+        }
+        // Reject MAP_FIXED / SHM_REMAP ranges overlapping any recorded ELF /
+        // dynamic-linker PT_LOAD segment BEFORE splitting or evicting existing
+        // VMAs so a failing call never destroys the caller's prior mapping.
+        if mm.has_elf_segment_overlap(base, end) {
             return Err(SyscallError::ENOMEM);
         }
 

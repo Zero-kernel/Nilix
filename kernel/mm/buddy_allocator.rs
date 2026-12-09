@@ -3885,7 +3885,17 @@ pub fn alloc_physical_pages_no_oom(count: usize) -> Option<PhysFrame> {
         GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), false)
     };
     match res {
-        Ok(frame) => Some(frame),
+        Ok(frame) => {
+            // Preserve proactive low-watermark reclaim strictly OUTSIDE buddy
+            // locks on successful refills so sustained slab growth keeps clean
+            // page-cache frames available for nonblocking CoW faults while
+            // still deferring OOM escalation until remote slab recovery runs.
+            let wm = LOW_WATERMARK_PAGES.load(Ordering::Relaxed);
+            if wm > 0 && !GLOBAL_BUDDY.has_at_least_free_pages(wm) {
+                let _ = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
+            }
+            Some(frame)
+        }
         Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
             panic!("physical allocator metadata is corrupt/poisoned")
         }

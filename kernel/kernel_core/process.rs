@@ -3271,77 +3271,134 @@ impl MmState {
 
         let search_window = |lo: usize, cursor_limit: usize, end_limit: usize| -> Option<usize> {
             let mut cursor = align_up(lo)?;
-            while cursor < cursor_limit {
+            if cursor >= cursor_limit {
+                return None;
+            }
+
+            // Single O(log N) predecessor probe at the start of the window.
+            if let Some((&base, &entry)) = self.mmap_regions.range(..=cursor).next_back() {
+                let region_end = base.checked_add(entry.len())?;
+                if region_end > cursor {
+                    cursor = align_up(region_end)?;
+                }
+            }
+            if cursor >= cursor_limit {
+                return None;
+            }
+
+            // Advance `c` past any fixed exclusion or loaded ELF segment
+            // overlapping `[c, c + len)` and return `(clear_cursor, next_obs_lo)`
+            // where `next_obs_lo` is the lowest start address of any remaining
+            // obstacle with `obs_end > clear_cursor` (`usize::MAX` if none).
+            let advance_past_fixed_obstacles = |mut c: usize| -> Option<(usize, usize)> {
+                loop {
+                    if c >= cursor_limit {
+                        return None;
+                    }
+                    let cand_end = c.checked_add(len)?;
+                    if cand_end > end_limit {
+                        return None;
+                    }
+                    let mut bumped = false;
+                    let mut next_obs_lo = usize::MAX;
+                    for &(ex_lo, ex_hi) in exclusions {
+                        if ex_lo < ex_hi && ex_hi > c {
+                            if cand_end > ex_lo {
+                                c = align_up(ex_hi)?;
+                                bumped = true;
+                                break;
+                            }
+                            next_obs_lo = next_obs_lo.min(ex_lo);
+                        }
+                    }
+                    if bumped {
+                        continue;
+                    }
+                    if let Some(segs) = self.elf_segments.as_deref() {
+                        for &(seg_start, seg_end) in segs {
+                            if seg_start < seg_end && seg_end > c {
+                                if cand_end > seg_start {
+                                    c = align_up(seg_end)?;
+                                    bumped = true;
+                                    break;
+                                }
+                                next_obs_lo = next_obs_lo.min(seg_start);
+                            }
+                        }
+                        if bumped {
+                            continue;
+                        }
+                    }
+                    if let Some(dsegs) = self.elf_demand_segments.as_deref() {
+                        for seg in dsegs {
+                            if seg.page_base < seg.page_end && seg.page_end > c {
+                                if cand_end > seg.page_base {
+                                    c = align_up(seg.page_end)?;
+                                    bumped = true;
+                                    break;
+                                }
+                                next_obs_lo = next_obs_lo.min(seg.page_base);
+                            }
+                        }
+                        if bumped {
+                            continue;
+                        }
+                    }
+                    return Some((c, next_obs_lo));
+                }
+            };
+
+            // Single ordered forward walk over VMAs in `[cursor, end_limit)`:
+            // O(log N) initial seek plus O(1) amortized step per skipped VMA.
+            let mut vma_iter = self
+                .mmap_regions
+                .range((
+                    core::ops::Bound::Included(cursor),
+                    core::ops::Bound::Excluded(end_limit),
+                ))
+                .peekable();
+
+            let (clear_cursor, mut next_obs_lo) = advance_past_fixed_obstacles(cursor)?;
+            cursor = clear_cursor;
+
+            loop {
+                if cursor >= cursor_limit {
+                    return None;
+                }
                 let cand_end = cursor.checked_add(len)?;
                 if cand_end > end_limit {
                     return None;
                 }
+                if cand_end > next_obs_lo {
+                    let (new_cursor, new_next_obs_lo) = advance_past_fixed_obstacles(cursor)?;
+                    cursor = new_cursor;
+                    next_obs_lo = new_next_obs_lo;
+                    continue;
+                }
 
-                let mut advanced = false;
-                for &(ex_lo, ex_hi) in exclusions {
-                    if ex_lo < ex_hi && cursor < ex_hi && cand_end > ex_lo {
-                        cursor = align_up(ex_hi)?;
-                        advanced = true;
+                let mut hit_vma = false;
+                while let Some(&(&base, &entry)) = vma_iter.peek() {
+                    if base >= cand_end {
                         break;
                     }
-                }
-                if advanced {
-                    continue;
-                }
-
-                if let Some(segs) = self.elf_segments.as_deref() {
-                    for &(seg_start, seg_end) in segs {
-                        if seg_start < seg_end && cursor < seg_end && cand_end > seg_start {
-                            cursor = align_up(seg_end)?;
-                            advanced = true;
-                            break;
-                        }
-                    }
-                    if advanced {
-                        continue;
-                    }
-                }
-                if let Some(dsegs) = self.elf_demand_segments.as_deref() {
-                    for seg in dsegs {
-                        if seg.page_base < seg.page_end
-                            && cursor < seg.page_end
-                            && cand_end > seg.page_base
-                        {
-                            cursor = align_up(seg.page_end)?;
-                            advanced = true;
-                            break;
-                        }
-                    }
-                    if advanced {
-                        continue;
-                    }
-                }
-
-                if let Some((&base, &entry)) = self.mmap_regions.range(..=cursor).next_back() {
+                    vma_iter.next();
                     let region_end = base.checked_add(entry.len())?;
-                    if cursor < region_end && cand_end > base {
-                        cursor = align_up(region_end)?;
+                    if base < cursor && region_end <= cursor {
                         continue;
                     }
-                }
-
-                if let Some((&base, &entry)) = self
-                    .mmap_regions
-                    .range((
-                        core::ops::Bound::Excluded(cursor),
-                        core::ops::Bound::Excluded(cand_end),
-                    ))
-                    .next()
-                {
-                    let region_end = base.checked_add(entry.len())?;
                     let next_min = region_end.max(base.saturating_add(0x1000));
-                    cursor = align_up(next_min)?;
-                    continue;
+                    if next_min > cursor {
+                        cursor = align_up(next_min)?;
+                    } else {
+                        cursor = align_up(cursor.checked_add(0x1000)?)?;
+                    }
+                    hit_vma = true;
+                    break;
                 }
-
-                return Some(cursor);
+                if !hit_vma {
+                    return Some(cursor);
+                }
             }
-            None
         };
 
         let hint = align_up(start_hint)
@@ -28646,5 +28703,50 @@ mod process_hotpath_tests {
             .find_free_vma_gap(mm.next_mmap_addr, page, page, mm.mmap_base, max, &[])
             .expect("second wrapped allocation");
         assert_eq!(second, aslr_base + page);
+    }
+
+    #[test]
+    fn mm_vma_tree_find_free_gap_single_pass_across_fragmented_vmas_and_obstacles() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let base = DEFAULT_MMAP_BASE;
+        let page = 0x1000usize;
+        // Create 16 small 4 KiB VMAs separated by 4 KiB holes (too small for a 16 KiB request),
+        // followed by an ELF segment and an exclusion window, then a valid 16 KiB gap.
+        for i in 0..16usize {
+            let addr = base + i * (2 * page);
+            mm.mmap_regions
+                .try_insert(addr, crate::syscall::MmapEntry::from_len_flags(page, 0))
+                .unwrap();
+        }
+        // Adjacent VMA pair right at the predecessor boundary to verify Included seek.
+        let adj_base = base + 32 * page;
+        mm.mmap_regions
+            .try_insert(adj_base, crate::syscall::MmapEntry::from_len_flags(page, 0))
+            .unwrap();
+        mm.mmap_regions
+            .try_insert(
+                adj_base + page,
+                crate::syscall::MmapEntry::from_len_flags(page, 0),
+            )
+            .unwrap();
+
+        let elf_lo = adj_base + 3 * page;
+        let elf_hi = elf_lo + 2 * page;
+        mm.elf_segments = Some(Arc::new(alloc::vec![(elf_lo, elf_hi)]));
+        let exclusions = [(elf_hi + page, elf_hi + 3 * page)];
+        let expected = elf_hi + 3 * page;
+        let max = expected + 8 * page;
+
+        assert_eq!(
+            mm.find_free_vma_gap(base, 4 * page, page, base, max, &exclusions),
+            Some(expected),
+            "single-pass scan must skip all small holes, adjacent VMAs, ELF segment, and exclusion"
+        );
+        // Also verify starting inside a predecessor whose end touches an adjacent VMA.
+        assert_eq!(
+            mm.find_free_vma_gap(adj_base, page, page, base, max, &exclusions),
+            Some(adj_base + 2 * page),
+            "Included iterator seek must not skip an adjacent VMA starting at predecessor end"
+        );
     }
 }
