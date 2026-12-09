@@ -79,6 +79,14 @@ pub enum ForkError {
     InvalidChildTid,
     /// `CLONE_PARENT` invoked by init (PID 1) or with no valid parent process.
     InvalidCloneParent,
+    /// `CLONE_INTO_CGROUP` target cgroup was deleted or does not exist.
+    CgroupNotFound,
+    /// `clone3(set_tid)` requested a PID that is already in use.
+    PidAlreadyExists,
+    /// `clone3(set_tid)` requested an invalid or out-of-range PID.
+    InvalidPid,
+    /// `CLONE_PIDFD` could not allocate an FD slot in the parent (`EMFILE`).
+    FdTableFull,
 }
 
 /// Full optional clone configuration for non-`CLONE_VM` `clone(2)` / `clone3(2)`
@@ -92,6 +100,19 @@ pub(crate) struct ForkCloneConfig {
     /// When `CLONE_PARENT` is set, make the child a sibling of the caller
     /// (sharing `parent.ppid`) instead of a direct child of the caller.
     pub clone_parent: bool,
+    /// When `CLONE_CLEAR_SIGHAND` is set, reset all caught signal handlers to
+    /// `SIG_DFL` in the child while preserving `SIG_IGN`.
+    pub clear_sighand: bool,
+    /// When `CLONE_INTO_CGROUP` is set, attach the child directly into this
+    /// target cgroup (instead of inheriting `parent.cgroup_id`).
+    pub into_cgroup_id: Option<crate::cgroup::CgroupId>,
+    /// When `CLONE_PIDFD` is set, write a newly allocated `O_CLOEXEC` pidfd
+    /// referencing the child to this user address before scheduling the child.
+    pub pidfd_user_ptr: u64,
+    /// Optional `clone3(set_tid)` requested PIDs ordered from innermost
+    /// namespace (`set_tid[0]`) to outermost (`set_tid[set_tid_len - 1]`).
+    pub set_tid: [ProcessId; 32],
+    pub set_tid_len: usize,
     /// When `CLONE_PARENT_SETTID` is set on a non-`CLONE_VM` clone, write the
     /// child's parent-view TID to this user address BEFORE making the child
     /// runnable, rolling back with `EFAULT` on copy failure.
@@ -260,7 +281,8 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
                 return Err(ForkError::InvalidCloneParent);
             }
         }
-        if !crate::cgroup::check_fork_allowed(parent.cgroup_id) {
+        let check_cg = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
+        if !crate::cgroup::check_fork_allowed(check_cg) {
             return Err(ForkError::CgroupPidsLimitExceeded);
         }
         let root = if parent.memory_space == 0 {
@@ -288,14 +310,20 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     };
 
     // 创建子进程（此时未持有父进程锁，避免死锁），复用父进程 Arc 与命名空间快照
-    let (child_pid, child_process) = create_process_arc_for_fork(
+    let set_tid_slice = &clone_config.set_tid[..clone_config.set_tid_len];
+    let (child_pid, child_process) = crate::process::create_process_arc_for_fork_with_set_tid(
         child_name,
         parent_pid,
         parent_prio,
         &parent_process,
         parent_ns,
+        set_tid_slice,
     )
-    .map_err(|_| ForkError::ProcessCreationFailed)?;
+    .map_err(|e| match e {
+        crate::process::ProcessCreateError::PidAlreadyExists => ForkError::PidAlreadyExists,
+        crate::process::ProcessCreateError::InvalidPid => ForkError::InvalidPid,
+        _ => ForkError::ProcessCreationFailed,
+    })?;
 
     // PREPARE: policy, PID-namespace visibility, and scheduler placement
     // inputs are snapshotted in ONE parent PCB lock before any cgroup charge or
@@ -356,20 +384,28 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     // 重新获取父进程锁执行真正的 fork
     let mut parent = parent_process.lock();
 
-    // Get parent's cgroup_id for child attachment
-    let parent_cgroup_id = parent.cgroup_id;
+    // Get target cgroup_id for child attachment (`CLONE_INTO_CGROUP` or parent's cgroup).
+    let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
     // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
     // This eliminates the pids.max TOCTOU window where multiple concurrent forks
     // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
     // page table copy) before attach_task() serially rejects them.
-    if crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64).is_err() {
+    let attach_res = if clone_config.into_cgroup_id.is_some() {
+        crate::cgroup::attach_task_strict(target_cgroup_id, child_pid as u64)
+    } else {
+        crate::cgroup::attach_task_by_id(target_cgroup_id, child_pid as u64)
+    };
+    if let Err(cg_err) = attach_res {
         parent.children.retain(|&pid| pid != child_pid);
         drop(parent);
         // READY_QUEUE -> child PCB cancellation must run with no parent
         // PCB held (canonical scheduler lock order).
         drop(scheduler_permit);
         cleanup_partial_child(child_pid);
-        return Err(ForkError::CgroupPidsLimitExceeded);
+        return Err(match cg_err {
+            crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
+            _ => ForkError::CgroupPidsLimitExceeded,
+        });
     }
 
     let (displaced_fs_state, mut charge_guard, child_fd_count, child_cpuset_id) = match fork_inner(
@@ -382,7 +418,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         Ok(res) => res,
         Err(error) => {
             parent.children.retain(|&pid| pid != child_pid);
-            crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
+            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(parent);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
@@ -409,12 +445,82 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         {
             drop(charge_guard);
             parent_process.lock().children.retain(|&p| p != child_pid);
-            crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
+            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
             return Err(ForkError::InvalidChildTid);
         }
     }
+
+    // CLONE_PIDFD: reserve parent O_CLOEXEC FD slot + capability AFTER fork_inner
+    // (so the child's copied fd_table never inherits the parent's pidfd), create
+    // the PidFdInstance, and copy the FD number to userspace BEFORE committing
+    // CLONE_PARENT / cgroup / scheduler runnability.
+    let pidfd_cap_authority = if clone_config.pidfd_user_ptr != 0 {
+        Some(parent_process.lock().capability_table_authority())
+    } else {
+        None
+    };
+    let pidfd_staged = if clone_config.pidfd_user_ptr != 0 {
+        let child_gen = child_process.lock().generation;
+        let creds = parent_process.lock().shared_credentials();
+        let stage_res: Result<_, ForkError> = (|| {
+            let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            let fd_res = crate::syscall::FdPublicationReservation::try_new(
+                Arc::clone(&parent_process),
+                true,
+            )
+            .map_err(|e| match e {
+                crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                _ => ForkError::MemoryAllocationFailed,
+            })?;
+            let auth = creds.begin_authorization();
+            let cap_res = {
+                let p = parent_process.lock();
+                crate::syscall::prepare_process_cap_allocation_authorized(
+                    &p,
+                    pidfd_cap_authority.as_ref().unwrap(),
+                    auth,
+                )
+                .map_err(|e| match e {
+                    crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                    _ => ForkError::MemoryAllocationFailed,
+                })?
+            };
+            let pfd =
+                crate::event_fd::create_pidfd(child_pid, child_gen, false).map_err(
+                    |e| match e {
+                        crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                        _ => ForkError::MemoryAllocationFailed,
+                    },
+                )?;
+            let fd_num = fd_res.fd();
+            if crate::syscall::copy_to_user(
+                clone_config.pidfd_user_ptr as *mut u8,
+                &fd_num.to_ne_bytes(),
+            )
+            .is_err()
+            {
+                crate::event_fd::close_pidfd(pfd.id);
+                return Err(ForkError::InvalidChildTid);
+            }
+            Ok((descriptor, fd_res, cap_res, pfd))
+        })();
+        match stage_res {
+            Ok(staged) => Some(staged),
+            Err(err) => {
+                drop(charge_guard);
+                parent_process.lock().children.retain(|&p| p != child_pid);
+                crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
+                drop(scheduler_permit);
+                cleanup_partial_child(child_pid);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
 
     // CLONE_PARENT: atomically re-parent the newly created child under
     // `PROCESS_TABLE` (one PCB lock at a time) BEFORE making it runnable,
@@ -525,18 +631,35 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             }
         };
         if let Err(err) = reparent_res {
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
             drop(charge_guard);
             parent_process.lock().children.retain(|&p| p != child_pid);
-            crate::cgroup::detach_task_by_id(parent_cgroup_id, child_pid as u64);
+            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
             return Err(err);
         }
     }
 
-    // All fallible operations (including CLONE_PARENT_SETTID and CLONE_PARENT)
-    // have succeeded. Commit cgroup memory/FD ownership, cpuset membership, and
-    // scheduler runnability atomically together.
+    // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and
+    // CLONE_PARENT) have succeeded. Commit pidfd FD/cap, cgroup memory/FD
+    // ownership, cpuset membership, and scheduler runnability atomically together.
+    if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
+        let cap_id = cap_res.cap_id();
+        let cap_entry = cap::CapEntry::with_flags(
+            cap::CapObject::PidFd(pfd.id),
+            cap::CapRights::READ | cap::CapRights::WRITE,
+            cap::CapFlags::empty(),
+        );
+        let grant = cap_res.install(cap_entry);
+        let desc = descriptor.finalize(crate::syscall::PidFdFile::new(cap_id, pfd.id, child_pid));
+        let _fd = fd_res
+            .install(desc)
+            .expect("CLONE_PIDFD prepared FD publication invariant failed");
+        let _ = grant.audit();
+    }
     child_process.lock().files.lock().fds_charged_count = child_fd_count;
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
@@ -1503,9 +1626,15 @@ fn fork_prepare_child_state(
     child.rlimits = parent.rlimits;
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
-    // Child is unpublished, so use `copy_from_unpublished` to avoid invalidating
-    // the parent's per-CPU syscall entry cache on every fork.
-    child.sigactions.copy_from_unpublished(&parent.sigactions);
+    // Child is unpublished, so use `copy_from_unpublished` (or reset caught
+    // handlers to `SIG_DFL` while preserving `SIG_IGN` when `CLONE_CLEAR_SIGHAND`).
+    if clone_config.clear_sighand {
+        child
+            .sigactions
+            .copy_from_clearing_handlers(&parent.sigactions, false);
+    } else {
+        child.sigactions.copy_from_unpublished(&parent.sigactions);
+    }
     child.blocked = parent.blocked;
     // POSIX/Linux fork(2) inherits the parent's alternate signal stack.
     child.sigaltstack = parent.sigaltstack;
@@ -2103,9 +2232,9 @@ fn fork_prepare_child_state(
     child.fs_base = parent.fs_base;
     child.gs_base = parent.gs_base;
 
-    // 继承 Cgroup 成员关系
-    // 子进程继承父进程的 cgroup，并注册到 cgroup 的任务列表
-    child.set_cgroup_id(parent.cgroup_id);
+    // 继承或指定 Cgroup 成员关系 (`CLONE_INTO_CGROUP` 覆盖父进程 cgroup)
+    let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
+    child.set_cgroup_id(target_cgroup_id);
     // Note: cgroup task tracking is done after process is fully created
 
     // 继承 IPC/Network/User 命名空间（以及 for_children 默认值）
@@ -2226,10 +2355,10 @@ fn fork_prepare_child_state(
     // unguarded charge and no mismatch between the cloned MmState and its
     // memory.max amount.
     let child_fd_count = child.files.lock().fd_table.len() as u64;
-    let mut charge_guard = ForkChargeGuard::new(parent.cgroup_id);
+    let mut charge_guard = ForkChargeGuard::new(target_cgroup_id);
     if child_fd_count != 0 || fork_charge_bytes != 0 {
         if let Err(err) = crate::cgroup::try_charge_fork_resources(
-            parent.cgroup_id,
+            target_cgroup_id,
             child_fd_count,
             fork_charge_bytes,
         ) {

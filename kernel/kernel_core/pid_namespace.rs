@@ -358,6 +358,10 @@ pub enum PidNamespaceError {
     OutOfMemory,
     /// Existing map state conflicts with the requested global/local identity.
     MappingConflict,
+    /// Requested `clone3(set_tid)` PID is already occupied in this namespace.
+    PidAlreadyExists,
+    /// Requested `clone3(set_tid)` PID is out of valid range (`1..=MAX_NS_PID`).
+    InvalidPid,
 }
 
 // ============================================================================
@@ -1111,18 +1115,31 @@ impl PidNamespace {
             return Err(PidNamespaceError::NamespaceShuttingDown);
         }
         let mut next = self.next_pid.lock();
-        if *next > MAX_NS_PID {
-            return Err(PidNamespaceError::PidExhausted);
-        }
-        let ns_pid = *next;
-        let following_pid = ns_pid
-            .checked_add(1)
-            .ok_or(PidNamespaceError::PidExhausted)?;
         let mut by_global = self.pid_by_global.lock();
         let mut by_ns = self.pid_by_ns.lock();
-        if by_global.contains_key(&global_pid) || by_ns.contains_key(&ns_pid) {
+        if by_global.contains_key(&global_pid) {
             return Err(PidNamespaceError::MappingConflict);
         }
+        let min_pid = if self.init_global_pid().is_some() {
+            2
+        } else {
+            1
+        };
+        let start = if *next >= min_pid && *next <= MAX_NS_PID {
+            *next
+        } else {
+            min_pid
+        };
+        // Skip slots reserved via `clone3(set_tid)` without failing with MappingConflict.
+        let ns_pid = (start..=MAX_NS_PID)
+            .chain(min_pid..start)
+            .find(|cand| !by_ns.contains_key(cand))
+            .ok_or(PidNamespaceError::PidExhausted)?;
+        let following_pid = if ns_pid >= MAX_NS_PID {
+            min_pid
+        } else {
+            ns_pid + 1
+        };
         by_global
             .insert_unique_reserved(global_pid, ns_pid)
             .map_err(|_| PidNamespaceError::OutOfMemory)?;
@@ -1132,6 +1149,49 @@ impl PidNamespace {
         }
         *next = following_pid;
         Ok(ns_pid)
+    }
+
+    fn alloc_specific_pid_reserved(
+        &self,
+        global_pid: ProcessId,
+        requested_ns_pid: ProcessId,
+    ) -> Result<ProcessId, PidNamespaceError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(PidNamespaceError::NamespaceShuttingDown);
+        }
+        if requested_ns_pid == 0 || requested_ns_pid > MAX_NS_PID {
+            return Err(PidNamespaceError::InvalidPid);
+        }
+        let mut next = self.next_pid.lock();
+        let mut by_global = self.pid_by_global.lock();
+        let mut by_ns = self.pid_by_ns.lock();
+        if by_global.contains_key(&global_pid) {
+            return Err(PidNamespaceError::MappingConflict);
+        }
+        if by_ns.contains_key(&requested_ns_pid) {
+            return Err(PidNamespaceError::PidAlreadyExists);
+        }
+        if requested_ns_pid == 1 && self.init_global_pid().is_some() {
+            return Err(PidNamespaceError::PidAlreadyExists);
+        }
+        by_global
+            .insert_unique_reserved(global_pid, requested_ns_pid)
+            .map_err(|_| PidNamespaceError::OutOfMemory)?;
+        if by_ns
+            .insert_unique_reserved(requested_ns_pid, global_pid)
+            .is_err()
+        {
+            by_global.remove_retaining_capacity(&global_pid);
+            return Err(PidNamespaceError::OutOfMemory);
+        }
+        if *next == requested_ns_pid {
+            *next = if requested_ns_pid >= MAX_NS_PID {
+                2
+            } else {
+                requested_ns_pid + 1
+            };
+        }
+        Ok(requested_ns_pid)
     }
 
     fn attach_root_pid_reserved(&self, global_pid: ProcessId) -> Result<(), PidNamespaceError> {
@@ -1383,12 +1443,28 @@ pub fn assign_pid_chain(
     leaf: PidNamespaceArc,
     global_pid: ProcessId,
 ) -> Result<AdmittedVec<PidNamespaceMembership>, PidNamespaceError> {
+    assign_pid_chain_with_requested(leaf, global_pid, &[])
+}
+
+/// Assign PID chain for a new process, honoring optional per-level `clone3(set_tid)`
+/// requested PIDs ordered from innermost (`set_tid_leaf_to_root[0]`) to outermost.
+/// A `0` entry at any level requests normal automatic PID allocation at that level.
+pub fn assign_pid_chain_with_requested(
+    leaf: PidNamespaceArc,
+    global_pid: ProcessId,
+    set_tid_leaf_to_root: &[ProcessId],
+) -> Result<AdmittedVec<PidNamespaceMembership>, PidNamespaceError> {
     // Fast path for the dominant root-namespace case when both PID maps already
     // have spare capacity: collapses 4 double-lock roundtrips and 3 stack
     // arrays into a single `PID_MAPPING_TRANSACTION -> pid_by_global -> pid_by_ns`
     // hold with zero allocation under lock. Falls through to the
     // detached-prepare transaction whenever either map is full.
-    if leaf.is_root() {
+    if leaf.is_root() && set_tid_leaf_to_root.len() <= 1 {
+        if let Some(&req) = set_tid_leaf_to_root.first() {
+            if req != 0 && req != global_pid {
+                return Err(PidNamespaceError::MappingConflict);
+            }
+        }
         let mut chain: AdmittedVec<PidNamespaceMembership> =
             AdmittedVec::new(HeapClass::CoreProcess);
         chain
@@ -1466,6 +1542,9 @@ pub fn assign_pid_chain(
             .is_some_and(|namespace| namespace.is_root())
     {
         return Err(PidNamespaceError::MappingConflict);
+    }
+    if set_tid_leaf_to_root.len() > path_len {
+        return Err(PidNamespaceError::InvalidPid);
     }
 
     let mut chain: AdmittedVec<PidNamespaceMembership> = AdmittedVec::new(HeapClass::CoreProcess);
@@ -1547,8 +1626,15 @@ pub fn assign_pid_chain(
         if !ns.is_root() {
             prior_next[index] = Some(*ns.next_pid.lock());
         }
+        let req_pid = set_tid_leaf_to_root.get(index).copied().unwrap_or(0);
         let allocation = if ns.is_root() {
-            ns.attach_root_pid_reserved(global_pid).map(|()| global_pid)
+            if req_pid != 0 && req_pid != global_pid {
+                Err(PidNamespaceError::MappingConflict)
+            } else {
+                ns.attach_root_pid_reserved(global_pid).map(|()| global_pid)
+            }
+        } else if req_pid != 0 {
+            ns.alloc_specific_pid_reserved(global_pid, req_pid)
         } else {
             ns.alloc_pid_reserved(global_pid)
         };
@@ -1580,7 +1666,9 @@ pub fn assign_pid_chain(
     // This ensures we don't leave init_global_pid set for a namespace whose process
     // failed to allocate PIDs further down the chain.
     for membership in &chain {
-        if membership.pid != 1 {
+        let needs_init = membership.pid == 1
+            || (!membership.ns.is_root() && membership.ns.init_global_pid().is_none());
+        if !needs_init {
             continue;
         }
 

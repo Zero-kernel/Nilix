@@ -255,9 +255,18 @@ pub(super) const SUPPORTED_CLONE_FLAGS: u64 = BASE_CLONE_FLAGS
     | CLONE_SYSVSEM
     | CLONE_DETACHED;
 
+pub(super) const CLONE_PIDFD: u64 = 0x0000_1000;
 pub(super) const CLONE_PARENT: u64 = 0x0000_8000;
+/// Reset all caught signal handlers to `SIG_DFL` in the child while preserving `SIG_IGN`.
+pub(super) const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+/// Create the child directly inside the cgroup v2 referenced by `CloneArgs::cgroup`.
+pub(super) const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+const CAP_CHECKPOINT_RESTORE: u32 = 40;
+const MAX_SET_TID_DEPTH: usize = 32;
 
 pub(super) const BASE_CLONE_FLAGS: u64 = CLONE_VM
+    | CLONE_PIDFD
     | CLONE_VFORK
     | CLONE_PARENT
     | CLONE_SETTLS
@@ -278,6 +287,14 @@ pub(super) fn clone_flags_supported(flags: u64) -> bool {
     let sig_ok = exit_sig == 0 || exit_sig == CLONE_EXIT_SIGCHLD;
     let high_flags = flags & !CLONE_CSIGNAL_MASK;
     sig_ok && (high_flags & !SUPPORTED_CLONE_FLAGS == 0)
+}
+
+#[inline]
+fn clone3_flags_supported(flags: u64) -> bool {
+    let exit_sig = flags & CLONE_CSIGNAL_MASK;
+    let sig_ok = exit_sig == 0 || exit_sig == CLONE_EXIT_SIGCHLD;
+    let high_flags = flags & !CLONE_CSIGNAL_MASK;
+    sig_ok && (high_flags & !(SUPPORTED_CLONE_FLAGS | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP) == 0)
 }
 
 /// N4: Linux `copy_process` rule for `sigaltstack` inheritance across `clone(2)`:
@@ -515,15 +532,182 @@ mod clone_contract_tests {
             Ok((CLONE_PARENT, 0))
         );
     }
+
+    #[test]
+    fn clone3_pidfd_clear_sighand_into_cgroup_and_set_tid_contract() {
+        // 1. CLONE_PIDFD: valid with non-null canonical ptr; forbidden with CLONE_THREAD or null ptr.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_PIDFD,
+                pidfd: 0x0000_7000_1000,
+                exit_signal: CLONE_EXIT_SIGCHLD,
+                ..Default::default()
+            }),
+            Ok((CLONE_PIDFD | CLONE_EXIT_SIGCHLD, 0))
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_PIDFD,
+                pidfd: 0,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_PIDFD | CLONE_VM | CLONE_SIGHAND | CLONE_THREAD,
+                pidfd: 0x0000_7000_1000,
+                stack: 0x0000_7000_0000,
+                stack_size: 4096,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 2. CLONE_CLEAR_SIGHAND: allowed without CLONE_SIGHAND; forbidden with CLONE_SIGHAND/THREAD.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_CLEAR_SIGHAND,
+                exit_signal: CLONE_EXIT_SIGCHLD,
+                ..Default::default()
+            }),
+            Ok((CLONE_CLEAR_SIGHAND | CLONE_EXIT_SIGCHLD, 0))
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_CLEAR_SIGHAND | CLONE_VM | CLONE_SIGHAND,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 3. CLONE_INTO_CGROUP: accepts valid FD <= i32::MAX, rejects overflow.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_INTO_CGROUP,
+                cgroup: 5,
+                exit_signal: CLONE_EXIT_SIGCHLD,
+                ..Default::default()
+            }),
+            Ok((CLONE_INTO_CGROUP | CLONE_EXIT_SIGCHLD, 0))
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                flags: CLONE_INTO_CGROUP,
+                cgroup: (i32::MAX as u64) + 1,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 4. set_tid / set_tid_size validation.
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                set_tid: 0x0000_7000_2000,
+                set_tid_size: 2,
+                exit_signal: CLONE_EXIT_SIGCHLD,
+                ..Default::default()
+            }),
+            Ok((CLONE_EXIT_SIGCHLD, 0))
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                set_tid: 0x0000_7000_2000,
+                set_tid_size: 0,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_clone3_args(&CloneArgs {
+                set_tid: 0x0000_7000_2000,
+                set_tid_size: (MAX_SET_TID_DEPTH + 1) as u64,
+                ..Default::default()
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 5. SignalTable::copy_from_clearing_handlers resets custom handlers to SIG_DFL
+        //    while preserving SIG_IGN.
+        let src = crate::signal::SignalTable::new();
+        let dst = crate::signal::SignalTable::new();
+        let sigint_idx = 1usize; // SIGINT (2) - 1
+        let sigterm_idx = 14usize; // SIGTERM (15) - 1
+        let ign_act = crate::signal::SigAction {
+            handler: crate::signal::SIG_IGN,
+            flags: 0,
+            restorer: 0,
+            mask: 0,
+        };
+        let _ = src.replace(
+            sigint_idx,
+            crate::signal::SigAction {
+                handler: 0x0000_4000_1234,
+                flags: 0,
+                restorer: 0,
+                mask: 0,
+            },
+        );
+        let _ = src.replace(sigterm_idx, ign_act);
+        dst.copy_from_clearing_handlers(&src, false);
+        assert_eq!(
+            dst.get(sigint_idx).handler,
+            crate::signal::SigAction::default_action().handler
+        );
+        assert_eq!(dst.get(sigterm_idx).handler, crate::signal::SIG_IGN);
+        assert!(!dst.has_custom_handler());
+
+        // 6. PidNamespace::assign_pid_chain_with_requested honors explicit set_tid,
+        //    rejects duplicate slots with PidAlreadyExists, and auto-alloc skips reserved PIDs.
+        mm::publish_heap_budgets();
+        let child_ns = crate::pid_namespace::PidNamespace::new_child(
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+        )
+        .expect("child pid ns");
+        let chain1 = crate::pid_namespace::assign_pid_chain_with_requested(
+            Arc::clone(&child_ns),
+            12_001,
+            &[1],
+        )
+        .expect("assign init pid 1");
+        assert_eq!(chain1.last().unwrap().pid, 1);
+        let chain2 = crate::pid_namespace::assign_pid_chain_with_requested(
+            Arc::clone(&child_ns),
+            12_002,
+            &[2],
+        )
+        .expect("assign explicit pid 2");
+        assert_eq!(chain2.last().unwrap().pid, 2);
+        // Duplicate requested PID must fail with PidAlreadyExists.
+        assert_eq!(
+            crate::pid_namespace::assign_pid_chain_with_requested(
+                Arc::clone(&child_ns),
+                12_003,
+                &[2],
+            )
+            .err(),
+            Some(crate::pid_namespace::PidNamespaceError::PidAlreadyExists)
+        );
+        // Reserve PID 3 explicitly, then verify normal auto-alloc skips 3 and assigns 4!
+        let chain3 = crate::pid_namespace::assign_pid_chain_with_requested(
+            Arc::clone(&child_ns),
+            12_003,
+            &[3],
+        )
+        .expect("assign explicit pid 3");
+        assert_eq!(chain3.last().unwrap().pid, 3);
+        let chain4 =
+            crate::pid_namespace::assign_pid_chain(Arc::clone(&child_ns), 12_004).expect("auto");
+        assert_eq!(chain4.last().unwrap().pid, 4);
+        crate::pid_namespace::detach_pid_chain(&chain4, 12_004);
+        crate::pid_namespace::detach_pid_chain(&chain3, 12_003);
+        crate::pid_namespace::detach_pid_chain(&chain2, 12_002);
+        crate::pid_namespace::detach_pid_chain(&chain1, 12_001);
+    }
 }
 
-/// Validate Linux `clone3(2)` `CloneArgs` and lower into `(legacy_flags, stack_top)`.
+/// Validate Linux `clone3(2)` `CloneArgs` and lower into `(combined_flags, stack_top)`.
 pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), SyscallError> {
-    const CLONE_PIDFD: u64 = 0x0000_1000;
-    const CLONE_PARENT: u64 = 0x0000_8000;
-    const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
-    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
-
     // clone3 forbids encoding exit_signal in the low CSIGNAL byte of `flags`.
     if (args.flags & CLONE_CSIGNAL_MASK) != 0 {
         return Err(SyscallError::EINVAL);
@@ -532,16 +716,37 @@ pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), Sysca
     if (args.flags & CLONE_DETACHED) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    // Unsupported clone3-only extensions fail closed.
-    if (args.flags & (CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) != 0 {
+    // Linux `copy_process`: CLONE_PIDFD cannot be combined with CLONE_THREAD.
+    if (args.flags & CLONE_PIDFD) != 0 {
+        if (args.flags & CLONE_THREAD) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if args.pidfd == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if !crate::signal_frame::is_canonical_user_addr(args.pidfd) {
+            return Err(SyscallError::EFAULT);
+        }
+    }
+    // Linux `copy_process`: CLONE_CLEAR_SIGHAND cannot be combined with CLONE_SIGHAND or CLONE_THREAD.
+    if (args.flags & CLONE_CLEAR_SIGHAND) != 0 && (args.flags & (CLONE_SIGHAND | CLONE_THREAD)) != 0
+    {
         return Err(SyscallError::EINVAL);
     }
-    // Linux `kernel/fork.c` only inspects `args.pidfd` when `CLONE_PIDFD` is
-    // set and `args.cgroup` when `CLONE_INTO_CGROUP` is set; glibc 2.34+
-    // `pthread_create` unconditionally populates `args.pidfd` with `&pd->tid`
-    // while leaving `CLONE_PIDFD` clear.
-    if args.set_tid != 0 || args.set_tid_size != 0 {
+    // Linux `copy_clone_args_from_user`: `args.cgroup` must fit in a non-negative `i32` fd.
+    if (args.flags & CLONE_INTO_CGROUP) != 0 && args.cgroup > i32::MAX as u64 {
         return Err(SyscallError::EINVAL);
+    }
+    // Linux `copy_clone_args_from_user`: `set_tid` and `set_tid_size` must either both be 0
+    // or both be non-zero, with `set_tid_size <= MAX_SET_TID_DEPTH`.
+    if (args.set_tid == 0) != (args.set_tid_size == 0) {
+        return Err(SyscallError::EINVAL);
+    }
+    if args.set_tid_size > MAX_SET_TID_DEPTH as u64 {
+        return Err(SyscallError::EINVAL);
+    }
+    if args.set_tid != 0 && !crate::signal_frame::is_canonical_user_addr(args.set_tid) {
+        return Err(SyscallError::EFAULT);
     }
     if args.exit_signal > 64 {
         return Err(SyscallError::EINVAL);
@@ -570,10 +775,41 @@ pub(super) fn validate_clone3_args(args: &CloneArgs) -> Result<(u64, u64), Sysca
     };
 
     let combined_flags = args.flags | (args.exit_signal & CLONE_CSIGNAL_MASK);
-    if !clone_flags_supported(combined_flags) {
+    if !clone3_flags_supported(combined_flags) {
         return Err(SyscallError::EINVAL);
     }
     Ok((combined_flags, stack_top))
+}
+
+#[derive(Default)]
+struct CloneExtraArgs {
+    pidfd_ptr: u64,
+    clear_sighand: bool,
+    into_cgroup_fd: Option<i32>,
+    set_tid: [ProcessId; MAX_SET_TID_DEPTH],
+    set_tid_len: usize,
+}
+
+fn caller_has_root_ns_checkpoint_restore_or_admin() -> bool {
+    if ns::caller_has_root_ns_admin() {
+        return true;
+    }
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let creds_arc = {
+        let proc = proc_arc.lock();
+        if !proc.user_ns.is_root() {
+            return false;
+        }
+        proc.shared_credentials()
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    creds.has_cap(CAP_CHECKPOINT_RESTORE) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
 }
 
 /// `clone3(2)` (Linux x86-64 syscall 435) — extensible process/thread creation.
@@ -651,13 +887,47 @@ pub(super) fn sys_clone3(
     };
 
     let (combined_flags, stack_top) = validate_clone3_args(&args)?;
-    sys_clone(
-        combined_flags,
+    let mut extra = CloneExtraArgs {
+        pidfd_ptr: if (args.flags & CLONE_PIDFD) != 0 {
+            args.pidfd
+        } else {
+            0
+        },
+        clear_sighand: (args.flags & CLONE_CLEAR_SIGHAND) != 0,
+        into_cgroup_fd: if (args.flags & CLONE_INTO_CGROUP) != 0 {
+            Some(args.cgroup as i32)
+        } else {
+            None
+        },
+        set_tid: [0; MAX_SET_TID_DEPTH],
+        set_tid_len: args.set_tid_size as usize,
+    };
+    if extra.set_tid_len > 0 {
+        let pid_max = crate::process::PID_MAX.min(crate::process::MAX_PID);
+        for i in 0..extra.set_tid_len {
+            let mut raw_tid = [0u8; 4];
+            let elem_ptr = (args.set_tid as usize)
+                .checked_add(i * 4)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
+            crate::usercopy::copy_from_user_safe(&mut raw_tid, elem_ptr)
+                .map_err(|_| SyscallError::EFAULT)?;
+            let tid = i32::from_ne_bytes(raw_tid);
+            if tid < 0 || (tid as usize) > pid_max {
+                return Err(SyscallError::EINVAL);
+            }
+            extra.set_tid[i] = tid as ProcessId;
+        }
+    }
+    // Strip clone3-only high bits before delegating to `sys_clone_with_extra`.
+    let legacy_flags = combined_flags & !(CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP);
+    sys_clone_with_extra(
+        legacy_flags,
         stack_top as *mut u8,
         args.parent_tid as *mut i32,
         args.child_tid as *mut i32,
         args.tls,
         entry_proc,
+        extra,
     )
 }
 
@@ -698,6 +968,39 @@ pub(super) fn sys_clone(
     child_tid: *mut i32,
     tls: u64,
     entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    // Legacy `clone(2)` aliases `CLONE_PIDFD` onto `parent_tid` and therefore
+    // forbids combining `CLONE_PIDFD` with `CLONE_PARENT_SETTID` or `CLONE_THREAD`.
+    let pidfd_ptr = if flags & CLONE_PIDFD != 0 {
+        if flags & (CLONE_PARENT_SETTID | CLONE_THREAD) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        parent_tid as u64
+    } else {
+        0
+    };
+    sys_clone_with_extra(
+        flags,
+        stack,
+        parent_tid,
+        child_tid,
+        tls,
+        entry_proc,
+        CloneExtraArgs {
+            pidfd_ptr,
+            ..Default::default()
+        },
+    )
+}
+
+fn sys_clone_with_extra(
+    flags: u64,
+    stack: *mut u8,
+    parent_tid: *mut i32,
+    child_tid: *mut i32,
+    tls: u64,
+    entry_proc: Option<&ProcessArc>,
+    extra: CloneExtraArgs,
 ) -> SyscallResult {
     // Gate clone debug prints behind debug_assertions to prevent
     // leaking user stack/instruction pointers and TLS base addresses.
@@ -861,6 +1164,80 @@ pub(super) fn sys_clone(
     // The only restriction is the system-wide namespace count limit.
     // Namespace depth is enforced by user_namespace::new_child().
 
+    // CLONE_PIDFD cannot be combined with CLONE_THREAD.
+    if flags & CLONE_PIDFD != 0 {
+        if flags & CLONE_THREAD != 0 || extra.pidfd_ptr == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        validate_user_ptr_mut(extra.pidfd_ptr as *mut u8, mem::size_of::<i32>())?;
+    }
+    if extra.clear_sighand && (flags & (CLONE_SIGHAND | CLONE_THREAD)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
+    // Validate `clone3(set_tid)` depth & privilege up front (before creating any
+    // namespaces or child PCB).
+    if extra.set_tid_len > 0 {
+        let parent_pid_ns_level = parent_arc.lock().pid_ns_for_children.level() as usize;
+        let child_pid_ns_depth = parent_pid_ns_level + 1 + usize::from(flags & CLONE_NEWPID != 0);
+        if extra.set_tid_len > child_pid_ns_depth {
+            return Err(SyscallError::EINVAL);
+        }
+        for level_idx in 0..extra.set_tid_len {
+            if extra.set_tid[level_idx] == 0 {
+                continue;
+            }
+            // In a brand-new PID+user namespace, level 0 is owned by the new user_ns.
+            if level_idx == 0 && (flags & CLONE_NEWPID) != 0 && creating_user_ns {
+                continue;
+            }
+            if !caller_has_root_ns_checkpoint_restore_or_admin() {
+                return Err(SyscallError::EPERM);
+            }
+        }
+    }
+
+    // Resolve and authorize `CLONE_INTO_CGROUP` target cgroup FD up front.
+    let resolved_into_cgroup_id: Option<crate::cgroup::CgroupId> = if let Some(cg_fd) =
+        extra.into_cgroup_fd
+    {
+        let cb = crate::syscall::helpers::get_vfs_bpf_callbacks()?;
+        let target_cg_id = (cb.cgroup_id_from_fd)(cg_fd)?;
+        let target_cg = crate::cgroup::lookup_cgroup(target_cg_id).ok_or(SyscallError::ENOENT)?;
+        if target_cg.is_deleted() {
+            return Err(SyscallError::ENOENT);
+        }
+        let (caller_cg_id, caller_cg_ns_root, caller_user_ns_is_root, creds_arc) = {
+            let p = parent_arc.lock();
+            (
+                p.cgroup_id,
+                p.cgroup_ns.root_cgroup_id(),
+                p.user_ns.is_root(),
+                p.shared_credentials(),
+            )
+        };
+        if (flags & CLONE_THREAD) != 0 && target_cg_id != caller_cg_id {
+            return Err(SyscallError::EINVAL);
+        }
+        if caller_cg_ns_root != 0 {
+            let mut chain = [0u64; crate::cgroup::MAX_CGROUP_DEPTH as usize + 1];
+            let len = crate::cgroup::cgroup_ancestor_chain_leaf(target_cg_id, &mut chain);
+            if !chain[..len].contains(&caller_cg_ns_root) {
+                return Err(SyscallError::EPERM);
+            }
+        }
+        if target_cg_id != caller_cg_id && !ns::caller_has_root_ns_admin() {
+            let auth = creds_arc.begin_authorization();
+            let euid = auth.read().euid;
+            if !caller_user_ns_is_root || !target_cg.is_delegated_to(euid) {
+                return Err(SyscallError::EPERM);
+            }
+        }
+        Some(target_cg_id)
+    } else {
+        None
+    };
+
     // 验证 parent_tid 指针 (`store_user_tid` below handles fault-tolerant write + rollback)
     if flags & CLONE_PARENT_SETTID != 0 {
         if parent_tid.is_null() {
@@ -910,6 +1287,10 @@ pub(super) fn sys_clone(
         }
         let needs_ns_or_stack = (flags & CLONE_NEW_ALL) != 0
             || (flags & CLONE_PARENT) != 0
+            || (flags & CLONE_PIDFD) != 0
+            || extra.clear_sighand
+            || resolved_into_cgroup_id.is_some()
+            || extra.set_tid_len > 0
             || !stack.is_null()
             || (flags & CLONE_PARENT_SETTID) != 0;
         if !needs_ns_or_stack {
@@ -1069,9 +1450,13 @@ pub(super) fn sys_clone(
         };
 
         let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
+            let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(p_cgroup_id);
             Some(
-                crate::cgroup_namespace::clone_cgroup_namespace(p_cgroup_ns.clone(), p_cgroup_id)
-                    .map_err(|e| match e {
+                crate::cgroup_namespace::clone_cgroup_namespace(
+                    p_cgroup_ns.clone(),
+                    cgroup_ns_root,
+                )
+                .map_err(|e| match e {
                     crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
                     | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
                     | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow => {
@@ -1128,6 +1513,11 @@ pub(super) fn sys_clone(
             },
             stack_top: stack as u64,
             clone_parent: (flags & CLONE_PARENT) != 0,
+            clear_sighand: extra.clear_sighand,
+            into_cgroup_id: resolved_into_cgroup_id,
+            pidfd_user_ptr: extra.pidfd_ptr,
+            set_tid: extra.set_tid,
+            set_tid_len: extra.set_tid_len,
             parent_set_tid: if flags & CLONE_PARENT_SETTID != 0 {
                 parent_tid as u64
             } else {
@@ -1163,7 +1553,10 @@ pub(super) fn sys_clone(
                     ForkError::NamespaceTranslationFailed
                     | ForkError::InvalidUserFrame
                     | ForkError::InvalidChildTid => SyscallError::EFAULT,
-                    ForkError::InvalidCloneParent => SyscallError::EINVAL,
+                    ForkError::InvalidCloneParent | ForkError::InvalidPid => SyscallError::EINVAL,
+                    ForkError::CgroupNotFound => SyscallError::ENOENT,
+                    ForkError::PidAlreadyExists => SyscallError::EEXIST,
+                    ForkError::FdTableFull => SyscallError::EMFILE,
                     _ => SyscallError::ENOMEM,
                 });
             }
@@ -1652,11 +2045,12 @@ pub(super) fn sys_clone(
         None
     };
 
-    // Handle CLONE_NEWCGROUP - create new cgroup namespace rooted at caller's cgroup
+    // Handle CLONE_NEWCGROUP - create new cgroup namespace rooted at target/caller's cgroup
     let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
+        let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(parent_cgroup_id);
         match crate::cgroup_namespace::clone_cgroup_namespace(
             parent_cgroup_ns.clone(),
-            parent_cgroup_id,
+            cgroup_ns_root,
         ) {
             Ok(ns) => Some(ns),
             Err(
@@ -1746,21 +2140,29 @@ pub(super) fn sys_clone(
             new_ns.id().raw(),
             new_ns.level()
         );
-        // Create process in the new namespace
-        let child_pid = create_process_in_namespace_for_clone(
+        // Create process in the new namespace (honoring `clone3(set_tid)`).
+        let (child_pid, child_arc) = crate::process::create_process_for_clone_with_set_tid(
             child_name,
             parent_pid,
             parent_priority,
-            Arc::clone(&new_ns),
+            &parent_arc,
+            (
+                Arc::clone(&new_ns),
+                Arc::clone(&parent_mount_ns_for_children),
+            ),
+            &extra.set_tid[..extra.set_tid_len],
         )
-        .map_err(|_| SyscallError::ENOMEM)?;
-        let child_arc = get_process(child_pid).ok_or(SyscallError::ESRCH)?;
+        .map_err(|e| match e {
+            crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
+            crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
+            _ => SyscallError::ENOMEM,
+        })?;
         (child_pid, child_arc, Some(new_ns))
     } else if thread_shared_preinstalled {
         // Thread creation (`pthread_create`): install shared `cap_table`, `files`,
         // `sigactions`, and `fs` directly on PCB construction (skipping 4 discarded
         // heap Arc alloc/free/admission cycles including the 2 KiB `SignalTable`).
-        let (child_pid, child_arc) = crate::process::create_process_arc_for_thread(
+        let (child_pid, child_arc) = crate::process::create_process_arc_for_thread_with_set_tid(
             child_name,
             parent_pid,
             parent_priority,
@@ -1779,13 +2181,18 @@ pub(super) fn sys_clone(
                 sigactions: Arc::clone(&parent_sigactions),
                 fs: Arc::clone(&parent_fs),
             },
+            &extra.set_tid[..extra.set_tid_len],
         )
-        .map_err(|_| SyscallError::ENOMEM)?;
+        .map_err(|e| match e {
+            crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
+            crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
+            _ => SyscallError::ENOMEM,
+        })?;
         (child_pid, child_arc, None)
     } else {
         // Regular process/thread creation: pass parent_arc + snapshotted namespaces
         // directly to skip 3 redundant PROCESS_TABLE + parent PCB lock acquisitions.
-        let (child_pid, child_arc) = crate::process::create_process_arc_for_fork(
+        let (child_pid, child_arc) = crate::process::create_process_arc_for_fork_with_set_tid(
             child_name,
             parent_pid,
             parent_priority,
@@ -1794,8 +2201,13 @@ pub(super) fn sys_clone(
                 Arc::clone(&parent_pid_ns_for_children),
                 Arc::clone(&parent_mount_ns_for_children),
             ),
+            &extra.set_tid[..extra.set_tid_len],
         )
-        .map_err(|_| SyscallError::ENOMEM)?;
+        .map_err(|e| match e {
+            crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
+            crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
+            _ => SyscallError::ENOMEM,
+        })?;
         (child_pid, child_arc, None)
     };
 
@@ -2167,6 +2579,11 @@ pub(super) fn sys_clone(
                 &mut child.sigactions,
                 Arc::clone(&parent_sigactions),
             ))
+        } else if extra.clear_sighand {
+            child
+                .sigactions
+                .copy_from_clearing_handlers(&parent_sigactions, false);
+            None
         } else {
             child.sigactions.copy_from(&parent_sigactions);
             None
@@ -2539,7 +2956,9 @@ pub(super) fn sys_clone(
     // point, child.memory_space is set (line ~3195), making share_count > 1,
     // which blocks further migration via R148-5.  Re-read the parent's
     // cgroup_id now to get the stable, post-migration value.
-    let live_parent_cgroup_id = if is_shared_space {
+    let live_parent_cgroup_id = if let Some(target_cg) = resolved_into_cgroup_id {
+        target_cg
+    } else if is_shared_space {
         parent_arc.lock().cgroup_id
     } else {
         parent_cgroup_id
@@ -2552,17 +2971,25 @@ pub(super) fn sys_clone(
         return Err(SyscallError::EAGAIN);
     }
 
-    if live_parent_cgroup_id != parent_cgroup_id {
+    if live_parent_cgroup_id != parent_cgroup_id || resolved_into_cgroup_id.is_some() {
         child_arc.lock().set_cgroup_id(live_parent_cgroup_id);
     }
     let parent_cgroup_id = live_parent_cgroup_id;
 
-    if crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64).is_err() {
+    let cg_attach_res = if resolved_into_cgroup_id.is_some() {
+        crate::cgroup::attach_task_strict(parent_cgroup_id, child_pid as u64)
+    } else {
+        crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64)
+    };
+    if let Err(cg_err) = cg_attach_res {
         if let Some(parent) = get_process(parent_pid) {
             parent.lock().children.retain(|&p| p != child_pid);
         }
         cleanup_unscheduled_process(child_pid);
-        return Err(SyscallError::EAGAIN);
+        return Err(match cg_err {
+            crate::cgroup::CgroupError::NotFound => SyscallError::ENOENT,
+            _ => SyscallError::EAGAIN,
+        });
     }
 
     // Reserve scheduler storage before user-visible TID writes and
@@ -2665,6 +3092,54 @@ pub(super) fn sys_clone(
     // CLONE_FILES populates the child fd_table (deep copy); otherwise it is empty
     // (count 0, a no-op). Charge to the child's now-attached cgroup.
     // A shared table is already charged to its owner cgroup.
+    // CLONE_PIDFD: stage parent O_CLOEXEC FD slot + capability + PidFdInstance
+    // and copy the FD number to userspace BEFORE charging child FDs and committing
+    // scheduler runnability, so any failure rolls back cleanly without leaks.
+    let pidfd_cap_authority = if extra.pidfd_ptr != 0 {
+        Some(parent_arc.lock().capability_table_authority())
+    } else {
+        None
+    };
+    let pidfd_staged = if extra.pidfd_ptr != 0 {
+        let child_gen = child_arc.lock().generation;
+        let creds = parent_arc.lock().shared_credentials();
+        let stage_res: Result<_, SyscallError> = (|| {
+            let descriptor =
+                crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let fd_res = FdPublicationReservation::try_new(Arc::clone(&parent_arc), true)?;
+            let auth = creds.begin_authorization();
+            let cap_res = {
+                let p = parent_arc.lock();
+                prepare_cap_allocation_authorized(&p, pidfd_cap_authority.as_ref().unwrap(), auth)?
+            };
+            let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, false)?;
+            let fd_num = fd_res.fd();
+            if copy_to_user(extra.pidfd_ptr as *mut u8, &fd_num.to_ne_bytes()).is_err() {
+                crate::event_fd::close_pidfd(pfd.id);
+                return Err(SyscallError::EFAULT);
+            }
+            Ok((descriptor, fd_res, cap_res, pfd))
+        })();
+        match stage_res {
+            Ok(staged) => Some(staged),
+            Err(e) => {
+                drop(scheduler_permit);
+                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
+                    let _ = cg.detach_task(child_pid as u64);
+                }
+                crate::process::notify_cpuset_task_left(parent_cpuset_id);
+                if let Some(parent) = get_process(parent_pid) {
+                    parent.lock().children.retain(|&p| p != child_pid);
+                }
+                cleanup_unscheduled_process(child_pid);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
     let child_fd_count = if share_files {
         0
     } else {
@@ -2674,8 +3149,11 @@ pub(super) fn sys_clone(
     };
     if child_fd_count > 0 {
         // NOTE: This is the ONLY remaining error path after copy_to_user.
-        // On failure, we must manually rollback cgroup/cpuset/cleanup.
+        // On failure, we must manually rollback cgroup/cpuset/pidfd/cleanup.
         if crate::cgroup::try_charge_fds(parent_cgroup_id, child_fd_count).is_err() {
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
             drop(scheduler_permit);
             if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
                 let _ = cg.detach_task(child_pid as u64);
@@ -2688,6 +3166,22 @@ pub(super) fn sys_clone(
             return Err(SyscallError::EAGAIN);
         }
         child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+    }
+
+    // All fallible operations have succeeded; publish staged CLONE_PIDFD into parent.
+    if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
+        let cap_id = cap_res.cap_id();
+        let cap_entry = cap::CapEntry::with_flags(
+            cap::CapObject::PidFd(pfd.id),
+            cap::CapRights::READ | cap::CapRights::WRITE,
+            cap::CapFlags::empty(),
+        );
+        let grant = cap_res.install(cap_entry);
+        let desc = descriptor.finalize(PidFdFile::new(cap_id, pfd.id, child_pid));
+        let _fd = fd_res
+            .install(desc)
+            .expect("CLONE_PIDFD prepared FD publication invariant failed");
+        let _ = grant.audit();
     }
 
     // A thread is not its creator's child. No rollback path
