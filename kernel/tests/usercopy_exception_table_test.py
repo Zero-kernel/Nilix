@@ -46,15 +46,21 @@ EXPECTED = {
     "copy_small_st2": bytes.fromhex("668907"),
     "copy_small_ld1": bytes.fromhex("8a06"),
     "copy_small_st1": bytes.fromhex("8807"),
+    "probe_get_u8": bytes.fromhex("8a06"),
+    "probe_get_u64": bytes.fromhex("488b06"),
 }
 def nofault_bindings(source):
     """Read the handler's binding list instead of maintaining a second list."""
     body = re.search(r"fn nofault_access_ips\(\).*?\{(.*?)\n\}", source, re.S)
     assert body, "Rust no-fault binding list missing"
     names = re.findall(r"addr_of!\(__zero_os_usercopy_(\w+)_access\)", body.group(1))
-    assert names and len(names) == len(set(names)), "missing or duplicate no-fault bindings"
-    assert set(names) <= set(EXPECTED), "unverified no-fault helper"
-    return names
+    probe_body = re.search(r"pub fn is_probe_access_fault\(.*?\n\}", source, re.S)
+    assert probe_body, "Rust probe access binding list missing"
+    probe_names = re.findall(r"addr_of!\(__zero_os_usercopy_(\w+)_access\)", probe_body.group(0))
+    all_names = names + probe_names
+    assert all_names and len(all_names) == len(set(all_names)), "missing or duplicate access bindings"
+    assert set(all_names) <= set(EXPECTED), "unverified access helper"
+    return all_names
 
 
 def run(command):

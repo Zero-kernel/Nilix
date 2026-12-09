@@ -438,6 +438,50 @@ __zero_os_usercopy_copy_small:
 .Lex_cs_st1_x: .long .Lcs_fixup - .Lex_cs_st1_x
     .popsection
 
+    // Exception-table protected 1-byte probe read (used by eBPF probe_read_kernel
+    // and non-faulting probe_read_user). Returns 0 on success, 1 on fault.
+    .global __zero_os_usercopy_probe_get_u8
+    .hidden __zero_os_usercopy_probe_get_u8
+__zero_os_usercopy_probe_get_u8:
+    .global __zero_os_usercopy_probe_get_u8_access
+__zero_os_usercopy_probe_get_u8_access:
+.Lprobe_get_u8_access:
+    mov al, [rsi]
+    mov [rdi], al
+    xor eax, eax
+    ret
+.Lprobe_get_u8_fixup:
+    mov eax, 1
+    ret
+
+    .pushsection .ex_table,"a"
+    .balign 8
+.Lex_probe_get_u8_fault: .long .Lprobe_get_u8_access - .Lex_probe_get_u8_fault
+.Lex_probe_get_u8_fixup: .long .Lprobe_get_u8_fixup - .Lex_probe_get_u8_fixup
+    .popsection
+
+    // Exception-table protected aligned 8-byte probe read (used by lock-free CR3
+    // page-table validation in eBPF probe_read_kernel). Returns 0 on success, 1 on fault.
+    .global __zero_os_usercopy_probe_get_u64
+    .hidden __zero_os_usercopy_probe_get_u64
+__zero_os_usercopy_probe_get_u64:
+    .global __zero_os_usercopy_probe_get_u64_access
+__zero_os_usercopy_probe_get_u64_access:
+.Lprobe_get_u64_access:
+    mov rax, qword ptr [rsi]
+    mov qword ptr [rdi], rax
+    xor eax, eax
+    ret
+.Lprobe_get_u64_fixup:
+    mov eax, 1
+    ret
+
+    .pushsection .ex_table,"a"
+    .balign 8
+.Lex_probe_get_u64_fault: .long .Lprobe_get_u64_access - .Lex_probe_get_u64_fault
+.Lex_probe_get_u64_fixup: .long .Lprobe_get_u64_fixup - .Lex_probe_get_u64_fixup
+    .popsection
+
 "#
 );
 
@@ -490,6 +534,12 @@ extern "C" {
     /// no-fault readers run (labels inside the helpers; never read or called).
     static __zero_os_usercopy_get_u32_access: u8;
     static __zero_os_usercopy_cmpxchg_u32_access: u8;
+
+    /// Exception-table protected probe readers for eBPF `probe_read_{kernel,user}`.
+    fn __zero_os_usercopy_probe_get_u8(dst: *mut u8, src: *const u8) -> u32;
+    fn __zero_os_usercopy_probe_get_u64(dst: *mut u64, src: *const u64) -> u32;
+    static __zero_os_usercopy_probe_get_u8_access: u8;
+    static __zero_os_usercopy_probe_get_u64_access: u8;
 }
 
 /// Direct PC-relative call wrappers for bare-metal PIE builds: avoids GOT
@@ -3172,6 +3222,200 @@ pub fn nofault_usercopy_fault(fault_addr: usize, fault_ip: usize) -> bool {
         && percpu_usercopy_slot(current_cpu_id())
             .nofault
             .load(Ordering::Relaxed)
+}
+
+/// Whether a Ring-0 page fault at `(fault_addr, fault_ip)` originated from an
+/// `.ex_table`-protected eBPF probe helper (`probe_read_kernel` or non-faulting
+/// `probe_read_user`). The `#PF` handler rewrites `RIP` to the exception-table
+/// fixup immediately without taking any locks or invoking demand-paging.
+pub fn is_probe_access_fault(fault_addr: usize, fault_ip: usize) -> bool {
+    let probe_u8_ip = core::ptr::addr_of!(__zero_os_usercopy_probe_get_u8_access) as usize;
+    let probe_u64_ip = core::ptr::addr_of!(__zero_os_usercopy_probe_get_u64_access) as usize;
+    if fault_addr >= 0xffff_8000_0000_0000 {
+        return fault_ip == probe_u8_ip || fault_ip == probe_u64_ip;
+    }
+    fault_ip == probe_u8_ip
+        && try_handle_usercopy_fault(fault_addr)
+        && percpu_usercopy_slot(current_cpu_id())
+            .nofault
+            .load(Ordering::Relaxed)
+}
+
+/// Fault-safe single-byte kernel probe read backed by `.ex_table`.
+///
+/// Rejects non-canonical or lower-half addresses before touching memory.
+#[inline]
+pub fn probe_read_kernel_u8_ex(addr: usize) -> Option<u8> {
+    if addr < 0xffff_8000_0000_0000 {
+        return None;
+    }
+    let mut val = 0u8;
+    let fault = unsafe { __zero_os_usercopy_probe_get_u8(&mut val, addr as *const u8) };
+    if fault == 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Fault-safe aligned 8-byte kernel probe read backed by `.ex_table` (used for
+/// lock-free page-table entry inspection).
+#[inline]
+pub fn probe_read_kernel_u64_ex(addr: usize) -> Option<u64> {
+    if addr < 0xffff_8000_0000_0000 || (addr & 7) != 0 {
+        return None;
+    }
+    let mut val = 0u64;
+    let fault = unsafe { __zero_os_usercopy_probe_get_u64(&mut val, addr as *const u64) };
+    if fault == 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Reentrant, IRQ-disabled RAII guard for non-faulting user probes.
+///
+/// Saves and restores the per-CPU `UserCopyState` and hardware `RFLAGS.{IF,AC}`
+/// so tracing/eBPF probes can safely execute even if they nest inside an active
+/// `UserCopyScope` or inside an IRQ handler whose IDT entry executed `clac`.
+struct NoFaultProbeScope {
+    slot: &'static UserCopyState,
+    prev_active: bool,
+    prev_nofault: bool,
+    prev_pid: usize,
+    prev_start: usize,
+    prev_end: usize,
+    prev_last_fault_addr: usize,
+    did_stac: bool,
+    restore_interrupts: bool,
+}
+
+impl NoFaultProbeScope {
+    #[inline]
+    fn enter(src_base: usize, len: usize) -> Option<Self> {
+        const RFLAGS_IF: u64 = 1 << 9;
+        const RFLAGS_AC: u64 = 1 << 18;
+
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let saved_rflags: u64 = {
+            let flags: u64;
+            unsafe {
+                core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
+            }
+            if (flags & RFLAGS_IF) != 0 {
+                x86_64::instructions::interrupts::disable();
+            }
+            flags
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let saved_rflags: u64 = 0;
+
+        let restore_interrupts = (saved_rflags & RFLAGS_IF) != 0;
+        let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
+        if !ensure_user_address_space_active(cpu_id) {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            if restore_interrupts {
+                x86_64::instructions::interrupts::enable();
+            }
+            return None;
+        }
+        let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
+        let slot = percpu_usercopy_slot(cpu_id);
+
+        let prev_active = slot.active.load(Ordering::Acquire);
+        let prev_nofault = slot.nofault.load(Ordering::Relaxed);
+        let prev_pid = slot.pid.load(Ordering::Relaxed);
+        let prev_start = slot.start.load(Ordering::Relaxed);
+        let prev_end = slot.end.load(Ordering::Relaxed);
+        let prev_last_fault_addr = slot.last_fault_addr.load(Ordering::Relaxed);
+
+        slot.pid.store(pid, Ordering::Relaxed);
+        slot.start.store(src_base, Ordering::Relaxed);
+        slot.end
+            .store(src_base.saturating_add(len), Ordering::Relaxed);
+        slot.last_fault_addr.store(0, Ordering::Relaxed);
+        slot.nofault.store(true, Ordering::Relaxed);
+        slot.active.store(true, Ordering::Release);
+        compiler_fence(Ordering::SeqCst);
+
+        let did_stac = smap_enabled_cached() && (saved_rflags & RFLAGS_AC) == 0;
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if did_stac {
+            unsafe {
+                core::arch::asm!("stac", options(nostack, nomem));
+            }
+        }
+
+        Some(Self {
+            slot,
+            prev_active,
+            prev_nofault,
+            prev_pid,
+            prev_start,
+            prev_end,
+            prev_last_fault_addr,
+            did_stac,
+            restore_interrupts,
+        })
+    }
+}
+
+impl Drop for NoFaultProbeScope {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if self.did_stac {
+            unsafe {
+                core::arch::asm!("clac", options(nostack, nomem));
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.slot.active.store(false, Ordering::Release);
+        self.slot.pid.store(self.prev_pid, Ordering::Relaxed);
+        self.slot.start.store(self.prev_start, Ordering::Relaxed);
+        self.slot.end.store(self.prev_end, Ordering::Relaxed);
+        self.slot
+            .last_fault_addr
+            .store(self.prev_last_fault_addr, Ordering::Relaxed);
+        self.slot
+            .nofault
+            .store(self.prev_nofault, Ordering::Relaxed);
+        self.slot.active.store(self.prev_active, Ordering::Release);
+        compiler_fence(Ordering::SeqCst);
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if self.restore_interrupts {
+            x86_64::instructions::interrupts::enable();
+        }
+    }
+}
+
+/// Strictly non-faulting copy from user memory (`pagefault_disable` semantics).
+///
+/// Never triggers demand-paging, swap-in, COW resolution, or any lock acquisition
+/// in the `#PF` handler; any non-present user page immediately takes the
+/// `.ex_table` fixup and returns `Err(())`. Safe to nest inside an active
+/// `UserCopyScope` or IRQ context without clobbering outer usercopy or SMAP state.
+pub fn copy_from_user_no_fault(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
+    let len = dst.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let src_base = src as usize;
+    if !validate_user_range(src_base, len) {
+        return Err(());
+    }
+    let _scope = NoFaultProbeScope::enter(src_base, len).ok_or(())?;
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let mut byte = 0u8;
+        let fault =
+            unsafe { __zero_os_usercopy_probe_get_u8(&mut byte, (src_base + i) as *const u8) };
+        if fault != 0 {
+            return Err(());
+        }
+        *slot = byte;
+    }
+    Ok(())
 }
 
 /// Maximum length for user-space C strings (paths, arguments)

@@ -1083,6 +1083,7 @@ fn poke_tracee_word(
                                             phys_addr,
                                             owner: target_cgroup_id,
                                             secret_aliases: 0,
+                                            is_alias: false,
                                         });
                                         charge.commit();
                                         ChunkOutcome::Advanced(chunk)
@@ -4803,6 +4804,7 @@ fn write_remote_vm_chunk(
                                         phys_addr,
                                         owner: target_cgroup_id,
                                         secret_aliases: 0,
+                                        is_alias: false,
                                     });
                                     charge.commit();
                                     StepRes::Advanced(chunk)

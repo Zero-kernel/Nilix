@@ -2277,7 +2277,8 @@ extern "C" fn page_fault_handler(
     // frame allocation, TLB-shootdown waits) never run under a futex lock.
     let fault_ip = stack_frame.instruction_pointer.as_u64() as usize;
     if !error_code.contains(PageFaultErrorCode::USER_MODE)
-        && usercopy::nofault_usercopy_fault(fault_addr, fault_ip)
+        && (usercopy::nofault_usercopy_fault(fault_addr, fault_ip)
+            || usercopy::is_probe_access_fault(fault_addr, fault_ip))
     {
         if let Some(fixup_ip) = exception_table::lookup(fault_ip) {
             stack_frame.instruction_pointer = x86_64::VirtAddr::new(fixup_ip as u64);

@@ -17,8 +17,15 @@ use alloc::vec::Vec;
 pub const BPF_MAX_INSNS: usize = 4096;
 pub const BPF_STACK_SIZE: usize = 512;
 pub const BPF_STATIC_CTX_SIZE: usize = 64;
-pub const BPF_MAX_VERIFIER_STATES: usize = 8192;
+pub const BPF_MAX_VERIFIER_STATES: usize = 16384;
 pub const BPF_MAX_LOOKUP_SLOTS: usize = 32;
+pub const BPF_MAX_RINGBUF_SLOTS: usize = 16;
+pub const BPF_MAX_RINGBUF_RESERVE: u32 = 4096;
+pub const BPF_MAX_CALL_FRAMES: usize = 8;
+pub const BPF_MAX_SUBPROGS: usize = 64;
+pub const BPF_MAX_TAIL_CALLS: u32 = 33;
+pub const BPF_MAX_LOOPS: u64 = 1 << 16;
+pub const BPF_MAX_RUNTIME_INSNS: usize = 1_000_000;
 
 // Instruction classes (code & 0x07)
 pub const BPF_LD: u8 = 0x00;
@@ -80,25 +87,41 @@ pub const BPF_JLE: u8 = 0xb0;
 pub const BPF_JSLT: u8 = 0xc0;
 pub const BPF_JSLE: u8 = 0xd0;
 
-// Pseudo map FD marker in `LD_IMM64` src_reg
+// Pseudo markers in `LD_IMM64` / `BPF_CALL` src_reg
 pub const BPF_PSEUDO_MAP_FD: u8 = 1;
+pub const BPF_PSEUDO_CALL: u8 = 1;
+pub const BPF_PSEUDO_FUNC: u8 = 4;
 
 // Whitelisted Linux eBPF helper function IDs
 pub const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 pub const BPF_FUNC_MAP_UPDATE_ELEM: i32 = 2;
 pub const BPF_FUNC_MAP_DELETE_ELEM: i32 = 3;
+pub const BPF_FUNC_PROBE_READ: i32 = 4;
 pub const BPF_FUNC_KTIME_GET_NS: i32 = 5;
 pub const BPF_FUNC_GET_PRANDOM_U32: i32 = 7;
 pub const BPF_FUNC_GET_SMP_PROCESSOR_ID: i32 = 8;
+pub const BPF_FUNC_TAIL_CALL: i32 = 12;
 pub const BPF_FUNC_GET_CURRENT_PID_TGID: i32 = 14;
 pub const BPF_FUNC_GET_CURRENT_UID_GID: i32 = 15;
 pub const BPF_FUNC_GET_CURRENT_COMM: i32 = 16;
 pub const BPF_FUNC_GET_CURRENT_CGROUP_ID: i32 = 80;
+pub const BPF_FUNC_PROBE_READ_USER: i32 = 112;
+pub const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
+pub const BPF_FUNC_PROBE_READ_USER_STR: i32 = 114;
+pub const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
 pub const BPF_FUNC_RINGBUF_OUTPUT: i32 = 130;
+pub const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
+pub const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
+pub const BPF_FUNC_RINGBUF_DISCARD: i32 = 133;
+pub const BPF_FUNC_RINGBUF_QUERY: i32 = 134;
+pub const BPF_FUNC_LOOP: i32 = 181;
 
 // BPF map type constants (mirrored from syscall/uring_security.rs)
 pub const BPF_MAP_TYPE_HASH: u32 = 1;
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
+pub const BPF_MAP_TYPE_PROG_ARRAY: u32 = 3;
+pub const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
+pub const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 
@@ -158,6 +181,10 @@ pub struct BpfMapMeta {
 /// Verified and map-relocated eBPF program ready for JIT compilation or interpretation.
 pub struct VerifiedEbpfProgram {
     pub insns: mm::AdmittedVec<BpfInsn>,
+    /// Sorted unique instruction offsets of every subprogram entry (`subprog_starts[0] == 0`).
+    pub subprog_starts: mm::AdmittedVec<usize>,
+    /// True when the program contains at least one verified `BPF_FUNC_TAIL_CALL`.
+    pub has_tail_call: bool,
 }
 
 // ============================================================================
@@ -169,12 +196,19 @@ enum RegState {
     NotInit,
     Scalar {
         const_val: Option<i64>,
+        umin: u64,
+        umax: u64,
     },
     PtrToCtx {
         off: i32,
     },
     PtrToStack {
+        frame: usize,
         off: i32,
+    },
+    PtrToFunc {
+        subprog_idx: usize,
+        entry_pc: usize,
     },
     ConstMapPtr {
         map_idx: usize,
@@ -195,9 +229,51 @@ enum RegState {
         value_size: u32,
         can_write: bool,
     },
+    PtrToRingbufMem {
+        ref_id: u32,
+        map_idx: usize,
+        size: u32,
+        off: i32,
+    },
+    PtrToRingbufMemOrNull {
+        ref_id: u32,
+        map_idx: usize,
+        size: u32,
+    },
 }
 
 impl RegState {
+    #[inline]
+    fn scalar_unknown() -> Self {
+        Self::Scalar {
+            const_val: None,
+            umin: 0,
+            umax: u64::MAX,
+        }
+    }
+
+    #[inline]
+    fn scalar_const(v: i64) -> Self {
+        Self::Scalar {
+            const_val: Some(v),
+            umin: v as u64,
+            umax: v as u64,
+        }
+    }
+
+    #[inline]
+    fn scalar_range(umin: u64, umax: u64) -> Self {
+        if umin == umax {
+            Self::scalar_const(umin as i64)
+        } else {
+            Self::Scalar {
+                const_val: None,
+                umin,
+                umax,
+            }
+        }
+    }
+
     #[inline]
     fn is_init(self) -> bool {
         !matches!(self, RegState::NotInit)
@@ -210,21 +286,27 @@ impl RegState {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct VerifierState {
+struct CallFrame {
     pc: usize,
+    subprog_idx: usize,
     regs: [RegState; 11],
     stack_init: [u64; 8], // 512 bits = 512 stack bytes
+    is_callback: bool,
+    callback_entry_refs: u32,
 }
 
-impl VerifierState {
-    fn entry() -> Self {
+impl CallFrame {
+    fn main_entry() -> Self {
         let mut regs = [RegState::NotInit; 11];
         regs[1] = RegState::PtrToCtx { off: 0 };
-        regs[10] = RegState::PtrToStack { off: 0 };
+        regs[10] = RegState::PtrToStack { frame: 0, off: 0 };
         Self {
             pc: 0,
+            subprog_idx: 0,
             regs,
             stack_init: [0u64; 8],
+            is_callback: false,
+            callback_entry_refs: 0,
         }
     }
 
@@ -251,6 +333,106 @@ impl VerifierState {
             }
         }
         true
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VerifierState {
+    frames: Vec<CallFrame>,
+    /// Bitmask of currently acquired ringbuf reservation reference IDs (`0..32`).
+    acquired_refs: u32,
+}
+
+impl VerifierState {
+    fn entry() -> Result<Self, SyscallError> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        frames.push(CallFrame::main_entry());
+        Ok(Self {
+            frames,
+            acquired_refs: 0,
+        })
+    }
+
+    #[inline]
+    fn cur_frame_idx(&self) -> usize {
+        self.frames.len() - 1
+    }
+
+    #[inline]
+    fn cur(&self) -> &CallFrame {
+        self.frames.last().expect("non-empty verifier call stack")
+    }
+
+    #[inline]
+    fn cur_mut(&mut self) -> &mut CallFrame {
+        self.frames
+            .last_mut()
+            .expect("non-empty verifier call stack")
+    }
+
+    #[inline]
+    fn is_stack_range_init(&self, frame: usize, offset_from_fp: i32, size: usize) -> bool {
+        self.frames
+            .get(frame)
+            .is_some_and(|f| f.is_stack_range_init(offset_from_fp, size))
+    }
+
+    #[inline]
+    fn mark_stack_init(&mut self, frame: usize, offset_from_fp: i32, size: usize) -> bool {
+        if let Some(f) = self.frames.get_mut(frame) {
+            f.mark_stack_init(offset_from_fp, size);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn alloc_ringbuf_ref(&mut self) -> Result<u32, SyscallError> {
+        let free = !self.acquired_refs;
+        if free == 0 {
+            return Err(SyscallError::E2BIG);
+        }
+        let id = free.trailing_zeros();
+        self.acquired_refs |= 1u32 << id;
+        Ok(id)
+    }
+
+    fn release_ringbuf_ref(&mut self, ref_id: u32, replacement: RegState) {
+        if ref_id < 32 {
+            self.acquired_refs &= !(1u32 << ref_id);
+        }
+        for frame in &mut self.frames {
+            for r in &mut frame.regs {
+                if matches!(
+                    *r,
+                    RegState::PtrToRingbufMem { ref_id: id, .. }
+                        | RegState::PtrToRingbufMemOrNull { ref_id: id, .. }
+                        if id == ref_id
+                ) {
+                    *r = replacement;
+                }
+            }
+        }
+    }
+
+    fn narrow_ringbuf_non_null(&mut self, ref_id: u32, map_idx: usize, size: u32) {
+        let non_null = RegState::PtrToRingbufMem {
+            ref_id,
+            map_idx,
+            size,
+            off: 0,
+        };
+        for frame in &mut self.frames {
+            for r in &mut frame.regs {
+                if matches!(*r, RegState::PtrToRingbufMemOrNull { ref_id: id, .. } if id == ref_id)
+                {
+                    *r = non_null;
+                }
+            }
+        }
     }
 }
 
@@ -297,21 +479,200 @@ fn check_range_bounds(off: i32, size: usize, limit: usize) -> Result<(), Syscall
     Ok(())
 }
 
-/// Statically verify an eBPF program, resolving any `BPF_PSEUDO_MAP_FD` references
-/// through `resolve_map_fd`.
+/// Find the subprogram `(subprog_idx, start_pc, end_pc)` containing `pc`.
+fn subprog_bounds(
+    subprog_starts: &[usize],
+    total_insns: usize,
+    pc: usize,
+) -> (usize, usize, usize) {
+    let idx = match subprog_starts.binary_search(&pc) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    let start = subprog_starts[idx];
+    let end = subprog_starts.get(idx + 1).copied().unwrap_or(total_insns);
+    (idx, start, end)
+}
+
+/// Evaluate a constant conditional jump predicate for static branch pruning.
+fn eval_const_cond(op: u8, is_64: bool, lhs: i64, rhs: i64) -> bool {
+    if is_64 {
+        let lu = lhs as u64;
+        let ru = rhs as u64;
+        match op {
+            BPF_JEQ => lu == ru,
+            BPF_JNE => lu != ru,
+            BPF_JGT => lu > ru,
+            BPF_JGE => lu >= ru,
+            BPF_JLT => lu < ru,
+            BPF_JLE => lu <= ru,
+            BPF_JSET => (lu & ru) != 0,
+            BPF_JSGT => lhs > rhs,
+            BPF_JSGE => lhs >= rhs,
+            BPF_JSLT => lhs < rhs,
+            BPF_JSLE => lhs <= rhs,
+            _ => false,
+        }
+    } else {
+        let lu = lhs as u32;
+        let ru = rhs as u32;
+        let ls = lu as i32;
+        let rs = ru as i32;
+        match op {
+            BPF_JEQ => lu == ru,
+            BPF_JNE => lu != ru,
+            BPF_JGT => lu > ru,
+            BPF_JGE => lu >= ru,
+            BPF_JLT => lu < ru,
+            BPF_JLE => lu <= ru,
+            BPF_JSET => (lu & ru) != 0,
+            BPF_JSGT => ls > rs,
+            BPF_JSGE => ls >= rs,
+            BPF_JSLT => ls < rs,
+            BPF_JSLE => ls <= rs,
+            _ => false,
+        }
+    }
+}
+
+/// Narrow unsigned scalar interval `[umin..=umax]` against a constant comparison `op c`.
+/// Returns `(Option<taken_state>, Option<fallthrough_state>)`.
+fn refine_scalar_branch(
+    op: u8,
+    is_64: bool,
+    lhs: RegState,
+    rhs_const: i64,
+) -> (Option<RegState>, Option<RegState>) {
+    let RegState::Scalar {
+        const_val,
+        umin,
+        umax,
+    } = lhs
+    else {
+        return (Some(lhs), Some(lhs));
+    };
+    if let Some(lv) = const_val {
+        return if eval_const_cond(op, is_64, lv, rhs_const) {
+            (Some(lhs), None)
+        } else {
+            (None, Some(lhs))
+        };
+    }
+    // For 32-bit comparisons, only narrow when upper 32 bits are guaranteed zero.
+    if !is_64 && umax > u64::from(u32::MAX) {
+        return (Some(lhs), Some(lhs));
+    }
+    let c = if is_64 {
+        rhs_const as u64
+    } else {
+        u64::from(rhs_const as u32)
+    };
+    let mk = |lo: u64, hi: u64| -> Option<RegState> {
+        if lo > hi {
+            None
+        } else {
+            Some(RegState::scalar_range(lo, hi))
+        }
+    };
+    match op {
+        BPF_JEQ => {
+            let taken = if c >= umin && c <= umax {
+                Some(RegState::scalar_const(c as i64))
+            } else {
+                None
+            };
+            let fall = if c < umin || c > umax {
+                Some(lhs)
+            } else if umin == umax {
+                None
+            } else if c == umin {
+                mk(umin.saturating_add(1), umax)
+            } else if c == umax {
+                mk(umin, umax.saturating_sub(1))
+            } else {
+                Some(lhs)
+            };
+            (taken, fall)
+        }
+        BPF_JNE => {
+            let (eq_t, eq_f) = refine_scalar_branch(BPF_JEQ, is_64, lhs, rhs_const);
+            (eq_f, eq_t)
+        }
+        BPF_JLT => {
+            let taken = if c == 0 {
+                None
+            } else {
+                mk(umin, umax.min(c - 1))
+            };
+            let fall = mk(umin.max(c), umax);
+            (taken, fall)
+        }
+        BPF_JLE => {
+            let taken = mk(umin, umax.min(c));
+            let fall = if c == u64::MAX {
+                None
+            } else {
+                mk(umin.max(c + 1), umax)
+            };
+            (taken, fall)
+        }
+        BPF_JGT => {
+            let taken = if c == u64::MAX {
+                None
+            } else {
+                mk(umin.max(c + 1), umax)
+            };
+            let fall = mk(umin, umax.min(c));
+            (taken, fall)
+        }
+        BPF_JGE => {
+            let taken = mk(umin.max(c), umax);
+            let fall = if c == 0 {
+                None
+            } else {
+                mk(umin, umax.min(c - 1))
+            };
+            (taken, fall)
+        }
+        _ => (Some(lhs), Some(lhs)),
+    }
+}
+
+/// Statically verify an eBPF program, resolving `BPF_PSEUDO_MAP_FD` and `BPF_PSEUDO_FUNC`
+/// references and discovering `BPF_PSEUDO_CALL` subprograms.
 ///
 /// Enforces:
 /// - Instruction bounds (`1..=BPF_MAX_INSNS`) and valid opcodes/register indices.
-/// - Strict DAG acyclicity (forward-only jump targets, never landing on the second slot
-///   of an `LD_IMM64`, no falling off the end without `BPF_EXIT`).
-/// - Register initialization & type safety (`R10` read-only, `R0` scalar at `BPF_EXIT`).
-/// - 512-byte stack bounds and byte-level initialization tracking.
-/// - Path-sensitive nullable pointer narrowing (`PtrToMapValueOrNull` -> `PtrToMapValue`).
-/// - Whitelisted helper call argument checks and `R1..=R5` caller-saved clobbering.
+/// - Bounded loop verification via 3-color iterative DFS (rejecting infinite loops and
+///   exceeding `BPF_MAX_VERIFIER_STATES` while accepting statically bounded loops).
+/// - `BPF_PSEUDO_CALL` subprogram boundary isolation, max depth (`BPF_MAX_CALL_FRAMES`),
+///   non-recursion, and caller-frame stack pointer tracking.
+/// - `bpf_loop` (`BPF_FUNC_LOOP`) callback verification.
+/// - `bpf_tail_call` (`BPF_FUNC_TAIL_CALL`) `PROG_ARRAY` verification.
+/// - `bpf_ringbuf_{reserve,submit,discard,query,output}` acquired-reference leak & UAF prevention.
+/// - `bpf_probe_read{,_kernel,_user,_kernel_str,_user_str}` destination buffer bounds safety.
+/// - Register initialization & type safety (`R10` read-only, `R0` scalar at main `BPF_EXIT`).
 pub fn verify_ebpf_program<F>(
+    raw_insns: &[[u8; 8]],
+    resolve_map_fd: F,
+    log: Option<&mut mm::AdmittedVec<u8>>,
+) -> Result<VerifiedEbpfProgram, SyscallError>
+where
+    F: FnMut(i32) -> Result<BpfMapMeta, SyscallError>,
+{
+    verify_ebpf_program_with_policy(raw_insns, resolve_map_fd, log, false)
+}
+
+/// Verify an eBPF program with explicit tracing helper privilege policy.
+///
+/// `allow_probe_read` must only be `true` for tracing program types
+/// (`KPROBE`/`TRACEPOINT`/`PERF_EVENT`/`LSM`) loaded by a caller holding
+/// `CAP_PERFMON` or `CAP_SYS_ADMIN`.
+pub fn verify_ebpf_program_with_policy<F>(
     raw_insns: &[[u8; 8]],
     mut resolve_map_fd: F,
     mut log: Option<&mut mm::AdmittedVec<u8>>,
+    allow_probe_read: bool,
 ) -> Result<VerifiedEbpfProgram, SyscallError>
 where
     F: FnMut(i32) -> Result<BpfMapMeta, SyscallError>,
@@ -327,9 +688,16 @@ where
     let mut is_imm64_second = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, n)
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    // Pass 1: decode instructions, validate syntactic structure, resolve pseudo map FDs,
-    // and mark second slots of 16-byte `LD_IMM64` instructions.
+    // Pass 1: decode instructions, validate syntactic structure, resolve pseudo map FDs
+    // and pseudo function pointers, mark second slots of `LD_IMM64`, and collect subprogram starts.
     let mut resolved_maps = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut resolved_funcs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut subprog_starts: mm::AdmittedVec<usize> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    subprog_starts
+        .try_push(0)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
     let mut i = 0usize;
     while i < n {
         let mut insn = BpfInsn::from_raw(raw_insns[i]);
@@ -357,6 +725,33 @@ where
                     .try_push((i, meta))
                     .map_err(|_| SyscallError::ENOMEM)?;
                 insn.imm = meta.map_idx as i32;
+            } else if insn.src_reg == BPF_PSEUDO_FUNC {
+                if second.imm != 0 {
+                    verify_log_write(&mut log, "ebpf: non-zero high imm on pseudo func\n");
+                    return Err(SyscallError::EINVAL);
+                }
+                let target_isize = (i as isize)
+                    .checked_add(1)
+                    .and_then(|v| v.checked_add(insn.imm as isize))
+                    .ok_or(SyscallError::EACCES)?;
+                if target_isize <= 0 || target_isize as usize >= n {
+                    verify_log_write(&mut log, "ebpf: pseudo func target out of bounds\n");
+                    return Err(SyscallError::EACCES);
+                }
+                let target_pc = target_isize as usize;
+                if !subprog_starts.as_slice().contains(&target_pc) {
+                    if subprog_starts.len() >= BPF_MAX_SUBPROGS {
+                        verify_log_write(&mut log, "ebpf: too many subprograms\n");
+                        return Err(SyscallError::E2BIG);
+                    }
+                    subprog_starts
+                        .try_push(target_pc)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                resolved_funcs
+                    .try_push((i, target_pc))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                insn.imm = target_pc as i32;
             } else if insn.src_reg != 0 {
                 verify_log_write(&mut log, "ebpf: unsupported LD_IMM64 src_reg\n");
                 return Err(SyscallError::EINVAL);
@@ -366,39 +761,117 @@ where
             is_imm64_second.as_mut_slice()[i + 1] = 1;
             i += 2;
         } else {
+            if insn.code == (BPF_JMP | BPF_CALL) && insn.src_reg == BPF_PSEUDO_CALL {
+                if insn.dst_reg != 0 || insn.off != 0 {
+                    verify_log_write(&mut log, "ebpf: malformed BPF_PSEUDO_CALL\n");
+                    return Err(SyscallError::EINVAL);
+                }
+                let target_isize = (i as isize)
+                    .checked_add(1)
+                    .and_then(|v| v.checked_add(insn.imm as isize))
+                    .ok_or(SyscallError::EACCES)?;
+                if target_isize <= 0 || target_isize as usize >= n {
+                    verify_log_write(&mut log, "ebpf: subprogram call target out of bounds\n");
+                    return Err(SyscallError::EACCES);
+                }
+                let target_pc = target_isize as usize;
+                if !subprog_starts.as_slice().contains(&target_pc) {
+                    if subprog_starts.len() >= BPF_MAX_SUBPROGS {
+                        verify_log_write(&mut log, "ebpf: too many subprograms\n");
+                        return Err(SyscallError::E2BIG);
+                    }
+                    subprog_starts
+                        .try_push(target_pc)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
             insns.try_push(insn).map_err(|_| SyscallError::ENOMEM)?;
             i += 1;
         }
     }
 
-    // Pass 2: abstract interpretation over the DAG with bounded worklist.
+    subprog_starts.as_mut_slice().sort_unstable();
+    for &sp in subprog_starts.as_slice() {
+        if sp >= n || is_imm64_second.as_slice()[sp] != 0 {
+            verify_log_write(&mut log, "ebpf: subprogram entry lands mid-LD_IMM64\n");
+            return Err(SyscallError::EACCES);
+        }
+    }
+
+    // Pass 2: 3-color iterative DFS abstract interpretation supporting bounded loops,
+    // subprograms (`BPF_PSEUDO_CALL`), and `bpf_loop` callbacks.
+    enum DfsEntry {
+        Enter(VerifierState),
+        Leave(usize),
+    }
+
     let mut reachable = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, n)
         .map_err(|_| SyscallError::ENOMEM)?;
-    let mut worklist: mm::AdmittedVec<VerifierState> =
+    let mut dfs_stack: mm::AdmittedVec<DfsEntry> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut active_states: mm::AdmittedVec<VerifierState> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    worklist
-        .try_push(VerifierState::entry())
+    let mut finished_states: mm::AdmittedVec<VerifierState> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+
+    dfs_stack
+        .try_push(DfsEntry::Enter(VerifierState::entry()?))
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    // Track visited states per PC (bounded) to avoid redundant re-exploration on diamond CFGs.
-    let mut visited: mm::AdmittedVec<VerifierState> =
-        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     let mut steps = 0usize;
+    let mut has_tail_call = false;
 
-    while let Some(mut state) = worklist.pop() {
+    while let Some(entry) = dfs_stack.pop() {
+        let mut state = match entry {
+            DfsEntry::Leave(expected_idx) => {
+                debug_assert_eq!(active_states.len(), expected_idx + 1);
+                if let Some(done_state) = active_states.pop() {
+                    if finished_states.len() < BPF_MAX_VERIFIER_STATES {
+                        let _ = finished_states.try_push(done_state);
+                    }
+                }
+                continue;
+            }
+            DfsEntry::Enter(s) => s,
+        };
+
+        if active_states.as_slice().contains(&state) {
+            verify_log_write(&mut log, "ebpf: infinite loop cycle detected\n");
+            return Err(SyscallError::EACCES);
+        }
+        if finished_states.as_slice().contains(&state) {
+            continue;
+        }
+        let active_idx = active_states.len();
+        active_states
+            .try_push(state.clone())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        dfs_stack
+            .try_push(DfsEntry::Leave(active_idx))
+            .map_err(|_| SyscallError::ENOMEM)?;
+
         loop {
             steps += 1;
             if steps > BPF_MAX_VERIFIER_STATES {
                 verify_log_write(&mut log, "ebpf: verifier state complexity limit exceeded\n");
                 return Err(SyscallError::E2BIG);
             }
-            if state.pc >= n || is_imm64_second.as_slice()[state.pc] != 0 {
-                verify_log_write(&mut log, "ebpf: pc out of bounds or mid-LD_IMM64\n");
+            let cur_pc = state.cur().pc;
+            let (cur_subprog_idx, sub_start, sub_end) =
+                subprog_bounds(subprog_starts.as_slice(), n, cur_pc);
+            if cur_pc >= sub_end
+                || cur_pc < sub_start
+                || cur_subprog_idx != state.cur().subprog_idx
+                || is_imm64_second.as_slice()[cur_pc] != 0
+            {
+                verify_log_write(
+                    &mut log,
+                    "ebpf: pc out of subprogram bounds or mid-LD_IMM64\n",
+                );
                 return Err(SyscallError::EACCES);
             }
-            reachable.as_mut_slice()[state.pc] = 1;
+            reachable.as_mut_slice()[cur_pc] = 1;
 
-            let insn = insns.as_slice()[state.pc];
+            let insn = insns.as_slice()[cur_pc];
             let class = insn.code & 0x07;
             let op = insn.code & 0xf0;
             let src_mode = insn.code & 0x08;
@@ -409,15 +882,19 @@ where
                         verify_log_write(&mut log, "ebpf: unsupported BPF_LD opcode\n");
                         return Err(SyscallError::EACCES);
                     }
-                    reachable.as_mut_slice()[state.pc + 1] = 1;
+                    if cur_pc + 1 >= sub_end {
+                        verify_log_write(&mut log, "ebpf: LD_IMM64 crosses subprogram boundary\n");
+                        return Err(SyscallError::EACCES);
+                    }
+                    reachable.as_mut_slice()[cur_pc + 1] = 1;
                     if insn.src_reg == BPF_PSEUDO_MAP_FD {
                         let meta = resolved_maps
                             .as_slice()
                             .iter()
-                            .find(|(pc, _)| *pc == state.pc)
+                            .find(|(pc, _)| *pc == cur_pc)
                             .map(|(_, m)| *m)
                             .ok_or(SyscallError::EINVAL)?;
-                        state.regs[insn.dst_reg as usize] = RegState::ConstMapPtr {
+                        state.cur_mut().regs[insn.dst_reg as usize] = RegState::ConstMapPtr {
                             map_idx: meta.map_idx,
                             map_type: meta.map_type,
                             key_size: meta.key_size,
@@ -425,14 +902,28 @@ where
                             can_read: meta.can_read,
                             can_write: meta.can_write,
                         };
+                    } else if insn.src_reg == BPF_PSEUDO_FUNC {
+                        let entry_pc = resolved_funcs
+                            .as_slice()
+                            .iter()
+                            .find(|(pc, _)| *pc == cur_pc)
+                            .map(|(_, target)| *target)
+                            .ok_or(SyscallError::EINVAL)?;
+                        let target_subprog_idx = subprog_starts
+                            .as_slice()
+                            .binary_search(&entry_pc)
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        state.cur_mut().regs[insn.dst_reg as usize] = RegState::PtrToFunc {
+                            subprog_idx: target_subprog_idx,
+                            entry_pc,
+                        };
                     } else {
                         let lo = insn.imm as u32 as u64;
-                        let hi = insns.as_slice()[state.pc + 1].imm as u32 as u64;
-                        state.regs[insn.dst_reg as usize] = RegState::Scalar {
-                            const_val: Some((lo | (hi << 32)) as i64),
-                        };
+                        let hi = insns.as_slice()[cur_pc + 1].imm as u32 as u64;
+                        state.cur_mut().regs[insn.dst_reg as usize] =
+                            RegState::scalar_const((lo | (hi << 32)) as i64);
                     }
-                    state.pc += 2;
+                    state.cur_mut().pc += 2;
                 }
 
                 BPF_LDX => {
@@ -445,13 +936,13 @@ where
                         return Err(SyscallError::EACCES);
                     }
                     let size = access_size_bytes(insn.code);
-                    match state.regs[insn.src_reg as usize] {
-                        RegState::PtrToStack { off } => {
+                    match state.cur().regs[insn.src_reg as usize] {
+                        RegState::PtrToStack { frame, off } => {
                             let eff = off
                                 .checked_add(i32::from(insn.off))
                                 .ok_or(SyscallError::EACCES)?;
                             check_stack_bounds(eff, size)?;
-                            if !state.is_stack_range_init(eff, size) {
+                            if !state.is_stack_range_init(frame, eff, size) {
                                 verify_log_write(&mut log, "ebpf: read of uninitialized stack\n");
                                 return Err(SyscallError::EACCES);
                             }
@@ -470,11 +961,17 @@ where
                                 .ok_or(SyscallError::EACCES)?;
                             check_range_bounds(eff, size, value_size as usize)?;
                         }
-                        RegState::PtrToMapValueOrNull { .. } => {
-                            verify_log_write(
-                                &mut log,
-                                "ebpf: dereference of nullable map value pointer\n",
-                            );
+                        RegState::PtrToRingbufMem {
+                            size: rb_sz, off, ..
+                        } => {
+                            let eff = off
+                                .checked_add(i32::from(insn.off))
+                                .ok_or(SyscallError::EACCES)?;
+                            check_range_bounds(eff, size, rb_sz as usize)?;
+                        }
+                        RegState::PtrToMapValueOrNull { .. }
+                        | RegState::PtrToRingbufMemOrNull { .. } => {
+                            verify_log_write(&mut log, "ebpf: dereference of nullable pointer\n");
                             return Err(SyscallError::EACCES);
                         }
                         _ => {
@@ -482,8 +979,15 @@ where
                             return Err(SyscallError::EACCES);
                         }
                     }
-                    state.regs[insn.dst_reg as usize] = RegState::Scalar { const_val: None };
-                    state.pc += 1;
+                    let max_loaded = match size {
+                        1 => u64::from(u8::MAX),
+                        2 => u64::from(u16::MAX),
+                        4 => u64::from(u32::MAX),
+                        _ => u64::MAX,
+                    };
+                    state.cur_mut().regs[insn.dst_reg as usize] =
+                        RegState::scalar_range(0, max_loaded);
+                    state.cur_mut().pc += 1;
                 }
 
                 BPF_ST | BPF_STX => {
@@ -500,7 +1004,7 @@ where
                             verify_log_write(&mut log, "ebpf: non-zero imm in BPF_STX\n");
                             return Err(SyscallError::EINVAL);
                         }
-                        if !state.regs[insn.src_reg as usize].is_scalar() {
+                        if !state.cur().regs[insn.src_reg as usize].is_scalar() {
                             verify_log_write(
                                 &mut log,
                                 "ebpf: STX requires initialized scalar source\n",
@@ -509,13 +1013,15 @@ where
                         }
                     }
                     let size = access_size_bytes(insn.code);
-                    match state.regs[insn.dst_reg as usize] {
-                        RegState::PtrToStack { off } => {
+                    match state.cur().regs[insn.dst_reg as usize] {
+                        RegState::PtrToStack { frame, off } => {
                             let eff = off
                                 .checked_add(i32::from(insn.off))
                                 .ok_or(SyscallError::EACCES)?;
                             check_stack_bounds(eff, size)?;
-                            state.mark_stack_init(eff, size);
+                            if !state.mark_stack_init(frame, eff, size) {
+                                return Err(SyscallError::EACCES);
+                            }
                         }
                         RegState::PtrToMapValue {
                             value_size,
@@ -535,11 +1041,17 @@ where
                                 .ok_or(SyscallError::EACCES)?;
                             check_range_bounds(eff, size, value_size as usize)?;
                         }
-                        RegState::PtrToMapValueOrNull { .. } => {
-                            verify_log_write(
-                                &mut log,
-                                "ebpf: store through nullable map value pointer\n",
-                            );
+                        RegState::PtrToRingbufMem {
+                            size: rb_sz, off, ..
+                        } => {
+                            let eff = off
+                                .checked_add(i32::from(insn.off))
+                                .ok_or(SyscallError::EACCES)?;
+                            check_range_bounds(eff, size, rb_sz as usize)?;
+                        }
+                        RegState::PtrToMapValueOrNull { .. }
+                        | RegState::PtrToRingbufMemOrNull { .. } => {
+                            verify_log_write(&mut log, "ebpf: store through nullable pointer\n");
                             return Err(SyscallError::EACCES);
                         }
                         _ => {
@@ -547,7 +1059,7 @@ where
                             return Err(SyscallError::EACCES);
                         }
                     }
-                    state.pc += 1;
+                    state.cur_mut().pc += 1;
                 }
 
                 BPF_ALU | BPF_ALU64 => {
@@ -566,12 +1078,18 @@ where
                             verify_log_write(&mut log, "ebpf: invalid BPF_END\n");
                             return Err(SyscallError::EINVAL);
                         }
-                        if !state.regs[insn.dst_reg as usize].is_scalar() {
+                        if !state.cur().regs[insn.dst_reg as usize].is_scalar() {
                             verify_log_write(&mut log, "ebpf: BPF_END on non-scalar\n");
                             return Err(SyscallError::EACCES);
                         }
-                        state.regs[insn.dst_reg as usize] = RegState::Scalar { const_val: None };
-                        state.pc += 1;
+                        let max_v = match insn.imm {
+                            16 => u64::from(u16::MAX),
+                            32 => u64::from(u32::MAX),
+                            _ => u64::MAX,
+                        };
+                        state.cur_mut().regs[insn.dst_reg as usize] =
+                            RegState::scalar_range(0, max_v);
+                        state.cur_mut().pc += 1;
                         continue;
                     }
 
@@ -580,12 +1098,31 @@ where
                             verify_log_write(&mut log, "ebpf: invalid BPF_NEG\n");
                             return Err(SyscallError::EINVAL);
                         }
-                        if !state.regs[insn.dst_reg as usize].is_scalar() {
+                        let dst_s = state.cur().regs[insn.dst_reg as usize];
+                        let RegState::Scalar { const_val, .. } = dst_s else {
                             verify_log_write(&mut log, "ebpf: BPF_NEG on non-scalar\n");
                             return Err(SyscallError::EACCES);
-                        }
-                        state.regs[insn.dst_reg as usize] = RegState::Scalar { const_val: None };
-                        state.pc += 1;
+                        };
+                        state.cur_mut().regs[insn.dst_reg as usize] = match const_val {
+                            Some(v) => {
+                                if is_64 {
+                                    RegState::scalar_const(v.wrapping_neg())
+                                } else {
+                                    RegState::scalar_const(u64::from(
+                                        (v as i32).wrapping_neg() as u32
+                                    )
+                                        as i64)
+                                }
+                            }
+                            None => {
+                                if is_64 {
+                                    RegState::scalar_unknown()
+                                } else {
+                                    RegState::scalar_range(0, u64::from(u32::MAX))
+                                }
+                            }
+                        };
+                        state.cur_mut().pc += 1;
                         continue;
                     }
 
@@ -622,33 +1159,42 @@ where
                             let val = if is_64 {
                                 i64::from(insn.imm)
                             } else {
-                                insn.imm as u32 as i64
+                                u64::from(insn.imm as u32) as i64
                             };
-                            state.regs[insn.dst_reg as usize] = RegState::Scalar {
-                                const_val: Some(val),
-                            };
+                            state.cur_mut().regs[insn.dst_reg as usize] =
+                                RegState::scalar_const(val);
                         } else {
-                            let src_state = state.regs[insn.src_reg as usize];
+                            let src_state = state.cur().regs[insn.src_reg as usize];
                             if !src_state.is_init() {
                                 verify_log_write(&mut log, "ebpf: MOV from uninitialized reg\n");
                                 return Err(SyscallError::EACCES);
                             }
                             if is_64 {
-                                state.regs[insn.dst_reg as usize] = src_state;
-                            } else if src_state.is_scalar() {
-                                state.regs[insn.dst_reg as usize] =
-                                    RegState::Scalar { const_val: None };
+                                state.cur_mut().regs[insn.dst_reg as usize] = src_state;
+                            } else if let RegState::Scalar {
+                                const_val,
+                                umin,
+                                umax,
+                            } = src_state
+                            {
+                                state.cur_mut().regs[insn.dst_reg as usize] = match const_val {
+                                    Some(v) => RegState::scalar_const(u64::from(v as u32) as i64),
+                                    None if umax <= u64::from(u32::MAX) => {
+                                        RegState::scalar_range(umin, umax)
+                                    }
+                                    None => RegState::scalar_range(0, u64::from(u32::MAX)),
+                                };
                             } else {
                                 verify_log_write(&mut log, "ebpf: 32-bit MOV on pointer\n");
                                 return Err(SyscallError::EACCES);
                             }
                         }
-                        state.pc += 1;
+                        state.cur_mut().pc += 1;
                         continue;
                     }
 
                     // Non-MOV ALU requires dst initialized.
-                    let dst_state = state.regs[insn.dst_reg as usize];
+                    let dst_state = state.cur().regs[insn.dst_reg as usize];
                     if !dst_state.is_init() {
                         verify_log_write(&mut log, "ebpf: ALU on uninitialized dst reg\n");
                         return Err(SyscallError::EACCES);
@@ -667,7 +1213,7 @@ where
                                 return Err(SyscallError::EACCES);
                             }
                         }
-                    } else if !state.regs[insn.src_reg as usize].is_scalar() {
+                    } else if !state.cur().regs[insn.src_reg as usize].is_scalar() {
                         verify_log_write(&mut log, "ebpf: ALU_X requires scalar src reg\n");
                         return Err(SyscallError::EACCES);
                     }
@@ -676,8 +1222,9 @@ where
                     if !dst_state.is_scalar() {
                         let const_delta = if src_mode == BPF_K {
                             Some(i64::from(insn.imm))
-                        } else if let RegState::Scalar { const_val: Some(v) } =
-                            state.regs[insn.src_reg as usize]
+                        } else if let RegState::Scalar {
+                            const_val: Some(v), ..
+                        } = state.cur().regs[insn.src_reg as usize]
                         {
                             Some(v)
                         } else {
@@ -696,15 +1243,18 @@ where
                         let delta_i32 =
                             i32::try_from(signed_delta).map_err(|_| SyscallError::EACCES)?;
                         match dst_state {
-                            RegState::PtrToStack { off } => {
+                            RegState::PtrToStack { frame, off } => {
                                 let new_off =
                                     off.checked_add(delta_i32).ok_or(SyscallError::EACCES)?;
                                 if new_off < -(BPF_STACK_SIZE as i32) || new_off > 0 {
                                     verify_log_write(&mut log, "ebpf: stack ptr out of bounds\n");
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[insn.dst_reg as usize] =
-                                    RegState::PtrToStack { off: new_off };
+                                state.cur_mut().regs[insn.dst_reg as usize] =
+                                    RegState::PtrToStack {
+                                        frame,
+                                        off: new_off,
+                                    };
                             }
                             RegState::PtrToCtx { off } => {
                                 let new_off =
@@ -713,7 +1263,7 @@ where
                                     verify_log_write(&mut log, "ebpf: ctx ptr out of bounds\n");
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[insn.dst_reg as usize] =
+                                state.cur_mut().regs[insn.dst_reg as usize] =
                                     RegState::PtrToCtx { off: new_off };
                             }
                             RegState::PtrToMapValue {
@@ -731,40 +1281,183 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[insn.dst_reg as usize] = RegState::PtrToMapValue {
-                                    map_idx,
-                                    value_size,
-                                    off: new_off,
-                                    can_write,
-                                };
+                                state.cur_mut().regs[insn.dst_reg as usize] =
+                                    RegState::PtrToMapValue {
+                                        map_idx,
+                                        value_size,
+                                        off: new_off,
+                                        can_write,
+                                    };
+                            }
+                            RegState::PtrToRingbufMem {
+                                ref_id,
+                                map_idx,
+                                size,
+                                off,
+                            } => {
+                                let new_off =
+                                    off.checked_add(delta_i32).ok_or(SyscallError::EACCES)?;
+                                if new_off < 0 || new_off as usize > size as usize {
+                                    verify_log_write(&mut log, "ebpf: ringbuf ptr out of bounds\n");
+                                    return Err(SyscallError::EACCES);
+                                }
+                                state.cur_mut().regs[insn.dst_reg as usize] =
+                                    RegState::PtrToRingbufMem {
+                                        ref_id,
+                                        map_idx,
+                                        size,
+                                        off: new_off,
+                                    };
                             }
                             _ => {
                                 verify_log_write(&mut log, "ebpf: arithmetic on non-offset ptr\n");
                                 return Err(SyscallError::EACCES);
                             }
                         }
-                        state.pc += 1;
+                        state.cur_mut().pc += 1;
                         continue;
                     }
 
-                    // Scalar ALU result (track simple constant ADD/SUB for stack offsets).
-                    let new_const = if is_64 && src_mode == BPF_K {
-                        if let RegState::Scalar { const_val: Some(v) } = dst_state {
-                            match op {
-                                BPF_ADD => Some(v.wrapping_add(i64::from(insn.imm))),
-                                BPF_SUB => Some(v.wrapping_sub(i64::from(insn.imm))),
-                                _ => None,
-                            }
+                    // Scalar ALU constant propagation & unsigned interval tracking for bounded loops.
+                    let RegState::Scalar {
+                        const_val: dst_c,
+                        umin: dst_umin,
+                        umax: dst_umax,
+                    } = dst_state
+                    else {
+                        unreachable!();
+                    };
+                    let rhs_c = if src_mode == BPF_K {
+                        Some(if is_64 {
+                            i64::from(insn.imm)
                         } else {
-                            None
-                        }
+                            u64::from(insn.imm as u32) as i64
+                        })
+                    } else if let RegState::Scalar { const_val, .. } =
+                        state.cur().regs[insn.src_reg as usize]
+                    {
+                        const_val
                     } else {
                         None
                     };
-                    state.regs[insn.dst_reg as usize] = RegState::Scalar {
-                        const_val: new_const,
+
+                    let next_scalar = if let (Some(a), Some(b)) = (dst_c, rhs_c) {
+                        let res = if is_64 {
+                            let au = a as u64;
+                            let bu = b as u64;
+                            match op {
+                                BPF_ADD => au.wrapping_add(bu),
+                                BPF_SUB => au.wrapping_sub(bu),
+                                BPF_MUL => au.wrapping_mul(bu),
+                                BPF_DIV => {
+                                    if bu == 0 {
+                                        0
+                                    } else {
+                                        au / bu
+                                    }
+                                }
+                                BPF_MOD => {
+                                    if bu == 0 {
+                                        0
+                                    } else {
+                                        au % bu
+                                    }
+                                }
+                                BPF_OR => au | bu,
+                                BPF_AND => au & bu,
+                                BPF_XOR => au ^ bu,
+                                BPF_LSH => au.wrapping_shl((bu & 63) as u32),
+                                BPF_RSH => au.wrapping_shr((bu & 63) as u32),
+                                BPF_ARSH => (a.wrapping_shr((bu & 63) as u32)) as u64,
+                                _ => au,
+                            }
+                        } else {
+                            let au = a as u32;
+                            let bu = b as u32;
+                            u64::from(match op {
+                                BPF_ADD => au.wrapping_add(bu),
+                                BPF_SUB => au.wrapping_sub(bu),
+                                BPF_MUL => au.wrapping_mul(bu),
+                                BPF_DIV => {
+                                    if bu == 0 {
+                                        0
+                                    } else {
+                                        au / bu
+                                    }
+                                }
+                                BPF_MOD => {
+                                    if bu == 0 {
+                                        0
+                                    } else {
+                                        au % bu
+                                    }
+                                }
+                                BPF_OR => au | bu,
+                                BPF_AND => au & bu,
+                                BPF_XOR => au ^ bu,
+                                BPF_LSH => au.wrapping_shl(bu & 31),
+                                BPF_RSH => au.wrapping_shr(bu & 31),
+                                BPF_ARSH => ((au as i32).wrapping_shr(bu & 31)) as u32,
+                                _ => au,
+                            })
+                        };
+                        RegState::scalar_const(res as i64)
+                    } else if let Some(b) = rhs_c {
+                        let full_max = if is_64 { u64::MAX } else { u64::from(u32::MAX) };
+                        let eff_umax = dst_umax.min(full_max);
+                        let eff_umin = if is_64 || dst_umax <= full_max {
+                            dst_umin
+                        } else {
+                            0
+                        };
+                        match op {
+                            BPF_ADD if b >= 0 => {
+                                let bu = b as u64;
+                                if let (Some(lo), Some(hi)) =
+                                    (eff_umin.checked_add(bu), eff_umax.checked_add(bu))
+                                {
+                                    if hi <= full_max {
+                                        RegState::scalar_range(lo, hi)
+                                    } else {
+                                        RegState::scalar_range(0, full_max)
+                                    }
+                                } else {
+                                    RegState::scalar_range(0, full_max)
+                                }
+                            }
+                            BPF_ADD if b < 0 => {
+                                let sub = b.unsigned_abs();
+                                if eff_umin >= sub {
+                                    RegState::scalar_range(eff_umin - sub, eff_umax - sub)
+                                } else {
+                                    RegState::scalar_range(0, full_max)
+                                }
+                            }
+                            BPF_SUB if b >= 0 => {
+                                let bu = b as u64;
+                                if eff_umin >= bu {
+                                    RegState::scalar_range(eff_umin - bu, eff_umax - bu)
+                                } else {
+                                    RegState::scalar_range(0, full_max)
+                                }
+                            }
+                            BPF_AND => {
+                                let bu = if is_64 { b as u64 } else { u64::from(b as u32) };
+                                RegState::scalar_range(0, eff_umax.min(bu))
+                            }
+                            BPF_RSH => {
+                                let sh = (b as u32) & if is_64 { 63 } else { 31 };
+                                RegState::scalar_range(eff_umin >> sh, eff_umax >> sh)
+                            }
+                            _ => RegState::scalar_range(0, full_max),
+                        }
+                    } else if is_64 {
+                        RegState::scalar_unknown()
+                    } else {
+                        RegState::scalar_range(0, u64::from(u32::MAX))
                     };
-                    state.pc += 1;
+                    state.cur_mut().regs[insn.dst_reg as usize] = next_scalar;
+                    state.cur_mut().pc += 1;
                 }
 
                 BPF_JMP | BPF_JMP32 => {
@@ -780,21 +1473,121 @@ where
                             verify_log_write(&mut log, "ebpf: malformed BPF_EXIT\n");
                             return Err(SyscallError::EINVAL);
                         }
-                        if !state.regs[0].is_scalar() {
+                        let r0 = state.cur().regs[0];
+                        if state.cur().is_callback {
+                            if !r0.is_scalar() {
+                                verify_log_write(
+                                    &mut log,
+                                    "ebpf: bpf_loop callback R0 must be scalar\n",
+                                );
+                                return Err(SyscallError::EACCES);
+                            }
+                            if state.acquired_refs != state.cur().callback_entry_refs {
+                                verify_log_write(
+                                    &mut log,
+                                    "ebpf: bpf_loop callback leaked or mutated ringbuf ref\n",
+                                );
+                                return Err(SyscallError::EACCES);
+                            }
+                            break;
+                        }
+                        if state.frames.len() > 1 {
+                            let dying_frame = state.cur_frame_idx();
+                            if !r0.is_init()
+                                || matches!(r0, RegState::PtrToStack { frame, .. } if frame == dying_frame)
+                            {
+                                verify_log_write(
+                                    &mut log,
+                                    "ebpf: subprogram EXIT with uninit R0 or dying stack ptr\n",
+                                );
+                                return Err(SyscallError::EACCES);
+                            }
+                            state.frames.pop();
+                            state.cur_mut().regs[0] = r0;
+                            for r in 1..=5 {
+                                state.cur_mut().regs[r] = RegState::NotInit;
+                            }
+                            dfs_stack
+                                .try_push(DfsEntry::Enter(state))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            break;
+                        }
+                        if !r0.is_scalar() {
                             verify_log_write(&mut log, "ebpf: R0 not initialized scalar at EXIT\n");
                             return Err(SyscallError::EACCES);
                         }
-                        break; // Path terminated cleanly.
+                        if state.acquired_refs != 0 {
+                            verify_log_write(
+                                &mut log,
+                                "ebpf: unreleased ringbuf reservation at EXIT\n",
+                            );
+                            return Err(SyscallError::EACCES);
+                        }
+                        break; // Main program path terminated cleanly.
                     }
 
                     if op == BPF_CALL {
-                        if !is_64
-                            || src_mode != BPF_K
-                            || insn.dst_reg != 0
-                            || insn.src_reg != 0
-                            || insn.off != 0
-                        {
+                        if !is_64 || src_mode != BPF_K || insn.dst_reg != 0 || insn.off != 0 {
                             verify_log_write(&mut log, "ebpf: malformed BPF_CALL\n");
+                            return Err(SyscallError::EINVAL);
+                        }
+                        if insn.src_reg == BPF_PSEUDO_CALL {
+                            let target_isize = (cur_pc as isize)
+                                .checked_add(1)
+                                .and_then(|v| v.checked_add(insn.imm as isize))
+                                .ok_or(SyscallError::EACCES)?;
+                            if target_isize <= 0 || target_isize as usize >= n {
+                                return Err(SyscallError::EACCES);
+                            }
+                            let target_pc = target_isize as usize;
+                            let target_subprog_idx = subprog_starts
+                                .as_slice()
+                                .binary_search(&target_pc)
+                                .map_err(|_| SyscallError::EACCES)?;
+                            if state.frames.len() >= BPF_MAX_CALL_FRAMES {
+                                verify_log_write(&mut log, "ebpf: max call depth exceeded\n");
+                                return Err(SyscallError::EACCES);
+                            }
+                            if state
+                                .frames
+                                .iter()
+                                .any(|f| f.subprog_idx == target_subprog_idx)
+                            {
+                                verify_log_write(
+                                    &mut log,
+                                    "ebpf: recursive BPF_PSEUDO_CALL rejected\n",
+                                );
+                                return Err(SyscallError::EACCES);
+                            }
+                            let mut callee_regs = [RegState::NotInit; 11];
+                            for r in 1..=5 {
+                                callee_regs[r] = state.cur().regs[r];
+                            }
+                            let callee_frame_idx = state.frames.len();
+                            callee_regs[10] = RegState::PtrToStack {
+                                frame: callee_frame_idx,
+                                off: 0,
+                            };
+                            state.cur_mut().pc = cur_pc + 1;
+                            state
+                                .frames
+                                .try_reserve(1)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            state.frames.push(CallFrame {
+                                pc: target_pc,
+                                subprog_idx: target_subprog_idx,
+                                regs: callee_regs,
+                                stack_init: [0u64; 8],
+                                is_callback: false,
+                                callback_entry_refs: state.acquired_refs,
+                            });
+                            dfs_stack
+                                .try_push(DfsEntry::Enter(state))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            break;
+                        }
+                        if insn.src_reg != 0 {
+                            verify_log_write(&mut log, "ebpf: unsupported BPF_CALL src_reg\n");
                             return Err(SyscallError::EINVAL);
                         }
                         match insn.imm {
@@ -806,7 +1599,7 @@ where
                                     value_size,
                                     can_read,
                                     can_write,
-                                } = state.regs[1]
+                                } = state.cur().regs[1]
                                 else {
                                     verify_log_write(
                                         &mut log,
@@ -814,24 +1607,34 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if !can_read || map_type == BPF_MAP_TYPE_RINGBUF {
+                                if !can_read
+                                    || !matches!(
+                                        map_type,
+                                        BPF_MAP_TYPE_HASH
+                                            | BPF_MAP_TYPE_ARRAY
+                                            | BPF_MAP_TYPE_PERCPU_HASH
+                                            | BPF_MAP_TYPE_PERCPU_ARRAY
+                                            | BPF_MAP_TYPE_LRU_HASH
+                                    )
+                                {
                                     return Err(SyscallError::EACCES);
                                 }
-                                let RegState::PtrToStack { off } = state.regs[2] else {
+                                let RegState::PtrToStack { frame, off } = state.cur().regs[2]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_lookup R2 must be PtrToStack\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if !state.is_stack_range_init(off, key_size as usize) {
+                                if !state.is_stack_range_init(frame, off, key_size as usize) {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_lookup key stack range uninitialized/OOB\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[0] = RegState::PtrToMapValueOrNull {
+                                state.cur_mut().regs[0] = RegState::PtrToMapValueOrNull {
                                     map_idx,
                                     value_size,
                                     can_write,
@@ -844,7 +1647,7 @@ where
                                     value_size,
                                     can_write,
                                     ..
-                                } = state.regs[1]
+                                } = state.cur().regs[1]
                                 else {
                                     verify_log_write(
                                         &mut log,
@@ -852,25 +1655,42 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if !can_write || map_type == BPF_MAP_TYPE_RINGBUF {
+                                if !can_write
+                                    || !matches!(
+                                        map_type,
+                                        BPF_MAP_TYPE_HASH
+                                            | BPF_MAP_TYPE_ARRAY
+                                            | BPF_MAP_TYPE_PERCPU_HASH
+                                            | BPF_MAP_TYPE_PERCPU_ARRAY
+                                            | BPF_MAP_TYPE_LRU_HASH
+                                    )
+                                {
                                     return Err(SyscallError::EACCES);
                                 }
-                                let RegState::PtrToStack { off: koff } = state.regs[2] else {
+                                let RegState::PtrToStack {
+                                    frame: kf,
+                                    off: koff,
+                                } = state.cur().regs[2]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_update R2 must be PtrToStack\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                let RegState::PtrToStack { off: voff } = state.regs[3] else {
+                                let RegState::PtrToStack {
+                                    frame: vf,
+                                    off: voff,
+                                } = state.cur().regs[3]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_update R3 must be PtrToStack\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if !state.is_stack_range_init(koff, key_size as usize)
-                                    || !state.is_stack_range_init(voff, value_size as usize)
+                                if !state.is_stack_range_init(kf, koff, key_size as usize)
+                                    || !state.is_stack_range_init(vf, voff, value_size as usize)
                                 {
                                     verify_log_write(
                                         &mut log,
@@ -878,14 +1698,14 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                if !state.regs[4].is_scalar() {
+                                if !state.cur().regs[4].is_scalar() {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_update R4 flags must be scalar\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[0] = RegState::Scalar { const_val: None };
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
                             }
                             BPF_FUNC_MAP_DELETE_ELEM => {
                                 let RegState::ConstMapPtr {
@@ -893,7 +1713,7 @@ where
                                     key_size,
                                     can_write,
                                     ..
-                                } = state.regs[1]
+                                } = state.cur().regs[1]
                                 else {
                                     verify_log_write(
                                         &mut log,
@@ -904,26 +1724,73 @@ where
                                 if !can_write
                                     || !matches!(
                                         map_type,
-                                        BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH
+                                        BPF_MAP_TYPE_HASH
+                                            | BPF_MAP_TYPE_PERCPU_HASH
+                                            | BPF_MAP_TYPE_LRU_HASH
                                     )
                                 {
                                     return Err(SyscallError::EACCES);
                                 }
-                                let RegState::PtrToStack { off } = state.regs[2] else {
+                                let RegState::PtrToStack { frame, off } = state.cur().regs[2]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_delete R2 must be PtrToStack\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
-                                if !state.is_stack_range_init(off, key_size as usize) {
+                                if !state.is_stack_range_init(frame, off, key_size as usize) {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: map_delete key stack range uninitialized/OOB\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[0] = RegState::Scalar { const_val: None };
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
+                            }
+                            BPF_FUNC_TAIL_CALL => {
+                                if state.frames.iter().any(|f| f.is_callback) {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_tail_call forbidden inside bpf_loop callback\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                if state.acquired_refs != 0 {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_tail_call with unreleased ringbuf reservation\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                let RegState::PtrToCtx { off: 0 } = state.cur().regs[1] else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: tail_call R1 must be PtrToCtx(0)\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                let RegState::ConstMapPtr {
+                                    map_type: BPF_MAP_TYPE_PROG_ARRAY,
+                                    can_read: true,
+                                    ..
+                                } = state.cur().regs[2]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: tail_call R2 must be readable PROG_ARRAY map\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if !state.cur().regs[3].is_scalar() {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: tail_call R3 index must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                has_tail_call = true;
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
                             }
                             BPF_FUNC_KTIME_GET_NS
                             | BPF_FUNC_GET_PRANDOM_U32
@@ -931,10 +1798,17 @@ where
                             | BPF_FUNC_GET_CURRENT_PID_TGID
                             | BPF_FUNC_GET_CURRENT_UID_GID
                             | BPF_FUNC_GET_CURRENT_CGROUP_ID => {
-                                state.regs[0] = RegState::Scalar { const_val: None };
+                                let max_v = match insn.imm {
+                                    BPF_FUNC_GET_PRANDOM_U32 | BPF_FUNC_GET_SMP_PROCESSOR_ID => {
+                                        u64::from(u32::MAX)
+                                    }
+                                    _ => u64::MAX,
+                                };
+                                state.cur_mut().regs[0] = RegState::scalar_range(0, max_v);
                             }
                             BPF_FUNC_GET_CURRENT_COMM => {
-                                let RegState::PtrToStack { off } = state.regs[1] else {
+                                let RegState::PtrToStack { frame, off } = state.cur().regs[1]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: get_current_comm R1 must be PtrToStack\n",
@@ -943,7 +1817,8 @@ where
                                 };
                                 let RegState::Scalar {
                                     const_val: Some(sz_raw),
-                                } = state.regs[2]
+                                    ..
+                                } = state.cur().regs[2]
                                 else {
                                     verify_log_write(
                                         &mut log,
@@ -961,15 +1836,88 @@ where
                                 let sz = sz_raw as usize;
                                 check_stack_bounds(off, sz)?;
                                 // Runtime helper unconditionally zeroes [off..off+sz) before writing comm.
-                                state.mark_stack_init(off, sz);
-                                state.regs[0] = RegState::Scalar { const_val: None };
+                                if !state.mark_stack_init(frame, off, sz) {
+                                    return Err(SyscallError::EACCES);
+                                }
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
+                            }
+                            BPF_FUNC_PROBE_READ
+                            | BPF_FUNC_PROBE_READ_USER
+                            | BPF_FUNC_PROBE_READ_KERNEL
+                            | BPF_FUNC_PROBE_READ_USER_STR
+                            | BPF_FUNC_PROBE_READ_KERNEL_STR => {
+                                if !allow_probe_read {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: probe_read requires CAP_PERFMON/CAP_SYS_ADMIN and tracing prog_type\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                let RegState::Scalar {
+                                    const_val: Some(sz_raw),
+                                    ..
+                                } = state.cur().regs[2]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: probe_read R2 must be constant scalar size\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if sz_raw <= 0 || sz_raw > BPF_STACK_SIZE as i64 {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: probe_read R2 size out of range\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                let sz = sz_raw as usize;
+                                if !state.cur().regs[3].is_init() {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: probe_read R3 unsafe_ptr uninitialized\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                match state.cur().regs[1] {
+                                    RegState::PtrToStack { frame, off } => {
+                                        check_stack_bounds(off, sz)?;
+                                        if !state.mark_stack_init(frame, off, sz) {
+                                            return Err(SyscallError::EACCES);
+                                        }
+                                    }
+                                    RegState::PtrToMapValue {
+                                        value_size,
+                                        off,
+                                        can_write,
+                                        ..
+                                    } => {
+                                        if !can_write {
+                                            return Err(SyscallError::EACCES);
+                                        }
+                                        check_range_bounds(off, sz, value_size as usize)?;
+                                    }
+                                    RegState::PtrToRingbufMem {
+                                        size: rb_sz, off, ..
+                                    } => {
+                                        check_range_bounds(off, sz, rb_sz as usize)?;
+                                    }
+                                    _ => {
+                                        verify_log_write(
+                                            &mut log,
+                                            "ebpf: probe_read R1 must be writable stack/map/ringbuf ptr\n",
+                                        );
+                                        return Err(SyscallError::EACCES);
+                                    }
+                                }
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
                             }
                             BPF_FUNC_RINGBUF_OUTPUT => {
                                 let RegState::ConstMapPtr {
                                     map_type,
                                     can_write,
                                     ..
-                                } = state.regs[1]
+                                } = state.cur().regs[1]
                                 else {
                                     verify_log_write(
                                         &mut log,
@@ -984,7 +1932,8 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                let RegState::PtrToStack { off } = state.regs[2] else {
+                                let RegState::PtrToStack { frame, off } = state.cur().regs[2]
+                                else {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: ringbuf_output R2 must be PtrToStack\n",
@@ -993,7 +1942,8 @@ where
                                 };
                                 let RegState::Scalar {
                                     const_val: Some(sz_raw),
-                                } = state.regs[3]
+                                    ..
+                                } = state.cur().regs[3]
                                 else {
                                     verify_log_write(
                                         &mut log,
@@ -1008,21 +1958,197 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                if !state.is_stack_range_init(off, sz_raw as usize) {
+                                if !state.is_stack_range_init(frame, off, sz_raw as usize) {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: ringbuf_output data stack range uninitialized/OOB\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                if !state.regs[4].is_scalar() {
+                                if !state.cur().regs[4].is_scalar() {
                                     verify_log_write(
                                         &mut log,
                                         "ebpf: ringbuf_output R4 flags must be scalar\n",
                                     );
                                     return Err(SyscallError::EACCES);
                                 }
-                                state.regs[0] = RegState::Scalar { const_val: None };
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
+                            }
+                            BPF_FUNC_RINGBUF_RESERVE => {
+                                let RegState::ConstMapPtr {
+                                    map_idx,
+                                    map_type,
+                                    can_write,
+                                    ..
+                                } = state.cur().regs[1]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_reserve R1 must be ConstMapPtr\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if !can_write || map_type != BPF_MAP_TYPE_RINGBUF {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_reserve R1 must be writable RINGBUF map\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                let RegState::Scalar {
+                                    const_val: Some(sz_raw),
+                                    ..
+                                } = state.cur().regs[2]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_reserve R2 must be constant scalar size\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if sz_raw <= 0 || sz_raw > i64::from(BPF_MAX_RINGBUF_RESERVE) {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_reserve R2 size out of range\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                if !state.cur().regs[3].is_scalar() {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_reserve R3 flags must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                let ref_id = state.alloc_ringbuf_ref()?;
+                                state.cur_mut().regs[0] = RegState::PtrToRingbufMemOrNull {
+                                    ref_id,
+                                    map_idx,
+                                    size: sz_raw as u32,
+                                };
+                            }
+                            BPF_FUNC_RINGBUF_SUBMIT | BPF_FUNC_RINGBUF_DISCARD => {
+                                let RegState::PtrToRingbufMem { ref_id, off: 0, .. } =
+                                    state.cur().regs[1]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_submit/discard R1 must be PtrToRingbufMem(0)\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if !state.cur().regs[2].is_scalar() {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_submit/discard R2 flags must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                state.release_ringbuf_ref(ref_id, RegState::NotInit);
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
+                            }
+                            BPF_FUNC_RINGBUF_QUERY => {
+                                let RegState::ConstMapPtr {
+                                    map_type: BPF_MAP_TYPE_RINGBUF,
+                                    ..
+                                } = state.cur().regs[1]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_query R1 must be RINGBUF ConstMapPtr\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if !state.cur().regs[2].is_scalar() {
+                                    return Err(SyscallError::EACCES);
+                                }
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
+                            }
+                            BPF_FUNC_LOOP => {
+                                let RegState::Scalar { umax: nr_max, .. } = state.cur().regs[1]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_loop R1 nr_loops must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                let RegState::PtrToFunc {
+                                    subprog_idx: cb_subprog_idx,
+                                    entry_pc: cb_entry_pc,
+                                } = state.cur().regs[2]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_loop R2 callback_fn must be PtrToFunc\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                let cb_ctx_reg = state.cur().regs[3];
+                                if !cb_ctx_reg.is_init()
+                                    || matches!(
+                                        cb_ctx_reg,
+                                        RegState::PtrToMapValueOrNull { .. }
+                                            | RegState::PtrToRingbufMem { .. }
+                                            | RegState::PtrToRingbufMemOrNull { .. }
+                                    )
+                                {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_loop R3 callback_ctx invalid\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                if !state.cur().regs[4].is_scalar() {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_loop R4 flags must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                if state.frames.len() >= BPF_MAX_CALL_FRAMES {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_loop max call depth exceeded\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                if state.frames.iter().any(|f| f.subprog_idx == cb_subprog_idx) {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: recursive bpf_loop callback rejected\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                // Push callback verification state onto DFS stack.
+                                let mut cb_state = state.clone();
+                                let cb_frame_idx = cb_state.frames.len();
+                                let mut cb_regs = [RegState::NotInit; 11];
+                                cb_regs[1] = RegState::scalar_range(
+                                    0,
+                                    nr_max.min(BPF_MAX_LOOPS).saturating_sub(1),
+                                );
+                                cb_regs[2] = cb_ctx_reg;
+                                cb_regs[10] = RegState::PtrToStack {
+                                    frame: cb_frame_idx,
+                                    off: 0,
+                                };
+                                cb_state
+                                    .frames
+                                    .try_reserve(1)
+                                    .map_err(|_| SyscallError::ENOMEM)?;
+                                cb_state.frames.push(CallFrame {
+                                    pc: cb_entry_pc,
+                                    subprog_idx: cb_subprog_idx,
+                                    regs: cb_regs,
+                                    stack_init: [0u64; 8],
+                                    is_callback: true,
+                                    callback_entry_refs: cb_state.acquired_refs,
+                                });
+                                dfs_stack
+                                    .try_push(DfsEntry::Enter(cb_state))
+                                    .map_err(|_| SyscallError::ENOMEM)?;
+                                state.cur_mut().regs[0] = RegState::scalar_unknown();
                             }
                             _ => {
                                 verify_log_write(&mut log, "ebpf: unknown or disallowed helper\n");
@@ -1031,9 +2157,9 @@ where
                         }
                         // Caller-saved registers R1..=R5 are clobbered by helper calls.
                         for r in 1..=5 {
-                            state.regs[r] = RegState::NotInit;
+                            state.cur_mut().regs[r] = RegState::NotInit;
                         }
-                        state.pc += 1;
+                        state.cur_mut().pc += 1;
                         continue;
                     }
 
@@ -1047,23 +2173,22 @@ where
                             verify_log_write(&mut log, "ebpf: malformed BPF_JA\n");
                             return Err(SyscallError::EINVAL);
                         }
-                        if insn.off < 0 {
-                            verify_log_write(&mut log, "ebpf: backward jump rejected\n");
-                            return Err(SyscallError::EACCES);
-                        }
-                        let target = state.pc + 1 + (insn.off as usize);
-                        if target >= n || is_imm64_second.as_slice()[target] != 0 {
+                        let target_isize = (cur_pc as isize)
+                            .checked_add(1)
+                            .and_then(|v| v.checked_add(insn.off as isize))
+                            .ok_or(SyscallError::EACCES)?;
+                        if target_isize < sub_start as isize
+                            || target_isize as usize >= sub_end
+                            || is_imm64_second.as_slice()[target_isize as usize] != 0
+                        {
                             verify_log_write(&mut log, "ebpf: jump target out of bounds\n");
                             return Err(SyscallError::EACCES);
                         }
-                        state.pc = target;
-                        if visited.as_slice().contains(&state) {
-                            break;
-                        }
-                        if visited.len() < BPF_MAX_VERIFIER_STATES {
-                            let _ = visited.try_push(state.clone());
-                        }
-                        continue;
+                        state.cur_mut().pc = target_isize as usize;
+                        dfs_stack
+                            .try_push(DfsEntry::Enter(state))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        break;
                     }
 
                     if !matches!(
@@ -1084,20 +2209,21 @@ where
                         return Err(SyscallError::EINVAL);
                     }
 
-                    if insn.off < 0 {
-                        verify_log_write(&mut log, "ebpf: backward conditional jump rejected\n");
-                        return Err(SyscallError::EACCES);
-                    }
-                    let target = state.pc + 1 + (insn.off as usize);
-                    let fallthrough = state.pc + 1;
-                    if target >= n
-                        || fallthrough >= n
-                        || is_imm64_second.as_slice()[target] != 0
+                    let target_isize = (cur_pc as isize)
+                        .checked_add(1)
+                        .and_then(|v| v.checked_add(insn.off as isize))
+                        .ok_or(SyscallError::EACCES)?;
+                    let fallthrough = cur_pc + 1;
+                    if target_isize < sub_start as isize
+                        || target_isize as usize >= sub_end
+                        || fallthrough >= sub_end
+                        || is_imm64_second.as_slice()[target_isize as usize] != 0
                         || is_imm64_second.as_slice()[fallthrough] != 0
                     {
                         verify_log_write(&mut log, "ebpf: conditional jump target out of bounds\n");
                         return Err(SyscallError::EACCES);
                     }
+                    let target = target_isize as usize;
                     if src_mode == BPF_K && insn.src_reg != 0 {
                         return Err(SyscallError::EINVAL);
                     }
@@ -1105,13 +2231,18 @@ where
                         return Err(SyscallError::EINVAL);
                     }
 
-                    let dst_state = state.regs[insn.dst_reg as usize];
-                    let is_nullable_check = is_64
+                    let dst_state = state.cur().regs[insn.dst_reg as usize];
+                    let is_nullable_map = is_64
                         && src_mode == BPF_K
                         && insn.imm == 0
                         && matches!(op, BPF_JEQ | BPF_JNE)
                         && matches!(dst_state, RegState::PtrToMapValueOrNull { .. });
-                    if !is_nullable_check {
+                    let is_nullable_rb = is_64
+                        && src_mode == BPF_K
+                        && insn.imm == 0
+                        && matches!(op, BPF_JEQ | BPF_JNE)
+                        && matches!(dst_state, RegState::PtrToRingbufMemOrNull { .. });
+                    if !is_nullable_map && !is_nullable_rb {
                         if !dst_state.is_scalar() {
                             verify_log_write(
                                 &mut log,
@@ -1119,7 +2250,8 @@ where
                             );
                             return Err(SyscallError::EACCES);
                         }
-                        if src_mode == BPF_X && !state.regs[insn.src_reg as usize].is_scalar() {
+                        if src_mode == BPF_X && !state.cur().regs[insn.src_reg as usize].is_scalar()
+                        {
                             verify_log_write(
                                 &mut log,
                                 "ebpf: jump requires scalar src (pointer comparison rejected)\n",
@@ -1128,12 +2260,11 @@ where
                         }
                     }
 
-                    let mut taken = state.clone();
-                    taken.pc = target;
-                    state.pc = fallthrough;
-
-                    // Path-sensitive NULL-check narrowing for `PtrToMapValueOrNull`.
-                    if is_nullable_check {
+                    // Determine statically feasible branches + refined register bounds.
+                    let (mut taken_opt, mut fall_opt) = if is_nullable_map {
+                        let mut taken = state.clone();
+                        taken.cur_mut().pc = target;
+                        state.cur_mut().pc = fallthrough;
                         if let RegState::PtrToMapValueOrNull {
                             map_idx,
                             value_size,
@@ -1146,29 +2277,81 @@ where
                                 off: 0,
                                 can_write,
                             };
-                            let null_scalar = RegState::Scalar { const_val: Some(0) };
+                            let null_scalar = RegState::scalar_const(0);
                             if op == BPF_JEQ {
-                                taken.regs[insn.dst_reg as usize] = null_scalar;
-                                state.regs[insn.dst_reg as usize] = non_null;
-                            } else if op == BPF_JNE {
-                                taken.regs[insn.dst_reg as usize] = non_null;
-                                state.regs[insn.dst_reg as usize] = null_scalar;
+                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;
+                                state.cur_mut().regs[insn.dst_reg as usize] = non_null;
+                            } else {
+                                taken.cur_mut().regs[insn.dst_reg as usize] = non_null;
+                                state.cur_mut().regs[insn.dst_reg as usize] = null_scalar;
                             }
                         }
-                    }
-
-                    if !visited.as_slice().contains(&taken) {
-                        if visited.len() < BPF_MAX_VERIFIER_STATES {
-                            let _ = visited.try_push(taken.clone());
+                        (Some(taken), Some(state))
+                    } else if is_nullable_rb {
+                        let mut taken = state.clone();
+                        taken.cur_mut().pc = target;
+                        state.cur_mut().pc = fallthrough;
+                        if let RegState::PtrToRingbufMemOrNull {
+                            ref_id,
+                            map_idx,
+                            size,
+                        } = dst_state
+                        {
+                            let null_scalar = RegState::scalar_const(0);
+                            if op == BPF_JEQ {
+                                taken.release_ringbuf_ref(ref_id, null_scalar);
+                                state.narrow_ringbuf_non_null(ref_id, map_idx, size);
+                            } else {
+                                taken.narrow_ringbuf_non_null(ref_id, map_idx, size);
+                                state.release_ringbuf_ref(ref_id, null_scalar);
+                            }
                         }
-                        worklist.try_push(taken).map_err(|_| SyscallError::ENOMEM)?;
+                        (Some(taken), Some(state))
+                    } else {
+                        let rhs_const = if src_mode == BPF_K {
+                            Some(i64::from(insn.imm))
+                        } else if let RegState::Scalar {
+                            const_val: Some(v), ..
+                        } = state.cur().regs[insn.src_reg as usize]
+                        {
+                            Some(v)
+                        } else {
+                            None
+                        };
+                        if let Some(rc) = rhs_const {
+                            let (t_reg, f_reg) = refine_scalar_branch(op, is_64, dst_state, rc);
+                            let t_st = t_reg.map(|r| {
+                                let mut s = state.clone();
+                                s.cur_mut().regs[insn.dst_reg as usize] = r;
+                                s.cur_mut().pc = target;
+                                s
+                            });
+                            let f_st = f_reg.map(|r| {
+                                let mut s = state.clone();
+                                s.cur_mut().regs[insn.dst_reg as usize] = r;
+                                s.cur_mut().pc = fallthrough;
+                                s
+                            });
+                            (t_st, f_st)
+                        } else {
+                            let mut taken = state.clone();
+                            taken.cur_mut().pc = target;
+                            state.cur_mut().pc = fallthrough;
+                            (Some(taken), Some(state))
+                        }
+                    };
+
+                    if let Some(f_st) = fall_opt.take() {
+                        dfs_stack
+                            .try_push(DfsEntry::Enter(f_st))
+                            .map_err(|_| SyscallError::ENOMEM)?;
                     }
-                    if visited.as_slice().contains(&state) {
-                        break;
+                    if let Some(t_st) = taken_opt.take() {
+                        dfs_stack
+                            .try_push(DfsEntry::Enter(t_st))
+                            .map_err(|_| SyscallError::ENOMEM)?;
                     }
-                    if visited.len() < BPF_MAX_VERIFIER_STATES {
-                        let _ = visited.try_push(state.clone());
-                    }
+                    break;
                 }
 
                 _ => {
@@ -1185,46 +2368,147 @@ where
     }
 
     verify_log_write(&mut log, "ebpf: verification succeeded\n");
-    Ok(VerifiedEbpfProgram { insns })
+    Ok(VerifiedEbpfProgram {
+        insns,
+        subprog_starts,
+        has_tail_call,
+    })
 }
 
 // ============================================================================
 // Runtime Helper Interface & Scratchpad for Map Lookups
 // ============================================================================
 
+/// Result of executing one non-recursive eBPF hop (either finished with `u64`
+/// return value or transferring control via `bpf_tail_call` to the next program
+/// on an unwound `O(1)` kernel stack).
+pub enum BpfHopOutcome {
+    Done(u64),
+    TailCall {
+        target: Arc<dyn BpfTailCallTarget>,
+        ctx: [u8; BPF_STATIC_CTX_SIZE],
+        remaining_loop_iters: u64,
+    },
+}
+
+/// Tail-call target executable stored inside a `BPF_MAP_TYPE_PROG_ARRAY` slot.
+pub trait BpfTailCallTarget: Send + Sync {
+    fn prog_type(&self) -> u32;
+    /// Execute a single non-recursive hop of this program. Any nested
+    /// `bpf_tail_call` returns `BpfHopOutcome::TailCall` so the top-level
+    /// trampoline loop runs every hop with `O(1)` kernel stack usage.
+    fn execute_single_hop(
+        &self,
+        ctx: &[u8; BPF_STATIC_CTX_SIZE],
+        parent_env: &BpfExecEnv<'_>,
+        tail_call_cnt: u32,
+        remaining_loop_iters: u64,
+    ) -> BpfHopOutcome;
+}
+
 /// Abstract map operations table consumed by both the interpreter and the x86_64 JIT.
 pub trait BpfMapRuntime: Send + Sync {
+    /// Stable kernel-wide map object ID (`0` for anonymous test mocks).
+    fn map_id(&self) -> u32 {
+        0
+    }
+    /// Whether this map handle permits writes (`false` for `BPF_F_RDONLY` FDs).
+    fn can_write(&self) -> bool {
+        true
+    }
     fn map_type(&self) -> u32;
     fn key_size(&self) -> u32;
     fn value_size(&self) -> u32;
     fn lookup_copy(&self, key: &[u8], out: &mut [u8]) -> bool;
     fn update_copy(&self, key: &[u8], val: &[u8], flags: u64) -> i64;
     fn delete_key(&self, key: &[u8]) -> i64;
+    /// Per-CPU lookup (defaults to `lookup_copy` for non-per-CPU maps).
+    fn lookup_copy_cpu(&self, key: &[u8], _cpu_id: u32, out: &mut [u8]) -> bool {
+        self.lookup_copy(key, out)
+    }
+    /// Per-CPU update (defaults to `update_copy` for non-per-CPU maps).
+    fn update_copy_cpu(&self, key: &[u8], _cpu_id: u32, val: &[u8], flags: u64) -> i64 {
+        self.update_copy(key, val, flags)
+    }
+    /// Resolve a target program from a `BPF_MAP_TYPE_PROG_ARRAY` slot (`bpf_tail_call`).
+    fn lookup_tail_call(&self, _index: u32) -> Option<Arc<dyn BpfTailCallTarget>> {
+        None
+    }
     /// Append a record to a `BPF_MAP_TYPE_RINGBUF` map (`bpf_ringbuf_output`).
     fn ringbuf_output(&self, _data: &[u8], _flags: u64) -> i64 {
         -22 // -EINVAL
+    }
+    /// Reserve `size` payload bytes in a `BPF_MAP_TYPE_RINGBUF` map (`bpf_ringbuf_reserve`).
+    /// Returns `Some(rec_pos)` on success or `None` when full/invalid.
+    fn ringbuf_reserve(&self, _size: u32, _flags: u64) -> Option<u64> {
+        None
+    }
+    /// Commit payload bytes to a previously reserved ringbuf record (`bpf_ringbuf_submit`).
+    fn ringbuf_commit(&self, _rec_pos: u64, _data: &[u8], _flags: u64) {}
+    /// Mark a previously reserved ringbuf record as discarded (`bpf_ringbuf_discard`).
+    fn ringbuf_discard(&self, _rec_pos: u64, _size: u32, _flags: u64) {}
+    /// Query ringbuf metrics (`BPF_RB_AVAIL_DATA = 0`, `BPF_RB_RING_SIZE = 1`,
+    /// `BPF_RB_CONS_POS = 2`, `BPF_RB_PROD_POS = 3`).
+    fn ringbuf_query(&self, _flags: u64) -> u64 {
+        0
     }
 }
 
 struct LookupSlot {
     map_idx: usize,
+    map_id: u32,
+    cpu_id: u32,
     key: mm::AdmittedVec<u8>,
     val: mm::AdmittedVec<u8>,
     active: bool,
 }
 
+impl LookupSlot {
+    #[inline]
+    fn matches_map(&self, map_idx: usize, map_id: u32) -> bool {
+        (map_id != 0 && self.map_id == map_id) || self.map_idx == map_idx
+    }
+}
+
+struct RingbufReserveSlot {
+    map_idx: usize,
+    rec_pos: u64,
+    buf: mm::AdmittedVec<u8>,
+    active: bool,
+}
+
+/// Optional fault-safe memory probe callbacks for `bpf_probe_read_{kernel,user}`.
+pub type ProbeReadFn = fn(&mut [u8], u64) -> Result<(), i64>;
+
 /// Execution environment shared by one invocation of a verified eBPF program
 /// (either via native x86_64 JIT or reference interpreter).
+///
+/// `#[repr(C)]` pins `tail_active` at offset 0 and `tail_ret` at offset 8 so the
+/// x86_64 JIT can unwind tail calls directly without fragile layout assumptions.
+#[repr(C)]
 pub struct BpfExecEnv<'a> {
+    pub tail_active: u64,
+    pub tail_ret: u64,
     maps: &'a [Arc<dyn BpfMapRuntime>],
     lookup_slots: mm::AdmittedVec<LookupSlot>,
+    ringbuf_slots: mm::AdmittedVec<RingbufReserveSlot>,
     ktime_ns: u64,
     pid_tgid: u64,
     uid_gid: u64,
     cpu_id: u32,
+    tail_call_cnt: u32,
+    caller_prog_type: u32,
     cgroup_id: u64,
     comm: [u8; 16],
+    probe_read_kernel_fn: Option<ProbeReadFn>,
+    probe_read_user_fn: Option<ProbeReadFn>,
+    pub remaining_loop_iters: u64,
+    pending_tail_target: Option<Arc<dyn BpfTailCallTarget>>,
+    pending_tail_ctx: [u8; BPF_STATIC_CTX_SIZE],
 }
+
+const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
+const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_ret) == 8);
 
 impl<'a> BpfExecEnv<'a> {
     pub fn new(
@@ -1234,14 +2518,24 @@ impl<'a> BpfExecEnv<'a> {
         uid_gid: u64,
     ) -> Self {
         Self {
+            tail_active: 0,
+            tail_ret: 0,
             maps,
             lookup_slots: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            ringbuf_slots: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             ktime_ns,
             pid_tgid,
             uid_gid,
             cpu_id: 0,
+            tail_call_cnt: 0,
+            caller_prog_type: 0,
             cgroup_id: 0,
             comm: [0u8; 16],
+            probe_read_kernel_fn: None,
+            probe_read_user_fn: None,
+            remaining_loop_iters: BPF_MAX_LOOPS,
+            pending_tail_target: None,
+            pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
         }
     }
 
@@ -1253,15 +2547,117 @@ impl<'a> BpfExecEnv<'a> {
         self
     }
 
+    /// Configure caller program type and current tail-call depth.
+    pub fn with_tail_call_meta(mut self, caller_prog_type: u32, tail_call_cnt: u32) -> Self {
+        self.caller_prog_type = caller_prog_type;
+        self.tail_call_cnt = tail_call_cnt;
+        self
+    }
+
+    /// Install custom fault-safe probe readers (used in hosted tests and syscall runtime).
+    pub fn with_probe_readers(
+        mut self,
+        kernel_reader: Option<ProbeReadFn>,
+        user_reader: Option<ProbeReadFn>,
+    ) -> Self {
+        self.probe_read_kernel_fn = kernel_reader;
+        self.probe_read_user_fn = user_reader;
+        self
+    }
+
+    /// Clone execution context metadata for a tail-called target program with its own maps.
+    pub fn child_for_tail_call<'b>(
+        &self,
+        child_maps: &'b [Arc<dyn BpfMapRuntime>],
+        child_prog_type: u32,
+        next_tail_cnt: u32,
+        remaining_loop_iters: u64,
+    ) -> BpfExecEnv<'b> {
+        let mut child = BpfExecEnv::new(child_maps, self.ktime_ns, self.pid_tgid, self.uid_gid)
+            .with_context(self.cpu_id, self.cgroup_id, self.comm)
+            .with_tail_call_meta(child_prog_type, next_tail_cnt)
+            .with_probe_readers(self.probe_read_kernel_fn, self.probe_read_user_fn);
+        child.remaining_loop_iters = remaining_loop_iters;
+        child
+    }
+
+    /// Take any pending tail call stashed by `helper_tail_call` during this hop.
+    pub fn take_pending_tail_call(
+        &mut self,
+    ) -> Option<(Arc<dyn BpfTailCallTarget>, [u8; BPF_STATIC_CTX_SIZE])> {
+        self.tail_active = 0;
+        self.pending_tail_target
+            .take()
+            .map(|target| (target, self.pending_tail_ctx))
+    }
+
+    /// Convert a finished single hop's return value into a [`BpfHopOutcome`].
+    pub fn into_hop_outcome(&mut self, ret: u64) -> BpfHopOutcome {
+        if let Some((target, ctx)) = self.take_pending_tail_call() {
+            BpfHopOutcome::TailCall {
+                target,
+                ctx,
+                remaining_loop_iters: self.remaining_loop_iters,
+            }
+        } else {
+            BpfHopOutcome::Done(ret)
+        }
+    }
+
+    /// Top-level `O(1)`-stack trampoline loop draining any chained `bpf_tail_call`
+    /// transfers after the initial hop unwinds all BPF/JIT frames.
+    pub fn finish_hop_with_trampoline(&mut self, mut ret: u64) -> u64 {
+        let mut tail_cnt = self.tail_call_cnt;
+        let mut rem_loops = self.remaining_loop_iters;
+        let mut pending = self.take_pending_tail_call();
+        while let Some((target, ctx_buf)) = pending {
+            if tail_cnt >= BPF_MAX_TAIL_CALLS {
+                break;
+            }
+            tail_cnt += 1;
+            match target.execute_single_hop(&ctx_buf, self, tail_cnt, rem_loops) {
+                BpfHopOutcome::Done(r) => {
+                    ret = r;
+                    break;
+                }
+                BpfHopOutcome::TailCall {
+                    target: next_target,
+                    ctx: next_ctx,
+                    remaining_loop_iters: next_rem,
+                } => {
+                    rem_loops = next_rem;
+                    pending = Some((next_target, next_ctx));
+                }
+            }
+        }
+        self.remaining_loop_iters = rem_loops;
+        ret
+    }
+
     /// Flush any in-place modifications made to returned lookup pointers back into
-    /// their backing maps (matching Linux's direct-pointer map value mutation semantics).
+    /// their backing maps, and defense-in-depth discard any leaked ringbuf slots.
     pub fn flush_lookup_writebacks(&mut self) {
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active {
                 if let Some(map) = self.maps.get(slot.map_idx) {
-                    let _ = map.update_copy(slot.key.as_slice(), slot.val.as_slice(), 0);
+                    if map.can_write() {
+                        let _ = map.update_copy_cpu(
+                            slot.key.as_slice(),
+                            slot.cpu_id,
+                            slot.val.as_slice(),
+                            0,
+                        );
+                    }
                 }
                 slot.active = false;
+            }
+        }
+        for rb in self.ringbuf_slots.as_mut_slice().iter_mut() {
+            if rb.active {
+                if let Some(map) = self.maps.get(rb.map_idx) {
+                    map.ringbuf_discard(rb.rec_pos, rb.buf.len() as u32, 0);
+                }
+                rb.active = false;
             }
         }
     }
@@ -1273,17 +2669,32 @@ impl<'a> BpfExecEnv<'a> {
         if key_ptr.is_null() {
             return 0;
         }
+        let map_id = map.map_id();
+        let map_writable = map.can_write();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
         let Ok(mut key_buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz) else {
             return 0;
         };
         core::ptr::copy_nonoverlapping(key_ptr, key_buf.as_mut_slice().as_mut_ptr(), ksz);
-        // Reuse an existing active scratch slot for the same `(map_idx, key)` so
-        // repeated lookups within one execution observe in-place updates coherently
-        // and never clobber earlier writes during exit writeback.
+        // Reuse an existing active scratch slot for the same `(map_id|map_idx, cpu_id, key)` so
+        // repeated lookups (even across distinct FDs to the same map) observe in-place updates
+        // coherently and never clobber earlier writes during exit writeback.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
-            if slot.active && slot.map_idx == map_idx && slot.key.as_slice() == key_buf.as_slice() {
+            if slot.active
+                && slot.matches_map(map_idx, map_id)
+                && slot.cpu_id == self.cpu_id
+                && slot.key.as_slice() == key_buf.as_slice()
+            {
+                if map_writable
+                    && self
+                        .maps
+                        .get(slot.map_idx)
+                        .map(|m| !m.can_write())
+                        .unwrap_or(true)
+                {
+                    slot.map_idx = map_idx;
+                }
                 return slot.val.as_mut_slice().as_mut_ptr() as u64;
             }
         }
@@ -1293,7 +2704,7 @@ impl<'a> BpfExecEnv<'a> {
         let Ok(mut val_buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz) else {
             return 0;
         };
-        if !map.lookup_copy(key_buf.as_slice(), val_buf.as_mut_slice()) {
+        if !map.lookup_copy_cpu(key_buf.as_slice(), self.cpu_id, val_buf.as_mut_slice()) {
             return 0;
         }
         let val_ptr = val_buf.as_mut_slice().as_mut_ptr() as u64;
@@ -1301,6 +2712,8 @@ impl<'a> BpfExecEnv<'a> {
             .lookup_slots
             .try_push(LookupSlot {
                 map_idx,
+                map_id,
+                cpu_id: self.cpu_id,
                 key: key_buf,
                 val: val_buf,
                 active: true,
@@ -1325,18 +2738,22 @@ impl<'a> BpfExecEnv<'a> {
         if key_ptr.is_null() || val_ptr.is_null() {
             return (-22i64) as u64;
         }
+        let map_id = map.map_id();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
-        // Deactivate any older lookup writeback for this exact (map_idx, key) so the
-        // explicit map_update_elem value is not overwritten at program exit.
+        // Deactivate any older lookup writeback for this exact `(map_id|map_idx, cpu_id, key)`.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
-            if slot.active && slot.map_idx == map_idx && slot.key.as_slice() == key_slice {
+            if slot.active
+                && slot.matches_map(map_idx, map_id)
+                && slot.cpu_id == self.cpu_id
+                && slot.key.as_slice() == key_slice
+            {
                 slot.active = false;
             }
         }
-        map.update_copy(key_slice, val_slice, flags) as u64
+        map.update_copy_cpu(key_slice, self.cpu_id, val_slice, flags) as u64
     }
 
     unsafe fn helper_map_delete(&mut self, map_idx: usize, key_ptr: *const u8) -> u64 {
@@ -1346,22 +2763,57 @@ impl<'a> BpfExecEnv<'a> {
         if key_ptr.is_null() {
             return (-22i64) as u64;
         }
+        let map_id = map.map_id();
         let ksz = map.key_size() as usize;
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
-            if slot.active && slot.map_idx == map_idx && slot.key.as_slice() == key_slice {
+            if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice
+            {
                 slot.active = false;
             }
         }
         map.delete_key(key_slice) as u64
     }
+
+    unsafe fn helper_tail_call(&mut self, ctx_ptr: *const u8, map_idx: usize, index: u64) -> u64 {
+        if ctx_ptr.is_null() || self.tail_call_cnt >= BPF_MAX_TAIL_CALLS {
+            return 0;
+        }
+        let Some(map) = self.maps.get(map_idx) else {
+            return 0;
+        };
+        if map.map_type() != BPF_MAP_TYPE_PROG_ARRAY {
+            return 0;
+        }
+        // Linux ABI truncates R3 to u32 for `bpf_tail_call(ctx, prog_array, u32 index)`.
+        let Some(target) = map.lookup_tail_call(index as u32) else {
+            return 0;
+        };
+        if self.caller_prog_type != 0
+            && target.prog_type() != 0
+            && target.prog_type() != self.caller_prog_type
+        {
+            return 0;
+        }
+        // Commit any caller in-place map mutations before unwinding to the trampoline.
+        self.flush_lookup_writebacks();
+        core::ptr::copy_nonoverlapping(
+            ctx_ptr,
+            self.pending_tail_ctx.as_mut_ptr(),
+            BPF_STATIC_CTX_SIZE,
+        );
+        self.pending_tail_target = Some(target);
+        self.tail_active = 1;
+        self.tail_ret = 0;
+        1
+    }
+
     unsafe fn helper_get_current_comm(&self, buf_ptr: *mut u8, size: u64) -> u64 {
         if buf_ptr.is_null() || size == 0 || size > BPF_STACK_SIZE as u64 {
             return (-22i64) as u64; // -EINVAL
         }
         let sz = size as usize;
         let dst = core::slice::from_raw_parts_mut(buf_ptr, sz);
-        // Zero-fill entire buffer first so no stale stack bytes can leak.
         dst.fill(0);
         let max_copy = sz.saturating_sub(1).min(self.comm.len());
         let mut copy_len = 0usize;
@@ -1371,6 +2823,70 @@ impl<'a> BpfExecEnv<'a> {
         }
         dst[copy_len] = 0;
         0
+    }
+
+    unsafe fn helper_probe_read_kernel(
+        &self,
+        dst_ptr: *mut u8,
+        size: u64,
+        unsafe_ptr: u64,
+        is_str: bool,
+    ) -> u64 {
+        if dst_ptr.is_null() || size == 0 || size > BPF_STACK_SIZE as u64 {
+            return (-22i64) as u64; // -EINVAL
+        }
+        let dst = core::slice::from_raw_parts_mut(dst_ptr, size as usize);
+        dst.fill(0);
+        let res = if let Some(reader) = self.probe_read_kernel_fn {
+            if is_str {
+                probe_read_str_via(dst, unsafe_ptr, reader)
+            } else {
+                reader(dst, unsafe_ptr).map(|()| 0i64)
+            }
+        } else if is_str {
+            probe_read_str_via(dst, unsafe_ptr, default_probe_read_kernel)
+        } else {
+            default_probe_read_kernel(dst, unsafe_ptr).map(|()| 0i64)
+        };
+        match res {
+            Ok(v) => v as u64,
+            Err(e) => {
+                dst.fill(0);
+                e as u64
+            }
+        }
+    }
+
+    unsafe fn helper_probe_read_user(
+        &self,
+        dst_ptr: *mut u8,
+        size: u64,
+        unsafe_ptr: u64,
+        is_str: bool,
+    ) -> u64 {
+        if dst_ptr.is_null() || size == 0 || size > BPF_STACK_SIZE as u64 {
+            return (-22i64) as u64; // -EINVAL
+        }
+        let dst = core::slice::from_raw_parts_mut(dst_ptr, size as usize);
+        dst.fill(0);
+        let res = if let Some(reader) = self.probe_read_user_fn {
+            if is_str {
+                probe_read_str_via(dst, unsafe_ptr, reader)
+            } else {
+                reader(dst, unsafe_ptr).map(|()| 0i64)
+            }
+        } else if is_str {
+            probe_read_str_via(dst, unsafe_ptr, default_probe_read_user)
+        } else {
+            default_probe_read_user(dst, unsafe_ptr).map(|()| 0i64)
+        };
+        match res {
+            Ok(v) => v as u64,
+            Err(e) => {
+                dst.fill(0);
+                e as u64
+            }
+        }
     }
 
     unsafe fn helper_ringbuf_output(
@@ -1392,6 +2908,240 @@ impl<'a> BpfExecEnv<'a> {
         }
         let slice = core::slice::from_raw_parts(data_ptr, size as usize);
         map.ringbuf_output(slice, flags) as u64
+    }
+
+    unsafe fn helper_ringbuf_reserve(&mut self, map_idx: usize, size: u64, flags: u64) -> u64 {
+        let Some(map) = self.maps.get(map_idx) else {
+            return 0;
+        };
+        if map.map_type() != BPF_MAP_TYPE_RINGBUF
+            || size == 0
+            || size > u64::from(BPF_MAX_RINGBUF_RESERVE)
+            || flags != 0
+        {
+            return 0;
+        }
+        // Count currently active slots so repeated reserve+submit in a loop reuses capacity.
+        let active_cnt = self
+            .ringbuf_slots
+            .as_slice()
+            .iter()
+            .filter(|s| s.active)
+            .count();
+        if active_cnt >= BPF_MAX_RINGBUF_SLOTS {
+            return 0;
+        }
+        let Ok(mut buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, size as usize)
+        else {
+            return 0;
+        };
+        let Some(rec_pos) = map.ringbuf_reserve(size as u32, flags) else {
+            return 0;
+        };
+        let ptr = buf.as_mut_slice().as_mut_ptr() as u64;
+        // Reuse an inactive slot if available so loops never grow `ringbuf_slots` unboundedly.
+        for slot in self.ringbuf_slots.as_mut_slice().iter_mut() {
+            if !slot.active {
+                slot.map_idx = map_idx;
+                slot.rec_pos = rec_pos;
+                slot.buf = buf;
+                slot.active = true;
+                return ptr;
+            }
+        }
+        if self
+            .ringbuf_slots
+            .try_push(RingbufReserveSlot {
+                map_idx,
+                rec_pos,
+                buf,
+                active: true,
+            })
+            .is_err()
+        {
+            map.ringbuf_discard(rec_pos, size as u32, 0);
+            return 0;
+        }
+        ptr
+    }
+
+    unsafe fn helper_ringbuf_submit_or_discard(
+        &mut self,
+        data_ptr: *const u8,
+        flags: u64,
+        commit: bool,
+    ) -> u64 {
+        if data_ptr.is_null() {
+            return 0;
+        }
+        let target_addr = data_ptr as usize;
+        for slot in self.ringbuf_slots.as_mut_slice().iter_mut() {
+            if slot.active && (slot.buf.as_slice().as_ptr() as usize) == target_addr {
+                slot.active = false;
+                if let Some(map) = self.maps.get(slot.map_idx) {
+                    if commit {
+                        map.ringbuf_commit(slot.rec_pos, slot.buf.as_slice(), flags);
+                    } else {
+                        map.ringbuf_discard(slot.rec_pos, slot.buf.len() as u32, flags);
+                    }
+                }
+                return 0;
+            }
+        }
+        0
+    }
+
+    unsafe fn helper_ringbuf_query(&self, map_idx: usize, flags: u64) -> u64 {
+        let Some(map) = self.maps.get(map_idx) else {
+            return 0;
+        };
+        if map.map_type() != BPF_MAP_TYPE_RINGBUF {
+            return 0;
+        }
+        map.ringbuf_query(flags)
+    }
+}
+
+impl Drop for BpfExecEnv<'_> {
+    fn drop(&mut self) {
+        self.flush_lookup_writebacks();
+    }
+}
+
+fn probe_read_str_via(dst: &mut [u8], src_addr: u64, reader: ProbeReadFn) -> Result<i64, i64> {
+    if dst.is_empty() {
+        return Err(-22);
+    }
+    let mut i = 0usize;
+    while i < dst.len() {
+        let Some(addr) = src_addr.checked_add(i as u64) else {
+            return Err(-14);
+        };
+        let mut b = [0u8; 1];
+        reader(&mut b, addr)?;
+        dst[i] = b[0];
+        if b[0] == 0 {
+            return Ok((i + 1) as i64);
+        }
+        i += 1;
+    }
+    dst[dst.len() - 1] = 0;
+    Ok(dst.len() as i64)
+}
+
+/// Lock-free, `.ex_table`-protected kernel virtual memory probe reader (`bpf_probe_read_kernel`).
+///
+/// Pre-validates canonical higher-half kernel address range and walks active CR3
+/// page tables (using `.ex_table`-protected 64-bit loads) to reject unmapped or
+/// `NO_CACHE` (MMIO) pages, then performs each byte load through `.ex_table` so
+/// concurrent kernel unmaps cleanly return `-EFAULT` instead of panicking.
+pub fn default_probe_read_kernel(dst: &mut [u8], src_addr: u64) -> Result<(), i64> {
+    #[cfg(target_os = "none")]
+    {
+        use x86_64::structures::paging::PageTableFlags;
+        use x86_64::{PhysAddr, VirtAddr};
+
+        const KERNEL_CANONICAL_BASE: u64 = 0xffff_8000_0000_0000;
+        const PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if src_addr < KERNEL_CANONICAL_BASE {
+            return Err(-14); // -EFAULT
+        }
+        let end_addr = src_addr.checked_add(dst.len() as u64).ok_or(-14i64)?;
+        if end_addr < KERNEL_CANONICAL_BASE {
+            return Err(-14);
+        }
+        let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
+        let cr3_phys = cr3_frame.start_address().as_u64();
+
+        let read_pte = |table_phys: u64, idx: usize| -> Option<(PageTableFlags, u64)> {
+            let phys = PhysAddr::try_new(table_phys).ok()?;
+            let table_va = mm::page_table::try_phys_to_virt(phys, 4096)?.as_u64();
+            let entry_va = table_va.checked_add((idx as u64) * 8)? as usize;
+            let raw = crate::usercopy::probe_read_kernel_u64_ex(entry_va)?;
+            Some((
+                PageTableFlags::from_bits_truncate(raw),
+                raw & PHYS_ADDR_MASK,
+            ))
+        };
+
+        let check_kernel_page_readable = |va: u64| -> bool {
+            let v = VirtAddr::new_truncate(va);
+            let Some((f4, p3_phys)) = read_pte(cr3_phys, usize::from(v.p4_index())) else {
+                return false;
+            };
+            if !f4.contains(PageTableFlags::PRESENT) || f4.contains(PageTableFlags::HUGE_PAGE) {
+                return false;
+            }
+            let Some((f3, p2_phys)) = read_pte(p3_phys, usize::from(v.p3_index())) else {
+                return false;
+            };
+            if !f3.contains(PageTableFlags::PRESENT) {
+                return false;
+            }
+            if f3.contains(PageTableFlags::HUGE_PAGE) {
+                return !f3.contains(PageTableFlags::NO_CACHE);
+            }
+            let Some((f2, p1_phys)) = read_pte(p2_phys, usize::from(v.p2_index())) else {
+                return false;
+            };
+            if !f2.contains(PageTableFlags::PRESENT) {
+                return false;
+            }
+            if f2.contains(PageTableFlags::HUGE_PAGE) {
+                return !f2.contains(PageTableFlags::NO_CACHE);
+            }
+            let Some((f1, _)) = read_pte(p1_phys, usize::from(v.p1_index())) else {
+                return false;
+            };
+            f1.contains(PageTableFlags::PRESENT) && !f1.contains(PageTableFlags::NO_CACHE)
+        };
+
+        let mut page = src_addr & !0xfff;
+        let last_page = (end_addr - 1) & !0xfff;
+        loop {
+            if !check_kernel_page_readable(page) {
+                return Err(-14); // -EFAULT
+            }
+            if page == last_page {
+                break;
+            }
+            page = page.checked_add(0x1000).ok_or(-14i64)?;
+        }
+        for (idx, slot) in dst.iter_mut().enumerate() {
+            let Some(byte) = crate::usercopy::probe_read_kernel_u8_ex(src_addr as usize + idx)
+            else {
+                return Err(-14); // -EFAULT on concurrent kernel unmap
+            };
+            *slot = byte;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (dst, src_addr);
+        Err(-14) // Fail closed on hosted builds unless an explicit test probe reader is installed
+    }
+}
+
+/// Strictly non-faulting user-space probe reader (`bpf_probe_read_user`).
+///
+/// Uses `copy_from_user_no_fault` (`pagefault_disable` semantics) so eBPF programs
+/// never acquire `PROCESS_TABLE`/`MmState`/`PT_LOCK` or sleep on non-present pages.
+pub fn default_probe_read_user(dst: &mut [u8], src_addr: u64) -> Result<(), i64> {
+    #[cfg(target_os = "none")]
+    {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        crate::usercopy::copy_from_user_no_fault(dst, src_addr as *const u8).map_err(|_| -14i64)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (dst, src_addr);
+        Err(-14)
     }
 }
 
@@ -1476,6 +3226,193 @@ extern "C" fn jit_helper_ringbuf_output(
         let env = &*(env as *const BpfExecEnv<'_>);
         env.helper_ringbuf_output(map_idx as usize, data_ptr as *const u8, size, flags)
     }
+}
+
+extern "C" fn jit_helper_ringbuf_reserve(
+    map_idx: u64,
+    size: u64,
+    flags: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &mut *(env as *mut BpfExecEnv<'_>);
+        env.helper_ringbuf_reserve(map_idx as usize, size, flags)
+    }
+}
+
+extern "C" fn jit_helper_ringbuf_submit(
+    data_ptr: u64,
+    flags: u64,
+    _r3: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &mut *(env as *mut BpfExecEnv<'_>);
+        env.helper_ringbuf_submit_or_discard(data_ptr as *const u8, flags, true)
+    }
+}
+
+extern "C" fn jit_helper_ringbuf_discard(
+    data_ptr: u64,
+    flags: u64,
+    _r3: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &mut *(env as *mut BpfExecEnv<'_>);
+        env.helper_ringbuf_submit_or_discard(data_ptr as *const u8, flags, false)
+    }
+}
+
+extern "C" fn jit_helper_ringbuf_query(
+    map_idx: u64,
+    flags: u64,
+    _r3: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_ringbuf_query(map_idx as usize, flags)
+    }
+}
+
+extern "C" fn jit_helper_probe_read(
+    dst_ptr: u64,
+    size: u64,
+    unsafe_ptr: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        if unsafe_ptr >= 0xffff_8000_0000_0000 {
+            env.helper_probe_read_kernel(dst_ptr as *mut u8, size, unsafe_ptr, false)
+        } else {
+            env.helper_probe_read_user(dst_ptr as *mut u8, size, unsafe_ptr, false)
+        }
+    }
+}
+
+extern "C" fn jit_helper_probe_read_kernel(
+    dst_ptr: u64,
+    size: u64,
+    unsafe_ptr: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_probe_read_kernel(dst_ptr as *mut u8, size, unsafe_ptr, false)
+    }
+}
+
+extern "C" fn jit_helper_probe_read_user(
+    dst_ptr: u64,
+    size: u64,
+    unsafe_ptr: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_probe_read_user(dst_ptr as *mut u8, size, unsafe_ptr, false)
+    }
+}
+
+extern "C" fn jit_helper_probe_read_kernel_str(
+    dst_ptr: u64,
+    size: u64,
+    unsafe_ptr: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_probe_read_kernel(dst_ptr as *mut u8, size, unsafe_ptr, true)
+    }
+}
+
+extern "C" fn jit_helper_probe_read_user_str(
+    dst_ptr: u64,
+    size: u64,
+    unsafe_ptr: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_probe_read_user(dst_ptr as *mut u8, size, unsafe_ptr, true)
+    }
+}
+
+extern "C" fn jit_helper_tail_call(
+    ctx_ptr: u64,
+    map_idx: u64,
+    index: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &mut *(env as *mut BpfExecEnv<'_>);
+        env.helper_tail_call(ctx_ptr as *const u8, map_idx as usize, index)
+    }
+}
+
+extern "C" fn jit_helper_bpf_loop(
+    nr_loops: u64,
+    callback_addr: u64,
+    callback_ctx: u64,
+    flags: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    if flags != 0 {
+        return (-22i64) as u64; // -EINVAL
+    }
+    let nr = nr_loops as u32 as u64;
+    if nr > BPF_MAX_LOOPS {
+        return (-7i64) as u64; // -E2BIG
+    }
+    if callback_addr == 0 {
+        return (-22i64) as u64;
+    }
+    type JitSubprogFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, *mut ()) -> u64;
+    let cb: JitSubprogFn = unsafe { core::mem::transmute(callback_addr as usize) };
+    let env_typed = env as *mut BpfExecEnv<'_>;
+    let mut done = 0u64;
+    while done < nr {
+        // Use raw pointer accesses so no `&mut BpfExecEnv` is held live across `cb(...)`
+        // when nested helpers re-borrow `env`.
+        let rem_ptr = unsafe { core::ptr::addr_of_mut!((*env_typed).remaining_loop_iters) };
+        let rem = unsafe { *rem_ptr };
+        if rem == 0 {
+            break;
+        }
+        unsafe { *rem_ptr = rem - 1 };
+        let rc = unsafe { cb(done, callback_ctx, 0, 0, 0, env) };
+        if unsafe { *core::ptr::addr_of!((*env_typed).tail_active) } != 0 {
+            return 0;
+        }
+        done += 1;
+        if rc != 0 {
+            break;
+        }
+    }
+    done
 }
 
 extern "C" fn jit_helper_map_lookup(
@@ -1572,18 +3509,35 @@ fn helper_fn_address(helper_id: i32) -> Option<u64> {
         BPF_FUNC_MAP_LOOKUP_ELEM => Some(jit_helper_map_lookup as *const () as usize as u64),
         BPF_FUNC_MAP_UPDATE_ELEM => Some(jit_helper_map_update as *const () as usize as u64),
         BPF_FUNC_MAP_DELETE_ELEM => Some(jit_helper_map_delete as *const () as usize as u64),
+        BPF_FUNC_PROBE_READ => Some(jit_helper_probe_read as *const () as usize as u64),
         BPF_FUNC_KTIME_GET_NS => Some(jit_helper_ktime_get_ns as *const () as usize as u64),
         BPF_FUNC_GET_PRANDOM_U32 => Some(jit_helper_get_prandom_u32 as *const () as usize as u64),
         BPF_FUNC_GET_SMP_PROCESSOR_ID => {
             Some(jit_helper_get_smp_processor_id as *const () as usize as u64)
         }
+        BPF_FUNC_TAIL_CALL => Some(jit_helper_tail_call as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_PID_TGID => Some(jit_helper_get_pid_tgid as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_UID_GID => Some(jit_helper_get_uid_gid as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_COMM => Some(jit_helper_get_current_comm as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_CGROUP_ID => {
             Some(jit_helper_get_current_cgroup_id as *const () as usize as u64)
         }
+        BPF_FUNC_PROBE_READ_USER => Some(jit_helper_probe_read_user as *const () as usize as u64),
+        BPF_FUNC_PROBE_READ_KERNEL => {
+            Some(jit_helper_probe_read_kernel as *const () as usize as u64)
+        }
+        BPF_FUNC_PROBE_READ_USER_STR => {
+            Some(jit_helper_probe_read_user_str as *const () as usize as u64)
+        }
+        BPF_FUNC_PROBE_READ_KERNEL_STR => {
+            Some(jit_helper_probe_read_kernel_str as *const () as usize as u64)
+        }
         BPF_FUNC_RINGBUF_OUTPUT => Some(jit_helper_ringbuf_output as *const () as usize as u64),
+        BPF_FUNC_RINGBUF_RESERVE => Some(jit_helper_ringbuf_reserve as *const () as usize as u64),
+        BPF_FUNC_RINGBUF_SUBMIT => Some(jit_helper_ringbuf_submit as *const () as usize as u64),
+        BPF_FUNC_RINGBUF_DISCARD => Some(jit_helper_ringbuf_discard as *const () as usize as u64),
+        BPF_FUNC_RINGBUF_QUERY => Some(jit_helper_ringbuf_query as *const () as usize as u64),
+        BPF_FUNC_LOOP => Some(jit_helper_bpf_loop as *const () as usize as u64),
         _ => None,
     }
 }
@@ -1592,23 +3546,45 @@ fn helper_fn_address(helper_id: i32) -> Option<u64> {
 // Reference eBPF Interpreter
 // ============================================================================
 
-/// Execute a verified eBPF program in the reference interpreter.
-///
-/// `ctx` must be at least `BPF_STATIC_CTX_SIZE` (64) bytes long.
-pub fn interpret_ebpf(
-    prog: &VerifiedEbpfProgram,
-    ctx: &[u8; BPF_STATIC_CTX_SIZE],
-    env: &mut BpfExecEnv<'_>,
-) -> u64 {
-    let insns = prog.insns.as_slice();
-    let mut stack = [0u8; BPF_STACK_SIZE];
-    let mut regs = [0u64; 11];
-    regs[1] = ctx.as_ptr() as usize as u64;
-    // R10 points to the top of the 512-byte stack (byte past the end).
-    regs[10] = unsafe { stack.as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64 };
+struct InterpFrame {
+    ret_pc: usize,
+    saved_callee_regs: [u64; 5], // R6..=R10
+    stack: mm::AdmittedVec<u8>,
+}
 
-    let mut pc = 0usize;
+/// Execute an eBPF subprogram/entry at `entry_pc` with initial `r1..r5` inside a
+/// heap-admitted frame stack (supporting `BPF_PSEUDO_CALL` and `bpf_loop` callbacks).
+fn interpret_ebpf_at(
+    prog: &VerifiedEbpfProgram,
+    entry_pc: usize,
+    init_args: [u64; 5],
+    env: &mut BpfExecEnv<'_>,
+    budget: &mut usize,
+    depth: usize,
+) -> u64 {
+    if depth >= BPF_MAX_CALL_FRAMES {
+        return 0;
+    }
+    let insns = prog.insns.as_slice();
+    let Ok(mut cur_stack) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, BPF_STACK_SIZE)
+    else {
+        return 0;
+    };
+    let mut call_stack: mm::AdmittedVec<InterpFrame> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut regs = [0u64; 11];
+    for idx in 0..5 {
+        regs[idx + 1] = init_args[idx];
+    }
+    regs[10] = unsafe { cur_stack.as_mut_slice().as_mut_ptr().add(BPF_STACK_SIZE) as usize as u64 };
+
+    let mut pc = entry_pc;
     while pc < insns.len() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+
         let insn = insns[pc];
         let class = insn.code & 0x07;
         let op = insn.code & 0xf0;
@@ -1751,10 +3727,85 @@ pub fn interpret_ebpf(
             }
             BPF_JMP | BPF_JMP32 => {
                 if op == BPF_EXIT {
-                    env.flush_lookup_writebacks();
+                    if let Some(frame) = call_stack.pop() {
+                        regs[6] = frame.saved_callee_regs[0];
+                        regs[7] = frame.saved_callee_regs[1];
+                        regs[8] = frame.saved_callee_regs[2];
+                        regs[9] = frame.saved_callee_regs[3];
+                        regs[10] = frame.saved_callee_regs[4];
+                        cur_stack = frame.stack;
+                        pc = frame.ret_pc;
+                        continue;
+                    }
                     return regs[0];
                 }
                 if op == BPF_CALL {
+                    if insn.src_reg == BPF_PSEUDO_CALL {
+                        if depth + call_stack.len() + 1 >= BPF_MAX_CALL_FRAMES {
+                            return 0;
+                        }
+                        let Ok(mut new_stack) =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, BPF_STACK_SIZE)
+                        else {
+                            return 0;
+                        };
+                        let new_r10 = unsafe {
+                            new_stack.as_mut_slice().as_mut_ptr().add(BPF_STACK_SIZE) as usize
+                                as u64
+                        };
+                        let saved = [regs[6], regs[7], regs[8], regs[9], regs[10]];
+                        let old_stack = core::mem::replace(&mut cur_stack, new_stack);
+                        if call_stack
+                            .try_push(InterpFrame {
+                                ret_pc: pc + 1,
+                                saved_callee_regs: saved,
+                                stack: old_stack,
+                            })
+                            .is_err()
+                        {
+                            return 0;
+                        }
+                        regs[10] = new_r10;
+                        pc = ((pc as isize) + 1 + (insn.imm as isize)) as usize;
+                        continue;
+                    }
+                    if insn.imm == BPF_FUNC_LOOP {
+                        let nr = regs[1] as u32 as u64;
+                        let cb_pc = regs[2] as usize;
+                        let cb_ctx = regs[3];
+                        let flags = regs[4];
+                        if flags != 0 {
+                            regs[0] = (-22i64) as u64;
+                        } else if nr > BPF_MAX_LOOPS {
+                            regs[0] = (-7i64) as u64;
+                        } else {
+                            let mut done = 0u64;
+                            while done < nr {
+                                if env.remaining_loop_iters == 0 {
+                                    break;
+                                }
+                                env.remaining_loop_iters -= 1;
+                                let rc = interpret_ebpf_at(
+                                    prog,
+                                    cb_pc,
+                                    [done, cb_ctx, 0, 0, 0],
+                                    env,
+                                    budget,
+                                    depth + call_stack.len() + 1,
+                                );
+                                if env.tail_active != 0 {
+                                    return env.tail_ret;
+                                }
+                                done += 1;
+                                if rc != 0 || *budget == 0 {
+                                    break;
+                                }
+                            }
+                            regs[0] = done;
+                        }
+                        pc += 1;
+                        continue;
+                    }
                     let env_ptr = env as *mut BpfExecEnv<'_> as *mut ();
                     regs[0] = match insn.imm {
                         BPF_FUNC_MAP_LOOKUP_ELEM => jit_helper_map_lookup(
@@ -1766,6 +3817,9 @@ pub fn interpret_ebpf(
                         BPF_FUNC_MAP_DELETE_ELEM => jit_helper_map_delete(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
+                        BPF_FUNC_PROBE_READ => jit_helper_probe_read(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
                         BPF_FUNC_KTIME_GET_NS => jit_helper_ktime_get_ns(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
@@ -1775,6 +3829,15 @@ pub fn interpret_ebpf(
                         BPF_FUNC_GET_SMP_PROCESSOR_ID => jit_helper_get_smp_processor_id(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
+                        BPF_FUNC_TAIL_CALL => {
+                            let _ = jit_helper_tail_call(
+                                regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                            );
+                            if env.tail_active != 0 {
+                                return env.tail_ret;
+                            }
+                            0
+                        }
                         BPF_FUNC_GET_CURRENT_PID_TGID => jit_helper_get_pid_tgid(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
@@ -1787,7 +3850,31 @@ pub fn interpret_ebpf(
                         BPF_FUNC_GET_CURRENT_CGROUP_ID => jit_helper_get_current_cgroup_id(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
+                        BPF_FUNC_PROBE_READ_USER => jit_helper_probe_read_user(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_PROBE_READ_KERNEL => jit_helper_probe_read_kernel(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_PROBE_READ_USER_STR => jit_helper_probe_read_user_str(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_PROBE_READ_KERNEL_STR => jit_helper_probe_read_kernel_str(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
                         BPF_FUNC_RINGBUF_OUTPUT => jit_helper_ringbuf_output(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_RINGBUF_RESERVE => jit_helper_ringbuf_reserve(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_RINGBUF_SUBMIT => jit_helper_ringbuf_submit(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_RINGBUF_DISCARD => jit_helper_ringbuf_discard(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_RINGBUF_QUERY => jit_helper_ringbuf_query(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
                         _ => 0,
@@ -1796,7 +3883,7 @@ pub fn interpret_ebpf(
                     continue;
                 }
                 if op == BPF_JA {
-                    pc = pc + 1 + (insn.off as usize);
+                    pc = ((pc as isize) + 1 + (insn.off as isize)) as usize;
                     continue;
                 }
                 let taken = if class == BPF_JMP {
@@ -1843,7 +3930,7 @@ pub fn interpret_ebpf(
                     }
                 };
                 if taken {
-                    pc = pc + 1 + (insn.off as usize);
+                    pc = ((pc as isize) + 1 + (insn.off as isize)) as usize;
                 } else {
                     pc += 1;
                 }
@@ -1851,8 +3938,48 @@ pub fn interpret_ebpf(
             _ => break,
         }
     }
-    env.flush_lookup_writebacks();
     regs[0]
+}
+
+/// Execute a single non-recursive hop of a verified eBPF program in the reference interpreter.
+pub fn interpret_ebpf_single_hop(
+    prog: &VerifiedEbpfProgram,
+    ctx: &[u8; BPF_STATIC_CTX_SIZE],
+    env: &mut BpfExecEnv<'_>,
+) -> BpfHopOutcome {
+    let mut budget = BPF_MAX_RUNTIME_INSNS;
+    let ret = interpret_ebpf_at(
+        prog,
+        0,
+        [ctx.as_ptr() as usize as u64, 0, 0, 0, 0],
+        env,
+        &mut budget,
+        0,
+    );
+    env.flush_lookup_writebacks();
+    env.into_hop_outcome(ret)
+}
+
+/// Execute a verified eBPF program in the reference interpreter (including an
+/// `O(1)`-stack trampoline loop for any chained `bpf_tail_call` transfers).
+///
+/// `ctx` must be at least `BPF_STATIC_CTX_SIZE` (64) bytes long.
+pub fn interpret_ebpf(
+    prog: &VerifiedEbpfProgram,
+    ctx: &[u8; BPF_STATIC_CTX_SIZE],
+    env: &mut BpfExecEnv<'_>,
+) -> u64 {
+    let mut budget = BPF_MAX_RUNTIME_INSNS;
+    let ret = interpret_ebpf_at(
+        prog,
+        0,
+        [ctx.as_ptr() as usize as u64, 0, 0, 0, 0],
+        env,
+        &mut budget,
+        0,
+    );
+    env.flush_lookup_writebacks();
+    env.finish_hop_with_trampoline(ret)
 }
 
 // ============================================================================
@@ -2105,6 +4232,23 @@ impl X86Emitter {
         Ok(patch_off)
     }
 
+    fn call_rel32_placeholder(&mut self) -> Result<usize, SyscallError> {
+        self.emit(0xe8)?;
+        let patch_off = self.len();
+        self.emit_u32(0)?;
+        Ok(patch_off)
+    }
+
+    /// Emit `lea dst64, [rip + disp32]` with a rel32 placeholder for `BPF_PSEUDO_FUNC`.
+    fn lea_rip_rel32_placeholder(&mut self, dst: u8) -> Result<usize, SyscallError> {
+        self.emit_rex(true, dst, 0, false)?;
+        self.emit(0x8d)?;
+        self.emit(0x05 | ((dst & 7) << 3))?;
+        let patch_off = self.len();
+        self.emit_u32(0)?;
+        Ok(patch_off)
+    }
+
     fn jcc_rel32_placeholder(&mut self, cc: u8) -> Result<usize, SyscallError> {
         self.emit(0x0f)?;
         self.emit(0x80 | (cc & 0x0f))?;
@@ -2228,12 +4372,21 @@ impl X86Emitter {
     }
 }
 
-/// Compile a verified eBPF program into raw System V AMD64 x86_64 machine code.
+/// Compile a verified eBPF program (including bounded loops, `BPF_PSEUDO_CALL`
+/// subprograms, `BPF_PSEUDO_FUNC` / `bpf_loop` callbacks, and `bpf_tail_call`)
+/// into raw System V AMD64 x86_64 machine code.
 ///
-/// Generated function signature:
+/// Generated main function signature:
 /// `extern "C" fn(ctx_ptr: *const u8, env_ptr: *mut ()) -> u64`
+/// Generated helper subprogram signature (`subprog_idx > 0`):
+/// `extern "C" fn(r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, env_ptr: *mut ()) -> u64`
 pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<u8>, SyscallError> {
     let insns = prog.insns.as_slice();
+    let subprog_starts = prog.subprog_starts.as_slice();
+    if subprog_starts.is_empty() || subprog_starts[0] != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+
     let mut e = X86Emitter::new();
     let mut insn_offsets: mm::AdmittedVec<Option<usize>> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
@@ -2245,321 +4398,415 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
             .try_push(None)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
+    let mut subprog_entry_offsets: mm::AdmittedVec<usize> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    subprog_entry_offsets
+        .try_reserve(subprog_starts.len())
+        .map_err(|_| SyscallError::ENOMEM)?;
     let mut fixups: mm::AdmittedVec<(usize, usize)> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut subprog_fixups: mm::AdmittedVec<(usize, usize)> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     let mut exit_fixups: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
 
-    // ---- Function Prologue ----
-    // Entry: rdi = ctx_ptr, rsi = env_ptr; rsp % 16 == 8.
-    e.push(HW_RBP)?; // rsp % 16 == 0
-    e.mov_rr(true, HW_RBP, HW_RSP)?; // rbp = top of 512-byte BPF stack (BPF R10)
-                                     // sub rsp, 512  (BPF stack lives at [rbp - 512 .. rbp])
-    e.alu_ri32(true, 5, HW_RSP, BPF_STACK_SIZE as i32)?;
-    // Save callee-saved registers BELOW the 512-byte BPF stack.
-    e.push(HW_RBX)?;
-    e.push(HW_R12)?;
-    e.push(HW_R13)?;
-    e.push(HW_R14)?;
-    e.push(HW_R15)?;
-    // Align rsp to 0 mod 16 before any `call` into Rust helpers.
-    e.alu_ri32(true, 5, HW_RSP, 8)?;
+    // Emit each subprogram `[sub_start .. sub_end)` with its own prologue so
+    // `BPF_PSEUDO_CALL` and `BPF_PSEUDO_FUNC` target the prologue while loops inside
+    // the subprogram target `insn_offsets[pc]` (strictly after the prologue).
+    for (sub_idx, &sub_start) in subprog_starts.iter().enumerate() {
+        let sub_end = subprog_starts
+            .get(sub_idx + 1)
+            .copied()
+            .unwrap_or(insns.len());
+        subprog_entry_offsets
+            .try_push(e.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
 
-    // Preserve ctx_ptr (rdi -> r10) and env_ptr (rsi -> r12).
-    e.mov_rr(true, HW_R10, HW_RDI)?;
-    e.mov_rr(true, HW_R12, HW_RSI)?;
+        // ---- Subprogram Prologue ----
+        // Entry: rsp % 16 == 8.
+        e.push(HW_RBP)?; // rsp % 16 == 0
+        e.mov_rr(true, HW_RBP, HW_RSP)?; // rbp = top of 512-byte BPF stack (BPF R10)
+        e.alu_ri32(true, 5, HW_RSP, BPF_STACK_SIZE as i32)?; // sub rsp, 512
+        e.push(HW_RBX)?;
+        e.push(HW_R12)?;
+        e.push(HW_R13)?;
+        e.push(HW_R14)?;
+        e.push(HW_R15)?;
+        e.alu_ri32(true, 5, HW_RSP, 8)?; // rsp % 16 == 0
 
-    // Zero the 512-byte BPF stack: `lea rdi, [rbp - 512]; xor eax, eax; mov ecx, 64; rep stosq`.
-    e.emit_rex(true, HW_RDI, HW_RBP, false)?;
-    e.emit(0x8d)?;
-    e.emit_modrm_mem32(HW_RDI, HW_RBP, -(BPF_STACK_SIZE as i32))?;
-    e.xor_zero(HW_RAX)?;
-    e.mov_ri32(false, HW_RCX, (BPF_STACK_SIZE / 8) as i32)?;
-    // cld; rep stosq
-    e.emit_slice(&[0xfc, 0xf3, 0x48, 0xab])?;
-
-    // Initialize BPF R1 = ctx_ptr (from r10), zero R0/R2..R9.
-    e.mov_rr(true, HW_RDI, HW_R10)?;
-    e.xor_zero(HW_RAX)?;
-    e.xor_zero(HW_RSI)?;
-    e.xor_zero(HW_RDX)?;
-    e.xor_zero(HW_RCX)?;
-    e.xor_zero(HW_R8)?;
-    e.xor_zero(HW_RBX)?;
-    e.xor_zero(HW_R13)?;
-    e.xor_zero(HW_R14)?;
-    e.xor_zero(HW_R15)?;
-
-    // ---- Instruction Translation ----
-    let mut i = 0usize;
-    while i < insns.len() {
-        insn_offsets.as_mut_slice()[i] = Some(e.len());
-        let insn = insns[i];
-        let class = insn.code & 0x07;
-        let op = insn.code & 0xf0;
-        let src_mode = insn.code & 0x08;
-        let dst = bpf_to_hw(insn.dst_reg);
-        let src = bpf_to_hw(insn.src_reg);
-
-        match class {
-            BPF_LD => {
-                if insn.code != (BPF_LD | BPF_DW | BPF_IMM) || i + 1 >= insns.len() {
-                    return Err(SyscallError::EINVAL);
-                }
-                let lo = insn.imm as u32 as u64;
-                let hi = insns[i + 1].imm as u32 as u64;
-                e.mov_ri64(dst, lo | (hi << 32))?;
-                i += 2;
-                continue;
-            }
-            BPF_LDX => {
-                e.emit_load(insn.code & 0x18, dst, src, insn.off)?;
-            }
-            BPF_ST => {
-                e.emit_store_imm(insn.code & 0x18, dst, insn.off, insn.imm)?;
-            }
-            BPF_STX => {
-                e.emit_store_reg(insn.code & 0x18, dst, insn.off, src)?;
-            }
-            BPF_ALU | BPF_ALU64 => {
-                let is_64 = class == BPF_ALU64;
-                match op {
-                    BPF_MOV => {
-                        if src_mode == BPF_X {
-                            e.mov_rr(is_64, dst, src)?;
-                        } else {
-                            e.mov_ri32(is_64, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_ADD => {
-                        if src_mode == BPF_X {
-                            e.alu_rr(is_64, 0x01, dst, src)?;
-                        } else {
-                            e.alu_ri32(is_64, 0, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_SUB => {
-                        if src_mode == BPF_X {
-                            e.alu_rr(is_64, 0x29, dst, src)?;
-                        } else {
-                            e.alu_ri32(is_64, 5, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_OR => {
-                        if src_mode == BPF_X {
-                            e.alu_rr(is_64, 0x09, dst, src)?;
-                        } else {
-                            e.alu_ri32(is_64, 1, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_AND => {
-                        if src_mode == BPF_X {
-                            e.alu_rr(is_64, 0x21, dst, src)?;
-                        } else {
-                            e.alu_ri32(is_64, 4, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_XOR => {
-                        if src_mode == BPF_X {
-                            e.alu_rr(is_64, 0x31, dst, src)?;
-                        } else {
-                            e.alu_ri32(is_64, 6, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_MUL => {
-                        if src_mode == BPF_X {
-                            e.imul_rr(is_64, dst, src)?;
-                        } else {
-                            e.imul_rri32(is_64, dst, dst, insn.imm)?;
-                        }
-                    }
-                    BPF_NEG => {
-                        e.neg_r(is_64, dst)?;
-                    }
-                    BPF_LSH | BPF_RSH | BPF_ARSH => {
-                        let subop = match op {
-                            BPF_LSH => 4,
-                            BPF_RSH => 5,
-                            BPF_ARSH => 7,
-                            _ => unreachable!(),
-                        };
-                        if src_mode == BPF_K {
-                            e.shift_ri8(is_64, subop, dst, insn.imm as u8)?;
-                        } else {
-                            // Safely shift using scratch r11 & saved rcx (r10) so dst/src == rcx works.
-                            e.mov_rr(is_64, HW_R11, dst)?;
-                            e.mov_rr(true, HW_R10, HW_RCX)?;
-                            e.mov_rr(true, HW_RCX, src)?;
-                            e.shift_cl(is_64, subop, HW_R11)?;
-                            e.mov_rr(true, HW_RCX, HW_R10)?;
-                            e.mov_rr(is_64, dst, HW_R11)?;
-                        }
-                    }
-                    BPF_DIV | BPF_MOD => {
-                        // Load divisor into r11; guard divisor == 0 -> dst = 0.
-                        if src_mode == BPF_X {
-                            e.mov_rr(is_64, HW_R11, src)?;
-                        } else {
-                            e.mov_ri32(is_64, HW_R11, insn.imm)?;
-                        }
-                        e.test_rr(is_64, HW_R11, HW_R11)?;
-                        let jnz_ok = e.jcc_rel32_placeholder(0x5)?; // jnz non_zero
-                                                                    // Divisor == 0: dst = 0; jmp done
-                        e.xor_zero(dst)?;
-                        let jmp_done = e.jmp_rel32_placeholder()?;
-                        // non_zero:
-                        let non_zero_off = e.len();
-                        e.patch_i32(jnz_ok, (non_zero_off as i64 - (jnz_ok as i64 + 4)) as i32);
-                        // Save rax -> r10, rdx -> r9, load dividend dst -> rax, xor edx, edx, div r11
-                        e.mov_rr(true, HW_R10, HW_RAX)?;
-                        e.mov_rr(true, HW_R9, HW_RDX)?;
-                        e.mov_rr(is_64, HW_RAX, dst)?;
-                        e.xor_zero(HW_RDX)?;
-                        e.div_r(is_64, HW_R11)?;
-                        if op == BPF_DIV {
-                            e.mov_rr(is_64, HW_R11, HW_RAX)?;
-                        } else {
-                            e.mov_rr(is_64, HW_R11, HW_RDX)?;
-                        }
-                        e.mov_rr(true, HW_RAX, HW_R10)?;
-                        e.mov_rr(true, HW_RDX, HW_R9)?;
-                        e.mov_rr(is_64, dst, HW_R11)?;
-                        let done_off = e.len();
-                        e.patch_i32(jmp_done, (done_off as i64 - (jmp_done as i64 + 4)) as i32);
-                    }
-                    BPF_END => {
-                        if src_mode == BPF_TO_BE {
-                            match insn.imm {
-                                16 => {
-                                    // rol dst16, 8; movzx dst32, dst16
-                                    e.emit(0x66)?;
-                                    e.emit_rex(false, 0, dst, false)?;
-                                    e.emit(0xc1)?;
-                                    e.emit_modrm_reg(0, dst)?;
-                                    e.emit(8)?;
-                                    e.emit_rex(false, dst, dst, false)?;
-                                    e.emit_slice(&[0x0f, 0xb7])?;
-                                    e.emit_modrm_reg(dst, dst)?;
-                                }
-                                32 => {
-                                    // bswap dst32
-                                    e.emit_rex(false, 0, dst, false)?;
-                                    e.emit(0x0f)?;
-                                    e.emit(0xc8 | (dst & 7))?;
-                                }
-                                64 => {
-                                    // bswap dst64
-                                    e.emit_rex(true, 0, dst, false)?;
-                                    e.emit(0x0f)?;
-                                    e.emit(0xc8 | (dst & 7))?;
-                                }
-                                _ => return Err(SyscallError::EINVAL),
-                            }
-                        } else {
-                            match insn.imm {
-                                16 => {
-                                    e.emit_rex(false, dst, dst, false)?;
-                                    e.emit_slice(&[0x0f, 0xb7])?;
-                                    e.emit_modrm_reg(dst, dst)?;
-                                }
-                                32 => {
-                                    e.mov_rr(false, dst, dst)?;
-                                }
-                                64 => {}
-                                _ => return Err(SyscallError::EINVAL),
-                            }
-                        }
-                    }
-                    _ => return Err(SyscallError::EINVAL),
-                }
-            }
-            BPF_JMP | BPF_JMP32 => {
-                let is_64 = class == BPF_JMP;
-                match op {
-                    BPF_EXIT => {
-                        let patch = e.jmp_rel32_placeholder()?;
-                        exit_fixups
-                            .try_push(patch)
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                    BPF_CALL => {
-                        let fn_addr = helper_fn_address(insn.imm).ok_or(SyscallError::EACCES)?;
-                        // BPF R1..R5 are already in System V args rdi, rsi, rdx, rcx, r8!
-                        // Pass `env_ptr` (r12) as System V arg 6 (r9) and call helper via rax.
-                        e.mov_rr(true, HW_R9, HW_R12)?;
-                        e.mov_ri64(HW_RAX, fn_addr)?;
-                        // call rax: ff d0
-                        e.emit_slice(&[0xff, 0xd0])?;
-                    }
-                    BPF_JA => {
-                        let off = usize::try_from(insn.off).map_err(|_| SyscallError::EINVAL)?;
-                        let target = i
-                            .checked_add(1)
-                            .and_then(|next| next.checked_add(off))
-                            .filter(|&t| t < insns.len())
-                            .ok_or(SyscallError::EINVAL)?;
-                        let patch = e.jmp_rel32_placeholder()?;
-                        fixups
-                            .try_push((patch, target))
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                    BPF_JSET => {
-                        if src_mode == BPF_X {
-                            e.test_rr(is_64, dst, src)?;
-                        } else {
-                            e.test_ri32(is_64, dst, insn.imm)?;
-                        }
-                        let off = usize::try_from(insn.off).map_err(|_| SyscallError::EINVAL)?;
-                        let target = i
-                            .checked_add(1)
-                            .and_then(|next| next.checked_add(off))
-                            .filter(|&t| t < insns.len())
-                            .ok_or(SyscallError::EINVAL)?;
-                        let patch = e.jcc_rel32_placeholder(0x5)?; // jnz
-                        fixups
-                            .try_push((patch, target))
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                    BPF_JEQ | BPF_JNE | BPF_JGT | BPF_JGE | BPF_JLT | BPF_JLE | BPF_JSGT
-                    | BPF_JSGE | BPF_JSLT | BPF_JSLE => {
-                        if src_mode == BPF_X {
-                            e.cmp_rr(is_64, dst, src)?;
-                        } else {
-                            e.cmp_ri32(is_64, dst, insn.imm)?;
-                        }
-                        let cc = match op {
-                            BPF_JEQ => 0x4,  // je
-                            BPF_JNE => 0x5,  // jne
-                            BPF_JGT => 0x7,  // ja
-                            BPF_JGE => 0x3,  // jae
-                            BPF_JLT => 0x2,  // jb
-                            BPF_JLE => 0x6,  // jbe
-                            BPF_JSGT => 0xf, // jg
-                            BPF_JSGE => 0xd, // jge
-                            BPF_JSLT => 0xc, // jl
-                            BPF_JSLE => 0xe, // jle
-                            _ => unreachable!(),
-                        };
-                        let off = usize::try_from(insn.off).map_err(|_| SyscallError::EINVAL)?;
-                        let target = i
-                            .checked_add(1)
-                            .and_then(|next| next.checked_add(off))
-                            .filter(|&t| t < insns.len())
-                            .ok_or(SyscallError::EINVAL)?;
-                        let patch = e.jcc_rel32_placeholder(cc)?;
-                        fixups
-                            .try_push((patch, target))
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                    _ => return Err(SyscallError::EINVAL),
-                }
-            }
-            _ => return Err(SyscallError::EINVAL),
+        if sub_idx == 0 {
+            // Main entry: rdi = ctx_ptr, rsi = env_ptr.
+            e.mov_rr(true, HW_R10, HW_RDI)?;
+            e.mov_rr(true, HW_R12, HW_RSI)?;
+            // Zero 512-byte stack: lea rdi, [rbp - 512]; xor eax, eax; mov ecx, 64; cld; rep stosq
+            e.emit_rex(true, HW_RDI, HW_RBP, false)?;
+            e.emit(0x8d)?;
+            e.emit_modrm_mem32(HW_RDI, HW_RBP, -(BPF_STACK_SIZE as i32))?;
+            e.xor_zero(HW_RAX)?;
+            e.mov_ri32(false, HW_RCX, (BPF_STACK_SIZE / 8) as i32)?;
+            e.emit_slice(&[0xfc, 0xf3, 0x48, 0xab])?;
+            // Initialize BPF R1 = ctx_ptr, zero R0/R2..R9.
+            e.mov_rr(true, HW_RDI, HW_R10)?;
+            e.xor_zero(HW_RAX)?;
+            e.xor_zero(HW_RSI)?;
+            e.xor_zero(HW_RDX)?;
+            e.xor_zero(HW_RCX)?;
+            e.xor_zero(HW_R8)?;
+            e.xor_zero(HW_RBX)?;
+            e.xor_zero(HW_R13)?;
+            e.xor_zero(HW_R14)?;
+            e.xor_zero(HW_R15)?;
+        } else {
+            // Helper subprogram entry: rdi=R1, rsi=R2, rdx=R3, rcx=R4, r8=R5, r9=env_ptr.
+            e.mov_rr(true, HW_R12, HW_R9)?;
+            // Preserve R1..R5 around stack zeroing (which clobbers rdi, rcx, rax).
+            e.push(HW_RDI)?;
+            e.push(HW_RSI)?;
+            e.push(HW_RDX)?;
+            e.push(HW_RCX)?;
+            e.push(HW_R8)?;
+            e.alu_ri32(true, 5, HW_RSP, 8)?;
+            e.emit_rex(true, HW_RDI, HW_RBP, false)?;
+            e.emit(0x8d)?;
+            e.emit_modrm_mem32(HW_RDI, HW_RBP, -(BPF_STACK_SIZE as i32))?;
+            e.xor_zero(HW_RAX)?;
+            e.mov_ri32(false, HW_RCX, (BPF_STACK_SIZE / 8) as i32)?;
+            e.emit_slice(&[0xfc, 0xf3, 0x48, 0xab])?;
+            e.alu_ri32(true, 0, HW_RSP, 8)?;
+            e.pop(HW_R8)?;
+            e.pop(HW_RCX)?;
+            e.pop(HW_RDX)?;
+            e.pop(HW_RSI)?;
+            e.pop(HW_RDI)?;
+            // Zero callee-saved BPF R6..R9 (rax is already 0).
+            e.xor_zero(HW_RBX)?;
+            e.xor_zero(HW_R13)?;
+            e.xor_zero(HW_R14)?;
+            e.xor_zero(HW_R15)?;
         }
 
-        i += 1;
+        // ---- Instruction Translation for `[sub_start .. sub_end)` ----
+        let mut i = sub_start;
+        while i < sub_end {
+            insn_offsets.as_mut_slice()[i] = Some(e.len());
+            let insn = insns[i];
+            let class = insn.code & 0x07;
+            let op = insn.code & 0xf0;
+            let src_mode = insn.code & 0x08;
+            let dst = bpf_to_hw(insn.dst_reg);
+            let src = bpf_to_hw(insn.src_reg);
+
+            match class {
+                BPF_LD => {
+                    if insn.code != (BPF_LD | BPF_DW | BPF_IMM) || i + 1 >= sub_end {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    if insn.src_reg == BPF_PSEUDO_FUNC {
+                        let target_pc = insn.imm as usize;
+                        let target_sub = subprog_starts
+                            .binary_search(&target_pc)
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        let patch = e.lea_rip_rel32_placeholder(dst)?;
+                        subprog_fixups
+                            .try_push((patch, target_sub))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    } else {
+                        let lo = insn.imm as u32 as u64;
+                        let hi = insns[i + 1].imm as u32 as u64;
+                        e.mov_ri64(dst, lo | (hi << 32))?;
+                    }
+                    i += 2;
+                    continue;
+                }
+                BPF_LDX => {
+                    e.emit_load(insn.code & 0x18, dst, src, insn.off)?;
+                }
+                BPF_ST => {
+                    e.emit_store_imm(insn.code & 0x18, dst, insn.off, insn.imm)?;
+                }
+                BPF_STX => {
+                    e.emit_store_reg(insn.code & 0x18, dst, insn.off, src)?;
+                }
+                BPF_ALU | BPF_ALU64 => {
+                    let is_64 = class == BPF_ALU64;
+                    match op {
+                        BPF_MOV => {
+                            if src_mode == BPF_X {
+                                e.mov_rr(is_64, dst, src)?;
+                            } else {
+                                e.mov_ri32(is_64, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_ADD => {
+                            if src_mode == BPF_X {
+                                e.alu_rr(is_64, 0x01, dst, src)?;
+                            } else {
+                                e.alu_ri32(is_64, 0, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_SUB => {
+                            if src_mode == BPF_X {
+                                e.alu_rr(is_64, 0x29, dst, src)?;
+                            } else {
+                                e.alu_ri32(is_64, 5, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_OR => {
+                            if src_mode == BPF_X {
+                                e.alu_rr(is_64, 0x09, dst, src)?;
+                            } else {
+                                e.alu_ri32(is_64, 1, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_AND => {
+                            if src_mode == BPF_X {
+                                e.alu_rr(is_64, 0x21, dst, src)?;
+                            } else {
+                                e.alu_ri32(is_64, 4, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_XOR => {
+                            if src_mode == BPF_X {
+                                e.alu_rr(is_64, 0x31, dst, src)?;
+                            } else {
+                                e.alu_ri32(is_64, 6, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_MUL => {
+                            if src_mode == BPF_X {
+                                e.imul_rr(is_64, dst, src)?;
+                            } else {
+                                e.imul_rri32(is_64, dst, dst, insn.imm)?;
+                            }
+                        }
+                        BPF_NEG => {
+                            e.neg_r(is_64, dst)?;
+                        }
+                        BPF_LSH | BPF_RSH | BPF_ARSH => {
+                            let subop = match op {
+                                BPF_LSH => 4,
+                                BPF_RSH => 5,
+                                BPF_ARSH => 7,
+                                _ => unreachable!(),
+                            };
+                            if src_mode == BPF_K {
+                                e.shift_ri8(is_64, subop, dst, insn.imm as u8)?;
+                            } else {
+                                e.mov_rr(is_64, HW_R11, dst)?;
+                                e.mov_rr(true, HW_R10, HW_RCX)?;
+                                e.mov_rr(true, HW_RCX, src)?;
+                                e.shift_cl(is_64, subop, HW_R11)?;
+                                e.mov_rr(true, HW_RCX, HW_R10)?;
+                                e.mov_rr(is_64, dst, HW_R11)?;
+                            }
+                        }
+                        BPF_DIV | BPF_MOD => {
+                            if src_mode == BPF_X {
+                                e.mov_rr(is_64, HW_R11, src)?;
+                            } else {
+                                e.mov_ri32(is_64, HW_R11, insn.imm)?;
+                            }
+                            e.test_rr(is_64, HW_R11, HW_R11)?;
+                            let jnz_ok = e.jcc_rel32_placeholder(0x5)?;
+                            e.xor_zero(dst)?;
+                            let jmp_done = e.jmp_rel32_placeholder()?;
+                            let non_zero_off = e.len();
+                            e.patch_i32(jnz_ok, (non_zero_off as i64 - (jnz_ok as i64 + 4)) as i32);
+                            e.mov_rr(true, HW_R10, HW_RAX)?;
+                            e.mov_rr(true, HW_R9, HW_RDX)?;
+                            e.mov_rr(is_64, HW_RAX, dst)?;
+                            e.xor_zero(HW_RDX)?;
+                            e.div_r(is_64, HW_R11)?;
+                            if op == BPF_DIV {
+                                e.mov_rr(is_64, HW_R11, HW_RAX)?;
+                            } else {
+                                e.mov_rr(is_64, HW_R11, HW_RDX)?;
+                            }
+                            e.mov_rr(true, HW_RAX, HW_R10)?;
+                            e.mov_rr(true, HW_RDX, HW_R9)?;
+                            e.mov_rr(is_64, dst, HW_R11)?;
+                            let done_off = e.len();
+                            e.patch_i32(jmp_done, (done_off as i64 - (jmp_done as i64 + 4)) as i32);
+                        }
+                        BPF_END => {
+                            if src_mode == BPF_TO_BE {
+                                match insn.imm {
+                                    16 => {
+                                        e.emit(0x66)?;
+                                        e.emit_rex(false, 0, dst, false)?;
+                                        e.emit(0xc1)?;
+                                        e.emit_modrm_reg(0, dst)?;
+                                        e.emit(8)?;
+                                        e.emit_rex(false, dst, dst, false)?;
+                                        e.emit_slice(&[0x0f, 0xb7])?;
+                                        e.emit_modrm_reg(dst, dst)?;
+                                    }
+                                    32 => {
+                                        e.emit_rex(false, 0, dst, false)?;
+                                        e.emit(0x0f)?;
+                                        e.emit(0xc8 | (dst & 7))?;
+                                    }
+                                    64 => {
+                                        e.emit_rex(true, 0, dst, false)?;
+                                        e.emit(0x0f)?;
+                                        e.emit(0xc8 | (dst & 7))?;
+                                    }
+                                    _ => return Err(SyscallError::EINVAL),
+                                }
+                            } else {
+                                match insn.imm {
+                                    16 => {
+                                        e.emit_rex(false, dst, dst, false)?;
+                                        e.emit_slice(&[0x0f, 0xb7])?;
+                                        e.emit_modrm_reg(dst, dst)?;
+                                    }
+                                    32 => {
+                                        e.mov_rr(false, dst, dst)?;
+                                    }
+                                    64 => {}
+                                    _ => return Err(SyscallError::EINVAL),
+                                }
+                            }
+                        }
+                        _ => return Err(SyscallError::EINVAL),
+                    }
+                }
+                BPF_JMP | BPF_JMP32 => {
+                    let is_64 = class == BPF_JMP;
+                    match op {
+                        BPF_EXIT => {
+                            let patch = e.jmp_rel32_placeholder()?;
+                            exit_fixups
+                                .try_push(patch)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                        BPF_CALL => {
+                            if insn.src_reg == BPF_PSEUDO_CALL {
+                                let target_pc = (i as isize)
+                                    .checked_add(1)
+                                    .and_then(|v| v.checked_add(insn.imm as isize))
+                                    .filter(|&t| t > 0 && (t as usize) < insns.len())
+                                    .ok_or(SyscallError::EINVAL)?
+                                    as usize;
+                                let target_sub = subprog_starts
+                                    .binary_search(&target_pc)
+                                    .map_err(|_| SyscallError::EINVAL)?;
+                                e.mov_rr(true, HW_R9, HW_R12)?;
+                                let patch = e.call_rel32_placeholder()?;
+                                subprog_fixups
+                                    .try_push((patch, target_sub))
+                                    .map_err(|_| SyscallError::ENOMEM)?;
+                                if prog.has_tail_call {
+                                    e.emit_load(BPF_DW, HW_R11, HW_R12, 0)?;
+                                    e.test_rr(true, HW_R11, HW_R11)?;
+                                    let jz_skip = e.jcc_rel32_placeholder(0x4)?;
+                                    e.emit_load(BPF_DW, HW_RAX, HW_R12, 8)?;
+                                    let jmp_exit = e.jmp_rel32_placeholder()?;
+                                    exit_fixups
+                                        .try_push(jmp_exit)
+                                        .map_err(|_| SyscallError::ENOMEM)?;
+                                    let skip_off = e.len();
+                                    e.patch_i32(
+                                        jz_skip,
+                                        (skip_off as i64 - (jz_skip as i64 + 4)) as i32,
+                                    );
+                                }
+                            } else {
+                                let fn_addr =
+                                    helper_fn_address(insn.imm).ok_or(SyscallError::EACCES)?;
+                                e.mov_rr(true, HW_R9, HW_R12)?;
+                                e.mov_ri64(HW_RAX, fn_addr)?;
+                                e.emit_slice(&[0xff, 0xd0])?;
+                                if insn.imm == BPF_FUNC_TAIL_CALL
+                                    || (insn.imm == BPF_FUNC_LOOP && prog.has_tail_call)
+                                {
+                                    // If tail call succeeded (`env.tail_active != 0`), unwind immediately.
+                                    e.emit_load(BPF_DW, HW_R11, HW_R12, 0)?;
+                                    e.test_rr(true, HW_R11, HW_R11)?;
+                                    let jz_skip = e.jcc_rel32_placeholder(0x4)?;
+                                    e.emit_load(BPF_DW, HW_RAX, HW_R12, 8)?;
+                                    let jmp_exit = e.jmp_rel32_placeholder()?;
+                                    exit_fixups
+                                        .try_push(jmp_exit)
+                                        .map_err(|_| SyscallError::ENOMEM)?;
+                                    let skip_off = e.len();
+                                    e.patch_i32(
+                                        jz_skip,
+                                        (skip_off as i64 - (jz_skip as i64 + 4)) as i32,
+                                    );
+                                }
+                            }
+                        }
+                        BPF_JA => {
+                            let target = (i as isize)
+                                .checked_add(1)
+                                .and_then(|next| next.checked_add(insn.off as isize))
+                                .filter(|&t| t >= sub_start as isize && (t as usize) < sub_end)
+                                .ok_or(SyscallError::EINVAL)?
+                                as usize;
+                            let patch = e.jmp_rel32_placeholder()?;
+                            fixups
+                                .try_push((patch, target))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                        BPF_JSET => {
+                            if src_mode == BPF_X {
+                                e.test_rr(is_64, dst, src)?;
+                            } else {
+                                e.test_ri32(is_64, dst, insn.imm)?;
+                            }
+                            let target = (i as isize)
+                                .checked_add(1)
+                                .and_then(|next| next.checked_add(insn.off as isize))
+                                .filter(|&t| t >= sub_start as isize && (t as usize) < sub_end)
+                                .ok_or(SyscallError::EINVAL)?
+                                as usize;
+                            let patch = e.jcc_rel32_placeholder(0x5)?; // jnz
+                            fixups
+                                .try_push((patch, target))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                        BPF_JEQ | BPF_JNE | BPF_JGT | BPF_JGE | BPF_JLT | BPF_JLE | BPF_JSGT
+                        | BPF_JSGE | BPF_JSLT | BPF_JSLE => {
+                            if src_mode == BPF_X {
+                                e.cmp_rr(is_64, dst, src)?;
+                            } else {
+                                e.cmp_ri32(is_64, dst, insn.imm)?;
+                            }
+                            let cc = match op {
+                                BPF_JEQ => 0x4,  // je
+                                BPF_JNE => 0x5,  // jne
+                                BPF_JGT => 0x7,  // ja
+                                BPF_JGE => 0x3,  // jae
+                                BPF_JLT => 0x2,  // jb
+                                BPF_JLE => 0x6,  // jbe
+                                BPF_JSGT => 0xf, // jg
+                                BPF_JSGE => 0xd, // jge
+                                BPF_JSLT => 0xc, // jl
+                                BPF_JSLE => 0xe, // jle
+                                _ => unreachable!(),
+                            };
+                            let target = (i as isize)
+                                .checked_add(1)
+                                .and_then(|next| next.checked_add(insn.off as isize))
+                                .filter(|&t| t >= sub_start as isize && (t as usize) < sub_end)
+                                .ok_or(SyscallError::EINVAL)?
+                                as usize;
+                            let patch = e.jcc_rel32_placeholder(cc)?;
+                            fixups
+                                .try_push((patch, target))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                        _ => return Err(SyscallError::EINVAL),
+                    }
+                }
+                _ => return Err(SyscallError::EINVAL),
+            }
+
+            i += 1;
+        }
     }
 
-    // ---- Shared Epilogue ----
+    // ---- Shared Epilogue (identical frame layout across main & all subprograms) ----
     let epilogue_off = e.len();
     e.alu_ri32(true, 0, HW_RSP, 8)?; // add rsp, 8
     e.pop(HW_R15)?;
@@ -2570,13 +4817,24 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
     // leave; ret (restores rsp = rbp; pops rbp; returns rax)
     e.emit_slice(&[0xc9, 0xc3])?;
 
-    // ---- Patch all relative branch targets ----
+    // ---- Patch all relative intra-subprogram branch targets ----
     for &(patch_off, target_insn) in fixups.as_slice() {
         let target_byte = insn_offsets
             .as_slice()
             .get(target_insn)
             .copied()
             .flatten()
+            .ok_or(SyscallError::EINVAL)?;
+        let rel = (target_byte as i64) - (patch_off as i64 + 4);
+        let rel32 = i32::try_from(rel).map_err(|_| SyscallError::E2BIG)?;
+        e.patch_i32(patch_off, rel32);
+    }
+    // ---- Patch all subprogram call & BPF_PSEUDO_FUNC lea targets ----
+    for &(patch_off, target_sub) in subprog_fixups.as_slice() {
+        let target_byte = subprog_entry_offsets
+            .as_slice()
+            .get(target_sub)
+            .copied()
             .ok_or(SyscallError::EINVAL)?;
         let rel = (target_byte as i64) - (patch_off as i64 + 4);
         let rel32 = i32::try_from(rel).map_err(|_| SyscallError::E2BIG)?;
@@ -2614,13 +4872,27 @@ impl BpfJitImage {
         self.region.code_len() as u32
     }
 
-    /// Execute the sealed native x86_64 JIT image against `ctx` and `env`.
+    /// Execute a single non-recursive hop of the sealed native x86_64 JIT image.
+    pub fn execute_single_hop(
+        &self,
+        ctx: &[u8; BPF_STATIC_CTX_SIZE],
+        env: &mut BpfExecEnv<'_>,
+    ) -> BpfHopOutcome {
+        type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
+        let entry: JitEntryFn = unsafe { core::mem::transmute(self.region.entry_addr() as usize) };
+        let retval = unsafe { entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ()) };
+        env.flush_lookup_writebacks();
+        env.into_hop_outcome(retval)
+    }
+
+    /// Execute the sealed native x86_64 JIT image against `ctx` and `env`
+    /// (including an `O(1)`-stack trampoline loop for any chained `bpf_tail_call` transfers).
     pub fn execute(&self, ctx: &[u8; BPF_STATIC_CTX_SIZE], env: &mut BpfExecEnv<'_>) -> u64 {
         type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
         let entry: JitEntryFn = unsafe { core::mem::transmute(self.region.entry_addr() as usize) };
         let retval = unsafe { entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ()) };
         env.flush_lookup_writebacks();
-        retval
+        env.finish_hop_with_trampoline(retval)
     }
 }
 
@@ -3465,5 +5737,535 @@ mod tests {
         let r1 = jit_helper_get_prandom_u32(0, 0, 0, 0, 0, env_ptr);
         let r2 = jit_helper_get_prandom_u32(0, 0, 0, 0, 0, env_ptr);
         assert_ne!(r1, r2);
+    }
+
+    #[test]
+    fn ebpf_bounded_loops_and_bpf_loop_callback_verification_and_exec() {
+        mm::publish_heap_budgets();
+        let no_maps = |_fd: i32| Err(SyscallError::EBADF);
+
+        // 1. Statically bounded loop: sum i = 0..8 -> 28.
+        let const_loop = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0), // 0: r0 = 0 (sum)
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0), // 1: r1 = 0 (i)
+            // loop (pc=2):
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 1, 0, 0), // 2: r0 += r1
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, 1), // 3: r1 += 1
+            insn(BPF_JMP | BPF_JLT | BPF_K, 1, 0, -3, 8),  // 4: if r1 < 8 goto 2
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 5: exit
+        ];
+        let v_const = verify_ebpf_program(&const_loop, no_maps, None)
+            .expect("statically bounded loop must verify");
+        let jit = jit_compile_x86_64(&v_const).expect("bounded loop JIT must compile");
+        assert!(jit.len() > 32);
+        let ctx = [0u8; BPF_STATIC_CTX_SIZE];
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_const, &ctx, &mut env), 28);
+
+        // 2. Runtime-bounded loop using unsigned interval narrowing:
+        //    r2 = *(u32*)(r1 + 0); if r2 > 10 goto out; while r2 > 0 { r0 += r2; r2 -= 1; }
+        let rt_loop = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0), // 0: r0 = 0
+            insn(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 0, 0),   // 1: r2 = *(u32*)(ctx + 0)
+            insn(BPF_JMP | BPF_JGT | BPF_K, 2, 0, 4, 10),  // 2: if r2 > 10 goto 7 (exit)
+            // loop (pc=3):
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 3, 0), // 3: if r2 == 0 goto 7 (exit)
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 2, 0, 0), // 4: r0 += r2
+            insn(BPF_ALU64 | BPF_SUB | BPF_K, 2, 0, 0, 1), // 5: r2 -= 1
+            insn(BPF_JMP | BPF_JA | BPF_K, 0, 0, -4, 0), // 6: goto 3
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),        // 7: exit
+        ];
+        let v_rt = verify_ebpf_program(&rt_loop, no_maps, None)
+            .expect("runtime interval-bounded loop must verify");
+        let _ = jit_compile_x86_64(&v_rt).expect("runtime bounded loop JIT must compile");
+        let mut ctx5 = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx5[0..4].copy_from_slice(&5u32.to_ne_bytes());
+        assert_eq!(interpret_ebpf(&v_rt, &ctx5, &mut env), 15);
+        let mut ctx12 = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx12[0..4].copy_from_slice(&12u32.to_ne_bytes());
+        assert_eq!(interpret_ebpf(&v_rt, &ctx12, &mut env), 0);
+
+        // 3. Unbounded/infinite loop MUST be rejected by 3-color cycle detection.
+        let inf_loop = [
+            insn(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 0, 0), // 0: r2 = ctx[0]
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0), // 1: r0 = 0
+            // loop (pc=2):
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, 1), // 2: r2 += 1 (unknown range stays [0..MAX])
+            insn(BPF_JMP | BPF_JNE | BPF_K, 2, 0, -2, 0),  // 3: if r2 != 0 goto 2
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 4: exit
+        ];
+        assert!(verify_ebpf_program(&inf_loop, no_maps, None).is_err());
+
+        // 4. `bpf_loop` helper with `LD_IMM64(BPF_PSEUDO_FUNC)` callback accumulating into
+        //    caller's stack `[r10 - 8]` and breaking early at idx == 4.
+        let bpf_loop_prog = [
+            // Main (pc 0..10):
+            insn(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0), // 0: *(u64*)(r10 - 8) = 0
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 10), // 1: nr_loops = 10
+            insn(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_FUNC, 0, 7), // 2..3: r2 = &cb (pc=10 = 2+1+7)
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 3, 10, 0, 0), // 4: r3 = r10 - 8 (callback_ctx)
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -8), // 5
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 4, 0, 0, 0),  // 6: flags = 0
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_LOOP), // 7: r0 = bpf_loop(10, cb, &acc, 0)
+            // r6 = acc; r0 = r0 * 100 + r6 -> 5 * 100 + 10 = 510
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 6, 10, -8, 0), // 8
+            insn(BPF_ALU64 | BPF_MUL | BPF_K, 0, 0, 0, 100), // 9: wait -> put exit after add
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 6, 0, 0),  // 10
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),           // 11
+            // Callback (pc 12..19): r1 = idx, r2 = &acc
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 3, 2, 0, 0), // 12: r3 = *acc
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 3, 1, 0, 0), // 13: r3 += idx
+            insn(BPF_STX | BPF_MEM | BPF_DW, 2, 3, 0, 0), // 14: *acc = r3
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0), // 15: continue (0)
+            insn(BPF_JMP | BPF_JNE | BPF_K, 1, 0, 1, 4),  // 16: if idx != 4 goto 18
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 1), // 17: stop (1)
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),         // 18: return r0
+        ];
+        // Fix relative offset for LD_IMM64 at pc=2 targeting pc=12: 12 - (2 + 1) = 9.
+        let mut bpf_loop_prog = bpf_loop_prog;
+        bpf_loop_prog[2] = insn(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_FUNC, 0, 9);
+        let v_loop = verify_ebpf_program(&bpf_loop_prog, no_maps, None)
+            .expect("bpf_loop callback program must verify");
+        assert_eq!(v_loop.subprog_starts.as_slice(), &[0, 12]);
+        let _ = jit_compile_x86_64(&v_loop).expect("bpf_loop JIT must compile");
+        assert_eq!(interpret_ebpf(&v_loop, &ctx, &mut env), 510);
+    }
+
+    #[test]
+    fn ebpf_subprograms_tail_call_ringbuf_reserve_and_probe_read() {
+        mm::publish_heap_budgets();
+        let no_maps = |_fd: i32| Err(SyscallError::EBADF);
+        let ctx = [0u8; BPF_STATIC_CTX_SIZE];
+
+        // 1. `BPF_PSEUDO_CALL` subprogram passing caller stack pointer + scalar args.
+        let subprog_raw = [
+            // Main (pc 0..8):
+            insn(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 40), // 0: *(r10 - 8) = 40
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0), // 1: r1 = r10 - 8
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -8), // 2
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 2),  // 3: r2 = 2
+            insn(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 3), // 4: call pc 8 (4+1+3)
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 6, 10, -8, 0), // 5: r6 = updated *(r10 - 8) = 42
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 6, 0, 0),  // 6: r0 = 42 + 42 = 84
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),           // 7
+            // Subprogram (pc 8..12): *r1 += r2; return *r1
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 0, 1, 0, 0), // 8
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 2, 0, 0), // 9
+            insn(BPF_STX | BPF_MEM | BPF_DW, 1, 0, 0, 0), // 10
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),         // 11
+        ];
+        let v_sub = verify_ebpf_program(&subprog_raw, no_maps, None)
+            .expect("BPF_PSEUDO_CALL subprogram must verify");
+        let _ = jit_compile_x86_64(&v_sub).expect("BPF_PSEUDO_CALL JIT must compile");
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_sub, &ctx, &mut env), 84);
+
+        // Negative: recursive BPF_PSEUDO_CALL rejected.
+        let rec_prog = [
+            insn(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 1), // 0: call pc 2
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),               // 1
+            insn(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, -1), // 2: recursive call pc 2
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),      // 3
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),               // 4
+        ];
+        assert_eq!(
+            verify_ebpf_program(&rec_prog, no_maps, None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // Negative: subprogram returning pointer to its own dying stack frame rejected.
+        let bad_ret_stack = [
+            insn(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 2), // 0: call pc 3
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),      // 1
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),               // 2
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 0, 10, 0, 0),     // 3: r0 = r10 (dying!)
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),               // 4
+        ];
+        assert_eq!(
+            verify_ebpf_program(&bad_ret_stack, no_maps, None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // 2. `BPF_MAP_TYPE_PROG_ARRAY` + `bpf_tail_call` (O(1) trampoline + 33-hop cap + u32 index truncation).
+        struct StaticTailTarget(VerifiedEbpfProgram);
+        impl BpfTailCallTarget for StaticTailTarget {
+            fn prog_type(&self) -> u32 {
+                1
+            }
+            fn execute_single_hop(
+                &self,
+                ctx: &[u8; BPF_STATIC_CTX_SIZE],
+                parent_env: &BpfExecEnv<'_>,
+                tail_call_cnt: u32,
+                remaining_loop_iters: u64,
+            ) -> BpfHopOutcome {
+                let mut child_env =
+                    parent_env.child_for_tail_call(&[], 1, tail_call_cnt, remaining_loop_iters);
+                interpret_ebpf_single_hop(&self.0, ctx, &mut child_env)
+            }
+        }
+        struct TestProgArray(spin::Mutex<[Option<Arc<dyn BpfTailCallTarget>>; 2]>);
+        impl BpfMapRuntime for TestProgArray {
+            fn map_type(&self) -> u32 {
+                BPF_MAP_TYPE_PROG_ARRAY
+            }
+            fn key_size(&self) -> u32 {
+                4
+            }
+            fn value_size(&self) -> u32 {
+                4
+            }
+            fn lookup_copy(&self, _: &[u8], _: &mut [u8]) -> bool {
+                false
+            }
+            fn update_copy(&self, _: &[u8], _: &[u8], _: u64) -> i64 {
+                -22
+            }
+            fn delete_key(&self, _: &[u8]) -> i64 {
+                -22
+            }
+            fn lookup_tail_call(&self, index: u32) -> Option<Arc<dyn BpfTailCallTarget>> {
+                self.0.lock().get(index as usize).and_then(|s| s.clone())
+            }
+        }
+        let callee_raw = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 777),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let v_callee = verify_ebpf_program(&callee_raw, no_maps, None).expect("callee verify");
+        let prog_array = Arc::new(TestProgArray(spin::Mutex::new([
+            Some(Arc::new(StaticTailTarget(v_callee))),
+            None,
+        ])));
+        let caller_raw = [
+            insn(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_MAP_FD, 0, 9), // 0..1: r2 = prog_array
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_LDX | BPF_MEM | BPF_W, 3, 1, 0, 0), // 2: r3 = *(u32*)(ctx + 0) (index)
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_TAIL_CALL), // 3: tail_call(r1, r2, r3)
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 999), // 4: fallback if slot empty
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),        // 5
+        ];
+        let v_caller = verify_ebpf_program(
+            &caller_raw,
+            |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_PROG_ARRAY,
+                    key_size: 4,
+                    value_size: 4,
+                    can_read: true,
+                    can_write: true,
+                })
+            },
+            None,
+        )
+        .expect("tail_call caller must verify");
+        assert!(v_caller.has_tail_call);
+        let _ = jit_compile_x86_64(&v_caller).expect("tail_call JIT must compile");
+        let maps_tc: [Arc<dyn BpfMapRuntime>; 1] = [prog_array];
+        let mut ctx_idx0 = [0u8; BPF_STATIC_CTX_SIZE];
+        let mut env_tc = BpfExecEnv::new(&maps_tc, 0, 1, 0).with_tail_call_meta(1, 0);
+        assert_eq!(interpret_ebpf(&v_caller, &ctx_idx0, &mut env_tc), 777);
+        // Empty slot 1 falls through to 999.
+        ctx_idx0[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        let mut env_tc2 = BpfExecEnv::new(&maps_tc, 0, 1, 0).with_tail_call_meta(1, 0);
+        assert_eq!(interpret_ebpf(&v_caller, &ctx_idx0, &mut env_tc2), 999);
+        // Depth >= BPF_MAX_TAIL_CALLS (33) refuses further tail calls and falls through to 999.
+        ctx_idx0[0..4].copy_from_slice(&0u32.to_ne_bytes());
+        let mut env_cap =
+            BpfExecEnv::new(&maps_tc, 0, 1, 0).with_tail_call_meta(1, BPF_MAX_TAIL_CALLS);
+        assert_eq!(interpret_ebpf(&v_caller, &ctx_idx0, &mut env_cap), 999);
+
+        // 2b. Self-tail-calling trampoline loop: verify 33 consecutive hops complete with
+        //     O(1) stack and terminate cleanly at `BPF_MAX_TAIL_CALLS` (plus dirty upper-32 R3 truncation).
+        struct SelfTailTarget {
+            prog: VerifiedEbpfProgram,
+            maps: [Arc<dyn BpfMapRuntime>; 1],
+            hops: core::sync::atomic::AtomicU32,
+        }
+        impl BpfTailCallTarget for SelfTailTarget {
+            fn prog_type(&self) -> u32 {
+                1
+            }
+            fn execute_single_hop(
+                &self,
+                ctx: &[u8; BPF_STATIC_CTX_SIZE],
+                parent_env: &BpfExecEnv<'_>,
+                tail_call_cnt: u32,
+                remaining_loop_iters: u64,
+            ) -> BpfHopOutcome {
+                let _ = self.hops.fetch_update(
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                    |v| v.checked_add(1),
+                );
+                let mut child_env = parent_env.child_for_tail_call(
+                    &self.maps,
+                    1,
+                    tail_call_cnt,
+                    remaining_loop_iters,
+                );
+                interpret_ebpf_single_hop(&self.prog, ctx, &mut child_env)
+            }
+        }
+        let self_tc_raw = [
+            insn(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_MAP_FD, 0, 9), // 0..1: r2 = prog_array
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_LD | BPF_DW | BPF_IMM, 3, 0, 0, 0), // 2..3: r3 = 0xdeadbeef_00000000 (upper 32 bits dirty!)
+            insn(0, 0, 0, 0, 0xdead_beefu32 as i32),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_TAIL_CALL), // 4: tail_call(ctx, prog_array, 0)
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 4242),      // 5: returned after 33rd hop cap
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),                  // 6
+        ];
+        let v_self_tc = verify_ebpf_program(
+            &self_tc_raw,
+            |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_PROG_ARRAY,
+                    key_size: 4,
+                    value_size: 4,
+                    can_read: true,
+                    can_write: true,
+                })
+            },
+            None,
+        )
+        .expect("self tail_call must verify");
+        let self_pa = Arc::new(TestProgArray(spin::Mutex::new([None, None])));
+        let self_target = Arc::new(SelfTailTarget {
+            prog: v_self_tc,
+            maps: [self_pa.clone()],
+            hops: core::sync::atomic::AtomicU32::new(0),
+        });
+        self_pa.0.lock()[0] = Some(self_target.clone());
+        let mut env_self_tc = BpfExecEnv::new(&self_target.maps, 0, 1, 0).with_tail_call_meta(1, 0);
+        assert_eq!(
+            interpret_ebpf(&self_target.prog, &ctx_idx0, &mut env_self_tc),
+            4242
+        );
+        assert_eq!(
+            self_target.hops.load(core::sync::atomic::Ordering::Relaxed),
+            BPF_MAX_TAIL_CALLS
+        );
+        self_pa.0.lock()[0] = None; // break test cycle
+
+        // 3. `bpf_ringbuf_reserve` + direct `BPF_ST` + `submit` / `discard` + leak/UAF rejection.
+        struct MockRb {
+            next_pos: spin::Mutex<u64>,
+            committed: spin::Mutex<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
+            discarded: spin::Mutex<u32>,
+        }
+        impl BpfMapRuntime for MockRb {
+            fn map_type(&self) -> u32 {
+                BPF_MAP_TYPE_RINGBUF
+            }
+            fn key_size(&self) -> u32 {
+                0
+            }
+            fn value_size(&self) -> u32 {
+                0
+            }
+            fn lookup_copy(&self, _: &[u8], _: &mut [u8]) -> bool {
+                false
+            }
+            fn update_copy(&self, _: &[u8], _: &[u8], _: u64) -> i64 {
+                -22
+            }
+            fn delete_key(&self, _: &[u8]) -> i64 {
+                -22
+            }
+            fn ringbuf_reserve(&self, size: u32, flags: u64) -> Option<u64> {
+                if flags != 0 || size == 0 {
+                    return None;
+                }
+                let mut p = self.next_pos.lock();
+                let pos = *p;
+                *p += u64::from(size);
+                Some(pos)
+            }
+            fn ringbuf_commit(&self, _rec_pos: u64, data: &[u8], _flags: u64) {
+                self.committed.lock().push(data.to_vec());
+            }
+            fn ringbuf_discard(&self, _rec_pos: u64, _size: u32, _flags: u64) {
+                *self.discarded.lock() += 1;
+            }
+            fn ringbuf_query(&self, _flags: u64) -> u64 {
+                4096
+            }
+        }
+        let rb_meta = |_| {
+            Ok(BpfMapMeta {
+                map_idx: 0,
+                map_type: BPF_MAP_TYPE_RINGBUF,
+                key_size: 0,
+                value_size: 0,
+                can_read: true,
+                can_write: true,
+            })
+        };
+        let rb_prog = [
+            // Reserve 4 bytes, NULL-check, write 0x4556494c ("LIVE"), submit; then reserve 4 & discard.
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 5), // 0..1
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4), // 2
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0), // 3
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE), // 4
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3, 0),   // 5: if r0 == 0 goto 9
+            insn(BPF_ST | BPF_MEM | BPF_W, 0, 0, 0, 0x4556_494c), // 6: "LIVE"
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0), // 7
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0), // 8 -> oops need call before pc 9!
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        // Build clean reserve+submit + reserve+discard sequence.
+        let _ = rb_prog;
+        let rb_prog_ok = [
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 5), // 0..1
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4), // 2
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0), // 3
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE), // 4
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4, 0),   // 5: if r0 == 0 goto 10
+            insn(BPF_ST | BPF_MEM | BPF_W, 0, 0, 0, 0x4556_494c), // 6: "LIVE"
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0), // 7
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0), // 8
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_SUBMIT), // 9
+            // Second reservation -> discard!
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 5), // 10..11
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4), // 12
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0), // 13
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE), // 14
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3, 0),   // 15: if r0 == 0 goto 19
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0), // 16
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0), // 17
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_DISCARD), // 18
+            // Query ring size -> returns 4096.
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 5), // 19..20
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 1), // 21: BPF_RB_RING_SIZE
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_QUERY), // 22
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 23
+        ];
+        let v_rb = verify_ebpf_program(&rb_prog_ok, rb_meta, None)
+            .expect("ringbuf reserve+submit+discard+query must verify");
+        let _ = jit_compile_x86_64(&v_rb).expect("ringbuf reserve JIT must compile");
+        let mock_rb = Arc::new(MockRb {
+            next_pos: spin::Mutex::new(0),
+            committed: spin::Mutex::new(alloc::vec::Vec::new()),
+            discarded: spin::Mutex::new(0),
+        });
+        let maps_rb: [Arc<dyn BpfMapRuntime>; 1] = [mock_rb.clone()];
+        let mut env_rb = BpfExecEnv::new(&maps_rb, 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_rb, &ctx, &mut env_rb), 4096);
+        assert_eq!(mock_rb.committed.lock().as_slice(), &[b"LIVE".to_vec()]);
+        assert_eq!(*mock_rb.discarded.lock(), 1);
+
+        // Negative: leaked ringbuf reservation at EXIT rejected.
+        let leak_rb = [
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 5),
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_ebpf_program(&leak_rb, rb_meta, None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // Negative: use-after-submit / double-submit rejected.
+        let double_submit = [
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 5), // 0..1
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4), // 2
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0), // 3
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE), // 4
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 6, 0),   // 5: if r0 == 0 goto 12
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0), // 6: save ptr in r6
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0), // 7
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0), // 8
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_SUBMIT), // 9: invalidates r6!
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0), // 10: UAF read of r6!
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_SUBMIT), // 11
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0), // 12
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 13
+        ];
+        assert_eq!(
+            verify_ebpf_program(&double_submit, rb_meta, None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // 4. `bpf_probe_read_kernel` & `bpf_probe_read_user` with safe fault handling.
+        fn mock_kern_read(dst: &mut [u8], addr: u64) -> Result<(), i64> {
+            if addr == 0xffff_8880_0000_1000 && dst.len() == 4 {
+                dst.copy_from_slice(&0x1234_5678u32.to_ne_bytes());
+                Ok(())
+            } else {
+                Err(-14)
+            }
+        }
+        fn mock_user_read(dst: &mut [u8], addr: u64) -> Result<(), i64> {
+            if addr == 0x0000_7000_0000_0000 && dst.len() == 4 {
+                dst.copy_from_slice(&0x0000_000au32.to_ne_bytes());
+                Ok(())
+            } else {
+                Err(-14)
+            }
+        }
+        let probe_prog = [
+            // probe_read_kernel(r10 - 8, 4, ctx[0..8])
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, 0, 0), // 0: r6 = kern_addr
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 7, 1, 8, 0), // 1: r7 = user_addr
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0), // 2
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -8), // 3
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4), // 4
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 3, 6, 0, 0), // 5
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_PROBE_READ_KERNEL), // 6
+            // probe_read_user(r10 - 4, 4, user_addr)
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0), // 7
+            insn(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -4), // 8
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 4),  // 9
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 3, 7, 0, 0),  // 10
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_PROBE_READ_USER), // 11
+            // Return *(u32*)(r10 - 8) + *(u32*)(r10 - 4)
+            insn(BPF_LDX | BPF_MEM | BPF_W, 0, 10, -8, 0), // 12
+            insn(BPF_LDX | BPF_MEM | BPF_W, 2, 10, -4, 0), // 13
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 2, 0, 0), // 14
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 15
+        ];
+        // Unprivileged / non-tracing policy (`allow_probe_read = false`) MUST reject probe_read_*.
+        assert_eq!(
+            verify_ebpf_program(&probe_prog, no_maps, None).err(),
+            Some(SyscallError::EACCES)
+        );
+        let v_probe = verify_ebpf_program_with_policy(&probe_prog, no_maps, None, true)
+            .expect("probe_read_kernel/user must verify with tracing policy");
+        let _ = jit_compile_x86_64(&v_probe).expect("probe_read JIT must compile");
+        let mut ctx_p = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_p[0..8].copy_from_slice(&0xffff_8880_0000_1000u64.to_ne_bytes());
+        ctx_p[8..16].copy_from_slice(&0x0000_7000_0000_0000u64.to_ne_bytes());
+        let mut env_p = BpfExecEnv::new(&[], 0, 1, 0)
+            .with_probe_readers(Some(mock_kern_read), Some(mock_user_read));
+        assert_eq!(interpret_ebpf(&v_probe, &ctx_p, &mut env_p), 0x1234_5682);
+        // Generic `BPF_FUNC_PROBE_READ` must route low user addresses to `probe_read_user_fn`
+        // even when `probe_read_kernel_fn` is also installed (P2-1).
+        let mut probe_dst = [0u8; 4];
+        let rc_user = jit_helper_probe_read(
+            probe_dst.as_mut_ptr() as usize as u64,
+            4,
+            0x0000_7000_0000_0000,
+            0,
+            0,
+            &mut env_p as *mut BpfExecEnv<'_> as *mut (),
+        );
+        assert_eq!(rc_user, 0);
+        assert_eq!(u32::from_ne_bytes(probe_dst), 0x0000_000a);
+        // Invalid addresses fault safely (-EFAULT) and zero-fill destination stack slots -> 0.
+        let mut env_bad = BpfExecEnv::new(&[], 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_probe, &ctx_p, &mut env_bad), 0);
     }
 }

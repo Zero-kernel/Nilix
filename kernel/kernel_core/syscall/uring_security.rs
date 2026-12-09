@@ -8,7 +8,7 @@
 //!   `userfaultfd(323)`, `perf_event_open(298)`, `bpf(321)`
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const CAP_SYS_PTRACE: u32 = 19;
 const CAP_NET_ADMIN: u32 = 12;
@@ -5439,13 +5439,34 @@ const BPF_MAX_CGROUP_ATTACHMENTS: usize = 128;
 
 const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
+const BPF_MAP_TYPE_PROG_ARRAY: u32 = 3;
+const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 
 const BPF_RB_NO_WAKEUP: u64 = 1;
 const BPF_RB_FORCE_WAKEUP: u64 = 2;
+const BPF_RINGBUF_BUSY_BIT: u32 = 1 << 31;
+const BPF_RINGBUF_DISCARD_BIT: u32 = 1 << 30;
+const BPF_RINGBUF_HDR_SZ: usize = 8;
+const BPF_RB_AVAIL_DATA: u64 = 0;
+const BPF_RB_RING_SIZE: u64 = 1;
+const BPF_RB_CONS_POS: u64 = 2;
+const BPF_RB_PROD_POS: u64 = 3;
 const BPF_MAX_LIVE_OBJECTS: usize = 256;
 const BPF_RINGBUF_MAX_RECORDS: usize = 1024;
+const BPF_PERCPU_MAX_STORAGE_BYTES: usize = 65536;
+
+#[inline]
+fn bpf_possible_cpus() -> u32 {
+    cpu_local::num_online_cpus().clamp(1, cpu_local::MAX_CPUS) as u32
+}
+
+#[inline]
+fn bpf_percpu_stride(value_size: u32) -> usize {
+    ((value_size as usize) + 7) & !7
+}
 
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
@@ -5800,6 +5821,321 @@ fn next_weak_bpf_id<T>(
     best
 }
 
+/// Standard Linux `libbpf`-compatible shared ring buffer backing for `BPF_MAP_TYPE_RINGBUF`.
+///
+/// Virtual `mmap` layout (`max_entries = data_pages * 4096`):
+/// - Page 0 (`offset = 0`, `PROT_READ | PROT_WRITE`): consumer page (`consumer_pos: u64` at +0)
+/// - Page 1 (`offset = 4096`, `PROT_READ` only): producer page (`producer_pos: u64` at +0)
+/// - Pages `2 .. 2 + 2 * data_pages` (`PROT_READ` only): double-mapped contiguous data ring
+pub struct BpfRingBufBacking {
+    pub pages: Option<Arc<crate::fork::SharedAnonPages>>,
+    cons_page_va: usize,
+    prod_page_va: usize,
+    data_page_vas: mm::AdmittedVec<usize>,
+    hosted_buf: Option<mm::AdmittedVec<u8>>,
+    pub data_size: usize,
+    pub mask: usize,
+    /// Kernel-private monotonic producer byte cursor (mirrored to user-visible page 1).
+    prod_pos: spin::Mutex<u64>,
+}
+
+impl BpfRingBufBacking {
+    fn try_new_shared(
+        data_pages: usize,
+        owner_cgroup: crate::cgroup::CgroupId,
+    ) -> Result<Self, SyscallError> {
+        if data_pages == 0 || data_pages > 256 || !data_pages.is_power_of_two() {
+            return Err(SyscallError::EINVAL);
+        }
+        let pages = crate::fork::SharedAnonPages::try_new_ringbuf_double_mapped(
+            2,
+            data_pages,
+            owner_cgroup,
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let total_slots = 2 + 2 * data_pages;
+        let mut all_vas: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        all_vas
+            .try_reserve(total_slots)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..total_slots {
+            all_vas.try_push(0usize).map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let count = pages
+            .snapshot_direct_map_vas(all_vas.as_mut_slice())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        if count != total_slots {
+            return Err(SyscallError::ENOMEM);
+        }
+        let cons_page_va = all_vas.as_slice()[0];
+        let prod_page_va = all_vas.as_slice()[1];
+        let mut data_page_vas: mm::AdmittedVec<usize> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        data_page_vas
+            .try_reserve(data_pages)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for &va in &all_vas.as_slice()[2..2 + data_pages] {
+            data_page_vas
+                .try_push(va)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let data_size = data_pages * 4096;
+        Ok(Self {
+            pages: Some(pages),
+            cons_page_va,
+            prod_page_va,
+            data_page_vas,
+            hosted_buf: None,
+            data_size,
+            mask: data_size - 1,
+            prod_pos: spin::Mutex::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    fn try_new_hosted(data_size: usize) -> Result<Self, SyscallError> {
+        if data_size < 16 || !data_size.is_power_of_two() {
+            return Err(SyscallError::EINVAL);
+        }
+        // Heap-allocate [8B cons_pos][8B prod_pos][data_size bytes] (8-byte aligned).
+        let buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 16 + data_size)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let base = buf.as_slice().as_ptr() as usize;
+        Ok(Self {
+            pages: None,
+            cons_page_va: base,
+            prod_page_va: base + 8,
+            data_page_vas: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            hosted_buf: Some(buf),
+            data_size,
+            mask: data_size - 1,
+            prod_pos: spin::Mutex::new(0),
+        })
+    }
+
+    #[inline]
+    fn load_cons_pos(&self) -> u64 {
+        unsafe { (*(self.cons_page_va as *const AtomicU64)).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    fn store_cons_pos(&self, pos: u64) {
+        unsafe { (*(self.cons_page_va as *const AtomicU64)).store(pos, Ordering::Release) }
+    }
+
+    #[inline]
+    fn load_prod_pos_visible(&self) -> u64 {
+        unsafe { (*(self.prod_page_va as *const AtomicU64)).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    fn store_prod_pos_visible(&self, pos: u64) {
+        unsafe { (*(self.prod_page_va as *const AtomicU64)).store(pos, Ordering::Release) }
+    }
+
+    #[inline]
+    fn data_va_at(&self, ring_off: usize) -> usize {
+        let off = ring_off & self.mask;
+        if let Some(ref hosted) = self.hosted_buf {
+            hosted.as_slice().as_ptr() as usize + 16 + off
+        } else {
+            self.data_page_vas.as_slice()[off >> 12] + (off & 0xfff)
+        }
+    }
+
+    fn write_ring_bytes(&self, start_pos: u64, src: &[u8]) {
+        let mut remaining = src;
+        let mut off = (start_pos as usize) & self.mask;
+        while !remaining.is_empty() {
+            let chunk = if self.hosted_buf.is_some() {
+                remaining.len().min(self.data_size - off)
+            } else {
+                let page_rem = 4096 - (off & 0xfff);
+                remaining.len().min(page_rem)
+            };
+            let dst = self.data_va_at(off) as *mut u8;
+            // lint-repr-c-copy: allow (raw byte slice copy into ringbuf data pages)
+            unsafe {
+                core::ptr::copy_nonoverlapping(remaining.as_ptr(), dst, chunk);
+            }
+            remaining = &remaining[chunk..];
+            off = (off + chunk) & self.mask;
+        }
+    }
+
+    fn read_ring_bytes(&self, start_pos: u64, dst: &mut [u8]) {
+        let mut remaining = dst;
+        let mut off = (start_pos as usize) & self.mask;
+        while !remaining.is_empty() {
+            let chunk = if self.hosted_buf.is_some() {
+                remaining.len().min(self.data_size - off)
+            } else {
+                let page_rem = 4096 - (off & 0xfff);
+                remaining.len().min(page_rem)
+            };
+            let src = self.data_va_at(off) as *const u8;
+            // lint-repr-c-copy: allow (raw byte slice copy from ringbuf data pages)
+            unsafe {
+                core::ptr::copy_nonoverlapping(src, remaining.as_mut_ptr(), chunk);
+            }
+            remaining = &mut remaining[chunk..];
+            off = (off + chunk) & self.mask;
+        }
+    }
+
+    /// Atomically reserve `size` payload bytes + 8-byte header (8-byte aligned) with `BUSY_BIT`.
+    pub fn reserve(&self, size: u32, flags: u64) -> Option<u64> {
+        if flags != 0 || size == 0 {
+            return None;
+        }
+        let total_len = ((BPF_RINGBUF_HDR_SZ + size as usize) + 7) & !7;
+        if total_len > self.data_size {
+            return None;
+        }
+        let mut prod = self.prod_pos.lock();
+        let cons = self.load_cons_pos();
+        let used = prod.wrapping_sub(cons);
+        if used > self.data_size as u64
+            || used.saturating_add(total_len as u64) > self.data_size as u64
+        {
+            return None;
+        }
+        let rec_pos = *prod;
+        let hdr_va = self.data_va_at(rec_pos as usize);
+        let pg_off = (((rec_pos as usize) & self.mask) + 2 * 4096) as u32;
+        unsafe {
+            // Write pg_off (+4) then atomic BUSY header len (+0).
+            core::ptr::write_unaligned((hdr_va + 4) as *mut u32, pg_off);
+            (*(hdr_va as *const AtomicU32)).store(size | BPF_RINGBUF_BUSY_BIT, Ordering::Release);
+        }
+        let new_prod = rec_pos.wrapping_add(total_len as u64);
+        *prod = new_prod;
+        self.store_prod_pos_visible(new_prod);
+        Some(rec_pos)
+    }
+
+    /// Commit payload bytes to a previously reserved record and clear `BUSY_BIT`.
+    pub fn commit(&self, rec_pos: u64, data: &[u8], _flags: u64) {
+        self.write_ring_bytes(rec_pos.wrapping_add(BPF_RINGBUF_HDR_SZ as u64), data);
+        let hdr_va = self.data_va_at(rec_pos as usize);
+        unsafe {
+            (*(hdr_va as *const AtomicU32)).store(data.len() as u32, Ordering::Release);
+        }
+    }
+
+    /// Mark a previously reserved record as discarded (`DISCARD_BIT`, clearing `BUSY_BIT`).
+    pub fn discard(&self, rec_pos: u64, size: u32, _flags: u64) {
+        let hdr_va = self.data_va_at(rec_pos as usize);
+        unsafe {
+            (*(hdr_va as *const AtomicU32))
+                .store(size | BPF_RINGBUF_DISCARD_BIT, Ordering::Release);
+        }
+    }
+
+    /// One-shot `bpf_ringbuf_output(map, data, size, flags)`.
+    pub fn output(&self, data: &[u8], flags: u64) -> i64 {
+        if data.is_empty() || !matches!(flags, 0 | BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP) {
+            return SyscallError::EINVAL as i64;
+        }
+        let Some(rec_pos) = self.reserve(data.len() as u32, 0) else {
+            return SyscallError::EAGAIN as i64;
+        };
+        self.commit(rec_pos, data, flags);
+        0
+    }
+
+    /// Whether at least one committed (non-BUSY) record is ready for `poll`/`epoll`.
+    pub fn has_unread(&self) -> bool {
+        let prod = self.load_prod_pos_visible();
+        let mut cons = self.load_cons_pos();
+        let mut scanned = 0usize;
+        while scanned < 1024 {
+            if (cons & 7) != 0 {
+                return false;
+            }
+            let avail = prod.wrapping_sub(cons);
+            if avail < BPF_RINGBUF_HDR_SZ as u64 || avail > self.data_size as u64 {
+                return false;
+            }
+            let hdr_va = self.data_va_at(cons as usize);
+            let hdr_len = unsafe { (*(hdr_va as *const AtomicU32)).load(Ordering::Acquire) };
+            if (hdr_len & BPF_RINGBUF_BUSY_BIT) != 0 {
+                return false;
+            }
+            let payload_len =
+                (hdr_len & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
+            let step = ((BPF_RINGBUF_HDR_SZ + payload_len) + 7) & !7;
+            if step == 0 || step > self.data_size || (step as u64) > avail {
+                return false;
+            }
+            if (hdr_len & BPF_RINGBUF_DISCARD_BIT) == 0 {
+                return true;
+            }
+            cons = cons.wrapping_add(step as u64);
+            scanned += 1;
+        }
+        false
+    }
+
+    /// Query ringbuf metrics (`bpf_ringbuf_query`).
+    pub fn query(&self, flags: u64) -> u64 {
+        let cons = self.load_cons_pos();
+        let prod = self.load_prod_pos_visible();
+        match flags {
+            BPF_RB_AVAIL_DATA => prod.wrapping_sub(cons).min(self.data_size as u64),
+            BPF_RB_RING_SIZE => self.data_size as u64,
+            BPF_RB_CONS_POS => cons,
+            BPF_RB_PROD_POS => prod,
+            _ => 0,
+        }
+    }
+
+    /// Consume the next non-discarded committed record (advancing `consumer_pos`).
+    pub fn pop_record(&self) -> Option<mm::AdmittedVec<u8>> {
+        let prod = self.load_prod_pos_visible();
+        let mut cons = self.load_cons_pos();
+        let mut scanned = 0usize;
+        while scanned < 1024 {
+            if (cons & 7) != 0 {
+                return None;
+            }
+            let avail = prod.wrapping_sub(cons);
+            if avail < BPF_RINGBUF_HDR_SZ as u64 || avail > self.data_size as u64 {
+                return None;
+            }
+            let hdr_va = self.data_va_at(cons as usize);
+            let hdr_len = unsafe { (*(hdr_va as *const AtomicU32)).load(Ordering::Acquire) };
+            if (hdr_len & BPF_RINGBUF_BUSY_BIT) != 0 {
+                return None;
+            }
+            let payload_len =
+                (hdr_len & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
+            let step = ((BPF_RINGBUF_HDR_SZ + payload_len) + 7) & !7;
+            if step == 0 || step > self.data_size || (step as u64) > avail {
+                return None;
+            }
+            let next_cons = cons.wrapping_add(step as u64);
+            if (hdr_len & BPF_RINGBUF_DISCARD_BIT) != 0 {
+                cons = next_cons;
+                self.store_cons_pos(cons);
+                scanned += 1;
+                continue;
+            }
+            let Ok(mut out) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, payload_len)
+            else {
+                return None;
+            };
+            self.read_ring_bytes(
+                cons.wrapping_add(BPF_RINGBUF_HDR_SZ as u64),
+                out.as_mut_slice(),
+            );
+            self.store_cons_pos(next_cons);
+            return Some(out);
+        }
+        None
+    }
+}
+
 pub struct BpfMapState {
     pub id: u32,
     pub map_type: u32,
@@ -5808,16 +6144,201 @@ pub struct BpfMapState {
     pub max_entries: u32,
     pub map_flags: u32,
     pub name: [u8; 16],
+    /// Number of per-CPU slots stored per value (`1` for non-per-CPU maps).
+    pub num_cpus: u32,
+    /// User reference count (open `BpfMapFile` FDs + bpffs pins). Dropping to 0
+    /// clears `prog_slots` on `BPF_MAP_TYPE_PROG_ARRAY` to break self-tail-call cycles.
+    pub uref: AtomicUsize,
+    /// Pinned `prog_type` for `BPF_MAP_TYPE_PROG_ARRAY` (`0` until first program bound/inserted).
+    pub owner_prog_type: AtomicU32,
     pub entries: spin::Mutex<mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>>,
+    pub prog_slots: spin::Mutex<mm::AdmittedVec<Option<Arc<BpfProgState>>>>,
+    pub ringbuf: spin::Once<BpfRingBufBacking>,
     pub ringbuf_bytes: AtomicU64,
 }
 
 impl BpfMapState {
+    #[inline]
+    pub fn is_percpu(&self) -> bool {
+        matches!(
+            self.map_type,
+            BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_PERCPU_ARRAY
+        )
+    }
+
+    #[inline]
+    pub fn is_array_like(&self) -> bool {
+        matches!(
+            self.map_type,
+            BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY
+        )
+    }
+
+    /// Total byte width of a stored map value (including per-CPU 8-byte stride padding).
+    #[inline]
+    pub fn storage_val_size(&self) -> usize {
+        if self.is_percpu() {
+            bpf_percpu_stride(self.value_size) * (self.num_cpus.max(1) as usize)
+        } else {
+            self.value_size as usize
+        }
+    }
+
+    #[inline]
+    pub fn inc_uref(&self) {
+        let _ = self
+            .uref
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            });
+    }
+
+    /// Decrement user reference count; on `1 -> 0`, clear `PROG_ARRAY` slots outside the lock
+    /// so self-referential tail-call programs can never leak `Arc` cycles (zero-allocation drain).
+    pub fn dec_uref(&self) {
+        let prev = self
+            .uref
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_sub(1)
+            })
+            .unwrap_or(0);
+        if prev == 1 && self.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+            loop {
+                let mut batch: [Option<Arc<BpfProgState>>; 16] = [const { None }; 16];
+                let mut count = 0usize;
+                {
+                    let mut slots = self.prog_slots.lock();
+                    for slot in slots.as_mut_slice().iter_mut() {
+                        if slot.is_some() {
+                            batch[count] = slot.take();
+                            count += 1;
+                            if count == batch.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if count == 0 {
+                    break;
+                }
+                drop(batch);
+            }
+        }
+    }
+
+    /// Read-only compatibility check for `owner_prog_type` without latching (P2-3).
+    pub fn check_prog_type_compat(&self, prog_type: u32) -> Result<(), SyscallError> {
+        if self.map_type != BPF_MAP_TYPE_PROG_ARRAY || prog_type == 0 {
+            return Ok(());
+        }
+        let existing = self.owner_prog_type.load(Ordering::Acquire);
+        if existing == 0 || existing == prog_type {
+            Ok(())
+        } else {
+            Err(SyscallError::EINVAL)
+        }
+    }
+
+    /// Pin or validate `owner_prog_type` on a `BPF_MAP_TYPE_PROG_ARRAY`.
+    pub fn check_or_pin_prog_type(&self, prog_type: u32) -> Result<(), SyscallError> {
+        if self.map_type != BPF_MAP_TYPE_PROG_ARRAY || prog_type == 0 {
+            return Ok(());
+        }
+        match self.owner_prog_type.compare_exchange(
+            0,
+            prog_type,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(existing) if existing == prog_type => Ok(()),
+            Err(_) => Err(SyscallError::EINVAL),
+        }
+    }
+
+    /// Update a `BPF_MAP_TYPE_PROG_ARRAY` slot at `index` with `prog`, dropping any
+    /// displaced program strictly outside `self.prog_slots.lock()`.
+    pub fn update_prog_slot(
+        &self,
+        index: u32,
+        prog: Arc<BpfProgState>,
+        flags: u64,
+    ) -> Result<(), SyscallError> {
+        if self.map_type != BPF_MAP_TYPE_PROG_ARRAY || flags > BPF_EXIST {
+            return Err(SyscallError::EINVAL);
+        }
+        if index >= self.max_entries {
+            return Err(SyscallError::E2BIG);
+        }
+        let old = {
+            let mut slots = self.prog_slots.lock();
+            // Prevent TOCTOU cycle leak when the last user map FD/pin concurrently
+            // drops `uref` 1 -> 0 and drains `prog_slots` (P1-2).
+            if self.uref.load(Ordering::Acquire) == 0 {
+                return Err(SyscallError::EBADF);
+            }
+            let slot = slots
+                .as_mut_slice()
+                .get_mut(index as usize)
+                .ok_or(SyscallError::E2BIG)?;
+            if flags == BPF_NOEXIST && slot.is_some() {
+                return Err(SyscallError::EEXIST);
+            }
+            if flags == BPF_EXIST && slot.is_none() {
+                return Err(SyscallError::ENOENT);
+            }
+            self.check_or_pin_prog_type(prog.prog_type)?;
+            slot.replace(prog)
+        };
+        drop(old);
+        Ok(())
+    }
+
+    /// Delete a `BPF_MAP_TYPE_PROG_ARRAY` slot at `index`.
+    pub fn delete_prog_slot(&self, index: u32) -> Result<(), SyscallError> {
+        if self.map_type != BPF_MAP_TYPE_PROG_ARRAY {
+            return Err(SyscallError::EINVAL);
+        }
+        if index >= self.max_entries {
+            return Err(SyscallError::ENOENT);
+        }
+        let old = {
+            let mut slots = self.prog_slots.lock();
+            slots
+                .as_mut_slice()
+                .get_mut(index as usize)
+                .and_then(Option::take)
+        };
+        let existed = old.is_some();
+        drop(old);
+        if existed {
+            Ok(())
+        } else {
+            Err(SyscallError::ENOENT)
+        }
+    }
+
+    /// Lookup the stored program ID in a `BPF_MAP_TYPE_PROG_ARRAY` slot.
+    pub fn lookup_prog_slot_id(&self, index: u32) -> Option<u32> {
+        if self.map_type != BPF_MAP_TYPE_PROG_ARRAY || index >= self.max_entries {
+            return None;
+        }
+        let slots = self.prog_slots.lock();
+        slots
+            .as_slice()
+            .get(index as usize)
+            .and_then(|s| s.as_ref())
+            .map(|p| p.id)
+    }
+
     /// Pop the oldest queued record from a `BPF_MAP_TYPE_RINGBUF` map without
     /// deallocating heap capacity while holding `entries.lock()`.
     pub fn ringbuf_pop(&self) -> Option<mm::AdmittedVec<u8>> {
         if self.map_type != BPF_MAP_TYPE_RINGBUF {
             return None;
+        }
+        if let Some(rb) = self.ringbuf.get() {
+            return rb.pop_record();
         }
         let (popped, retired_cap) = {
             let mut entries = self.entries.lock();
@@ -5840,6 +6361,45 @@ impl BpfMapState {
         })
     }
 
+    /// Copy the full stored value (including all per-CPU slots for `PERCPU_*` maps)
+    /// for userspace `BPF_MAP_LOOKUP_ELEM`.
+    fn lookup_full_copy(&self, key: &[u8], out: &mut [u8]) -> bool {
+        if key.len() != self.key_size as usize
+            || out.len() != self.storage_val_size()
+            || matches!(
+                self.map_type,
+                BPF_MAP_TYPE_RINGBUF | BPF_MAP_TYPE_PROG_ARRAY
+            )
+        {
+            return false;
+        }
+        if self.is_array_like() {
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            if idx >= self.max_entries {
+                return false;
+            }
+        }
+        let mut entries = self.entries.lock();
+        if let Some(pos) = entries
+            .as_slice()
+            .iter()
+            .position(|(k, _)| k.as_slice() == key)
+        {
+            out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                if let Some(item) = entries.remove_retaining_capacity(pos) {
+                    let _ = entries.push_reserved(item);
+                }
+            }
+            true
+        } else if self.is_array_like() {
+            out.fill(0);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Update or insert a map entry using detached prepare/publish so zero heap
     /// allocations or deallocations happen while holding `self.entries.lock()`.
     fn update_owned(
@@ -5850,12 +6410,15 @@ impl BpfMapState {
     ) -> Result<(), SyscallError> {
         if flags > BPF_EXIST
             || key_owned.len() != self.key_size as usize
-            || val_owned.len() != self.value_size as usize
-            || self.map_type == BPF_MAP_TYPE_RINGBUF
+            || val_owned.len() != self.storage_val_size()
+            || matches!(
+                self.map_type,
+                BPF_MAP_TYPE_RINGBUF | BPF_MAP_TYPE_PROG_ARRAY
+            )
         {
             return Err(SyscallError::EINVAL);
         }
-        if self.map_type == BPF_MAP_TYPE_ARRAY {
+        if self.is_array_like() {
             if flags == BPF_NOEXIST {
                 return Err(SyscallError::EEXIST);
             }
@@ -5906,12 +6469,10 @@ impl BpfMapState {
                         }
                         Some(Ok(()))
                     }
-                } else if flags == BPF_EXIST && self.map_type != BPF_MAP_TYPE_ARRAY {
+                } else if flags == BPF_EXIST && !self.is_array_like() {
                     Some(Err(SyscallError::ENOENT))
                 } else if entries.len() >= self.max_entries as usize {
                     if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
-                        // Evict least-recently-used entry while retaining backing capacity so
-                        // `max_entries == 1` never drops and re-allocates its slot.
                         drop_pair = entries.remove_retaining_capacity(0);
                         let k = key_opt.take().unwrap();
                         let v = val_opt.take().unwrap();
@@ -5968,11 +6529,142 @@ impl BpfMapState {
         }
     }
 
-    /// Delete a key from a `HASH`/`LRU_HASH` map with deferred drops strictly
+    /// Update ONLY `cpu_id`'s slice inside a `PERCPU_HASH` or `PERCPU_ARRAY` map entry
+    /// (called from inside eBPF programs via `bpf_map_update_elem` / lookup writeback).
+    fn update_percpu_slot(
+        &self,
+        key: &[u8],
+        cpu_id: u32,
+        val: &[u8],
+        flags: u64,
+    ) -> Result<(), SyscallError> {
+        if !self.is_percpu()
+            || flags > BPF_EXIST
+            || key.len() != self.key_size as usize
+            || val.len() != self.value_size as usize
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        if self.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+            if flags == BPF_NOEXIST {
+                return Err(SyscallError::EEXIST);
+            }
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            if idx >= self.max_entries {
+                return Err(SyscallError::E2BIG);
+            }
+        }
+        let ncpus = self.num_cpus.max(1) as usize;
+        let cpu_idx = (cpu_id as usize) % ncpus;
+        let stride = bpf_percpu_stride(self.value_size);
+        let slot_off = cpu_idx * stride;
+        let vsz = self.value_size as usize;
+
+        {
+            let mut entries = self.entries.lock();
+            if let Some(pos) = entries
+                .as_slice()
+                .iter()
+                .position(|(k, _)| k.as_slice() == key)
+            {
+                if flags == BPF_NOEXIST {
+                    return Err(SyscallError::EEXIST);
+                }
+                entries.as_mut_slice()[pos].1.as_mut_slice()[slot_off..slot_off + vsz]
+                    .copy_from_slice(val);
+                return Ok(());
+            }
+            if flags == BPF_EXIST && self.map_type == BPF_MAP_TYPE_PERCPU_HASH {
+                return Err(SyscallError::ENOENT);
+            }
+        }
+
+        let key_owned = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, key)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut full_val =
+            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, self.storage_val_size())
+                .map_err(|_| SyscallError::ENOMEM)?;
+        full_val.as_mut_slice()[slot_off..slot_off + vsz].copy_from_slice(val);
+
+        let mut key_opt = Some(key_owned);
+        let mut val_opt = Some(full_val);
+        let mut prepared: Option<
+            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>,
+        > = None;
+        loop {
+            let mut retired_cap = None;
+            let mut need_cap = 0usize;
+            let res = {
+                let mut entries = self.entries.lock();
+                if let Some(pos) = entries
+                    .as_slice()
+                    .iter()
+                    .position(|(k, _)| k.as_slice() == key)
+                {
+                    if flags == BPF_NOEXIST {
+                        Some(Err(SyscallError::EEXIST))
+                    } else {
+                        entries.as_mut_slice()[pos].1.as_mut_slice()[slot_off..slot_off + vsz]
+                            .copy_from_slice(val);
+                        Some(Ok(()))
+                    }
+                } else if flags == BPF_EXIST && self.map_type == BPF_MAP_TYPE_PERCPU_HASH {
+                    Some(Err(SyscallError::ENOENT))
+                } else if entries.len() >= self.max_entries as usize {
+                    Some(Err(SyscallError::E2BIG))
+                } else {
+                    let required = entries.len() + 1;
+                    if entries.capacity() < required {
+                        if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
+                            let prep = prepared.take().unwrap();
+                            match entries.install_prepared_deferred(prep) {
+                                Ok(old) => {
+                                    retired_cap = Some(old);
+                                    let _ = entries.push_reserved((
+                                        key_opt.take().unwrap(),
+                                        val_opt.take().unwrap(),
+                                    ));
+                                    Some(Ok(()))
+                                }
+                                Err(_) => Some(Err(SyscallError::ENOMEM)),
+                            }
+                        } else {
+                            need_cap = required;
+                            None
+                        }
+                    } else {
+                        let _ = entries
+                            .push_reserved((key_opt.take().unwrap(), val_opt.take().unwrap()));
+                        Some(Ok(()))
+                    }
+                }
+            };
+            drop(retired_cap);
+            if let Some(done) = res {
+                drop(key_opt);
+                drop(val_opt);
+                drop(prepared);
+                return done;
+            }
+            drop(prepared.take());
+            let target = need_cap
+                .next_power_of_two()
+                .min(self.max_entries as usize)
+                .max(need_cap);
+            prepared = Some(
+                mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
+        }
+    }
+
+    /// Delete a key from a `HASH`/`PERCPU_HASH`/`LRU_HASH` map with deferred drops strictly
     /// outside `self.entries.lock()`.
     fn delete_key_res(&self, key: &[u8]) -> Result<(), SyscallError> {
-        if !matches!(self.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH)
-            || key.len() != self.key_size as usize
+        if !matches!(
+            self.map_type,
+            BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+        ) || key.len() != self.key_size as usize
         {
             return Err(SyscallError::EINVAL);
         }
@@ -5995,6 +6687,25 @@ impl BpfMapState {
     }
 }
 
+/// Wrapper stored in `bpffs` for pinned maps so bpffs pins hold a user reference (`uref`)
+/// keeping `BPF_MAP_TYPE_PROG_ARRAY` slots alive while pinned and clearing on unlink.
+struct PinnedBpfMap {
+    state: Arc<BpfMapState>,
+}
+
+impl PinnedBpfMap {
+    fn new(state: Arc<BpfMapState>) -> Self {
+        state.inc_uref();
+        Self { state }
+    }
+}
+
+impl Drop for PinnedBpfMap {
+    fn drop(&mut self) {
+        self.state.dec_uref();
+    }
+}
+
 /// Defense-in-depth wrapper enforcing `BPF_F_RDONLY` / `BPF_F_WRONLY` FD access
 /// rights on maps bound into eBPF programs.
 struct RestrictedBpfMapRuntime {
@@ -6004,6 +6715,14 @@ struct RestrictedBpfMapRuntime {
 }
 
 impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
+    fn map_id(&self) -> u32 {
+        self.inner.id
+    }
+
+    fn can_write(&self) -> bool {
+        self.can_write
+    }
+
     fn map_type(&self) -> u32 {
         self.inner.map_type
     }
@@ -6023,11 +6742,25 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
         self.inner.lookup_copy(key, out)
     }
 
+    fn lookup_copy_cpu(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
+        if !self.can_read {
+            return false;
+        }
+        self.inner.lookup_copy_cpu(key, cpu_id, out)
+    }
+
     fn update_copy(&self, key: &[u8], val: &[u8], flags: u64) -> i64 {
         if !self.can_write {
             return SyscallError::EPERM as i64;
         }
         self.inner.update_copy(key, val, flags)
+    }
+
+    fn update_copy_cpu(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
+        if !self.can_write {
+            return SyscallError::EPERM as i64;
+        }
+        self.inner.update_copy_cpu(key, cpu_id, val, flags)
     }
 
     fn delete_key(&self, key: &[u8]) -> i64 {
@@ -6037,11 +6770,41 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
         self.inner.delete_key(key)
     }
 
+    fn lookup_tail_call(&self, index: u32) -> Option<Arc<dyn crate::ebpf::BpfTailCallTarget>> {
+        if !self.can_read {
+            return None;
+        }
+        self.inner.lookup_tail_call(index)
+    }
+
     fn ringbuf_output(&self, data: &[u8], flags: u64) -> i64 {
         if !self.can_write {
             return SyscallError::EPERM as i64;
         }
         self.inner.ringbuf_output(data, flags)
+    }
+
+    fn ringbuf_reserve(&self, size: u32, flags: u64) -> Option<u64> {
+        if !self.can_write {
+            return None;
+        }
+        self.inner.ringbuf_reserve(size, flags)
+    }
+
+    fn ringbuf_commit(&self, rec_pos: u64, data: &[u8], flags: u64) {
+        if self.can_write {
+            self.inner.ringbuf_commit(rec_pos, data, flags);
+        }
+    }
+
+    fn ringbuf_discard(&self, rec_pos: u64, size: u32, flags: u64) {
+        if self.can_write {
+            self.inner.ringbuf_discard(rec_pos, size, flags);
+        }
+    }
+
+    fn ringbuf_query(&self, flags: u64) -> u64 {
+        self.inner.ringbuf_query(flags)
     }
 }
 
@@ -6051,14 +6814,94 @@ pub struct BpfMapFile {
     pub can_write: bool,
 }
 
+impl BpfMapFile {
+    pub fn new(state: Arc<BpfMapState>, can_read: bool, can_write: bool) -> Self {
+        state.inc_uref();
+        Self {
+            state,
+            can_read,
+            can_write,
+        }
+    }
+}
+
+impl Drop for BpfMapFile {
+    fn drop(&mut self) {
+        self.state.dec_uref();
+    }
+}
+
+/// Extract `(Arc<BpfMapState>, can_read, owner_cgroup)` under `Process` lock for
+/// `mmap(2)` on a `BPF_MAP_TYPE_RINGBUF` file descriptor.
+pub(super) fn extract_bpf_ringbuf_for_mmap(
+    proc: &crate::process::Process,
+    fd: i32,
+) -> Option<(Arc<BpfMapState>, bool, crate::cgroup::CgroupId)> {
+    let fd_obj = proc.get_fd(fd)?;
+    let mf = fd_obj.as_any().downcast_ref::<BpfMapFile>()?;
+    if mf.state.map_type != BPF_MAP_TYPE_RINGBUF {
+        return None;
+    }
+    Some((Arc::clone(&mf.state), mf.can_read, proc.cgroup_id))
+}
+
+/// Validate Linux `libbpf` `BPF_MAP_TYPE_RINGBUF` `mmap(2)` parameters and return
+/// `(SharedAnonPages, page_offset)` strictly outside `Process` lock.
+///
+/// Exact Linux `kernel/bpf/ringbuf.c` mapping rules:
+/// - `offset == 0, len == 4096`: consumer page (`PROT_READ` or `PROT_READ | PROT_WRITE`).
+/// - `offset == 4096, len == 4096 + max_entries` or `4096 + 2 * max_entries`:
+///   producer page + (double-mapped) data ring — strictly READ-ONLY (`PROT_WRITE` -> `EPERM`).
+pub(super) fn init_bpf_ringbuf_mmap_backing(
+    state: &Arc<BpfMapState>,
+    can_read: bool,
+    owner_cgroup: crate::cgroup::CgroupId,
+    offset: u64,
+    length_aligned: usize,
+    is_shared: bool,
+    prot: i32,
+) -> Result<(Arc<crate::fork::SharedAnonPages>, usize), SyscallError> {
+    if state.map_type != BPF_MAP_TYPE_RINGBUF || !can_read {
+        return Err(SyscallError::EPERM);
+    }
+    if !is_shared || (prot & PROT_EXEC) != 0 || (offset & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let max_entries = state.max_entries as usize;
+    let data_pages = max_entries / 4096;
+    let is_write = (prot & PROT_WRITE) != 0;
+    let page_offset = (offset / 4096) as usize;
+
+    match (page_offset, length_aligned) {
+        (0, 4096) => {}
+        (1, len) if len == 4096 + max_entries || len == 4096 + 2 * max_entries => {
+            if is_write {
+                return Err(SyscallError::EPERM);
+            }
+        }
+        (0, len) if len == 8192 + max_entries || len == 8192 + 2 * max_entries => {
+            if is_write {
+                return Err(SyscallError::EPERM);
+            }
+        }
+        _ => return Err(SyscallError::EINVAL),
+    }
+
+    let rb = state
+        .ringbuf
+        .try_call_once(|| BpfRingBufBacking::try_new_shared(data_pages, owner_cgroup))?;
+    let pages = rb.pages.as_ref().ok_or(SyscallError::EINVAL)?;
+    Ok((Arc::clone(pages), page_offset))
+}
+
 impl crate::process::FileOps for BpfMapFile {
     fn clone_box(&self) -> Result<FileDescriptor, ()> {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
-        Ok(prepared.finalize(Self {
-            state: Arc::clone(&self.state),
-            can_read: self.can_read,
-            can_write: self.can_write,
-        }))
+        Ok(prepared.finalize(Self::new(
+            Arc::clone(&self.state),
+            self.can_read,
+            self.can_write,
+        )))
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -6076,9 +6919,92 @@ impl crate::process::FileOps for BpfMapFile {
     fn stat(&self) -> Result<VfsStat, SyscallError> {
         Ok(default_anon_stat(self.state.id as u64, 0o100600))
     }
+
+    fn try_poll_ready_fast(&self, events: u16) -> Option<u16> {
+        if self.state.map_type != BPF_MAP_TYPE_RINGBUF {
+            return None;
+        }
+        let ready = if self
+            .state
+            .ringbuf
+            .get()
+            .is_some_and(BpfRingBufBacking::has_unread)
+        {
+            (crate::poll::POLLIN | crate::poll::POLLRDNORM) as u16
+        } else {
+            0
+        };
+        Some(ready & events)
+    }
+
+    fn poll_arm(&self) -> crate::poll::PollArm {
+        if self.state.map_type != BPF_MAP_TYPE_RINGBUF {
+            return crate::poll::PollArm::AlwaysReady;
+        }
+        unsafe fn poll_read(ptr: *const ()) -> crate::poll::PollStatus {
+            let weak = alloc::sync::Weak::from_raw(ptr as *const BpfMapState);
+            let status = if let Some(state) = weak.upgrade() {
+                crate::poll::PollStatus {
+                    readable: state
+                        .ringbuf
+                        .get()
+                        .is_some_and(BpfRingBufBacking::has_unread),
+                    writable: false,
+                    hup: false,
+                    err: false,
+                    rdhup: false,
+                }
+            } else {
+                crate::poll::PollStatus {
+                    readable: false,
+                    writable: false,
+                    hup: true,
+                    err: false,
+                    rdhup: false,
+                }
+            };
+            let _ = alloc::sync::Weak::into_raw(weak);
+            status
+        }
+        unsafe fn poll_write(_ptr: *const ()) -> crate::poll::PollStatus {
+            crate::poll::PollStatus::default()
+        }
+        unsafe fn clone_owner(ptr: *const ()) -> *const () {
+            let weak = alloc::sync::Weak::from_raw(ptr as *const BpfMapState);
+            let cloned = weak.clone();
+            let _ = alloc::sync::Weak::into_raw(weak);
+            alloc::sync::Weak::into_raw(cloned) as *const ()
+        }
+        unsafe fn drop_owner(ptr: *const ()) {
+            drop(alloc::sync::Weak::from_raw(ptr as *const BpfMapState));
+        }
+        let raw = alloc::sync::Weak::into_raw(Arc::downgrade(&self.state)) as *const ();
+        let probe = unsafe {
+            crate::poll::OwnedPollProbe::from_raw_owned(
+                raw,
+                poll_read,
+                poll_write,
+                clone_owner,
+                drop_owner,
+            )
+        };
+        crate::poll::PollArm::Dyn {
+            probe,
+            write_end: false,
+            wait_key: None,
+        }
+    }
 }
 
 impl crate::ebpf::BpfMapRuntime for BpfMapState {
+    fn map_id(&self) -> u32 {
+        self.id
+    }
+
+    fn can_write(&self) -> bool {
+        true
+    }
+
     fn map_type(&self) -> u32 {
         self.map_type
     }
@@ -6092,13 +7018,20 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     }
 
     fn lookup_copy(&self, key: &[u8], out: &mut [u8]) -> bool {
+        self.lookup_copy_cpu(key, 0, out)
+    }
+
+    fn lookup_copy_cpu(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
         if key.len() != self.key_size as usize
             || out.len() != self.value_size as usize
-            || self.map_type == BPF_MAP_TYPE_RINGBUF
+            || matches!(
+                self.map_type,
+                BPF_MAP_TYPE_RINGBUF | BPF_MAP_TYPE_PROG_ARRAY
+            )
         {
             return false;
         }
-        if self.map_type == BPF_MAP_TYPE_ARRAY {
+        if self.is_array_like() {
             let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
             if idx >= self.max_entries {
                 return false;
@@ -6110,15 +7043,23 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             .iter()
             .position(|(k, _)| k.as_slice() == key)
         {
-            out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
-            // Promote hit to MRU tail for LRU_HASH without allocating or deallocating.
+            if self.is_percpu() {
+                let ncpus = self.num_cpus.max(1) as usize;
+                let cpu_idx = (cpu_id as usize) % ncpus;
+                let stride = bpf_percpu_stride(self.value_size);
+                let off = cpu_idx * stride;
+                let vsz = self.value_size as usize;
+                out.copy_from_slice(&entries.as_slice()[pos].1.as_slice()[off..off + vsz]);
+            } else {
+                out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+            }
             if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
                 if let Some(item) = entries.remove_retaining_capacity(pos) {
                     let _ = entries.push_reserved(item);
                 }
             }
             true
-        } else if self.map_type == BPF_MAP_TYPE_ARRAY {
+        } else if self.is_array_like() {
             out.fill(0);
             true
         } else {
@@ -6127,10 +7068,23 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     }
 
     fn update_copy(&self, key: &[u8], val: &[u8], flags: u64) -> i64 {
+        self.update_copy_cpu(key, 0, val, flags)
+    }
+
+    fn update_copy_cpu(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
+        if self.is_percpu() {
+            return match self.update_percpu_slot(key, cpu_id, val, flags) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            };
+        }
         if flags > BPF_EXIST
             || key.len() != self.key_size as usize
             || val.len() != self.value_size as usize
-            || self.map_type == BPF_MAP_TYPE_RINGBUF
+            || matches!(
+                self.map_type,
+                BPF_MAP_TYPE_RINGBUF | BPF_MAP_TYPE_PROG_ARRAY
+            )
         {
             return SyscallError::EINVAL as i64;
         }
@@ -6155,11 +7109,26 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         }
     }
 
+    fn lookup_tail_call(&self, index: u32) -> Option<Arc<dyn crate::ebpf::BpfTailCallTarget>> {
+        if self.map_type != BPF_MAP_TYPE_PROG_ARRAY || index >= self.max_entries {
+            return None;
+        }
+        let slots = self.prog_slots.lock();
+        slots
+            .as_slice()
+            .get(index as usize)
+            .and_then(|s| s.as_ref())
+            .map(|p| Arc::clone(p) as Arc<dyn crate::ebpf::BpfTailCallTarget>)
+    }
+
     fn ringbuf_output(&self, data: &[u8], flags: u64) -> i64 {
-        if self.map_type != BPF_MAP_TYPE_RINGBUF
-            || data.is_empty()
-            || !matches!(flags, 0 | BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP)
-        {
+        if self.map_type != BPF_MAP_TYPE_RINGBUF {
+            return SyscallError::EINVAL as i64;
+        }
+        if let Some(rb) = self.ringbuf.get() {
+            return rb.output(data, flags);
+        }
+        if data.is_empty() || !matches!(flags, 0 | BPF_RB_NO_WAKEUP | BPF_RB_FORCE_WAKEUP) {
             return SyscallError::EINVAL as i64;
         }
         let Ok(payload) = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, data)
@@ -6230,6 +7199,55 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             prepared = Some(prep);
         }
     }
+
+    fn ringbuf_reserve(&self, size: u32, flags: u64) -> Option<u64> {
+        if self.map_type != BPF_MAP_TYPE_RINGBUF {
+            return None;
+        }
+        self.ringbuf.get()?.reserve(size, flags)
+    }
+
+    fn ringbuf_commit(&self, rec_pos: u64, data: &[u8], flags: u64) {
+        if let Some(rb) = self.ringbuf.get() {
+            rb.commit(rec_pos, data, flags);
+        }
+    }
+
+    fn ringbuf_discard(&self, rec_pos: u64, size: u32, flags: u64) {
+        if let Some(rb) = self.ringbuf.get() {
+            rb.discard(rec_pos, size, flags);
+        }
+    }
+
+    fn ringbuf_query(&self, flags: u64) -> u64 {
+        self.ringbuf.get().map_or(0, |rb| rb.query(flags))
+    }
+}
+
+impl crate::ebpf::BpfTailCallTarget for BpfProgState {
+    fn prog_type(&self) -> u32 {
+        self.prog_type
+    }
+
+    fn execute_single_hop(
+        &self,
+        ctx: &[u8; crate::ebpf::BPF_STATIC_CTX_SIZE],
+        parent_env: &crate::ebpf::BpfExecEnv<'_>,
+        tail_call_cnt: u32,
+        remaining_loop_iters: u64,
+    ) -> crate::ebpf::BpfHopOutcome {
+        let mut child_env = parent_env.child_for_tail_call(
+            self.bound_maps.as_slice(),
+            self.prog_type,
+            tail_call_cnt,
+            remaining_loop_iters,
+        );
+        if let Some(ref jit) = self.jited_image {
+            jit.execute_single_hop(ctx, &mut child_env)
+        } else {
+            crate::ebpf::interpret_ebpf_single_hop(&self.verified, ctx, &mut child_env)
+        }
+    }
 }
 
 pub struct BpfProgState {
@@ -6259,7 +7277,8 @@ impl BpfProgState {
         let ktime = crate::time::monotonic_ns();
         let cpu_id = cpu_local::current_cpu_id() as u32;
         let mut env = crate::ebpf::BpfExecEnv::new(self.bound_maps.as_slice(), ktime, 0, 0)
-            .with_context(cpu_id, cgroup_id, [0u8; 16]);
+            .with_context(cpu_id, cgroup_id, [0u8; 16])
+            .with_tail_call_meta(self.prog_type, 0);
         let ret = if let Some(ref jit) = self.jited_image {
             jit.execute(&ctx_buf, &mut env)
         } else {
@@ -6913,6 +7932,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let map_flags = attr.u32_at(16);
             let mut name = [0u8; 16];
             name.copy_from_slice(&attr.raw[40..56]);
+            let mut num_cpus = 1u32;
             match map_type {
                 BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH => {
                     if key_size == 0
@@ -6929,6 +7949,42 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     if key_size != 4
                         || value_size == 0
                         || value_size > BPF_MAX_VAL_BYTES
+                        || max_entries == 0
+                        || max_entries > BPF_MAX_ENTRIES_CAP
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+                BPF_MAP_TYPE_PROG_ARRAY => {
+                    if key_size != 4
+                        || value_size != 4
+                        || max_entries == 0
+                        || max_entries > BPF_MAX_ENTRIES_CAP
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+                BPF_MAP_TYPE_PERCPU_HASH => {
+                    num_cpus = bpf_possible_cpus();
+                    let total_vsz = bpf_percpu_stride(value_size).saturating_mul(num_cpus as usize);
+                    if key_size == 0
+                        || key_size > BPF_MAX_KEY_BYTES
+                        || value_size == 0
+                        || value_size > BPF_MAX_VAL_BYTES
+                        || total_vsz > BPF_PERCPU_MAX_STORAGE_BYTES
+                        || max_entries == 0
+                        || max_entries > BPF_MAX_ENTRIES_CAP
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+                BPF_MAP_TYPE_PERCPU_ARRAY => {
+                    num_cpus = bpf_possible_cpus();
+                    let total_vsz = bpf_percpu_stride(value_size).saturating_mul(num_cpus as usize);
+                    if key_size != 4
+                        || value_size == 0
+                        || value_size > BPF_MAX_VAL_BYTES
+                        || total_vsz > BPF_PERCPU_MAX_STORAGE_BYTES
                         || max_entries == 0
                         || max_entries > BPF_MAX_ENTRIES_CAP
                     {
@@ -6953,6 +8009,27 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             let can_read = (map_flags & BPF_F_WRONLY) == 0;
             let can_write = (map_flags & BPF_F_RDONLY) == 0;
+            let mut prog_slots: mm::AdmittedVec<Option<Arc<BpfProgState>>> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                prog_slots
+                    .try_reserve(max_entries as usize)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for _ in 0..max_entries {
+                    prog_slots
+                        .try_push(None)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+            let ringbuf_once = spin::Once::new();
+            if map_type == BPF_MAP_TYPE_RINGBUF {
+                let owner_cgroup = current_pid()
+                    .and_then(|pid| crate::process::with_process_ref(pid, |p| p.lock().cgroup_id))
+                    .unwrap_or(0);
+                let rb_backing =
+                    BpfRingBufBacking::try_new_shared((max_entries as usize) / 4096, owner_cgroup)?;
+                ringbuf_once.call_once(|| rb_backing);
+            }
             let id = next_bpf_id()?;
             let state = Arc::try_new(BpfMapState {
                 id,
@@ -6962,22 +8039,19 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 max_entries,
                 map_flags,
                 name,
+                num_cpus,
+                uref: AtomicUsize::new(0),
+                owner_prog_type: AtomicU32::new(0),
                 entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                prog_slots: spin::Mutex::new(prog_slots),
+                ringbuf: ringbuf_once,
                 ringbuf_bytes: AtomicU64::new(0),
             })
             .map_err(|_| SyscallError::ENOMEM)?;
             register_weak_bpf_obj(&BPF_MAP_REGISTRY, id, &state)?;
-            install_anon_security_fd(
-                BpfMapFile {
-                    state,
-                    can_read,
-                    can_write,
-                },
-                true,
-            )
+            install_anon_security_fd(BpfMapFile::new(state, can_read, can_write), true)
         }
         BPF_MAP_LOOKUP_ELEM => {
-            use crate::ebpf::BpfMapRuntime;
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
             let val_ptr = attr.u64_at(16) as *mut u8;
@@ -6985,14 +8059,22 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
+            if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                let mut raw_idx = [0u8; 4];
+                copy_from_user(&mut raw_idx, key_ptr)?;
+                let idx = u32::from_ne_bytes(raw_idx);
+                let prog_id = st.lookup_prog_slot_id(idx).ok_or(SyscallError::ENOENT)?;
+                copy_to_user(val_ptr, &prog_id.to_ne_bytes())?;
+                return Ok(0);
+            }
             let mut key =
                 mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
             let mut val =
-                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.value_size as usize)
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.storage_val_size())
                     .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
-            if !st.lookup_copy(key.as_slice(), val.as_mut_slice()) {
+            if !st.lookup_full_copy(key.as_slice(), val.as_mut_slice()) {
                 return Err(SyscallError::ENOENT);
             }
             copy_to_user(val_ptr, val.as_slice())?;
@@ -7010,11 +8092,22 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
+            if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                let mut raw_idx = [0u8; 4];
+                let mut raw_fd = [0u8; 4];
+                copy_from_user(&mut raw_idx, key_ptr)?;
+                copy_from_user(&mut raw_fd, val_ptr)?;
+                let idx = u32::from_ne_bytes(raw_idx);
+                let prog_fd = i32::from_ne_bytes(raw_fd);
+                let prog = get_bpf_prog_state(prog_fd)?;
+                st.update_prog_slot(idx, prog, flags)?;
+                return Ok(0);
+            }
             let mut key =
                 mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
             let mut val =
-                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.value_size as usize)
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.storage_val_size())
                     .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
             copy_from_user(val.as_mut_slice(), val_ptr)?;
@@ -7025,7 +8118,17 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let map_fd = attr.u32_at(0) as i32;
             let key_ptr = attr.u64_at(8) as *const u8;
             let st = get_bpf_map_state_with_access(map_fd, false, true)?;
-            if !matches!(st.map_type, BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH) {
+            if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                let mut raw_idx = [0u8; 4];
+                copy_from_user(&mut raw_idx, key_ptr)?;
+                let idx = u32::from_ne_bytes(raw_idx);
+                st.delete_prog_slot(idx)?;
+                return Ok(0);
+            }
+            if !matches!(
+                st.map_type,
+                BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+            ) {
                 return Err(SyscallError::EINVAL);
             }
             let mut key =
@@ -7043,7 +8146,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if st.map_type == BPF_MAP_TYPE_RINGBUF {
                 return Err(SyscallError::EINVAL);
             }
-            if st.map_type == BPF_MAP_TYPE_ARRAY {
+            if matches!(
+                st.map_type,
+                BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY | BPF_MAP_TYPE_PROG_ARRAY
+            ) {
                 let next_idx = if key_ptr.is_null() {
                     0u32
                 } else {
@@ -7133,16 +8239,43 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             let mut bound_map_keys: mm::AdmittedVec<(u32, bool, bool)> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            let mut prog_array_maps: mm::AdmittedVec<Arc<BpfMapState>> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             let mut verify_log = if log_level > 0 {
                 Some(mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
             } else {
                 None
             };
+            // Linux capability & program-type separation (P0-4): `bpf_probe_read*`
+            // helpers require both a tracing prog_type and `CAP_PERFMON`/`CAP_SYS_ADMIN`.
+            let is_tracing_prog = matches!(
+                prog_type,
+                BPF_PROG_TYPE_KPROBE
+                    | BPF_PROG_TYPE_TRACEPOINT
+                    | BPF_PROG_TYPE_PERF_EVENT
+                    | BPF_PROG_TYPE_LSM
+            );
+            let allow_probe_read = is_tracing_prog
+                && (current_has_root_cap(CAP_PERFMON)? || current_has_root_cap(CAP_SYS_ADMIN)?);
 
-            let verify_res = crate::ebpf::verify_ebpf_program(
+            let verify_res = crate::ebpf::verify_ebpf_program_with_policy(
                 insns.as_slice(),
                 |map_fd| {
                     let (map_state, can_read, can_write) = get_bpf_map_file_access(map_fd)?;
+                    if map_state.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                        // Read-only compatibility check during verification; latch
+                        // `owner_prog_type` only after verification succeeds (P2-3).
+                        map_state.check_prog_type_compat(prog_type)?;
+                        if !prog_array_maps
+                            .as_slice()
+                            .iter()
+                            .any(|m| m.id == map_state.id)
+                        {
+                            prog_array_maps
+                                .try_push(Arc::clone(&map_state))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                    }
                     let map_key = (map_state.id, can_read, can_write);
                     if let Some(existing_idx) =
                         bound_map_keys.as_slice().iter().position(|&k| k == map_key)
@@ -7187,6 +8320,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     Ok(meta)
                 },
                 verify_log.as_mut(),
+                allow_probe_read,
             );
 
             if let Some(ref log_bytes) = verify_log {
@@ -7203,6 +8337,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
 
             let verified = verify_res?;
+            // Latch `owner_prog_type` on bound `PROG_ARRAY` maps only after verification succeeds.
+            for pa_map in prog_array_maps.as_slice() {
+                pa_map.check_or_pin_prog_type(prog_type)?;
+            }
 
             // Compile to native x86_64 machine code and seal into W^X RX pages in
             // `mm::BPF_JIT_REGION` (falling back to the verified interpreter if the
@@ -7293,7 +8431,8 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     pid_tgid,
                     uid_gid,
                 )
-                .with_context(cpu_id, cgroup_id, comm);
+                .with_context(cpu_id, cgroup_id, comm)
+                .with_tail_call_meta(prog.prog_type, 0);
                 last_retval = if let Some(ref jit) = prog.jited_image {
                     jit.execute(&ctx_buf, &mut env)
                 } else {
@@ -7346,7 +8485,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     let fd_obj = proc.get_fd(bpf_fd).ok_or(SyscallError::EBADF)?;
                     let any = fd_obj.as_any();
                     if let Some(m) = any.downcast_ref::<BpfMapFile>() {
-                        return Ok(Arc::clone(&m.state) as Arc<dyn core::any::Any + Send + Sync>);
+                        let pinned = Arc::try_new(PinnedBpfMap::new(Arc::clone(&m.state)))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        return Ok(pinned as Arc<dyn core::any::Any + Send + Sync>);
                     }
                     if let Some(p) = any.downcast_ref::<BpfProgFile>() {
                         return Ok(Arc::clone(&p.state) as Arc<dyn core::any::Any + Send + Sync>);
@@ -7373,15 +8514,20 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let obj = with_user_path_str(pathname_ptr, |path| {
                 (cb.get_obj)(path, want_read, want_write)
             })?;
+            if let Ok(pinned_map) = Arc::downcast::<PinnedBpfMap>(Arc::clone(&obj)) {
+                let map_state = Arc::clone(&pinned_map.state);
+                let (can_read, can_write) =
+                    bpf_map_effective_access(map_state.map_flags, file_flags)?;
+                return install_anon_security_fd(
+                    BpfMapFile::new(map_state, can_read, can_write),
+                    true,
+                );
+            }
             if let Ok(map_state) = Arc::downcast::<BpfMapState>(Arc::clone(&obj)) {
                 let (can_read, can_write) =
                     bpf_map_effective_access(map_state.map_flags, file_flags)?;
                 return install_anon_security_fd(
-                    BpfMapFile {
-                        state: map_state,
-                        can_read,
-                        can_write,
-                    },
+                    BpfMapFile::new(map_state, can_read, can_write),
                     true,
                 );
             }
@@ -7818,14 +8964,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let state =
                 lookup_weak_bpf_obj(&BPF_MAP_REGISTRY, map_id).ok_or(SyscallError::ENOENT)?;
             let (can_read, can_write) = bpf_map_effective_access(state.map_flags, open_flags)?;
-            install_anon_security_fd(
-                BpfMapFile {
-                    state,
-                    can_read,
-                    can_write,
-                },
-                true,
-            )
+            install_anon_security_fd(BpfMapFile::new(state, can_read, can_write), true)
         }
         BPF_LINK_GET_FD_BY_ID => {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
@@ -7993,7 +9132,12 @@ mod uring_wave4_tests {
             max_entries: 2,
             map_flags: 0,
             name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
         })
         .expect("lru map");
@@ -8030,7 +9174,12 @@ mod uring_wave4_tests {
             max_entries: 1,
             map_flags: 0,
             name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
         })
         .expect("lru1 map");
@@ -8135,7 +9284,12 @@ mod uring_wave4_tests {
             max_entries: 16,
             map_flags: 0,
             name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
         })
         .expect("ringbuf map");
@@ -8228,6 +9382,241 @@ mod uring_wave4_tests {
         assert_eq!(
             child.resolve_group_leader().expect("leader resolved").id,
             501
+        );
+    }
+
+    #[test]
+    fn bpf_percpu_prog_array_and_ringbuf_wire_protocol() {
+        use crate::ebpf::BpfMapRuntime;
+        mm::publish_heap_budgets();
+
+        // 1. BPF_MAP_TYPE_PERCPU_HASH & PERCPU_ARRAY: 8-byte stride per CPU + per-CPU isolation.
+        let pc_hash = Arc::try_new(BpfMapState {
+            id: 9101,
+            map_type: BPF_MAP_TYPE_PERCPU_HASH,
+            key_size: 4,
+            value_size: 5, // stride rounds up to 8 bytes per CPU!
+            max_entries: 4,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 2,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("percpu hash");
+        assert_eq!(pc_hash.storage_val_size(), 16); // 2 CPUs * 8-byte aligned stride
+        assert_eq!(
+            pc_hash.update_copy_cpu(&1u32.to_ne_bytes(), 0, b"CPU0!", BPF_ANY),
+            0
+        );
+        assert_eq!(
+            pc_hash.update_copy_cpu(&1u32.to_ne_bytes(), 1, b"CPU1!", BPF_ANY),
+            0
+        );
+        let mut v0 = [0u8; 5];
+        let mut v1 = [0u8; 5];
+        assert!(pc_hash.lookup_copy_cpu(&1u32.to_ne_bytes(), 0, &mut v0));
+        assert!(pc_hash.lookup_copy_cpu(&1u32.to_ne_bytes(), 1, &mut v1));
+        assert_eq!(&v0, b"CPU0!");
+        assert_eq!(&v1, b"CPU1!");
+        let mut full = [0u8; 16];
+        assert!(pc_hash.lookup_full_copy(&1u32.to_ne_bytes(), &mut full));
+        assert_eq!(&full[0..5], b"CPU0!");
+        assert_eq!(&full[5..8], &[0, 0, 0]);
+        assert_eq!(&full[8..13], b"CPU1!");
+        assert_eq!(pc_hash.delete_key(&1u32.to_ne_bytes()), 0);
+        assert!(!pc_hash.lookup_copy_cpu(&1u32.to_ne_bytes(), 0, &mut v0));
+
+        let pc_arr = Arc::try_new(BpfMapState {
+            id: 9102,
+            map_type: BPF_MAP_TYPE_PERCPU_ARRAY,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 2,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 2,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("percpu array");
+        let mut zero_slot = [0xffu8; 8];
+        assert!(pc_arr.lookup_copy_cpu(&0u32.to_ne_bytes(), 1, &mut zero_slot));
+        assert_eq!(zero_slot, [0u8; 8]);
+        assert_eq!(
+            pc_arr.update_copy_cpu(&0u32.to_ne_bytes(), 1, &99u64.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert!(pc_arr.lookup_copy_cpu(&0u32.to_ne_bytes(), 0, &mut zero_slot));
+        assert_eq!(u64::from_ne_bytes(zero_slot), 0);
+        assert!(pc_arr.lookup_copy_cpu(&0u32.to_ne_bytes(), 1, &mut zero_slot));
+        assert_eq!(u64::from_ne_bytes(zero_slot), 99);
+
+        // 2. BPF_MAP_TYPE_PROG_ARRAY: slot update/lookup/delete, prog_type check, and uref cycle break.
+        let mut slots = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        slots.try_reserve(2).expect("reserve slots");
+        assert!(slots.try_push(None).is_ok());
+        assert!(slots.try_push(None).is_ok());
+        let pa = Arc::try_new(BpfMapState {
+            id: 9103,
+            map_type: BPF_MAP_TYPE_PROG_ARRAY,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 2,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(slots),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("prog array");
+        let raw_noop = [[0xb7, 0, 0, 0, 42, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+        let verified_ok =
+            crate::ebpf::verify_ebpf_program(&raw_noop, |_| Err(SyscallError::EBADF), None)
+                .expect("verify noop");
+        let prog_a = Arc::try_new(BpfProgState {
+            id: 7001,
+            prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
+            insn_cnt: 2,
+            name: [0u8; 16],
+            verified: verified_ok,
+            bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            jited_image: None,
+            jited_len: 0,
+        })
+        .expect("prog a");
+        let verified_b =
+            crate::ebpf::verify_ebpf_program(&raw_noop, |_| Err(SyscallError::EBADF), None)
+                .expect("verify noop b");
+        let prog_b_wrong = Arc::try_new(BpfProgState {
+            id: 7002,
+            prog_type: BPF_PROG_TYPE_XDP,
+            insn_cnt: 2,
+            name: [0u8; 16],
+            verified: verified_b,
+            bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            jited_image: None,
+            jited_len: 0,
+        })
+        .expect("prog b");
+
+        let map_fd_handle = BpfMapFile::new(Arc::clone(&pa), true, true);
+        // Failing `BPF_EXIST` on an empty slot must NOT latch `owner_prog_type` (P2-3).
+        assert_eq!(
+            pa.update_prog_slot(0, Arc::clone(&prog_b_wrong), BPF_EXIST),
+            Err(SyscallError::ENOENT)
+        );
+        assert_eq!(pa.owner_prog_type.load(Ordering::Acquire), 0);
+        pa.update_prog_slot(0, Arc::clone(&prog_a), BPF_ANY)
+            .expect("insert prog_a");
+        assert_eq!(pa.lookup_prog_slot_id(0), Some(7001));
+        assert!(pa.lookup_tail_call(0).is_some());
+        // Mismatched prog_type rejected.
+        assert_eq!(
+            pa.update_prog_slot(1, prog_b_wrong, BPF_ANY),
+            Err(SyscallError::EINVAL)
+        );
+        // Dropping last BpfMapFile drops uref 1 -> 0, clears prog_slots, and rejects
+        // subsequent `update_prog_slot` with EBADF (P1-2 TOCTOU prevention).
+        drop(map_fd_handle);
+        assert_eq!(pa.lookup_prog_slot_id(0), None);
+        assert!(pa.lookup_tail_call(0).is_none());
+        assert_eq!(
+            pa.update_prog_slot(0, Arc::clone(&prog_a), BPF_ANY),
+            Err(SyscallError::EBADF)
+        );
+
+        // 3. Standard Linux `BPF_MAP_TYPE_RINGBUF` wire protocol (`BUSY_BIT`, `DISCARD_BIT`, wraparound).
+        let rb_once = spin::Once::new();
+        rb_once.call_once(|| BpfRingBufBacking::try_new_hosted(64).expect("hosted 64B ringbuf"));
+        let rb_map = Arc::try_new(BpfMapState {
+            id: 9104,
+            map_type: BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: 4096,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: rb_once,
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("rb map");
+        let rb = rb_map.ringbuf.get().unwrap();
+        assert!(!rb.has_unread());
+        assert_eq!(rb_map.ringbuf_query(BPF_RB_RING_SIZE), 64);
+
+        // Reserve 12 bytes (8B hdr + 12B -> rounded to 24B): BUSY_BIT hides record until commit.
+        let p1 = rb_map.ringbuf_reserve(12, 0).expect("reserve 1");
+        assert!(!rb.has_unread());
+        assert!(rb_map.ringbuf_pop().is_none());
+        // Reserve 16 bytes (8B hdr + 16B = 24B) and discard it.
+        let p2 = rb_map.ringbuf_reserve(16, 0).expect("reserve 2");
+        rb_map.ringbuf_discard(p2, 16, 0);
+        // Commit p1 -> now readable!
+        rb_map.ringbuf_commit(p1, b"hello-ring!!", 0);
+        assert!(rb.has_unread());
+        assert_eq!(rb_map.ringbuf_query(BPF_RB_PROD_POS), 48);
+        assert_eq!(rb_map.ringbuf_query(BPF_RB_AVAIL_DATA), 48);
+        assert_eq!(rb_map.ringbuf_pop().unwrap().as_slice(), b"hello-ring!!");
+        // Discarded p2 is skipped cleanly when popping again.
+        assert!(rb_map.ringbuf_pop().is_none());
+        assert_eq!(rb_map.ringbuf_query(BPF_RB_CONS_POS), 48);
+        // Wraparound record: 48..72 wraps across 64-byte ring boundary!
+        assert_eq!(rb_map.ringbuf_output(b"WRAPAROUND-PAYLOAD!!", 0), 0);
+        // Untrusted misaligned consumer_pos written by userspace must be rejected cleanly (P0-2).
+        let saved_cons = rb.load_cons_pos();
+        rb.store_cons_pos(saved_cons + 7);
+        assert!(!rb.has_unread());
+        assert!(rb_map.ringbuf_pop().is_none());
+        rb.store_cons_pos(saved_cons);
+        assert_eq!(
+            rb_map.ringbuf_pop().unwrap().as_slice(),
+            b"WRAPAROUND-PAYLOAD!!"
+        );
+
+        // 4. `init_bpf_ringbuf_mmap_backing` rejects PROT_WRITE on producer/data pages & invalid flags.
+        assert_eq!(
+            init_bpf_ringbuf_mmap_backing(
+                &rb_map,
+                true,
+                0,
+                4096,
+                4096 + 8192,
+                true,
+                PROT_READ | PROT_WRITE
+            )
+            .err(),
+            Some(SyscallError::EPERM)
+        );
+        assert_eq!(
+            init_bpf_ringbuf_mmap_backing(&rb_map, false, 0, 0, 4096, true, PROT_READ).err(),
+            Some(SyscallError::EPERM)
+        );
+        assert_eq!(
+            init_bpf_ringbuf_mmap_backing(&rb_map, true, 0, 0, 4096, false, PROT_READ).err(),
+            Some(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            init_bpf_ringbuf_mmap_backing(&rb_map, true, 0, 0, 4096, true, PROT_READ | PROT_EXEC)
+                .err(),
+            Some(SyscallError::EINVAL)
         );
     }
 }
