@@ -403,6 +403,10 @@ struct LruList {
     sweep_exhausted: bool,
     /// `GlobalPageCache::sweep_epoch` at which `sweep_exhausted` was latched.
     sweep_exhausted_epoch: u64,
+    /// Number of consecutive epoch-triggered restarts in the current zero-progress
+    /// allocator sweep (capped at 1 so sustained activity hands off to the live
+    /// OOM scan instead of looping indefinitely in `shrink_nonblocking`).
+    sweep_restarts: u8,
 }
 
 impl LruList {
@@ -424,6 +428,7 @@ impl LruList {
             sweep_start_epoch: 0,
             sweep_exhausted: false,
             sweep_exhausted_epoch: 0,
+            sweep_restarts: 0,
         }
     }
 
@@ -434,6 +439,7 @@ impl LruList {
         self.sweep_start_epoch = 0;
         self.sweep_exhausted = false;
         self.sweep_exhausted_epoch = 0;
+        self.sweep_restarts = 0;
     }
 
     #[inline]
@@ -996,9 +1002,6 @@ impl GlobalPageCache {
             if lru_idx != u64::MAX {
                 let mut lru = self.lru.lock();
                 lru.touch(lru_idx);
-                if lru.sweep_phase != SweepPhase::Idle {
-                    self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
-                }
                 self.sync_lru_counts(&lru);
             }
 
@@ -1760,12 +1763,16 @@ impl GlobalPageCache {
                         lru.sweep_remaining = lru.active_count;
                     } else {
                         let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
-                        if now_epoch != lru.sweep_start_epoch {
-                            lru.reset_sweep();
+                        if now_epoch != lru.sweep_start_epoch && lru.sweep_restarts == 0 {
+                            lru.sweep_phase = SweepPhase::Idle;
+                            lru.sweep_remaining = 0;
+                            lru.sweep_exhausted = false;
+                            lru.sweep_restarts = 1;
                             continue;
                         }
                         lru.sweep_phase = SweepPhase::Idle;
                         lru.sweep_remaining = 0;
+                        lru.sweep_restarts = 0;
                         lru.sweep_exhausted = true;
                         lru.sweep_exhausted_epoch = now_epoch;
                         return (None, total_extra, true);
@@ -1773,12 +1780,16 @@ impl GlobalPageCache {
                 }
                 SweepPhase::Active if lru.sweep_remaining == 0 => {
                     let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
-                    if now_epoch != lru.sweep_start_epoch {
-                        lru.reset_sweep();
+                    if now_epoch != lru.sweep_start_epoch && lru.sweep_restarts == 0 {
+                        lru.sweep_phase = SweepPhase::Idle;
+                        lru.sweep_remaining = 0;
+                        lru.sweep_exhausted = false;
+                        lru.sweep_restarts = 1;
                         continue;
                     }
                     lru.sweep_phase = SweepPhase::Idle;
                     lru.sweep_remaining = 0;
+                    lru.sweep_restarts = 0;
                     lru.sweep_exhausted = true;
                     lru.sweep_exhausted_epoch = now_epoch;
                     return (None, total_extra, true);
@@ -3388,10 +3399,11 @@ mod tests {
         assert_eq!(sweep_cache.active_inactive_counts(), (0, 90));
 
         // Now all 90 remaining pages are pinned with no new admissions: even if
-        // kswapd scans pinned pages between allocator passes, bounded passes
-        // still converge cleanly and `shrink_nonblocking_for_oom` reports
-        // `(0, false)` immediately.
+        // readers hit a pinned page (`find_get_page`) and kswapd scans pinned
+        // pages between allocator passes, bounded passes still converge cleanly
+        // to `(0, false)` and hand off to `shrink_nonblocking_for_oom`.
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
+        assert!(sweep_cache.find_get_page(113, 1).is_some());
         let _ = sweep_cache.shrink_nonblocking_budgeted(1, 60, false);
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, false));
         assert_eq!(sweep_cache.shrink_nonblocking_for_oom(64), (0, false));
