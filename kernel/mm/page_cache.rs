@@ -1021,13 +1021,14 @@ impl GlobalPageCache {
     /// Lock ordering: index lock -> LRU lock (same as find_get_page/add_to_cache).
     /// To avoid deadlock, we release LRU before acquiring the index lock.
     pub fn shrink(&self, nr_to_reclaim: usize) -> usize {
-        self.shrink_matching(nr_to_reclaim, None, false)
+        self.shrink_matching(nr_to_reclaim, None, false).0
     }
 
     /// Nonblocking variant for allocator-triggered low-watermark/OOM reclaim:
-    /// bails out cleanly if `self.lru` or `self.index` is currently held (for
-    /// example by `add_to_cache` growing the index on the same CPU).
-    pub fn shrink_nonblocking(&self, nr_to_reclaim: usize) -> usize {
+    /// returns `(reclaimed, contended)`, bailing out with `contended = true` if
+    /// `self.lru` or `self.index` is currently held so OOM defers victim
+    /// selection instead of killing on transient lock contention.
+    pub fn shrink_nonblocking(&self, nr_to_reclaim: usize) -> (usize, bool) {
         self.shrink_matching(nr_to_reclaim, None, true)
     }
 
@@ -1036,6 +1037,7 @@ impl GlobalPageCache {
     /// evicting another tenant merely to retry the same charge.
     fn shrink_owner(&self, owner_cgroup_id: u64, nr_to_reclaim: usize) -> usize {
         self.shrink_matching(nr_to_reclaim, Some(owner_cgroup_id), false)
+            .0
     }
 
     fn shrink_matching(
@@ -1043,8 +1045,9 @@ impl GlobalPageCache {
         nr_to_reclaim: usize,
         owner_cgroup_id: Option<u64>,
         nonblocking: bool,
-    ) -> usize {
+    ) -> (usize, bool) {
         let mut reclaimed = 0;
+        let mut contended = false;
         let mut scanned = 0usize;
         let max_scan = self.nr_pages.load(Ordering::Relaxed) as usize;
 
@@ -1055,6 +1058,7 @@ impl GlobalPageCache {
             let (detached_idx, page) = {
                 let mut lru = if nonblocking {
                     let Some(guard) = self.lru.try_lock() else {
+                        contended = true;
                         break;
                     };
                     guard
@@ -1077,6 +1081,7 @@ impl GlobalPageCache {
                 let Some(guard) = self.index.try_write() else {
                     let mut lru = self.lru.lock();
                     lru.restore_detached(detached_idx, page);
+                    contended = true;
                     break;
                 };
                 guard
@@ -1131,7 +1136,7 @@ impl GlobalPageCache {
             // Physical frame is freed by Drop impl when Arc refcount reaches 0
         }
 
-        reclaimed
+        (reclaimed, contended)
     }
 
     /// Return the age in milliseconds of the oldest dirty page currently in the
@@ -1705,6 +1710,25 @@ pub fn maybe_run_background_writeback(now_ms: u64) -> usize {
     flushed
 }
 
+/// Nonblocking allocator/OOM reclaim returning `(reclaimed_pages, contended)`.
+///
+/// When `contended` is `true`, clean evictable pages may remain behind a held
+/// page-cache lock and callers such as the OOM killer should defer victim
+/// selection rather than killing on transient lock contention.
+pub fn reclaim_pages_with_status(nr_to_reclaim: usize) -> (usize, bool) {
+    if nr_to_reclaim == 0 {
+        return (0, false);
+    }
+    let (reclaimed, contended) = PAGE_CACHE.shrink_nonblocking(nr_to_reclaim);
+    if reclaimed < nr_to_reclaim
+        && (PAGE_CACHE.nr_dirty.load(Ordering::Relaxed) > 0
+            || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
+    {
+        request_background_writeback();
+    }
+    (reclaimed, contended)
+}
+
 /// Reclaim memory by evicting clean LRU pages immediately and signaling deferred
 /// background writeback if clean eviction fell short of `nr_to_reclaim`.
 ///
@@ -1713,17 +1737,7 @@ pub fn maybe_run_background_writeback(now_ms: u64) -> usize {
 /// or low-level memory locks. Returns the exact number of clean physical pages
 /// evicted.
 pub fn reclaim_pages(nr_to_reclaim: usize) -> usize {
-    if nr_to_reclaim == 0 {
-        return 0;
-    }
-    let reclaimed = PAGE_CACHE.shrink_nonblocking(nr_to_reclaim);
-    if reclaimed < nr_to_reclaim
-        && (PAGE_CACHE.nr_dirty.load(Ordering::Relaxed) > 0
-            || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
-    {
-        request_background_writeback();
-    }
-    reclaimed
+    reclaim_pages_with_status(nr_to_reclaim).0
 }
 
 // focused policy probes. These callbacks deliberately contain no heap
@@ -2115,15 +2129,13 @@ pub trait MemoryPressureHandler: Send + Sync {
 /// Page cache memory pressure handler
 pub struct PageCachePressureHandler;
 
-impl MemoryPressureHandler for PageCachePressureHandler {
-    fn on_memory_pressure(&self, nr_pages_needed: usize) -> usize {
-        // First, try to reclaim clean pages
-        let freed = reclaim_pages(nr_pages_needed);
+impl PageCachePressureHandler {
+    /// Reclaim clean pages under memory pressure and report whether a
+    /// page-cache lock was contended during the scan.
+    pub fn on_memory_pressure_with_status(&self, nr_pages_needed: usize) -> (usize, bool) {
+        let (freed, contended) = reclaim_pages_with_status(nr_pages_needed);
 
-        if freed < nr_pages_needed {
-            // Not enough clean pages, need to writeback dirty pages first
-            // In a real implementation, this would trigger async writeback
-            // For now, we just report how many we could free
+        if freed < nr_pages_needed && !contended {
             klog!(
                 Warn,
                 "Page cache: memory pressure, freed {} pages (needed {})",
@@ -2132,7 +2144,13 @@ impl MemoryPressureHandler for PageCachePressureHandler {
             );
         }
 
-        freed
+        (freed, contended)
+    }
+}
+
+impl MemoryPressureHandler for PageCachePressureHandler {
+    fn on_memory_pressure(&self, nr_pages_needed: usize) -> usize {
+        self.on_memory_pressure_with_status(nr_pages_needed).0
     }
 }
 
@@ -2245,5 +2263,30 @@ mod tests {
         assert!(after.dirty_writeback_runs >= before.dirty_writeback_runs + 1);
         assert!(after.dirty_writeback_flushed >= before.dirty_writeback_flushed + 4);
         DIRTY_WRITEBACK_HOOK.store(prev, Ordering::Release);
+    }
+
+    #[test]
+    fn page_cache_nonblocking_shrink_reports_contention_and_restores_lru() {
+        let cache = GlobalPageCache::new(8);
+        let p = find_or_create_page_in(&cache, 108, 0, 1, |_, _| true, noop_uncharge, || Some(202))
+            .expect("insert page");
+        p.set_state(PageState::Uptodate);
+        drop(p);
+
+        // Holding `index.read()` simulates a concurrent lookup on another CPU:
+        // nonblocking reclaim must report `contended = true` and restore the
+        // detached LRU entry intact so the page remains reclaimable afterward.
+        let index_reader = cache.index.read();
+        assert_eq!(cache.shrink_nonblocking(1), (0, true));
+        drop(index_reader);
+
+        // Holding `lru.lock()` must also report `contended = true` without spinning.
+        let lru_guard = cache.lru.lock();
+        assert_eq!(cache.shrink_nonblocking(1), (0, true));
+        drop(lru_guard);
+
+        // Once locks are released, the restored clean page reclaims normally.
+        assert_eq!(cache.shrink_nonblocking(1), (1, false));
+        assert_eq!(cache.stats().nr_pages, 0);
     }
 }
