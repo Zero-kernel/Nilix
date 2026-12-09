@@ -1,0 +1,1607 @@
+//! Linux `nf_tables` packet-filtering datapath engine (`NETLINK_NETFILTER`).
+//!
+//! Compiles standard Linux `NFTA_RULE_EXPRESSIONS` netlink expression byte streams
+//! (`payload`, `meta`, `cmp`, `bitwise`, `immediate`, `counter`, `ct`, `reject`,
+//! `byteorder`) into an immutable per-namespace [`NsNftSnapshot`] stored behind
+//! `Arc` for lock-free, allocation-free packet evaluation across all 5 netfilter
+//! hooks (`PRE_ROUTING`, `LOCAL_IN`, `FORWARD`, `LOCAL_OUT`, `POST_ROUTING`).
+//!
+//! # Fast-Path & Lock Ordering
+//!
+//! - When no `nf_tables` base chains are registered (`NFT_ACTIVE_BASE_CHAINS == 0`),
+//!   [`evaluate_hook`] returns [`NftVerdict::Accept`] after a single `Acquire`
+//!   atomic load (zero lock acquisitions, zero overhead on default traffic).
+//! - Packet evaluation briefly takes `NFT_DATAPATH.read()` ONLY to clone the
+//!   per-namespace `Arc<NsNftSnapshot>`, drops the lock immediately, and executes
+//!   the register VM strictly lock-free (updating rule counters via `AtomicU64`).
+//! - `NFT_DATAPATH` is a strict leaf `RwLock` inside crate `net`.
+
+use alloc::sync::Arc;
+use core::cmp::Ordering as CmpOrdering;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use spin::RwLock;
+
+use mm::fallible_map::FallibleOrderedMap;
+use mm::{AdmittedString, AdmittedVec, HeapClass};
+
+// ============================================================================
+// Linux UAPI Constants (`uapi/linux/netfilter.h`, `nf_tables.h`)
+// ============================================================================
+
+/// Address families (`NFPROTO_*`).
+pub const NFPROTO_UNSPEC: u8 = 0;
+pub const NFPROTO_INET: u8 = 1;
+pub const NFPROTO_IPV4: u8 = 2;
+pub const NFPROTO_IPV6: u8 = 10;
+
+/// Netfilter inet hooks (`NF_INET_*`).
+pub const NF_INET_PRE_ROUTING: u32 = 0;
+pub const NF_INET_LOCAL_IN: u32 = 1;
+pub const NF_INET_FORWARD: u32 = 2;
+pub const NF_INET_LOCAL_OUT: u32 = 3;
+pub const NF_INET_POST_ROUTING: u32 = 4;
+pub const NF_INET_NUMHOOKS: usize = 5;
+
+/// Netfilter base verdicts (`NF_*`).
+pub const NF_DROP: u32 = 0;
+pub const NF_ACCEPT: u32 = 1;
+pub const NF_STOLEN: u32 = 2;
+pub const NF_QUEUE: u32 = 3;
+pub const NF_REPEAT: u32 = 4;
+
+/// `nf_tables` extended verdicts (`NFT_*`, encoded as signed `i32`).
+pub const NFT_CONTINUE: i32 = -1;
+pub const NFT_BREAK: i32 = -2;
+pub const NFT_JUMP: i32 = -3;
+pub const NFT_GOTO: i32 = -4;
+pub const NFT_RETURN: i32 = -5;
+
+/// `NFTA_TABLE_FLAGS` bit indicating the table is dormant (disabled on datapath).
+pub const NFT_TABLE_F_DORMANT: u32 = 1 << 0;
+
+/// Netlink attribute flags mask (strips `NLA_F_NESTED` / `NLA_F_NET_BYTEORDER`).
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+/// `NFTA_LIST_*` / `NFTA_EXPR_*` / `NFTA_DATA_*` / `NFTA_VERDICT_*`.
+const NFTA_LIST_ELEM: u16 = 1;
+const NFTA_EXPR_NAME: u16 = 1;
+const NFTA_EXPR_DATA: u16 = 2;
+const NFTA_DATA_VALUE: u16 = 1;
+const NFTA_DATA_VERDICT: u16 = 2;
+const NFTA_VERDICT_CODE: u16 = 1;
+const NFTA_VERDICT_CHAIN: u16 = 2;
+
+/// `NFTA_PAYLOAD_*`.
+const NFTA_PAYLOAD_DREG: u16 = 1;
+const NFTA_PAYLOAD_BASE: u16 = 2;
+const NFTA_PAYLOAD_OFFSET: u16 = 3;
+const NFTA_PAYLOAD_LEN: u16 = 4;
+pub const NFT_PAYLOAD_LL_HEADER: u32 = 0;
+pub const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
+pub const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
+
+/// `NFTA_META_*`.
+const NFTA_META_DREG: u16 = 1;
+const NFTA_META_KEY: u16 = 2;
+pub const NFT_META_LEN: u32 = 0;
+pub const NFT_META_PROTOCOL: u32 = 1;
+pub const NFT_META_PRIORITY: u32 = 2;
+pub const NFT_META_MARK: u32 = 3;
+pub const NFT_META_IIF: u32 = 4;
+pub const NFT_META_OIF: u32 = 5;
+pub const NFT_META_IIFNAME: u32 = 6;
+pub const NFT_META_OIFNAME: u32 = 7;
+pub const NFT_META_NFPROTO: u32 = 15;
+pub const NFT_META_L4PROTO: u32 = 16;
+
+/// `NFTA_CMP_*`.
+const NFTA_CMP_SREG: u16 = 1;
+const NFTA_CMP_OP: u16 = 2;
+const NFTA_CMP_DATA: u16 = 3;
+pub const NFT_CMP_EQ: u32 = 0;
+pub const NFT_CMP_NEQ: u32 = 1;
+pub const NFT_CMP_LT: u32 = 2;
+pub const NFT_CMP_LTE: u32 = 3;
+pub const NFT_CMP_GT: u32 = 4;
+pub const NFT_CMP_GTE: u32 = 5;
+
+/// `NFTA_BITWISE_*`.
+const NFTA_BITWISE_SREG: u16 = 1;
+const NFTA_BITWISE_DREG: u16 = 2;
+const NFTA_BITWISE_LEN: u16 = 3;
+const NFTA_BITWISE_MASK: u16 = 4;
+const NFTA_BITWISE_XOR: u16 = 5;
+
+/// `NFTA_IMMEDIATE_*`.
+const NFTA_IMMEDIATE_DREG: u16 = 1;
+const NFTA_IMMEDIATE_DATA: u16 = 2;
+
+/// `NFTA_COUNTER_*`.
+pub const NFTA_COUNTER_BYTES: u16 = 1;
+pub const NFTA_COUNTER_PACKETS: u16 = 2;
+
+/// `NFTA_CT_*`.
+const NFTA_CT_DREG: u16 = 1;
+const NFTA_CT_KEY: u16 = 2;
+pub const NFT_CT_STATE: u32 = 0;
+pub const NFT_CT_L3PROTOCOL: u32 = 2;
+pub const NFT_CT_PROTOCOL: u32 = 3;
+
+/// Linux `NF_CT_STATE_*_BIT` values for `NFT_CT_STATE`.
+pub const NF_CT_STATE_INVALID_BIT: u32 = 1 << 0;
+pub const NF_CT_STATE_ESTABLISHED_BIT: u32 = 1 << 1;
+pub const NF_CT_STATE_RELATED_BIT: u32 = 1 << 2;
+pub const NF_CT_STATE_NEW_BIT: u32 = 1 << 3;
+
+/// `NFTA_REJECT_*`.
+const NFTA_REJECT_TYPE: u16 = 1;
+const NFTA_REJECT_ICMP_CODE: u16 = 2;
+
+/// `NFTA_BYTEORDER_*`.
+const NFTA_BYTEORDER_SREG: u16 = 1;
+const NFTA_BYTEORDER_DREG: u16 = 2;
+const NFTA_BYTEORDER_OP: u16 = 3;
+const NFTA_BYTEORDER_LEN: u16 = 4;
+const NFTA_BYTEORDER_SIZE: u16 = 5;
+pub const NFT_BYTEORDER_NTOH: u32 = 0;
+pub const NFT_BYTEORDER_HTON: u32 = 1;
+
+/// `NFT_REG_*` register IDs.
+pub const NFT_REG_VERDICT: u32 = 0;
+pub const NFT_REG_1: u32 = 1;
+pub const NFT_REG_4: u32 = 4;
+pub const NFT_REG32_00: u32 = 8;
+pub const NFT_REG32_15: u32 = 23;
+
+const MAX_NFT_REG_BYTES: usize = 64;
+const MAX_NFT_OP_LEN: usize = 16;
+const MAX_NFT_EXPRS_PER_RULE: usize = 64;
+const MAX_NFT_JUMP_DEPTH: usize = 16;
+const MAX_NFT_EVAL_STEPS: usize = 1024;
+const MAX_NFT_DATAPATH_NAMESPACES: usize = 64;
+
+// ============================================================================
+// Public Control-Plane Input & Datapath Types
+// ============================================================================
+
+/// Error returned when compiling or publishing `nf_tables` rules into the datapath.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NftError {
+    Invalid,
+    NoMemory,
+    NoSpace,
+}
+
+/// Netfilter hook verdict returned by [`evaluate_hook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NftVerdict {
+    Accept,
+    Drop,
+    Reject { reject_type: u32, icmp_code: u8 },
+}
+
+/// Packet metadata and zero-copy header slices presented to [`evaluate_hook`].
+pub struct NftPacket<'a> {
+    /// Address family of this packet (`NFPROTO_IPV4` or `NFPROTO_IPV6`).
+    pub family: u8,
+    /// Full network-layer bytes (IPv4 or IPv6 header + payload).
+    pub l3: &'a [u8],
+    /// Byte offset inside `l3` where the L4 transport header starts.
+    pub l4_offset: usize,
+    /// Optional L2 Ethernet header bytes (if available).
+    pub ll: &'a [u8],
+    /// L4 protocol number (`6` TCP, `17` UDP, `1` ICMP, `58` ICMPv6, ...).
+    pub l4_proto: u8,
+    /// Ingress interface index (`0` on locally generated egress).
+    pub iif: u32,
+    /// Egress interface index (`0` on ingress before routing).
+    pub oif: u32,
+    /// Optional ingress interface name (e.g., `"lo"`, `"eth0"`).
+    pub iifname: &'a str,
+    /// Optional egress interface name.
+    pub oifname: &'a str,
+    /// Packet mark (`SO_MARK`).
+    pub mark: u32,
+    /// Conntrack state bitmask (`NF_CT_STATE_*_BIT`, or `0` if untracked).
+    pub ct_state_bits: u32,
+}
+
+/// Control-plane description of one table for snapshot compilation.
+pub struct NftTableSpec<'a> {
+    pub family: u8,
+    pub name: &'a str,
+    pub flags: u32,
+}
+
+/// Control-plane description of one chain for snapshot compilation.
+pub struct NftChainSpec<'a> {
+    pub family: u8,
+    pub table: &'a str,
+    pub name: &'a str,
+    pub hook: Option<(u32, i32)>,
+    pub policy: u32,
+    pub handle: u64,
+}
+
+/// Control-plane description of one rule for snapshot compilation.
+pub struct NftRuleSpec<'a> {
+    pub family: u8,
+    pub table: &'a str,
+    pub chain: &'a str,
+    pub handle: u64,
+    pub expressions: &'a [u8],
+}
+
+// ============================================================================
+// Compiled Expression Representation
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompiledVerdict {
+    Accept,
+    Drop,
+    Continue,
+    Break,
+    Return,
+    Jump(usize),
+    Goto(usize),
+    /// Unresolved jump/goto chain name during standalone `compile_rule_expressions`.
+    UnresolvedJump,
+}
+
+#[derive(Debug)]
+enum CompiledExpr {
+    Payload {
+        dreg_off: u8,
+        base: u8,
+        offset: u16,
+        len: u8,
+    },
+    Meta {
+        dreg_off: u8,
+        key: u32,
+    },
+    Cmp {
+        sreg_off: u8,
+        op: CmpOp,
+        data: [u8; MAX_NFT_OP_LEN],
+        len: u8,
+    },
+    Bitwise {
+        sreg_off: u8,
+        dreg_off: u8,
+        len: u8,
+        mask: [u8; MAX_NFT_OP_LEN],
+        xor: [u8; MAX_NFT_OP_LEN],
+    },
+    ImmediateValue {
+        dreg_off: u8,
+        data: [u8; MAX_NFT_OP_LEN],
+        len: u8,
+    },
+    ImmediateVerdict {
+        verdict: CompiledVerdict,
+        target_chain: Option<AdmittedString>,
+    },
+    Counter {
+        packets: Arc<AtomicU64>,
+        bytes: Arc<AtomicU64>,
+    },
+    Ct {
+        dreg_off: u8,
+        key: u32,
+    },
+    Reject {
+        reject_type: u32,
+        icmp_code: u8,
+    },
+    Byteorder {
+        sreg_off: u8,
+        dreg_off: u8,
+        op: u8,
+        len: u8,
+        size: u8,
+    },
+}
+
+struct CompiledRule {
+    handle: u64,
+    exprs: AdmittedVec<CompiledExpr>,
+    /// Optional primary counter handle for `read_rule_counter`.
+    counter: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+}
+
+struct CompiledChain {
+    family: u8,
+    table: AdmittedString,
+    name: AdmittedString,
+    handle: u64,
+    hook: Option<(u32, i32)>,
+    policy: u32,
+    dormant: bool,
+    rules: AdmittedVec<CompiledRule>,
+}
+
+/// Immutable compiled per-namespace `nf_tables` ruleset snapshot.
+pub struct NsNftSnapshot {
+    chains: AdmittedVec<CompiledChain>,
+    /// Indices into `chains` for active (non-dormant) base chains at each hook,
+    /// pre-sorted in ascending `(priority, handle)` order.
+    hooks: [AdmittedVec<usize>; NF_INET_NUMHOOKS],
+    active_base_chains: usize,
+}
+
+static NFT_ACTIVE_BASE_CHAINS: AtomicUsize = AtomicUsize::new(0);
+static NFT_DATAPATH: RwLock<FallibleOrderedMap<u64, Arc<NsNftSnapshot>>> =
+    RwLock::new(FallibleOrderedMap::new());
+
+/// Zero-lock fast check indicating whether ANY namespace has an active `nf_tables` base chain.
+#[inline]
+pub fn has_active_hooks() -> bool {
+    NFT_ACTIVE_BASE_CHAINS.load(Ordering::Acquire) > 0
+}
+
+// ============================================================================
+// Netlink Attribute Parsing Helpers (Safe, Bounds-Checked)
+// ============================================================================
+
+struct NlaSliceIter<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> NlaSliceIter<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf }
+    }
+}
+
+impl<'a> Iterator for NlaSliceIter<'a> {
+    type Item = Result<(u16, &'a [u8]), NftError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        if self.buf.len() < 4 {
+            self.buf = &[];
+            return Some(Err(NftError::Invalid));
+        }
+        let nla_len = u16::from_ne_bytes([self.buf[0], self.buf[1]]) as usize;
+        let nla_type = u16::from_ne_bytes([self.buf[2], self.buf[3]]) & NLA_TYPE_MASK;
+        if nla_len < 4 || nla_len > self.buf.len() {
+            self.buf = &[];
+            return Some(Err(NftError::Invalid));
+        }
+        let val = &self.buf[4..nla_len];
+        let aligned = (nla_len + 3) & !3;
+        if aligned >= self.buf.len() {
+            self.buf = &[];
+        } else {
+            self.buf = &self.buf[aligned..];
+        }
+        Some(Ok((nla_type, val)))
+    }
+}
+
+fn read_be32(val: &[u8]) -> Result<u32, NftError> {
+    if val.len() != 4 {
+        return Err(NftError::Invalid);
+    }
+    Ok(u32::from_be_bytes([val[0], val[1], val[2], val[3]]))
+}
+
+fn read_be64(val: &[u8]) -> Result<u64, NftError> {
+    if val.len() != 8 {
+        return Err(NftError::Invalid);
+    }
+    Ok(u64::from_be_bytes([
+        val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+    ]))
+}
+
+fn parse_strz(val: &[u8]) -> Result<&str, NftError> {
+    let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
+    if end == 0 || end > 64 {
+        return Err(NftError::Invalid);
+    }
+    core::str::from_utf8(&val[..end]).map_err(|_| NftError::Invalid)
+}
+
+fn admitted_str(s: &str) -> Result<AdmittedString, NftError> {
+    let mut out = AdmittedString::new(HeapClass::NetnsConfig);
+    out.try_push_str(s).map_err(|_| NftError::NoMemory)?;
+    Ok(out)
+}
+
+/// Map a Linux `NFT_REG_*` / `NFT_REG32_*` register number + byte length to a
+/// validated byte offset within the 64-byte register bank.
+fn validate_reg_offset(reg: u32, len: usize) -> Result<u8, NftError> {
+    if len == 0 || len > MAX_NFT_OP_LEN {
+        return Err(NftError::Invalid);
+    }
+    let off = if (NFT_REG_1..=NFT_REG_4).contains(&reg) {
+        ((reg - NFT_REG_1) as usize) * 16
+    } else if (NFT_REG32_00..=NFT_REG32_15).contains(&reg) {
+        ((reg - NFT_REG32_00) as usize) * 4
+    } else {
+        return Err(NftError::Invalid);
+    };
+    if off
+        .checked_add(len)
+        .is_none_or(|end| end > MAX_NFT_REG_BYTES)
+    {
+        return Err(NftError::Invalid);
+    }
+    Ok(off as u8)
+}
+
+fn parse_data_value(nested: &[u8]) -> Result<([u8; MAX_NFT_OP_LEN], u8), NftError> {
+    let mut found: Option<&[u8]> = None;
+    for item in NlaSliceIter::new(nested) {
+        let (ty, val) = item?;
+        if ty == NFTA_DATA_VALUE {
+            found = Some(val);
+        }
+    }
+    let bytes = found.ok_or(NftError::Invalid)?;
+    if bytes.is_empty() || bytes.len() > MAX_NFT_OP_LEN {
+        return Err(NftError::Invalid);
+    }
+    let mut out = [0u8; MAX_NFT_OP_LEN];
+    out[..bytes.len()].copy_from_slice(bytes);
+    Ok((out, bytes.len() as u8))
+}
+
+fn compile_single_expr(
+    name: &str,
+    data: &[u8],
+    preserved_counter: Option<&(Arc<AtomicU64>, Arc<AtomicU64>)>,
+) -> Result<CompiledExpr, NftError> {
+    match name {
+        "payload" => {
+            let mut dreg = None;
+            let mut base = None;
+            let mut offset = None;
+            let mut len = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_PAYLOAD_DREG => dreg = Some(read_be32(val)?),
+                    NFTA_PAYLOAD_BASE => base = Some(read_be32(val)?),
+                    NFTA_PAYLOAD_OFFSET => offset = Some(read_be32(val)?),
+                    NFTA_PAYLOAD_LEN => len = Some(read_be32(val)?),
+                    _ => {}
+                }
+            }
+            let dreg = dreg.ok_or(NftError::Invalid)?;
+            let base = base.ok_or(NftError::Invalid)?;
+            let offset = offset.ok_or(NftError::Invalid)?;
+            let len = len.ok_or(NftError::Invalid)?;
+            if base > NFT_PAYLOAD_TRANSPORT_HEADER || offset > u16::MAX as u32 {
+                return Err(NftError::Invalid);
+            }
+            let dreg_off = validate_reg_offset(dreg, len as usize)?;
+            Ok(CompiledExpr::Payload {
+                dreg_off,
+                base: base as u8,
+                offset: offset as u16,
+                len: len as u8,
+            })
+        }
+        "meta" => {
+            let mut dreg = None;
+            let mut key = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_META_DREG => dreg = Some(read_be32(val)?),
+                    NFTA_META_KEY => key = Some(read_be32(val)?),
+                    _ => {}
+                }
+            }
+            let dreg = dreg.ok_or(NftError::Invalid)?;
+            let key = key.ok_or(NftError::Invalid)?;
+            let expected_len = match key {
+                NFT_META_LEN | NFT_META_PRIORITY | NFT_META_MARK | NFT_META_IIF | NFT_META_OIF => 4,
+                NFT_META_PROTOCOL => 2,
+                NFT_META_NFPROTO | NFT_META_L4PROTO => 1,
+                NFT_META_IIFNAME | NFT_META_OIFNAME => 16,
+                _ => return Err(NftError::Invalid),
+            };
+            let dreg_off = validate_reg_offset(dreg, expected_len)?;
+            Ok(CompiledExpr::Meta { dreg_off, key })
+        }
+        "cmp" => {
+            let mut sreg = None;
+            let mut op = None;
+            let mut cmp_data = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_CMP_SREG => sreg = Some(read_be32(val)?),
+                    NFTA_CMP_OP => op = Some(read_be32(val)?),
+                    NFTA_CMP_DATA => cmp_data = Some(parse_data_value(val)?),
+                    _ => {}
+                }
+            }
+            let sreg = sreg.ok_or(NftError::Invalid)?;
+            let op = match op.ok_or(NftError::Invalid)? {
+                NFT_CMP_EQ => CmpOp::Eq,
+                NFT_CMP_NEQ => CmpOp::Neq,
+                NFT_CMP_LT => CmpOp::Lt,
+                NFT_CMP_LTE => CmpOp::Lte,
+                NFT_CMP_GT => CmpOp::Gt,
+                NFT_CMP_GTE => CmpOp::Gte,
+                _ => return Err(NftError::Invalid),
+            };
+            let (bytes, len) = cmp_data.ok_or(NftError::Invalid)?;
+            let sreg_off = validate_reg_offset(sreg, len as usize)?;
+            Ok(CompiledExpr::Cmp {
+                sreg_off,
+                op,
+                data: bytes,
+                len,
+            })
+        }
+        "bitwise" => {
+            let mut sreg = None;
+            let mut dreg = None;
+            let mut len = None;
+            let mut mask = None;
+            let mut xor = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_BITWISE_SREG => sreg = Some(read_be32(val)?),
+                    NFTA_BITWISE_DREG => dreg = Some(read_be32(val)?),
+                    NFTA_BITWISE_LEN => len = Some(read_be32(val)?),
+                    NFTA_BITWISE_MASK => mask = Some(parse_data_value(val)?),
+                    NFTA_BITWISE_XOR => xor = Some(parse_data_value(val)?),
+                    _ => {}
+                }
+            }
+            let sreg = sreg.ok_or(NftError::Invalid)?;
+            let dreg = dreg.ok_or(NftError::Invalid)?;
+            let len = len.ok_or(NftError::Invalid)? as usize;
+            let (mask_bytes, mask_len) = mask.ok_or(NftError::Invalid)?;
+            let (xor_bytes, xor_len) = xor.ok_or(NftError::Invalid)?;
+            if mask_len as usize != len || xor_len as usize != len {
+                return Err(NftError::Invalid);
+            }
+            let sreg_off = validate_reg_offset(sreg, len)?;
+            let dreg_off = validate_reg_offset(dreg, len)?;
+            Ok(CompiledExpr::Bitwise {
+                sreg_off,
+                dreg_off,
+                len: len as u8,
+                mask: mask_bytes,
+                xor: xor_bytes,
+            })
+        }
+        "immediate" => {
+            let mut dreg = None;
+            let mut imm_data: Option<&[u8]> = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_IMMEDIATE_DREG => dreg = Some(read_be32(val)?),
+                    NFTA_IMMEDIATE_DATA => imm_data = Some(val),
+                    _ => {}
+                }
+            }
+            let dreg = dreg.ok_or(NftError::Invalid)?;
+            let imm_nested = imm_data.ok_or(NftError::Invalid)?;
+            if dreg == NFT_REG_VERDICT {
+                let mut verdict_nested: Option<&[u8]> = None;
+                for item in NlaSliceIter::new(imm_nested) {
+                    let (ty, val) = item?;
+                    if ty == NFTA_DATA_VERDICT {
+                        verdict_nested = Some(val);
+                    }
+                }
+                let vn = verdict_nested.ok_or(NftError::Invalid)?;
+                let mut code = None;
+                let mut target_chain: Option<AdmittedString> = None;
+                for item in NlaSliceIter::new(vn) {
+                    let (ty, val) = item?;
+                    match ty {
+                        NFTA_VERDICT_CODE => code = Some(read_be32(val)? as i32),
+                        NFTA_VERDICT_CHAIN => {
+                            target_chain = Some(admitted_str(parse_strz(val)?)?);
+                        }
+                        _ => {}
+                    }
+                }
+                let code = code.ok_or(NftError::Invalid)?;
+                let verdict = match code {
+                    c if c == NF_ACCEPT as i32 => CompiledVerdict::Accept,
+                    c if c == NF_DROP as i32 => CompiledVerdict::Drop,
+                    NFT_CONTINUE => CompiledVerdict::Continue,
+                    NFT_BREAK => CompiledVerdict::Break,
+                    NFT_RETURN => CompiledVerdict::Return,
+                    NFT_JUMP => {
+                        if target_chain.is_none() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Jump(usize::MAX)
+                    }
+                    NFT_GOTO => {
+                        if target_chain.is_none() {
+                            return Err(NftError::Invalid);
+                        }
+                        CompiledVerdict::Goto(usize::MAX)
+                    }
+                    _ => return Err(NftError::Invalid),
+                };
+                Ok(CompiledExpr::ImmediateVerdict {
+                    verdict,
+                    target_chain,
+                })
+            } else {
+                let (bytes, len) = parse_data_value(imm_nested)?;
+                let dreg_off = validate_reg_offset(dreg, len as usize)?;
+                Ok(CompiledExpr::ImmediateValue {
+                    dreg_off,
+                    data: bytes,
+                    len,
+                })
+            }
+        }
+        "counter" => {
+            let mut init_bytes = 0u64;
+            let mut init_packets = 0u64;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_COUNTER_BYTES => init_bytes = read_be64(val)?,
+                    NFTA_COUNTER_PACKETS => init_packets = read_be64(val)?,
+                    _ => {}
+                }
+            }
+            if let Some((pkts, bytes)) = preserved_counter {
+                Ok(CompiledExpr::Counter {
+                    packets: Arc::clone(pkts),
+                    bytes: Arc::clone(bytes),
+                })
+            } else {
+                let packets =
+                    Arc::try_new(AtomicU64::new(init_packets)).map_err(|_| NftError::NoMemory)?;
+                let bytes =
+                    Arc::try_new(AtomicU64::new(init_bytes)).map_err(|_| NftError::NoMemory)?;
+                Ok(CompiledExpr::Counter { packets, bytes })
+            }
+        }
+        "ct" => {
+            let mut dreg = None;
+            let mut key = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_CT_DREG => dreg = Some(read_be32(val)?),
+                    NFTA_CT_KEY => key = Some(read_be32(val)?),
+                    _ => {}
+                }
+            }
+            let dreg = dreg.ok_or(NftError::Invalid)?;
+            let key = key.ok_or(NftError::Invalid)?;
+            let len = match key {
+                NFT_CT_STATE => 4,
+                NFT_CT_L3PROTOCOL | NFT_CT_PROTOCOL => 1,
+                _ => return Err(NftError::Invalid),
+            };
+            let dreg_off = validate_reg_offset(dreg, len)?;
+            Ok(CompiledExpr::Ct { dreg_off, key })
+        }
+        "reject" => {
+            let mut reject_type = 0u32;
+            let mut icmp_code = 3u8; // ICMP_PORT_UNREACH
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_REJECT_TYPE => reject_type = read_be32(val)?,
+                    NFTA_REJECT_ICMP_CODE if val.len() == 1 => icmp_code = val[0],
+                    NFTA_REJECT_ICMP_CODE => return Err(NftError::Invalid),
+                    _ => {}
+                }
+            }
+            if reject_type > 2 {
+                return Err(NftError::Invalid);
+            }
+            Ok(CompiledExpr::Reject {
+                reject_type,
+                icmp_code,
+            })
+        }
+        "byteorder" => {
+            let mut sreg = None;
+            let mut dreg = None;
+            let mut op = None;
+            let mut len = None;
+            let mut size = None;
+            for item in NlaSliceIter::new(data) {
+                let (ty, val) = item?;
+                match ty {
+                    NFTA_BYTEORDER_SREG => sreg = Some(read_be32(val)?),
+                    NFTA_BYTEORDER_DREG => dreg = Some(read_be32(val)?),
+                    NFTA_BYTEORDER_OP => op = Some(read_be32(val)?),
+                    NFTA_BYTEORDER_LEN => len = Some(read_be32(val)?),
+                    NFTA_BYTEORDER_SIZE => size = Some(read_be32(val)?),
+                    _ => {}
+                }
+            }
+            let sreg = sreg.ok_or(NftError::Invalid)?;
+            let dreg = dreg.ok_or(NftError::Invalid)?;
+            let op = op.ok_or(NftError::Invalid)?;
+            let len = len.ok_or(NftError::Invalid)? as usize;
+            let size = size.ok_or(NftError::Invalid)? as usize;
+            if op > NFT_BYTEORDER_HTON || (size != 2 && size != 4) || len % size != 0 {
+                return Err(NftError::Invalid);
+            }
+            let sreg_off = validate_reg_offset(sreg, len)?;
+            let dreg_off = validate_reg_offset(dreg, len)?;
+            Ok(CompiledExpr::Byteorder {
+                sreg_off,
+                dreg_off,
+                op: op as u8,
+                len: len as u8,
+                size: size as u8,
+            })
+        }
+        _ => Err(NftError::Invalid),
+    }
+}
+
+fn compile_rule_exprs_internal(
+    raw_exprs: &[u8],
+    preserved_counter: Option<&(Arc<AtomicU64>, Arc<AtomicU64>)>,
+) -> Result<
+    (
+        AdmittedVec<CompiledExpr>,
+        Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    ),
+    NftError,
+> {
+    let mut out = AdmittedVec::new(HeapClass::NetnsConfig);
+    let mut rule_counter: Option<(Arc<AtomicU64>, Arc<AtomicU64>)> = None;
+    for elem in NlaSliceIter::new(raw_exprs) {
+        let (ty, elem_val) = elem?;
+        if ty != NFTA_LIST_ELEM {
+            return Err(NftError::Invalid);
+        }
+        if out.len() >= MAX_NFT_EXPRS_PER_RULE {
+            return Err(NftError::Invalid);
+        }
+        let mut expr_name: Option<&str> = None;
+        let mut expr_data: &[u8] = &[];
+        for attr in NlaSliceIter::new(elem_val) {
+            let (aty, aval) = attr?;
+            match aty {
+                NFTA_EXPR_NAME => expr_name = Some(parse_strz(aval)?),
+                NFTA_EXPR_DATA => expr_data = aval,
+                _ => {}
+            }
+        }
+        let name = expr_name.ok_or(NftError::Invalid)?;
+        let use_preserved = if name == "counter" && rule_counter.is_none() {
+            preserved_counter
+        } else {
+            None
+        };
+        let compiled = compile_single_expr(name, expr_data, use_preserved)?;
+        if let CompiledExpr::Counter {
+            ref packets,
+            ref bytes,
+        } = compiled
+        {
+            if rule_counter.is_none() {
+                rule_counter = Some((Arc::clone(packets), Arc::clone(bytes)));
+            }
+        }
+        out.try_push(compiled).map_err(|_| NftError::NoMemory)?;
+    }
+    Ok((out, rule_counter))
+}
+
+/// Validate a raw `NFTA_RULE_EXPRESSIONS` netlink byte slice at `NFT_MSG_NEWRULE` time.
+///
+/// Empty slices are valid (unconditional match). Any unknown or malformed
+/// expression attribute is rejected with `NftError::Invalid`.
+pub fn validate_rule_expressions(raw_exprs: &[u8]) -> Result<(), NftError> {
+    if raw_exprs.is_empty() {
+        return Ok(());
+    }
+    let _ = compile_rule_exprs_internal(raw_exprs, None)?;
+    Ok(())
+}
+
+// ============================================================================
+// Namespace Snapshot Compilation & Publication
+// ============================================================================
+
+fn find_preserved_counter(
+    old: Option<&NsNftSnapshot>,
+    rule_handle: u64,
+) -> Option<(Arc<AtomicU64>, Arc<AtomicU64>)> {
+    let snap = old?;
+    for c in snap.chains.as_slice() {
+        for r in c.rules.as_slice() {
+            if r.handle == rule_handle {
+                if let Some((ref p, ref b)) = r.counter {
+                    return Some((Arc::clone(p), Arc::clone(b)));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compile and publish an updated `nf_tables` datapath snapshot for `ns_id`.
+///
+/// Existing rule `(packets, bytes)` counters are preserved by `rule.handle`
+/// across control-plane updates. Base chains are pre-sorted in ascending
+/// `(priority, handle)` order per hook, and `NFT_ACTIVE_BASE_CHAINS` is updated
+/// atomically.
+pub fn sync_namespace(
+    ns_id: u64,
+    tables: &[NftTableSpec<'_>],
+    chains: &[NftChainSpec<'_>],
+    rules: &[NftRuleSpec<'_>],
+) -> Result<(), NftError> {
+    let prev_snap = { NFT_DATAPATH.read().get(&ns_id).cloned() };
+
+    let mut compiled_chains: AdmittedVec<CompiledChain> = AdmittedVec::new(HeapClass::NetnsConfig);
+    for c in chains {
+        let table_flags = tables
+            .iter()
+            .find(|t| t.family == c.family && t.name == c.table)
+            .map(|t| t.flags)
+            .unwrap_or(0);
+        let dormant = (table_flags & NFT_TABLE_F_DORMANT) != 0;
+        let mut chain_rules: AdmittedVec<CompiledRule> = AdmittedVec::new(HeapClass::NetnsConfig);
+        for r in rules {
+            if r.family == c.family && r.table == c.table && r.chain == c.name {
+                let preserved = find_preserved_counter(prev_snap.as_deref(), r.handle);
+                let (exprs, counter) =
+                    compile_rule_exprs_internal(r.expressions, preserved.as_ref())?;
+                chain_rules
+                    .try_push(CompiledRule {
+                        handle: r.handle,
+                        exprs,
+                        counter,
+                    })
+                    .map_err(|_| NftError::NoMemory)?;
+            }
+        }
+        compiled_chains
+            .try_push(CompiledChain {
+                family: c.family,
+                table: admitted_str(c.table)?,
+                name: admitted_str(c.name)?,
+                handle: c.handle,
+                hook: c.hook,
+                policy: c.policy,
+                dormant,
+                rules: chain_rules,
+            })
+            .map_err(|_| NftError::NoMemory)?;
+    }
+
+    // Resolve JUMP/GOTO target chain indices within the same (family, table).
+    let chain_count = compiled_chains.len();
+    for ci in 0..chain_count {
+        let fam = compiled_chains.as_slice()[ci].family;
+        let tbl_name = admitted_str(compiled_chains.as_slice()[ci].table.as_str())?;
+        let rule_count = compiled_chains.as_slice()[ci].rules.len();
+        for ri in 0..rule_count {
+            let expr_count = compiled_chains.as_slice()[ci].rules.as_slice()[ri]
+                .exprs
+                .len();
+            for ei in 0..expr_count {
+                let target_idx = {
+                    let expr = &compiled_chains.as_slice()[ci].rules.as_slice()[ri]
+                        .exprs
+                        .as_slice()[ei];
+                    match expr {
+                        CompiledExpr::ImmediateVerdict {
+                            verdict: CompiledVerdict::Jump(_) | CompiledVerdict::Goto(_),
+                            target_chain: Some(ref tname),
+                        } => compiled_chains
+                            .as_slice()
+                            .iter()
+                            .position(|tc| {
+                                tc.family == fam
+                                    && tc.table.as_str() == tbl_name.as_str()
+                                    && tc.name.as_str() == tname.as_str()
+                                    && tc.hook.is_none()
+                            })
+                            .ok_or(NftError::Invalid)?,
+                        _ => continue,
+                    }
+                };
+                let expr_mut = &mut compiled_chains.as_mut_slice()[ci].rules.as_mut_slice()[ri]
+                    .exprs
+                    .as_mut_slice()[ei];
+                if let CompiledExpr::ImmediateVerdict { verdict, .. } = expr_mut {
+                    match verdict {
+                        CompiledVerdict::Jump(idx) => *idx = target_idx,
+                        CompiledVerdict::Goto(idx) => *idx = target_idx,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Build pre-sorted per-hook base-chain index lists.
+    let mut hooks: [AdmittedVec<usize>; NF_INET_NUMHOOKS] = [
+        AdmittedVec::new(HeapClass::NetnsConfig),
+        AdmittedVec::new(HeapClass::NetnsConfig),
+        AdmittedVec::new(HeapClass::NetnsConfig),
+        AdmittedVec::new(HeapClass::NetnsConfig),
+        AdmittedVec::new(HeapClass::NetnsConfig),
+    ];
+    let mut active_base_chains = 0usize;
+    for (idx, c) in compiled_chains.as_slice().iter().enumerate() {
+        if c.dormant {
+            continue;
+        }
+        if let Some((hooknum, _prio)) = c.hook {
+            let h = hooknum as usize;
+            if h < NF_INET_NUMHOOKS {
+                hooks[h].try_push(idx).map_err(|_| NftError::NoMemory)?;
+                active_base_chains += 1;
+            }
+        }
+    }
+    for h_vec in &mut hooks {
+        let chains_ref = compiled_chains.as_slice();
+        h_vec.as_mut_slice().sort_by(|&a, &b| {
+            let pa = chains_ref[a].hook.map(|(_, p)| p).unwrap_or(0);
+            let pb = chains_ref[b].hook.map(|(_, p)| p).unwrap_or(0);
+            pa.cmp(&pb)
+                .then_with(|| chains_ref[a].handle.cmp(&chains_ref[b].handle))
+        });
+    }
+
+    let snapshot = Arc::try_new(NsNftSnapshot {
+        chains: compiled_chains,
+        hooks,
+        active_base_chains,
+    })
+    .map_err(|_| NftError::NoMemory)?;
+
+    let mut reg = NFT_DATAPATH.write();
+    if reg.get(&ns_id).is_none() && reg.len() >= MAX_NFT_DATAPATH_NAMESPACES {
+        return Err(NftError::NoSpace);
+    }
+    let old_count = reg.get(&ns_id).map(|s| s.active_base_chains).unwrap_or(0);
+    if active_base_chains == 0 && snapshot.chains.is_empty() {
+        let _ = reg.remove(&ns_id);
+    } else {
+        reg.try_insert(ns_id, snapshot)
+            .map_err(|_| NftError::NoMemory)?;
+    }
+    let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
+    let _ = old_count;
+    NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+    Ok(())
+}
+
+/// Read the live `(packets, bytes)` counter for `rule_handle` in `ns_id`, if any.
+pub fn read_rule_counter(ns_id: u64, rule_handle: u64) -> Option<(u64, u64)> {
+    let snap = { NFT_DATAPATH.read().get(&ns_id).cloned() }?;
+    for c in snap.chains.as_slice() {
+        for r in c.rules.as_slice() {
+            if r.handle == rule_handle {
+                if let Some((ref p, ref b)) = r.counter {
+                    return Some((p.load(Ordering::Relaxed), b.load(Ordering::Relaxed)));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Remove all `nf_tables` datapath state when network namespace `ns_id` is destroyed.
+pub fn remove_ns(ns_id: u64) {
+    let removed = {
+        let mut reg = NFT_DATAPATH.write();
+        let old = reg.remove(&ns_id);
+        let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
+        NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+        old
+    };
+    drop(removed);
+}
+
+// ============================================================================
+// Register VM Execution Engine (Zero-Allocation, Lock-Free)
+// ============================================================================
+
+#[inline]
+fn family_matches(chain_family: u8, pkt_family: u8) -> bool {
+    chain_family == NFPROTO_INET || chain_family == pkt_family
+}
+
+fn eval_cmp(lhs: &[u8], rhs: &[u8], op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => lhs == rhs,
+        CmpOp::Neq => lhs != rhs,
+        CmpOp::Lt => lhs.cmp(rhs) == CmpOrdering::Less,
+        CmpOp::Lte => lhs.cmp(rhs) != CmpOrdering::Greater,
+        CmpOp::Gt => lhs.cmp(rhs) == CmpOrdering::Greater,
+        CmpOp::Gte => lhs.cmp(rhs) != CmpOrdering::Less,
+    }
+}
+
+enum RuleVerdict {
+    Continue,
+    Break,
+    Accept,
+    Drop,
+    Reject { reject_type: u32, icmp_code: u8 },
+    Return,
+    Jump(usize),
+    Goto(usize),
+}
+
+fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
+    let mut regs = [0u8; MAX_NFT_REG_BYTES];
+    for expr in rule.exprs.as_slice() {
+        match *expr {
+            CompiledExpr::Payload {
+                dreg_off,
+                base,
+                offset,
+                len,
+            } => {
+                let src_slice = match base as u32 {
+                    NFT_PAYLOAD_LL_HEADER => pkt.ll,
+                    NFT_PAYLOAD_NETWORK_HEADER => pkt.l3,
+                    NFT_PAYLOAD_TRANSPORT_HEADER => {
+                        if pkt.l4_offset <= pkt.l3.len() {
+                            &pkt.l3[pkt.l4_offset..]
+                        } else {
+                            return RuleVerdict::Break;
+                        }
+                    }
+                    _ => return RuleVerdict::Break,
+                };
+                let start = offset as usize;
+                let n = len as usize;
+                let Some(end) = start.checked_add(n) else {
+                    return RuleVerdict::Break;
+                };
+                if end > src_slice.len() {
+                    return RuleVerdict::Break;
+                }
+                let roff = dreg_off as usize;
+                // Zero-pad the trailing bytes of the 4-byte word just like Linux
+                // `nft_payload_eval` so 4-byte comparisons against 1/2-byte fields work.
+                let word_end = (roff + n + 3) & !3;
+                if word_end <= MAX_NFT_REG_BYTES {
+                    for b in &mut regs[roff..word_end] {
+                        *b = 0;
+                    }
+                }
+                regs[roff..roff + n].copy_from_slice(&src_slice[start..end]);
+            }
+            CompiledExpr::Meta { dreg_off, key } => {
+                let roff = dreg_off as usize;
+                match key {
+                    NFT_META_LEN => {
+                        let v = (pkt.l3.len().min(u32::MAX as usize) as u32).to_ne_bytes();
+                        regs[roff..roff + 4].copy_from_slice(&v);
+                    }
+                    NFT_META_PROTOCOL => {
+                        let ethertype: u16 = if pkt.family == NFPROTO_IPV6 {
+                            0x86dd
+                        } else {
+                            0x0800
+                        };
+                        regs[roff..roff + 2].copy_from_slice(&ethertype.to_be_bytes());
+                    }
+                    NFT_META_PRIORITY => {
+                        regs[roff..roff + 4].copy_from_slice(&0u32.to_ne_bytes());
+                    }
+                    NFT_META_MARK => {
+                        regs[roff..roff + 4].copy_from_slice(&pkt.mark.to_ne_bytes());
+                    }
+                    NFT_META_IIF => {
+                        regs[roff..roff + 4].copy_from_slice(&pkt.iif.to_ne_bytes());
+                    }
+                    NFT_META_OIF => {
+                        regs[roff..roff + 4].copy_from_slice(&pkt.oif.to_ne_bytes());
+                    }
+                    NFT_META_IIFNAME => {
+                        let dst = &mut regs[roff..roff + 16];
+                        dst.fill(0);
+                        let bytes = pkt.iifname.as_bytes();
+                        let n = bytes.len().min(15);
+                        dst[..n].copy_from_slice(&bytes[..n]);
+                    }
+                    NFT_META_OIFNAME => {
+                        let dst = &mut regs[roff..roff + 16];
+                        dst.fill(0);
+                        let bytes = pkt.oifname.as_bytes();
+                        let n = bytes.len().min(15);
+                        dst[..n].copy_from_slice(&bytes[..n]);
+                    }
+                    NFT_META_NFPROTO => {
+                        regs[roff] = pkt.family;
+                    }
+                    NFT_META_L4PROTO => {
+                        regs[roff] = pkt.l4_proto;
+                    }
+                    _ => return RuleVerdict::Break,
+                }
+            }
+            CompiledExpr::Cmp {
+                sreg_off,
+                op,
+                ref data,
+                len,
+            } => {
+                let roff = sreg_off as usize;
+                let n = len as usize;
+                if !eval_cmp(&regs[roff..roff + n], &data[..n], op) {
+                    return RuleVerdict::Break;
+                }
+            }
+            CompiledExpr::Bitwise {
+                sreg_off,
+                dreg_off,
+                len,
+                ref mask,
+                ref xor,
+            } => {
+                let soff = sreg_off as usize;
+                let doff = dreg_off as usize;
+                let n = len as usize;
+                let mut tmp = [0u8; MAX_NFT_OP_LEN];
+                for i in 0..n {
+                    tmp[i] = (regs[soff + i] & mask[i]) ^ xor[i];
+                }
+                regs[doff..doff + n].copy_from_slice(&tmp[..n]);
+            }
+            CompiledExpr::ImmediateValue {
+                dreg_off,
+                ref data,
+                len,
+            } => {
+                let doff = dreg_off as usize;
+                let n = len as usize;
+                regs[doff..doff + n].copy_from_slice(&data[..n]);
+            }
+            CompiledExpr::ImmediateVerdict { verdict, .. } => match verdict {
+                CompiledVerdict::Accept => return RuleVerdict::Accept,
+                CompiledVerdict::Drop => return RuleVerdict::Drop,
+                CompiledVerdict::Continue => {}
+                CompiledVerdict::Break => return RuleVerdict::Break,
+                CompiledVerdict::Return => return RuleVerdict::Return,
+                CompiledVerdict::Jump(target) => return RuleVerdict::Jump(target),
+                CompiledVerdict::Goto(target) => return RuleVerdict::Goto(target),
+                CompiledVerdict::UnresolvedJump => return RuleVerdict::Break,
+            },
+            CompiledExpr::Counter {
+                ref packets,
+                ref bytes,
+            } => {
+                // Non-identity packet/byte stats counter. lint-fetch-add: allow
+                packets.fetch_add(1, Ordering::Relaxed);
+                // Non-identity packet/byte stats counter. lint-fetch-add: allow
+                bytes.fetch_add(pkt.l3.len() as u64, Ordering::Relaxed);
+            }
+            CompiledExpr::Ct { dreg_off, key } => {
+                let roff = dreg_off as usize;
+                match key {
+                    NFT_CT_STATE => {
+                        regs[roff..roff + 4].copy_from_slice(&pkt.ct_state_bits.to_ne_bytes());
+                    }
+                    NFT_CT_L3PROTOCOL => {
+                        regs[roff] = pkt.family;
+                    }
+                    NFT_CT_PROTOCOL => {
+                        regs[roff] = pkt.l4_proto;
+                    }
+                    _ => return RuleVerdict::Break,
+                }
+            }
+            CompiledExpr::Reject {
+                reject_type,
+                icmp_code,
+            } => {
+                return RuleVerdict::Reject {
+                    reject_type,
+                    icmp_code,
+                };
+            }
+            CompiledExpr::Byteorder {
+                sreg_off,
+                dreg_off,
+                op: _,
+                len,
+                size,
+            } => {
+                let soff = sreg_off as usize;
+                let doff = dreg_off as usize;
+                let n = len as usize;
+                let s = size as usize;
+                let mut tmp = [0u8; MAX_NFT_OP_LEN];
+                let mut i = 0;
+                while i + s <= n {
+                    if s == 2 {
+                        let v = u16::from_be_bytes([regs[soff + i], regs[soff + i + 1]]);
+                        tmp[i..i + 2].copy_from_slice(&v.to_ne_bytes());
+                    } else {
+                        let v = u32::from_be_bytes([
+                            regs[soff + i],
+                            regs[soff + i + 1],
+                            regs[soff + i + 2],
+                            regs[soff + i + 3],
+                        ]);
+                        tmp[i..i + 4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    i += s;
+                }
+                regs[doff..doff + n].copy_from_slice(&tmp[..n]);
+            }
+        }
+    }
+    RuleVerdict::Continue
+}
+
+fn eval_base_chain(snap: &NsNftSnapshot, base_idx: usize, pkt: &NftPacket<'_>) -> NftVerdict {
+    let chains = snap.chains.as_slice();
+    let base_policy = chains[base_idx].policy;
+
+    let mut stack: [(usize, usize); MAX_NFT_JUMP_DEPTH] = [(0, 0); MAX_NFT_JUMP_DEPTH];
+    let mut sp = 0usize;
+    let mut cur_chain = base_idx;
+    let mut cur_rule = 0usize;
+    let mut steps = 0usize;
+
+    loop {
+        if steps >= MAX_NFT_EVAL_STEPS {
+            return NftVerdict::Drop;
+        }
+        let rules = chains[cur_chain].rules.as_slice();
+        if cur_rule >= rules.len() {
+            if sp == 0 {
+                return if base_policy == NF_DROP {
+                    NftVerdict::Drop
+                } else {
+                    NftVerdict::Accept
+                };
+            }
+            sp -= 1;
+            let (ret_chain, ret_rule) = stack[sp];
+            cur_chain = ret_chain;
+            cur_rule = ret_rule;
+            continue;
+        }
+        steps += 1;
+        match eval_rule(&rules[cur_rule], pkt) {
+            RuleVerdict::Continue | RuleVerdict::Break => {
+                cur_rule += 1;
+            }
+            RuleVerdict::Accept => return NftVerdict::Accept,
+            RuleVerdict::Drop => return NftVerdict::Drop,
+            RuleVerdict::Reject {
+                reject_type,
+                icmp_code,
+            } => {
+                return NftVerdict::Reject {
+                    reject_type,
+                    icmp_code,
+                };
+            }
+            RuleVerdict::Return => {
+                if sp == 0 {
+                    return if base_policy == NF_DROP {
+                        NftVerdict::Drop
+                    } else {
+                        NftVerdict::Accept
+                    };
+                }
+                sp -= 1;
+                let (ret_chain, ret_rule) = stack[sp];
+                cur_chain = ret_chain;
+                cur_rule = ret_rule;
+            }
+            RuleVerdict::Jump(target) => {
+                if target >= chains.len() || sp >= MAX_NFT_JUMP_DEPTH {
+                    return NftVerdict::Drop;
+                }
+                stack[sp] = (cur_chain, cur_rule + 1);
+                sp += 1;
+                cur_chain = target;
+                cur_rule = 0;
+            }
+            RuleVerdict::Goto(target) => {
+                if target >= chains.len() {
+                    return NftVerdict::Drop;
+                }
+                cur_chain = target;
+                cur_rule = 0;
+            }
+        }
+    }
+}
+
+/// Evaluate all active `nf_tables` base chains attached to `hook` in `ns_id`.
+///
+/// Base chains are evaluated in ascending `(priority, handle)` order; `Accept`
+/// in one base chain proceeds to the next base chain at the same hook, while
+/// `Drop` or `Reject` immediately terminates hook evaluation.
+pub fn evaluate_hook(ns_id: u64, hook: u32, pkt: &NftPacket<'_>) -> NftVerdict {
+    if !has_active_hooks() {
+        return NftVerdict::Accept;
+    }
+    let h = hook as usize;
+    if h >= NF_INET_NUMHOOKS {
+        return NftVerdict::Accept;
+    }
+    let Some(snap) = ({ NFT_DATAPATH.read().get(&ns_id).cloned() }) else {
+        return NftVerdict::Accept;
+    };
+    let hook_chains = snap.hooks[h].as_slice();
+    if hook_chains.is_empty() {
+        return NftVerdict::Accept;
+    }
+    let chains = snap.chains.as_slice();
+    for &chain_idx in hook_chains {
+        if !family_matches(chains[chain_idx].family, pkt.family) {
+            continue;
+        }
+        match eval_base_chain(&snap, chain_idx, pkt) {
+            NftVerdict::Accept => continue,
+            verdict @ (NftVerdict::Drop | NftVerdict::Reject { .. }) => return verdict,
+        }
+    }
+    NftVerdict::Accept
+}
+
+/// Convert `conntrack::CtDecision` into Linux `NF_CT_STATE_*_BIT` bitmask.
+#[inline]
+pub fn ct_decision_to_nft_bits(ct: Option<crate::conntrack::CtDecision>) -> u32 {
+    match ct {
+        Some(crate::conntrack::CtDecision::Invalid) => NF_CT_STATE_INVALID_BIT,
+        Some(crate::conntrack::CtDecision::Established) => NF_CT_STATE_ESTABLISHED_BIT,
+        Some(crate::conntrack::CtDecision::Related) => NF_CT_STATE_RELATED_BIT,
+        Some(crate::conntrack::CtDecision::New) => NF_CT_STATE_NEW_BIT,
+        None => 0,
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn put_nla(out: &mut Vec<u8>, ty: u16, val: &[u8]) {
+        let len = (4 + val.len()) as u16;
+        out.extend_from_slice(&len.to_ne_bytes());
+        out.extend_from_slice(&ty.to_ne_bytes());
+        out.extend_from_slice(val);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    fn wrap_expr(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        let mut name_z = Vec::from(name.as_bytes());
+        name_z.push(0);
+        put_nla(&mut inner, NFTA_EXPR_NAME, &name_z);
+        put_nla(&mut inner, NFTA_EXPR_DATA | 0x8000, data);
+        let mut elem = Vec::new();
+        put_nla(&mut elem, NFTA_LIST_ELEM | 0x8000, &inner);
+        elem
+    }
+
+    fn expr_payload(dreg: u32, base: u32, offset: u32, len: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        put_nla(&mut d, NFTA_PAYLOAD_DREG, &dreg.to_be_bytes());
+        put_nla(&mut d, NFTA_PAYLOAD_BASE, &base.to_be_bytes());
+        put_nla(&mut d, NFTA_PAYLOAD_OFFSET, &offset.to_be_bytes());
+        put_nla(&mut d, NFTA_PAYLOAD_LEN, &len.to_be_bytes());
+        wrap_expr("payload", &d)
+    }
+
+    fn expr_meta(dreg: u32, key: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        put_nla(&mut d, NFTA_META_DREG, &dreg.to_be_bytes());
+        put_nla(&mut d, NFTA_META_KEY, &key.to_be_bytes());
+        wrap_expr("meta", &d)
+    }
+
+    fn expr_bitwise(sreg: u32, dreg: u32, mask: &[u8], xor: &[u8]) -> Vec<u8> {
+        let mut d = Vec::new();
+        put_nla(&mut d, NFTA_BITWISE_SREG, &sreg.to_be_bytes());
+        put_nla(&mut d, NFTA_BITWISE_DREG, &dreg.to_be_bytes());
+        put_nla(&mut d, NFTA_BITWISE_LEN, &(mask.len() as u32).to_be_bytes());
+        let mut mv = Vec::new();
+        put_nla(&mut mv, NFTA_DATA_VALUE, mask);
+        put_nla(&mut d, NFTA_BITWISE_MASK | 0x8000, &mv);
+        let mut xv = Vec::new();
+        put_nla(&mut xv, NFTA_DATA_VALUE, xor);
+        put_nla(&mut d, NFTA_BITWISE_XOR | 0x8000, &xv);
+        wrap_expr("bitwise", &d)
+    }
+
+    fn expr_cmp(sreg: u32, op: u32, val: &[u8]) -> Vec<u8> {
+        let mut d = Vec::new();
+        put_nla(&mut d, NFTA_CMP_SREG, &sreg.to_be_bytes());
+        put_nla(&mut d, NFTA_CMP_OP, &op.to_be_bytes());
+        let mut dv = Vec::new();
+        put_nla(&mut dv, NFTA_DATA_VALUE, val);
+        put_nla(&mut d, NFTA_CMP_DATA | 0x8000, &dv);
+        wrap_expr("cmp", &d)
+    }
+
+    fn expr_counter() -> Vec<u8> {
+        let mut d = Vec::new();
+        put_nla(&mut d, NFTA_COUNTER_PACKETS, &0u64.to_be_bytes());
+        put_nla(&mut d, NFTA_COUNTER_BYTES, &0u64.to_be_bytes());
+        wrap_expr("counter", &d)
+    }
+
+    fn expr_verdict(code: i32, chain: Option<&str>) -> Vec<u8> {
+        let mut v = Vec::new();
+        put_nla(&mut v, NFTA_VERDICT_CODE, &(code as u32).to_be_bytes());
+        if let Some(c) = chain {
+            let mut cz = Vec::from(c.as_bytes());
+            cz.push(0);
+            put_nla(&mut v, NFTA_VERDICT_CHAIN, &cz);
+        }
+        let mut dv = Vec::new();
+        put_nla(&mut dv, NFTA_DATA_VERDICT | 0x8000, &v);
+        let mut d = Vec::new();
+        put_nla(&mut d, NFTA_IMMEDIATE_DREG, &NFT_REG_VERDICT.to_be_bytes());
+        put_nla(&mut d, NFTA_IMMEDIATE_DATA | 0x8000, &dv);
+        wrap_expr("immediate", &d)
+    }
+
+    #[test]
+    fn nftables_vm_cidr_dport_counter_jump_and_dormant_table() {
+        mm::publish_heap_budgets();
+        let ns_id = 91_001u64;
+        remove_ns(ns_id);
+
+        // Rule 1 in base chain `input`: match IPv4 + src 10.0.0.0/24 -> jump to `block_ports`.
+        let mut r1 = Vec::new();
+        r1.extend_from_slice(&expr_meta(NFT_REG_1, NFT_META_NFPROTO));
+        r1.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_EQ, &[NFPROTO_IPV4]));
+        r1.extend_from_slice(&expr_payload(NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 12, 4));
+        r1.extend_from_slice(&expr_bitwise(
+            NFT_REG_1,
+            NFT_REG_1,
+            &[255, 255, 255, 0],
+            &[0, 0, 0, 0],
+        ));
+        r1.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_EQ, &[10, 0, 0, 0]));
+        r1.extend_from_slice(&expr_verdict(NFT_JUMP, Some("block_ports")));
+
+        // Rule 2 in `block_ports`: match L4=TCP + dport == 8080 -> counter + DROP.
+        let mut r2 = Vec::new();
+        r2.extend_from_slice(&expr_meta(NFT_REG_1, NFT_META_L4PROTO));
+        r2.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_EQ, &[6]));
+        r2.extend_from_slice(&expr_payload(NFT_REG_1, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2));
+        r2.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_EQ, &8080u16.to_be_bytes()));
+        r2.extend_from_slice(&expr_counter());
+        r2.extend_from_slice(&expr_verdict(NF_DROP as i32, None));
+
+        let tables = [NftTableSpec {
+            family: NFPROTO_INET,
+            name: "filter",
+            flags: 0,
+        }];
+        let chains = [
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "filter",
+                name: "input",
+                hook: Some((NF_INET_LOCAL_IN, 0)),
+                policy: NF_ACCEPT,
+                handle: 1,
+            },
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "filter",
+                name: "block_ports",
+                hook: None,
+                policy: NF_ACCEPT,
+                handle: 2,
+            },
+        ];
+        let rules = [
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "filter",
+                chain: "input",
+                handle: 10,
+                expressions: &r1,
+            },
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "filter",
+                chain: "block_ports",
+                handle: 11,
+                expressions: &r2,
+            },
+        ];
+        sync_namespace(ns_id, &tables, &chains, &rules).expect("sync nft");
+        assert!(has_active_hooks());
+
+        // Craft a minimal 40-byte IPv4+TCP packet: src=10.0.0.42 -> dst=10.0.0.1:8080.
+        let mut pkt_drop = [0u8; 40];
+        pkt_drop[0] = 0x45;
+        pkt_drop[9] = 6; // TCP
+        pkt_drop[12..16].copy_from_slice(&[10, 0, 0, 42]);
+        pkt_drop[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        pkt_drop[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        pkt_drop[22..24].copy_from_slice(&8080u16.to_be_bytes());
+
+        let meta_drop = NftPacket {
+            family: NFPROTO_IPV4,
+            l3: &pkt_drop,
+            l4_offset: 20,
+            ll: &[],
+            l4_proto: 6,
+            iif: 2,
+            oif: 0,
+            iifname: "eth0",
+            oifname: "",
+            mark: 0,
+            ct_state_bits: NF_CT_STATE_NEW_BIT,
+        };
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_IN, &meta_drop),
+            NftVerdict::Drop
+        );
+        assert_eq!(read_rule_counter(ns_id, 11), Some((1, 40)));
+
+        // Non-matching port (443) returns from `block_ports` and accepts via base policy.
+        let mut pkt_ok = pkt_drop;
+        pkt_ok[22..24].copy_from_slice(&443u16.to_be_bytes());
+        let meta_ok = NftPacket {
+            l3: &pkt_ok,
+            ..meta_drop
+        };
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_IN, &meta_ok),
+            NftVerdict::Accept
+        );
+        assert_eq!(read_rule_counter(ns_id, 11), Some((1, 40)));
+
+        // Re-syncing preserves live counter (1, 40) and dormant table disables filtering.
+        let dormant_tables = [NftTableSpec {
+            family: NFPROTO_INET,
+            name: "filter",
+            flags: NFT_TABLE_F_DORMANT,
+        }];
+        sync_namespace(ns_id, &dormant_tables, &chains, &rules).expect("sync dormant");
+        assert_eq!(read_rule_counter(ns_id, 11), Some((1, 40)));
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_IN, &meta_drop),
+            NftVerdict::Accept
+        );
+
+        remove_ns(ns_id);
+    }
+}
