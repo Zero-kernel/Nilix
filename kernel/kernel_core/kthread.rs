@@ -9,19 +9,19 @@
 //! - Transactional creation (`kthread_create` / `kthread_create_on_cpu`) validates
 //!   online CPU masks and verifies scheduler-reserved CPU affinity up front so
 //!   `kthread_wake` is infallible.
-//! - Dropping an unwoken [`KthreadHandle`] retires its reservation, registry slot,
-//!   and PCB immediately; dropping a started handle marks the kthread detached so
-//!   its zombie PCB is reaped cleanly after its final context switch.
-//! - Cooperative lifecycle control: `kthread_should_stop()`, `kthread_park()` /
-//!   `kthread_parkme()` / `kthread_unpark()`, and `kthread_stop()` with
-//!   uninterruptible yield-on-signal completion waits and generation-checked
-//!   zombie reaping.
+//! - Unreaped kthreads retain their [`KTHREAD_REGISTRY`] slot until actually
+//!   reaped (by `kthread_stop`, unwoken `Drop`, or detached deferred reaping),
+//!   so `MAX_KTHREADS` strictly bounds live + unreaped kthreads and the detached
+//!   reaping table can never overflow or drop a cleanup obligation.
+//! - Atomic generation-checked zombie reaping (`cleanup_zombie_with_generation`)
+//!   ensures recycled PIDs can never be mistakenly reaped by a racing CPU.
 //!
 //! # Lock Ordering
 //!
 //! `KTHREAD_REGISTRY` and `DETACHED_ZOMBIES` are **strict leaf spinlocks**:
 //! - They are NEVER held across `PROCESS_TABLE`, PCB locks, scheduler admission,
-//!   `terminate_process`, `cleanup_zombie`, `notify_wait_key`, or sleeping waits.
+//!   `terminate_process`, `cleanup_zombie_with_generation`, `notify_wait_key`,
+//!   or sleeping waits.
 //! - Callers clone `Arc<KthreadControl>` out of the registry, drop the lock,
 //!   and perform all blocking or process-table operations outside the lock.
 
@@ -31,13 +31,13 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::process::{
-    cleanup_zombie, create_kthread_process_arc, current_pid, get_process,
+    cleanup_zombie_with_generation, create_kthread_process_arc, current_pid, get_process,
     prepare_scheduler_add_process, sched_online_cpu_mask, terminate_process, KthreadPcbSetup,
     Priority, ProcessArc, ProcessId, SchedulerAddError, SchedulerAddPermit,
 };
 use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
 
-/// Maximum simultaneously live kernel threads across the system.
+/// Maximum simultaneously live + unreaped kernel threads across the system.
 pub const MAX_KTHREADS: usize = 64;
 
 /// Default scheduling priority for normal kernel threads.
@@ -200,28 +200,29 @@ impl KthreadControl {
         pcb_matches_generation(self.pid, self.generation)
     }
 
-    /// Repeatedly attempt `cleanup_zombie(self.pid)` until the kthread has left
-    /// its CPU, finished teardown, and disappeared from `PROCESS_TABLE`.
+    /// Repeatedly attempt atomic generation-checked reaping until the kthread
+    /// has left its CPU, finished teardown, and disappeared from `PROCESS_TABLE`,
+    /// then release its [`KTHREAD_REGISTRY`] slot.
     fn wait_and_reap_checked(&self) {
-        if self.reaped.load(Ordering::Acquire) {
-            return;
-        }
-        let key = self.wait_key();
-        let guard = PollWaitGuard::try_acquire(&[key]);
-        while self.pcb_still_present() {
-            cleanup_zombie(self.pid);
-            if !self.pcb_still_present() {
-                break;
-            }
-            if let Some(ref g) = guard {
-                g.prepare_scan();
+        if !self.reaped.load(Ordering::Acquire) {
+            let key = self.wait_key();
+            let guard = PollWaitGuard::try_acquire(&[key]);
+            while self.pcb_still_present() {
+                cleanup_zombie_with_generation(self.pid, self.generation);
                 if !self.pcb_still_present() {
                     break;
                 }
+                if let Some(ref g) = guard {
+                    g.prepare_scan();
+                    if !self.pcb_still_present() {
+                        break;
+                    }
+                }
+                wait_uninterruptible_step(&guard, 1_000_000);
             }
-            wait_uninterruptible_step(&guard, 1_000_000);
+            self.reaped.store(true, Ordering::Release);
         }
-        self.reaped.store(true, Ordering::Release);
+        let _ = KTHREAD_REGISTRY.lock().remove_by_id(self.id);
     }
 
     /// Retire an unwoken (`Created`) thread whose permit was never committed.
@@ -233,7 +234,6 @@ impl KthreadControl {
         self.state
             .store(KthreadState::Exited as u8, Ordering::Release);
         self.exited.store(true, Ordering::Release);
-        let _ = KTHREAD_REGISTRY.lock().remove_by_id(self.id);
         notify_wait_key(self.wait_key());
         if self.pcb_still_present() {
             terminate_process(self.pid, 0);
@@ -313,7 +313,7 @@ impl Drop for KthreadHandle {
         // observes the handoff and queues deferred zombie reaping.
         ctrl.detached.store(true, Ordering::SeqCst);
         if ctrl.exited.load(Ordering::SeqCst) {
-            enqueue_detached_zombie(ctrl.pid, ctrl.generation);
+            enqueue_detached_zombie(ctrl.id, ctrl.pid, ctrl.generation);
         }
     }
 }
@@ -346,8 +346,12 @@ impl KthreadRegistry {
         self.slots.iter().flatten().find(|c| c.id == id).cloned()
     }
 
-    fn get_by_pid(&self, pid: ProcessId) -> Option<Arc<KthreadControl>> {
-        self.slots.iter().flatten().find(|c| c.pid == pid).cloned()
+    fn get_live_by_pid(&self, pid: ProcessId) -> Option<Arc<KthreadControl>> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|c| c.pid == pid && !c.exited.load(Ordering::Acquire))
+            .cloned()
     }
 
     fn remove_by_id(&mut self, id: u64) -> Option<Arc<KthreadControl>> {
@@ -361,10 +365,23 @@ impl KthreadRegistry {
     }
 }
 
-/// Bounded queue of detached exited kthreads awaiting deferred zombie reaping
-/// once their exiting CPU completes its final context switch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DetachedZombieEntry {
+    kthread_id: u64,
+    pid: ProcessId,
+    generation: u64,
+    /// True while a drainer owns this entry for reaping, preventing two CPUs
+    /// from racing to reap the same `(pid, generation)`.
+    in_flight: bool,
+}
+
+/// Bounded queue of detached exited kthreads awaiting deferred zombie reaping.
+///
+/// Because unreaped kthreads retain their [`KTHREAD_REGISTRY`] slot until
+/// reaped, at most [`MAX_KTHREADS`] unreaped kthreads can exist simultaneously,
+/// so `DetachedZombieTable` (capacity [`MAX_KTHREADS`]) can never overflow.
 struct DetachedZombieTable {
-    entries: [Option<(ProcessId, u64)>; MAX_KTHREADS],
+    entries: [Option<DetachedZombieEntry>; MAX_KTHREADS],
     count: usize,
 }
 
@@ -376,22 +393,60 @@ impl DetachedZombieTable {
         }
     }
 
-    fn enqueue(&mut self, pid: ProcessId, generation: u64) -> bool {
+    fn enqueue(&mut self, kthread_id: u64, pid: ProcessId, generation: u64) -> bool {
         let mut free: Option<usize> = None;
         for (idx, slot) in self.entries.iter().enumerate() {
             match *slot {
-                Some((p, g)) if p == pid && g == generation => return false,
+                Some(e) if e.kthread_id == kthread_id => return false,
                 None if free.is_none() => free = Some(idx),
                 _ => {}
             }
         }
         if let Some(idx) = free {
-            self.entries[idx] = Some((pid, generation));
+            self.entries[idx] = Some(DetachedZombieEntry {
+                kthread_id,
+                pid,
+                generation,
+                in_flight: false,
+            });
             self.count += 1;
             true
         } else {
             false
         }
+    }
+
+    /// Exclusively claim all non-in-flight entries so concurrent drainers on
+    /// different CPUs never attempt to reap the same zombie simultaneously.
+    fn claim_batch(&mut self, out: &mut [Option<DetachedZombieEntry>; MAX_KTHREADS]) -> usize {
+        let mut n = 0usize;
+        for slot in self.entries.iter_mut() {
+            if let Some(entry) = slot.as_mut() {
+                if !entry.in_flight && n < MAX_KTHREADS {
+                    entry.in_flight = true;
+                    out[n] = Some(*entry);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn finish_entry(&mut self, kthread_id: u64, reaped: bool) -> usize {
+        for slot in self.entries.iter_mut() {
+            if let Some(entry) = slot.as_mut() {
+                if entry.kthread_id == kthread_id {
+                    if reaped {
+                        *slot = None;
+                        self.count = self.count.saturating_sub(1);
+                    } else {
+                        entry.in_flight = false;
+                    }
+                    break;
+                }
+            }
+        }
+        self.count
     }
 }
 
@@ -401,11 +456,18 @@ static DETACHED_ZOMBIES: Mutex<DetachedZombieTable> = Mutex::new(DetachedZombieT
 static DETACHED_ZOMBIE_PENDING: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_KTHREADS_SPAWNED: AtomicUsize = AtomicUsize::new(0);
 
-fn enqueue_detached_zombie(pid: ProcessId, generation: u64) {
-    let inserted = DETACHED_ZOMBIES.lock().enqueue(pid, generation);
+fn enqueue_detached_zombie(kthread_id: u64, pid: ProcessId, generation: u64) {
+    let inserted = {
+        let mut tbl = DETACHED_ZOMBIES.lock();
+        let inserted = tbl.enqueue(kthread_id, pid, generation);
+        if inserted {
+            // Publish exact count under the SAME lock used for removal so a
+            // concurrent drainer cannot leave a stale nonzero count.
+            DETACHED_ZOMBIE_PENDING.store(tbl.count, Ordering::Release);
+        }
+        inserted
+    };
     if inserted {
-        // lint-fetch-add: allow
-        DETACHED_ZOMBIE_PENDING.fetch_add(1, Ordering::AcqRel);
         crate::scheduler_hook::request_soft_progress_from_irq();
     }
 }
@@ -418,45 +480,37 @@ pub fn has_pending_detached_zombies() -> bool {
 
 /// Soft-progress reaper for detached exited kthreads.
 ///
-/// Calls `cleanup_zombie(pid)` for each generation-verified detached kthread
-/// outside the table lock and removes entries once `PROCESS_TABLE[pid]` clears.
+/// Claims entries exclusively under `DETACHED_ZOMBIES`, invokes atomic
+/// `cleanup_zombie_with_generation(pid, generation)` outside locks, and releases
+/// each reaped kthread's [`KTHREAD_REGISTRY`] slot once its PCB disappears.
 pub fn drain_detached_kthread_zombies() -> usize {
     if !has_pending_detached_zombies() {
         return 0;
     }
 
-    let mut batch: [Option<(ProcessId, u64)>; MAX_KTHREADS] = [None; MAX_KTHREADS];
-    let mut n = 0usize;
-    {
-        let tbl = DETACHED_ZOMBIES.lock();
-        for entry in tbl.entries.iter().flatten() {
-            if n < MAX_KTHREADS {
-                batch[n] = Some(*entry);
-                n += 1;
-            }
-        }
+    let mut batch: [Option<DetachedZombieEntry>; MAX_KTHREADS] = [None; MAX_KTHREADS];
+    let n = DETACHED_ZOMBIES.lock().claim_batch(&mut batch);
+    if n == 0 {
+        return 0;
     }
 
     let mut reaped_count = 0usize;
     let mut still_pending = false;
-    for &(pid, generation) in batch.iter().take(n).flatten() {
-        if pcb_matches_generation(pid, generation) {
-            cleanup_zombie(pid);
-        }
-        if !pcb_matches_generation(pid, generation) {
-            let mut tbl = DETACHED_ZOMBIES.lock();
-            for slot in tbl.entries.iter_mut() {
-                if *slot == Some((pid, generation)) {
-                    *slot = None;
-                    tbl.count = tbl.count.saturating_sub(1);
-                    DETACHED_ZOMBIE_PENDING.store(tbl.count, Ordering::Release);
-                    reaped_count += 1;
-                    break;
-                }
+    for entry in batch.iter().take(n).flatten() {
+        cleanup_zombie_with_generation(entry.pid, entry.generation);
+        let gone = !pcb_matches_generation(entry.pid, entry.generation);
+        if gone {
+            // Release the kthread's registry slot now that its PCB is reaped.
+            if let Some(ctrl) = KTHREAD_REGISTRY.lock().remove_by_id(entry.kthread_id) {
+                ctrl.reaped.store(true, Ordering::Release);
             }
+            reaped_count += 1;
         } else {
             still_pending = true;
         }
+        let mut tbl = DETACHED_ZOMBIES.lock();
+        let remaining = tbl.finish_entry(entry.kthread_id, gone);
+        DETACHED_ZOMBIE_PENDING.store(remaining, Ordering::Release);
     }
 
     if still_pending {
@@ -629,7 +683,7 @@ pub fn kthread_create_with_options(
         Ok(permit) => permit,
         Err(err) => {
             terminate_process(pid, -1);
-            cleanup_zombie(pid);
+            cleanup_zombie_with_generation(pid, generation);
             return Err(match err {
                 SchedulerAddError::NoMemory => KthreadError::OutOfMemory,
                 SchedulerAddError::NoEligibleCpu => KthreadError::InvalidCpu,
@@ -644,7 +698,7 @@ pub fn kthread_create_with_options(
         if permit.reserved_cpu() != Some(want_cpu) {
             drop(permit);
             terminate_process(pid, -1);
-            cleanup_zombie(pid);
+            cleanup_zombie_with_generation(pid, generation);
             return Err(KthreadError::InvalidCpu);
         }
     }
@@ -760,7 +814,7 @@ pub fn kthread_should_stop() -> bool {
     let Some(pid) = current_pid() else {
         return false;
     };
-    let ctrl = KTHREAD_REGISTRY.lock().get_by_pid(pid);
+    let ctrl = KTHREAD_REGISTRY.lock().get_live_by_pid(pid);
     ctrl.is_some_and(|c| c.should_stop.load(Ordering::Acquire))
 }
 
@@ -771,7 +825,7 @@ pub fn kthread_should_park() -> bool {
     let Some(pid) = current_pid() else {
         return false;
     };
-    let ctrl = KTHREAD_REGISTRY.lock().get_by_pid(pid);
+    let ctrl = KTHREAD_REGISTRY.lock().get_live_by_pid(pid);
     ctrl.is_some_and(|c| c.park_requested.load(Ordering::Acquire))
 }
 
@@ -816,7 +870,7 @@ pub fn kthread_parkme() {
     let Some(pid) = current_pid() else {
         return;
     };
-    let Some(ctrl) = KTHREAD_REGISTRY.lock().get_by_pid(pid) else {
+    let Some(ctrl) = KTHREAD_REGISTRY.lock().get_live_by_pid(pid) else {
         return;
     };
     let key = ctrl.wait_key();
@@ -844,13 +898,14 @@ pub fn kthread_parkme() {
 /// Request a kernel thread to stop, wait for it to exit its CPU and become
 /// fully reaped, and return its exit code.
 ///
-/// Fails closed with [`KthreadError::WouldDeadlock`] if a kthread tries to stop itself.
+/// Fails closed with [`KthreadError::WouldDeadlock`] if a kthread tries to stop itself
+/// (leaving `handle` intact so its `Drop` still records detached cleanup).
 pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
-    let ctrl = handle.ctrl.take().ok_or(KthreadError::NotFound)?;
-
-    if current_pid() == Some(ctrl.pid) {
+    if current_pid() == Some(handle.pid()) {
         return Err(KthreadError::WouldDeadlock);
     }
+
+    let ctrl = handle.ctrl.take().ok_or(KthreadError::NotFound)?;
 
     ctrl.should_stop.store(true, Ordering::Release);
     ctrl.park_requested.store(false, Ordering::Release);
@@ -895,15 +950,18 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
     drop(guard);
 
     let code = ctrl.exit_code.load(Ordering::Acquire);
-    let _ = KTHREAD_REGISTRY.lock().remove_by_id(ctrl.id);
     ctrl.wait_and_reap_checked();
     Ok(code)
 }
 
 /// Terminate the currently executing kernel thread with `code`. Never returns.
+///
+/// Retains the [`KTHREAD_REGISTRY`] slot until the stopper or detached reaper
+/// actually reaps the zombie PCB so total unreaped kthreads remain strictly
+/// bounded by [`MAX_KTHREADS`].
 pub fn kthread_exit(code: i32) -> ! {
     let (key, detached_reap) = {
-        let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_by_pid(pid));
+        let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_live_by_pid(pid));
         let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
         if let Some(p) = pid {
             terminate_process(p, code);
@@ -914,22 +972,22 @@ pub fn kthread_exit(code: i32) -> ! {
             // SeqCst paired with `KthreadHandle::drop`'s `detached.store(SeqCst)`
             // + `exited.load(SeqCst)`.
             c.exited.store(true, Ordering::SeqCst);
-            let detached_pair = if c.detached.load(Ordering::SeqCst) {
-                Some((c.pid, c.generation))
+            let detached_tuple = if c.detached.load(Ordering::SeqCst) {
+                Some((c.id, c.pid, c.generation))
             } else {
                 None
             };
-            let _ = KTHREAD_REGISTRY.lock().remove_by_id(c.id);
             let k = c.wait_key();
+            // Drop `Arc<KthreadControl>` before abandoning this kernel stack.
             drop(c);
-            (Some(k), detached_pair)
+            (Some(k), detached_tuple)
         } else {
             (None, None)
         }
     };
 
-    if let Some((pid, generation)) = detached_reap {
-        enqueue_detached_zombie(pid, generation);
+    if let Some((id, pid, generation)) = detached_reap {
+        enqueue_detached_zombie(id, pid, generation);
     }
     if let Some(k) = key {
         notify_wait_key(k);
@@ -944,7 +1002,7 @@ pub fn kthread_exit(code: i32) -> ! {
     }
 }
 
-/// Number of currently registered kernel threads.
+/// Number of currently registered (live + unreaped) kernel threads.
 #[inline]
 pub fn active_kthread_count() -> usize {
     KTHREAD_REGISTRY.lock().active
@@ -1036,7 +1094,6 @@ mod tests {
     fn kthread_cpu_pin_validation_and_highpri_nice_mapping() {
         assert_eq!(validate_pinned_cpu_with_mask(None, 0b1), Ok(None));
         assert_eq!(validate_pinned_cpu_with_mask(Some(0), 0b1), Ok(Some(0)));
-        // Offline CPU 1 must be rejected when only CPU 0 is online.
         assert_eq!(
             validate_pinned_cpu_with_mask(Some(1), 0b1),
             Err(KthreadError::InvalidCpu)
@@ -1069,7 +1126,7 @@ mod tests {
 
         let found = reg.get_by_id(5).expect("id 5 present");
         assert_eq!(found.pid(), 1004);
-        assert_eq!(reg.get_by_pid(1004).unwrap().id(), 5);
+        assert_eq!(reg.get_live_by_pid(1004).unwrap().id(), 5);
 
         let removed = reg.remove_by_id(5).expect("remove id 5");
         assert_eq!(removed.id(), 5);
@@ -1121,15 +1178,27 @@ mod tests {
     }
 
     #[test]
-    fn kthread_detached_zombie_table_deduplicates_and_caps() {
+    fn kthread_detached_zombie_table_exclusive_claim_dedup_and_caps() {
         let mut tbl = DetachedZombieTable::new();
-        assert!(tbl.enqueue(10, 100));
-        assert!(!tbl.enqueue(10, 100)); // duplicate suppressed
+        assert!(tbl.enqueue(1, 10, 100));
+        assert!(!tbl.enqueue(1, 10, 100)); // duplicate suppressed
         assert_eq!(tbl.count, 1);
-        for i in 1..MAX_KTHREADS {
-            assert!(tbl.enqueue(10 + i, 100 + i as u64));
+
+        let mut batch1 = [None; MAX_KTHREADS];
+        let mut batch2 = [None; MAX_KTHREADS];
+        assert_eq!(tbl.claim_batch(&mut batch1), 1);
+        // Second concurrent drainer must NOT claim the same in-flight entry.
+        assert_eq!(tbl.claim_batch(&mut batch2), 0);
+
+        // Retry path releases in_flight; reaped path removes entry.
+        assert_eq!(tbl.finish_entry(1, false), 1);
+        assert_eq!(tbl.claim_batch(&mut batch2), 1);
+        assert_eq!(tbl.finish_entry(1, true), 0);
+
+        for i in 0..MAX_KTHREADS {
+            assert!(tbl.enqueue((i + 10) as u64, 10 + i, 100 + i as u64));
         }
         assert_eq!(tbl.count, MAX_KTHREADS);
-        assert!(!tbl.enqueue(9999, 9999));
+        assert!(!tbl.enqueue(9999, 9999, 9999));
     }
 }

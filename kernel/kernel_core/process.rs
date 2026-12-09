@@ -25298,6 +25298,17 @@ pub fn wait_process(pid: ProcessId) -> Option<i32> {
 ///   cleanup callbacks, and notify the scheduler. These callbacks may safely re-lock
 ///   `PROCESS_TABLE` since we no longer hold it.
 pub fn cleanup_zombie(pid: ProcessId) {
+    cleanup_zombie_inner(pid, None);
+}
+
+/// Generation-checked counterpart to [`cleanup_zombie`]: detaches and reaps
+/// `pid` ONLY if `PROCESS_TABLE[pid]` still holds `expected_generation` while
+/// `PROCESS_TABLE` and the PCB lock are held atomically.
+pub(crate) fn cleanup_zombie_with_generation(pid: ProcessId, expected_generation: u64) {
+    cleanup_zombie_inner(pid, Some(expected_generation));
+}
+
+fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
     // cleanup_zombie() is designed to be called by a reaper (parent
     // via waitpid), NOT by the zombie itself. Self-reaping frees the active CR3
     // page tables and kernel stack while the calling code is still executing.
@@ -25333,6 +25344,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
             if let Some(process) = slot.as_ref() {
                 let mut proc = process.lock();
                 if proc.state == ProcessState::Zombie
+                    && expected_generation.is_none_or(|g| proc.generation == g)
                     && proc.teardown_done.load(Ordering::Acquire)
                     && !proc.on_cpu.load(Ordering::Acquire)
                     && !proc.switch_reap_pending.load(Ordering::Acquire)
@@ -25400,6 +25412,7 @@ pub fn cleanup_zombie(pid: ProcessId) {
                 if let Some(process) = slot.take() {
                     let mut proc = process.lock();
                     if proc.state == ProcessState::Zombie
+                        && expected_generation.is_none_or(|g| proc.generation == g)
                         && proc.teardown_done.load(Ordering::Acquire)
                     {
                         proc.state = ProcessState::Terminated;
