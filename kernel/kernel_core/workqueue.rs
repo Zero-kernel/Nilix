@@ -4,18 +4,19 @@
 //! heap-admitted bounded queues (`mm::AdmittedDeque` / `mm::AdmittedVec`):
 //! - Dedicated or global system workqueues (`system_wq`, `system_highpri_wq`,
 //!   `system_unbound_wq`) backed by kernel worker threads (lazily spawned in
-//!   task context on first submission for auto-starting system queues so boot
-//!   PID-1 reservation is undisturbed while callbacks never execute under
-//!   `SoftProgressGuard`).
+//!   task context on first submission with fail-closed startup propagation so
+//!   callbacks never execute under `SoftProgressGuard` and submissions never
+//!   succeed without a live executor).
 //! - Immediate work (`queue_work`) and timer-driven delayed work
 //!   (`queue_delayed_work`), with a lock-free timer hook ([`workqueue_timer_tick`])
-//!   arming soft-progress promotion ([`poll_all_delayed_work`]).
+//!   arming soft-progress promotion ([`poll_all_delayed_work`]) and `fetch_min`
+//!   deadline merging that preserves concurrently published deadlines.
 //! - Zero-allocation dispatch bookkeeping: running slots live in a fixed inline
 //!   array (`[Option<RunningWork>; WQ_MAX_WORKERS + 1]`) so `WQ_MEM_RECLAIM`
 //!   callbacks can always be dispatched even under heap exhaustion.
-//! - Synchronous cancellation (`cancel_work_sync`) and flush barriers (`flush`),
-//!   matching Linux `cancel_work_sync()` / `flush_workqueue()` guarantees without
-//!   prematurely firing un-expired delayed timers.
+//! - Synchronous cancellation (`cancel_work_sync`) and sequence-bounded flush
+//!   barriers (`flush`) that include already-due delayed timers while preserving
+//!   un-expired future deadlines and never executing post-barrier successors.
 //!
 //! # Lock Ordering
 //!
@@ -30,7 +31,8 @@ use mm::{arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedVec, HeapCha
 use spin::{Mutex, Once};
 
 use crate::kthread::{
-    kthread_run_with_options, kthread_should_stop, kthread_stop, KthreadError, KthreadHandle,
+    drain_detached_kthread_zombies, has_pending_detached_zombies, kthread_run_with_options,
+    kthread_should_stop, kthread_stop, wait_uninterruptible_step, KthreadError, KthreadHandle,
     KTHREAD_DEFAULT_PRIORITY, KTHREAD_HIGHPRI_PRIORITY,
 };
 use crate::time;
@@ -244,14 +246,18 @@ impl WorkqueueInner {
         }
     }
 
-    /// True if all immediate/promoted items with `seq <= barrier_seq` have finished.
+    /// True if every immediate item with `seq <= barrier_seq` AND every
+    /// pre-barrier delayed item already due at `cutoff_ms` has completed.
     ///
-    /// Un-expired `delayed` timers are intentionally NOT part of the immediate
-    /// flush barrier (matching Linux `flush_workqueue` semantics: future timers
-    /// are never fired prematurely).
-    fn barrier_satisfied(&self, barrier_seq: u64) -> bool {
+    /// Un-expired future timers (`deadline_ms > cutoff_ms`) are preserved and
+    /// never fired prematurely by `flush()`.
+    fn barrier_satisfied(&self, barrier_seq: u64, cutoff_ms: u64) -> bool {
         !self.pending.iter().any(|w| w.seq <= barrier_seq)
             && !self.running.iter().flatten().any(|w| w.seq <= barrier_seq)
+            && !self
+                .delayed
+                .iter()
+                .any(|d| d.seq <= barrier_seq && d.deadline_ms <= cutoff_ms)
     }
 
     fn is_running(&self, id: WorkId) -> bool {
@@ -269,7 +275,7 @@ pub struct Workqueue {
     config: WorkqueueConfig,
     inner: Mutex<WorkqueueInner>,
     workers_started: AtomicBool,
-    /// Serializes `start_workers()` against `drain_and_destroy()`.
+    /// Serializes `start_workers()` against concurrent `start_workers()` and `drain_and_destroy()`.
     starting_workers: AtomicBool,
     _heap_charge: HeapCharge,
 }
@@ -377,15 +383,13 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
     };
 
     let key = wq.wait_key();
-    let guard = PollWaitGuard::try_acquire(&[key]);
+    let mut guard = PollWaitGuard::try_acquire(&[key]);
 
     while !kthread_should_stop() {
         let _ = wq.poll_delayed_work(time::current_timestamp_ms());
 
         let executed = wq.run_pending_inline(8);
         if executed > 0 {
-            // Cooperative Ring-0 scheduling point between batches so self-requeueing
-            // callbacks cannot monopolize a CPU.
             crate::scheduler_hook::cond_resched();
             continue;
         }
@@ -394,13 +398,18 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
             break;
         }
 
+        // Retry acquiring a shared poll slot if all 64 were transiently busy at startup.
+        if guard.is_none() {
+            guard = PollWaitGuard::try_acquire(&[key]);
+        }
+
         if let Some(ref g) = guard {
             g.prepare_scan();
             if kthread_should_stop() || wq.has_ready_work() {
                 continue;
             }
             let wait_ns = wq.next_delayed_wait_ns(time::current_timestamp_ms());
-            let _ = g.wait_with_timeout(Some(wait_ns));
+            wait_uninterruptible_step(&guard, wait_ns);
         } else {
             crate::force_reschedule();
         }
@@ -424,8 +433,6 @@ impl Workqueue {
             .map_err(|_| WorkqueueError::OutOfMemory)?;
 
         let mut inner = WorkqueueInner::new();
-        // Pre-reserve minimal pending headroom for `WQ_MEM_RECLAIM` so at least
-        // one reclaim work item can be queued/dispatched even under OOM.
         if config.flags.contains(WorkqueueFlags::MEM_RECLAIM) {
             inner
                 .pending
@@ -447,19 +454,26 @@ impl Workqueue {
 
     /// Spawn up to `config.max_workers` backing kernel threads for this workqueue.
     ///
-    /// Serialized against [`Workqueue::drain_and_destroy`] so teardown can never
-    /// race with in-flight worker startup or leak a `WORKER_PASS_TABLE` slot.
+    /// Serialized against concurrent `start_workers()` and `drain_and_destroy()`
+    /// so this function only returns `Ok(n)` with `n >= 1` once at least one
+    /// live worker kthread has been installed.
     pub fn start_workers(self: &Arc<Self>) -> Result<usize, WorkqueueError> {
-        // Acquire exclusive startup gate.
-        if self
-            .starting_workers
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(self.inner.lock().workers.len());
+        loop {
+            if self.workers_started.load(Ordering::Acquire) {
+                return Ok(self.inner.lock().workers.len());
+            }
+            if self
+                .starting_workers
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+            // Another caller is starting workers right now; wait for its verdict
+            // instead of falsely returning `Ok(0)` before startup succeeds.
+            crate::force_reschedule();
         }
 
-        // Guard ensuring `starting_workers` is cleared on every return path.
         struct StartGate<'a>(&'a AtomicBool);
         impl Drop for StartGate<'_> {
             fn drop(&mut self) {
@@ -498,8 +512,6 @@ impl Workqueue {
             return Err(WorkqueueError::QueueFull);
         };
 
-        // Re-check draining after installing pass_slot so a concurrent destroy
-        // that started before our `starting_workers` check cannot miss us.
         if self.inner.lock().draining {
             WORKER_PASS_TABLE.lock()[pass_slot] = None;
             return Err(WorkqueueError::Draining);
@@ -731,12 +743,13 @@ impl Workqueue {
         self.poll_delayed_work_with_next(now_ms).0
     }
 
-    /// Execute up to `budget` ready work items inline in the caller's context.
+    /// Execute up to `budget` ready work items inline, optionally restricted to
+    /// items with `seq <= max_seq`.
     ///
     /// Uses zero-allocation inline running slots so dispatch never fails under
     /// heap exhaustion, strictly respects `ORDERED` serialization, and drops
     /// `inner` before invoking each callback.
-    pub fn run_pending_inline(&self, budget: usize) -> usize {
+    pub fn run_pending_inline_up_to(&self, budget: usize, max_seq: Option<u64>) -> usize {
         let mut executed = 0usize;
         for _ in 0..budget {
             let item = {
@@ -748,15 +761,27 @@ impl Workqueue {
                     || inner.running_count >= MAX_RUNNING_SLOTS
                 {
                     None
-                } else if let Some(work) = inner.pending.pop_front_retaining_capacity() {
-                    let ok = inner.insert_running(RunningWork {
-                        id: work.id,
-                        seq: work.seq,
-                    });
-                    debug_assert!(ok, "inline running table must have free slot");
-                    Some(work)
                 } else {
-                    None
+                    let popped = match max_seq {
+                        None => inner.pending.pop_front_retaining_capacity(),
+                        Some(limit) => {
+                            if let Some(pos) = inner.pending.iter().position(|w| w.seq <= limit) {
+                                inner.pending.remove_retaining_capacity(pos)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(work) = popped {
+                        let ok = inner.insert_running(RunningWork {
+                            id: work.id,
+                            seq: work.seq,
+                        });
+                        debug_assert!(ok, "inline running table must have free slot");
+                        Some(work)
+                    } else {
+                        None
+                    }
                 }
             };
 
@@ -778,12 +803,12 @@ impl Workqueue {
         executed
     }
 
+    /// Execute up to `budget` ready work items inline in the caller's context.
+    pub fn run_pending_inline(&self, budget: usize) -> usize {
+        self.run_pending_inline_up_to(budget, None)
+    }
+
     /// Cancel a pending or delayed work item, or wait if it is already executing.
-    ///
-    /// Matches Linux `cancel_work_sync`:
-    /// - Returns `true` if the item was removed before execution started.
-    /// - Returns `false` if the item was not pending (either already finished or
-    ///   currently running; if currently running, blocks until it completes).
     pub fn cancel_work_sync(&self, id: WorkId) -> bool {
         let mut was_running = false;
         {
@@ -816,22 +841,22 @@ impl Workqueue {
                     if !self.inner.lock().is_running(id) {
                         break;
                     }
-                    let _ = g.wait_with_timeout(Some(5_000_000));
-                } else {
-                    crate::force_reschedule();
                 }
+                wait_uninterruptible_step(&guard, 5_000_000);
             }
         }
 
         false
     }
 
-    /// Wait until all immediate/due work items queued prior to this call have completed.
+    /// Wait until all immediate items queued before this call AND all pre-barrier
+    /// delayed items already due at `cutoff_ms` have completed.
     ///
-    /// Preserves future delayed deadlines (never promotes items whose deadline
-    /// has not yet elapsed). On a workerless queue, drives ready items inline in
-    /// the caller's task context.
-    pub fn flush(&self) {
+    /// - Preserves future delayed deadlines (`deadline_ms > cutoff_ms`).
+    /// - Bounds workerless inline dispatch to `seq <= barrier_seq` so post-barrier
+    ///   successors cannot hijack or deadlock the flusher.
+    /// - Yields/waits cleanly when another task holds an in-flight inline item.
+    pub fn flush_at(&self, cutoff_ms: u64) {
         let barrier_seq = self.inner.lock().next_seq;
         if barrier_seq == 0 {
             return;
@@ -839,34 +864,48 @@ impl Workqueue {
         let key = self.wait_key();
         let guard = PollWaitGuard::try_acquire(&[key]);
         loop {
-            if self.inner.lock().barrier_satisfied(barrier_seq) {
+            if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
                 return;
             }
             if !self.workers_started.load(Ordering::Acquire) {
-                // Only promote timers that are actually due right now — never
-                // prematurely fire future delayed items.
-                let _ = self.poll_delayed_work(time::current_timestamp_ms());
-                if self.run_pending_inline(16) == 0
-                    && self.inner.lock().barrier_satisfied(barrier_seq)
-                {
+                // Promote timers already due at `cutoff_ms` and run ONLY items
+                // covered by `barrier_seq`.
+                let promoted = self.poll_delayed_work(cutoff_ms);
+                let ran = self.run_pending_inline_up_to(16, Some(barrier_seq));
+                if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
                     return;
                 }
-                continue;
+                if promoted > 0 || ran > 0 {
+                    continue;
+                }
+                // No inline progress was possible (e.g. another task is inside an
+                // in-flight callback that yielded, or pending is full); fall through
+                // to completion wait / yield so the in-flight task can resume.
+            } else {
+                // Ensure any already-due pre-barrier timer is promoted even before
+                // the next tick fires.
+                let _ = self.poll_delayed_work(cutoff_ms);
+                if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
+                    return;
+                }
             }
             if let Some(ref g) = guard {
                 g.prepare_scan();
-                if self.inner.lock().barrier_satisfied(barrier_seq) {
+                if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
                     return;
                 }
-                let _ = g.wait_with_timeout(Some(5_000_000));
-            } else {
-                crate::force_reschedule();
             }
+            wait_uninterruptible_step(&guard, 5_000_000);
         }
     }
 
-    /// Reject new submissions, flush all queued immediate work, wait for any
-    /// concurrent `start_workers()` to finish, and stop all backing kthreads.
+    /// Wait until all immediate and already-due work queued prior to this call finishes.
+    pub fn flush(&self) {
+        self.flush_at(time::current_timestamp_ms());
+    }
+
+    /// Reject new submissions, wait for any concurrent `start_workers()` to finish,
+    /// flush all queued immediate work, and stop all backing kthreads.
     pub fn drain_and_destroy(&self) {
         {
             let mut inner = self.inner.lock();
@@ -877,8 +916,6 @@ impl Workqueue {
         }
         notify_wait_key(self.wait_key());
 
-        // Wait for any concurrent `start_workers()` to finish or abort before
-        // draining workers and clearing `WORKER_PASS_TABLE`.
         while self.starting_workers.load(Ordering::Acquire) {
             crate::force_reschedule();
         }
@@ -936,7 +973,7 @@ static DELAYED_POLL_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Worker kthreads are lazily spawned in process context when `schedule_work` /
 /// `schedule_delayed_work` is first invoked (or explicitly via
 /// [`start_system_workqueue_workers`]), preserving PID-1 for Ring-3 init at boot
-/// while guaranteeing callbacks always execute in real task context.
+/// while failing closed if no worker executor can be started.
 pub fn init_system_workqueues() -> Result<(), WorkqueueError> {
     let online = cpu_local::max_cpus().clamp(1, 4);
 
@@ -976,8 +1013,6 @@ pub fn init_system_workqueues() -> Result<(), WorkqueueError> {
 }
 
 /// Start backing kernel worker threads for all initialized system workqueues.
-///
-/// Must be called with interrupts enabled (`IF=1`) after Ring-3 init PID setup.
 pub fn start_system_workqueue_workers() -> usize {
     let mut started = 0usize;
     if let Some(wq) = SYSTEM_WQ.get() {
@@ -992,17 +1027,30 @@ pub fn start_system_workqueue_workers() -> usize {
     started
 }
 
-/// Lazily start backing kthread workers for a system workqueue when called from
-/// task context with interrupts enabled.
+/// Ensure the target system workqueue has a live worker executor before
+/// accepting a submission. Fails closed if workers cannot be started yet.
 #[inline]
-fn ensure_system_workers_started(wq: &Arc<Workqueue>) {
-    if !wq.workers_started() {
-        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
-        if x86_64::instructions::interrupts::are_enabled()
-            && crate::scheduler_hook::process_deferred_work_ready()
+fn ensure_system_workers_started(wq: &Arc<Workqueue>) -> Result<(), WorkqueueError> {
+    if wq.workers_started() {
+        return Ok(());
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        if !x86_64::instructions::interrupts::are_enabled()
+            || !crate::scheduler_hook::process_deferred_work_ready()
         {
-            let _ = wq.start_workers();
+            return Err(WorkqueueError::NotInitialized);
         }
+        let started = wq.start_workers()?;
+        if started == 0 {
+            return Err(WorkqueueError::NotInitialized);
+        }
+        Ok(())
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        let _ = wq;
+        Ok(())
     }
 }
 
@@ -1022,24 +1070,28 @@ pub fn system_unbound_wq() -> Option<&'static Arc<Workqueue>> {
 }
 
 /// Queue a work item on the default global [`system_wq`].
+///
+/// Fails closed if the backing worker kthread cannot be started.
 pub fn schedule_work(func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
     let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
-    ensure_system_workers_started(wq);
+    ensure_system_workers_started(wq)?;
     wq.queue_work(func, arg)
 }
 
 /// Queue a delayed work item on the default global [`system_wq`].
+///
+/// Fails closed if the backing worker kthread cannot be started.
 pub fn schedule_delayed_work(
     func: WorkFn,
     arg: usize,
     delay_ms: u64,
 ) -> Result<WorkId, WorkqueueError> {
     let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
-    ensure_system_workers_started(wq);
+    ensure_system_workers_started(wq)?;
     wq.queue_delayed_work(func, arg, delay_ms)
 }
 
-/// Flush all immediate work currently queued on [`system_wq`].
+/// Flush all immediate and already-due work currently queued on [`system_wq`].
 pub fn flush_scheduled_work() {
     if let Some(wq) = system_wq() {
         wq.flush();
@@ -1047,22 +1099,31 @@ pub fn flush_scheduled_work() {
 }
 
 /// Lock-free timer IRQ callback: checks the earliest armed delayed-work deadline
-/// and requests soft-progress promotion as soon as any timer expires.
+/// and detached-kthread zombie count, arming soft-progress promotion when due.
 pub fn workqueue_timer_tick() {
     let next = NEXT_DELAYED_DEADLINE_MS.load(Ordering::Acquire);
-    if next != u64::MAX && time::current_timestamp_ms() >= next {
+    if (next != u64::MAX && time::current_timestamp_ms() >= next) || has_pending_detached_zombies()
+    {
         crate::scheduler_hook::request_soft_progress_from_irq();
     }
 }
 
 /// Soft-progress callback invoked with `IF = 1` under `SoftProgressGuard`.
 ///
-/// Strictly promotes expired delayed items and wakes worker kthreads via
-/// `WaitKey` — NEVER invokes arbitrary (potentially sleeping) work callbacks
-/// while `SoftProgressGuard` is held.
+/// - Promotes expired delayed items and wakes worker kthreads via `WaitKey`
+///   (never invokes arbitrary work callbacks under `SoftProgressGuard`).
+/// - Resets `NEXT_DELAYED_DEADLINE_MS` before scanning and merges the scanned
+///   minimum back with `fetch_min` so any earlier deadline published concurrently
+///   on another CPU is never overwritten.
+/// - Reaps detached exited kthread zombies safely after their final context switch.
 pub fn poll_all_delayed_work() {
     // lint-fetch-add: allow
     DELAYED_POLL_CALLS.fetch_add(1, Ordering::Relaxed);
+    let _ = drain_detached_kthread_zombies();
+
+    // Reset before scanning so concurrent `publish_earlier_deadline()` calls
+    // during our scan are strictly preserved when we merge via `fetch_min`.
+    NEXT_DELAYED_DEADLINE_MS.store(u64::MAX, Ordering::Release);
     let now_ms = time::current_timestamp_ms();
 
     let mut live: [Option<Arc<Workqueue>>; MAX_DELAYED_WORKQUEUES] =
@@ -1093,7 +1154,12 @@ pub fn poll_all_delayed_work() {
             }
         }
     }
-    NEXT_DELAYED_DEADLINE_MS.store(min_remaining, Ordering::Release);
+    if min_remaining != u64::MAX {
+        publish_earlier_deadline(min_remaining);
+        if min_remaining <= time::current_timestamp_ms() {
+            crate::scheduler_hook::request_soft_progress_from_irq();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1107,6 +1173,12 @@ mod tests {
     struct TestOrderLog {
         items: Mutex<[usize; 8]>,
         idx: AtomicUsize,
+    }
+
+    struct RequeueCtx {
+        wq: *const Workqueue,
+        post_barrier_ran: AtomicBool,
+        pre_barrier_ran: AtomicBool,
     }
 
     fn add_10_to_ptr(ptr: usize) {
@@ -1128,6 +1200,18 @@ mod tests {
     }
 
     fn noop_work(_arg: usize) {}
+
+    fn successor_work(ptr: usize) {
+        let ctx = unsafe { &*(ptr as *const RequeueCtx) };
+        ctx.post_barrier_ran.store(true, Ordering::SeqCst);
+    }
+
+    fn requeue_self_once(ptr: usize) {
+        let ctx = unsafe { &*(ptr as *const RequeueCtx) };
+        ctx.pre_barrier_ran.store(true, Ordering::SeqCst);
+        let wq = unsafe { &*ctx.wq };
+        let _ = wq.queue_work(successor_work, ptr);
+    }
 
     fn record_val_11(ptr: usize) {
         let log = unsafe { &*(ptr as *const TestOrderLog) };
@@ -1236,19 +1320,44 @@ mod tests {
         assert_eq!(wq.stats().delayed, 2);
         assert_eq!(wq.stats().canceled, 1);
 
-        // Flushing immediate work must NOT fire un-expired future delayed work.
+        // Flushing at t=1049 must execute immediate work, NOT fire t=1050 or future work.
         let _ = wq.queue_work(add_10_to_ptr, ptr).expect("immediate");
-        wq.flush();
+        wq.flush_at(1049);
         assert_eq!(acc.total.load(Ordering::SeqCst), 10);
         assert_eq!(wq.stats().delayed, 2);
 
-        assert_eq!(wq.poll_delayed_work(1049), 0);
-        assert_eq!(wq.poll_delayed_work(1050), 1);
-        assert_eq!(wq.run_pending_inline(4), 1);
+        // Flushing at t=1050 MUST include the already-due t=1050 delayed item in the barrier
+        // while still preserving id_future.
+        wq.flush_at(1050);
         assert_eq!(acc.total.load(Ordering::SeqCst), 20);
+        assert_eq!(wq.stats().delayed, 1);
 
         assert!(!wq.cancel_work_sync(id_early));
         assert!(wq.cancel_work_sync(id_future));
+        wq.drain_and_destroy();
+    }
+
+    #[test]
+    fn workqueue_flush_bounds_inline_dispatch_to_barrier_sequence() {
+        let wq = Workqueue::try_new(WorkqueueConfig::ordered("test_seq_bound")).expect("create");
+        let ctx = RequeueCtx {
+            wq: Arc::as_ptr(&wq),
+            post_barrier_ran: AtomicBool::new(false),
+            pre_barrier_ran: AtomicBool::new(false),
+        };
+        let ptr = &ctx as *const RequeueCtx as usize;
+
+        let _ = wq.queue_work(requeue_self_once, ptr).expect("queue pre");
+        // Flush must run `requeue_self_once` (seq 1) and return WITHOUT running
+        // the successor (seq 2) it queued during execution.
+        wq.flush_at(0);
+        assert!(ctx.pre_barrier_ran.load(Ordering::SeqCst));
+        assert!(!ctx.post_barrier_ran.load(Ordering::SeqCst));
+        assert_eq!(wq.stats().pending, 1);
+
+        // A second flush drains the successor cleanly.
+        wq.flush_at(0);
+        assert!(ctx.post_barrier_ran.load(Ordering::SeqCst));
         wq.drain_and_destroy();
     }
 
@@ -1322,7 +1431,6 @@ mod tests {
         });
         assert_eq!(reg.register(&extra), Err(WorkqueueError::QueueFull));
 
-        // Dropping one queue frees its weak slot cleanly.
         let dropped = held.pop().unwrap();
         let dropped_id = dropped.id();
         drop(dropped);

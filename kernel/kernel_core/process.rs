@@ -457,6 +457,12 @@ pub struct SchedulerAddPermit {
 }
 
 impl SchedulerAddPermit {
+    /// Logical CPU ID whose ready queue holds this reserved slot.
+    #[inline]
+    pub(crate) fn reserved_cpu(&self) -> Option<usize> {
+        self.token.as_ref().map(|t| t.cpu_id)
+    }
+
     #[inline]
     pub fn commit(mut self) {
         let token = self
