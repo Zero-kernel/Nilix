@@ -7136,6 +7136,9 @@ pub struct Process {
     /// True if this process is a child subreaper (`PR_SET_CHILD_SUBREAPER`).
     pub is_child_subreaper: bool,
 
+    /// True if this task is a pure Ring-0 kernel thread (`PF_KTHREAD`).
+    pub is_kthread: bool,
+
     /// Inherited hint indicating an ancestor in the same PID namespace is a subreaper.
     pub has_child_subreaper: bool,
 
@@ -8100,6 +8103,7 @@ impl Process {
                 oom_score_adj: _,
                 pdeathsig: _,
                 is_child_subreaper: _,
+                is_kthread: _,
                 has_child_subreaper: _,
                 environ: _,
                 cmdline: _,
@@ -8306,6 +8310,7 @@ impl Process {
         addr_of_mut!((*dst).oom_score_adj).write(0);
         addr_of_mut!((*dst).pdeathsig).write(0);
         addr_of_mut!((*dst).is_child_subreaper).write(false);
+        addr_of_mut!((*dst).is_kthread).write(false);
         addr_of_mut!((*dst).has_child_subreaper).write(false);
         addr_of_mut!((*dst).environ).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).cmdline).write(AdmittedVec::new(HeapClass::CoreProcess));
@@ -11620,6 +11625,7 @@ fn try_pop_recycled_pcb_for_fork(
                 oom_score_adj: _,
                 pdeathsig: _,
                 is_child_subreaper: _,
+                is_kthread: _,
                 has_child_subreaper: _,
                 environ: _,
                 cmdline: _,
@@ -11800,6 +11806,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.oom_score_adj = 0;
         proc.pdeathsig = 0;
         proc.is_child_subreaper = false;
+        proc.is_kthread = false;
         proc.has_child_subreaper = false;
         proc.environ = AdmittedVec::new(HeapClass::CoreProcess);
         proc.cmdline = AdmittedVec::new(HeapClass::CoreProcess);
@@ -27476,7 +27483,7 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
             nice: proc.nice,
             oom_score_adj: proc.oom_score_adj,
             has_mm: proc.memory_space != 0,
-            is_kernel_thread: proc.memory_space == 0,
+            is_kernel_thread: proc.is_kthread || proc.memory_space == 0,
         };
         let score = mm::score_oom_process(&candidate);
         match protection {

@@ -101,6 +101,10 @@ pub enum WaitKey {
     SeccompNotifReply(u64),
     /// Blocked supervisor waiting for tracee to install a `SECCOMP_IOCTL_NOTIF_ADDFD` descriptor.
     SeccompNotifAddfd(u64),
+    /// Kernel thread lifecycle / park / stop event (keyed by kthread ID).
+    Kthread(u64),
+    /// Kernel workqueue pending-work / flush / cancel event (keyed by workqueue ID).
+    Workqueue(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -141,6 +145,8 @@ impl WaitKey {
             Self::SeccompNotif(id) => (29, id),
             Self::SeccompNotifReply(id) => (30, id),
             Self::SeccompNotifAddfd(id) => (31, id),
+            Self::Kthread(id) => (32, id),
+            Self::Workqueue(id) => (33, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

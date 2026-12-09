@@ -57,6 +57,14 @@ pub fn register_kick_callback(callback: KickCallback) {
     KICK_CALLBACK.call_once(|| callback);
 }
 
+/// Broadcast a reschedule kick to all CPUs if the scheduler kick hook is registered.
+#[inline]
+pub(crate) fn trigger_kick_all() {
+    if let Some(kick) = KICK_CALLBACK.get().copied() {
+        kick();
+    }
+}
+
 fn get_kick_callback() -> Option<KickCallback> {
     KICK_CALLBACK.get().copied()
 }
@@ -1971,7 +1979,8 @@ pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
     };
     let post = {
         let mut proc = proc_arc.lock();
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        if proc.is_kthread || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
             return false;
         }
         let code = signal_exit_code(Signal::SIGKILL);
@@ -2382,6 +2391,11 @@ fn send_signal_inner_with_arc(
 
     {
         let mut proc = process_arc.lock();
+        // Linux PF_KTHREAD (SIGNAL_UNKILLABLE): kernel threads ignore signals
+        // so userspace kill/pgid/broadcast signals can never terminate them.
+        if proc.is_kthread {
+            return Ok(SignalAction::Ignore);
+        }
 
         // bind every post-lock action to the same task identity that
         // passed authorization. The Arc pins the object; the generation rejects

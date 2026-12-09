@@ -1154,6 +1154,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     sched::enhanced_scheduler::init(); // 注册定时器和重调度回调
     klog_always!("      ✓ Enhanced scheduler initialized");
 
+    if let Err(err) = kernel_core::workqueue::init_system_workqueues() {
+        klog!(
+            Warn,
+            "      ! System workqueue initialization failed: {:?}",
+            err
+        );
+    } else {
+        klog_always!("      ✓ Kernel workqueues initialized (system_wq, highpri, unbound)");
+    }
+
     // Initialize cpuset subsystem after CPU enumeration
     sched::cpuset::init();
     klog_always!("      ✓ Cpuset CPU isolation initialized");
@@ -1218,6 +1228,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Register the consumer drain before exposing the softirq producer hook.
     kernel_core::register_soft_progress_callback(net::drain_net_rx_softirq)
         .expect("NET_RX_SOFTIRQ deferred progress callback slots exhausted");
+    kernel_core::register_soft_progress_callback(kernel_core::workqueue::poll_all_delayed_work)
+        .expect("Workqueue deferred poll callback slots exhausted");
     net::register_net_rx_softirq_hook(kernel_core::request_soft_progress_from_irq);
 
     match iommu::init(rsdp_phys) {

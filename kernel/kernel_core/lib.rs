@@ -89,6 +89,7 @@ pub mod ipc_namespace;
 pub mod ipc_sysv;
 pub mod kexec;
 pub mod kstack_flush;
+pub mod kthread;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
 pub mod mount_namespace;
@@ -130,6 +131,7 @@ pub mod uts_namespace;
 pub mod vdso;
 pub mod wait_key;
 pub mod wait_kick;
+pub mod workqueue;
 
 pub use elf_loader::{
     compute_load_bias, load_elf, load_elf_image, load_elf_image_with_interp, parse_elf_interp,
