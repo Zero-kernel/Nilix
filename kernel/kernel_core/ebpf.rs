@@ -2852,9 +2852,13 @@ impl<'a> BpfExecEnv<'a> {
             if ksz > BPF_IRQ_MAX_KEY_SIZE || vsz > BPF_IRQ_MAX_VAL_SIZE {
                 return 0;
             }
-            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-            // Project only the disjoint `lookup_slots` field so `&mut` never
-            // aliases `interp_stacks` backing `key_slice` (P1-1).
+            // Round-5 P1-1: Copy key to local stack BEFORE taking `&mut lookup_slots`
+            // so passing a `PTR_TO_MAP_VALUE` returned by an earlier lookup (pointing
+            // into `irq_scratch.lookup_slots`) as `key_ptr` never creates overlapping
+            // `&` / `&mut` aliasing UB.
+            let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
+            core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
+            let key_slice = &key_copy[..ksz];
             let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
             for slot in lookup_slots.iter_mut() {
                 if slot.active
@@ -2962,23 +2966,32 @@ impl<'a> BpfExecEnv<'a> {
         let map_id = map.map_id();
         let ksz = map.key_size() as usize;
         let vsz = map.value_size() as usize;
-        let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-        let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
         if !self.irq_scratch.is_null() {
-            // Project only the disjoint `lookup_slots` field (P1-1).
-            let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
-            for slot in lookup_slots.iter_mut() {
-                if slot.active
-                    && slot.matches_map(map_idx, map_id)
-                    && slot.cpu_id == self.cpu_id
-                    && slot.key_len as usize == ksz
-                    && &slot.key[..ksz] == key_slice
-                {
-                    slot.active = false;
+            // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
+            // borrowing `key_ptr`/`val_ptr` slices so a `PTR_TO_MAP_VALUE` argument
+            // into `irq_scratch.lookup_slots` never aliases `&mut lookup_slots`.
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+                let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
+                core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
+                let key_tmp = &key_copy[..ksz];
+                let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+                for slot in lookup_slots.iter_mut() {
+                    if slot.active
+                        && slot.matches_map(map_idx, map_id)
+                        && slot.cpu_id == self.cpu_id
+                        && slot.key_len as usize == ksz
+                        && &slot.key[..ksz] == key_tmp
+                    {
+                        slot.active = false;
+                    }
                 }
             }
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
             return map.update_copy_cpu_irq(key_slice, self.cpu_id, val_slice, flags) as u64;
         }
+        let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+        let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
         // Deactivate any older lookup writeback for this exact `(map_id|map_idx, cpu_id, key)`.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active
@@ -3001,21 +3014,28 @@ impl<'a> BpfExecEnv<'a> {
         }
         let map_id = map.map_id();
         let ksz = map.key_size() as usize;
-        let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         if !self.irq_scratch.is_null() {
-            // Project only the disjoint `lookup_slots` field (P1-1).
-            let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
-            for slot in lookup_slots.iter_mut() {
-                if slot.active
-                    && slot.matches_map(map_idx, map_id)
-                    && slot.key_len as usize == ksz
-                    && &slot.key[..ksz] == key_slice
-                {
-                    slot.active = false;
+            // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
+            // borrowing `key_ptr` slice.
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+                let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
+                core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
+                let key_tmp = &key_copy[..ksz];
+                let lookup_slots = &mut *core::ptr::addr_of_mut!((*self.irq_scratch).lookup_slots);
+                for slot in lookup_slots.iter_mut() {
+                    if slot.active
+                        && slot.matches_map(map_idx, map_id)
+                        && slot.key_len as usize == ksz
+                        && &slot.key[..ksz] == key_tmp
+                    {
+                        slot.active = false;
+                    }
                 }
             }
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
             return map.delete_key_irq(key_slice) as u64;
         }
+        let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice
             {

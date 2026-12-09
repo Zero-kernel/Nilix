@@ -5716,7 +5716,10 @@ pub(super) fn try_security_fd_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<Sysca
                                     PERF_TYPE_HARDWARE | PERF_TYPE_SOFTWARE | PERF_TYPE_HW_CACHE
                                 ) {
                                     if let Err(e) = register_active_perf_sampler(st) {
-                                        *st.attached_bpf.lock() = None;
+                                        // Round-6 P2-1: Drop `Arc<BpfProgState>` outside `attached_bpf`
+                                        // spinlock so `BpfJitImage::drop` never runs under lock.
+                                        let rollback = st.attached_bpf.lock().take();
+                                        drop(rollback);
                                         return Some(Err(e));
                                     }
                                     arm_hw_pmu_if_needed(st);

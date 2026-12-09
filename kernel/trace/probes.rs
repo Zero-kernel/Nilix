@@ -80,6 +80,11 @@ static TOTAL_UPROBE_HITS: AtomicU64 = AtomicU64::new(0);
 
 static KPROBE_TABLE: Mutex<Vec<KprobeEntry>> = Mutex::new(Vec::new());
 static UPROBE_TABLE: Mutex<Vec<UprobeEntry>> = Mutex::new(Vec::new());
+/// Process-context administrative locks serializing register/unregister/clear
+/// across table mutation + live `int3` patch hooks (never acquired in `#BP`
+/// `dispatch_*`, which uses `try_lock` on `KPROBE_TABLE`/`UPROBE_TABLE` only; Round-6 P1-1).
+static KPROBE_OP_LOCK: Mutex<()> = Mutex::new(());
+static UPROBE_OP_LOCK: Mutex<()> = Mutex::new(());
 
 /// Maximum registered kernel symbols resolvable by symbolic kprobes.
 pub const MAX_KERNEL_SYMBOLS: usize = 64;
@@ -187,6 +192,7 @@ pub fn register_kprobe(
     if !is_valid_probe_name(name) || symbol.is_empty() || symbol.len() > 64 {
         return Err(ProbeError::InvalidSpec);
     }
+    let _op_guard = KPROBE_OP_LOCK.lock();
     {
         let mut table = KPROBE_TABLE.lock();
         if table.iter().any(|p| p.name == name) {
@@ -228,6 +234,7 @@ pub fn register_kprobe(
 
 /// Unregister a kprobe by name.
 pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
+    let _op_guard = KPROBE_OP_LOCK.lock();
     {
         let mut table = KPROBE_TABLE.lock();
         let Some(pos) = table.iter().position(|p| p.name == name) else {
@@ -247,6 +254,7 @@ pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
 
 /// Clear all registered kprobes (e.g., `O_TRUNC` on `kprobe_events`).
 pub fn clear_kprobes() {
+    let _op_guard = KPROBE_OP_LOCK.lock();
     let names: Vec<String> = {
         let mut table = KPROBE_TABLE.lock();
         let names = table.iter().map(|p| p.name.clone()).collect();
@@ -402,6 +410,7 @@ pub fn register_uprobe(
     {
         return Err(ProbeError::InvalidSpec);
     }
+    let _op_guard = UPROBE_OP_LOCK.lock();
     {
         let mut table = UPROBE_TABLE.lock();
         if table.iter().any(|p| p.name == name) {
@@ -431,6 +440,7 @@ pub fn register_uprobe(
 
 /// Unregister a uprobe by name.
 pub fn unregister_uprobe(name: &str) -> Result<(), ProbeError> {
+    let _op_guard = UPROBE_OP_LOCK.lock();
     {
         let mut table = UPROBE_TABLE.lock();
         let Some(pos) = table.iter().position(|p| p.name == name) else {
@@ -450,6 +460,7 @@ pub fn unregister_uprobe(name: &str) -> Result<(), ProbeError> {
 
 /// Clear all registered uprobes.
 pub fn clear_uprobes() {
+    let _op_guard = UPROBE_OP_LOCK.lock();
     let names: Vec<String> = {
         let mut table = UPROBE_TABLE.lock();
         let names = table.iter().map(|p| p.name.clone()).collect();

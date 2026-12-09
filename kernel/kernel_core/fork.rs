@@ -460,7 +460,13 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         });
     }
 
-    let (displaced_fs_state, mut charge_guard, child_fd_count, child_cpuset_id) = match fork_inner(
+    let (
+        displaced_fs_state,
+        mut charge_guard,
+        child_fd_count,
+        child_cpuset_id,
+        fork_uprobe_snapshot,
+    ) = match fork_inner(
         &mut parent,
         &child_process,
         parent_root,
@@ -474,9 +480,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             drop(parent);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
-            // P0-1: Clear any `cow_readonly_flag()` left on parent's uprobe PTEs
-            // if `fork_inner` failed after `copy_page_table_cow`.
-            crate::probes::reclaim_parent_uprobe_cow_for_tgid(parent_tgid);
+            // P0-1 / Round-5 P0-3: Clear any `cow_readonly_flag()` left on parent's
+            // uprobe PTEs if `fork_inner` failed after `copy_page_table_cow`.
+            crate::probes::reclaim_parent_uprobe_cow_for_as(parent_tgid, parent_root as u64);
             return Err(error);
         }
     };
@@ -487,18 +493,26 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     drop(parent);
     drop(displaced_fs_state);
 
-    // P0-1 / P0-5 / P1-1: Immediately break CoW and restore `orig_byte` in the
-    // child for every uprobe armed on `parent_tgid`, AND reclaim uniqueness
+    // P0-1 / P0-5 / P1-1 / Round-6 P0-1: Immediately break CoW and restore `orig_byte`
+    // in the child for every uprobe captured in `fork_uprobe_snapshot` (while
+    // `fork_in_progress == true` froze slot add/retire), AND reclaim uniqueness
     // (clearing `cow_readonly_flag()`) on the parent's uprobe PTEs right after
     // `fork_inner` releases the parent lock. On OOM, roll back cleanly before
     // `CLONE_PARENT_SETTID`/`CLONE_PIDFD`/`CLONE_PARENT` and reclaim parent CoW.
-    if crate::probes::cleanup_uprobes_on_fork_child(parent_tgid, child_pid).is_err() {
+    if crate::probes::cleanup_uprobes_on_fork_child(
+        parent_tgid,
+        parent_root as u64,
+        child_pid,
+        &fork_uprobe_snapshot,
+    )
+    .is_err()
+    {
         drop(charge_guard);
         parent_process.lock().children.retain(|&p| p != child_pid);
         crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
         drop(scheduler_permit);
         cleanup_partial_child(child_pid);
-        crate::probes::reclaim_parent_uprobe_cow_for_tgid(parent_tgid);
+        crate::probes::reclaim_parent_uprobe_cow_for_as(parent_tgid, parent_root as u64);
         return Err(ForkError::MemoryAllocationFailed);
     }
 
@@ -2477,6 +2491,7 @@ fn fork_inner(
         ForkChargeGuard,
         u64,
         u32,
+        crate::probes::ForkUprobeSnapshot,
     ),
     ForkError,
 > {
@@ -2590,6 +2605,11 @@ fn fork_inner(
     // cgroup memory, FD budget, and cpuset counts cleanly.
     let committed_child_pid = child.pid;
     drop(child);
+    // Round-6 P0-1: Capture armed/disarming uprobes for `(parent.tgid, parent_root)`
+    // lock-free BEFORE `_mm_fork_reservation` drops and clears `mm.fork_in_progress`,
+    // so a concurrent `remove_int3_uprobe` cannot retire a slot before the child is stripped.
+    let fork_uprobe_snapshot =
+        crate::probes::snapshot_uprobes_for_fork_as(parent.tgid, parent_root as u64);
     kprintln!(
         "Fork: parent={}, child={}, COW enabled",
         parent.pid,
@@ -2600,6 +2620,7 @@ fn fork_inner(
         charge_guard,
         child_fd_count,
         child_cpuset_id,
+        fork_uprobe_snapshot,
     ))
 }
 
