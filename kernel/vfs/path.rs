@@ -4046,6 +4046,7 @@ mod tests {
 
     #[test]
     fn root_epoch_exhaustion_never_wraps_or_reuses_a_selection() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         let counter = AtomicU64::new(u64::MAX - 1);
         assert_eq!(allocate_root_epoch(&counter), Ok(u64::MAX - 1));
         for _ in 0..3 {
