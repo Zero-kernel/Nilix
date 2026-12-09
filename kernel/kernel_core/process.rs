@@ -11914,6 +11914,7 @@ fn allocate_global_pid(
     table: &[Option<ProcessArc>],
     table_capacity: usize,
     extend: bool,
+    reserve_pid1: bool,
 ) -> Result<ProcessId, ProcessCreateError> {
     let pid_max = PID_MAX.min(MAX_PID);
     // Lock order: NEXT_PID_HINT -> PROCESS_TABLE -> REAPING_PID_BITS.
@@ -11926,16 +11927,20 @@ fn allocate_global_pid(
         n if n > pid_max => 1,
         n => n,
     };
+    let effective_start = if reserve_pid1 && start == 1 { 2 } else { start };
     // PIDs below the table's current capacity cost no growth.
     let window = PID_REUSE_WINDOW.max(table_capacity);
     let is_free = |pid: ProcessId| {
-        table.get(pid).map(|slot| slot.is_none()).unwrap_or(true)
+        !(reserve_pid1 && pid == 1)
+            && table.get(pid).map(|slot| slot.is_none()).unwrap_or(true)
             && !reaping_pid_is_set(&reaping, pid)
             && !crate::rcu::is_stack_callback_pending(pid)
     };
-    let pid = pick_global_pid(start, window, pid_max, extend, is_free)
+    let pid = pick_global_pid(effective_start, window, pid_max, extend, is_free)
         .ok_or(ProcessCreateError::PidExhausted)?;
-    *hint = if pid == pid_max { 1 } else { pid + 1 };
+    if !(reserve_pid1 && start == 1 && table.get(1).is_none_or(|slot| slot.is_none())) {
+        *hint = if pid == pid_max { 1 } else { pid + 1 };
+    }
     Ok(pid)
 }
 
@@ -12449,7 +12454,13 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             // Leave the reuse window only after a window's worth of
             // candidates were busy with deferred stack reclamation.
             let extend = stack_retries >= PID_REUSE_WINDOW;
-            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend)?
+            allocate_global_pid(
+                &mut hint_guard,
+                &table,
+                table.capacity(),
+                extend,
+                kthread_setup.is_some(),
+            )?
         };
 
         match allocate_kernel_stack(pid) {
@@ -12528,7 +12539,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             }
         }
     };
-    if ppid == 0 {
+    if ppid == 0 && kthread_setup.is_none() {
         let result = process.lock().initialize_standard_fds();
         if let Err(error) = result {
             free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
@@ -12756,7 +12767,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
             // Leave the reuse window only after a window's worth of
             // candidates were busy with deferred stack reclamation.
             let extend = stack_retries >= PID_REUSE_WINDOW;
-            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend)?
+            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend, false)?
         };
 
         match allocate_kernel_stack(pid) {
@@ -20634,6 +20645,20 @@ fn prepare_clone_scheduler_add_process_with(
 #[cfg(test)]
 mod pid_window_tests {
     use super::*;
+
+    #[test]
+    fn kthread_pid_allocation_reserves_pid1_for_init() {
+        let empty: [Option<ProcessArc>; 4] = [None, None, None, None];
+        let mut hint: ProcessId = 1;
+        let kpid = allocate_global_pid(&mut hint, &empty, empty.len(), false, true)
+            .expect("allocate kthread pid");
+        assert_eq!(kpid, 2);
+        assert_eq!(hint, 1);
+
+        let init_pid = allocate_global_pid(&mut hint, &empty, empty.len(), false, false)
+            .expect("allocate init pid");
+        assert_eq!(init_pid, 1);
+    }
 
     #[test]
     fn pid_allocation_recycles_inside_the_window() {

@@ -145,6 +145,7 @@ pub struct KthreadControl {
     park_requested: AtomicBool,
     exited: AtomicBool,
     detached: AtomicBool,
+    detached_enqueued: AtomicBool,
     reaped: AtomicBool,
     exit_code: AtomicI32,
     /// Held between `kthread_create` and `kthread_wake` (auto-cancelled on Drop).
@@ -191,6 +192,15 @@ impl KthreadControl {
     #[inline]
     pub fn wait_key(&self) -> WaitKey {
         WaitKey::Kthread(self.id)
+    }
+
+    /// Claim the single detached-reap enqueue obligation so a racing handle drop
+    /// and `kthread_exit()` can never enqueue the same kthread ID twice.
+    #[inline]
+    fn enqueue_detached_once(&self) {
+        if !self.detached_enqueued.swap(true, Ordering::AcqRel) {
+            enqueue_detached_zombie(self.id, self.pid, self.generation);
+        }
     }
 
     /// True if `PROCESS_TABLE[self.pid]` still holds the PCB belonging to this
@@ -313,7 +323,7 @@ impl Drop for KthreadHandle {
         // observes the handoff and queues deferred zombie reaping.
         ctrl.detached.store(true, Ordering::SeqCst);
         if ctrl.exited.load(Ordering::SeqCst) {
-            enqueue_detached_zombie(ctrl.id, ctrl.pid, ctrl.generation);
+            ctrl.enqueue_detached_once();
         }
     }
 }
@@ -499,8 +509,14 @@ pub fn drain_detached_kthread_zombies() -> usize {
     for entry in batch.iter().take(n).flatten() {
         cleanup_zombie_with_generation(entry.pid, entry.generation);
         let gone = !pcb_matches_generation(entry.pid, entry.generation);
+        // Retire the detached slot BEFORE releasing the KTHREAD_REGISTRY slot
+        // so any newly admitted kthread is guaranteed a free detached slot.
+        {
+            let mut tbl = DETACHED_ZOMBIES.lock();
+            let remaining = tbl.finish_entry(entry.kthread_id, gone);
+            DETACHED_ZOMBIE_PENDING.store(remaining, Ordering::Release);
+        }
         if gone {
-            // Release the kthread's registry slot now that its PCB is reaped.
             if let Some(ctrl) = KTHREAD_REGISTRY.lock().remove_by_id(entry.kthread_id) {
                 ctrl.reaped.store(true, Ordering::Release);
             }
@@ -508,9 +524,6 @@ pub fn drain_detached_kthread_zombies() -> usize {
         } else {
             still_pending = true;
         }
-        let mut tbl = DETACHED_ZOMBIES.lock();
-        let remaining = tbl.finish_entry(entry.kthread_id, gone);
-        DETACHED_ZOMBIE_PENDING.store(remaining, Ordering::Release);
     }
 
     if still_pending {
@@ -577,6 +590,11 @@ fn validate_pinned_cpu(cpu: Option<usize>) -> Result<Option<usize>, KthreadError
 /// calling `kthread_exit()` directly never leaks a control block on the stack.
 #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
 extern "C" fn kthread_entry_trampoline(kthread_id: usize) -> ! {
+    // Complete the scheduler post-switch tail (`finish_pending_prev`) on this
+    // incoming kernel stack before running the entry callback so the outgoing
+    // task's `on_cpu` flag is cleared immediately.
+    crate::scheduler_hook::finish_kthread_entry_tail();
+
     let dispatch = {
         let ctrl = KTHREAD_REGISTRY.lock().get_by_id(kthread_id as u64);
         ctrl.map(|c| {
@@ -716,6 +734,7 @@ pub fn kthread_create_with_options(
         park_requested: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         detached: AtomicBool::new(false),
+        detached_enqueued: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
         exit_code: AtomicI32::new(0),
         pending_permit: Mutex::new(Some(permit)),
@@ -960,7 +979,7 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
 /// actually reaps the zombie PCB so total unreaped kthreads remain strictly
 /// bounded by [`MAX_KTHREADS`].
 pub fn kthread_exit(code: i32) -> ! {
-    let (key, detached_reap) = {
+    let key = {
         let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_live_by_pid(pid));
         let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
         if let Some(p) = pid {
@@ -972,23 +991,18 @@ pub fn kthread_exit(code: i32) -> ! {
             // SeqCst paired with `KthreadHandle::drop`'s `detached.store(SeqCst)`
             // + `exited.load(SeqCst)`.
             c.exited.store(true, Ordering::SeqCst);
-            let detached_tuple = if c.detached.load(Ordering::SeqCst) {
-                Some((c.id, c.pid, c.generation))
-            } else {
-                None
-            };
+            if c.detached.load(Ordering::SeqCst) {
+                c.enqueue_detached_once();
+            }
             let k = c.wait_key();
             // Drop `Arc<KthreadControl>` before abandoning this kernel stack.
             drop(c);
-            (Some(k), detached_tuple)
+            Some(k)
         } else {
-            (None, None)
+            None
         }
     };
 
-    if let Some((id, pid, generation)) = detached_reap {
-        enqueue_detached_zombie(id, pid, generation);
-    }
     if let Some(k) = key {
         notify_wait_key(k);
     }
@@ -1063,6 +1077,7 @@ mod tests {
             park_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            detached_enqueued: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
             pending_permit: Mutex::new(None),

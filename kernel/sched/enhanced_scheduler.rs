@@ -6775,6 +6775,16 @@ impl Scheduler {
             }
         }
     }
+    /// Post-switch tail for freshly entered Ring-0 kernel threads whose entry
+    /// trampoline lands directly from `switch_context` (skipping `reschedule_now`'s
+    /// resumed-task tail). Clears the outgoing task's `on_cpu` flag with IRQs disabled.
+    pub fn finish_kthread_entry_tail() {
+        interrupts::without_interrupts(|| {
+            if !finish_pending_prev() {
+                current_cpu().set_need_resched();
+            }
+        });
+    }
 }
 
 /// 初始化调度器
@@ -6809,6 +6819,9 @@ pub fn init() {
     );
     kernel_core::scheduler_hook::register_sched_param_changed_callback(
         Scheduler::on_sched_param_changed,
+    );
+    kernel_core::scheduler_hook::register_kthread_entry_tail_callback(
+        Scheduler::finish_kthread_entry_tail,
     );
 
     // 注册信号恢复回调，让 SIGCONT 能正确恢复暂停的进程

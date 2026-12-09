@@ -827,6 +827,24 @@ impl Workqueue {
     ///   `delayed` straight into an inline `running` slot so a full `pending`
     ///   queue can never deadlock `flush()`.
     pub fn run_pending_inline_up_to(&self, budget: usize, barrier: Option<(u64, u64)>) -> usize {
+        self.run_pending_inline_at(budget, barrier, time::current_timestamp_ms())
+    }
+
+    /// Deterministic core for inline/worker dispatch at monotonic time `now_ms`.
+    ///
+    /// - When `barrier` is `None` (worker or general inline dispatch), if a due
+    ///   delayed item (`deadline_ms <= now_ms`) carries an earlier `seq` than
+    ///   `pending.front()`, it is dispatched directly BEFORE higher-sequence
+    ///   pending successors so a full `max_pending = 1` single-worker queue
+    ///   cannot starve a due pre-barrier timer behind a post-barrier callback.
+    /// - When `barrier` is `Some((max_seq, cutoff_ms))`, only dispatches items
+    ///   with `seq <= max_seq && eligible_at_ms <= cutoff_ms`.
+    pub fn run_pending_inline_at(
+        &self,
+        budget: usize,
+        barrier: Option<(u64, u64)>,
+        now_ms: u64,
+    ) -> usize {
         let mut executed = 0usize;
         for _ in 0..budget {
             let item =
@@ -837,7 +855,30 @@ impl Workqueue {
                     } else {
                         let popped =
                             match barrier {
-                                None => inner.pending.pop_front_retaining_capacity(),
+                                None => {
+                                    let front_seq = inner.pending.front().map(|w| w.seq);
+                                    let earlier_due_pos = inner
+                                        .delayed
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, d)| {
+                                            d.deadline_ms <= now_ms
+                                                && front_seq.is_none_or(|fseq| d.seq < fseq)
+                                        })
+                                        .min_by_key(|(_, d)| d.seq)
+                                        .map(|(idx, _)| idx);
+                                    if let Some(dpos) = earlier_due_pos {
+                                        inner.delayed.remove(dpos).map(|d| PendingWork {
+                                            id: d.id,
+                                            seq: d.seq,
+                                            eligible_at_ms: d.deadline_ms,
+                                            func: d.func,
+                                            arg: d.arg,
+                                        })
+                                    } else {
+                                        inner.pending.pop_front_retaining_capacity()
+                                    }
+                                }
                                 Some((max_seq, cutoff_ms)) => {
                                     if let Some(pos) = inner.pending.iter().position(|w| {
                                         w.seq <= max_seq && w.eligible_at_ms <= cutoff_ms
@@ -846,8 +887,6 @@ impl Workqueue {
                                     } else if let Some(dpos) = inner.delayed.iter().position(|d| {
                                         d.seq <= max_seq && d.deadline_ms <= cutoff_ms
                                     }) {
-                                        // Direct bypass into running slot when `pending` has no
-                                        // room or no pre-barrier items, preventing full-queue flush deadlock.
                                         inner.delayed.remove(dpos).map(|d| PendingWork {
                                             id: d.id,
                                             seq: d.seq,
@@ -1245,8 +1284,18 @@ pub fn poll_all_delayed_work() {
     DELAYED_POLL_CALLS.fetch_add(1, Ordering::Relaxed);
     let _ = drain_detached_kthread_zombies();
 
-    NEXT_DELAYED_DEADLINE_MS.store(u64::MAX, Ordering::Release);
+    // Fast-path skip on unrelated soft-progress drains (e.g. IOMMU/TTY/net RX)
+    // when no delayed work across any queue has reached its deadline yet.
+    let earliest = NEXT_DELAYED_DEADLINE_MS.load(Ordering::Acquire);
+    if earliest == u64::MAX {
+        return;
+    }
     let now_ms = time::current_timestamp_ms();
+    if now_ms < earliest {
+        return;
+    }
+
+    NEXT_DELAYED_DEADLINE_MS.store(u64::MAX, Ordering::Release);
 
     let mut live: [Option<Arc<Workqueue>>; MAX_DELAYED_WORKQUEUES] =
         [const { None }; MAX_DELAYED_WORKQUEUES];
@@ -1500,6 +1549,52 @@ mod tests {
 
         // Second flush drains the post-barrier successor.
         wq.flush_at(150);
+        assert!(ctx.post_barrier_ran.load(Ordering::SeqCst));
+        wq.drain_and_destroy();
+    }
+
+    #[test]
+    fn workqueue_worker_dispatch_prioritizes_earlier_due_delayed_over_successor() {
+        let cfg = WorkqueueConfig {
+            name: "test_worker_prio",
+            flags: WorkqueueFlags::UNBOUND,
+            max_workers: 1,
+            max_pending: 1,
+            max_delayed: 2,
+            pinned_cpu: None,
+        };
+        let wq = Workqueue::try_new(cfg).expect("create");
+        let ctx = RequeueCtx {
+            wq: Arc::as_ptr(&wq),
+            post_barrier_ran: AtomicBool::new(false),
+            pre_barrier_ran: AtomicBool::new(false),
+        };
+        let acc = TestAccum {
+            total: AtomicUsize::new(0),
+        };
+        let ctx_ptr = &ctx as *const RequeueCtx as usize;
+        let acc_ptr = &acc as *const TestAccum as usize;
+
+        // seq 1 immediate occupies the sole pending slot; seq 2 is due at t=150.
+        let _ = wq.queue_work(requeue_self_once, ctx_ptr).expect("imm seq1");
+        let _ = wq
+            .queue_delayed_work_at(add_10_to_ptr, acc_ptr, 100, 50)
+            .expect("due seq2");
+
+        // Step 1: worker runs seq 1, which fills `pending` with seq 3 (successor).
+        assert_eq!(wq.run_pending_inline_at(1, None, 150), 1);
+        assert!(ctx.pre_barrier_ran.load(Ordering::SeqCst));
+        assert!(!ctx.post_barrier_ran.load(Ordering::SeqCst));
+        assert_eq!(acc.total.load(Ordering::SeqCst), 0);
+
+        // Step 2: on the next worker dispatch at t=150, due seq 2 MUST run BEFORE
+        // higher-sequence successor seq 3 so a single worker cannot deadlock a flusher.
+        assert_eq!(wq.run_pending_inline_at(1, None, 150), 1);
+        assert_eq!(acc.total.load(Ordering::SeqCst), 10);
+        assert!(!ctx.post_barrier_ran.load(Ordering::SeqCst));
+
+        // Step 3: successor seq 3 runs after seq 2.
+        assert_eq!(wq.run_pending_inline_at(1, None, 150), 1);
         assert!(ctx.post_barrier_ran.load(Ordering::SeqCst));
         wq.drain_and_destroy();
     }

@@ -95,6 +95,24 @@ static FAST_VOLUNTARY_YIELD_NOOP_CB: Once<fn(usize) -> bool> = Once::new();
 /// changes in process context (must be called with zero PCB/PROCESS_TABLE locks).
 static SCHED_PARAM_CHANGED_CB: Once<fn(usize)> = Once::new();
 
+/// Callback registered by `sched` to finish `PENDING_PREV_ON_CPU` on the
+/// incoming stack of a freshly entered Ring-0 kthread (mirroring the
+/// resumed-task and first-user-task switch tails).
+static KTHREAD_ENTRY_TAIL_CB: Once<fn()> = Once::new();
+
+/// Register the post-switch tail invoked by `kthread_entry_trampoline`.
+pub fn register_kthread_entry_tail_callback(cb: fn()) {
+    let _ = KTHREAD_ENTRY_TAIL_CB.call_once(|| cb);
+}
+
+/// Complete the scheduler post-switch tail on a newly entered kthread stack.
+#[inline]
+pub fn finish_kthread_entry_tail() {
+    if let Some(cb) = KTHREAD_ENTRY_TAIL_CB.get().copied() {
+        cb();
+    }
+}
+
 /// Register the fast-leaf voluntary-yield no-op check (call once from sched init).
 pub fn register_fast_voluntary_yield_noop_callback(cb: fn(usize) -> bool) {
     let _ = FAST_VOLUNTARY_YIELD_NOOP_CB.call_once(|| cb);
