@@ -263,7 +263,7 @@ impl HugeTlb2MState {
         HugeTlbPoolStats {
             total: self.total,
             free: self.free_frames.len(),
-            reserved: self.reserved,
+            reserved: self.unclaimed_reserved(),
             surplus: self.surplus,
             max_overcommit: self.max_overcommit,
         }
@@ -1492,22 +1492,25 @@ mod tests {
 
         // 2. Configure 1 static page, acquire it for hugetlbfs, then reserve and
         // release 1 surplus page: `release(1)` must free the free surplus frame
-        // independently of the live static hugetlbfs file.
+        // independently of the live static hugetlbfs file, and `stats().reserved`
+        // (HugePages_Rsvd) must report only outstanding unfulfilled reservations.
         assert_eq!(pool.set_nr_hugepages(1), Ok(1));
         let static_hf = pool.acquire_hugetlbfs_frame().expect("acquire static 2M");
         assert_eq!(pool.stats().total, 1);
         assert_eq!(pool.stats().surplus, 0);
-        assert_eq!(pool.stats().reserved, 1);
+        assert_eq!(pool.stats().free, 0);
+        assert_eq!(pool.stats().reserved, 0);
         assert_eq!(pool.reserve(1), Ok(()));
         assert_eq!(pool.stats().total, 2);
         assert_eq!(pool.stats().surplus, 1);
         assert_eq!(pool.stats().free, 1);
+        assert_eq!(pool.stats().reserved, 1);
         assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 2);
         pool.release(1);
         assert_eq!(pool.stats().total, 1);
         assert_eq!(pool.stats().surplus, 0);
         assert_eq!(pool.stats().free, 0);
-        assert_eq!(pool.stats().reserved, 1);
+        assert_eq!(pool.stats().reserved, 0);
         assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 1);
         assert!(pool.pop_pooled().is_none());
         unsafe {
@@ -1521,7 +1524,7 @@ mod tests {
         assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 1);
         assert_eq!(pool.stats().total, 1);
         assert_eq!(pool.stats().free, 0);
-        assert_eq!(pool.stats().reserved, 1);
+        assert_eq!(pool.stats().reserved, 0);
         assert_eq!(pool.stats().surplus, 1);
 
         // Release returns surplus frame directly to buddy with zero leaks.

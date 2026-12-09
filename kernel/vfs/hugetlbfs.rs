@@ -635,17 +635,27 @@ mod tests {
         assert_eq!(st.blksize, 2 * 1024 * 1024);
         assert_eq!(st.size, 14);
         let after_write = mm::hugetlb::pool_stats(HugePageSize::Size2M);
-        assert_eq!(after_write.reserved, before.reserved + 1);
+        // Writing consumes 1 physical 2 MiB hugepage (in-use = total - free increases by 1),
+        // while `reserved` (HugePages_Rsvd) tracks only unfulfilled reservations.
+        assert_eq!(
+            after_write.total.saturating_sub(after_write.free),
+            before.total.saturating_sub(before.free) + 1
+        );
+        assert_eq!(after_write.reserved, before.reserved);
 
         let mut buf = [0u8; 32];
         assert_eq!(file.read_at(0, &mut buf), Ok(14));
         assert_eq!(&buf[..14], b"hello hugepage");
 
-        // Unlink and drop releases the hugepage pool reservation cleanly.
+        // Unlink and drop releases the hugepage back to the pool/buddy cleanly.
         fs.unlink(&root, "huge.bin", st.ino, Some(false), &ctx)
             .expect("unlink");
         drop(file);
         let after_drop = mm::hugetlb::pool_stats(HugePageSize::Size2M);
+        assert_eq!(
+            after_drop.total.saturating_sub(after_drop.free),
+            before.total.saturating_sub(before.free)
+        );
         assert_eq!(after_drop.reserved, before.reserved);
     }
 }

@@ -13074,7 +13074,7 @@ fn populate_file_private_pages(
                                 page,
                                 staged_frames[idx],
                                 page_flags,
-                                mm::RMAP_FLAG_FILE,
+                                mm::RMAP_FLAG_ANON,
                                 &mut recorder,
                             )
                             .is_err()
