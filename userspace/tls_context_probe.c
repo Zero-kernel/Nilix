@@ -193,9 +193,10 @@ static int tls_context_smoke(void) {
         stage = "clone raw TLS worker";
         /* Zero-OS accepts no CSIGNAL bits; its wait4 selects these ordinary
          * children without Linux's __WCLONE filter, as in the VFS probe. */
-        children[index] = clone(index == 0 ? tls_context_worker : tls_context_helper,
-                                storage + (index + 1) * STRIDE,
-                                CLONE_VM | CLONE_SETTLS, record, NULL, &record->fs_cookie, NULL);
+        children[index] = raw_clone_x86_64(index == 0 ? tls_context_worker : tls_context_helper,
+                                           storage + (index + 1) * STRIDE,
+                                           CLONE_VM | CLONE_SETTLS, record, NULL,
+                                           &record->fs_cookie, NULL);
         if (children[index] < 0) { failed = 1; goto cleanup; }
         reported_pids[index] = children[index];
         printf("MUSL-TLS-IRQ-BASE worker=%u pid=%ld fs_base=%llx gs_base=%llx\n",

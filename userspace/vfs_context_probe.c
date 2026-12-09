@@ -154,7 +154,12 @@ static int vctx_pivot_run(const char *base) {
     if (syscall(SYS_pivot_root, "jail", "jail/deep") != -1 ||
         errno != EINVAL || !vctx_cwd_is(base)) goto done;
     errno = 0;
-    if (syscall(SYS_pivot_root, pivot_mnt, pivot_mnt) != -1 ||
+    /* put_old outside new_root and put_old on a distinct nested mount must both fail with EINVAL
+     * without mutating cwd (Linux allows pivot_root(new_root, new_root) for OCI runtimes). */
+    if (syscall(SYS_pivot_root, pivot_mnt, base) != -1 ||
+        errno != EINVAL || !vctx_cwd_is(base)) goto done;
+    errno = 0;
+    if (syscall(SYS_pivot_root, pivot_mnt, child_mnt) != -1 ||
         errno != EINVAL || !vctx_cwd_is(base)) goto done;
 
     stage = "prepare concurrent observers";
