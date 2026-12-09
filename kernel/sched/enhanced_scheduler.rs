@@ -573,6 +573,13 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
         return EffectiveMaskLookup::Allowed(effective);
     }
 
+    // Explicitly pinned kthreads (`is_kthread && allowed_cpus != 0`) must never
+    // fall back to `cpuset_only` on an empty intersection, which would select or
+    // migrate them onto a different CPU.
+    if proc.is_kthread && proc.allowed_cpus != 0 {
+        return EffectiveMaskLookup::Empty;
+    }
+
     let Some(cpuset_only) = cpuset::try_effective_cpus(cpuset_id, 0) else {
         return EffectiveMaskLookup::Contended;
     };
@@ -2312,6 +2319,9 @@ impl Scheduler {
         // cpuset itself. An empty cpuset has no safe CPU fallback: manufacturing
         // CPU 0 would cross the isolation boundary it is supposed to enforce.
         if effective == 0 {
+            if proc.is_kthread && proc.allowed_cpus != 0 {
+                return None;
+            }
             let cpuset_only = cpuset::effective_cpus(cpuset_id, 0);
             if cpuset_only == 0 {
                 return None;
@@ -3970,12 +3980,16 @@ impl Scheduler {
                         if want_cpu >= 64 {
                             return Some(AttemptOutcome::Reject);
                         }
+                        let pin_bit = 1u64 << want_cpu;
                         let Some(strict_eff) =
-                            cpuset::try_effective_cpus(CpusetId(proc.cpuset_id), 1u64 << want_cpu)
+                            cpuset::try_effective_cpus(CpusetId(proc.cpuset_id), pin_bit)
                         else {
                             return None;
                         };
-                        if token.cpu_id != want_cpu || !Self::cpu_allowed(want_cpu, strict_eff) {
+                        // Test the requested CPU bit directly: `cpu_allowed(_, 0)`
+                        // treats 0 as unrestricted, whereas an empty intersection
+                        // must reject and preserve the explicit pin.
+                        if token.cpu_id != want_cpu || (strict_eff & pin_bit) == 0 {
                             return Some(AttemptOutcome::Reject);
                         }
                     } else {
@@ -6848,17 +6862,20 @@ impl Scheduler {
         let mut missing_queue_spins = 0usize;
         loop {
             let Some(home_cpu) = steal_hint::hint().queue_cpu(pid) else {
-                // Task may be mid-migration, still Provisioning, or already exited;
-                // check lifecycle with IF=1 and never give up during active migration.
+                // Provisioning tasks have not been committed yet (or had a
+                // failed relocation reservation canceled): leave them alone so
+                // their current priority is applied atomically at commit without
+                // spinning or disturbing reserved bucket lookup on cancel.
                 let state = pcb.lock().state;
-                if matches!(state, ProcessState::Zombie | ProcessState::Terminated) {
+                if matches!(
+                    state,
+                    ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+                ) {
                     return;
                 }
-                if state != ProcessState::Provisioning {
-                    missing_queue_spins += 1;
-                    if missing_queue_spins > 65_536 {
-                        return;
-                    }
+                missing_queue_spins += 1;
+                if missing_queue_spins > 65_536 {
+                    return;
                 }
                 core::hint::spin_loop();
                 continue;
@@ -6885,6 +6902,15 @@ impl Scheduler {
                 };
                 if steal_hint::hint().queue_cpu(pid) != Some(home_cpu) {
                     return Attempt::Retry;
+                }
+                if proc.state == ProcessState::Provisioning {
+                    // Defer runqueue re-bucketing while Provisioning so
+                    // `cancel_reserved_process` always finds its reserved bucket
+                    // and commit applies the updated priority atomically.
+                    return Attempt::Done {
+                        need_kick: false,
+                        is_current_self: false,
+                    };
                 }
                 proc.refresh_eevdf_weight();
                 let new_prio = proc.sched_queue_bucket();
