@@ -6719,11 +6719,6 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Allowed;
     }
 
-    // Hierarchical cpu.max enforcement — ancestor quotas apply to
-    // all descendants; the overall result is the most restrictive throttle
-    // deadline among all levels.
-    const LOCK_CONTENTION_THROTTLE_NS: u64 = 10_000_000; // 10ms retry hint
-
     // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): NON-blocking entry lookup.
     let origin = match try_lookup_cgroup(cgroup_id) {
         Some(c) => c,
@@ -6734,6 +6729,15 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         }
     };
 
+    charge_cpu_quota_for_origin(origin, delta_ns, now_ns)
+}
+
+// Keep the snapshot/charge phases separate from registry admission. This also
+// permits deterministic hosted tests of the later locks without a competing
+// registry writer obscuring which phase is exercised.
+const LOCK_CONTENTION_THROTTLE_NS: u64 = 10_000_000; // 10ms retry hint
+
+fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
     // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
     // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
     // IRQ context, no heap. Slots [0..chain_len) are Some.
@@ -6877,24 +6881,39 @@ pub fn cpu_quota_is_throttled_for_cpu(
     note_cpu: Option<usize>,
 ) -> Option<u64> {
     let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
+    match try_cpu_quota_is_throttled_for_cpu(cgroup_id, now_ns, note_cpu, any_frozen) {
+        Ok(until) => until,
+        Err(()) if any_frozen => {
+            // Fail closed when any cgroup is frozen and the registry write
+            // lock is transiently held, so a frozen task cannot sneak onto a CPU.
+            let retry = now_ns.saturating_add(1_000_000);
+            if let Some(cpu) = note_cpu {
+                note_throttle_expiry_on_cpu(cpu, retry);
+            }
+            Some(retry)
+        }
+        Err(()) => None,
+    }
+}
+
+// Distinguish registry contention from a completed scheduler probe. The public
+// IRQ-facing wrapper alone applies the existing contention fallback and arms
+// its retry deadline. A failed probe has no deadline-tracker side effects.
+#[inline]
+fn try_cpu_quota_is_throttled_for_cpu(
+    cgroup_id: CgroupId,
+    now_ns: u64,
+    note_cpu: Option<usize>,
+    any_frozen: bool,
+) -> Result<Option<u64>, ()> {
     let mut cursor = if cgroup_id == 0 {
         Some(ROOT_CGROUP.clone())
     } else {
-        match CGROUP_REGISTRY.try_read() {
-            Some(g) => g.get(&cgroup_id).cloned(),
-            None => {
-                // Fail closed when any cgroup is frozen and the registry write
-                // lock is transiently held, so a frozen task cannot sneak onto a CPU.
-                if any_frozen {
-                    let retry = now_ns.saturating_add(1_000_000);
-                    if let Some(cpu) = note_cpu {
-                        note_throttle_expiry_on_cpu(cpu, retry);
-                    }
-                    return Some(retry);
-                }
-                return None;
-            }
-        }
+        CGROUP_REGISTRY
+            .try_read()
+            .ok_or(())?
+            .get(&cgroup_id)
+            .cloned()
     };
 
     let mut depth: u32 = 0;
@@ -6918,7 +6937,7 @@ pub fn cpu_quota_is_throttled_for_cpu(
         cursor = cgroup.parent();
     }
 
-    if finite_until != 0 {
+    Ok(if finite_until != 0 {
         if let Some(cpu) = note_cpu {
             note_throttle_expiry_on_cpu(cpu, finite_until);
         }
@@ -6929,7 +6948,7 @@ pub fn cpu_quota_is_throttled_for_cpu(
         Some(u64::MAX)
     } else {
         None
-    }
+    })
 }
 
 /// Memory protection tier for a cgroup under OOM selection (`memory.min` / `memory.low`).
@@ -9547,6 +9566,146 @@ mod cgroup_limit_tests {
 
     static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+    // A preflight try_lookup cannot guarantee the subsequent IRQ-style lookup
+    // succeeds: hosted OwnerCpuRwLock readers may race a pending writer. Retry
+    // only explicit, side-effect-free deferrals, never an unexpected result.
+    fn retry_hosted_contention<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(result) = attempt() {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "persistent cgroup lock contention in hosted test"
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
+        retry_hosted_contention(|| match charge_cpu_quota(id, delta, now) {
+            CpuQuotaStatus::ContentionDeferred(_) => None,
+            other => Some(other),
+        })
+    }
+
+    fn throttle_with_retry(id: CgroupId, now: u64, note_cpu: Option<usize>) -> Option<u64> {
+        retry_hosted_contention(|| {
+            let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
+            try_cpu_quota_is_throttled_for_cpu(id, now, note_cpu, any_frozen).ok()
+        })
+    }
+
+    #[test]
+    fn cpu_quota_contention_defers_without_partial_accounting() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create quota parent");
+        let child = create_cgroup(parent.id(), CgroupControllers::CPU).expect("create quota child");
+        for node in [&parent, &child] {
+            node.set_limit(CgroupLimits {
+                cpu_max: Some((20_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("set finite quota");
+        }
+
+        let delta = 1_000_000;
+        let now = 10_000_000;
+        let expected = CpuQuotaStatus::ContentionDeferred(20_000_000);
+        let assert_usage = |expected_usage| {
+            assert_eq!(child.cpu_quota.inner.lock().period_usage_ns, expected_usage);
+            assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, expected_usage);
+        };
+        assert_usage(0);
+
+        // Phase A: force registry contention on the real IRQ entry point.
+        let status = {
+            let _writer = CGROUP_REGISTRY.write();
+            charge_cpu_quota(child.id(), delta, now)
+        };
+        assert_eq!(status, expected);
+        assert_usage(0);
+
+        // Phase B: hold the ancestor limits lock. Invoke the real post-lookup
+        // path so an unrelated registry writer cannot satisfy this assertion.
+        let status = {
+            let _limits = parent.limits.lock();
+            charge_cpu_quota_for_origin(child.clone(), delta, now)
+        };
+        assert_eq!(status, expected);
+        assert_usage(0);
+
+        // Phase C: the child quota lock is acquired before the parent lock;
+        // failure to acquire the latter must not partially charge the child.
+        let status = {
+            let _quota = parent.cpu_quota.inner.lock();
+            charge_cpu_quota_for_origin(child.clone(), delta, now)
+        };
+        assert_eq!(status, expected);
+        assert_usage(0);
+
+        // The deferred delta must land exactly once at both hierarchy levels.
+        assert_eq!(
+            charge_with_retry(child.id(), delta, now),
+            CpuQuotaStatus::Allowed
+        );
+        assert_usage(delta);
+
+        delete_cgroup(child.id()).expect("delete quota child");
+        delete_cgroup(parent.id()).expect("delete quota parent");
+    }
+
+    #[test]
+    fn frozen_scheduler_registry_contention_is_fail_closed() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create freeze parent");
+        let child = create_cgroup(parent.id(), CgroupControllers::CPU).expect("create freeze child");
+        let _ = poll_throttle_replenishment(u64::MAX);
+        parent.set_frozen(true).expect("freeze parent");
+        let now = 10_000_000;
+
+        let (probe, scheduler, charge) = {
+            let _writer = CGROUP_REGISTRY.write();
+            (
+                try_cpu_quota_is_throttled_for_cpu(child.id(), now, Some(0), true),
+                cpu_quota_is_throttled_for_cpu(child.id(), now, Some(0)),
+                charge_cpu_quota(child.id(), 1_000_000, now),
+            )
+        };
+        assert_eq!(probe, Err(()));
+        assert_eq!(scheduler, Some(11_000_000));
+        assert_eq!(charge, CpuQuotaStatus::ContentionDeferred(20_000_000));
+        assert!(!poll_throttle_replenishment(10_999_999));
+        assert!(poll_throttle_replenishment(11_000_000));
+
+        assert_eq!(
+            throttle_with_retry(child.id(), now, Some(0)),
+            Some(u64::MAX)
+        );
+        assert!(!poll_throttle_replenishment(50_000_000));
+        assert_eq!(
+            charge_with_retry(child.id(), 1_000_000, now),
+            CpuQuotaStatus::Throttled(u64::MAX)
+        );
+
+        parent.set_frozen(false).expect("thaw parent");
+        assert!(poll_throttle_replenishment(now));
+        assert_eq!(throttle_with_retry(child.id(), now, None), None);
+        assert_eq!(
+            charge_with_retry(child.id(), 1_000_000, now),
+            CpuQuotaStatus::Unlimited
+        );
+        assert!(!poll_throttle_replenishment(50_000_000));
+
+        delete_cgroup(child.id()).expect("delete freeze child");
+        delete_cgroup(parent.id()).expect("delete freeze parent");
+    }
+
     #[test]
     fn hierarchical_cpu_weight_quota_and_stat_replenishment() {
         let _throttle_serial = THROTTLE_TEST_LOCK.lock();
@@ -9578,11 +9737,6 @@ mod cgroup_limit_tests {
 
         // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests
         // (under contention `effective_cpu_weight_scale` falls back to 100).
-        let wait_uncontended = || {
-            while try_lookup_cgroup(child.id()).is_none() {
-                thread::yield_now();
-            }
-        };
         let wait_weight = |id: CgroupId, expected: u64| {
             let mut got = 0;
             for attempt in 0..10_000 {
@@ -9617,12 +9771,6 @@ mod cgroup_limit_tests {
         assert!(root_cgroup().get_stats().cpu_time_ns >= root_before + 15_000_000);
 
         // Charge child up to 20ms quota in period [100ms, 200ms) -> Allowed.
-        let charge_with_retry = |id: CgroupId, delta: u64, now: u64| loop {
-            match charge_cpu_quota(id, delta, now) {
-                CpuQuotaStatus::ContentionDeferred(_) => thread::yield_now(),
-                other => return other,
-            }
-        };
         assert_eq!(
             charge_with_retry(child.id(), 20_000_000, 100_000_000),
             CpuQuotaStatus::Allowed
@@ -9632,26 +9780,16 @@ mod cgroup_limit_tests {
             charge_with_retry(child.id(), 1_000_000, 121_000_000),
             CpuQuotaStatus::Throttled(200_000_000)
         );
-        let th = loop {
-            if let Some(until) = cpu_quota_is_throttled(child.id(), 150_000_000) {
-                break until;
-            }
-            thread::yield_now();
-        };
-        assert_eq!(th, 200_000_000);
-        assert_eq!(cpu_quota_is_throttled(sibling.id(), 150_000_000), None);
+        assert_eq!(
+            throttle_with_retry(child.id(), 150_000_000, Some(0)),
+            Some(200_000_000)
+        );
+        assert_eq!(throttle_with_retry(sibling.id(), 150_000_000, Some(0)), None);
         // Replenishment not yet due at 199ms, fires at 200ms.
         assert!(!poll_throttle_replenishment(199_000_000));
         assert!(poll_throttle_replenishment(200_000_000));
         // Window refreshes cleanly at 200ms -> child unthrottled and cpu.stat updated!
-        loop {
-            wait_uncontended();
-            assert_eq!(cpu_quota_is_throttled(child.id(), 200_000_000), None);
-            if child.get_stats().cpu_nr_periods >= 2 {
-                break;
-            }
-            thread::yield_now();
-        }
+        assert_eq!(throttle_with_retry(child.id(), 200_000_000, Some(0)), None);
         let child_stats = child.get_stats();
         assert!(child_stats.cpu_nr_periods >= 2);
         assert_eq!(child_stats.cpu_nr_throttled, 1);
@@ -9679,7 +9817,6 @@ mod cgroup_limit_tests {
                 ..Default::default()
             })
             .expect("set grand weight 5000");
-        wait_uncontended();
         wait_weight(grand.id(), 2_500);
 
         delete_cgroup(grand.id()).expect("delete grand");
@@ -9790,18 +9927,15 @@ mod cgroup_limit_tests {
         assert!(parent.is_self_frozen());
         assert!(!child.is_self_frozen());
         assert!(child.is_effectively_frozen());
-        while try_lookup_cgroup(child.id()).is_none() {
-            std::thread::yield_now();
-        }
         assert_eq!(
-            cpu_quota_is_throttled_for_cpu(child.id(), 10_000_000, Some(0)),
+            throttle_with_retry(child.id(), 10_000_000, Some(0)),
             Some(u64::MAX)
         );
         // Frozen-only throttle must NOT arm a 20 ms timer wakeup on CPU 0.
         assert!(!poll_throttle_replenishment(50_000_000));
         // Running task in frozen cgroup (even without cpu.max) must preempt on tick.
         assert_eq!(
-            charge_cpu_quota(child.id(), 1_000_000, 10_000_000),
+            charge_with_retry(child.id(), 1_000_000, 10_000_000),
             CpuQuotaStatus::Throttled(u64::MAX)
         );
 
@@ -9809,10 +9943,7 @@ mod cgroup_limit_tests {
         let _ = poll_throttle_replenishment(u64::MAX);
         assert!(!parent.is_effectively_frozen());
         assert!(!child.is_effectively_frozen());
-        while try_lookup_cgroup(child.id()).is_none() {
-            std::thread::yield_now();
-        }
-        assert!(cpu_quota_is_throttled_for_cpu(child.id(), 10_000_000, None).is_none());
+        assert_eq!(throttle_with_retry(child.id(), 10_000_000, None), None);
 
         // 5. pids.peak tracks committed attaches, never inflates on rejected ancestor pids.max,
         //    and resets cleanly.
