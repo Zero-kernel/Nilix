@@ -3330,29 +3330,25 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
         }
     };
 
-    let mut slots = [Some(pt_frame)];
+    let mut pt_slot = Some(pt_frame);
     let mut used = [None; 3];
     let split_outcome = try_with_current_manager(VirtAddr::new(0), |manager| {
-        let mut alloc = PreallocTableSlice {
-            slots: &mut slots,
-            used: &mut used,
-            used_len: 0,
-        };
-        let res = manager.split_user_2m_to_4k_no_flush(virt, &mut alloc);
-        if let Ok(Some(_)) = res {
+        let res = manager.try_split_user_2m_to_4k_no_flush(virt, &mut pt_slot);
+        if let Ok(mm::page_table::Split2mNonblockingOutcome::Split(pt)) = res {
+            used[0] = Some(pt);
             let huge_base = VirtAddr::new(virt.as_u64() & !(mm::HUGE_PAGE_2M_SIZE as u64 - 1));
             mm::flush_current_as_range(huge_base, mm::HUGE_PAGE_2M_SIZE);
         }
         res
     });
 
-    if let Some(unused) = slots[0].take() {
+    if let Some(unused) = pt_slot.take() {
         return_unused_zeroed_4k_in_pf(unused);
     }
 
     match split_outcome {
         None => CowFaultResult::Busy,
-        Some(Ok(Some(_))) => {
+        Some(Ok(mm::page_table::Split2mNonblockingOutcome::Split(_))) => {
             if charge.try_add_soft(SHARED_FAULT_PAGE_SIZE).is_ok() {
                 let committed_pt_bytes = charge.charged_bytes();
                 mm_state.record_shared_fault_pt_charge(&used, committed_pt_bytes);
@@ -3362,7 +3358,10 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
             // 4 KiB CoW path handles the now-split leaf.
             CowFaultResult::Busy
         }
-        Some(Ok(None)) => CowFaultResult::Busy,
+        Some(Ok(
+            mm::page_table::Split2mNonblockingOutcome::NotHuge
+            | mm::page_table::Split2mNonblockingOutcome::Busy,
+        )) => CowFaultResult::Busy,
         Some(Err(_)) => CowFaultResult::Fatal(CowFaultFailure::MappingFailed),
     }
 }

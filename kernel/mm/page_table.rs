@@ -3651,7 +3651,7 @@ impl PageTableManager {
         pde_atomic.store(new_pde_raw, Ordering::Release);
 
         // Atomically replace the single 2 MiB rmap entry with 512 4 KiB entries
-        // under `split_seq` protection (preserving backing classification) and
+        // under `split_state` protection (preserving backing classification) and
         // notify `hugetlb` that this span was split into order-0 pages.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
         let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
@@ -3661,6 +3661,94 @@ impl PageTableManager {
         let _ = crate::hugetlb::notify_2m_hugepage_split(base_phys);
 
         Ok(Some(pt_frame))
+    }
+
+    /// Nonblocking `#PF`-safe counterpart to [`Self::split_user_2m_to_4k_no_flush`].
+    ///
+    /// Checks `hugetlb::try_notify_2m_hugepage_split_nonblocking` BEFORE consuming
+    /// `pt_slot` or publishing the split PDE so pool-lock contention returns
+    /// `Ok(Split2mNonblockingOutcome::Busy)` with the 2 MiB PDE and `pt_slot`
+    /// completely intact.
+    pub fn try_split_user_2m_to_4k_no_flush(
+        &mut self,
+        addr: VirtAddr,
+        pt_slot: &mut Option<PhysFrame<Size4KiB>>,
+    ) -> Result<Split2mNonblockingOutcome, MapError> {
+        let addr_u = addr.as_u64();
+        if addr_u >= USER_HALF_END {
+            return Err(MapError::KernelOwned);
+        }
+        let page = Page::containing_address(addr);
+        self.assert_domain_allows_mutation(page);
+
+        let phys_offset = self.mapper.phys_offset();
+        let phys_offset_u = phys_offset.as_u64();
+        let p4 = usize::from(addr.p4_index());
+        let p3 = usize::from(addr.p3_index());
+        let p2 = usize::from(addr.p2_index());
+
+        let pml4 = self.mapper.level_4_table_mut();
+        let pml4e = &pml4[p4];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return Ok(Split2mNonblockingOutcome::NotHuge);
+        }
+        let pdpt =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable) };
+        let pdpte = &pdpt[p3];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return Ok(Split2mNonblockingOutcome::NotHuge);
+        }
+        let pd =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable) };
+        let pde = &mut pd[p2];
+        let f2 = pde.flags();
+        if !f2.contains(
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::HUGE_PAGE,
+        ) {
+            return Ok(Split2mNonblockingOutcome::NotHuge);
+        }
+        if pt_slot.is_none() {
+            return Err(MapError::FrameAllocationFailed);
+        }
+
+        let base_phys = pde.addr().as_u64() & !0x1f_ffff;
+        // Acquire hugetlb split bookkeeping via try_lock BEFORE consuming the
+        // preallocated PT frame or modifying the PDE so contention aborts cleanly.
+        if crate::hugetlb::try_notify_2m_hugepage_split_nonblocking(base_phys).is_err() {
+            return Ok(Split2mNonblockingOutcome::Busy);
+        }
+
+        let pt_frame = pt_slot.take().ok_or(MapError::FrameAllocationFailed)?;
+        let pt = unsafe {
+            &mut *(phys_offset_u.wrapping_add(pt_frame.start_address().as_u64()) as *mut PageTable)
+        };
+        let leaf_flags = (f2 - PageTableFlags::HUGE_PAGE) | PageTableFlags::PRESENT;
+        for i in 0..512usize {
+            pt[i].set_addr(PhysAddr::new(base_phys + (i as u64) * 4096), leaf_flags);
+        }
+
+        let parent_bits =
+            (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE)
+                .bits();
+        let new_pde_raw = pt_frame.start_address().as_u64() | parent_bits;
+        let pde_atomic = unsafe { &*(pde as *mut PageTableEntry as *const AtomicU64) };
+        pde_atomic.store(new_pde_raw, Ordering::Release);
+
+        let va_2m = (addr_u & !0x1f_ffff) as usize;
+        let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
+            .unwrap_or(crate::rmap::RMAP_FLAG_ANON)
+            & !crate::rmap::RMAP_FLAG_HUGE_2M;
+        crate::rmap::rmap_split_huge_2m(base_phys, self.root_phys, va_2m, sub_rflags);
+
+        Ok(Split2mNonblockingOutcome::Split(pt_frame))
     }
 
     /// Split-aware counterpart to [`Self::unmap_user_range_no_flush`].
@@ -5128,6 +5216,17 @@ pub enum ContiguousUnmapOutcome {
     /// A mismatch or error occurred after clearing `cleared` leaves; caller must
     /// broadcast a TLB flush and quarantine the slot.
     PartialMismatch { cleared: usize, matched: usize },
+}
+
+/// Outcome of [`PageTableManager::try_split_user_2m_to_4k_no_flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split2mNonblockingOutcome {
+    /// Split the 2 MiB huge PDE into 512 4 KiB PTEs using the returned PT frame.
+    Split(PhysFrame<Size4KiB>),
+    /// Target PDE was not a present user 2 MiB huge page (nothing changed).
+    NotHuge,
+    /// `hugetlb` pool lock was contended; huge PDE and `pt_slot` left intact.
+    Busy,
 }
 
 /// Exclusive handle to a present 4 KiB leaf entry resolved under PT_LOCK.
