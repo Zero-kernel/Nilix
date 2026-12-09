@@ -2815,6 +2815,9 @@ impl Vfs {
                 let mut lowerdir_opt: Option<&str> = None;
                 let mut upperdir_opt: Option<&str> = None;
                 let mut workdir_opt: Option<&str> = None;
+                let mut redirect_dir_explicit: Option<crate::overlayfs::RedirectDirMode> = None;
+                let mut metacopy_opt = false;
+                let mut userxattr_opt = false;
                 for tok in opts.split(',').filter(|t| !t.is_empty()) {
                     if let Some(val) = tok.strip_prefix("lowerdir=") {
                         if val.is_empty() || lowerdir_opt.is_some() {
@@ -2844,6 +2847,20 @@ impl Vfs {
                         mount_flags |= MS_NODEV;
                     } else if tok == "noexec" {
                         mount_flags |= MS_NOEXEC;
+                    } else if tok == "redirect_dir=on" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::On);
+                    } else if tok == "redirect_dir=off" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::Off);
+                    } else if tok == "redirect_dir=follow" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::Follow);
+                    } else if tok == "redirect_dir=nofollow" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::NoFollow);
+                    } else if tok == "metacopy=on" {
+                        metacopy_opt = true;
+                    } else if tok == "metacopy=off" {
+                        metacopy_opt = false;
+                    } else if tok == "userxattr" {
+                        userxattr_opt = true;
                     } else if matches!(
                         tok,
                         "strictatime"
@@ -2852,12 +2869,6 @@ impl Vfs {
                             | "nodiratime"
                             | "index=off"
                             | "index=on"
-                            | "metacopy=off"
-                            | "metacopy=on"
-                            | "redirect_dir=off"
-                            | "redirect_dir=on"
-                            | "redirect_dir=nofollow"
-                            | "userxattr"
                             | "volatile"
                             | "nfs_export=off"
                             | "xino=auto"
@@ -2873,9 +2884,34 @@ impl Vfs {
                 if upperdir_opt.is_some() != workdir_opt.is_some() {
                     return Err(SyscallError::EINVAL);
                 }
-                if upperdir_opt.is_none() {
+                let is_rw_overlay = upperdir_opt.is_some();
+                if !is_rw_overlay {
                     mount_flags |= MS_RDONLY;
                 }
+                // Linux `ovl_fs_params_verify`: `metacopy=on` requires redirect following
+                // (and redirect creation on writable mounts unless read-only).
+                let redirect_dir_mode = match (metacopy_opt, redirect_dir_explicit) {
+                    (true, Some(crate::overlayfs::RedirectDirMode::NoFollow)) => {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    (true, Some(crate::overlayfs::RedirectDirMode::Off)) if is_rw_overlay => {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    (true, None) => {
+                        if is_rw_overlay {
+                            crate::overlayfs::RedirectDirMode::On
+                        } else {
+                            crate::overlayfs::RedirectDirMode::Follow
+                        }
+                    }
+                    (_, Some(mode)) => mode,
+                    (false, None) => crate::overlayfs::RedirectDirMode::Off,
+                };
+                let overlay_config = crate::overlayfs::OverlayConfig {
+                    redirect_dir: redirect_dir_mode,
+                    metacopy: metacopy_opt,
+                    userxattr: userxattr_opt,
+                };
 
                 let mount_source = match source.filter(|s| !s.is_empty()) {
                     Some(s) => Some(
@@ -3090,10 +3126,11 @@ impl Vfs {
                     None => (None, None, None, None),
                 };
 
-                let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_guards(
+                let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_config_and_guards(
                     resolved_lowers,
                     resolved_upper,
                     resolved_work,
+                    overlay_config,
                     upper_guard,
                     work_guard,
                 )

@@ -129,7 +129,7 @@ pub use manager::{
     init, mount, normalize_path, open, readdir, register_block_device, split_path, stat, umount,
     unregister_block_device, VFS,
 };
-pub use overlayfs::{OverlayFs, OverlayInode, OverlayLayer};
+pub use overlayfs::{OverlayConfig, OverlayFs, OverlayInode, OverlayLayer, RedirectDirMode};
 pub use procfs::ProcFs;
 pub use ramfs::{RamFs, RamFsInode};
 pub use squashfs::{SquashFs, SquashFsInode, SQUASHFS_MAGIC};
