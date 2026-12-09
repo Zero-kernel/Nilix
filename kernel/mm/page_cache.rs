@@ -892,6 +892,10 @@ impl GlobalPageCache {
             self.lru.lock()
         };
         let res = lru.age_active(nr_to_scan);
+        if res.1 > 0 {
+            self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
+            lru.clear_exhausted();
+        }
         self.sync_lru_counts(&lru);
         res
     }
@@ -992,6 +996,9 @@ impl GlobalPageCache {
             if lru_idx != u64::MAX {
                 let mut lru = self.lru.lock();
                 lru.touch(lru_idx);
+                if lru.sweep_phase != SweepPhase::Idle {
+                    self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
+                }
                 self.sync_lru_counts(&lru);
             }
 
@@ -1489,6 +1496,9 @@ impl GlobalPageCache {
                 // validation and publication. No allocation can occur here.
                 let mut lru = self.lru.lock();
                 lru.restore_detached(detached_idx, page);
+                if !persist_sweep && lru.sweep_phase != SweepPhase::Idle {
+                    self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
+                }
                 self.sync_lru_counts(&lru);
                 drop(lru);
                 drop(cache_index);
@@ -3144,6 +3154,50 @@ mod tests {
         drop(fresh_clean);
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
         assert_eq!(sweep_cache.shrink_nonblocking(1), (1, false));
+        assert_eq!(sweep_cache.active_inactive_counts(), (0, 90));
+
+        // Mid-sweep Active demotion check (e.g., kswapd calls `age_active`
+        // between bounded allocator passes, moving a clean Active page to the
+        // Inactive head): Pass 2 MUST NOT declare exhaustion when `active_count`
+        // becomes 0, and subsequent bounded passes must reach and reclaim the
+        // demoted page.
+        let demoted_victim = find_or_create_page_in(
+            &sweep_cache,
+            113,
+            201,
+            1,
+            |_, _| true,
+            noop_uncharge,
+            || Some(1000),
+        )
+        .expect("insert active victim for demotion test");
+        demoted_victim.set_state(PageState::Uptodate);
+        drop(demoted_victim);
+        assert!(sweep_cache.find_get_page(113, 201).is_some());
+        assert!(sweep_cache.find_get_page(113, 201).is_some());
+        assert_eq!(sweep_cache.active_inactive_counts(), (1, 90));
+        // Pass 1 scans 64/90 pinned Inactive pages (`sweep_remaining = 26`).
+        assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
+        // kswapd demotes the clean Active page to Inactive head (`active_count == 0`).
+        assert_eq!(sweep_cache.age_active(1, false), (1, 1));
+        assert_eq!(sweep_cache.active_inactive_counts(), (0, 91));
+        // Even if kswapd rotates 60 pinned Inactive pages right afterward, the
+        // allocator's next pass must NOT falsely declare exhaustion; within 2
+        // bounded passes it must reach and reclaim the demoted clean page.
+        let _ = sweep_cache.shrink_nonblocking_budgeted(1, 60, false);
+        let mut reclaimed_demoted = 0usize;
+        for _ in 0..3 {
+            let (rec, incomplete) = sweep_cache.shrink_nonblocking(1);
+            reclaimed_demoted += rec;
+            if reclaimed_demoted > 0 {
+                break;
+            }
+            assert!(
+                incomplete,
+                "bounded sweep must not report exhaustion while a demoted clean page exists"
+            );
+        }
+        assert_eq!(reclaimed_demoted, 1);
         assert_eq!(sweep_cache.active_inactive_counts(), (0, 90));
 
         // Now all 90 remaining pages are pinned with no new admissions: bounded

@@ -1991,11 +1991,11 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
         page_table::with_current_manager(VirtAddr::new(0), |mgr| -> Result<(), ElfLoadError> {
             let start_page: Page<Size4KiB> =
                 Page::containing_address(VirtAddr::new(page_base as u64));
-            let res = mgr.map_user_pages_with_fn_no_flush(
+            let res = mgr.map_user_pages_with_fn_rmap_no_flush(
                 start_page,
                 page_count,
                 &mut frame_alloc,
-                |i| -> Result<(PhysFrame<Size4KiB>, PageTableFlags), ElfLoadError> {
+                |i| -> Result<(PhysFrame<Size4KiB>, PageTableFlags, u8), ElfLoadError> {
                     let start = if i == 0 { page_offset } else { 0 };
                     let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
 
@@ -2012,7 +2012,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
                                 let ro_shared_flags = flags | crate::fork::cow_readonly_flag();
                                 remaining_copy -= PAGE_SIZE;
                                 src_off += PAGE_SIZE;
-                                return Ok((shared_frame, ro_shared_flags));
+                                return Ok((shared_frame, ro_shared_flags, mm::RMAP_FLAG_FILE));
                             }
                         }
                     }
@@ -2033,7 +2033,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
                         remaining_copy -= copy_len;
                         src_off += copy_len;
                     }
-                    Ok((frame, flags))
+                    Ok((frame, flags, mm::RMAP_FLAG_ANON))
                 },
             );
             match res {

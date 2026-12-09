@@ -1814,6 +1814,24 @@ impl PageTableManager {
         frame_allocator: &mut impl FrameAllocator<Size4KiB>,
         mut next_leaf: impl FnMut(usize) -> Result<(PhysFrame<Size4KiB>, PageTableFlags), E>,
     ) -> Result<(), (usize, Result<MapError, E>)> {
+        self.map_user_pages_with_fn_rmap_no_flush(start_page, count, frame_allocator, |idx| {
+            next_leaf(idx).map(|(frame, flags)| (frame, flags, crate::rmap::RMAP_FLAG_ANON))
+        })
+    }
+
+    /// Per-leaf `rmap`-aware counterpart to [`Self::map_user_pages_with_fn_no_flush`].
+    ///
+    /// Each callback result supplies `(frame, leaf_flags, rmap_flags)`. When
+    /// `rmap_flags != 0`, the leaf is registered in the global physical reverse
+    /// map with that exact classification (e.g. `RMAP_FLAG_FILE` for borrowed
+    /// `SharedExecFrames` text pages vs `RMAP_FLAG_ANON` for private/stack pages).
+    pub fn map_user_pages_with_fn_rmap_no_flush<E>(
+        &mut self,
+        start_page: Page<Size4KiB>,
+        count: usize,
+        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+        mut next_leaf: impl FnMut(usize) -> Result<(PhysFrame<Size4KiB>, PageTableFlags, u8), E>,
+    ) -> Result<(), (usize, Result<MapError, E>)> {
         if count == 0 {
             return Ok(());
         }
@@ -1908,7 +1926,8 @@ impl PageTableManager {
                 if !slot.is_unused() {
                     return Err((mapped, Ok(MapError::PageAlreadyMapped)));
                 }
-                let (frame, leaf_flags) = next_leaf(mapped).map_err(|e| (mapped, Err(e)))?;
+                let (frame, leaf_flags, rmap_flags) =
+                    next_leaf(mapped).map_err(|e| (mapped, Err(e)))?;
                 debug_assert!(
                     leaf_flags.contains(PageTableFlags::PRESENT)
                         && leaf_flags.contains(PageTableFlags::USER_ACCESSIBLE)
@@ -1921,12 +1940,14 @@ impl PageTableManager {
                     frame.start_address().as_u64() | leaf_flags.bits(),
                     Ordering::Release,
                 );
-                let _ = crate::rmap::rmap_add(
-                    frame.start_address().as_u64(),
-                    self.root_phys,
-                    cur_v as usize,
-                    crate::rmap::RMAP_FLAG_ANON,
-                );
+                if rmap_flags != 0 {
+                    let _ = crate::rmap::rmap_add(
+                        frame.start_address().as_u64(),
+                        self.root_phys,
+                        cur_v as usize,
+                        rmap_flags,
+                    );
+                }
                 mapped += 1;
                 cur_v = cur_v.wrapping_add(4096);
             }
@@ -8081,5 +8102,31 @@ mod tests {
         assert_eq!(huge_subpages, 512);
         assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 0);
         assert_eq!(crate::rmap::rmap_mapping_count(huge_phys + 7 * 4096), 0);
+
+        // 6. Per-leaf rmap classification in `map_user_pages_with_fn_rmap_no_flush`
+        // preserves FILE vs ANON flags (e.g., borrowed SharedExecFrames text vs private page).
+        let f_exec = PhysFrame::containing_address(PhysAddr::new(0x2200_2000));
+        let f_priv = PhysFrame::containing_address(PhysAddr::new(0x2200_3000));
+        let batch_va = VirtAddr::new(0x0041_0000);
+        let batch_page = Page::containing_address(batch_va);
+        mgr.map_user_pages_with_fn_rmap_no_flush::<()>(batch_page, 2, &mut alloc, |idx| {
+            if idx == 0 {
+                Ok((f_exec, uflags, crate::rmap::RMAP_FLAG_FILE))
+            } else {
+                Ok((f_priv, uflags, crate::rmap::RMAP_FLAG_ANON))
+            }
+        })
+        .expect("batch map mixed FILE/ANON leaves");
+        assert_eq!(
+            crate::rmap::rmap_lookup_flags(0x2200_2000, mgr.root_phys, 0x0041_0000),
+            Some(crate::rmap::RMAP_FLAG_FILE)
+        );
+        assert_eq!(
+            crate::rmap::rmap_lookup_flags(0x2200_3000, mgr.root_phys, 0x0041_1000),
+            Some(crate::rmap::RMAP_FLAG_ANON)
+        );
+        mgr.unmap_user_range_no_flush(batch_va, 2 * 4096, |_, _| {});
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_2000), 0);
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_3000), 0);
     }
 }
