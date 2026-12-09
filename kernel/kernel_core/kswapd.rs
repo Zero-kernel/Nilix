@@ -391,10 +391,11 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 crate::force_reschedule();
             }
         } else {
-            // No reclaim progress while below high watermark: clear ongoing
-            // reclaim latch and back off for a bounded retry window so
-            // `kswapd0` does not burn 100% CPU scanning pinned/in-use pages.
-            reclaim_active = false;
+            // No reclaim progress while below high watermark (e.g. only dirty
+            // pages were flushed by background writeback above): preserve
+            // `reclaim_active` across the bounded timed backoff so newly
+            // cleaned or unpinned pages are retried once the backoff expires,
+            // while still rechecking `high_pages` at the top of the next turn.
             let now_ms = crate::time::current_timestamp_ms();
             KSWAPD_BACKOFF_UNTIL_MS
                 .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
@@ -500,11 +501,28 @@ mod tests {
             Some(KSWAPD_IDLE_TIMEOUT_NS)
         );
 
-        // After a zero-progress pass, kswapd MUST sleep for the bounded retry
-        // timeout even while free memory remains below low_pages.
+        // After a zero-progress pass (e.g. writeback cleaned dirty pages without
+        // stealing any in the current batch), kswapd MUST sleep for the bounded
+        // backoff timeout AND keep `reclaim_active = true` so that once backoff
+        // expires it retries eviction while free memory remains below high_pages.
         assert_eq!(
-            kswapd_wait_timeout_ns(true, true),
+            kswapd_wait_timeout_ns(still_active, true),
             Some(KSWAPD_BACKOFF_TIMEOUT_NS)
+        );
+        // Backoff expires with free still between low and high: stays active!
+        let after_backoff_below_high =
+            kswapd_update_reclaim_active(still_active, false, false, true);
+        assert!(after_backoff_below_high);
+        assert_eq!(
+            kswapd_wait_timeout_ns(after_backoff_below_high, false),
+            None
+        );
+        // Backoff expires after memory recovered to high_pages: clears to idle!
+        let after_backoff_at_high = kswapd_update_reclaim_active(still_active, false, false, false);
+        assert!(!after_backoff_at_high);
+        assert_eq!(
+            kswapd_wait_timeout_ns(after_backoff_at_high, false),
+            Some(KSWAPD_IDLE_TIMEOUT_NS)
         );
         assert_eq!(
             kswapd_wait_timeout_ns(false, true),

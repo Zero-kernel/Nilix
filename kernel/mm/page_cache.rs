@@ -396,10 +396,13 @@ struct LruList {
     sweep_phase: SweepPhase,
     /// Remaining entries to examine in the current phase before transitioning.
     sweep_remaining: usize,
+    /// `GlobalPageCache::sweep_epoch` observed when the current sweep started.
+    sweep_start_epoch: u64,
     /// Latched `true` once a complete Inactive + Active sweep confirms 0 reclaimable
-    /// pages; cleared on cache insertion, dirty-clear, successful reclaim, or when
-    /// consumed by `poll_and_handle_oom`.
+    /// pages with no intervening admission or dirty-clear (`sweep_exhausted_epoch`).
     sweep_exhausted: bool,
+    /// `GlobalPageCache::sweep_epoch` at which `sweep_exhausted` was latched.
+    sweep_exhausted_epoch: u64,
 }
 
 impl LruList {
@@ -418,7 +421,9 @@ impl LruList {
             max_entries,
             sweep_phase: SweepPhase::Idle,
             sweep_remaining: 0,
+            sweep_start_epoch: 0,
             sweep_exhausted: false,
+            sweep_exhausted_epoch: 0,
         }
     }
 
@@ -426,7 +431,9 @@ impl LruList {
     fn reset_sweep(&mut self) {
         self.sweep_phase = SweepPhase::Idle;
         self.sweep_remaining = 0;
+        self.sweep_start_epoch = 0;
         self.sweep_exhausted = false;
+        self.sweep_exhausted_epoch = 0;
     }
 
     #[inline]
@@ -760,6 +767,10 @@ pub struct GlobalPageCache {
     /// probe, this is a real atomic reservation and cannot be oversubscribed by
     /// concurrent readers.
     allocated_slots: AtomicU64,
+    /// Monotonic generation bumped on every cache admission and dirty-clear so
+    /// an in-progress bounded OOM sweep never declares exhaustion while a newly
+    /// admitted or newly cleaned page has not yet been inspected.
+    sweep_epoch: AtomicU64,
 }
 
 /// RAII slot reservation acquired after cgroup admission and before frame/Arc
@@ -845,6 +856,7 @@ impl GlobalPageCache {
             nr_dirty: AtomicU64::new(0),
             max_pages: AtomicU64::new(max_pages),
             allocated_slots: AtomicU64::new(0),
+            sweep_epoch: AtomicU64::new(0),
         }
     }
 
@@ -1037,6 +1049,7 @@ impl GlobalPageCache {
         match cache_index.try_insert((inode_id, index), page.clone()) {
             Ok(None) => {
                 self.nr_pages.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
                 self.sync_lru_counts(&lru);
                 drop(lru);
                 drop(cache_index);
@@ -1185,6 +1198,7 @@ impl GlobalPageCache {
         if page.dirty.swap(false, Ordering::AcqRel) {
             page.dirty_since_ms.store(0, Ordering::Release);
             self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
+            self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
             if let Some(mut lru) = self.lru.try_lock() {
                 lru.clear_exhausted();
             }
@@ -1221,6 +1235,7 @@ impl GlobalPageCache {
             cursor = next;
         }
         if cleared > 0 {
+            self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
             if let Some(mut lru) = self.lru.try_lock() {
                 lru.clear_exhausted();
             }
@@ -1281,12 +1296,16 @@ impl GlobalPageCache {
             return (0, false);
         }
         {
+            let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
             let Some(mut lru) = self.lru.try_lock() else {
                 return (0, true);
             };
             if lru.sweep_exhausted {
+                let valid = lru.sweep_exhausted_epoch == now_epoch;
                 lru.reset_sweep();
-                return (0, false);
+                if valid {
+                    return (0, false);
+                }
             }
         }
         let budget = nr_to_reclaim.saturating_mul(4).clamp(64, 512);
@@ -1298,10 +1317,13 @@ impl GlobalPageCache {
             return (0, true);
         }
         if out.exhausted {
-            if let Some(mut lru) = self.lru.try_lock() {
-                lru.reset_sweep();
-            }
-            (0, false)
+            let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
+            let Some(mut lru) = self.lru.try_lock() else {
+                return (0, true);
+            };
+            let valid = lru.sweep_exhausted && lru.sweep_exhausted_epoch == now_epoch;
+            lru.reset_sweep();
+            (0, !valid)
         } else {
             (0, true)
         }
@@ -1390,7 +1412,7 @@ impl GlobalPageCache {
                     break;
                 };
                 let (cand, extra_scanned, hit_exhausted) = if persist_sweep {
-                    Self::select_persistent_candidate(&mut lru, remaining_budget)
+                    self.select_persistent_candidate(&mut lru, remaining_budget)
                 } else {
                     let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
                     let res = if allow_active_demote && rem_inact == 0 && lru.active_count > 0 {
@@ -1510,6 +1532,7 @@ impl GlobalPageCache {
     /// bounded calls advance across batches and reach clean Active entries before
     /// declaring exhaustion.
     fn select_persistent_candidate(
+        &self,
         lru: &mut LruList,
         remaining_budget: usize,
     ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
@@ -1521,6 +1544,8 @@ impl GlobalPageCache {
             }
             match lru.sweep_phase {
                 SweepPhase::Idle => {
+                    let epoch = self.sweep_epoch.load(Ordering::Acquire);
+                    lru.sweep_start_epoch = epoch;
                     if lru.inactive_count > 0 {
                         lru.sweep_phase = SweepPhase::Inactive;
                         lru.sweep_remaining = lru.inactive_count;
@@ -1529,6 +1554,7 @@ impl GlobalPageCache {
                         lru.sweep_remaining = lru.active_count;
                     } else {
                         lru.sweep_exhausted = true;
+                        lru.sweep_exhausted_epoch = epoch;
                         return (None, total_extra, true);
                     }
                 }
@@ -1537,16 +1563,28 @@ impl GlobalPageCache {
                         lru.sweep_phase = SweepPhase::Active;
                         lru.sweep_remaining = lru.active_count;
                     } else {
+                        let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
+                        if now_epoch != lru.sweep_start_epoch {
+                            lru.reset_sweep();
+                            continue;
+                        }
                         lru.sweep_phase = SweepPhase::Idle;
                         lru.sweep_remaining = 0;
                         lru.sweep_exhausted = true;
+                        lru.sweep_exhausted_epoch = now_epoch;
                         return (None, total_extra, true);
                     }
                 }
                 SweepPhase::Active if lru.sweep_remaining == 0 => {
+                    let now_epoch = self.sweep_epoch.load(Ordering::Acquire);
+                    if now_epoch != lru.sweep_start_epoch {
+                        lru.reset_sweep();
+                        continue;
+                    }
                     lru.sweep_phase = SweepPhase::Idle;
                     lru.sweep_remaining = 0;
                     lru.sweep_exhausted = true;
+                    lru.sweep_exhausted_epoch = now_epoch;
                     return (None, total_extra, true);
                 }
                 _ => {}
@@ -3086,8 +3124,31 @@ mod tests {
         assert_eq!(sweep_cache.shrink_nonblocking(1), (1, false));
         assert_eq!(sweep_cache.active_inactive_counts(), (0, 90));
 
-        // Now all 90 remaining pages are pinned: bounded passes complete and latch
-        // exhaustion so an immediate `shrink_nonblocking_for_oom` returns `(0, false)`.
+        // Mid-sweep admission check: with 90 pinned Inactive pages, Pass 1
+        // scans 64 (leaving 26 remaining). Admitting a clean page at the head
+        // between calls bumps `sweep_epoch`, so Pass 2 finishes the remaining
+        // 26, restarts a fresh sweep instead of declaring exhaustion `(0, true)`,
+        // and Pass 3 reaches and reclaims the newly admitted clean page `(1, false)`.
+        assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
+        let fresh_clean = find_or_create_page_in(
+            &sweep_cache,
+            113,
+            200,
+            1,
+            |_, _| true,
+            noop_uncharge,
+            || Some(999),
+        )
+        .expect("insert mid-sweep clean page");
+        fresh_clean.set_state(PageState::Uptodate);
+        drop(fresh_clean);
+        assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
+        assert_eq!(sweep_cache.shrink_nonblocking(1), (1, false));
+        assert_eq!(sweep_cache.active_inactive_counts(), (0, 90));
+
+        // Now all 90 remaining pages are pinned with no new admissions: bounded
+        // passes complete and latch exhaustion so an immediate
+        // `shrink_nonblocking_for_oom` returns `(0, false)`.
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, true));
         assert_eq!(sweep_cache.shrink_nonblocking(1), (0, false));
         assert_eq!(sweep_cache.shrink_nonblocking_for_oom(64), (0, false));
