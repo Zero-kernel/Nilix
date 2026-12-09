@@ -3881,6 +3881,182 @@ impl Scheduler {
         Self::arm_ready_cpu(token.cpu_id);
     }
 
+    /// Re-reserve a `Provisioning` PCB after canceling a stale reservation
+    /// during relocation, without ever exposing `ProcessState::Ready` early.
+    fn reserve_provisioning_process(
+        pcb: ProcessControlBlock,
+    ) -> Result<process::SchedulerAddToken, process::SchedulerAddError> {
+        if !interrupts::are_enabled() {
+            return Err(process::SchedulerAddError::Unavailable);
+        }
+
+        let (pid, generation, priority, allowed_cpus, uclamp_min, uclamp_max) = {
+            let proc = pcb.lock();
+            if proc.state != ProcessState::Provisioning || proc.is_sched_stopped() {
+                return Err(process::SchedulerAddError::InvalidState);
+            }
+            let allowed_cpus = Self::effective_allowed_cpus(&proc)
+                .ok_or(process::SchedulerAddError::NoEligibleCpu)?;
+            (
+                proc.pid,
+                proc.generation,
+                proc.sched_queue_bucket(),
+                allowed_cpus,
+                proc.sched_util_min,
+                proc.sched_util_max,
+            )
+        };
+        let target_cpu =
+            Self::target_cpu_for_new_work(current_cpu_id(), allowed_cpus, uclamp_min, uclamp_max)
+                .ok_or(process::SchedulerAddError::NoEligibleCpu)?;
+        let queue =
+            Self::ready_queue_for_cpu(target_cpu).ok_or(process::SchedulerAddError::Unavailable)?;
+        match Self::try_insert_ready(queue, target_cpu, priority, pid, Arc::clone(&pcb)) {
+            Ok(()) => Ok(process::SchedulerAddToken {
+                cpu_id: target_cpu,
+                priority,
+                pid,
+                generation,
+                process: pcb,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fallible commit for long-lived reservations (`kthread_create` ->
+    /// `kthread_wake`) where `cpuset_set_cpus` or CPU hotplug may narrow the
+    /// allowed CPU mask before the first wake.
+    ///
+    /// - When `strict_pin == Some(want_cpu)`: validates `online & cpuset_mask &
+    ///   (1 << want_cpu)` strictly (never falling back to `cpuset_only`) and
+    ///   cancels the stale reservation without panicking if `want_cpu` is no
+    ///   longer eligible.
+    /// - When `strict_pin == None`: commits in-place if `token.cpu_id` is still
+    ///   eligible; otherwise cancels and relocates to a currently eligible CPU.
+    pub fn try_commit_reserved_process(
+        mut token: process::SchedulerAddToken,
+        strict_pin: Option<usize>,
+    ) -> Result<usize, process::SchedulerAddError> {
+        assert!(
+            interrupts::are_enabled(),
+            "scheduler admission commit requires IF-on process context"
+        );
+        const MAX_RELOCATIONS: usize = 8;
+
+        enum AttemptOutcome {
+            Committed(usize),
+            Relocate,
+            Reject,
+        }
+
+        for attempt in 0..=MAX_RELOCATIONS {
+            let Some(queue_ref) = Self::ready_queue_for_cpu(token.cpu_id) else {
+                Self::cancel_reserved_process(token);
+                return Err(process::SchedulerAddError::Unavailable);
+            };
+
+            let outcome = loop {
+                let res = interrupts::without_interrupts(|| {
+                    let mut queue = queue_ref.try_lock()?;
+                    let mut proc = token.process.try_lock()?;
+                    if proc.pid != token.pid
+                        || proc.generation != token.generation
+                        || proc.state != ProcessState::Provisioning
+                    {
+                        return Some(AttemptOutcome::Reject);
+                    }
+
+                    if let Some(want_cpu) = strict_pin {
+                        if want_cpu >= 64 {
+                            return Some(AttemptOutcome::Reject);
+                        }
+                        let Some(strict_eff) =
+                            cpuset::try_effective_cpus(CpusetId(proc.cpuset_id), 1u64 << want_cpu)
+                        else {
+                            return None;
+                        };
+                        if token.cpu_id != want_cpu || !Self::cpu_allowed(want_cpu, strict_eff) {
+                            return Some(AttemptOutcome::Reject);
+                        }
+                    } else {
+                        let allowed_cpus = match try_effective_allowed_cpus_state_inner(&proc) {
+                            EffectiveMaskLookup::Allowed(mask) => mask,
+                            EffectiveMaskLookup::Contended => return None,
+                            EffectiveMaskLookup::Empty => return Some(AttemptOutcome::Reject),
+                        };
+                        if !Self::cpu_allowed(token.cpu_id, allowed_cpus) {
+                            return Some(AttemptOutcome::Relocate);
+                        }
+                    }
+
+                    proc.refresh_eevdf_weight();
+                    let actual_bucket = proc.sched_queue_bucket();
+                    if proc.sched_class() == SchedClass::RealTime
+                        && proc.eevdf.rt_enqueue_seq == 0
+                        && token.cpu_id < max_cpus()
+                    {
+                        let rq = unsafe { &mut *EEVDF_RQ_STATE[token.cpu_id].0.get() };
+                        proc.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
+                    }
+                    if actual_bucket != token.priority
+                        && !queue.entries.contains_key(&(actual_bucket, token.pid))
+                    {
+                        let matches_token = queue
+                            .bucket(token.priority)
+                            .get(&token.pid)
+                            .map(|p| Arc::ptr_eq(p, &token.process))
+                            .unwrap_or(false);
+                        if matches_token {
+                            if let Some(entry) =
+                                queue.remove_for_migration(token.priority, &token.pid)
+                            {
+                                if let Err((_pid, entry)) =
+                                    queue.restore_migration(actual_bucket, token.pid, entry)
+                                {
+                                    let _ =
+                                        queue.restore_migration(token.priority, token.pid, entry);
+                                }
+                            }
+                        }
+                    }
+                    if token.cpu_id < max_cpus() {
+                        LOCAL_NO_PEER_SEEN_SEQ[token.cpu_id]
+                            .0
+                            .store(0, Ordering::Release);
+                    }
+                    proc.publish_ready_at(kernel_core::get_ticks());
+                    Some(AttemptOutcome::Committed(token.cpu_id))
+                });
+                if let Some(done) = res {
+                    break done;
+                }
+                core::hint::spin_loop();
+            };
+
+            match outcome {
+                AttemptOutcome::Committed(cpu_id) => {
+                    Self::mark_queue_mutated(cpu_id);
+                    record_sched_stat_created();
+                    Self::arm_ready_cpu(cpu_id);
+                    return Ok(cpu_id);
+                }
+                AttemptOutcome::Reject => {
+                    Self::cancel_reserved_process(token);
+                    return Err(process::SchedulerAddError::NoEligibleCpu);
+                }
+                AttemptOutcome::Relocate => {
+                    let pcb = Arc::clone(&token.process);
+                    Self::cancel_reserved_process(token);
+                    if attempt == MAX_RELOCATIONS {
+                        return Err(process::SchedulerAddError::NoEligibleCpu);
+                    }
+                    token = Self::reserve_provisioning_process(pcb)?;
+                }
+            }
+        }
+        Err(process::SchedulerAddError::NoEligibleCpu)
+    }
+
     /// rollback: remove only the exact reserved generation.
     pub fn cancel_reserved_process(token: process::SchedulerAddToken) {
         assert!(
@@ -6807,6 +6983,7 @@ pub fn init() {
         Scheduler::commit_reserved_process,
         Scheduler::cancel_reserved_process,
     );
+    process::register_scheduler_try_commit(Scheduler::try_commit_reserved_process);
 
     // 注册定时器回调，让 arch 模块的定时器中断能调用调度器
     kernel_core::register_timer_callback(Scheduler::on_clock_tick)

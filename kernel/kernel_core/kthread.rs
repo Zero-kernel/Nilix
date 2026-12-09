@@ -7,8 +7,10 @@
 //!   `PROCESS_TABLE` publication), rejected by `sched_setaffinity`, and skipped
 //!   by the OOM killer.
 //! - Transactional creation (`kthread_create` / `kthread_create_on_cpu`) validates
-//!   online CPU masks and verifies scheduler-reserved CPU affinity up front so
-//!   `kthread_wake` is infallible.
+//!   online CPU masks and scheduler-reserved CPU affinity up front, and
+//!   `kthread_wake` uses fallible commit (`try_commit`) to safely relocate
+//!   unpinned kthreads or cleanly reject pinned kthreads if `cpuset_set_cpus`
+//!   narrowed the allowed CPU mask before the first wake.
 //! - Unreaped kthreads retain their [`KTHREAD_REGISTRY`] slot until actually
 //!   reaped (by `kthread_stop`, unwoken `Drop`, or detached deferred reaping),
 //!   so `MAX_KTHREADS` strictly bounds live + unreaped kthreads and the detached
@@ -33,7 +35,7 @@ use spin::Mutex;
 use crate::process::{
     cleanup_zombie_with_generation, create_kthread_process_arc, current_pid, get_process,
     prepare_scheduler_add_process, sched_online_cpu_mask, terminate_process, KthreadPcbSetup,
-    Priority, ProcessArc, ProcessId, SchedulerAddError, SchedulerAddPermit,
+    Priority, ProcessArc, ProcessId, ProcessState, SchedulerAddError, SchedulerAddPermit,
 };
 use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
 
@@ -131,6 +133,19 @@ pub(crate) fn wait_uninterruptible_step(guard: &Option<PollWaitGuard>, timeout_n
     }
 }
 
+/// Start/reservation lifecycle state for a kernel thread.
+enum KthreadStartState {
+    /// Created with an active scheduler runqueue reservation waiting for first wake.
+    UnwokenReserved(SchedulerAddPermit),
+    /// Created and still unwoken (`Provisioning`), with no active queue reservation
+    /// (e.g. a previous `kthread_wake` canceled a reservation excluded by `cpuset_set_cpus`).
+    UnwokenUnreserved,
+    /// Committed to a scheduler runqueue and started.
+    Started,
+    /// Retired before ever starting.
+    Retired,
+}
+
 /// Shared control block for one kernel thread.
 pub struct KthreadControl {
     id: u64,
@@ -148,8 +163,8 @@ pub struct KthreadControl {
     detached_enqueued: AtomicBool,
     reaped: AtomicBool,
     exit_code: AtomicI32,
-    /// Held between `kthread_create` and `kthread_wake` (auto-cancelled on Drop).
-    pending_permit: Mutex<Option<SchedulerAddPermit>>,
+    /// Serialized start/reservation lifecycle (auto-cancels any held permit on retire).
+    start_state: Mutex<KthreadStartState>,
     _heap_charge: HeapCharge,
 }
 
@@ -236,7 +251,7 @@ impl KthreadControl {
     }
 
     /// Retire an unwoken (`Created`) thread whose permit was never committed.
-    fn retire_unwoken(&self, permit: SchedulerAddPermit) {
+    fn retire_unwoken(&self, permit: Option<SchedulerAddPermit>) {
         self.should_stop.store(true, Ordering::Release);
         self.park_requested.store(false, Ordering::Release);
         drop(permit);
@@ -312,9 +327,29 @@ impl Drop for KthreadHandle {
         let Some(ctrl) = self.ctrl.take() else {
             return;
         };
-        let permit = ctrl.pending_permit.lock().take();
-        if let Some(permit) = permit {
-            ctrl.retire_unwoken(permit);
+        let unwoken = {
+            let mut start = ctrl.start_state.lock();
+            match core::mem::replace(&mut *start, KthreadStartState::Started) {
+                KthreadStartState::UnwokenReserved(permit) => {
+                    *start = KthreadStartState::Retired;
+                    Some(Some(permit))
+                }
+                KthreadStartState::UnwokenUnreserved => {
+                    *start = KthreadStartState::Retired;
+                    Some(None)
+                }
+                KthreadStartState::Retired => {
+                    *start = KthreadStartState::Retired;
+                    return;
+                }
+                KthreadStartState::Started => {
+                    *start = KthreadStartState::Started;
+                    None
+                }
+            }
+        };
+        if let Some(maybe_permit) = unwoken {
+            ctrl.retire_unwoken(maybe_permit);
             return;
         }
         // Started kthread detached without `kthread_stop`: publish `detached`
@@ -737,7 +772,7 @@ pub fn kthread_create_with_options(
         detached_enqueued: AtomicBool::new(false),
         reaped: AtomicBool::new(false),
         exit_code: AtomicI32::new(0),
-        pending_permit: Mutex::new(Some(permit)),
+        start_state: Mutex::new(KthreadStartState::UnwokenReserved(permit)),
         _heap_charge: heap_charge,
     });
 
@@ -745,10 +780,14 @@ pub fn kthread_create_with_options(
     // strictly dropped BEFORE `retire_unwoken()` re-acquires the registry lock.
     let insert_res = KTHREAD_REGISTRY.lock().insert(Arc::clone(&ctrl));
     if let Err(err) = insert_res {
-        let permit = ctrl.pending_permit.lock().take();
-        if let Some(p) = permit {
-            ctrl.retire_unwoken(p);
-        }
+        let permit = {
+            let mut start = ctrl.start_state.lock();
+            match core::mem::replace(&mut *start, KthreadStartState::Retired) {
+                KthreadStartState::UnwokenReserved(p) => Some(p),
+                _ => None,
+            }
+        };
+        ctrl.retire_unwoken(permit);
         return Err(err);
     }
 
@@ -758,28 +797,102 @@ pub fn kthread_create_with_options(
 }
 
 /// Wake a newly created or parked kernel thread so it enters the scheduler runqueue.
+///
+/// Returns `false` without panicking if the kthread has already exited or if a
+/// cpuset change excluded its explicit CPU pin at wake time (leaving the kthread
+/// cleanly in `Created` so a later wake can retry or `kthread_stop`/handle drop
+/// can retire it).
 pub fn kthread_wake(handle: &KthreadHandle) -> bool {
     let ctrl = handle.ctrl();
     if ctrl.exited.load(Ordering::Acquire) {
         return false;
     }
 
-    let permit = ctrl.pending_permit.lock().take();
-    if let Some(p) = permit {
-        let _ = ctrl.state.compare_exchange(
-            KthreadState::Created as u8,
-            KthreadState::Running as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        p.commit();
-        if let Some(cpu_id) = ctrl.pinned_cpu {
-            crate::wait_kick::kick_target_cpu(cpu_id);
-        } else {
-            crate::signal::trigger_kick_all();
+    let mut start = ctrl.start_state.lock();
+    match core::mem::replace(&mut *start, KthreadStartState::UnwokenUnreserved) {
+        KthreadStartState::UnwokenReserved(permit) => match permit.try_commit(ctrl.pinned_cpu) {
+            Ok(actual_cpu) => {
+                *start = KthreadStartState::Started;
+                let _ = ctrl.state.compare_exchange(
+                    KthreadState::Created as u8,
+                    KthreadState::Running as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                drop(start);
+                crate::wait_kick::kick_target_cpu(actual_cpu);
+                notify_wait_key(ctrl.wait_key());
+                return true;
+            }
+            Err(_) => {
+                *start = KthreadStartState::UnwokenUnreserved;
+                return false;
+            }
+        },
+        KthreadStartState::UnwokenUnreserved => {
+            let Some(proc_arc) = get_process(ctrl.pid) else {
+                *start = KthreadStartState::Retired;
+                return false;
+            };
+            let ready_for_reserve = {
+                let mut proc = proc_arc.lock();
+                if proc.generation == ctrl.generation && proc.state == ProcessState::Provisioning {
+                    proc.state = ProcessState::Ready;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !ready_for_reserve {
+                *start = KthreadStartState::Retired;
+                return false;
+            }
+            let permit = match prepare_scheduler_add_process(Arc::clone(&proc_arc)) {
+                Ok(p) => p,
+                Err(_) => {
+                    let mut proc = proc_arc.lock();
+                    if proc.generation == ctrl.generation && proc.state == ProcessState::Ready {
+                        proc.state = ProcessState::Provisioning;
+                    }
+                    *start = KthreadStartState::UnwokenUnreserved;
+                    return false;
+                }
+            };
+            if let Some(want_cpu) = ctrl.pinned_cpu {
+                if permit.reserved_cpu() != Some(want_cpu) {
+                    drop(permit);
+                    *start = KthreadStartState::UnwokenUnreserved;
+                    return false;
+                }
+            }
+            match permit.try_commit(ctrl.pinned_cpu) {
+                Ok(actual_cpu) => {
+                    *start = KthreadStartState::Started;
+                    let _ = ctrl.state.compare_exchange(
+                        KthreadState::Created as u8,
+                        KthreadState::Running as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    drop(start);
+                    crate::wait_kick::kick_target_cpu(actual_cpu);
+                    notify_wait_key(ctrl.wait_key());
+                    return true;
+                }
+                Err(_) => {
+                    *start = KthreadStartState::UnwokenUnreserved;
+                    return false;
+                }
+            }
         }
-        notify_wait_key(ctrl.wait_key());
-        return true;
+        KthreadStartState::Retired => {
+            *start = KthreadStartState::Retired;
+            return false;
+        }
+        KthreadStartState::Started => {
+            *start = KthreadStartState::Started;
+            drop(start);
+        }
     }
 
     notify_wait_key(ctrl.wait_key());
@@ -796,7 +909,10 @@ pub fn kthread_run(
     arg: usize,
 ) -> Result<KthreadHandle, KthreadError> {
     let handle = kthread_create(name, entry, arg)?;
-    let _ = kthread_wake(&handle);
+    if !kthread_wake(&handle) {
+        drop(handle);
+        return Err(KthreadError::InvalidCpu);
+    }
     Ok(handle)
 }
 
@@ -808,7 +924,10 @@ pub fn kthread_run_on_cpu(
     arg: usize,
 ) -> Result<KthreadHandle, KthreadError> {
     let handle = kthread_create_on_cpu(name, cpu_id, entry, arg)?;
-    let _ = kthread_wake(&handle);
+    if !kthread_wake(&handle) {
+        drop(handle);
+        return Err(KthreadError::InvalidCpu);
+    }
     Ok(handle)
 }
 
@@ -822,7 +941,10 @@ pub fn kthread_run_with_options(
 ) -> Result<KthreadHandle, KthreadError> {
     let nice = effective_kthread_nice(priority);
     let handle = kthread_create_with_options(name, priority, nice, pinned_cpu, entry, arg)?;
-    let _ = kthread_wake(&handle);
+    if !kthread_wake(&handle) {
+        drop(handle);
+        return Err(KthreadError::InvalidCpu);
+    }
     Ok(handle)
 }
 
@@ -929,9 +1051,29 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
     ctrl.should_stop.store(true, Ordering::Release);
     ctrl.park_requested.store(false, Ordering::Release);
 
-    let pending = ctrl.pending_permit.lock().take();
-    if let Some(permit) = pending {
-        ctrl.retire_unwoken(permit);
+    let unwoken = {
+        let mut start = ctrl.start_state.lock();
+        match core::mem::replace(&mut *start, KthreadStartState::Started) {
+            KthreadStartState::UnwokenReserved(permit) => {
+                *start = KthreadStartState::Retired;
+                Some(Some(permit))
+            }
+            KthreadStartState::UnwokenUnreserved => {
+                *start = KthreadStartState::Retired;
+                Some(None)
+            }
+            KthreadStartState::Retired => {
+                *start = KthreadStartState::Retired;
+                return Ok(0);
+            }
+            KthreadStartState::Started => {
+                *start = KthreadStartState::Started;
+                None
+            }
+        }
+    };
+    if let Some(maybe_permit) = unwoken {
+        ctrl.retire_unwoken(maybe_permit);
         return Ok(0);
     }
 
@@ -1080,7 +1222,7 @@ mod tests {
             detached_enqueued: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
-            pending_permit: Mutex::new(None),
+            start_state: Mutex::new(KthreadStartState::Started),
             _heap_charge: charge,
         })
     }

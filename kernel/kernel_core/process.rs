@@ -436,6 +436,8 @@ pub enum SchedulerAddError {
 pub type SchedulerReserveCallback = fn(ProcessArc) -> Result<SchedulerAddToken, SchedulerAddError>;
 pub type SchedulerCommitCallback = fn(SchedulerAddToken);
 pub type SchedulerCancelCallback = fn(SchedulerAddToken);
+pub type SchedulerTryCommitCallback =
+    fn(SchedulerAddToken, Option<usize>) -> Result<usize, SchedulerAddError>;
 
 #[derive(Clone, Copy)]
 struct SchedulerAdmissionCallbacks {
@@ -471,6 +473,37 @@ impl SchedulerAddPermit {
             .expect("scheduler admission permit consumed twice");
         (self.commit)(token);
         self.armed = false;
+    }
+
+    /// Fallible commit for long-lived reservations (such as `kthread_create` ->
+    /// `kthread_wake`) where `cpuset_set_cpus` may narrow the allowed CPU mask
+    /// before wake time.
+    ///
+    /// - When `strict_pin == Some(cpu)`: rejects with `NoEligibleCpu` (and
+    ///   cancels the stale reservation) if `cpu` is no longer allowed, preserving
+    ///   the explicit CPU pin without panicking.
+    /// - When `strict_pin == None`: relocates the reservation to a currently
+    ///   eligible CPU if the original reserved CPU was excluded.
+    #[inline]
+    pub fn try_commit(mut self, strict_pin: Option<usize>) -> Result<usize, SchedulerAddError> {
+        let token = self
+            .token
+            .take()
+            .expect("scheduler admission permit consumed twice");
+        self.armed = false;
+        if let Some(try_commit) = SCHEDULER_TRY_COMMIT.get() {
+            try_commit(token, strict_pin)
+        } else {
+            let cpu = token.cpu_id;
+            if let Some(want) = strict_pin {
+                if cpu != want {
+                    (self.cancel)(token);
+                    return Err(SchedulerAddError::NoEligibleCpu);
+                }
+            }
+            (self.commit)(token);
+            Ok(cpu)
+        }
     }
 }
 
@@ -10533,6 +10566,8 @@ static ROBUST_FUTEX_CLEANUP: spin::Once<RobustFutexCleanupCallback> = spin::Once
 /// Scheduler admission is registered as one atomic callback set so
 /// a permit can never be born without matching commit/cancel operations.
 static SCHEDULER_ADMISSION: spin::Once<SchedulerAdmissionCallbacks> = spin::Once::new();
+/// Optional fallible commit callback for long-lived reservations (`kthread_wake`).
+static SCHEDULER_TRY_COMMIT: spin::Once<SchedulerTryCommitCallback> = spin::Once::new();
 /// Futex 唤醒回调（用于 clear_child_tid）
 static FUTEX_WAKE: spin::Once<FutexWakeCallback> = spin::Once::new();
 /// futex parity (review F7): exec's futex key-space drop.
@@ -20528,6 +20563,11 @@ pub fn register_scheduler_admission(
         commit,
         cancel,
     });
+}
+
+/// Register the scheduler's fallible commit callback for long-lived reservations.
+pub fn register_scheduler_try_commit(callback: SchedulerTryCommitCallback) {
+    let _ = SCHEDULER_TRY_COMMIT.call_once(|| callback);
 }
 
 /// 注册 futex 唤醒回调，用于线程退出时唤醒等待者

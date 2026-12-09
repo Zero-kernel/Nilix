@@ -7,22 +7,26 @@
 //!   task context on first submission through ANY global handle with fail-closed
 //!   startup propagation so callbacks never execute under `SoftProgressGuard`).
 //! - Immediate work (`queue_work`) and timer-driven delayed work
-//!   (`queue_delayed_work`), with a lock-free timer hook ([`workqueue_timer_tick`])
-//!   arming soft-progress promotion ([`poll_all_delayed_work`]), O(N) single-pass
-//!   timer compaction, and `fetch_min` deadline merging.
-//! - Zero-allocation dispatch bookkeeping: running slots live in a fixed inline
-//!   array (`[Option<RunningWork>; WQ_MAX_WORKERS + 1]`) so `WQ_MEM_RECLAIM`
-//!   callbacks can always be dispatched even under heap exhaustion.
+//!   (`queue_delayed_work`), stored in an O(log N) binary min-heap
+//!   (`DelayedMinHeap`) with a lock-free timer hook ([`workqueue_timer_tick`])
+//!   arming soft-progress promotion ([`poll_all_delayed_work`]) and `fetch_min`
+//!   deadline merging.
+//! - Zero-allocation dispatch bookkeeping: running slots and active flush
+//!   barriers live in fixed inline arrays so `WQ_MEM_RECLAIM` callbacks and
+//!   active `flush()` barriers never allocate at dispatch time.
 //! - Synchronous cancellation (`cancel_work_sync`) and sequence+deadline-bounded
-//!   flush barriers (`flush`) that preserve un-expired future timers even if
-//!   promoted concurrently, never execute post-barrier successors, and dispatch
-//!   due pre-barrier timers directly into running slots if `pending` is full.
+//!   flush barriers (`flush`) carried directly into worker dispatch so barrier-
+//!   eligible work takes precedence across both `pending` and `delayed` without
+//!   deadlocking behind future timers or post-barrier callbacks.
+//! - Workqueue-owned [`net::WaitQueue`] for worker, `flush`, `cancel_work_sync`,
+//!   and `drain_and_destroy` waits, keeping idle workers asleep even if the
+//!   shared userspace `poll`/`select` wait pool is full.
 //!
 //! # Lock Ordering
 //!
 //! - `Workqueue::inner` is a **strict leaf spinlock**: it is NEVER held while
-//!   executing a work callback, calling `notify_wait_key`, waking/spawning/stopping
-//!   kthreads, or waiting in `flush()` / `cancel_work_sync()`.
+//!   executing a work callback, waking `wait_q`/`notify_wait_key`,
+//!   waking/spawning/stopping kthreads, or waiting in `flush()` / `cancel_work_sync()`.
 //! - `DELAYED_WQ_REGISTRY` and `WORKER_PASS_TABLE` are **strict leaf spinlocks**.
 
 use alloc::sync::{Arc, Weak};
@@ -32,17 +36,20 @@ use spin::{Mutex, Once};
 
 use crate::kthread::{
     drain_detached_kthread_zombies, has_pending_detached_zombies, kthread_run_with_options,
-    kthread_should_stop, kthread_stop, wait_uninterruptible_step, KthreadError, KthreadHandle,
-    KTHREAD_DEFAULT_PRIORITY, KTHREAD_HIGHPRI_PRIORITY,
+    kthread_should_stop, kthread_stop, KthreadError, KthreadHandle, KTHREAD_DEFAULT_PRIORITY,
+    KTHREAD_HIGHPRI_PRIORITY,
 };
 use crate::time;
-use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
+use crate::wait_key::{notify_wait_key, WaitKey};
 
 /// Maximum number of worker kthreads per workqueue.
 pub const WQ_MAX_WORKERS: usize = 16;
 
 /// Fixed inline capacity for simultaneously active work items (zero heap alloc at dispatch).
 const MAX_RUNNING_SLOTS: usize = WQ_MAX_WORKERS + 1;
+
+/// Fixed inline capacity for active `flush()` barriers propagated to workers.
+const MAX_ACTIVE_FLUSH_BARRIERS: usize = 32;
 
 /// Default maximum pending immediate work items per workqueue.
 pub const WQ_DEFAULT_MAX_PENDING: usize = 1024;
@@ -201,13 +208,139 @@ struct RunningWork {
     eligible_at_ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FlushBarrier {
+    seq: u64,
+    cutoff_ms: u64,
+}
+
+/// Heap-admitted binary min-heap of [`DelayedWork`] ordered by `(deadline_ms, seq)`.
+///
+/// Gives O(1) earliest-deadline peek and O(log N) insertion, timer pop, and
+/// arbitrary-index removal without linear suffix shifts.
+struct DelayedMinHeap {
+    items: AdmittedVec<DelayedWork>,
+}
+
+impl DelayedMinHeap {
+    fn new() -> Self {
+        Self {
+            items: AdmittedVec::new(HeapClass::Scheduler),
+        }
+    }
+
+    #[inline]
+    fn key(item: &DelayedWork) -> (u64, u64) {
+        (item.deadline_ms, item.seq)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<&DelayedWork> {
+        self.items.get(0)
+    }
+
+    #[inline]
+    fn iter(&self) -> core::slice::Iter<'_, DelayedWork> {
+        self.items.iter()
+    }
+
+    fn try_push(&mut self, item: DelayedWork) -> Result<(), WorkqueueError> {
+        self.items
+            .try_push(item)
+            .map_err(|_| WorkqueueError::OutOfMemory)?;
+        let idx = self.items.len() - 1;
+        self.sift_up(idx);
+        Ok(())
+    }
+
+    fn pop_min(&mut self) -> Option<DelayedWork> {
+        self.remove_at(0)
+    }
+
+    fn remove_at(&mut self, idx: usize) -> Option<DelayedWork> {
+        let len = self.items.len();
+        if idx >= len {
+            return None;
+        }
+        let last = len - 1;
+        if idx != last {
+            self.items.as_mut_slice().swap(idx, last);
+        }
+        let removed = self.items.pop();
+        if idx < self.items.len() && !self.sift_up(idx) {
+            self.sift_down(idx);
+        }
+        removed
+    }
+
+    fn sift_up(&mut self, mut idx: usize) -> bool {
+        let slice = self.items.as_mut_slice();
+        let mut moved = false;
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if Self::key(&slice[idx]) < Self::key(&slice[parent]) {
+                slice.swap(idx, parent);
+                idx = parent;
+                moved = true;
+            } else {
+                break;
+            }
+        }
+        moved
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let slice = self.items.as_mut_slice();
+        let len = slice.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut smallest = idx;
+            if Self::key(&slice[left]) < Self::key(&slice[smallest]) {
+                smallest = left;
+            }
+            if right < len && Self::key(&slice[right]) < Self::key(&slice[smallest]) {
+                smallest = right;
+            }
+            if smallest != idx {
+                slice.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 struct WorkqueueInner {
     pending: AdmittedDeque<PendingWork>,
-    delayed: AdmittedVec<DelayedWork>,
+    delayed: DelayedMinHeap,
     /// Fixed inline running table so dispatch NEVER allocates heap memory
     /// (essential for `WQ_MEM_RECLAIM` forward progress under OOM).
     running: [Option<RunningWork>; MAX_RUNNING_SLOTS],
     running_count: usize,
+    /// Active `flush()` barriers propagated to worker dispatch so barrier-eligible
+    /// work takes precedence across both `pending` and `delayed`.
+    active_barriers: [Option<FlushBarrier>; MAX_ACTIVE_FLUSH_BARRIERS],
+    active_barrier_count: usize,
     workers: AdmittedVec<KthreadHandle>,
     next_seq: u64,
     completed: u64,
@@ -219,9 +352,11 @@ impl WorkqueueInner {
     fn new() -> Self {
         Self {
             pending: AdmittedDeque::new(HeapClass::Scheduler),
-            delayed: AdmittedVec::new(HeapClass::Scheduler),
+            delayed: DelayedMinHeap::new(),
             running: [None; MAX_RUNNING_SLOTS],
             running_count: 0,
+            active_barriers: [None; MAX_ACTIVE_FLUSH_BARRIERS],
+            active_barrier_count: 0,
             workers: AdmittedVec::new(HeapClass::Scheduler),
             next_seq: 0,
             completed: 0,
@@ -243,8 +378,158 @@ impl WorkqueueInner {
     }
 
     #[inline]
-    fn has_dispatchable_work(&self, flags: WorkqueueFlags) -> bool {
-        !self.pending.is_empty() && self.can_dispatch_now(flags)
+    fn max_active_barrier_cutoff(&self) -> u64 {
+        if self.active_barrier_count == 0 {
+            return 0;
+        }
+        let mut max_cutoff = 0u64;
+        for b in self.active_barriers.iter().flatten() {
+            if b.cutoff_ms > max_cutoff {
+                max_cutoff = b.cutoff_ms;
+            }
+        }
+        max_cutoff
+    }
+
+    #[inline]
+    fn has_dispatchable_work(&self, flags: WorkqueueFlags, now_ms: u64) -> bool {
+        if !self.can_dispatch_now(flags) {
+            return false;
+        }
+        if !self.pending.is_empty() {
+            return true;
+        }
+        let effective_now = now_ms.max(self.max_active_barrier_cutoff());
+        self.delayed
+            .peek()
+            .is_some_and(|d| d.deadline_ms <= effective_now)
+    }
+
+    fn register_barrier(&mut self, barrier: FlushBarrier) -> Option<usize> {
+        for (idx, slot) in self.active_barriers.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(barrier);
+                self.active_barrier_count += 1;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn unregister_barrier(&mut self, slot: usize) {
+        if let Some(entry) = self.active_barriers.get_mut(slot) {
+            if entry.take().is_some() {
+                self.active_barrier_count = self.active_barrier_count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Pop one item belonging to `(max_seq, cutoff_ms)` from `pending` or `delayed`.
+    ///
+    /// Checks `pending.front()` (O(1)) and `delayed.peek()` (O(1) + O(log N) pop)
+    /// first so draining large backlogs of due timers is O(N log N) without linear
+    /// suffix shifts, falling back to targeted scan only when post-barrier items
+    /// sit at the head.
+    fn pop_for_barrier(&mut self, max_seq: u64, cutoff_ms: u64) -> Option<PendingWork> {
+        if self
+            .pending
+            .front()
+            .is_some_and(|w| w.seq <= max_seq && w.eligible_at_ms <= cutoff_ms)
+        {
+            return self.pending.pop_front_retaining_capacity();
+        }
+        if self
+            .delayed
+            .peek()
+            .is_some_and(|d| d.deadline_ms <= cutoff_ms && d.seq <= max_seq)
+        {
+            return self.delayed.pop_min().map(|d| PendingWork {
+                id: d.id,
+                seq: d.seq,
+                eligible_at_ms: d.deadline_ms,
+                func: d.func,
+                arg: d.arg,
+            });
+        }
+        if let Some(pos) = self
+            .pending
+            .iter()
+            .position(|w| w.seq <= max_seq && w.eligible_at_ms <= cutoff_ms)
+        {
+            return self.pending.remove_retaining_capacity(pos);
+        }
+        if self
+            .delayed
+            .peek()
+            .is_some_and(|d| d.deadline_ms <= cutoff_ms)
+        {
+            if let Some(dpos) = self
+                .delayed
+                .iter()
+                .position(|d| d.seq <= max_seq && d.deadline_ms <= cutoff_ms)
+            {
+                return self.delayed.remove_at(dpos).map(|d| PendingWork {
+                    id: d.id,
+                    seq: d.seq,
+                    eligible_at_ms: d.deadline_ms,
+                    func: d.func,
+                    arg: d.arg,
+                });
+            }
+        }
+        None
+    }
+
+    /// Pop the next ready item for a worker (or unbounded inline dispatch) at `now_ms`.
+    ///
+    /// Active flush barriers take strict precedence across both `pending` and
+    /// `delayed` in ascending `(seq, cutoff_ms)` order so neither a future-cutoff
+    /// timer nor a post-barrier immediate item can ever block a single-worker
+    /// `flush()`.
+    fn pop_next_for_worker(&mut self, now_ms: u64) -> Option<PendingWork> {
+        if self.active_barrier_count > 0 {
+            let mut barriers = [FlushBarrier {
+                seq: u64::MAX,
+                cutoff_ms: u64::MAX,
+            }; MAX_ACTIVE_FLUSH_BARRIERS];
+            let mut count = 0usize;
+            for b in self.active_barriers.iter().flatten() {
+                barriers[count] = *b;
+                count += 1;
+            }
+            // Insertion sort on tiny inline array (<= 32) by `(seq, cutoff_ms)`.
+            for i in 1..count {
+                let key = barriers[i];
+                let mut j = i;
+                while j > 0
+                    && (key.seq, key.cutoff_ms) < (barriers[j - 1].seq, barriers[j - 1].cutoff_ms)
+                {
+                    barriers[j] = barriers[j - 1];
+                    j -= 1;
+                }
+                barriers[j] = key;
+            }
+            for b in barriers.iter().take(count) {
+                if let Some(work) = self.pop_for_barrier(b.seq, b.cutoff_ms) {
+                    return Some(work);
+                }
+            }
+        }
+
+        if let Some(top) = self.delayed.peek() {
+            if top.deadline_ms <= now_ms
+                && self.pending.front().is_none_or(|front| top.seq < front.seq)
+            {
+                return self.delayed.pop_min().map(|d| PendingWork {
+                    id: d.id,
+                    seq: d.seq,
+                    eligible_at_ms: d.deadline_ms,
+                    func: d.func,
+                    arg: d.arg,
+                });
+            }
+        }
+        self.pending.pop_front_retaining_capacity()
     }
 
     fn insert_running(&mut self, item: RunningWork) -> bool {
@@ -293,8 +578,22 @@ impl WorkqueueInner {
         self.running.iter().flatten().any(|w| w.id == id)
     }
 
+    #[inline]
     fn earliest_delayed_deadline(&self) -> Option<u64> {
-        self.delayed.iter().map(|d| d.deadline_ms).min()
+        self.delayed.peek().map(|d| d.deadline_ms)
+    }
+}
+
+/// Perform one uninterruptible wait step on a workqueue-owned [`net::WaitQueue`].
+///
+/// Independent of the 64-slot shared `PollWaitGuard` pool so idle workqueue
+/// workers still sleep cleanly in `ProcessState::Blocked` even when 64+
+/// userspace `poll`/`select` waiters occupy every shared slot.
+#[inline]
+fn wait_queue_uninterruptible_step(wait_q: &net::WaitQueue, epoch: u64, timeout_ns: u64) {
+    match wait_q.wait_since(epoch, Some(timeout_ns)) {
+        net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
+        _ => crate::force_reschedule(),
     }
 }
 
@@ -306,6 +605,9 @@ pub struct Workqueue {
     /// so any submission through those handles automatically guarantees live workers.
     auto_start_workers: bool,
     inner: Mutex<WorkqueueInner>,
+    /// Dedicated wait queue owned by this workqueue for worker sleep, `flush`,
+    /// `cancel_work_sync`, and `drain_and_destroy` waits.
+    wait_q: net::WaitQueue,
     workers_started: AtomicBool,
     starting_workers: AtomicBool,
     /// Serializes concurrent `drain_and_destroy()` callers through final worker join.
@@ -416,11 +718,9 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
         return -1;
     };
 
-    let key = wq.wait_key();
-    let mut guard = PollWaitGuard::try_acquire(&[key]);
-
     while !kthread_should_stop() {
-        let _ = wq.poll_delayed_work(time::current_timestamp_ms());
+        let now_ms = time::current_timestamp_ms();
+        let _ = wq.poll_delayed_work(now_ms);
 
         let executed = wq.run_pending_inline(8);
         if executed > 0 {
@@ -432,22 +732,19 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
             break;
         }
 
-        if guard.is_none() {
-            guard = PollWaitGuard::try_acquire(&[key]);
+        let epoch = wq.wait_q.wake_epoch();
+        let now_ms = time::current_timestamp_ms();
+        // Use the exact same dispatchability predicate as dequeue so an ORDERED
+        // worker sleeps cleanly while an inline caller holds the slot, and never
+        // spins even if the shared `poll`/`select` wait pool is full.
+        if kthread_should_stop()
+            || wq.is_draining_and_empty()
+            || wq.has_dispatchable_work_at(now_ms)
+        {
+            continue;
         }
-
-        if let Some(ref g) = guard {
-            g.prepare_scan();
-            // Use the exact same dispatchability predicate as dequeue so an
-            // ORDERED worker yields/sleeps while an inline caller holds the slot.
-            if kthread_should_stop() || wq.has_dispatchable_work() {
-                continue;
-            }
-            let wait_ns = wq.next_delayed_wait_ns(time::current_timestamp_ms());
-            wait_uninterruptible_step(&guard, wait_ns);
-        } else {
-            crate::force_reschedule();
-        }
+        let wait_ns = wq.next_delayed_wait_ns(now_ms);
+        wait_queue_uninterruptible_step(&wq.wait_q, epoch, wait_ns);
     }
 
     0
@@ -479,6 +776,7 @@ impl Workqueue {
             config,
             auto_start_workers,
             inner: Mutex::new(inner),
+            wait_q: net::WaitQueue::new(HeapClass::Scheduler),
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             destroying: AtomicBool::new(false),
@@ -605,7 +903,7 @@ impl Workqueue {
         }
 
         self.workers_started.store(true, Ordering::Release);
-        notify_wait_key(self.wait_key());
+        self.notify_waiters();
         Ok(spawned)
     }
 
@@ -630,13 +928,21 @@ impl Workqueue {
     }
 
     #[inline]
+    fn notify_waiters(&self) {
+        self.wait_q.wake_all();
+        notify_wait_key(self.wait_key());
+    }
+
+    #[inline]
     pub fn workers_started(&self) -> bool {
         self.workers_started.load(Ordering::Acquire)
     }
 
     #[inline]
-    fn has_dispatchable_work(&self) -> bool {
-        self.inner.lock().has_dispatchable_work(self.config.flags)
+    fn has_dispatchable_work_at(&self, now_ms: u64) -> bool {
+        self.inner
+            .lock()
+            .has_dispatchable_work(self.config.flags, now_ms)
     }
 
     #[inline]
@@ -697,7 +1003,7 @@ impl Workqueue {
                 })
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
-        notify_wait_key(self.wait_key());
+        self.notify_waiters();
         Ok(id)
     }
 
@@ -725,22 +1031,19 @@ impl Workqueue {
             }
             inner.next_seq = inner.next_seq.saturating_add(1);
             let seq = inner.next_seq;
-            inner
-                .delayed
-                .try_push(DelayedWork {
-                    id,
-                    seq,
-                    deadline_ms,
-                    func,
-                    arg,
-                })
-                .map_err(|_| WorkqueueError::OutOfMemory)?;
+            inner.delayed.try_push(DelayedWork {
+                id,
+                seq,
+                deadline_ms,
+                func,
+                arg,
+            })?;
         }
         publish_earlier_deadline(deadline_ms);
         if deadline_ms <= now_ms {
             crate::scheduler_hook::request_soft_progress_from_irq();
         }
-        notify_wait_key(self.wait_key());
+        self.notify_waiters();
         Ok(id)
     }
 
@@ -755,60 +1058,34 @@ impl Workqueue {
     }
 
     /// Promote all delayed items with `deadline_ms <= now_ms` into the ready queue
-    /// using a single O(N) stable compaction pass (zero O(N^2) prefix shifting).
+    /// from the `(deadline_ms, seq)` min-heap in O(K log N) time.
     ///
     /// Returns `(promoted_count, earliest_remaining_deadline)`.
     pub fn poll_delayed_work_with_next(&self, now_ms: u64) -> (usize, Option<u64>) {
         let mut promoted = 0usize;
         let next_deadline = {
             let mut inner = self.inner.lock();
-            let total = inner.delayed.len();
-            let mut write_idx = 0usize;
-            let mut min_remaining: Option<u64> = None;
-            let mut backpressured = false;
-
-            for read_idx in 0..total {
-                let d = *inner.delayed.get(read_idx).unwrap();
-                let mut moved = false;
-                if !backpressured && d.deadline_ms <= now_ms {
-                    if inner.pending.len() >= self.config.max_pending {
-                        backpressured = true;
-                    } else if inner
-                        .pending
-                        .try_push_back(PendingWork {
-                            id: d.id,
-                            seq: d.seq,
-                            eligible_at_ms: d.deadline_ms,
-                            func: d.func,
-                            arg: d.arg,
-                        })
-                        .is_ok()
-                    {
-                        promoted += 1;
-                        moved = true;
-                    } else {
-                        backpressured = true;
-                    }
+            while let Some(top) = inner.delayed.peek() {
+                if top.deadline_ms > now_ms || inner.pending.len() >= self.config.max_pending {
+                    break;
                 }
-                if !moved {
-                    if write_idx != read_idx {
-                        inner.delayed.as_mut_slice()[write_idx] = d;
-                    }
-                    write_idx += 1;
-                    min_remaining = Some(match min_remaining {
-                        Some(cur) => cur.min(d.deadline_ms),
-                        None => d.deadline_ms,
-                    });
+                if inner.pending.try_reserve(1).is_err() {
+                    break;
                 }
+                let d = inner.delayed.pop_min().expect("peeked delayed work item");
+                let _ = inner.pending.push_back_reserved(PendingWork {
+                    id: d.id,
+                    seq: d.seq,
+                    eligible_at_ms: d.deadline_ms,
+                    func: d.func,
+                    arg: d.arg,
+                });
+                promoted += 1;
             }
-
-            while inner.delayed.len() > write_idx {
-                let _ = inner.delayed.pop();
-            }
-            min_remaining
+            inner.earliest_delayed_deadline()
         };
         if promoted > 0 {
-            notify_wait_key(self.wait_key());
+            self.notify_waiters();
         }
         (promoted, next_deadline)
     }
@@ -847,71 +1124,28 @@ impl Workqueue {
     ) -> usize {
         let mut executed = 0usize;
         for _ in 0..budget {
-            let item =
-                {
-                    let mut inner = self.inner.lock();
-                    if !inner.can_dispatch_now(self.config.flags) {
-                        None
+            let item = {
+                let mut inner = self.inner.lock();
+                if !inner.can_dispatch_now(self.config.flags) {
+                    None
+                } else {
+                    let popped = match barrier {
+                        None => inner.pop_next_for_worker(now_ms),
+                        Some((max_seq, cutoff_ms)) => inner.pop_for_barrier(max_seq, cutoff_ms),
+                    };
+                    if let Some(work) = popped {
+                        let ok = inner.insert_running(RunningWork {
+                            id: work.id,
+                            seq: work.seq,
+                            eligible_at_ms: work.eligible_at_ms,
+                        });
+                        debug_assert!(ok, "inline running table must have free slot");
+                        Some(work)
                     } else {
-                        let popped =
-                            match barrier {
-                                None => {
-                                    let front_seq = inner.pending.front().map(|w| w.seq);
-                                    let earlier_due_pos = inner
-                                        .delayed
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, d)| {
-                                            d.deadline_ms <= now_ms
-                                                && front_seq.is_none_or(|fseq| d.seq < fseq)
-                                        })
-                                        .min_by_key(|(_, d)| d.seq)
-                                        .map(|(idx, _)| idx);
-                                    if let Some(dpos) = earlier_due_pos {
-                                        inner.delayed.remove(dpos).map(|d| PendingWork {
-                                            id: d.id,
-                                            seq: d.seq,
-                                            eligible_at_ms: d.deadline_ms,
-                                            func: d.func,
-                                            arg: d.arg,
-                                        })
-                                    } else {
-                                        inner.pending.pop_front_retaining_capacity()
-                                    }
-                                }
-                                Some((max_seq, cutoff_ms)) => {
-                                    if let Some(pos) = inner.pending.iter().position(|w| {
-                                        w.seq <= max_seq && w.eligible_at_ms <= cutoff_ms
-                                    }) {
-                                        inner.pending.remove_retaining_capacity(pos)
-                                    } else if let Some(dpos) = inner.delayed.iter().position(|d| {
-                                        d.seq <= max_seq && d.deadline_ms <= cutoff_ms
-                                    }) {
-                                        inner.delayed.remove(dpos).map(|d| PendingWork {
-                                            id: d.id,
-                                            seq: d.seq,
-                                            eligible_at_ms: d.deadline_ms,
-                                            func: d.func,
-                                            arg: d.arg,
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                }
-                            };
-                        if let Some(work) = popped {
-                            let ok = inner.insert_running(RunningWork {
-                                id: work.id,
-                                seq: work.seq,
-                                eligible_at_ms: work.eligible_at_ms,
-                            });
-                            debug_assert!(ok, "inline running table must have free slot");
-                            Some(work)
-                        } else {
-                            None
-                        }
+                        None
                     }
-                };
+                }
+            };
 
             let Some(work) = item else {
                 break;
@@ -925,7 +1159,7 @@ impl Workqueue {
                 inner.remove_running(work.id);
                 inner.completed = inner.completed.saturating_add(1);
             }
-            notify_wait_key(self.wait_key());
+            self.notify_waiters();
             executed += 1;
         }
         executed
@@ -945,14 +1179,14 @@ impl Workqueue {
                 let _ = inner.pending.remove_retaining_capacity(pos);
                 inner.canceled = inner.canceled.saturating_add(1);
                 drop(inner);
-                notify_wait_key(self.wait_key());
+                self.notify_waiters();
                 return true;
             }
             if let Some(pos) = inner.delayed.iter().position(|w| w.id == id) {
-                let _ = inner.delayed.remove(pos);
+                let _ = inner.delayed.remove_at(pos);
                 inner.canceled = inner.canceled.saturating_add(1);
                 drop(inner);
-                notify_wait_key(self.wait_key());
+                self.notify_waiters();
                 return true;
             }
             if inner.is_running(id) {
@@ -961,16 +1195,12 @@ impl Workqueue {
         }
 
         if was_running {
-            let key = self.wait_key();
-            let guard = PollWaitGuard::try_acquire(&[key]);
             while self.inner.lock().is_running(id) {
-                if let Some(ref g) = guard {
-                    g.prepare_scan();
-                    if !self.inner.lock().is_running(id) {
-                        break;
-                    }
+                let epoch = self.wait_q.wake_epoch();
+                if !self.inner.lock().is_running(id) {
+                    break;
                 }
-                wait_uninterruptible_step(&guard, 5_000_000);
+                wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
             }
         }
 
@@ -979,16 +1209,54 @@ impl Workqueue {
 
     /// Wait until all immediate items queued before this call AND all pre-barrier
     /// delayed items already due at `cutoff_ms` have completed.
+    ///
+    /// Registers an active [`FlushBarrier`] visible to worker dispatch so
+    /// barrier-eligible work takes precedence across both `pending` and `delayed`
+    /// even on a single-worker queue with `max_pending = 1`.
     pub fn flush_at(&self, cutoff_ms: u64) {
-        let barrier_seq = self.inner.lock().next_seq;
-        if barrier_seq == 0 {
-            return;
+        let (barrier_seq, slot) = {
+            let mut inner = self.inner.lock();
+            let seq = inner.next_seq;
+            if seq == 0 {
+                return;
+            }
+            let slot = inner.register_barrier(FlushBarrier { seq, cutoff_ms });
+            (seq, slot)
+        };
+
+        struct FlushBarrierGuard<'a> {
+            wq: &'a Workqueue,
+            slot: Option<usize>,
         }
-        let key = self.wait_key();
-        let guard = PollWaitGuard::try_acquire(&[key]);
+        impl Drop for FlushBarrierGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(slot) = self.slot.take() {
+                    {
+                        let mut inner = self.wq.inner.lock();
+                        inner.unregister_barrier(slot);
+                    }
+                    self.wq.notify_waiters();
+                }
+            }
+        }
+        let mut barrier_guard = FlushBarrierGuard { wq: self, slot };
+        if barrier_guard.slot.is_some() {
+            self.notify_waiters();
+        }
+
         loop {
             if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
                 return;
+            }
+            if barrier_guard.slot.is_none() {
+                let maybe_slot = self.inner.lock().register_barrier(FlushBarrier {
+                    seq: barrier_seq,
+                    cutoff_ms,
+                });
+                if maybe_slot.is_some() {
+                    barrier_guard.slot = maybe_slot;
+                    self.notify_waiters();
+                }
             }
             if !self.workers_started.load(Ordering::Acquire) {
                 let promoted = self.poll_delayed_work(cutoff_ms);
@@ -1005,13 +1273,11 @@ impl Workqueue {
                     return;
                 }
             }
-            if let Some(ref g) = guard {
-                g.prepare_scan();
-                if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
-                    return;
-                }
+            let epoch = self.wait_q.wake_epoch();
+            if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
+                return;
             }
-            wait_uninterruptible_step(&guard, 5_000_000);
+            wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
         }
     }
 
@@ -1031,16 +1297,12 @@ impl Workqueue {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            let key = self.wait_key();
-            let guard = PollWaitGuard::try_acquire(&[key]);
             while !self.destroyed.load(Ordering::Acquire) {
-                if let Some(ref g) = guard {
-                    g.prepare_scan();
-                    if self.destroyed.load(Ordering::Acquire) {
-                        break;
-                    }
+                let epoch = self.wait_q.wake_epoch();
+                if self.destroyed.load(Ordering::Acquire) {
+                    break;
                 }
-                wait_uninterruptible_step(&guard, 5_000_000);
+                wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
             }
             return;
         }
@@ -1052,13 +1314,14 @@ impl Workqueue {
             inner.delayed.clear();
             inner.canceled = inner.canceled.saturating_add(delayed_canceled);
         }
-        notify_wait_key(self.wait_key());
+        self.notify_waiters();
 
         while self.starting_workers.load(Ordering::Acquire) {
             crate::force_reschedule();
         }
 
         self.flush();
+        self.notify_waiters();
 
         let mut workers = AdmittedVec::new(HeapClass::Scheduler);
         {
@@ -1080,7 +1343,7 @@ impl Workqueue {
         DELAYED_WQ_REGISTRY.lock().unregister_by_id(self.id);
         self.workers_started.store(false, Ordering::Release);
         self.destroyed.store(true, Ordering::Release);
-        notify_wait_key(self.wait_key());
+        self.notify_waiters();
     }
 
     /// Capture point-in-time queue statistics.
@@ -1647,6 +1910,7 @@ mod tests {
                 config: WorkqueueConfig::ordered("reg_test"),
                 auto_start_workers: false,
                 inner: Mutex::new(WorkqueueInner::new()),
+                wait_q: net::WaitQueue::new(HeapClass::Scheduler),
                 workers_started: AtomicBool::new(false),
                 starting_workers: AtomicBool::new(false),
                 destroying: AtomicBool::new(false),
@@ -1667,6 +1931,7 @@ mod tests {
             config: WorkqueueConfig::ordered("reg_overflow"),
             auto_start_workers: false,
             inner: Mutex::new(WorkqueueInner::new()),
+            wait_q: net::WaitQueue::new(HeapClass::Scheduler),
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             destroying: AtomicBool::new(false),
@@ -1680,5 +1945,141 @@ mod tests {
         drop(dropped);
         reg.unregister_by_id(dropped_id);
         assert_eq!(reg.register(&extra), Ok(()));
+    }
+
+    #[test]
+    fn workqueue_active_flush_barrier_prioritizes_eligible_work_over_later_due_timer_and_post_barrier(
+    ) {
+        // Scenario 1: single-worker max_pending = 1. Timer seq=1 (due at 50)
+        // queued first, immediate seq=2 queued second. Flush starts at cutoff=10
+        // (before timer is due). When worker dispatches at t=60, active barrier
+        // (seq=2, cutoff=10) must select immediate seq=2 ahead of timer seq=1.
+        let cfg = WorkqueueConfig {
+            name: "test_barrier_worker",
+            flags: WorkqueueFlags::UNBOUND,
+            max_workers: 1,
+            max_pending: 1,
+            max_delayed: 4,
+            pinned_cpu: None,
+        };
+        let wq = Workqueue::try_new(cfg).expect("create");
+        let log = TestOrderLog {
+            items: Mutex::new([0; 8]),
+            idx: AtomicUsize::new(0),
+        };
+        let log_ptr = &log as *const TestOrderLog as usize;
+
+        let _t1 = wq
+            .queue_delayed_work_at(record_val_11, log_ptr, 0, 50)
+            .expect("timer seq=1");
+        let _i2 = wq.queue_work(record_val_22, log_ptr).expect("imm seq=2");
+
+        let slot = wq
+            .inner
+            .lock()
+            .register_barrier(FlushBarrier {
+                seq: 2,
+                cutoff_ms: 10,
+            })
+            .expect("register barrier");
+
+        assert_eq!(wq.run_pending_inline_at(1, None, 60), 1);
+        assert_eq!(log.items.lock()[0], 22);
+        assert!(wq.inner.lock().barrier_satisfied(2, 10));
+
+        wq.inner.lock().unregister_barrier(slot);
+        assert_eq!(wq.run_pending_inline_at(1, None, 60), 1);
+        assert_eq!(log.items.lock()[1], 11);
+
+        // Scenario 2: already-due pre-barrier timer promoted behind a post-barrier
+        // callback in `pending` must still run first under the active flush barrier.
+        let cfg2 = WorkqueueConfig {
+            name: "test_barrier_promoted",
+            flags: WorkqueueFlags::UNBOUND,
+            max_workers: 1,
+            max_pending: 4,
+            max_delayed: 4,
+            pinned_cpu: None,
+        };
+        let wq2 = Workqueue::try_new(cfg2).expect("create2");
+        let log2 = TestOrderLog {
+            items: Mutex::new([0; 8]),
+            idx: AtomicUsize::new(0),
+        };
+        let log2_ptr = &log2 as *const TestOrderLog as usize;
+
+        let _pre_timer = wq2
+            .queue_delayed_work_at(record_val_11, log2_ptr, 0, 10)
+            .expect("pre timer seq=1");
+        let slot2 = wq2
+            .inner
+            .lock()
+            .register_barrier(FlushBarrier {
+                seq: 1,
+                cutoff_ms: 10,
+            })
+            .expect("register barrier2");
+        let _post_imm = wq2
+            .queue_work(record_val_22, log2_ptr)
+            .expect("post imm seq=2");
+        assert_eq!(wq2.poll_delayed_work(10), 1);
+
+        assert_eq!(wq2.run_pending_inline_at(1, None, 10), 1);
+        assert_eq!(log2.items.lock()[0], 11);
+        wq2.inner.lock().unregister_barrier(slot2);
+        assert_eq!(wq2.run_pending_inline_at(1, None, 10), 1);
+        assert_eq!(log2.items.lock()[1], 22);
+    }
+
+    #[test]
+    fn workqueue_min_heap_drains_many_due_timers_with_full_pending_slot() {
+        let cfg = WorkqueueConfig {
+            name: "test_heap_1024",
+            flags: WorkqueueFlags::UNBOUND,
+            max_workers: 1,
+            max_pending: 1,
+            max_delayed: 1024,
+            pinned_cpu: None,
+        };
+        let wq = Workqueue::try_new(cfg).expect("create");
+        let acc = TestAccum {
+            total: AtomicUsize::new(0),
+        };
+        let acc_ptr = &acc as *const TestAccum as usize;
+
+        // Enqueue 1,024 timers in reverse deadline order, then fill the sole
+        // pending slot with a newer immediate item.
+        for i in (1..=1024u64).rev() {
+            let _ = wq
+                .queue_delayed_work_at(add_10_to_ptr, acc_ptr, 0, i)
+                .expect("queue timer");
+        }
+        let _ = wq.queue_work(add_100_to_ptr, acc_ptr).expect("queue imm");
+
+        assert_eq!(wq.run_pending_inline_at(1024, None, 2000), 1024);
+        assert_eq!(acc.total.load(Ordering::SeqCst), 1024 * 10);
+        assert_eq!(wq.stats().delayed, 0);
+        assert_eq!(wq.stats().pending, 1);
+
+        assert_eq!(wq.run_pending_inline_at(1, None, 2000), 1);
+        assert_eq!(acc.total.load(Ordering::SeqCst), 1024 * 10 + 100);
+    }
+
+    #[test]
+    fn workqueue_owned_wait_queue_wakes_independently_of_poll_pool() {
+        let wq = Workqueue::try_new(WorkqueueConfig::ordered("test_wq_waitq")).expect("create");
+        let e0 = wq.wait_q.wake_epoch();
+        let _ = wq.queue_work(noop_work, 0).expect("queue");
+        let e1 = wq.wait_q.wake_epoch();
+        assert_ne!(
+            e0, e1,
+            "queue_work must wake workqueue-owned WaitQueue independently of PollWaitGuard"
+        );
+        assert_eq!(wq.run_pending_inline(1), 1);
+        let e2 = wq.wait_q.wake_epoch();
+        assert_ne!(
+            e1, e2,
+            "work completion must advance workqueue WaitQueue epoch"
+        );
     }
 }
