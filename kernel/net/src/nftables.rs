@@ -366,6 +366,19 @@ pub fn has_active_hooks() -> bool {
     NFT_ACTIVE_BASE_CHAINS.load(Ordering::Acquire) > 0
 }
 
+/// Returns `true` iff `ns_id` itself currently has at least one active `nf_tables` base chain.
+/// Fast-paths to `false` with a single atomic load when no namespace has active hooks.
+#[inline]
+pub fn has_active_hooks_for_ns(ns_id: u64) -> bool {
+    if !has_active_hooks() {
+        return false;
+    }
+    NFT_DATAPATH
+        .read()
+        .get(&ns_id)
+        .is_some_and(|snap| snap.active_base_chains > 0)
+}
+
 /// Monotonic snapshot generation bumped whenever any namespace's `nf_tables`
 /// datapath changes. Used by deferred/prepared reply paths to avoid double-firing
 /// hooks when the ruleset has not changed while still re-evaluating on mutation.
@@ -1432,12 +1445,21 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                         regs[roff..roff + 4].copy_from_slice(&pkt.mark.to_ne_bytes());
                     }
                     NFT_META_IIF => {
+                        if pkt.iif == 0 {
+                            return RuleVerdict::Break;
+                        }
                         regs[roff..roff + 4].copy_from_slice(&pkt.iif.to_ne_bytes());
                     }
                     NFT_META_OIF => {
+                        if pkt.oif == 0 {
+                            return RuleVerdict::Break;
+                        }
                         regs[roff..roff + 4].copy_from_slice(&pkt.oif.to_ne_bytes());
                     }
                     NFT_META_IIFNAME => {
+                        if pkt.iif == 0 || pkt.iifname.is_empty() {
+                            return RuleVerdict::Break;
+                        }
                         let dst = &mut regs[roff..roff + 16];
                         dst.fill(0);
                         let bytes = pkt.iifname.as_bytes();
@@ -1445,6 +1467,9 @@ fn eval_rule(rule: &CompiledRule, pkt: &NftPacket<'_>) -> RuleVerdict {
                         dst[..n].copy_from_slice(&bytes[..n]);
                     }
                     NFT_META_OIFNAME => {
+                        if pkt.oif == 0 || pkt.oifname.is_empty() {
+                            return RuleVerdict::Break;
+                        }
                         let dst = &mut regs[roff..roff + 16];
                         dst.fill(0);
                         let bytes = pkt.oifname.as_bytes();
@@ -2147,6 +2172,84 @@ mod tests {
         assert_eq!(
             sync_namespace(ns_id, &tables, &dag_chains, &dag_rules),
             Err(NftError::Loop)
+        );
+
+        // 4. Absent iif/oif in `meta` must break out of the rule (`NFT_BREAK`) rather
+        //    than comparing `0 != <idx>` or `"" != <name>` as true.
+        let mut r_iifname_neq = Vec::new();
+        r_iifname_neq.extend_from_slice(&expr_meta(NFT_REG_1, NFT_META_IIFNAME));
+        let mut lo_name = [0u8; 16];
+        lo_name[..2].copy_from_slice(b"lo");
+        r_iifname_neq.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_NEQ, &lo_name));
+        r_iifname_neq.extend_from_slice(&expr_verdict(NF_DROP as i32, None));
+
+        let mut r_oif_neq = Vec::new();
+        r_oif_neq.extend_from_slice(&expr_meta(NFT_REG_1, NFT_META_OIF));
+        r_oif_neq.extend_from_slice(&expr_cmp(NFT_REG_1, NFT_CMP_NEQ, &2u32.to_ne_bytes()));
+        r_oif_neq.extend_from_slice(&expr_verdict(NF_DROP as i32, None));
+
+        let meta_chains = [
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                name: "out",
+                hook: Some((NF_INET_LOCAL_OUT, 0)),
+                policy: NF_ACCEPT,
+                handle: 300,
+            },
+            NftChainSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                name: "in_oif",
+                hook: Some((NF_INET_LOCAL_IN, 0)),
+                policy: NF_ACCEPT,
+                handle: 301,
+            },
+        ];
+        let meta_rules = [
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                chain: "out",
+                handle: 310,
+                expressions: &r_iifname_neq,
+            },
+            NftRuleSpec {
+                family: NFPROTO_INET,
+                table: "t",
+                chain: "in_oif",
+                handle: 311,
+                expressions: &r_oif_neq,
+            },
+        ];
+        sync_namespace(ns_id, &tables, &meta_chains, &meta_rules).expect("sync meta break");
+        let pkt_out = NftPacket {
+            family: NFPROTO_IPV4,
+            l3_hdr: &l3_hdr,
+            l4: &l4_miss,
+            ll: &[],
+            l4_proto: 17,
+            iif: 0,
+            oif: 2,
+            iifname: "",
+            oifname: "eth0",
+            mark: 0,
+            ct_state_bits: 0,
+        };
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_OUT, &pkt_out),
+            NftVerdict::Accept
+        );
+        let pkt_in = NftPacket {
+            iif: 2,
+            oif: 0,
+            iifname: "eth0",
+            oifname: "",
+            ..pkt_out
+        };
+        assert_eq!(
+            evaluate_hook(ns_id, NF_INET_LOCAL_IN, &pkt_in),
+            NftVerdict::Accept
         );
 
         remove_ns(ns_id);

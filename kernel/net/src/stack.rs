@@ -67,9 +67,10 @@ use crate::ipv6::{
 };
 use crate::nftables::{
     ct_decision_to_nft_bits, current_generation as nft_current_generation,
-    evaluate_hook as nft_evaluate_hook, has_active_hooks as nft_has_active_hooks, NftPacket,
-    NftVerdict, NFPROTO_IPV4, NFPROTO_IPV6, NF_INET_FORWARD, NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT,
-    NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
+    evaluate_hook as nft_evaluate_hook, has_active_hooks as nft_has_active_hooks,
+    has_active_hooks_for_ns as nft_has_active_hooks_for_ns, NftPacket, NftVerdict, NFPROTO_IPV4,
+    NFPROTO_IPV6, NF_INET_FORWARD, NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
+    NF_INET_PRE_ROUTING,
 };
 use crate::route::{
     Ipv4RouteEntry, Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable,
@@ -7129,10 +7130,10 @@ pub(crate) fn loopback_tcp_direct_policy_check(
         ct_state: ct_decision,
         is_loopback: true,
     };
-    // When nf_tables base chains are active, route loopback TCP through the full
-    // `transmit_loopback` -> `process_ipv4_loopback_direct` path so real payload
-    // bytes, TCP flags, exact packet length, and single-pass hook counters apply.
-    if nft_has_active_hooks() {
+    // When nf_tables base chains are active in this namespace, route loopback TCP
+    // through the full `transmit_loopback` -> `process_ipv4_loopback_direct` path
+    // so real payload bytes, TCP flags, exact packet length, and single-pass hook counters apply.
+    if nft_has_active_hooks_for_ns(net_ns_id) {
         return false;
     }
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
@@ -7210,10 +7211,10 @@ pub(crate) fn loopback_udp_direct_policy_check(
         ct_state: ct_decision,
         is_loopback: true,
     };
-    // When nf_tables base chains are active, route loopback UDP through the full
-    // `transmit_loopback` -> `process_ipv4_loopback_direct` path so real payload
-    // bytes, exact packet length, and single-pass hook counters apply.
-    if nft_has_active_hooks() {
+    // When nf_tables base chains are active in this namespace, route loopback UDP
+    // through the full `transmit_loopback` -> `process_ipv4_loopback_direct` path
+    // so real payload bytes, exact packet length, and single-pass hook counters apply.
+    if nft_has_active_hooks_for_ns(net_ns_id) {
         return false;
     }
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
@@ -14139,10 +14140,15 @@ mod tests {
             crate::route::IFINDEX_ETH0,
             1000,
         );
-        assert!(matches!(
-            res,
-            ProcessResult::Reply(ref r) if r.is_firewall_reject
-        ));
+        // Reject either emits an ICMPv6 Reject reply (when ICMP_RATE_LIMITER has tokens)
+        // or drops with `rejected: true` (when a parallel test drained the shared limiter).
+        assert!(
+            matches!(res, ProcessResult::Reply(ref r) if r.is_firewall_reject)
+                || matches!(
+                    res,
+                    ProcessResult::Dropped(DropReason::Firewall { rejected: true, .. })
+                )
+        );
 
         // 2. IPv6 loopback egress to dport 7777 MUST be denied with FirewallDenied.
         let mut lo_udp = [0u8; 12];
