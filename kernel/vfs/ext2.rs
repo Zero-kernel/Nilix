@@ -4254,6 +4254,7 @@ mod hosted_journal_tests {
 
     #[test]
     fn sparse_gap_plan_is_budget_bounded_without_cap_allocation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let mut traversal =
             super::SparseGapTraversalScratch::try_new(4096).expect("RF180-35 traversal scratch");

@@ -1769,6 +1769,8 @@ mod tests {
 
     #[test]
     fn tracefs_probes_funcgraph_and_kdump_vmcore_elf64() {
+        // Both tracefs tests mutate the same global trace ring.
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         // 1. Dynamic kprobe/kretprobe + uprobe/uretprobe registration, dispatch, and formatting.
         trace::probes::clear_kprobes();
         trace::probes::clear_uprobes();
@@ -1851,6 +1853,8 @@ mod tests {
 
     #[test]
     fn tracefs_events_hierarchy_buffer_size_and_trace_pipe() {
+        // TraceFs inode and directory allocations use the shared VFS heap ledger.
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         fn allow_trace_reads() -> bool {
             true
         }
@@ -1868,6 +1872,7 @@ mod tests {
         let read_str = |inode: &Arc<dyn Inode>| -> alloc::string::String {
             let mut buf = [0u8; 1024];
             let n = inode.read_at(0, &mut buf).expect("read");
+            // lint-fallible: BOUNDED(test-only UTF-8 fixture, at most 1024 bytes)
             alloc::string::String::from(core::str::from_utf8(&buf[..n]).expect("utf8"))
         };
 
