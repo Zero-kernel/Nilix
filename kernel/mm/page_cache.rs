@@ -1513,6 +1513,7 @@ impl GlobalPageCache {
 
         // Non-persistent sweep state (used by blocking admission / kswapd).
         let mut local_inactive_rem: Option<usize> = None;
+        let mut local_active_rem: Option<usize> = None;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -1534,18 +1535,13 @@ impl GlobalPageCache {
                 let (cand, extra_scanned, hit_exhausted) = if persist_sweep {
                     self.select_persistent_candidate(&mut lru, remaining_budget)
                 } else {
-                    let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
-                    let res = if allow_active_demote && rem_inact == 0 && lru.active_count > 0 {
-                        lru.detach_active_reclaim_candidate(remaining_budget)
-                    } else {
-                        let r = lru.detach_reclaim_candidate(remaining_budget, allow_active_demote);
-                        if rem_inact > 0 {
-                            local_inactive_rem = Some(rem_inact.saturating_sub(1 + r.1));
-                        }
-                        r
-                    };
-                    let ex = res.0.is_none() && scanned.saturating_add(res.1) < max_scan;
-                    (res.0, res.1, ex)
+                    Self::select_local_candidate(
+                        &mut lru,
+                        remaining_budget,
+                        allow_active_demote,
+                        &mut local_inactive_rem,
+                        &mut local_active_rem,
+                    )
                 };
                 self.sync_lru_counts(&lru);
                 scanned = scanned.saturating_add(extra_scanned);
@@ -1560,19 +1556,15 @@ impl GlobalPageCache {
             } else {
                 let (cand, extra_scanned, hit_exhausted) = {
                     let mut lru = self.lru.lock();
-                    let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
-                    let res = if allow_active_demote && rem_inact == 0 && lru.active_count > 0 {
-                        lru.detach_active_reclaim_candidate(remaining_budget)
-                    } else {
-                        let r = lru.detach_reclaim_candidate(remaining_budget, allow_active_demote);
-                        if rem_inact > 0 {
-                            local_inactive_rem = Some(rem_inact.saturating_sub(1 + r.1));
-                        }
-                        r
-                    };
+                    let res = Self::select_local_candidate(
+                        &mut lru,
+                        remaining_budget,
+                        allow_active_demote,
+                        &mut local_inactive_rem,
+                        &mut local_active_rem,
+                    );
                     self.sync_lru_counts(&lru);
-                    let ex = res.0.is_none() && scanned.saturating_add(res.1) < max_scan;
-                    (res.0, res.1, ex)
+                    res
                 };
                 scanned = scanned.saturating_add(extra_scanned);
                 if hit_exhausted {
@@ -1621,8 +1613,9 @@ impl GlobalPageCache {
             lru.recycle_detached(detached_idx);
             lru.reset_sweep();
             self.sync_lru_counts(&lru);
-            // Reset local inactive sweep allowance after making reclaim progress.
+            // Reset local sweep allowances after making reclaim progress.
             local_inactive_rem = Some(lru.inactive_count);
+            local_active_rem = None;
             drop(lru);
             drop(cache_index);
 
@@ -1643,6 +1636,65 @@ impl GlobalPageCache {
             scanned,
             contended,
             exhausted,
+        }
+    }
+
+    /// Single-call candidate selector for non-persistent `shrink_matching` calls
+    /// (`kswapd`, direct reclaim, and blocking hard-cap admission). Stops
+    /// immediately with `exhausted = true` after one full pass over Inactive
+    /// (and Active when `allow_active_demote` is `true`) so a small pinned list
+    /// never loops repeatedly up to `max_scan`.
+    fn select_local_candidate(
+        lru: &mut LruList,
+        remaining_budget: usize,
+        allow_active_demote: bool,
+        local_inactive_rem: &mut Option<usize>,
+        local_active_rem: &mut Option<usize>,
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
+        let mut total_extra = 0usize;
+        loop {
+            let budget = remaining_budget.saturating_sub(total_extra);
+            if budget == 0 {
+                return (None, total_extra, false);
+            }
+            let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
+            if rem_inact > 0 {
+                let step_budget = budget.min(rem_inact);
+                let (cand, extra) = lru.detach_reclaim_candidate(step_budget, false);
+                total_extra = total_extra.saturating_add(extra);
+                let consumed = extra.saturating_add(usize::from(cand.is_some()));
+                let next_rem = rem_inact.saturating_sub(consumed);
+                *local_inactive_rem = Some(if lru.inactive_tail == u64::MAX {
+                    0
+                } else {
+                    next_rem
+                });
+                if cand.is_some() {
+                    return (cand, total_extra, false);
+                }
+                if *local_inactive_rem == Some(0) {
+                    continue;
+                }
+                return (None, total_extra, false);
+            }
+            if !allow_active_demote {
+                return (None, total_extra, true);
+            }
+            let rem_act = *local_active_rem.get_or_insert(lru.active_count);
+            if rem_act == 0 || lru.active_count == 0 {
+                return (None, total_extra, true);
+            }
+            let (cand, extra) = lru.detach_active_reclaim_candidate(budget);
+            total_extra = total_extra.saturating_add(extra);
+            if cand.is_some() {
+                *local_active_rem = Some(rem_act.saturating_sub(1));
+                return (cand, total_extra, false);
+            }
+            if lru.active_tail == u64::MAX {
+                *local_active_rem = Some(0);
+                return (None, total_extra, true);
+            }
+            return (None, total_extra, false);
         }
     }
 
@@ -1755,6 +1807,7 @@ impl GlobalPageCache {
         let Some(lru) = self.lru.try_lock() else {
             return 0;
         };
+        let mut max_age = 0u64;
         for start in [lru.inactive_tail, lru.active_tail] {
             let mut idx = start;
             let mut scanned = 0usize;
@@ -1763,7 +1816,7 @@ impl GlobalPageCache {
                     if entry.is_dirty() {
                         let since = entry.dirty_since_ms();
                         if since != 0 && now_ms >= since {
-                            return now_ms - since;
+                            max_age = max_age.max(now_ms - since);
                         }
                     }
                 }
@@ -1771,7 +1824,7 @@ impl GlobalPageCache {
                 scanned += 1;
             }
         }
-        0
+        max_age
     }
 
     /// Get cache statistics
