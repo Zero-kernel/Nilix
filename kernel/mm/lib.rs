@@ -103,14 +103,14 @@ pub use oom_killer::{
     OomProcessInfo, OomStats,
 };
 pub use page_cache::{
-    compute_page_cache_max_pages_for_ram, configure_for_ram as configure_page_cache_for_ram,
-    find_or_create_page, init as init_page_cache, maybe_run_background_writeback, read_page,
-    reclaim_pages, register_writeback_hook, run_page_cache_policy_self_test,
-    runtime_page_cache_max_pages, writeback_dirty_pages, writeback_page, writeback_reclaim_stats,
-    DirtyWritebackHook, GlobalPageCache, InodeId, MemoryPressureHandler, PageCacheEntry,
-    PageCacheStats, PageCacheUnchargeFn, PageCacheWritebackStats, PageIndex, PageState,
-    WritebackStats, PAGE_CACHE, PAGE_CACHE_CGROUP_CHARGE_BYTES, PAGE_CACHE_MAX_PAGES, PAGE_SIZE,
-    PRESSURE_HANDLER,
+    alloc_page_cache_pfn, compute_page_cache_max_pages_for_ram,
+    configure_for_ram as configure_page_cache_for_ram, find_or_create_page,
+    init as init_page_cache, maybe_run_background_writeback, read_page, reclaim_pages,
+    register_writeback_hook, run_page_cache_policy_self_test, runtime_page_cache_max_pages,
+    writeback_dirty_pages, writeback_page, writeback_reclaim_stats, DirtyWritebackHook,
+    GlobalPageCache, InodeId, MemoryPressureHandler, PageCacheEntry, PageCacheStats,
+    PageCacheUnchargeFn, PageCacheWritebackStats, PageIndex, PageState, WritebackStats, PAGE_CACHE,
+    PAGE_CACHE_CGROUP_CHARGE_BYTES, PAGE_CACHE_MAX_PAGES, PAGE_SIZE, PRESSURE_HANDLER,
 };
 pub use page_table::{
     as_pt_lock_shard, checked_physical_range, direct_map_limit, map_bpf_jit_code, map_mmio,

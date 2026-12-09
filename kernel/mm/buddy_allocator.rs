@@ -2359,6 +2359,7 @@ impl PcpBuddyPool {
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
             let mut reclaim_busy = false;
+            let mut saw_reclaim_busy = false;
             for _ in 0..4 {
                 let outcome = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
                 if outcome.reclaimed_pages > 0 || outcome.busy {
@@ -2371,8 +2372,16 @@ impl PcpBuddyPool {
                 }
                 if outcome.busy {
                     reclaim_busy = true;
+                    saw_reclaim_busy = true;
                     core::hint::spin_loop();
                 } else if outcome.reclaimed_pages == 0 {
+                    if saw_reclaim_busy {
+                        // A concurrent reclaim pass finished between probes and may
+                        // have returned frames into another CPU's PCP magazine;
+                        // drain and retry once before escalating to OOM.
+                        let _ = self.drain_all_pcp(cpu_limit);
+                        refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                    }
                     reclaim_busy = false;
                     break;
                 }
@@ -3015,6 +3024,7 @@ impl PcpBuddyPool {
         // Direct reclaim of clean page-cache + cached empty slabs before
         // escalating to OOM kill (runs strictly outside buddy locks).
         let mut reclaim_busy = false;
+        let mut saw_reclaim_busy = false;
         for _ in 0..4 {
             let outcome =
                 invoke_low_watermark_reclaim(pages_needed.max(LOW_WATERMARK_RECLAIM_BATCH));
@@ -3028,8 +3038,17 @@ impl PcpBuddyPool {
             }
             if outcome.busy {
                 reclaim_busy = true;
+                saw_reclaim_busy = true;
                 core::hint::spin_loop();
             } else if outcome.reclaimed_pages == 0 {
+                if saw_reclaim_busy {
+                    let _ = self.drain_all_pcp(cpu_limit);
+                    match alloc_once() {
+                        Ok(frame) => return Ok(frame),
+                        Err(AllocError::Exhausted) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 reclaim_busy = false;
                 break;
             }
@@ -3113,6 +3132,7 @@ impl PcpBuddyPool {
         }
 
         let mut reclaim_busy = false;
+        let mut saw_reclaim_busy = false;
         for _ in 0..4 {
             let outcome =
                 invoke_low_watermark_reclaim(HUGE_PAGE_2M_PAGES.max(LOW_WATERMARK_RECLAIM_BATCH));
@@ -3126,8 +3146,17 @@ impl PcpBuddyPool {
             }
             if outcome.busy {
                 reclaim_busy = true;
+                saw_reclaim_busy = true;
                 core::hint::spin_loop();
             } else if outcome.reclaimed_pages == 0 {
+                if saw_reclaim_busy {
+                    let _ = self.drain_all_pcp(cpu_limit);
+                    match alloc_once() {
+                        Ok(pair) => return Ok(finish(pair)),
+                        Err(AllocError::Exhausted) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 reclaim_busy = false;
                 break;
             }

@@ -18318,11 +18318,8 @@ impl Ext2Inode {
             // Clone fs for the I/O closure
             let fs_for_io = fs.clone();
 
-            // Allocate physical frame for new page
-            let alloc_pfn = || -> Option<u64> {
-                let frame = buddy_allocator::alloc_physical_pages(1)?;
-                Some(frame.start_address().as_u64() / PAGE_SIZE as u64)
-            };
+            // Allocate physical frame for new page (preserves retryable Busy contention).
+            let alloc_pfn = page_cache::alloc_page_cache_pfn;
 
             // Read page from cache, or load from disk if not cached
             let page = page_cache::read_page(
@@ -20457,10 +20454,7 @@ impl Inode for Ext2Inode {
         let file_size = self.size.load(Ordering::Acquire);
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
         let fs_for_io = fs.clone();
-        let alloc_pfn = || -> Option<u64> {
-            let frame = buddy_allocator::alloc_physical_pages(1)?;
-            Some(frame.start_address().as_u64() / PAGE_SIZE as u64)
-        };
+        let alloc_pfn = page_cache::alloc_page_cache_pfn;
         let page = page_cache::read_page(
             cache_inode_id,
             page_index,

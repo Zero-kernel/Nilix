@@ -1233,6 +1233,42 @@ pub fn init() {
 // Helper Functions
 // ============================================================================
 
+/// Allocate a single physical frame for a page-cache miss.
+///
+/// Unlike [`buddy_allocator::alloc_physical_pages`], if buddy returns
+/// `AllocError::Busy` because nonblocking low-watermark reclaim encountered
+/// transient page-cache lock contention, callers of [`find_or_create_page`]
+/// hold no page-cache locks here and can wait on blocking `PAGE_CACHE.shrink(1)`
+/// and retry instead of surfacing a spurious buffered-read `EIO`.
+pub fn alloc_page_cache_pfn() -> Option<u64> {
+    for _ in 0..4 {
+        match buddy_allocator::try_alloc_physical_pages(1) {
+            Ok(frame) => return Some(frame.start_address().as_u64() / PAGE_SIZE as u64),
+            Err(
+                buddy_allocator::AllocError::MetadataCorrupt
+                | buddy_allocator::AllocError::AllocatorPoisoned,
+            ) => {
+                panic!("physical allocator metadata is corrupt/poisoned");
+            }
+            Err(buddy_allocator::AllocError::Busy) => {
+                let _ = PAGE_CACHE.shrink(1);
+                core::hint::spin_loop();
+            }
+            Err(_) => return None,
+        }
+    }
+    match buddy_allocator::try_alloc_physical_pages(1) {
+        Ok(frame) => Some(frame.start_address().as_u64() / PAGE_SIZE as u64),
+        Err(
+            buddy_allocator::AllocError::MetadataCorrupt
+            | buddy_allocator::AllocError::AllocatorPoisoned,
+        ) => {
+            panic!("physical allocator metadata is corrupt/poisoned");
+        }
+        Err(_) => None,
+    }
+}
+
 /// Find or create a page in the cache
 pub fn find_or_create_page<C, A>(
     inode_id: InodeId,
