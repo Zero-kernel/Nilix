@@ -74,12 +74,13 @@ pub use syscall_table::{
 };
 pub use types::{
     decode_linux_seccomp_action, register_notif_filter_drop_hook, validate_linux_cbpf,
-    FastAllowSet, LinuxSockFilter, PledgePromises, PledgeState, SeccompAction, SeccompError,
-    SeccompFilter, SeccompFlags, SeccompInsn, SeccompState, SeccompVerdict, AUDIT_ARCH_X86_64,
-    LINUX_BPF_MAXINSNS, MAX_FILTER_INSNS_TOTAL, MAX_INSNS, MAX_LINUX_FILTER_CHAIN_DEPTH,
-    MAX_LINUX_FILTER_INSNS_TOTAL, SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA,
-    SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG,
-    SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
+    FastAllowSet, LinuxSockFilter, PledgePromises, PledgeState, PreparedSeccompFilter,
+    SeccompAction, SeccompError, SeccompFilter, SeccompFlags, SeccompInsn, SeccompState,
+    SeccompVerdict, AUDIT_ARCH_X86_64, LINUX_BPF_MAXINSNS, MAX_FILTER_INSNS_TOTAL, MAX_INSNS,
+    MAX_LINUX_FILTER_CHAIN_DEPTH, MAX_LINUX_FILTER_INSNS_TOTAL, SECCOMP_RET_ACTION_FULL,
+    SECCOMP_RET_ALLOW, SECCOMP_RET_DATA, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
+    SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRACE, SECCOMP_RET_TRAP,
+    SECCOMP_RET_USER_NOTIF,
 };
 
 // ============================================================================

@@ -11185,6 +11185,7 @@ fn try_recycle_reaped_pcb(
     // Use `Arc::get_mut` to atomically prove both
     // `strong_count == 1` and `weak_count == 0` without racing a concurrent
     // `Weak::upgrade()` + `Weak::drop()` interleaving.
+    let mut seccomp_to_drop = SeccompState::new();
     let (eligible, charger_owner_key, child_host_uid, name_cap) = {
         let Some(process_mutex) = Arc::get_mut(&mut process) else {
             drop(fds_to_drop);
@@ -11259,7 +11260,7 @@ fn try_recycle_reaped_pcb(
             proc.exit_pid_identity = crate::pid_namespace::ExitPidIdentity::empty();
             proc.pi_boosts = crate::fallible_map::FallibleOrderedMap::new();
             proc.pi_boost_reservation = None;
-            proc.seccomp_state = SeccompState::new();
+            seccomp_to_drop = core::mem::replace(&mut proc.seccomp_state, SeccompState::new());
             proc.pledge_state = None;
             proc.landlock_domain = None;
             proc.lsm_attrs = None;
@@ -11370,6 +11371,7 @@ fn try_recycle_reaped_pcb(
         }
     };
 
+    drop(seccomp_to_drop);
     drop(fds_to_drop);
     if !eligible {
         drop(process);
@@ -22414,6 +22416,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let retarget_group: Option<Arc<ThreadGroup>>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
+        let exit_seccomp: SeccompState;
         let vfork_parent: Option<ProcessId>;
         let acct_exit_info: Option<crate::acct::AcctExitInfo>;
         let detached_tracer: Option<(
@@ -22653,6 +22656,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 let files = Arc::clone(&proc.files);
                 release_files_owner_locked_for_exit(&proc, &files)
             };
+            // Linux 5.10 commit 2b238f845e5b ("seccomp: Release filter in do_exit()"):
+            // drop the tracee's seccomp filter references when transitioning to Zombie
+            // (before parent waitpid/reap) so SECCOMP_RET_USER_NOTIF supervisors observe
+            // POLLHUP / RECV -ENOENT immediately without deadlocking on waitpid().
+            exit_seccomp = proc.seccomp_state.take_filters();
+            proc.sync_seccomp_or_pledge_flag();
             own_group = Arc::clone(&proc.thread_group);
             pid_ns_chain = if !last_live && proc.tgid == pid {
                 AdmittedVec::new(HeapClass::CoreProcess)
@@ -22689,6 +22698,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
         drop(handoff_fds);
         drop(exit_fds);
+        drop(exit_seccomp);
         if let Some(group) = retarget_group {
             retarget_shared_signals(pid, &group);
         }

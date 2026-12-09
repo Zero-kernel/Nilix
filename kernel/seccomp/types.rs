@@ -150,6 +150,27 @@ unsafe impl Allocator for SeccompArcAllocator {
     }
 }
 
+/// Pre-allocated, heap-admitted `SeccompFilter` ready for lock-minimal
+/// insertion via [`SeccompState::try_add_prepared`].
+///
+/// Building this wrapper outside `Process::inner` ensures that neither
+/// `Arc` allocation nor `SeccompFilter::drop` (which invokes the user-notif
+/// filter-drop callback) can ever run while a `Process` spinlock is held.
+pub struct PreparedSeccompFilter(SeccompFilterArc);
+
+impl PreparedSeccompFilter {
+    /// Wrap a validated `SeccompFilter` into an admitted `Arc` handle.
+    pub fn try_new(filter: SeccompFilter) -> Result<Self, ()> {
+        try_new_filter_arc(filter).map(Self)
+    }
+
+    /// Filter flags carried by the underlying filter.
+    #[inline]
+    pub fn flags(&self) -> SeccompFlags {
+        self.0.flags()
+    }
+}
+
 pub(crate) type SeccompFilterArc = Arc<SeccompFilter, SeccompArcAllocator>;
 
 fn try_new_filter_arc(value: SeccompFilter) -> Result<SeccompFilterArc, ()> {
@@ -1568,37 +1589,69 @@ impl SeccompState {
     // Linux, which returns -ENOMEM when a process's cumulative filter instruction
     // count is exceeded.
     pub fn add_filter(&mut self, filter: SeccompFilter) -> Result<(), ()> {
+        let prepared = PreparedSeccompFilter::try_new(filter)?;
+        self.try_add_prepared(prepared).map_err(|_| ())
+    }
+
+    /// Fallible filter insertion taking a pre-allocated [`PreparedSeccompFilter`]
+    /// and returning it on failure so the caller drops it strictly outside any
+    /// held `Process` spinlock.
+    pub fn try_add_prepared(
+        &mut self,
+        prepared_filter: PreparedSeccompFilter,
+    ) -> Result<(), PreparedSeccompFilter> {
+        let filter_arc = prepared_filter.0;
         let has_linux_cbpf =
-            filter.is_linux_cbpf() || self.filters.iter().any(|f| f.is_linux_cbpf());
+            filter_arc.is_linux_cbpf() || self.filters.iter().any(|f| f.is_linux_cbpf());
         let max_total = if has_linux_cbpf {
             if self.filters.len() >= MAX_LINUX_FILTER_CHAIN_DEPTH {
-                return Err(());
+                return Err(PreparedSeccompFilter(filter_arc));
             }
             MAX_LINUX_FILTER_INSNS_TOTAL
         } else {
             MAX_FILTER_INSNS_TOTAL
         };
         let current_total: usize = self.filters.iter().map(|f| f.prog_len()).sum();
-        if current_total.saturating_add(filter.prog_len()) > max_total {
-            return Err(());
+        if current_total.saturating_add(filter_arc.prog_len()) > max_total {
+            return Err(PreparedSeccompFilter(filter_arc));
         }
-        // Reserve the chain backing and outer Arc before
-        // either becomes visible. The Arc allocator owns its charge until the
-        // final strong and weak handle release the control block.
-        let prepared = self.filters.prepare_capacity_for(1).map_err(|_| ())?;
-        let filter = try_new_filter_arc(filter)?;
+        let prepared = match self.filters.prepare_capacity_for(1) {
+            Ok(p) => p,
+            Err(_) => return Err(PreparedSeccompFilter(filter_arc)),
+        };
         if let Some(prepared) = prepared {
-            self.filters.install_prepared(prepared).map_err(|_| ())?;
+            if self.filters.install_prepared(prepared).is_err() {
+                return Err(PreparedSeccompFilter(filter_arc));
+            }
         }
-        if let Err(filter) = self.filters.push_reserved(filter) {
-            // A stale/corrupt capacity token is a recoverable
-            // publication failure. Drop the newly admitted filter and return
-            // ENOMEM to the syscall caller; never abort while installing a
-            // user-controlled filter chain.
-            drop(filter);
-            return Err(());
+        if let Err(filter_arc) = self.filters.push_reserved(filter_arc) {
+            return Err(PreparedSeccompFilter(filter_arc));
         }
         Ok(())
+    }
+
+    /// Pop and return the most recently added filter so callers can roll back an
+    /// uncommitted install and drop the `PreparedSeccompFilter` outside a PCB lock.
+    pub fn pop_last_filter(&mut self) -> Option<PreparedSeccompFilter> {
+        let len = self.filters.len();
+        if len == 0 {
+            return None;
+        }
+        self.filters.remove(len - 1).map(PreparedSeccompFilter)
+    }
+
+    /// Extract all installed filters into a separate `SeccompState` (preserving
+    /// `no_new_privs` and `log_violations` on `self`) so callers can drop them
+    /// outside a held `Process` lock (e.g. on `do_exit` / `terminate_process`).
+    pub fn take_filters(&mut self) -> Self {
+        Self {
+            filters: core::mem::replace(
+                &mut self.filters,
+                AdmittedVec::new(HeapClass::CoreProcess),
+            ),
+            no_new_privs: false,
+            log_violations: false,
+        }
     }
 
     /// Returns `true` iff `self`'s filter stack is a prefix (ancestor) of `target`'s stack,

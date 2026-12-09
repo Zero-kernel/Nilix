@@ -16,16 +16,17 @@
 //! - `SeccompNotifListener::inner` is a **strict leaf spinlock**: it is NEVER held across
 //!   `Process::inner`, `FilesTable`, `CapTable`, `SECCOMP_NOTIF_REGISTRY`, `copy_from_user`,
 //!   `copy_to_user`, `lsm::hook_task_cap_modify`, `notify_wait_key`, `FileDescriptor` drops,
-//!   or sleeping.
+//!   heap allocations during teardown, or sleeping.
 //! - `SECCOMP_IOCTL_NOTIF_ADDFD` NEVER acquires the tracee's `Process` or `FilesTable` lock
 //!   from the supervisor thread. Instead, matching Linux `kernel/seccomp.c`, the supervisor
-//!   extracts a detached descriptor from its own table, enqueues an `AddfdRequest`, and sleeps
-//!   on `WaitKey::SeccompNotifAddfd`; the blocked tracee wakes up, installs the descriptor into
-//!   its own `FilesTable`/`CapTable` with full cgroup + `RLIMIT_NOFILE` accounting, and wakes
-//!   the supervisor.
+//!   extracts a detached descriptor from its own table, enqueues an `AddfdRequest` paired
+//!   with a shared `Arc<AddfdCompletion>`, and sleeps on `WaitKey::SeccompNotifAddfd`; the
+//!   blocked tracee wakes up, installs the descriptor into its own `FilesTable`/`CapTable`
+//!   with full cgroup + `RLIMIT_NOFILE` accounting, publishes the result into the shared
+//!   completion cell (decoupled from `NotifEntry`'s lifetime), and wakes the supervisor.
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
 
 use crate::process::{current_pid, get_process, FileDescriptor, ProcessId};
@@ -41,12 +42,14 @@ use mm::{AdmittedVec, HeapClass};
 const O_NONBLOCK_U32: u32 = 0o4000;
 const O_CLOEXEC_U32: u32 = 0o200_0000;
 const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
-const MAX_ERRNO: i32 = 4095;
 
 /// Cap on active concurrent notifications per listener.
 const MAX_PENDING_NOTIFS: usize = 256;
 /// Cap on concurrent `ADDFD` requests queued on a single notification.
 const MAX_PENDING_ADDFDS_PER_NOTIF: usize = 16;
+
+/// Sentinel value stored in [`AddfdCompletion::state`] while an `ADDFD` request is pending.
+const ADDFD_STATE_PENDING: i64 = i64::MIN;
 
 /// Linux x86-64 `SECCOMP_IOCTL_NOTIF_*` ioctl numbers (`uapi/linux/seccomp.h`).
 pub const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xc050_2100;
@@ -155,6 +158,75 @@ impl SeccompNotifAddfd {
     }
 }
 
+/// Decoupled one-shot completion cell shared between `handle_notif_addfd` and
+/// the tracee's `AddfdRequest`. Guarantees that `SECCOMP_ADDFD_FLAG_SEND` (or
+/// concurrent `SEND`/teardown) never loses a published `Ok(new_fd)` when
+/// `TraceeNotifCleanup::drop` removes the `NotifEntry`.
+struct AddfdCompletion {
+    state: AtomicI64,
+}
+
+impl AddfdCompletion {
+    fn try_new() -> Result<Arc<Self>, SyscallError> {
+        Arc::try_new(Self {
+            state: AtomicI64::new(ADDFD_STATE_PENDING),
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn complete_result(&self, res: Result<i32, SyscallError>) -> bool {
+        let encoded = match res {
+            Ok(fd) => fd as i64,
+            Err(err) => err.as_i64(),
+        };
+        self.state
+            .compare_exchange(
+                ADDFD_STATE_PENDING,
+                encoded,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn complete_enoent_if_pending(&self) -> bool {
+        self.complete_result(Err(SyscallError::ENOENT))
+    }
+
+    fn poll(&self) -> Option<Result<i32, SyscallError>> {
+        let raw = self.state.load(Ordering::Acquire);
+        if raw == ADDFD_STATE_PENDING {
+            return None;
+        }
+        if raw >= 0 {
+            return Some(Ok(raw as i32));
+        }
+        Some(Err(decode_addfd_errno(raw)))
+    }
+}
+
+fn decode_addfd_errno(raw: i64) -> SyscallError {
+    if raw == SyscallError::EBADF.as_i64() {
+        SyscallError::EBADF
+    } else if raw == SyscallError::EMFILE.as_i64() {
+        SyscallError::EMFILE
+    } else if raw == SyscallError::ENOMEM.as_i64() {
+        SyscallError::ENOMEM
+    } else if raw == SyscallError::EPERM.as_i64() {
+        SyscallError::EPERM
+    } else if raw == SyscallError::ESRCH.as_i64() {
+        SyscallError::ESRCH
+    } else if raw == SyscallError::EINTR.as_i64() {
+        SyscallError::EINTR
+    } else if raw == SyscallError::EINVAL.as_i64() {
+        SyscallError::EINVAL
+    } else if raw == SyscallError::ENOENT.as_i64() {
+        SyscallError::ENOENT
+    } else {
+        SyscallError::ENOMEM
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotifState {
     /// Queued by tracee, waiting for supervisor `SECCOMP_IOCTL_NOTIF_RECV`.
@@ -175,7 +247,7 @@ struct AddfdRequest {
     newfd: i32,
     cloexec: bool,
     send_atomic: bool,
-    result: Option<Result<i32, SyscallError>>,
+    completion: Arc<AddfdCompletion>,
 }
 
 struct NotifEntry {
@@ -183,6 +255,8 @@ struct NotifEntry {
     tracee_global_pid: ProcessId,
     data: SeccompData,
     state: NotifState,
+    addfd_in_flight: bool,
+    send_atomic_pending: bool,
     addfds: AdmittedVec<AddfdRequest>,
 }
 
@@ -202,8 +276,9 @@ pub struct SeccompNotifListener {
 }
 
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_NOTIF_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_ADDFD_REQ_ID: AtomicU64 = AtomicU64::new(1);
+static NOTIF_COOKIE_SALT: spin::Once<u64> = spin::Once::new();
 
 static SECCOMP_NOTIF_REGISTRY: RwLock<FallibleOrderedMap<u64, Arc<SeccompNotifListener>>> =
     RwLock::new(FallibleOrderedMap::new());
@@ -214,6 +289,25 @@ fn next_monotonic_id(counter: &AtomicU64) -> Result<u64, SyscallError> {
             cur.checked_add(1)
         })
         .map_err(|_| SyscallError::ENOMEM)
+}
+
+/// Bijective splitmix64 mixer seeded with boot ticks so notification cookie IDs
+/// are guaranteed unique, non-zero, and non-sequential across the process.
+fn next_notif_cookie_id() -> Result<u64, SyscallError> {
+    let salt = *NOTIF_COOKIE_SALT.call_once(|| {
+        let t = crate::time::get_ticks();
+        t.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03
+    });
+    loop {
+        let seq = next_monotonic_id(&NEXT_NOTIF_SEQ)?;
+        let mut x = seq.wrapping_add(salt);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        if x != 0 {
+            return Ok(x);
+        }
+    }
 }
 
 fn copy_from_user_checked(dest: &mut [u8], user_src: *const u8) -> Result<(), SyscallError> {
@@ -294,6 +388,30 @@ fn lookup_listener(id: u64) -> Option<Arc<SeccompNotifListener>> {
     SECCOMP_NOTIF_REGISTRY.read().get(&id).cloned()
 }
 
+/// Abort all queued `addfds` on a single `NotifEntry`, extracting detached FDs
+/// and wake IDs into caller-provided stack batches (zero allocation under lock).
+fn drain_entry_addfds_into_batch(
+    entry: &mut NotifEntry,
+    drop_fds: &mut [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF],
+    drop_len: &mut usize,
+    wake_addfds: &mut [u64; MAX_PENDING_ADDFDS_PER_NOTIF],
+    wake_len: &mut usize,
+) {
+    for req in entry.addfds.as_mut_slice() {
+        if let Some(fd) = req.detached.take() {
+            if *drop_len < drop_fds.len() {
+                drop_fds[*drop_len] = Some(fd);
+                *drop_len += 1;
+            }
+        }
+        if req.completion.complete_enoent_if_pending() && *wake_len < wake_addfds.len() {
+            wake_addfds[*wake_len] = req.req_id;
+            *wake_len += 1;
+        }
+    }
+    entry.addfds.clear();
+}
+
 impl SeccompNotifListener {
     #[inline]
     pub fn is_closed(&self) -> bool {
@@ -334,49 +452,67 @@ impl SeccompNotifListener {
         }
     }
 
+    /// Close this listener and wake every blocked tracee and `ADDFD` supervisor
+    /// using zero-allocation stack batches so neither `FileDescriptor::drop` nor
+    /// heap allocation ever runs under `self.inner.lock()`.
     fn close_all(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
         let _removed_arc = { SECCOMP_NOTIF_REGISTRY.write().remove(&self.id) };
-        let mut wake_replies: AdmittedVec<u64> = AdmittedVec::new(HeapClass::CoreProcess);
-        let mut wake_addfds: AdmittedVec<u64> = AdmittedVec::new(HeapClass::CoreProcess);
-        // Drain detached FileDescriptors in small stack batches so we NEVER drop
-        // a FileDescriptor under `listener.inner.lock()`, even under total OOM.
         loop {
-            let mut batch: [Option<FileDescriptor>; 16] = Default::default();
-            let mut batch_len = 0usize;
+            let mut batch_fds: [Option<FileDescriptor>; 16] = Default::default();
+            let mut batch_fds_len = 0usize;
+            let mut wake_replies: [u64; 16] = [0; 16];
+            let mut wake_replies_len = 0usize;
+            let mut wake_addfds: [u64; 16] = [0; 16];
+            let mut wake_addfds_len = 0usize;
+            let mut more_work = false;
             {
                 let mut inner = self.inner.lock();
                 for entry in inner.entries.as_mut_slice() {
                     if matches!(entry.state, NotifState::Init | NotifState::Sent) {
-                        entry.state = NotifState::Closed;
-                        let _ = wake_replies.try_push(entry.id);
+                        if wake_replies_len < wake_replies.len() {
+                            entry.state = NotifState::Closed;
+                            wake_replies[wake_replies_len] = entry.id;
+                            wake_replies_len += 1;
+                        } else {
+                            more_work = true;
+                        }
                     }
                     for req in entry.addfds.as_mut_slice() {
-                        if req.result.is_none() {
-                            req.result = Some(Err(SyscallError::ENOENT));
-                            let _ = wake_addfds.try_push(req.req_id);
+                        if req.detached.is_some() {
+                            if batch_fds_len < batch_fds.len() {
+                                batch_fds[batch_fds_len] = req.detached.take();
+                                batch_fds_len += 1;
+                            } else {
+                                more_work = true;
+                            }
                         }
-                        if batch_len < batch.len() {
-                            if let Some(fd) = req.detached.take() {
-                                batch[batch_len] = Some(fd);
-                                batch_len += 1;
+                        if req.completion.poll().is_none() {
+                            if wake_addfds_len < wake_addfds.len() {
+                                if req.completion.complete_enoent_if_pending() {
+                                    wake_addfds[wake_addfds_len] = req.req_id;
+                                    wake_addfds_len += 1;
+                                }
+                            } else {
+                                more_work = true;
                             }
                         }
                     }
                 }
             }
-            if batch_len == 0 {
+            // Drop descriptors and wake all waiters strictly OUTSIDE `self.inner.lock()`.
+            drop(batch_fds);
+            for &notif_id in &wake_replies[..wake_replies_len] {
+                notify_wait_key(WaitKey::SeccompNotifReply(notif_id));
+            }
+            for &req_id in &wake_addfds[..wake_addfds_len] {
+                notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
+            }
+            if !more_work {
                 break;
             }
-            drop(batch);
-        }
-        for notif_id in wake_replies.as_slice() {
-            notify_wait_key(WaitKey::SeccompNotifReply(*notif_id));
-        }
-        for req_id in wake_addfds.as_slice() {
-            notify_wait_key(WaitKey::SeccompNotifAddfd(*req_id));
         }
         notify_wait_key(WaitKey::SeccompNotif(self.id));
     }
@@ -528,8 +664,9 @@ pub enum UserNotifOutcome {
     Continue,
     /// Return this raw `rax` value directly to userspace (error or synthetic return value).
     Return(i64),
-    /// Tracee received a fatal signal while waiting and must terminate with `exit_code`.
-    Fatal(i32),
+    /// Interrupted by a deliverable signal or `exit_group`/`ExecHandoff` abort:
+    /// route through `finish_syscall_tail_raw` with `SA_RESTART` eligibility.
+    Interrupted,
 }
 
 fn read_tracee_user_ip(pid: ProcessId) -> u64 {
@@ -557,11 +694,11 @@ fn read_tracee_user_ip(pid: ProcessId) -> u64 {
 }
 
 /// Install a transferred `FileDescriptor` + optional `CapEntry` into the calling
-/// (tracee) process's own `FilesTable` and `CapTable`.
+/// (tracee) process's own `FilesTable` and `CapTable` atomically (zero cap leak).
 fn install_addfd_in_current_tracee(
     pid: ProcessId,
     detached: FileDescriptor,
-    cap_entry_opt: Option<cap::CapEntry>,
+    mut cap_entry_opt: Option<cap::CapEntry>,
     setfd: bool,
     target_newfd: i32,
     cloexec: bool,
@@ -580,7 +717,7 @@ fn install_addfd_in_current_tracee(
                 return Err(e);
             }
         };
-        let cap_res = if cap_entry_opt.is_some() {
+        let mut cap_res = if cap_entry_opt.is_some() {
             let auth = credentials.begin_authorization();
             let proc = proc_arc.lock();
             match prepare_process_cap_allocation_authorized(&proc, &cap_authority, auth) {
@@ -595,19 +732,29 @@ fn install_addfd_in_current_tracee(
         } else {
             None
         };
-        if let (Some(cap_entry), Some(cap_res)) = (cap_entry_opt, cap_res) {
-            let new_cap_id = cap_res.cap_id();
-            let grant = cap_res.install(cap_entry);
-            detached.set_cap_id(new_cap_id);
-            let _ = grant.audit();
-        }
-        return match fd_res.install(detached) {
-            Ok(fd) => Ok(fd),
-            Err(desc) => {
-                drop(desc);
-                Err(SyscallError::EMFILE)
+        let mut rejected_fd: Option<FileDescriptor> = None;
+        let outcome = {
+            let mut proc = proc_arc.lock();
+            if let Some(ref res) = cap_res {
+                detached.set_cap_id(res.cap_id());
+            }
+            match fd_res.install_with_guard(&mut proc, detached) {
+                Ok(fd) => {
+                    if let (Some(cap_entry), Some(res)) = (cap_entry_opt.take(), cap_res.take()) {
+                        let grant = res.install(cap_entry);
+                        let _ = grant.audit();
+                    }
+                    Ok(fd)
+                }
+                Err(desc) => {
+                    rejected_fd = Some(desc);
+                    Err(SyscallError::EMFILE)
+                }
             }
         };
+        drop(cap_res);
+        drop(rejected_fd);
+        return outcome;
     }
 
     // SECCOMP_ADDFD_FLAG_SETFD: install at exact `target_newfd`.
@@ -615,7 +762,6 @@ fn install_addfd_in_current_tracee(
         drop(detached);
         return Err(SyscallError::EBADF);
     }
-    let mut cap_entry_opt = cap_entry_opt;
     let mut cap_res = if cap_entry_opt.is_some() {
         let auth = credentials.begin_authorization();
         let proc = proc_arc.lock();
@@ -706,7 +852,7 @@ pub fn handle_seccomp_user_notif(
         return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
     }
 
-    let Ok(notif_id) = next_monotonic_id(&NEXT_NOTIF_ID) else {
+    let Ok(notif_id) = next_notif_cookie_id() else {
         return UserNotifOutcome::Return(SyscallError::ENOMEM.as_i64());
     };
     let user_ip = read_tracee_user_ip(pid);
@@ -735,6 +881,8 @@ pub fn handle_seccomp_user_notif(
             tracee_global_pid: pid,
             data,
             state: NotifState::Init,
+            addfd_in_flight: false,
+            send_atomic_pending: false,
             addfds: AdmittedVec::new(HeapClass::CoreProcess),
         };
         if inner.entries.try_push(entry).is_err() {
@@ -765,21 +913,13 @@ pub fn handle_seccomp_user_notif(
                     .position(|e| e.id == self.notif_id)
                 {
                     if let Some(mut entry) = inner.entries.remove(pos) {
-                        for req in entry.addfds.as_mut_slice() {
-                            if let Some(fd) = req.detached.take() {
-                                if drop_len < drop_fds.len() {
-                                    drop_fds[drop_len] = Some(fd);
-                                    drop_len += 1;
-                                }
-                            }
-                            if req.result.is_none() {
-                                req.result = Some(Err(SyscallError::ENOENT));
-                                if wake_len < wake_addfds.len() {
-                                    wake_addfds[wake_len] = req.req_id;
-                                    wake_len += 1;
-                                }
-                            }
-                        }
+                        drain_entry_addfds_into_batch(
+                            &mut entry,
+                            &mut drop_fds,
+                            &mut drop_len,
+                            &mut wake_addfds,
+                            &mut wake_len,
+                        );
                     }
                 }
             }
@@ -800,18 +940,18 @@ pub fn handle_seccomp_user_notif(
             g.prepare_scan();
         }
 
-        // 1. Pop at most one pending ADDFD request to service in tracee context
-        //    strictly outside `listener.inner.lock()`.
+        // 1. Pop at most one pending ADDFD request ONLY while `state == Sent`,
+        //    marking `addfd_in_flight = true` to serialize against concurrent `SEND`.
         let pending_addfd = {
             let mut inner = listener.inner.lock();
             inner
                 .entries
                 .as_mut_slice()
                 .iter_mut()
-                .find(|e| e.id == notif_id)
+                .find(|e| e.id == notif_id && matches!(e.state, NotifState::Sent))
                 .and_then(|entry| {
-                    entry.addfds.as_mut_slice().iter_mut().find_map(|req| {
-                        if req.result.is_none() && req.detached.is_some() {
+                    let found = entry.addfds.as_mut_slice().iter_mut().find_map(|req| {
+                        if req.detached.is_some() && req.completion.poll().is_none() {
                             Some((
                                 req.req_id,
                                 req.detached.take().unwrap(),
@@ -820,16 +960,29 @@ pub fn handle_seccomp_user_notif(
                                 req.newfd,
                                 req.cloexec,
                                 req.send_atomic,
+                                Arc::clone(&req.completion),
                             ))
                         } else {
                             None
                         }
-                    })
+                    });
+                    if found.is_some() {
+                        entry.addfd_in_flight = true;
+                    }
+                    found
                 })
         };
 
-        if let Some((req_id, detached, cap_entry, setfd, target_newfd, cloexec, send_atomic)) =
-            pending_addfd
+        if let Some((
+            req_id,
+            detached,
+            cap_entry,
+            setfd,
+            target_newfd,
+            cloexec,
+            send_atomic,
+            completion,
+        )) = pending_addfd
         {
             let install_res = install_addfd_in_current_tracee(
                 pid,
@@ -839,7 +992,17 @@ pub fn handle_seccomp_user_notif(
                 target_newfd,
                 cloexec,
             );
+            // Publish result into decoupled completion cell BEFORE removing or
+            // returning so `handle_notif_addfd` always observes `install_res`.
+            let _ = completion.complete_result(install_res);
+
             let mut completed_send: Option<i32> = None;
+            let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] =
+                Default::default();
+            let mut drop_len = 0usize;
+            let mut wake_others: [u64; MAX_PENDING_ADDFDS_PER_NOTIF] =
+                [0; MAX_PENDING_ADDFDS_PER_NOTIF];
+            let mut wake_others_len = 0usize;
             {
                 let mut inner = listener.inner.lock();
                 if let Some(entry) = inner
@@ -848,27 +1011,45 @@ pub fn handle_seccomp_user_notif(
                     .iter_mut()
                     .find(|e| e.id == notif_id)
                 {
-                    if let Some(req) = entry
+                    entry.addfd_in_flight = false;
+                    if let Some(pos) = entry
                         .addfds
-                        .as_mut_slice()
-                        .iter_mut()
-                        .find(|r| r.req_id == req_id)
+                        .as_slice()
+                        .iter()
+                        .position(|r| r.req_id == req_id)
                     {
-                        req.result = Some(install_res);
+                        let _ = entry.addfds.remove(pos);
                     }
                     if send_atomic {
-                        if let Ok(new_fd) = install_res {
-                            entry.state = NotifState::Replied {
-                                val: new_fd as i64,
-                                error: 0,
-                                flags: 0,
-                            };
-                            completed_send = Some(new_fd);
+                        match install_res {
+                            Ok(new_fd) if matches!(entry.state, NotifState::Sent) => {
+                                entry.state = NotifState::Replied {
+                                    val: new_fd as i64,
+                                    error: 0,
+                                    flags: 0,
+                                };
+                                entry.send_atomic_pending = false;
+                                drain_entry_addfds_into_batch(
+                                    entry,
+                                    &mut drop_fds,
+                                    &mut drop_len,
+                                    &mut wake_others,
+                                    &mut wake_others_len,
+                                );
+                                completed_send = Some(new_fd);
+                            }
+                            _ => {
+                                entry.send_atomic_pending = false;
+                            }
                         }
                     }
                 }
             }
+            drop(drop_fds);
             notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
+            for &other_req in &wake_others[..wake_others_len] {
+                notify_wait_key(WaitKey::SeccompNotifAddfd(other_req));
+            }
             if let Some(new_fd) = completed_send {
                 return UserNotifOutcome::Return(new_fd as i64);
             }
@@ -885,7 +1066,7 @@ pub fn handle_seccomp_user_notif(
                 .find(|e| e.id == notif_id)
                 .map(|e| e.state)
         };
-        match cur_state {
+        let is_sent = match cur_state {
             Some(NotifState::Replied { val, error, flags }) => {
                 if (flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0 {
                     return UserNotifOutcome::Continue;
@@ -896,24 +1077,35 @@ pub fn handle_seccomp_user_notif(
             Some(NotifState::Closed) | None => {
                 return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
             }
-            Some(NotifState::Init) | Some(NotifState::Sent) => {
-                if listener.is_closed() {
-                    return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
-                }
-                if let Some(sig) = crate::signal::pending_fatal_signal(pid) {
-                    return UserNotifOutcome::Fatal(128 + sig as i32);
-                }
-                let is_sent = matches!(cur_state, Some(NotifState::Sent));
-                if (!is_sent || !listener.wait_killable_recv)
-                    && crate::signal::has_pending_signals(pid)
-                {
-                    return UserNotifOutcome::Return(SyscallError::EINTR.as_i64());
-                }
-            }
+            Some(NotifState::Init) => false,
+            Some(NotifState::Sent) => true,
+        };
+
+        if listener.is_closed() {
+            return UserNotifOutcome::Return(SyscallError::ENOSYS.as_i64());
+        }
+        if crate::process::wait_should_abort(pid)
+            || crate::signal::pending_fatal_signal(pid).is_some()
+        {
+            return UserNotifOutcome::Interrupted;
+        }
+        let has_deliverable = crate::signal::has_deliverable_signal(pid);
+        if (!is_sent || !listener.wait_killable_recv) && has_deliverable {
+            return UserNotifOutcome::Interrupted;
         }
 
-        if let Some(ref g) = guard {
-            let _ = g.wait_with_timeout(Some(50_000_000));
+        // When `WAIT_KILLABLE_RECV` deliberately ignores a pending catchable signal,
+        // `wait_with_timeout` would immediately return `Interrupted` without sleeping;
+        // yield cooperatively so we never busy-spin and starve the supervisor.
+        if has_deliverable {
+            crate::scheduler_hook::force_reschedule();
+        } else if let Some(ref g) = guard {
+            if matches!(
+                g.wait_with_timeout(Some(50_000_000)),
+                net::WaitOutcome::Interrupted
+            ) {
+                crate::scheduler_hook::force_reschedule();
+            }
         } else {
             crate::scheduler_hook::force_reschedule();
         }
@@ -928,7 +1120,7 @@ pub fn validate_notif_resp(resp: &SeccompNotifResp) -> Result<(), SyscallError> 
     if (resp.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0 && (resp.error != 0 || resp.val != 0) {
         return Err(SyscallError::EINVAL);
     }
-    if resp.error > 0 || resp.error < -MAX_ERRNO {
+    if resp.error > 0 {
         return Err(SyscallError::EINVAL);
     }
     if resp.error != 0 && resp.val != 0 {
@@ -1030,6 +1222,8 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
                 notify_wait_key(WaitKey::SeccompNotif(listener.id));
                 return Err(e);
             }
+            // Wake poll/epoll waiters watching for POLLOUT (`Sent` state transition).
+            notify_wait_key(WaitKey::SeccompNotif(listener.id));
             return Ok(0);
         }
 
@@ -1039,7 +1233,9 @@ fn handle_notif_recv(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
         if listener.nonblock.load(Ordering::Acquire) {
             return Err(SyscallError::EAGAIN);
         }
-        if crate::signal::has_pending_signals(caller_pid) {
+        if crate::process::wait_should_abort(caller_pid)
+            || crate::signal::has_deliverable_signal(caller_pid)
+        {
             return Err(SyscallError::EINTR);
         }
 
@@ -1060,6 +1256,11 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
     let resp = SeccompNotifResp::from_bytes(&raw);
     validate_notif_resp(&resp)?;
 
+    let mut drop_fds: [Option<FileDescriptor>; MAX_PENDING_ADDFDS_PER_NOTIF] = Default::default();
+    let mut drop_len = 0usize;
+    let mut wake_addfds: [u64; MAX_PENDING_ADDFDS_PER_NOTIF] = [0; MAX_PENDING_ADDFDS_PER_NOTIF];
+    let mut wake_len = 0usize;
+
     let res = {
         let mut inner = listener.inner.lock();
         if let Some(entry) = inner
@@ -1070,12 +1271,23 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
         {
             match entry.state {
                 NotifState::Sent => {
-                    entry.state = NotifState::Replied {
-                        val: resp.val,
-                        error: resp.error,
-                        flags: resp.flags,
-                    };
-                    Ok(())
+                    if entry.addfd_in_flight || entry.send_atomic_pending {
+                        Err(SyscallError::EINPROGRESS)
+                    } else {
+                        entry.state = NotifState::Replied {
+                            val: resp.val,
+                            error: resp.error,
+                            flags: resp.flags,
+                        };
+                        drain_entry_addfds_into_batch(
+                            entry,
+                            &mut drop_fds,
+                            &mut drop_len,
+                            &mut wake_addfds,
+                            &mut wake_len,
+                        );
+                        Ok(())
+                    }
                 }
                 NotifState::Init => Err(SyscallError::EINPROGRESS),
                 NotifState::Replied { .. } | NotifState::Closed => Err(SyscallError::ENOENT),
@@ -1084,6 +1296,10 @@ fn handle_notif_send(listener: &Arc<SeccompNotifListener>, arg: u64) -> SyscallR
             Err(SyscallError::ENOENT)
         }
     };
+    drop(drop_fds);
+    for &req_id in &wake_addfds[..wake_len] {
+        notify_wait_key(WaitKey::SeccompNotifAddfd(req_id));
+    }
     res?;
     notify_wait_key(WaitKey::SeccompNotifReply(resp.id));
     Ok(0)
@@ -1172,6 +1388,13 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
             return Err(e);
         }
     };
+    let completion = match AddfdCompletion::try_new() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(detached);
+            return Err(e);
+        }
+    };
 
     // Arm waiter BEFORE queuing so an instant tracee install on another CPU is never missed.
     let wait_keys = [WaitKey::SeccompNotifAddfd(req_id)];
@@ -1191,7 +1414,10 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
         {
             match entry.state {
                 NotifState::Sent => {
-                    if entry.addfds.len() >= MAX_PENDING_ADDFDS_PER_NOTIF {
+                    if send_atomic && entry.send_atomic_pending {
+                        rejected_fd = Some(detached);
+                        Err(SyscallError::EINPROGRESS)
+                    } else if entry.addfds.len() >= MAX_PENDING_ADDFDS_PER_NOTIF {
                         rejected_fd = Some(detached);
                         Err(SyscallError::ENOMEM)
                     } else {
@@ -1203,12 +1429,15 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                             newfd: target_newfd,
                             cloexec,
                             send_atomic,
-                            result: None,
+                            completion: Arc::clone(&completion),
                         };
                         if let Err((_, mut returned)) = entry.addfds.try_push(req) {
                             rejected_fd = returned.detached.take();
                             Err(SyscallError::ENOMEM)
                         } else {
+                            if send_atomic {
+                                entry.send_atomic_pending = true;
+                            }
                             Ok(())
                         }
                     }
@@ -1236,54 +1465,18 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
         if let Some(ref g) = guard {
             g.prepare_scan();
         }
-        let mut drop_fd: Option<FileDescriptor> = None;
-        let done = {
-            let mut inner = listener.inner.lock();
-            if let Some(entry) = inner
-                .entries
-                .as_mut_slice()
-                .iter_mut()
-                .find(|e| e.id == addfd.id)
-            {
-                if let Some(pos) = entry
-                    .addfds
-                    .as_slice()
-                    .iter()
-                    .position(|r| r.req_id == req_id)
-                {
-                    if let Some(res) = entry.addfds.as_slice()[pos].result {
-                        drop_fd = entry
-                            .addfds
-                            .remove(pos)
-                            .and_then(|mut finished| finished.detached.take());
-                        Some(res)
-                    } else if matches!(entry.state, NotifState::Replied { .. } | NotifState::Closed)
-                    {
-                        drop_fd = entry
-                            .addfds
-                            .remove(pos)
-                            .and_then(|mut aborted| aborted.detached.take());
-                        Some(Err(SyscallError::ENOENT))
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(Err(SyscallError::ENOENT))
-                }
-            } else {
-                Some(Err(SyscallError::ENOENT))
-            }
-        };
-        drop(drop_fd);
-
-        if let Some(res) = done {
+        // Always check decoupled completion cell first (immune to NotifEntry teardown).
+        if let Some(res) = completion.poll() {
             return res.map(|fd| fd as usize);
         }
 
-        if crate::signal::has_pending_signals(caller_pid) {
-            // Cancel if still unconsumed by tracee; otherwise wait for completion result.
+        let interrupted = crate::process::wait_should_abort(caller_pid)
+            || crate::signal::has_deliverable_signal(caller_pid);
+        if interrupted {
+            // Cancel ONLY if tracee has not yet consumed `detached`; if tracee
+            // is mid-install, yield cooperatively until `completion` resolves.
             let mut cancelled_fd: Option<FileDescriptor> = None;
-            let outcome = {
+            let cancelled = {
                 let mut inner = listener.inner.lock();
                 if let Some(entry) = inner
                     .entries
@@ -1298,37 +1491,43 @@ fn handle_notif_addfd(listener: &Arc<SeccompNotifListener>, arg: u64) -> Syscall
                         .position(|r| r.req_id == req_id)
                     {
                         if entry.addfds.as_slice()[pos].detached.is_some()
-                            && entry.addfds.as_slice()[pos].result.is_none()
+                            && completion.poll().is_none()
                         {
-                            cancelled_fd = entry
-                                .addfds
-                                .remove(pos)
-                                .and_then(|mut cancelled| cancelled.detached.take());
-                            Some(Err(SyscallError::EINTR))
-                        } else if let Some(res) = entry.addfds.as_slice()[pos].result {
-                            cancelled_fd = entry
-                                .addfds
-                                .remove(pos)
-                                .and_then(|mut finished| finished.detached.take());
-                            Some(res)
+                            let was_send = entry.addfds.as_slice()[pos].send_atomic;
+                            cancelled_fd =
+                                entry.addfds.remove(pos).and_then(|mut c| c.detached.take());
+                            if was_send {
+                                entry.send_atomic_pending = false;
+                            }
+                            true
                         } else {
-                            None
+                            false
                         }
                     } else {
-                        Some(Err(SyscallError::ENOENT))
+                        false
                     }
                 } else {
-                    Some(Err(SyscallError::ENOENT))
+                    false
                 }
             };
             drop(cancelled_fd);
-            if let Some(res) = outcome {
+            if cancelled {
+                return Err(SyscallError::EINTR);
+            }
+            if let Some(res) = completion.poll() {
                 return res.map(|fd| fd as usize);
             }
+            crate::scheduler_hook::force_reschedule();
+            continue;
         }
 
         if let Some(ref g) = guard {
-            let _ = g.wait_with_timeout(Some(50_000_000));
+            if matches!(
+                g.wait_with_timeout(Some(50_000_000)),
+                net::WaitOutcome::Interrupted
+            ) {
+                crate::scheduler_hook::force_reschedule();
+            }
         } else {
             crate::scheduler_hook::force_reschedule();
         }
@@ -1521,6 +1720,22 @@ mod tests {
             Err(SyscallError::EINVAL)
         );
 
+        // Non-zero, non-sequential notification cookie IDs.
+        let c1 = next_notif_cookie_id().expect("cookie 1");
+        let c2 = next_notif_cookie_id().expect("cookie 2");
+        assert_ne!(c1, 0);
+        assert_ne!(c2, 0);
+        assert_ne!(c1, c2);
+        assert_ne!(c2, c1.wrapping_add(1));
+
+        // Decoupled AddfdCompletion preserves Ok(fd) even if subsequent ENOENT
+        // teardown runs (matching `SECCOMP_ADDFD_FLAG_SEND` + `TraceeNotifCleanup`).
+        let cell = AddfdCompletion::try_new().expect("cell");
+        assert_eq!(cell.poll(), None);
+        assert!(cell.complete_result(Ok(17)));
+        assert!(!cell.complete_enoent_if_pending());
+        assert_eq!(cell.poll(), Some(Ok(17)));
+
         // Listener creation, poll readiness transitions, filter drop POLLHUP, and close cleanup.
         let (lid, file) = create_listener(true).expect("create listener");
         assert!(is_listener_live(lid));
@@ -1533,7 +1748,7 @@ mod tests {
             assert!(inner
                 .entries
                 .try_push(NotifEntry {
-                    id: 500,
+                    id: c1,
                     tracee_global_pid: 99,
                     data: SeccompData {
                         nr: 39,
@@ -1542,6 +1757,8 @@ mod tests {
                         args: [1, 2, 3, 4, 5, 6],
                     },
                     state: NotifState::Init,
+                    addfd_in_flight: false,
+                    send_atomic_pending: false,
                     addfds: AdmittedVec::new(HeapClass::CoreProcess),
                 })
                 .is_ok());
@@ -1557,7 +1774,7 @@ mod tests {
         let st2 = file.listener.poll_status();
         assert!(!st2.readable && st2.writable && !st2.hup);
 
-        // Dropping the last SeccompFilter referencing `lid` triggers POLLHUP.
+        // Dropping the last SeccompFilter via `take_filters` triggers POLLHUP immediately.
         {
             let ret_unotif = [LinuxSockFilter {
                 code: 0x06,
@@ -1568,7 +1785,13 @@ mod tests {
             let mut f =
                 SeccompFilter::new_linux_cbpf(&ret_unotif, SeccompFlags::NEW_LISTENER).unwrap();
             f.set_notif_id(lid);
-            drop(f);
+            let mut s = SeccompState::new();
+            s.add_filter(f).unwrap();
+            s.no_new_privs = true;
+            let extracted = s.take_filters();
+            assert!(s.no_new_privs);
+            assert!(!s.has_filters());
+            drop(extracted);
         }
         let st3 = file.listener.poll_status();
         assert!(st3.hup);

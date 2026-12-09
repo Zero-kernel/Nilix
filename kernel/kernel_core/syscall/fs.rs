@@ -2880,7 +2880,7 @@ impl FdPublicationReservation {
     ///
     /// The returned `FileDescriptor` must be dropped only after the caller
     /// releases the guard (R170-6: `FileHandle::drop` may re-enter the VFS).
-    pub(super) fn install_with_guard(
+    pub(crate) fn install_with_guard(
         mut self,
         proc: &mut crate::process::Process,
         desc: crate::process::FileDescriptor,

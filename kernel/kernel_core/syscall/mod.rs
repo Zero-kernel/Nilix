@@ -6137,9 +6137,19 @@ fn syscall_dispatcher_full(
                         entry_event_seq,
                     );
                 }
-                crate::seccomp_notif::UserNotifOutcome::Fatal(exit_code) => {
-                    increment_counter(TraceCounter::SyscallExit, 1);
-                    terminate_self_and_halt(pid, exit_code);
+                crate::seccomp_notif::UserNotifOutcome::Interrupted => {
+                    // Route signal / exit_group / ExecHandoff wakeups through the
+                    // common syscall tail so `syscall_safe_point_locked`,
+                    // `maybe_deliver_pending_signal` (`term_sig`, `WIFSIGNALED`,
+                    // `group_fatal`, coredump), and `SA_RESTART` all run cleanly.
+                    return finish_syscall_tail_raw(
+                        SyscallError::EINTR.as_i64(),
+                        false,
+                        Some(syscall_num),
+                        get_process(pid),
+                        false,
+                        entry_event_seq,
+                    );
                 }
             }
         }

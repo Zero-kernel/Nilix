@@ -351,6 +351,8 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             }
 
             let filter = seccomp::try_strict_filter().map_err(seccomp_error_to_syscall)?;
+            let prepared_filter = seccomp::PreparedSeccompFilter::try_new(filter)
+                .map_err(|_| SyscallError::ENOMEM)?;
             let mut proc = {
                 let mut attempts = 0usize;
                 loop {
@@ -386,12 +388,12 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // failure-atomic install — run the now-cap-fallible
-            // add_filter FIRST; commit the sticky no_new_privs only on success so
-            // a reject leaves no seccomp state drift.
-            // Fallible add_filter.
-            if proc.seccomp_state.add_filter(filter).is_err() {
+            // failure-atomic install — run try_add_prepared FIRST and drop any
+            // rejected PreparedSeccompFilter strictly OUTSIDE `proc` lock.
+            if let Err(rejected) = proc.seccomp_state.try_add_prepared(prepared_filter) {
                 proc.seccomp_installing = false;
+                drop(proc);
+                drop(rejected);
                 return Err(SyscallError::ENOMEM);
             }
 
@@ -536,6 +538,13 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 None
             };
 
+            // Wrap `SeccompFilter` into its admitted Arc OUTSIDE `proc` lock so
+            // neither Arc allocation nor `SeccompFilter::drop` (which invokes the
+            // user-notif drop hook) can ever run under `Process::inner`.
+            let wants_log = filter.flags().contains(seccomp::SeccompFlags::LOG);
+            let prepared_filter = seccomp::PreparedSeccompFilter::try_new(filter)
+                .map_err(|_| SyscallError::ENOMEM)?;
+
             let mut proc = {
                 let mut attempts = 0usize;
                 loop {
@@ -583,13 +592,15 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // Mark installation in progress
             proc.seccomp_installing = true;
 
-            // Make the install failure-atomic. Capture the LOG
-            // intent, run the now-cap-fallible add_filter FIRST, and commit the
-            // sticky no_new_privs / log_violations state ONLY on success.
-            let wants_log = filter.flags().contains(seccomp::SeccompFlags::LOG);
-            // Fallible add_filter.
-            if proc.seccomp_state.add_filter(filter).is_err() {
+            // Capture pre-install flags so rollback on tsync_post / FD install failure
+            // restores exact pre-call seccomp state with zero drift.
+            let prev_no_new_privs = proc.seccomp_state.no_new_privs;
+            let prev_log_violations = proc.seccomp_state.log_violations;
+
+            if let Err(rejected) = proc.seccomp_state.try_add_prepared(prepared_filter) {
                 proc.seccomp_installing = false;
+                drop(proc);
+                drop(rejected);
                 return Err(SyscallError::ENOMEM);
             }
 
@@ -598,22 +609,51 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             if wants_log {
                 proc.seccomp_state.log_violations = true;
             }
-            // Issue #109 §4.1: publish active seccomp flag (Release) AFTER the
-            // filter is installed and BEFORE releasing the PCB lock.
-            proc.sync_seccomp_or_pledge_flag();
 
-            // Snapshot post-install seccomp chain for TSYNC before releasing caller PCB lock.
+            // Snapshot post-install seccomp chain for TSYNC before committing FD /
+            // publishing generation; roll back cleanly on OOM.
             let tsync_post = if tsync_siblings.is_some() {
                 match proc.seccomp_state.try_clone() {
                     Ok(snap) => Some(snap),
                     Err(_) => {
+                        let rolled_back = proc.seccomp_state.pop_last_filter();
+                        proc.seccomp_state.no_new_privs = prev_no_new_privs;
+                        proc.seccomp_state.log_violations = prev_log_violations;
                         proc.seccomp_installing = false;
+                        drop(proc);
+                        drop(rolled_back);
                         return Err(SyscallError::ENOMEM);
                     }
                 }
             } else {
                 None
             };
+
+            // Atomically publish the pre-reserved listener FD under the same `proc`
+            // lock so we never leave a committed filter wired to a dropped listener.
+            let installed_listener_fd =
+                if let Some((prepared, fd_res, notif_file)) = listener_staging {
+                    let desc = prepared.finalize(notif_file);
+                    match fd_res.install_with_guard(&mut proc, desc) {
+                        Ok(fd) => Some(fd),
+                        Err(desc) => {
+                            let rolled_back = proc.seccomp_state.pop_last_filter();
+                            proc.seccomp_state.no_new_privs = prev_no_new_privs;
+                            proc.seccomp_state.log_violations = prev_log_violations;
+                            proc.seccomp_installing = false;
+                            drop(proc);
+                            drop(rolled_back);
+                            drop(desc);
+                            return Err(SyscallError::EMFILE);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+            // Issue #109 §4.1: publish active seccomp flag (Release) AFTER the
+            // filter is installed and BEFORE releasing the PCB lock.
+            proc.sync_seccomp_or_pledge_flag();
 
             // Publish the new committed filter revision before the
             // installing flag is cleared.
@@ -632,7 +672,24 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     if sib.state != crate::process::ProcessState::Zombie
                         && sib.state != crate::process::ProcessState::Terminated
                     {
+                        if !sib.seccomp_state.is_ancestor_of(post_state) {
+                            let sib_pid = sib.pid;
+                            drop(sib);
+                            if let Some(fd) = installed_listener_fd {
+                                let leaked = proc_arc.lock().remove_fd(fd);
+                                drop(leaked);
+                            }
+                            if tsync_esrch {
+                                return Err(SyscallError::ESRCH);
+                            }
+                            return Ok(sib_pid);
+                        }
                         if sib.seccomp_state.sync_from(post_state).is_err() {
+                            drop(sib);
+                            if let Some(fd) = installed_listener_fd {
+                                let leaked = proc_arc.lock().remove_fd(fd);
+                                drop(leaked);
+                            }
                             return Err(SyscallError::ENOMEM);
                         }
                         sib.sync_seccomp_or_pledge_flag();
@@ -648,15 +705,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                 total_filters
             );
 
-            if let Some((prepared, fd_res, notif_file)) = listener_staging {
-                let desc = prepared.finalize(notif_file);
-                let listener_fd = match fd_res.install(desc) {
-                    Ok(fd) => fd,
-                    Err(desc) => {
-                        drop(desc);
-                        return Err(SyscallError::EMFILE);
-                    }
-                };
+            if let Some(listener_fd) = installed_listener_fd {
                 return Ok(listener_fd as usize);
             }
             Ok(0)
