@@ -2218,6 +2218,7 @@ fn fork_prepare_child_state(
 
             brk_start: parent_mm.brk_start,
             brk: parent_mm.brk,
+            mmap_base: parent_mm.mmap_base,
             next_mmap_addr: parent_mm.next_mmap_addr,
             vm_charged_bytes: parent_mm
                 .vm_charged_bytes

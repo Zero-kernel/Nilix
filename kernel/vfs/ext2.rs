@@ -18318,11 +18318,8 @@ impl Ext2Inode {
             // Clone fs for the I/O closure
             let fs_for_io = fs.clone();
 
-            // Allocate physical frame for new page
-            let alloc_pfn = || -> Option<u64> {
-                let frame = buddy_allocator::alloc_physical_pages(1)?;
-                Some(frame.start_address().as_u64() / PAGE_SIZE as u64)
-            };
+            // Allocate physical frame for new page (preserves retryable Busy contention).
+            let alloc_pfn = page_cache::alloc_page_cache_pfn;
 
             // Read page from cache, or load from disk if not cached
             let page = page_cache::read_page(
@@ -18361,11 +18358,10 @@ impl Ext2Inode {
                             u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
                         let offset_in_block = (global_offset % block_size as u64) as usize;
 
-                        // Fallible block buffer allocation inside page cache loader (up to 64 KiB).
+                        // Fallible block buffer allocation inside page cache loader (up to 64 KiB),
+                        // retrying with bounded clean-page reclaim under memory pressure.
                         let mut block_buf = Vec::new();
-                        if block_buf.try_reserve_exact(block_size).is_err() {
-                            return Err(());
-                        }
+                        page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)?;
                         block_buf.resize(block_size, 0u8);
                         let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
                             Ok(Some(b)) => Some(b),
@@ -20457,10 +20453,7 @@ impl Inode for Ext2Inode {
         let file_size = self.size.load(Ordering::Acquire);
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
         let fs_for_io = fs.clone();
-        let alloc_pfn = || -> Option<u64> {
-            let frame = buddy_allocator::alloc_physical_pages(1)?;
-            Some(frame.start_address().as_u64() / PAGE_SIZE as u64)
-        };
+        let alloc_pfn = page_cache::alloc_page_cache_pfn;
         let page = page_cache::read_page(
             cache_inode_id,
             page_index,
@@ -20487,9 +20480,7 @@ impl Inode for Ext2Inode {
                             u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
                         let offset_in_block = (global_offset % block_size as u64) as usize;
                         let mut block_buf = Vec::new();
-                        if block_buf.try_reserve_exact(block_size).is_err() {
-                            return Err(());
-                        }
+                        page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)?;
                         block_buf.resize(block_size, 0u8);
                         let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
                             Ok(Some(b)) => Some(b),

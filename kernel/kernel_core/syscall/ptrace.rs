@@ -735,16 +735,15 @@ fn peek_tracee_word(
                         Ok(())
                     })?;
                 } else {
-                    let is_lazy_zero = mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                        let len = mmap_region_len(*entry);
-                        let end = start.saturating_add(len);
-                        let f = entry.flags();
-                        page_base >= start
-                            && page_base < end
-                            && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                    });
+                    let is_lazy_zero =
+                        mm_guard
+                            .vma_containing(page_base)
+                            .is_some_and(|(_, entry)| {
+                                let f = entry.flags();
+                                (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                    && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                    && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                            });
                     if !is_lazy_zero {
                         return Err(SyscallError::EIO);
                     }
@@ -958,13 +957,11 @@ fn poke_tracee_word(
                                 // Refuse writing through read-only shared mappings; allow private
                                 // read-only text pages (Linux FOLL_FORCE breakpoint semantics).
                                 let is_shared_ro =
-                                    mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                                        let len = mmap_region_len(*entry);
-                                        let end = start.saturating_add(len);
-                                        page_base >= start
-                                            && page_base < end
-                                            && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
-                                    });
+                                    mm_guard
+                                        .vma_containing(page_base)
+                                        .is_some_and(|(_, entry)| {
+                                            (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
+                                        });
                                 if is_shared_ro {
                                     return (PresentCheck::Err(SyscallError::EIO), false);
                                 }
@@ -1096,21 +1093,20 @@ fn poke_tracee_word(
                             // charging any newly linked page-table frames to the tracee's
                             // cgroup via `FaultMemoryCharge::try_new_soft_deferred`.
                             let lazy_vma =
-                                mm_guard.mmap_regions.iter().find_map(|(&start, &entry)| {
-                                    let len = mmap_region_len(entry);
-                                    let end = start.saturating_add(len);
-                                    let f = entry.flags();
-                                    if page_base >= start
-                                        && page_base < end
-                                        && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                                    {
-                                        Some((start, len, f))
-                                    } else {
-                                        None
-                                    }
-                                });
+                                mm_guard
+                                    .vma_containing(page_base)
+                                    .and_then(|(start, entry)| {
+                                        let f = entry.flags();
+                                        if (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK)
+                                                == 0
+                                        {
+                                            Some((start, mmap_region_len(entry), f))
+                                        } else {
+                                            None
+                                        }
+                                    });
                             let Some((vma_start, vma_len, vma_flags)) = lazy_vma else {
                                 break 'step ChunkOutcome::Err(SyscallError::EIO);
                             };
@@ -1451,22 +1447,15 @@ where
                     {
                         StepOutcome::Err(SyscallError::EACCES)
                     } else {
-                        let is_shared_ro = mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                            let len = mmap_region_len(*entry);
-                            let end = start.saturating_add(len);
-                            page_base >= start
-                                && page_base < end
-                                && (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
+                        let vma = mm_guard.vma_containing(page_base);
+                        let is_shared_ro = vma.is_some_and(|(_, entry)| {
+                            (entry.flags() & MMAP_REGION_FLAG_SHARED) != 0
                         });
                         // Refuse installing a brand-new uprobe into a VMA currently
                         // undergoing `munmap`, `mremap`, or `MAP_FIXED` eviction.
                         let is_transient_on_install = !force_cow_restore
                             && expected_existing_byte.is_none()
-                            && mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                                let len = mmap_region_len(*entry);
-                                let end = start.saturating_add(len);
-                                page_base >= start && page_base < end && entry.has_transient()
-                            });
+                            && vma.is_some_and(|(_, entry)| entry.has_transient());
                         if is_shared_ro {
                             StepOutcome::Err(SyscallError::EACCES)
                         } else if is_transient_on_install {
@@ -4981,16 +4970,14 @@ fn read_remote_vm_chunk(
                     return if copied > 0 { Ok(copied) } else { Err(e) };
                 }
             } else {
-                let is_lazy_zero = mm_guard.mmap_regions.iter().any(|(&start, entry)| {
-                    let len = mmap_region_len(*entry);
-                    let end = start.saturating_add(len);
-                    let f = entry.flags();
-                    page_base >= start
-                        && page_base < end
-                        && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                });
+                let is_lazy_zero = mm_guard
+                    .vma_containing(page_base)
+                    .is_some_and(|(_, entry)| {
+                        let f = entry.flags();
+                        (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                    });
                 if !is_lazy_zero {
                     return if copied > 0 {
                         Ok(copied)
@@ -5301,24 +5288,24 @@ fn write_remote_vm_chunk(
                             })
                         }
                     } else {
-                        let lazy_vma = mm_guard.mmap_regions.iter().find_map(|(&start, &entry)| {
-                            let len = mmap_region_len(entry);
-                            let end = start.saturating_add(len);
-                            let f = entry.flags();
-                            let write_ok = (f & super::memory::MMAP_REGION_FLAG_PROT_WRITE) != 0
-                                || force_write;
-                            if page_base >= start
-                                && page_base < end
-                                && (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                                && write_ok
-                                && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                                && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                            {
-                                Some((start, len, f))
-                            } else {
-                                None
-                            }
-                        });
+                        let lazy_vma =
+                            mm_guard
+                                .vma_containing(page_base)
+                                .and_then(|(start, entry)| {
+                                    let f = entry.flags();
+                                    let write_ok = (f & super::memory::MMAP_REGION_FLAG_PROT_WRITE)
+                                        != 0
+                                        || force_write;
+                                    if (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                        && write_ok
+                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                                    {
+                                        Some((start, mmap_region_len(entry), f))
+                                    } else {
+                                        None
+                                    }
+                                });
                         let Some((vma_start, vma_len, vma_flags)) = lazy_vma else {
                             break 'step StepRes::Err(SyscallError::EFAULT);
                         };

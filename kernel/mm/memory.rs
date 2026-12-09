@@ -832,12 +832,15 @@ pub fn init() {
 
 /// Buddy low-watermark reclaim hook — evicts clean LRU page-cache
 /// pages first, then flushes cached empty slab pages if more frames are needed.
-fn buddy_low_watermark_reclaim(target_pages: usize) -> usize {
-    let mut freed = crate::page_cache::reclaim_pages(target_pages);
+fn buddy_low_watermark_reclaim(target_pages: usize) -> buddy_allocator::LowWatermarkReclaimOutcome {
+    let (mut freed, pc_busy) = crate::page_cache::reclaim_pages_with_status(target_pages);
     if freed < target_pages {
         freed = freed.saturating_add(crate::slab::reclaim_empty_slabs());
     }
-    freed
+    buddy_allocator::LowWatermarkReclaimOutcome {
+        reclaimed_pages: freed,
+        busy: pc_busy,
+    }
 }
 
 /// Scale kernel heap admission ceilings and
@@ -1996,6 +1999,18 @@ pub fn heap_free_bytes() -> usize {
 #[inline]
 pub fn slab_stats() -> crate::slab::SlabStats {
     crate::slab::stats()
+}
+
+/// Observability snapshot of SLUB per-CPU active-slab hit counters.
+#[inline]
+pub fn slab_per_cpu_stats() -> crate::slab::SlabPerCpuStats {
+    crate::slab::per_cpu_stats()
+}
+
+/// Drain per-CPU active slab slots back to their global size-class bins.
+#[inline]
+pub fn drain_slab_per_cpu_caches() -> usize {
+    crate::slab::drain_per_cpu_caches()
 }
 
 /// Flush cached empty slab pages back to the buddy allocator.

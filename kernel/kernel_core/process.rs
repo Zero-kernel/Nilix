@@ -2839,6 +2839,10 @@ pub struct MmState {
     /// Current program break
     pub brk: usize,
 
+    /// Randomized initial mmap placement floor (inherited across `fork()` and
+    /// re-randomized on `execve()`), used as the lower wrap-around boundary.
+    pub mmap_base: usize,
+
     /// Next auto-allocated mmap start address
     pub next_mmap_addr: usize,
 
@@ -3113,6 +3117,310 @@ pub const VMA_MADV_WIPEONFORK: u8 = 1 << 1;
 pub const VMA_MADV_DONTDUMP: u8 = 1 << 2;
 
 impl MmState {
+    /// O(log N) point lookup of the VMA `[base, base + entry.len())` containing
+    /// `addr` in `self.mmap_regions`.
+    #[inline]
+    pub fn vma_containing(&self, addr: usize) -> Option<(usize, crate::syscall::MmapEntry)> {
+        let (&base, &entry) = self.mmap_regions.range(..=addr).next_back()?;
+        let end = base.saturating_add(entry.len());
+        if addr < end {
+            Some((base, entry))
+        } else {
+            None
+        }
+    }
+
+    /// O(log N) half-open overlap probe for `[start, end)` against
+    /// `self.mmap_regions`, returning `Err(())` if an existing VMA entry's
+    /// `base + len` overflows `usize`.
+    pub fn has_vma_overlap_checked(&self, start: usize, end: usize) -> Result<bool, ()> {
+        if start >= end {
+            return Ok(false);
+        }
+        if let Some((&base, &entry)) = self.mmap_regions.range(..=start).next_back() {
+            let region_end = base.checked_add(entry.len()).ok_or(())?;
+            if start < region_end && end > base {
+                return Ok(true);
+            }
+        }
+        if let Some((&base, &entry)) = self
+            .mmap_regions
+            .range((
+                core::ops::Bound::Excluded(start),
+                core::ops::Bound::Excluded(end),
+            ))
+            .next()
+        {
+            let region_end = base.checked_add(entry.len()).ok_or(())?;
+            if start < region_end && end > base {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// O(log N) half-open overlap probe for `[start, end)` against
+    /// `self.mmap_regions` using saturating end arithmetic.
+    #[inline]
+    pub fn has_vma_overlap(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        if let Some((&base, &entry)) = self.mmap_regions.range(..=start).next_back() {
+            let region_end = base.saturating_add(entry.len());
+            if start < region_end && end > base {
+                return true;
+            }
+        }
+        if let Some((&base, &entry)) = self
+            .mmap_regions
+            .range((
+                core::ops::Bound::Excluded(start),
+                core::ops::Bound::Excluded(end),
+            ))
+            .next()
+        {
+            let region_end = base.saturating_add(entry.len());
+            if start < region_end && end > base {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Visit every VMA in `self.mmap_regions` overlapping `[start, end)` in
+    /// strictly ascending base-address order in O(log N + K) time.
+    pub fn for_each_overlapping_vma<E>(
+        &self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, crate::syscall::MmapEntry) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if start >= end {
+            return Ok(());
+        }
+        if let Some((&base, &entry)) = self.mmap_regions.range(..=start).next_back() {
+            if base.saturating_add(entry.len()) > start {
+                f(base, entry)?;
+            }
+        }
+        for (&base, &entry) in self.mmap_regions.range((
+            core::ops::Bound::Excluded(start),
+            core::ops::Bound::Excluded(end),
+        )) {
+            if base.saturating_add(entry.len()) > start {
+                f(base, entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return `true` if `[start, end)` overlaps any loaded ELF `PT_LOAD`
+    /// segment (main executable or dynamic linker, eager or demand-paged).
+    #[inline]
+    pub fn has_elf_segment_overlap(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        if let Some(segs) = self.elf_segments.as_deref() {
+            for &(seg_start, seg_end) in segs {
+                if seg_start < seg_end && start < seg_end && end > seg_start {
+                    return true;
+                }
+            }
+        }
+        if let Some(dsegs) = self.elf_demand_segments.as_deref() {
+            for seg in dsegs {
+                if seg.page_base < seg.page_end && start < seg.page_end && end > seg.page_base {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Find an unmapped, `align`-aligned half-open gap `[base, base + len)`
+    /// inside `[min_addr, max_addr)` that avoids all VMAs in `self.mmap_regions`,
+    /// all loaded ELF segments (`self.elf_segments` / `self.elf_demand_segments`),
+    /// and every active `(ex_lo, ex_hi)` range in `exclusions`.
+    ///
+    /// Searches bottom-up from `start_hint` up to `max_addr`, then wraps around
+    /// across `[min_addr, start_hint)` to reclaim freed `munmap` holes before
+    /// reporting exhaustion. Returns `None` on invalid parameters, address-space
+    /// exhaustion, or corrupt overflowing VMA bounds.
+    pub fn find_free_vma_gap(
+        &self,
+        start_hint: usize,
+        len: usize,
+        align: usize,
+        min_addr: usize,
+        max_addr: usize,
+        exclusions: &[(usize, usize)],
+    ) -> Option<usize> {
+        if len == 0 || !align.is_power_of_two() || align < 0x1000 {
+            return None;
+        }
+        let align_mask = align - 1;
+        let align_up = |a: usize| a.checked_add(align_mask).map(|v| v & !align_mask);
+
+        let min_aligned = align_up(min_addr)?;
+        let max_aligned = max_addr & !0xfff;
+        if min_aligned >= max_aligned || len > max_aligned - min_aligned {
+            return None;
+        }
+
+        let search_window = |lo: usize, cursor_limit: usize, end_limit: usize| -> Option<usize> {
+            let initial_cursor = align_up(lo)?;
+            if initial_cursor >= cursor_limit {
+                return None;
+            }
+            let mut cursor = initial_cursor;
+
+            // Single O(log N) predecessor probe at the original aligned start
+            // position. Any VMA with `base > initial_cursor` is visited by
+            // `vma_iter` below even if alignment rounds `cursor` past its base.
+            if let Some((&base, &entry)) = self.mmap_regions.range(..=initial_cursor).next_back() {
+                let region_end = base.checked_add(entry.len())?;
+                if region_end > cursor || base == cursor {
+                    let next_min = region_end.max(base.saturating_add(0x1000));
+                    cursor = align_up(next_min)?;
+                }
+            }
+            if cursor >= cursor_limit {
+                return None;
+            }
+
+            // Advance `c` past any fixed exclusion or loaded ELF segment
+            // overlapping `[c, c + len)` and return `(clear_cursor, next_obs_lo)`
+            // where `next_obs_lo` is the lowest start address of any remaining
+            // obstacle with `obs_end > clear_cursor` (`usize::MAX` if none).
+            let advance_past_fixed_obstacles = |mut c: usize| -> Option<(usize, usize)> {
+                loop {
+                    if c >= cursor_limit {
+                        return None;
+                    }
+                    let cand_end = c.checked_add(len)?;
+                    if cand_end > end_limit {
+                        return None;
+                    }
+                    let mut bumped = false;
+                    let mut next_obs_lo = usize::MAX;
+                    for &(ex_lo, ex_hi) in exclusions {
+                        if ex_lo < ex_hi && ex_hi > c {
+                            if cand_end > ex_lo {
+                                c = align_up(ex_hi)?;
+                                bumped = true;
+                                break;
+                            }
+                            next_obs_lo = next_obs_lo.min(ex_lo);
+                        }
+                    }
+                    if bumped {
+                        continue;
+                    }
+                    if let Some(segs) = self.elf_segments.as_deref() {
+                        for &(seg_start, seg_end) in segs {
+                            if seg_start < seg_end && seg_end > c {
+                                if cand_end > seg_start {
+                                    c = align_up(seg_end)?;
+                                    bumped = true;
+                                    break;
+                                }
+                                next_obs_lo = next_obs_lo.min(seg_start);
+                            }
+                        }
+                        if bumped {
+                            continue;
+                        }
+                    }
+                    if let Some(dsegs) = self.elf_demand_segments.as_deref() {
+                        for seg in dsegs {
+                            if seg.page_base < seg.page_end && seg.page_end > c {
+                                if cand_end > seg.page_base {
+                                    c = align_up(seg.page_end)?;
+                                    bumped = true;
+                                    break;
+                                }
+                                next_obs_lo = next_obs_lo.min(seg.page_base);
+                            }
+                        }
+                        if bumped {
+                            continue;
+                        }
+                    }
+                    return Some((c, next_obs_lo));
+                }
+            };
+
+            // Single ordered forward walk over all VMAs strictly after
+            // `initial_cursor` (anchored independently of the advancing
+            // `cursor` so 2 MiB alignment rounding never skips a spanning VMA):
+            // O(log N) initial seek plus O(1) amortized step per skipped VMA.
+            let mut vma_iter = self
+                .mmap_regions
+                .range((
+                    core::ops::Bound::Excluded(initial_cursor),
+                    core::ops::Bound::Excluded(end_limit),
+                ))
+                .peekable();
+
+            let (clear_cursor, mut next_obs_lo) = advance_past_fixed_obstacles(cursor)?;
+            cursor = clear_cursor;
+
+            loop {
+                if cursor >= cursor_limit {
+                    return None;
+                }
+                let cand_end = cursor.checked_add(len)?;
+                if cand_end > end_limit {
+                    return None;
+                }
+                if cand_end > next_obs_lo {
+                    let (new_cursor, new_next_obs_lo) = advance_past_fixed_obstacles(cursor)?;
+                    cursor = new_cursor;
+                    next_obs_lo = new_next_obs_lo;
+                    continue;
+                }
+
+                let mut hit_vma = false;
+                while let Some(&(&base, &entry)) = vma_iter.peek() {
+                    if base >= cand_end {
+                        break;
+                    }
+                    vma_iter.next();
+                    let region_end = base.checked_add(entry.len())?;
+                    if base < cursor && region_end <= cursor {
+                        continue;
+                    }
+                    let next_min = region_end.max(base.saturating_add(0x1000));
+                    if next_min > cursor {
+                        cursor = align_up(next_min)?;
+                    } else {
+                        cursor = align_up(cursor.checked_add(0x1000)?)?;
+                    }
+                    hit_vma = true;
+                    break;
+                }
+                if !hit_vma {
+                    return Some(cursor);
+                }
+            }
+        };
+
+        let hint = align_up(start_hint)
+            .unwrap_or(max_aligned)
+            .clamp(min_aligned, max_aligned);
+        if let Some(found) = search_window(hint, max_aligned, max_aligned) {
+            return Some(found);
+        }
+        if hint > min_aligned {
+            if let Some(found) = search_window(min_aligned, hint, max_aligned) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Return `true` if `page_base` belongs to a direct-map-unmapped
     /// `memfd_secret(447)` region (must never be read/written via `phys_to_virt`
     /// by `ptrace`, `process_vm_readv`/`writev`, or coredump).
@@ -3793,6 +4101,7 @@ impl MmState {
             saved_auxv: None,
             brk_start: 0,
             brk: 0,
+            mmap_base: next_mmap_addr,
             next_mmap_addr,
             vm_charged_bytes: 0,
             lazy_anon_resident_bytes: 0,
@@ -28213,5 +28522,252 @@ mod process_hotpath_tests {
         );
         assert!(Arc::ptr_eq(&child.lock().mm.lock().user_ns, &exec_ns));
         drop(owned_mm2);
+    }
+
+    #[test]
+    fn mm_vma_tree_point_and_overlap_queries() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let e1 = crate::syscall::MmapEntry::from_len_flags(0x4000, 0);
+        let e2 = crate::syscall::MmapEntry::from_len_flags(0x2000, 0);
+        let e3 = crate::syscall::MmapEntry::from_len_flags(0x3000, 0);
+        mm.mmap_regions
+            .try_insert(0x10_0001_0000, e1)
+            .expect("insert vma 1");
+        mm.mmap_regions
+            .try_insert(0x10_0002_0000, e2)
+            .expect("insert vma 2");
+        mm.mmap_regions
+            .try_insert(0x10_0002_2000, e3)
+            .expect("insert vma 3");
+
+        // Point lookups: before, start, interior, exclusive end, gap, adjacent boundary.
+        assert_eq!(mm.vma_containing(0x10_0000_ffff), None);
+        assert_eq!(
+            mm.vma_containing(0x10_0001_0000),
+            Some((0x10_0001_0000, e1))
+        );
+        assert_eq!(
+            mm.vma_containing(0x10_0001_3fff),
+            Some((0x10_0001_0000, e1))
+        );
+        assert_eq!(mm.vma_containing(0x10_0001_4000), None);
+        assert_eq!(
+            mm.vma_containing(0x10_0002_1fff),
+            Some((0x10_0002_0000, e2))
+        );
+        assert_eq!(
+            mm.vma_containing(0x10_0002_2000),
+            Some((0x10_0002_2000, e3))
+        );
+        assert_eq!(mm.vma_containing(0x10_0002_5000), None);
+
+        // Overlap queries: adjacent non-overlapping vs partial vs enclosing.
+        assert!(!mm.has_vma_overlap(0x10_0001_4000, 0x10_0002_0000));
+        assert_eq!(
+            mm.has_vma_overlap_checked(0x10_0001_4000, 0x10_0002_0000),
+            Ok(false)
+        );
+        assert!(mm.has_vma_overlap(0x10_0001_3000, 0x10_0001_5000));
+        assert!(mm.has_vma_overlap(0x10_0000_0000, 0x10_0003_0000));
+        assert_eq!(
+            mm.has_vma_overlap_checked(0x10_0002_1000, 0x10_0002_3000),
+            Ok(true)
+        );
+
+        // `for_each_overlapping_vma` visits strictly in ascending order including
+        // a predecessor starting before `start`.
+        let mut visited = alloc::vec::Vec::new();
+        mm.for_each_overlapping_vma::<()>(0x10_0001_2000, 0x10_0002_3000, |base, entry| {
+            visited.push((base, entry.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            visited,
+            alloc::vec![
+                (0x10_0001_0000, 0x4000),
+                (0x10_0002_0000, 0x2000),
+                (0x10_0002_2000, 0x3000),
+            ]
+        );
+
+        // Corrupt overflowing VMA is reported fail-closed by `has_vma_overlap_checked`.
+        mm.mmap_regions
+            .try_insert(usize::MAX - 0xfff, e1)
+            .expect("insert corrupt overflow entry");
+        assert_eq!(
+            mm.has_vma_overlap_checked(usize::MAX - 0x2000, usize::MAX),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn mm_vma_tree_find_free_gap_skips_obstacles_and_wraps_around() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let min = DEFAULT_MMAP_BASE;
+        let max = min + 0x20_000;
+        let page = 0x1000usize;
+
+        // Place a MAP_FIXED obstacle right at `min` and a reserved exclusion right after it.
+        let obstacle = crate::syscall::MmapEntry::from_len_flags(0x4000, 0);
+        mm.mmap_regions.try_insert(min, obstacle).unwrap();
+        let exclusions = [(min + 0x4000, min + 0x8000)];
+        assert_eq!(
+            mm.find_free_vma_gap(min, 0x2000, page, min, max, &exclusions),
+            Some(min + 0x8000),
+            "gap search must skip both VMA obstacle and reserved exclusion window"
+        );
+
+        // Occupy `[min + 0x10000, max)` and start hint near top -> must wrap around
+        // and reclaim the freed hole `[min + 0x8000, min + 0x10000)`.
+        let top_block = crate::syscall::MmapEntry::from_len_flags(0x10000, 0);
+        mm.mmap_regions
+            .try_insert(min + 0x10000, top_block)
+            .unwrap();
+        assert_eq!(
+            mm.find_free_vma_gap(min + 0x18000, 0x4000, page, min, max, &exclusions),
+            Some(min + 0x8000),
+            "wrap-around must reclaim freed hole below hint"
+        );
+
+        // Request larger than the only remaining 0x8000-byte hole returns None.
+        assert_eq!(
+            mm.find_free_vma_gap(min, 0x9000, page, min, max, &exclusions),
+            None
+        );
+        // Zero length and non-power-of-two alignment fail closed.
+        assert_eq!(mm.find_free_vma_gap(min, 0, page, min, max, &[]), None);
+        assert_eq!(mm.find_free_vma_gap(min, page, 0x3000, min, max, &[]), None);
+    }
+
+    #[test]
+    fn mm_vma_tree_find_free_gap_enforces_2m_hugetlb_alignment() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let min = DEFAULT_MMAP_BASE;
+        let max = min + 0x80_0000; // 8 MiB window
+        let align_2m = mm::HUGE_PAGE_2M_SIZE;
+
+        // Place a 4 KiB VMA at `min + 0x1000` (inside first 2 MiB slot) and
+        // an exclusion intersecting the second 2 MiB slot `[min + 2M, min + 4M)`.
+        let small = crate::syscall::MmapEntry::from_len_flags(0x1000, 0);
+        mm.mmap_regions.try_insert(min + 0x1000, small).unwrap();
+        let exclusions = [(min + align_2m + 0x2000, min + align_2m + 0x4000)];
+
+        assert_eq!(
+            mm.find_free_vma_gap(min, align_2m, align_2m, min, max, &exclusions),
+            Some(min + 2 * align_2m),
+            "2 MiB aligned gap search must skip occupied 2 MiB slots cleanly"
+        );
+
+        // Regression test: a 4 KiB VMA at a 2 MiB-aligned start `S`, immediately
+        // followed by a 2 MiB VMA `[S + 4 KiB, S + 2 MiB + 4 KiB)`. Predecessor
+        // alignment advances `cursor` to `S + 2 MiB`, and the iterator anchored
+        // at `Excluded(S)` must still see the spanning second VMA and land at
+        // `S + 4 MiB`.
+        let mut mm2 = MmState::new(min);
+        let spanning = crate::syscall::MmapEntry::from_len_flags(align_2m, 0);
+        mm2.mmap_regions.try_insert(min, small).unwrap();
+        mm2.mmap_regions.try_insert(min + 0x1000, spanning).unwrap();
+        assert_eq!(
+            mm2.find_free_vma_gap(min, align_2m, align_2m, min, max, &[]),
+            Some(min + 2 * align_2m),
+            "2 MiB alignment jump past predecessor must not skip a spanning VMA starting below S + 2 MiB"
+        );
+    }
+
+    #[test]
+    fn mm_vma_tree_find_free_gap_excludes_elf_and_demand_segments() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let min = DEFAULT_MMAP_BASE;
+        let max = min + 0x20_000;
+        let page = 0x1000usize;
+
+        // Record a loaded ELF / interpreter segment right at `[min, min + 0x6000)`.
+        mm.elf_segments = Some(Arc::new(alloc::vec![(min, min + 0x6000)]));
+        assert!(mm.has_elf_segment_overlap(min + 0x2000, min + 0x3000));
+        assert!(!mm.has_elf_segment_overlap(min + 0x6000, min + 0x7000));
+        assert_eq!(
+            mm.find_free_vma_gap(min, 0x2000, page, min, max, &[]),
+            Some(min + 0x6000),
+            "automatic gap search must skip loaded ELF / PT_INTERP segments"
+        );
+    }
+
+    #[test]
+    fn mm_vma_tree_wrap_preserves_randomized_mmap_base_and_resumes_cursor() {
+        let aslr_base = DEFAULT_MMAP_BASE + 0x0012_3000;
+        let mut mm = MmState::new(aslr_base);
+        assert_eq!(mm.mmap_base, aslr_base);
+        assert_eq!(mm.next_mmap_addr, aslr_base);
+
+        let page = 0x1000usize;
+        let max = aslr_base + 0x10_000;
+        // Fill upper half `[aslr_base + 0x4000, max)` and exhaust `next_mmap_addr` at `max`.
+        let upper = crate::syscall::MmapEntry::from_len_flags(0xc000, 0);
+        mm.mmap_regions
+            .try_insert(aslr_base + 0x4000, upper)
+            .unwrap();
+        mm.next_mmap_addr = max;
+
+        // First wrapped allocation must start at randomized `mm.mmap_base`, NOT `DEFAULT_MMAP_BASE`.
+        let first = mm
+            .find_free_vma_gap(mm.next_mmap_addr, page, page, mm.mmap_base, max, &[])
+            .expect("first wrapped allocation");
+        assert_eq!(first, aslr_base);
+        mm.mmap_regions
+            .try_insert(first, crate::syscall::MmapEntry::from_len_flags(page, 0))
+            .unwrap();
+        // Advancing `next_mmap_addr` to the end of the wrapped allocation lets the
+        // next search resume immediately at `aslr_base + page`.
+        mm.next_mmap_addr = first + page;
+        let second = mm
+            .find_free_vma_gap(mm.next_mmap_addr, page, page, mm.mmap_base, max, &[])
+            .expect("second wrapped allocation");
+        assert_eq!(second, aslr_base + page);
+    }
+
+    #[test]
+    fn mm_vma_tree_find_free_gap_single_pass_across_fragmented_vmas_and_obstacles() {
+        let mut mm = MmState::new(DEFAULT_MMAP_BASE);
+        let base = DEFAULT_MMAP_BASE;
+        let page = 0x1000usize;
+        // Create 16 small 4 KiB VMAs separated by 4 KiB holes (too small for a 16 KiB request),
+        // followed by an ELF segment and an exclusion window, then a valid 16 KiB gap.
+        for i in 0..16usize {
+            let addr = base + i * (2 * page);
+            mm.mmap_regions
+                .try_insert(addr, crate::syscall::MmapEntry::from_len_flags(page, 0))
+                .unwrap();
+        }
+        // Adjacent VMA pair right at the predecessor boundary to verify Included seek.
+        let adj_base = base + 32 * page;
+        mm.mmap_regions
+            .try_insert(adj_base, crate::syscall::MmapEntry::from_len_flags(page, 0))
+            .unwrap();
+        mm.mmap_regions
+            .try_insert(
+                adj_base + page,
+                crate::syscall::MmapEntry::from_len_flags(page, 0),
+            )
+            .unwrap();
+
+        let elf_lo = adj_base + 3 * page;
+        let elf_hi = elf_lo + 2 * page;
+        mm.elf_segments = Some(Arc::new(alloc::vec![(elf_lo, elf_hi)]));
+        let exclusions = [(elf_hi + page, elf_hi + 3 * page)];
+        let expected = elf_hi + 3 * page;
+        let max = expected + 8 * page;
+
+        assert_eq!(
+            mm.find_free_vma_gap(base, 4 * page, page, base, max, &exclusions),
+            Some(expected),
+            "single-pass scan must skip all small holes, adjacent VMAs, ELF segment, and exclusion"
+        );
+        // Also verify starting inside a predecessor whose end touches an adjacent VMA.
+        assert_eq!(
+            mm.find_free_vma_gap(adj_base, page, page, base, max, &exclusions),
+            Some(adj_base + 2 * page),
+            "Included iterator seek must not skip an adjacent VMA starting at predecessor end"
+        );
     }
 }

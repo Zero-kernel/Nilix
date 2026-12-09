@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::buddy_allocator;
-use crate::page_cache::{MemoryPressureHandler, PRESSURE_HANDLER};
+use crate::page_cache::PRESSURE_HANDLER;
 
 /// Process identifier type (kept local to avoid kernel_core dependency)
 pub type ProcessId = usize;
@@ -189,23 +189,30 @@ pub fn poll_and_handle_oom() {
         return;
     }
 
-    // Try to reclaim transient frame caches and page cache pages first.
+    // Try to reclaim transient frame caches, empty per-CPU/cached slabs, and
+    // clean page-cache pages before considering victim selection.
     let reclaim_target = cmp::max(nr_pages_needed, MIN_RECLAIM_PAGES);
     let transient = reclaim_transient_caches_nonblocking();
+    let slab_reclaimed = crate::slab::reclaim_empty_slabs();
+    let (pc_reclaimed, pc_contended) =
+        PRESSURE_HANDLER.on_memory_pressure_with_status(reclaim_target);
     let reclaimed = transient
         .reclaimed_pages
-        .saturating_add(PRESSURE_HANDLER.on_memory_pressure(reclaim_target));
+        .saturating_add(slab_reclaimed)
+        .saturating_add(pc_reclaimed);
 
     if !still_under_pressure(nr_pages_needed) {
         OOM_RUNNING.store(false, Ordering::Release);
         return;
     }
 
-    if transient.busy {
-        // Reclaimable blocks remained behind a contended transient-cache or
-        // buddy lock; rearm and defer victim selection rather than killing a
-        // task prematurely on transient lock contention.
-        rearm_pending(nr_pages_needed);
+    if reclaimed > 0 || transient.busy || pc_contended {
+        // Reclaim either just freed pages that buddy should retry before
+        // killing a process, or clean reclaimable pages remained behind a
+        // contended transient-cache, page-cache, or buddy lock.
+        if transient.busy || pc_contended {
+            rearm_pending(nr_pages_needed);
+        }
         OOM_RUNNING.store(false, Ordering::Release);
         return;
     }

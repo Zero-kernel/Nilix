@@ -1772,7 +1772,9 @@ pub(super) fn exec_from_bytes(
             mm.huge_ranges.clear();
             mm.sealed_ranges.clear();
             mm.reset_lazy_anon_cache_empty();
-            mm.next_mmap_addr = security::randomized_mmap_base(crate::process::DEFAULT_MMAP_BASE);
+            let new_mmap_base = security::randomized_mmap_base(crate::process::DEFAULT_MMAP_BASE);
+            mm.mmap_base = new_mmap_base;
+            mm.next_mmap_addr = new_mmap_base;
             mm.brk_start = load_result.brk_start;
             mm.brk = load_result.brk_start;
         }

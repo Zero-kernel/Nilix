@@ -3839,10 +3839,7 @@ impl Inode for RamFsInode {
         }
         self.has_cached_pages.store(true, Ordering::Release);
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
-        let alloc_pfn = || -> Option<u64> {
-            let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
-            Some(frame.start_address().as_u64() / mm::PAGE_SIZE as u64)
-        };
+        let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
         let page = mm::page_cache::read_page(
             self.cache_id,
             page_index,
