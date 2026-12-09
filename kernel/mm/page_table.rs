@@ -2121,6 +2121,12 @@ impl PageTableManager {
     ///
     /// Enforces domain mutation checks and rejects lower-half kernel-owned mappings,
     /// huge parents, and invalid intermediate frame addresses.
+    /// Physical address of this address space's root PML4 frame.
+    #[inline]
+    pub fn root_phys(&self) -> u64 {
+        self.root_phys
+    }
+
     pub fn lookup_present_leaf_mut(
         &mut self,
         page: Page<Size4KiB>,
@@ -2152,7 +2158,11 @@ impl PageTableManager {
         if !entry.flags().contains(PageTableFlags::PRESENT) {
             return Err(ReplacePageError::PageNotMapped);
         }
-        Ok(PresentLeafMut { entry })
+        Ok(PresentLeafMut {
+            entry,
+            root_phys: self.root_phys,
+            virt_addr: addr.as_u64(),
+        })
     }
 
     /// Return whether the exact 4 KiB leaf slot is structurally unused.
@@ -2226,6 +2236,26 @@ impl PageTableManager {
         flags: PageTableFlags,
         frame_allocator: &mut impl FrameAllocator<Size4KiB>,
     ) -> Result<(), MapError> {
+        self.map_page_with_rmap_flags(
+            page,
+            frame,
+            flags,
+            crate::rmap::RMAP_FLAG_ANON,
+            frame_allocator,
+        )
+    }
+
+    /// Map a single 4 KiB page while recording explicit reverse-mapping
+    /// classification flags (`RMAP_FLAG_ANON`, `RMAP_FLAG_FILE`, `RMAP_FLAG_SHARED`)
+    /// for lower-half user mappings.
+    pub fn map_page_with_rmap_flags(
+        &mut self,
+        page: Page,
+        frame: PhysFrame,
+        flags: PageTableFlags,
+        rmap_flags: u8,
+        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    ) -> Result<(), MapError> {
         use x86_64::structures::paging::mapper::MapToError;
 
         self.assert_domain_allows_mutation(page);
@@ -2289,7 +2319,7 @@ impl PageTableManager {
                 frame.start_address().as_u64(),
                 self.root_phys,
                 page.start_address().as_u64() as usize,
-                crate::rmap::RMAP_FLAG_ANON,
+                rmap_flags,
             );
         }
 
@@ -3593,15 +3623,19 @@ impl PageTableManager {
         pde_atomic.store(new_pde_raw, Ordering::Release);
 
         // Update reverse-mapping table from the single 2 MiB entry to 512 4 KiB
-        // entries and notify `hugetlb` that this span was split into order-0 pages.
+        // entries (preserving backing classification) and notify `hugetlb` that
+        // this span was split into order-0 pages.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
+        let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
+            .unwrap_or(crate::rmap::RMAP_FLAG_ANON)
+            & !crate::rmap::RMAP_FLAG_HUGE_2M;
         let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, va_2m);
         for i in 0..512usize {
             let _ = crate::rmap::rmap_add(
                 base_phys + (i as u64) * 4096,
                 self.root_phys,
                 va_2m + i * 4096,
-                crate::rmap::RMAP_FLAG_ANON,
+                sub_rflags,
             );
         }
         let _ = crate::hugetlb::notify_2m_hugepage_split(base_phys);
@@ -4284,6 +4318,14 @@ impl PageTableManager {
             }
         };
 
+        if let Some(frame) = removed_leaf {
+            let _ = crate::rmap::rmap_remove(
+                frame.start_address().as_u64(),
+                self.root_phys,
+                start_u as usize,
+            );
+        }
+
         let mut pruned = [None; 2];
         let mut pruned_len = 0usize;
         if table_empty(pt) {
@@ -4357,7 +4399,7 @@ impl PageTableManager {
         let pt = &mut *(phys_offset.wrapping_add(pde.addr().as_u64()) as *mut PageTable);
         let pte = &mut pt[p1];
         let flags = pte.flags();
-        if flags.contains(PageTableFlags::PRESENT) {
+        let removed = if flags.contains(PageTableFlags::PRESENT) {
             if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
                 None
             } else {
@@ -4381,7 +4423,15 @@ impl PageTableManager {
                     None
                 }
             }
+        };
+        if let Some(frame) = removed {
+            let _ = crate::rmap::rmap_remove(
+                frame.start_address().as_u64(),
+                self.root_phys,
+                start_u as usize,
+            );
         }
+        removed
     }
 
     /// 转换虚拟地址到物理地址
@@ -5066,6 +5116,8 @@ pub enum ContiguousUnmapOutcome {
 /// without a second 4-level walk or exposing raw `PageTableEntry` writes.
 pub struct PresentLeafMut<'a> {
     entry: &'a mut PageTableEntry,
+    root_phys: u64,
+    virt_addr: u64,
 }
 
 impl PresentLeafMut<'_> {
@@ -5086,7 +5138,24 @@ impl PresentLeafMut<'_> {
         new_frame: PhysFrame<Size4KiB>,
         flags: PageTableFlags,
     ) -> Result<(), ReplacePageError> {
-        replace_present_leaf(self.entry, expected_frame, new_frame, flags)
+        replace_present_leaf(self.entry, expected_frame, new_frame, flags)?;
+        if self.virt_addr < USER_HALF_END && expected_frame != new_frame {
+            let va = self.virt_addr as usize;
+            let _ = crate::rmap::rmap_remove(
+                expected_frame.start_address().as_u64(),
+                self.root_phys,
+                va,
+            );
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                let _ = crate::rmap::rmap_add(
+                    new_frame.start_address().as_u64(),
+                    self.root_phys,
+                    va,
+                    crate::rmap::RMAP_FLAG_ANON,
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7958,23 +8027,31 @@ mod tests {
             .expect("map user page");
         assert_eq!(crate::rmap::rmap_mapping_count(0x2200_0000), 1);
 
-        // 2. Unmap -> rmap count drops back to 0.
-        let mut unmapped_count = 0usize;
-        mgr.unmap_user_range_no_flush(va, 4096, |_, frame| {
-            assert_eq!(frame, f_orig);
-            unmapped_count += 1;
-        });
-        assert_eq!(unmapped_count, 1);
+        // 2. Exercise CoW leaf replacement (`PresentLeafMut::replace`) -> old frame
+        // drops to 0 while replacement frame becomes 1.
+        let leaf = mgr
+            .lookup_present_leaf_mut(page)
+            .expect("lookup present user leaf");
+        leaf.replace(f_orig, f_cow, uflags)
+            .expect("CoW leaf replace");
         assert_eq!(crate::rmap::rmap_mapping_count(0x2200_0000), 0);
-
-        // 3. Map a second frame at the same VA, then unmap cleanly.
-        mgr.map_user_pages_no_flush(page, &[f_cow], uflags, 0, &mut alloc)
-            .expect("remap cow frame");
         assert_eq!(crate::rmap::rmap_mapping_count(0x2200_1000), 1);
-        mgr.unmap_user_range_no_flush(va, 4096, |_, _| {});
+
+        // 3. Single-page MADV_DONTNEED unmap (`unmap_single_user_page_no_flush`) -> 0.
+        let cleared = unsafe { mgr.unmap_single_user_page_no_flush(va) };
+        assert_eq!(cleared, Some(f_cow));
         assert_eq!(crate::rmap::rmap_mapping_count(0x2200_1000), 0);
 
-        // 4. Map a 2 MiB user huge page -> rmap records 1 huge entry, then unmap -> 0.
+        // 4. Re-map and exercise single-page munmap (`unmap_single_user_page_and_prune_no_flush`) -> 0.
+        mgr.map_user_pages_no_flush(page, &[f_orig], uflags, 0, &mut alloc)
+            .expect("remap orig");
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_0000), 1);
+        let (pruned_leaf, _, _) = unsafe { mgr.unmap_single_user_page_and_prune_no_flush(va) };
+        assert_eq!(pruned_leaf, Some(f_orig));
+        assert_eq!(crate::rmap::rmap_mapping_count(0x2200_0000), 0);
+
+        // 5. Map a 2 MiB user huge page -> both head and interior subpage #7 resolve
+        // to exact mapped virtual addresses, then unmap -> both drop to 0.
         let huge_phys = 0x2400_0000u64;
         let huge_va = VirtAddr::new(0x0080_0000);
         let mut table_pool = [
@@ -7991,6 +8068,11 @@ mod tests {
         )
         .expect("map 2M huge page");
         assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 1);
+        let mut interior = [crate::rmap::RmapEntry::default(); 2];
+        let interior_res =
+            crate::rmap::rmap_collect_for_frame_checked(huge_phys + 7 * 4096, &mut interior);
+        assert_eq!(interior_res.entries, 1);
+        assert_eq!(interior[0].va, 0x0080_0000 + 7 * 4096);
 
         // Unmap the entire 2 MiB huge page cleanly -> rmap count drops to 0.
         let mut huge_subpages = 0usize;
@@ -7999,5 +8081,6 @@ mod tests {
         });
         assert_eq!(huge_subpages, 512);
         assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 0);
+        assert_eq!(crate::rmap::rmap_mapping_count(huge_phys + 7 * 4096), 0);
     }
 }

@@ -57,6 +57,30 @@ pub struct RmapStats {
     pub overflow_drops: u64,
 }
 
+/// Checked reverse-mapping count result exposing shard saturation.
+///
+/// When `incomplete` is `true`, at least one registration hashing to the
+/// queried frame's shard (or its covering 2 MiB head shard) was previously
+/// dropped due to saturation; callers requiring completeness MUST fall back to
+/// an address-space page-table walk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RmapCountResult {
+    pub count: usize,
+    pub incomplete: bool,
+}
+
+/// Checked reverse-mapping collection result exposing shard saturation or
+/// output-buffer truncation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RmapCollectResult {
+    /// Number of entries written into the caller's output slice.
+    pub entries: usize,
+    /// Total matching entries observed across exact and covering 2 MiB mappings.
+    pub total_matching: usize,
+    /// `true` if shard overflow occurred on an affected shard OR `total_matching > out.len()`.
+    pub incomplete: bool,
+}
+
 #[derive(Clone, Copy)]
 struct RmapSlot {
     phys_addr: u64,
@@ -87,6 +111,7 @@ impl RmapSlot {
 struct RmapShard {
     initialized: bool,
     count: usize,
+    overflow_drops: u64,
     free_head: u16,
     buckets: [u16; RMAP_BUCKETS_PER_SHARD],
     slots: [RmapSlot; RMAP_SLOTS_PER_SHARD],
@@ -97,6 +122,7 @@ impl RmapShard {
         Self {
             initialized: false,
             count: 0,
+            overflow_drops: 0,
             free_head: NONE_SLOT,
             buckets: [NONE_SLOT; RMAP_BUCKETS_PER_SHARD],
             slots: [RmapSlot::empty(); RMAP_SLOTS_PER_SHARD],
@@ -143,6 +169,7 @@ impl RmapShard {
 
         let idx = self.free_head;
         if idx == NONE_SLOT {
+            self.overflow_drops = self.overflow_drops.saturating_add(1);
             return Err(());
         }
         let slot = &mut self.slots[idx as usize];
@@ -220,44 +247,77 @@ impl RmapShard {
         removed
     }
 
-    fn collect_for_frame(&self, phys_addr: u64, out: &mut [RmapEntry]) -> usize {
-        if !self.initialized || self.count == 0 || out.is_empty() {
-            return 0;
+    fn lookup_flags(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
+        if !self.initialized || self.count == 0 {
+            return None;
         }
         let b = Self::bucket_idx(phys_addr);
-        let mut n = 0usize;
         let mut cur = self.buckets[b];
-        while cur != NONE_SLOT && n < out.len() {
+        while cur != NONE_SLOT {
             let slot = &self.slots[cur as usize];
-            if slot.phys_addr == phys_addr {
-                out[n] = RmapEntry {
-                    phys_addr: slot.phys_addr,
-                    as_id: slot.as_id,
-                    va: slot.va,
-                    flags: slot.flags,
-                };
-                n += 1;
+            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                return Some(slot.flags);
             }
             cur = slot.hash_next;
         }
-        n
+        None
     }
 
-    fn mapping_count(&self, phys_addr: u64) -> usize {
+    fn collect_matching(
+        &self,
+        key_phys: u64,
+        out_phys: u64,
+        va_offset: usize,
+        require_huge_2m: bool,
+        out: &mut [RmapEntry],
+        written: &mut usize,
+    ) -> (usize, bool) {
+        let incomplete = self.overflow_drops > 0;
         if !self.initialized || self.count == 0 {
-            return 0;
+            return (0, incomplete);
         }
-        let b = Self::bucket_idx(phys_addr);
+        let b = Self::bucket_idx(key_phys);
+        let mut matched = 0usize;
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == key_phys
+                && (!require_huge_2m || (slot.flags & RMAP_FLAG_HUGE_2M) != 0)
+            {
+                matched += 1;
+                if *written < out.len() {
+                    out[*written] = RmapEntry {
+                        phys_addr: out_phys,
+                        as_id: slot.as_id,
+                        va: slot.va.wrapping_add(va_offset),
+                        flags: slot.flags,
+                    };
+                    *written += 1;
+                }
+            }
+            cur = slot.hash_next;
+        }
+        (matched, incomplete)
+    }
+
+    fn count_matching(&self, key_phys: u64, require_huge_2m: bool) -> (usize, bool) {
+        let incomplete = self.overflow_drops > 0;
+        if !self.initialized || self.count == 0 {
+            return (0, incomplete);
+        }
+        let b = Self::bucket_idx(key_phys);
         let mut n = 0usize;
         let mut cur = self.buckets[b];
         while cur != NONE_SLOT {
             let slot = &self.slots[cur as usize];
-            if slot.phys_addr == phys_addr {
+            if slot.phys_addr == key_phys
+                && (!require_huge_2m || (slot.flags & RMAP_FLAG_HUGE_2M) != 0)
+            {
                 n += 1;
             }
             cur = slot.hash_next;
         }
-        n
+        (n, incomplete)
     }
 }
 
@@ -365,24 +425,113 @@ impl RmapTable {
         removed
     }
 
-    /// Copy up to `out.len()` reverse mappings for `phys_addr` into `out` and
-    /// drop the leaf shard lock before returning so callers can safely inspect
-    /// or unmap page tables without lock inversion.
-    pub fn collect_for_frame(&self, phys_addr: u64, out: &mut [RmapEntry]) -> usize {
+    /// Look up the classification flags for a specific `(phys_addr, as_id, va)` mapping
+    /// (checking both exact 4 KiB entry and any covering 2 MiB huge entry).
+    pub fn lookup_flags(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
         let phys_aligned = phys_addr & !0xfff;
-        self.lookups.fetch_add(1, Ordering::Relaxed);
-        with_shard_lock(self.shard_for(phys_aligned), |shard| {
-            shard.collect_for_frame(phys_aligned, out)
-        })
+        let va_aligned = va & !0xfff;
+        if let Some(flags) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.lookup_flags(phys_aligned, as_id, va_aligned)
+        }) {
+            return Some(flags);
+        }
+        let huge_head = phys_aligned & !0x1f_ffff;
+        let sub_off = (phys_aligned - huge_head) as usize;
+        if sub_off != 0 && va_aligned >= sub_off {
+            let huge_va = va_aligned - sub_off;
+            if (huge_va & 0x1f_ffff) == 0 {
+                if let Some(flags) = with_shard_lock(self.shard_for(huge_head), |shard| {
+                    shard.lookup_flags(huge_head, as_id, huge_va)
+                }) {
+                    if (flags & RMAP_FLAG_HUGE_2M) != 0 {
+                        return Some(flags);
+                    }
+                }
+            }
+        }
+        None
     }
 
-    /// Return the exact count of tracked mappings referencing `phys_addr`.
-    pub fn mapping_count(&self, phys_addr: u64) -> usize {
+    /// Copy up to `out.len()` reverse mappings for `phys_addr` (including any
+    /// covering 2 MiB huge-page mapping whose interior contains `phys_addr`) into
+    /// `out`, dropping leaf shard locks before returning.
+    ///
+    /// Reports `incomplete = true` if any queried shard previously suffered
+    /// overflow saturation OR if `total_matching > out.len()`.
+    pub fn collect_for_frame_checked(
+        &self,
+        phys_addr: u64,
+        out: &mut [RmapEntry],
+    ) -> RmapCollectResult {
         let phys_aligned = phys_addr & !0xfff;
+        let huge_head = phys_aligned & !0x1f_ffff;
+        let sub_offset = (phys_aligned - huge_head) as usize;
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        with_shard_lock(self.shard_for(phys_aligned), |shard| {
-            shard.mapping_count(phys_aligned)
-        })
+
+        let mut written = 0usize;
+        let (mut total_matching, mut incomplete) =
+            with_shard_lock(self.shard_for(phys_aligned), |shard| {
+                shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
+            });
+
+        if sub_offset != 0 {
+            let (huge_matched, huge_incomplete) =
+                with_shard_lock(self.shard_for(huge_head), |shard| {
+                    shard.collect_matching(
+                        huge_head,
+                        phys_aligned,
+                        sub_offset,
+                        true,
+                        out,
+                        &mut written,
+                    )
+                });
+            total_matching += huge_matched;
+            incomplete |= huge_incomplete;
+        }
+        if total_matching > out.len() {
+            incomplete = true;
+        }
+
+        RmapCollectResult {
+            entries: written,
+            total_matching,
+            incomplete,
+        }
+    }
+
+    /// Copy up to `out.len()` reverse mappings for `phys_addr` into `out` and
+    /// drop leaf shard locks before returning.
+    pub fn collect_for_frame(&self, phys_addr: u64, out: &mut [RmapEntry]) -> usize {
+        self.collect_for_frame_checked(phys_addr, out).entries
+    }
+
+    /// Return the count of tracked mappings referencing `phys_addr` (including
+    /// any covering 2 MiB huge-page entry) along with an `incomplete` flag when
+    /// an affected shard experienced overflow drops.
+    pub fn mapping_count_checked(&self, phys_addr: u64) -> RmapCountResult {
+        let phys_aligned = phys_addr & !0xfff;
+        let huge_head = phys_aligned & !0x1f_ffff;
+        let sub_offset = (phys_aligned - huge_head) as usize;
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+
+        let (mut count, mut incomplete) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.count_matching(phys_aligned, false)
+        });
+        if sub_offset != 0 {
+            let (huge_count, huge_incomplete) =
+                with_shard_lock(self.shard_for(huge_head), |shard| {
+                    shard.count_matching(huge_head, true)
+                });
+            count += huge_count;
+            incomplete |= huge_incomplete;
+        }
+        RmapCountResult { count, incomplete }
+    }
+
+    /// Return the count of tracked mappings referencing `phys_addr`.
+    pub fn mapping_count(&self, phys_addr: u64) -> usize {
+        self.mapping_count_checked(phys_addr).count
     }
 
     pub fn stats(&self) -> RmapStats {
@@ -415,13 +564,28 @@ pub fn rmap_remove_all_for_frame(phys_addr: u64) -> usize {
 }
 
 #[inline]
+pub fn rmap_lookup_flags(phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
+    KERNEL_RMAP.lookup_flags(phys_addr, as_id, va)
+}
+
+#[inline]
 pub fn rmap_collect_for_frame(phys_addr: u64, out: &mut [RmapEntry]) -> usize {
     KERNEL_RMAP.collect_for_frame(phys_addr, out)
 }
 
 #[inline]
+pub fn rmap_collect_for_frame_checked(phys_addr: u64, out: &mut [RmapEntry]) -> RmapCollectResult {
+    KERNEL_RMAP.collect_for_frame_checked(phys_addr, out)
+}
+
+#[inline]
 pub fn rmap_mapping_count(phys_addr: u64) -> usize {
     KERNEL_RMAP.mapping_count(phys_addr)
+}
+
+#[inline]
+pub fn rmap_mapping_count_checked(phys_addr: u64) -> RmapCountResult {
+    KERNEL_RMAP.mapping_count_checked(phys_addr)
 }
 
 #[inline]
@@ -483,5 +647,54 @@ mod tests {
 
         assert_eq!(table.remove_all_for_frame(frame), RMAP_SLOTS_PER_SHARD);
         assert_eq!(table.stats().active_entries, 0);
+        // Any frame hashing to the saturated shard continues reporting `incomplete = true`
+        // so callers know a registration in that shard was previously dropped.
+        let chk = table.mapping_count_checked(frame);
+        assert_eq!(chk.count, 0);
+        assert!(chk.incomplete);
+        // Interior frame sharing the saturated 2 MiB head shard also reports `incomplete = true`.
+        assert!(table.mapping_count_checked(frame + 0x1000).incomplete);
+        // A 2 MiB-aligned frame hashing to an untouched shard still reports `incomplete = false`.
+        let untouched = 0x0060_0000u64;
+        assert!(!table.mapping_count_checked(untouched).incomplete);
+    }
+
+    #[test]
+    fn rmap_interior_2m_lookup_resolves_subpage_va_and_truncation() {
+        let table = RmapTable::new();
+        let huge_phys = 0x0080_0000u64;
+        let huge_va = 0x4000_0000usize;
+        assert!(table.add(huge_phys, 7, huge_va, RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M));
+        assert!(table.add(
+            huge_phys,
+            9,
+            huge_va + 0x20_0000,
+            RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M | RMAP_FLAG_SHARED
+        ));
+
+        // Interior subpage (page #5 inside the 2 MiB huge leaf) must resolve both
+        // covering huge mappings with exact adjusted virtual addresses.
+        let sub_phys = huge_phys + 5 * 0x1000;
+        let cnt = table.mapping_count_checked(sub_phys);
+        assert_eq!(cnt.count, 2);
+        assert!(!cnt.incomplete);
+
+        let mut one = [RmapEntry::default(); 1];
+        let truncated = table.collect_for_frame_checked(sub_phys, &mut one);
+        assert_eq!(truncated.entries, 1);
+        assert_eq!(truncated.total_matching, 2);
+        assert!(truncated.incomplete);
+
+        let mut two = [RmapEntry::default(); 2];
+        let full = table.collect_for_frame_checked(sub_phys, &mut two);
+        assert_eq!(full.entries, 2);
+        assert_eq!(full.total_matching, 2);
+        assert!(!full.incomplete);
+        assert!(two
+            .iter()
+            .any(|e| e.phys_addr == sub_phys && e.as_id == 7 && e.va == huge_va + 5 * 0x1000));
+        assert!(two.iter().any(|e| e.phys_addr == sub_phys
+            && e.as_id == 9
+            && e.va == huge_va + 0x20_0000 + 5 * 0x1000));
     }
 }

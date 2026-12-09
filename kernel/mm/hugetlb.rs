@@ -225,6 +225,15 @@ impl HugeTlb2MState {
         self.checked_out.len().saturating_add(self.hugetlbfs_in_use)
     }
 
+    /// Number of persistent (non-surplus) 2 MiB hugepages currently owned by the
+    /// static pool (`total - surplus`). Used when deciding static-pool growth,
+    /// shrinkage, retention, and readmission so active surplus allocations never
+    /// cause configured static hugepages to be discarded.
+    #[inline]
+    fn persistent_total(&self) -> usize {
+        self.total.saturating_sub(self.surplus)
+    }
+
     #[inline]
     fn stats(&self) -> HugeTlbPoolStats {
         HugeTlbPoolStats {
@@ -299,17 +308,18 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             return Err(());
         }
 
-        // Record desired target and decide whether we need to grow or shrink.
+        // Record desired target and decide whether we need to grow or shrink
+        // based on persistent (non-surplus) pages.
         let need_grow = self.with_state(|st| {
             st.target_nr = target;
-            target > st.total
+            target > st.persistent_total()
         });
 
         if need_grow {
             loop {
                 if let Some(done) = self.with_state(|st| {
                     let cur_target = st.target_nr.min(self.cap);
-                    if st.total >= cur_target {
+                    if st.persistent_total() >= cur_target || st.total >= self.cap {
                         Some(st.total)
                     } else {
                         None
@@ -334,11 +344,14 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                         .checked_out
                         .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                         .is_ok();
-                    if st.total < cur_target && checked_ok && st.free_frames.try_reserve(1).is_ok()
+                    if st.persistent_total() < cur_target
+                        && st.total < self.cap
+                        && checked_ok
+                        && st.free_frames.try_reserve(1).is_ok()
                     {
                         st.free_frames.push(phys);
                         st.total += 1;
-                        if st.total >= cur_target {
+                        if st.persistent_total() >= cur_target || st.total >= self.cap {
                             Some(st.total)
                         } else {
                             None
@@ -362,12 +375,14 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 let mut to_free = [0u64; 32];
                 let mut free_count = 0usize;
                 let final_total = self.with_state(|st| {
-                    let effective_target = st.target_nr.max(st.in_use());
+                    let persistent = st.persistent_total();
+                    let persistent_in_use = st.in_use().saturating_sub(st.surplus);
+                    let effective_target = st.target_nr.max(persistent_in_use);
                     let pinned = st.pinned_in_free();
-                    if st.total <= effective_target {
+                    if persistent <= effective_target {
                         Some(st.total)
                     } else {
-                        let removable = (st.total - effective_target)
+                        let removable = (persistent - effective_target)
                             .min(st.free_frames.len().saturating_sub(pinned))
                             .min(to_free.len());
                         if removable == 0 {
@@ -592,7 +607,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 st.surplus -= 1;
                 st.total = st.total.saturating_sub(1);
                 Action::FreeUsed
-            } else if st.total <= st.target_nr && st.total <= self.cap {
+            } else if st.persistent_total() <= st.target_nr && st.total <= self.cap {
                 st.total = st.total.saturating_sub(1);
                 Action::ScrubAndReturn
             } else {
@@ -619,7 +634,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                         .checked_out
                         .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                         .is_ok();
-                    if st.total < st.target_nr
+                    if st.persistent_total() < st.target_nr
                         && st.total < self.cap
                         && checked_ok
                         && st.free_frames.try_reserve(1).is_ok()
@@ -681,7 +696,8 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             return false;
         }
         self.with_state(|st| {
-            st.checked_out.contains(&phys_base) || (st.total < st.target_nr && st.total < self.cap)
+            st.checked_out.contains(&phys_base)
+                || (st.persistent_total() < st.target_nr && st.total < self.cap)
         })
     }
 
@@ -713,7 +729,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         self.with_state(|st| {
             if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
                 st.checked_out.swap_remove(pos);
-                if st.total <= st.target_nr
+                if st.persistent_total() <= st.target_nr
                     && st.total <= self.cap
                     && st.free_frames.try_reserve(1).is_ok()
                 {
@@ -732,7 +748,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 .checked_out
                 .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                 .is_ok();
-            if st.total < st.target_nr
+            if st.persistent_total() < st.target_nr
                 && st.total < self.cap
                 && checked_ok
                 && st.free_frames.try_reserve(1).is_ok()
@@ -758,11 +774,11 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         let want_scrub_and_keep = self.with_state(|st| {
             if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
                 st.checked_out.swap_remove(pos);
-                let keep = st.total <= st.target_nr && st.total <= self.cap;
+                let keep = st.persistent_total() <= st.target_nr && st.total <= self.cap;
                 st.total = st.total.saturating_sub(1);
                 keep
             } else {
-                st.total < st.target_nr && st.total < self.cap
+                st.persistent_total() < st.target_nr && st.total < self.cap
             }
         });
         if !want_scrub_and_keep {
@@ -782,7 +798,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 .checked_out
                 .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
                 .is_ok();
-            if st.total < st.target_nr
+            if st.persistent_total() < st.target_nr
                 && st.total < self.cap
                 && checked_ok
                 && st.free_frames.try_reserve(1).is_ok()
@@ -1000,19 +1016,26 @@ impl HugePage2MBacking {
     }
 
     /// Read bytes from `[offset..offset + dst.len()]` inside this 2 MiB page.
-    pub fn read_at(&self, offset: usize, dst: &mut [u8]) {
+    /// Validates the full range with overflow-safe arithmetic in all builds.
+    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), ()> {
+        const SPAN: usize = HugePageSize::Size2M.bytes();
         let len = dst.len();
-        if len == 0 {
-            return;
+        let end = offset.checked_add(len).ok_or(())?;
+        if end > SPAN {
+            return Err(());
         }
-        debug_assert!(offset + len <= HugePageSize::Size2M.bytes());
+        if len == 0 {
+            return Ok(());
+        }
         #[cfg(not(feature = "host_harness"))]
         {
             let virt = crate::phys_to_virt(PhysAddr::new(self.phys_base + offset as u64));
             // SAFETY: `self.phys_base` is an exclusively owned 2 MiB physical span
-            // accessible through the direct physical map, and `offset + len <= 2 MiB`.
+            // accessible through the direct physical map, and `offset + len <= 2 MiB`
+            // was validated above in all builds.
             let src = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), len) };
             dst.copy_from_slice(src);
+            Ok(())
         }
         #[cfg(feature = "host_harness")]
         {
@@ -1023,28 +1046,34 @@ impl HugePage2MBacking {
             if avail < len {
                 dst[avail..].fill(0);
             }
+            Ok(())
         }
     }
 
     /// Write `src` into `[offset..offset + src.len()]` inside this 2 MiB page.
+    /// Validates the full range with overflow-safe arithmetic in all builds.
     pub fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<(), ()> {
+        const SPAN: usize = HugePageSize::Size2M.bytes();
         let len = src.len();
+        let end = offset.checked_add(len).ok_or(())?;
+        if end > SPAN {
+            return Err(());
+        }
         if len == 0 {
             return Ok(());
         }
-        debug_assert!(offset + len <= HugePageSize::Size2M.bytes());
         #[cfg(not(feature = "host_harness"))]
         {
             let virt = crate::phys_to_virt(PhysAddr::new(self.phys_base + offset as u64));
             // SAFETY: `self.phys_base` is an exclusively owned 2 MiB physical span
-            // accessible through the direct physical map, and `offset + len <= 2 MiB`.
+            // accessible through the direct physical map, and `offset + len <= 2 MiB`
+            // was validated above in all builds.
             let dst = unsafe { core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), len) };
             dst.copy_from_slice(src);
             Ok(())
         }
         #[cfg(feature = "host_harness")]
         {
-            let end = offset + len;
             if end > self.host_buf.len() {
                 self.host_buf
                     .try_reserve(end - self.host_buf.len())
@@ -1056,16 +1085,18 @@ impl HugePage2MBacking {
         }
     }
 
-    /// Zero `[start..end]` inside this 2 MiB page (used when truncating within a page).
+    /// Zero `[start..end]` clamped safely to the 2 MiB span in all builds.
     pub fn zero_range(&mut self, start: usize, end: usize) {
+        const SPAN: usize = HugePageSize::Size2M.bytes();
+        let start = start.min(SPAN);
+        let end = end.min(SPAN);
         if start >= end {
             return;
         }
-        let end = end.min(HugePageSize::Size2M.bytes());
         #[cfg(not(feature = "host_harness"))]
         {
             let virt = crate::phys_to_virt(PhysAddr::new(self.phys_base + start as u64));
-            // SAFETY: exclusively owned 2 MiB physical span; `end <= 2 MiB`.
+            // SAFETY: exclusively owned 2 MiB physical span; `start < end <= 2 MiB`.
             unsafe {
                 core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, end - start);
             }
@@ -1275,5 +1306,57 @@ mod tests {
         assert_eq!(pool.stats().total, 0);
         assert_eq!(pool.stats().reserved, 0);
         assert_eq!(pool.stats().surplus, 0);
+    }
+
+    #[test]
+    fn hugetlb_static_return_ignores_active_surplus_and_backing_enforces_bounds() {
+        let pool = PhysicalHugeTlbPool::new(MockHuge2MBackend::new(4), 2, 64);
+
+        // Configure 1 persistent static huge page, check it out to a mapping,
+        // and also allocate 1 surplus page for hugetlbfs -> total=2, target_nr=1, surplus=1.
+        assert_eq!(pool.set_nr_hugepages(1), Ok(1));
+        let static_span = pool.pop_pooled().expect("pop configured static 2M span");
+        let surplus_span = pool
+            .acquire_hugetlbfs_frame()
+            .expect("acquire 1 surplus hugetlbfs span");
+        assert_eq!(pool.stats().total, 2);
+        assert_eq!(pool.stats().surplus, 1);
+        assert_eq!(pool.stats().free, 0);
+
+        // Exiting the mapping MUST retain its static span (persistent_total=1 <= target_nr=1),
+        // even though total=2 > target_nr=1 due to the active surplus page.
+        assert!(pool.try_return_used(static_span));
+        assert_eq!(pool.stats().total, 2);
+        assert_eq!(pool.stats().free, 1);
+        assert_eq!(pool.stats().surplus, 1);
+
+        // Releasing the surplus hugetlbfs span leaves the 1 configured static page intact!
+        pool.release_hugetlbfs_frame(surplus_span);
+        assert_eq!(pool.stats().total, 1);
+        assert_eq!(pool.stats().free, 1);
+        assert_eq!(pool.stats().surplus, 0);
+        assert_eq!(pool.set_nr_hugepages(0), Ok(0));
+        assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 0);
+
+        // Safe backing API bounds checks (overflow & out-of-range in all builds).
+        let mut backing = HugePage2MBacking::try_alloc().expect("alloc host backing");
+        let mut small = [0u8; 16];
+        assert!(backing
+            .read_at(HugePageSize::Size2M.bytes(), &mut small)
+            .is_err());
+        assert!(backing.read_at(usize::MAX - 4, &mut small).is_err());
+        assert!(backing
+            .write_at(HugePageSize::Size2M.bytes() - 8, &small)
+            .is_err());
+        assert!(backing.write_at(usize::MAX - 4, &small).is_err());
+        // Out-of-bounds zero_range must clamp safely without underflow.
+        backing.zero_range(
+            HugePageSize::Size2M.bytes() + 1024,
+            HugePageSize::Size2M.bytes() + 4096,
+        );
+        assert!(backing.write_at(0, b"ok").is_ok());
+        let mut out = [0u8; 2];
+        assert!(backing.read_at(0, &mut out).is_ok());
+        assert_eq!(&out, b"ok");
     }
 }

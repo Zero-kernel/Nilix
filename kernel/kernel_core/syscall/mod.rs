@@ -220,6 +220,7 @@ pub(crate) use helpers::{
     get_vfs_modern_mount_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
     WAITER_REGISTRY_MAX_ENTRIES,
 };
+pub(crate) use memory::release_contiguous_2m_huge_span;
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
 pub(crate) use memory::{

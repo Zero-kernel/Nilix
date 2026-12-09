@@ -867,8 +867,10 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
     }
     let target = wm.kswapd_target(free_pages).clamp(1, 64);
     let _ = lru_age_active(target);
-    let (aged_scanned, _) = crate::page_cache::age_active_pages(target);
-    let out = crate::page_cache::reclaim_pages_budgeted(target, 64, false);
+    let age_budget = target.min(32);
+    let (aged_scanned, _) = crate::page_cache::age_active_pages(age_budget);
+    let evict_budget = 64usize.saturating_sub(aged_scanned);
+    let out = crate::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
     let mut reclaimed = out.reclaimed;
     if reclaimed < target {
         reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches());

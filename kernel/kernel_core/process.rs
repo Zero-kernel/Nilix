@@ -27023,34 +27023,7 @@ unsafe fn free_page_table_level(
                     let base_phys = raw_val & 0x000f_ffff_ffe0_0000;
                     let _ = mm::rmap::rmap_remove(base_phys, as_id, child_va);
                     if mm::hugetlb::should_return_2m_hugepage(base_phys) {
-                        let mut freed_mask = [0u64; 8];
-                        let mut freed_count = 0usize;
-                        for sub in 0..mm::HUGE_PAGE_2M_PAGES {
-                            let sub_phys = (base_phys + (sub as u64) * 4096) as usize;
-                            if crate::fork::PAGE_REF_COUNT
-                                .release(sub_phys)
-                                .should_free_unmapped()
-                            {
-                                freed_mask[sub / 64] |= 1u64 << (sub % 64);
-                                freed_count += 1;
-                            }
-                        }
-                        if freed_count == mm::HUGE_PAGE_2M_PAGES {
-                            let first_frame =
-                                PhysFrame::containing_address(PhysAddr::new(base_phys));
-                            if !mm::hugetlb::try_return_used_2m_hugepage(first_frame) {
-                                mm::hugetlb::free_2m_used_span(base_phys);
-                            }
-                        } else {
-                            let _ = mm::hugetlb::notify_2m_hugepage_split(base_phys);
-                            for sub in 0..mm::HUGE_PAGE_2M_PAGES {
-                                if (freed_mask[sub / 64] & (1u64 << (sub % 64))) != 0 {
-                                    data_batch.push(PhysFrame::containing_address(PhysAddr::new(
-                                        base_phys + (sub as u64) * 4096,
-                                    )));
-                                }
-                            }
-                        }
+                        crate::syscall::release_contiguous_2m_huge_span(base_phys);
                     } else {
                         for sub in 0..mm::HUGE_PAGE_2M_PAGES {
                             let sub_phys = PhysAddr::new(base_phys + (sub as u64) * 4096);

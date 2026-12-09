@@ -526,7 +526,9 @@ impl Inode for HugeTlbFileInode {
                     let page_idx = pos / ps;
                     let page_off = pos % ps;
                     let chunk = (total - done).min(ps - page_off);
-                    pages.as_slice()[page_idx].read_at(page_off, &mut buf[done..done + chunk]);
+                    pages.as_slice()[page_idx]
+                        .read_at(page_off, &mut buf[done..done + chunk])
+                        .map_err(|_| FsError::Invalid)?;
                     done += chunk;
                 }
             }

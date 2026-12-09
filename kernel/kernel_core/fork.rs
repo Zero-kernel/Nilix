@@ -2987,14 +2987,22 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             commit_parent_cow(&plan);
         }
         // Record every committed child user mapping in the global reverse-mapping
-        // table (strict leaf lock, zero heap allocation, after all rollbacks are past).
+        // table (strict leaf lock, zero heap allocation, after all rollbacks are past),
+        // preserving file/shared backing classification from the parent mapping.
         for leaf in plan.leaf_updates.as_slice() {
             if !leaf.mmio
                 && leaf
                     .original_flags
                     .contains(PageTableFlags::USER_ACCESSIBLE)
             {
-                let mut rflags = mm::rmap::RMAP_FLAG_ANON;
+                let mut rflags = mm::rmap::rmap_lookup_flags(
+                    leaf.phys_addr.as_u64(),
+                    parent_page_table as u64,
+                    leaf.virt_addr,
+                )
+                .map(|pf| pf & (mm::rmap::RMAP_FLAG_ANON | mm::rmap::RMAP_FLAG_FILE))
+                .filter(|&b| b != 0)
+                .unwrap_or(mm::rmap::RMAP_FLAG_ANON);
                 if leaf.shared {
                     rflags |= mm::rmap::RMAP_FLAG_SHARED;
                 }
@@ -4358,7 +4366,13 @@ pub fn handle_elf_demand_page_fault(
                             if mgr.translate_with_flags(virt).is_some() {
                                 return (MapStep::AlreadyMapped, false);
                             }
-                            match mgr.map_page(page, frame, flags, &mut pt_rec) {
+                            match mgr.map_page_with_rmap_flags(
+                                page,
+                                frame,
+                                flags,
+                                mm::RMAP_FLAG_FILE,
+                                &mut pt_rec,
+                            ) {
                                 Ok(()) => (MapStep::Ok, true),
                                 Err(_) => (MapStep::Failed, false),
                             }
@@ -4805,7 +4819,13 @@ unsafe fn handle_shared_page_fault_locked(
                     return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
                 }
                 if manager
-                    .map_page(Page::containing_address(virt), frame, flags, &mut allocator)
+                    .map_page_with_rmap_flags(
+                        Page::containing_address(virt),
+                        frame,
+                        flags,
+                        mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED,
+                        &mut allocator,
+                    )
                     .is_err()
                 {
                     // `map_page` may have allocated and linked intermediate

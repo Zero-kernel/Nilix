@@ -325,18 +325,20 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             },
             |target| {
                 let _ = mm::reclaim::lru_age_active(target);
-                let (aged_scanned, _) = mm::page_cache::age_active_pages(target);
-                let out = mm::page_cache::reclaim_pages_budgeted(
-                    target,
-                    KSWAPD_MAX_SCAN_PER_ROUND,
-                    false,
-                );
+                // Share one bounded KSWAPD_MAX_SCAN_PER_ROUND budget across
+                // active aging and inactive eviction, and flush dirty pages
+                // without an unbounded synchronous shrink so newly cleaned
+                // pages stay inside budgeted, accounted kswapd rounds.
+                let age_budget = target.min(KSWAPD_MAX_SCAN_PER_ROUND / 2);
+                let (aged_scanned, _) = mm::page_cache::age_active_pages(age_budget);
+                let evict_budget = KSWAPD_MAX_SCAN_PER_ROUND.saturating_sub(aged_scanned);
+                let out = mm::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
                 let mut freed = out.reclaimed;
                 if freed < target {
                     freed = freed.saturating_add(mm::reclaim_slab_caches());
                 }
                 let now_ms = crate::time::current_timestamp_ms();
-                let _ = mm::page_cache::maybe_run_background_writeback(now_ms);
+                let _ = mm::page_cache::maybe_run_background_writeback_no_evict(now_ms);
                 (
                     aged_scanned.saturating_add(out.scanned),
                     freed,

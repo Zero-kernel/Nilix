@@ -351,6 +351,8 @@ pub struct ShrinkOutcome {
     pub scanned: usize,
     /// True if a nonblocking pass bailed early due to `index` or `lru` lock contention.
     pub contended: bool,
+    /// True if the pass ran out of reclaim candidates before hitting its scan budget.
+    pub exhausted: bool,
 }
 
 /// LRU list entry belonging to either the Inactive or Active doubly-linked list.
@@ -658,6 +660,32 @@ impl LruList {
         (None, scanned)
     }
 
+    /// Select and detach the next reclaim candidate from the Active list tail
+    /// (used when an Inactive pass yielded no reclaimable victim and active
+    /// aging/demotion is permitted). Referenced Active entries receive one
+    /// rotation before becoming eligible.
+    fn detach_active_reclaim_candidate(
+        &mut self,
+        scan_budget: usize,
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize) {
+        let mut scanned = 0usize;
+        while scanned < scan_budget {
+            let act_idx = self.active_tail;
+            if act_idx == u64::MAX {
+                return (None, scanned);
+            }
+            if self.entries[act_idx as usize].referenced {
+                scanned += 1;
+                self.unlink_node(act_idx);
+                self.entries[act_idx as usize].referenced = false;
+                self.link_front(act_idx, true);
+                continue;
+            }
+            return (self.detach(act_idx).map(|page| (act_idx, page)), scanned);
+        }
+        (None, scanned)
+    }
+
     /// Detach the coldest tail entry (Inactive first, Active fallback) for self-tests.
     fn detach_tail(&mut self) -> Option<(u64, Arc<PageCacheEntry>)> {
         let idx = if self.inactive_tail != u64::MAX {
@@ -701,6 +729,10 @@ pub struct GlobalPageCache {
     /// probe, this is a real atomic reservation and cannot be oversubscribed by
     /// concurrent readers.
     allocated_slots: AtomicU64,
+    /// Cumulative entries examined across consecutive zero-reclaim bounded
+    /// `shrink_nonblocking` passes so OOM defers victim selection until a full
+    /// sweep of the resident cache establishes true exhaustion.
+    oom_scan_progress: AtomicUsize,
 }
 
 /// RAII slot reservation acquired after cgroup admission and before frame/Arc
@@ -786,6 +818,7 @@ impl GlobalPageCache {
             nr_dirty: AtomicU64::new(0),
             max_pages: AtomicU64::new(max_pages),
             allocated_slots: AtomicU64::new(0),
+            oom_scan_progress: AtomicUsize::new(0),
         }
     }
 
@@ -1181,13 +1214,39 @@ impl GlobalPageCache {
     }
 
     /// Nonblocking variant for allocator-triggered low-watermark/OOM reclaim:
-    /// returns `(reclaimed, contended)`, bailing out with `contended = true` if
-    /// `self.lru` or `self.index` is currently held so OOM defers victim
-    /// selection instead of killing on transient lock contention.
+    /// returns `(reclaimed, busy_or_incomplete)`, signaling `true` both when
+    /// `self.lru`/`self.index` is contended AND when a bounded scan pass made
+    /// zero reclaim progress before completing a full pass across all resident
+    /// pages (so OOM defers victim selection while scan progress advances past
+    /// pinned/dirty prefixes).
     pub fn shrink_nonblocking(&self, nr_to_reclaim: usize) -> (usize, bool) {
+        let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
         let budget = nr_to_reclaim.saturating_mul(4).clamp(64, 512);
         let out = self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true);
-        (out.reclaimed, out.contended)
+        if out.reclaimed > 0 {
+            self.oom_scan_progress.store(0, Ordering::Release);
+            return (out.reclaimed, out.contended);
+        }
+        if out.contended {
+            return (0, true);
+        }
+        if out.exhausted || resident == 0 || out.scanned == 0 {
+            self.oom_scan_progress.store(0, Ordering::Release);
+            return (0, false);
+        }
+        // Bounded pass reached `budget` without finding a victim while more
+        // unexamined entries remain in the rotated LRU. Preserve cumulative
+        // progress across bounded passes until a full sweep confirms exhaustion.
+        let full_pass = resident.saturating_mul(2).max(1);
+        let prev = self
+            .oom_scan_progress
+            .fetch_add(out.scanned, Ordering::AcqRel);
+        if prev.saturating_add(out.scanned) < full_pass {
+            (0, true)
+        } else {
+            self.oom_scan_progress.store(0, Ordering::Release);
+            (0, false)
+        }
     }
 
     /// Bounded nonblocking reclaim for `kswapd0` / direct reclaim: scans strictly
@@ -1227,15 +1286,27 @@ impl GlobalPageCache {
     ) -> ShrinkOutcome {
         let mut reclaimed = 0usize;
         let mut contended = false;
+        let mut exhausted = false;
         let mut scanned = 0usize;
         let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
         let max_scan = match max_scan_budget {
             Some(budget) => budget,
             None => resident.saturating_mul(3).max(4),
         };
-        if nr_to_reclaim == 0 || max_scan == 0 {
-            return ShrinkOutcome::default();
+        if nr_to_reclaim == 0 || max_scan == 0 || resident == 0 {
+            return ShrinkOutcome {
+                reclaimed: 0,
+                scanned: 0,
+                contended: false,
+                exhausted: resident == 0,
+            };
         }
+
+        // Track how many Inactive entries remain in the current sweep so that
+        // once every Inactive entry has been examined without reclaiming, an
+        // `allow_active_demote` caller ages Active entries instead of looping
+        // forever over a pinned Inactive entry.
+        let mut inactive_pass_rem: Option<usize> = None;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -1254,11 +1325,24 @@ impl GlobalPageCache {
                     contended = true;
                     break;
                 };
+                let rem_inact = *inactive_pass_rem.get_or_insert(lru.inactive_count);
                 let (cand, extra_scanned) =
-                    lru.detach_reclaim_candidate(remaining_budget, allow_active_demote);
+                    if allow_active_demote && rem_inact == 0 && lru.active_count > 0 {
+                        lru.detach_active_reclaim_candidate(remaining_budget)
+                    } else {
+                        let res =
+                            lru.detach_reclaim_candidate(remaining_budget, allow_active_demote);
+                        if rem_inact > 0 {
+                            inactive_pass_rem = Some(rem_inact.saturating_sub(1 + res.1));
+                        }
+                        res
+                    };
                 self.sync_lru_counts(&lru);
                 scanned = scanned.saturating_add(extra_scanned);
                 let Some((detached_idx, page)) = cand else {
+                    if scanned < max_scan {
+                        exhausted = true;
+                    }
                     break;
                 };
                 drop(lru);
@@ -1266,12 +1350,24 @@ impl GlobalPageCache {
             } else {
                 let (cand, extra_scanned) = {
                     let mut lru = self.lru.lock();
-                    let res = lru.detach_reclaim_candidate(remaining_budget, allow_active_demote);
+                    let rem_inact = *inactive_pass_rem.get_or_insert(lru.inactive_count);
+                    let res = if allow_active_demote && rem_inact == 0 && lru.active_count > 0 {
+                        lru.detach_active_reclaim_candidate(remaining_budget)
+                    } else {
+                        let r = lru.detach_reclaim_candidate(remaining_budget, allow_active_demote);
+                        if rem_inact > 0 {
+                            inactive_pass_rem = Some(rem_inact.saturating_sub(1 + r.1));
+                        }
+                        r
+                    };
                     self.sync_lru_counts(&lru);
                     res
                 };
                 scanned = scanned.saturating_add(extra_scanned);
                 let Some((detached_idx, page)) = cand else {
+                    if scanned < max_scan {
+                        exhausted = true;
+                    }
                     break;
                 };
                 (self.index.write(), detached_idx, page)
@@ -1313,6 +1409,8 @@ impl GlobalPageCache {
             let mut lru = self.lru.lock();
             lru.recycle_detached(detached_idx);
             self.sync_lru_counts(&lru);
+            // Reset inactive sweep allowance after making reclaim progress.
+            inactive_pass_rem = Some(lru.inactive_count);
             drop(lru);
             drop(cache_index);
 
@@ -1332,6 +1430,7 @@ impl GlobalPageCache {
             reclaimed,
             scanned,
             contended,
+            exhausted,
         }
     }
 
@@ -1934,6 +2033,17 @@ fn invoke_writeback_hook(
 /// - The oldest dirty page in the LRU exceeds `DIRTY_PAGE_EXPIRE_MS` (5 s), OR
 /// - A filesystem buffered dirty pages and `DIRTY_PAGE_EXPIRE_MS` has elapsed.
 pub fn maybe_run_background_writeback(now_ms: u64) -> usize {
+    maybe_run_background_writeback_inner(now_ms, true)
+}
+
+/// Variant for `kswapd0` that flushes dirty pages without invoking an unbounded
+/// synchronous `PAGE_CACHE.shrink()`, leaving newly cleaned pages for `kswapd0`'s
+/// own budgeted, accounted reclaim rounds.
+pub fn maybe_run_background_writeback_no_evict(now_ms: u64) -> usize {
+    maybe_run_background_writeback_inner(now_ms, false)
+}
+
+fn maybe_run_background_writeback_inner(now_ms: u64, evict_after_flush: bool) -> usize {
     if now_ms == 0 {
         return 0;
     }
@@ -1976,7 +2086,7 @@ pub fn maybe_run_background_writeback(now_ms: u64) -> usize {
     if periodic_due {
         LAST_BG_PERIODIC_FLUSH_MS.store(now_ms, Ordering::Release);
     }
-    if flushed > 0 && urgent_taken {
+    if evict_after_flush && flushed > 0 && urgent_taken {
         // Evict newly cleaned pages from the LRU now that we are in safe context.
         let _ = PAGE_CACHE.shrink(flushed);
     }
@@ -2684,5 +2794,83 @@ mod tests {
 
         cache.retire_inode(110);
         assert_eq!(cache.active_inactive_counts(), (0, 0));
+    }
+
+    #[test]
+    fn page_cache_hard_cap_reclaim_ages_active_past_pinned_inactive_and_oom_tracks_incomplete_scan()
+    {
+        // Part 1: 1 pinned Inactive page + 1 clean Active page at hard cap 2.
+        // Hard-cap admission must age and evict the clean Active page instead of
+        // looping forever on the pinned Inactive page.
+        let cache = GlobalPageCache::new(2);
+        let active_p =
+            find_or_create_page_in(&cache, 111, 0, 1, |_, _| true, noop_uncharge, || Some(500))
+                .expect("insert active page");
+        active_p.set_state(PageState::Uptodate);
+        drop(active_p);
+        // Promote page 0 to Active (referenced = true).
+        assert!(cache.find_get_page(111, 0).is_some());
+        assert!(cache.find_get_page(111, 0).is_some());
+        assert!(cache.find_get_page(111, 0).is_some());
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+
+        // Insert pinned page 1 on Inactive (retain Arc so it cannot be reclaimed).
+        let pinned_inactive =
+            find_or_create_page_in(&cache, 111, 1, 1, |_, _| true, noop_uncharge, || Some(501))
+                .expect("insert pinned inactive");
+        pinned_inactive.set_state(PageState::Uptodate);
+        assert_eq!(cache.active_inactive_counts(), (1, 1));
+
+        // Inserting a 3rd page at hard cap 2 must evict clean Active page 0!
+        let third =
+            find_or_create_page_in(&cache, 111, 2, 1, |_, _| true, noop_uncharge, || Some(502))
+                .expect("admission must age and reclaim clean active page past pinned inactive");
+        third.set_state(PageState::Uptodate);
+        assert!(cache.find_get_page(111, 0).is_none());
+        drop(pinned_inactive);
+        drop(third);
+        cache.retire_inode(111);
+
+        // Part 2: OOM nonblocking reclaim with >64 pinned Inactive entries ahead
+        // of clean entries must report `(0, true)` (incomplete) until it reaches
+        // the clean entries farther down the list, and `(0, false)` once truly exhausted.
+        let oom_cache = GlobalPageCache::new(128);
+        let mut pinned_guards = Vec::new();
+        for i in 0..80u64 {
+            let p = find_or_create_page_in(
+                &oom_cache,
+                112,
+                i,
+                1,
+                |_, _| true,
+                noop_uncharge,
+                || Some(600 + i),
+            )
+            .expect("insert pinned");
+            p.set_state(PageState::Uptodate);
+            pinned_guards.push(p);
+        }
+        for i in 80..90u64 {
+            let p = find_or_create_page_in(
+                &oom_cache,
+                112,
+                i,
+                1,
+                |_, _| true,
+                noop_uncharge,
+                || Some(600 + i),
+            )
+            .expect("insert clean tail");
+            p.set_state(PageState::Uptodate);
+        }
+        // Pass 1 (budget = 64): examines first 64 pinned entries -> MUST signal
+        // incomplete `(0, true)` so OOM defers instead of killing!
+        assert_eq!(oom_cache.shrink_nonblocking(1), (0, true));
+        // Pass 2: advances past the remaining 16 pinned entries and reclaims a clean page!
+        let (reclaimed, busy) = oom_cache.shrink_nonblocking(1);
+        assert_eq!(reclaimed, 1);
+        assert!(!busy);
+        drop(pinned_guards);
+        oom_cache.retire_inode(112);
     }
 }
