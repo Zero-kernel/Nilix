@@ -328,7 +328,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             remaining_sweep_budget = 0;
         }
 
-        if let Some(timeout_ns) = kswapd_wait_timeout_ns(reclaim_active, backoff_required) {
+        if let Some(mut timeout_ns) = kswapd_wait_timeout_ns(reclaim_active, backoff_required) {
             if KSWAPD_GEN.load(Ordering::Acquire) != gen
                 || kthread_should_stop()
                 || KSWAPD_STOP_REQUESTED.load(Ordering::Acquire)
@@ -338,14 +338,36 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             if !backoff_required && KSWAPD_WAKE_PENDING.load(Ordering::Acquire) {
                 continue;
             }
+            let backoff_deadline_ms = if backoff_required {
+                let until_ms = KSWAPD_BACKOFF_UNTIL_MS.load(Ordering::Acquire);
+                let now_ms = crate::time::current_timestamp_ms();
+                if until_ms == 0 || now_ms >= until_ms {
+                    backoff_required = false;
+                    KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+                    continue;
+                }
+                timeout_ns = until_ms
+                    .saturating_sub(now_ms)
+                    .saturating_mul(1_000_000)
+                    .clamp(1_000_000, KSWAPD_BACKOFF_TIMEOUT_NS);
+                until_ms
+            } else {
+                0
+            };
             match crate::syscall::wait_queue_uninterruptible_since(waitq, epoch, Some(timeout_ns)) {
                 net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
                 _ => crate::force_reschedule(),
             }
             if backoff_required {
-                backoff_required = false;
-                remaining_sweep_budget = 0;
-                KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+                // Only clear backoff once the monotonic deadline has actually
+                // elapsed so short fallback sleeps (e.g. full waiter registry)
+                // loop back and sleep the remaining interval while rechecking
+                // stop flags.
+                let post_now_ms = crate::time::current_timestamp_ms();
+                if post_now_ms >= backoff_deadline_ms {
+                    backoff_required = false;
+                    KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+                }
             }
             continue;
         }
@@ -401,6 +423,17 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // batches so other threads are never starved.
                 crate::force_reschedule();
             }
+        } else if !sweep_exhausted && scanned == 0 {
+            // Sustained lock contention prevented the cycle from examining any
+            // LRU entries: preserve `remaining_sweep_budget` for actual scans
+            // and wait a bounded contention retry window instead of spinning.
+            const KSWAPD_CONTENTION_BACKOFF_MS: u64 = 10;
+            let now_ms = crate::time::current_timestamp_ms();
+            KSWAPD_BACKOFF_UNTIL_MS.store(
+                now_ms.saturating_add(KSWAPD_CONTENTION_BACKOFF_MS),
+                Ordering::Release,
+            );
+            backoff_required = true;
         } else if !sweep_exhausted {
             // Bounded scan hit its per-round budget with unexamined LRU entries
             // still ahead (e.g. a long pinned tail ahead of clean evictable pages).
@@ -410,8 +443,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let (act, inact) = mm::page_cache::active_inactive_file_counts();
                 remaining_sweep_budget = act.saturating_add(inact);
             }
-            let step = (scanned as usize).max(1);
-            remaining_sweep_budget = remaining_sweep_budget.saturating_sub(step);
+            remaining_sweep_budget = remaining_sweep_budget.saturating_sub(scanned as usize);
             if remaining_sweep_budget > 0 {
                 if !kthread_should_stop() && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire) {
                     crate::force_reschedule();
