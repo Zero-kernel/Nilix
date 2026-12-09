@@ -2815,6 +2815,9 @@ impl Vfs {
                 let mut lowerdir_opt: Option<&str> = None;
                 let mut upperdir_opt: Option<&str> = None;
                 let mut workdir_opt: Option<&str> = None;
+                let mut redirect_dir_explicit: Option<crate::overlayfs::RedirectDirMode> = None;
+                let mut metacopy_opt = false;
+                let mut userxattr_opt = false;
                 for tok in opts.split(',').filter(|t| !t.is_empty()) {
                     if let Some(val) = tok.strip_prefix("lowerdir=") {
                         if val.is_empty() || lowerdir_opt.is_some() {
@@ -2844,6 +2847,20 @@ impl Vfs {
                         mount_flags |= MS_NODEV;
                     } else if tok == "noexec" {
                         mount_flags |= MS_NOEXEC;
+                    } else if tok == "redirect_dir=on" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::On);
+                    } else if tok == "redirect_dir=off" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::Off);
+                    } else if tok == "redirect_dir=follow" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::Follow);
+                    } else if tok == "redirect_dir=nofollow" {
+                        redirect_dir_explicit = Some(crate::overlayfs::RedirectDirMode::NoFollow);
+                    } else if tok == "metacopy=on" {
+                        metacopy_opt = true;
+                    } else if tok == "metacopy=off" {
+                        metacopy_opt = false;
+                    } else if tok == "userxattr" {
+                        userxattr_opt = true;
                     } else if matches!(
                         tok,
                         "strictatime"
@@ -2852,12 +2869,6 @@ impl Vfs {
                             | "nodiratime"
                             | "index=off"
                             | "index=on"
-                            | "metacopy=off"
-                            | "metacopy=on"
-                            | "redirect_dir=off"
-                            | "redirect_dir=on"
-                            | "redirect_dir=nofollow"
-                            | "userxattr"
                             | "volatile"
                             | "nfs_export=off"
                             | "xino=auto"
@@ -2873,9 +2884,67 @@ impl Vfs {
                 if upperdir_opt.is_some() != workdir_opt.is_some() {
                     return Err(SyscallError::EINVAL);
                 }
-                if upperdir_opt.is_none() {
+                let is_rw_overlay = upperdir_opt.is_some();
+                if !is_rw_overlay {
                     mount_flags |= MS_RDONLY;
                 }
+                if !context.user_namespace().is_root() {
+                    // Unprivileged user namespaces lack CAP_SYS_ADMIN in the initial user
+                    // namespace and must never read/write `trusted.overlay.*` xattrs or
+                    // enable `metacopy` / redirect creation or following.
+                    userxattr_opt = true;
+                }
+                // Linux `ovl_fs_params_verify`:
+                // - `userxattr` is incompatible with `metacopy=on` and any redirect mode
+                //   other than `nofollow` (defaults to `nofollow` when unspecified).
+                // - `metacopy=on` requires `redirect_dir=on` on writable mounts and
+                //   redirect following (`follow` or `on` or RO default) on read-only mounts.
+                let redirect_dir_mode = if userxattr_opt {
+                    if metacopy_opt {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    match redirect_dir_explicit {
+                        None | Some(crate::overlayfs::RedirectDirMode::NoFollow) => {
+                            crate::overlayfs::RedirectDirMode::NoFollow
+                        }
+                        Some(_) => return Err(SyscallError::EINVAL),
+                    }
+                } else {
+                    match (metacopy_opt, redirect_dir_explicit) {
+                        (true, Some(crate::overlayfs::RedirectDirMode::NoFollow)) => {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        (
+                            true,
+                            Some(
+                                crate::overlayfs::RedirectDirMode::Off
+                                | crate::overlayfs::RedirectDirMode::Follow,
+                            ),
+                        ) if is_rw_overlay => {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        (true, None) => {
+                            if is_rw_overlay {
+                                crate::overlayfs::RedirectDirMode::On
+                            } else {
+                                crate::overlayfs::RedirectDirMode::Follow
+                            }
+                        }
+                        (_, Some(mode)) => mode,
+                        (false, None) => {
+                            if is_rw_overlay {
+                                crate::overlayfs::RedirectDirMode::Off
+                            } else {
+                                crate::overlayfs::RedirectDirMode::Follow
+                            }
+                        }
+                    }
+                };
+                let overlay_config = crate::overlayfs::OverlayConfig {
+                    redirect_dir: redirect_dir_mode,
+                    metacopy: metacopy_opt,
+                    userxattr: userxattr_opt,
+                };
 
                 let mount_source = match source.filter(|s| !s.is_empty()) {
                     Some(s) => Some(
@@ -3090,10 +3159,11 @@ impl Vfs {
                     None => (None, None, None, None),
                 };
 
-                let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_guards(
+                let overlay_fs = crate::overlayfs::OverlayFs::try_new_with_config_and_guards(
                     resolved_lowers,
                     resolved_upper,
                     resolved_work,
+                    overlay_config,
                     upper_guard,
                     work_guard,
                 )
@@ -17835,6 +17905,93 @@ mod tests {
             Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true)),
         )
         .expect("non-root userns can umount bind mount");
+        // Non-root userns overlayfs mounts must force `userxattr` + `redirect_dir=nofollow`
+        // and reject `metacopy=on` and `redirect_dir=on|follow|off` (prevents `trusted.overlay.*` forgery).
+        let make_unpriv_ctx = || ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()), true);
+        for d in [
+            "/userns_tmp/ovl_l",
+            "/userns_tmp/ovl_l/sub",
+            "/userns_tmp/ovl_u",
+            "/userns_tmp/ovl_w",
+            "/userns_tmp/ovl_m",
+        ] {
+            let _ = vfs
+                .create_using(d, FileMode::directory(0o755), make_unpriv_ctx())
+                .expect("mkdir userns overlay dir");
+        }
+        for bad_opts in [
+            "lowerdir=/userns_tmp/ovl_l,upperdir=/userns_tmp/ovl_u,workdir=/userns_tmp/ovl_w,metacopy=on",
+            "lowerdir=/userns_tmp/ovl_l,upperdir=/userns_tmp/ovl_u,workdir=/userns_tmp/ovl_w,redirect_dir=on",
+            "lowerdir=/userns_tmp/ovl_l,redirect_dir=follow",
+            "lowerdir=/userns_tmp/ovl_l,redirect_dir=off",
+        ] {
+            assert_eq!(
+                vfs.mount_syscall_with_context(
+                    Some("overlay"),
+                    "/userns_tmp/ovl_m",
+                    Some("overlay"),
+                    0,
+                    Some(bad_opts),
+                    true,
+                    Some(make_unpriv_ctx()),
+                ),
+                Err(kernel_core::SyscallError::EINVAL),
+                "non-root userns overlay must reject {bad_opts}"
+            );
+        }
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/userns_tmp/ovl_m",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/userns_tmp/ovl_l,upperdir=/userns_tmp/ovl_u,workdir=/userns_tmp/ovl_w"),
+            true,
+            Some(make_unpriv_ctx()),
+        )
+        .expect("non-root userns overlay omitting userxattr succeeds with forced userxattr");
+        // Verify forced `userxattr`: recreating lower dir `sub` inside the overlay must write
+        // `user.overlay.opaque` (NEVER `trusted.overlay.opaque`) on the upper directory.
+        vfs.unlink_using("/userns_tmp/ovl_m/sub", Some(true), make_unpriv_ctx())
+            .expect("rmdir /userns_tmp/ovl_m/sub");
+        let _ = vfs
+            .create_using(
+                "/userns_tmp/ovl_m/sub",
+                FileMode::directory(0o755),
+                make_unpriv_ctx(),
+            )
+            .expect("mkdir opaque /userns_tmp/ovl_m/sub");
+        let up_sub_res = vfs
+            .lookup_using(
+                "/userns_tmp/ovl_u/sub",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &make_unpriv_ctx(),
+            )
+            .expect("lookup /userns_tmp/ovl_u/sub");
+        assert!(
+            crate::xattr::store_getxattr(
+                up_sub_res.mount.fs.fs_id(),
+                up_sub_res.inode.ino(),
+                "user.overlay.opaque",
+                None
+            )
+            .is_ok(),
+            "userns overlay must stamp user.overlay.opaque"
+        );
+        assert!(
+            crate::xattr::store_getxattr(
+                up_sub_res.mount.fs.fs_id(),
+                up_sub_res.inode.ino(),
+                "trusted.overlay.opaque",
+                None
+            )
+            .is_err(),
+            "userns overlay must NEVER stamp trusted.overlay.opaque"
+        );
+        drop(up_sub_res);
+        vfs.umount2_syscall_with_context("/userns_tmp/ovl_m", 0, true, Some(make_unpriv_ctx()))
+            .expect("umount userns overlay");
+
         vfs.umount2_syscall_with_context(
             "/userns_tmp",
             0,

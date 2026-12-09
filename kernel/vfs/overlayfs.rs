@@ -45,8 +45,85 @@ const MAX_NAME_LEN: usize = 255;
 /// Upper bound on directory ancestry walks to guard against corrupt cycles.
 const MAX_ANCESTRY_WALK: usize = 4096;
 
-/// Extended attribute marking an upper directory as opaque (blocking lowers).
-const OPAQUE_XATTR_NAME: &str = "trusted.overlay.opaque";
+/// Extended attribute names for OverlayFS (`trusted.overlay.*` or `user.overlay.*`).
+const OPAQUE_XATTR_TRUSTED: &str = "trusted.overlay.opaque";
+const OPAQUE_XATTR_USER: &str = "user.overlay.opaque";
+const REDIRECT_XATTR_TRUSTED: &str = "trusted.overlay.redirect";
+const REDIRECT_XATTR_USER: &str = "user.overlay.redirect";
+const METACOPY_XATTR_TRUSTED: &str = "trusted.overlay.metacopy";
+const METACOPY_XATTR_USER: &str = "user.overlay.metacopy";
+
+/// Maximum length of a `trusted.overlay.redirect` path value (matches Linux `PATH_MAX`).
+const MAX_REDIRECT_PATH_LEN: usize = 4096;
+
+/// Upper bound on redirect hops followed in a single lookup across stacked lower layers.
+const MAX_REDIRECT_HOPS: usize = MAX_LOWER_LAYERS + 2;
+
+/// Linux `redirect_dir=` mount option modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedirectDirMode {
+    /// Neither create nor follow redirects on rw mounts (`EXDEV` on merged dir rename).
+    #[default]
+    Off,
+    /// Never create and never follow redirects (even on read-only mounts).
+    NoFollow,
+    /// Follow existing redirects during lookup, but do not create new redirects on rename.
+    Follow,
+    /// Both create redirects on merged/lower directory rename and follow redirects on lookup.
+    On,
+}
+
+/// OverlayFS mount feature configuration (`redirect_dir`, `metacopy`, `userxattr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OverlayConfig {
+    pub redirect_dir: RedirectDirMode,
+    pub metacopy: bool,
+    pub userxattr: bool,
+}
+
+impl OverlayConfig {
+    #[inline]
+    pub fn redirect_create(&self) -> bool {
+        self.redirect_dir == RedirectDirMode::On
+    }
+
+    #[inline]
+    pub fn redirect_follow(&self, is_ro: bool) -> bool {
+        match self.redirect_dir {
+            RedirectDirMode::On | RedirectDirMode::Follow => true,
+            RedirectDirMode::NoFollow => false,
+            // Linux `ovl_fs_params_verify`: read-only lower-only mounts follow redirects by default.
+            RedirectDirMode::Off => is_ro,
+        }
+    }
+
+    #[inline]
+    fn opaque_xattr(&self) -> &'static str {
+        if self.userxattr {
+            OPAQUE_XATTR_USER
+        } else {
+            OPAQUE_XATTR_TRUSTED
+        }
+    }
+
+    #[inline]
+    fn redirect_xattr(&self) -> &'static str {
+        if self.userxattr {
+            REDIRECT_XATTR_USER
+        } else {
+            REDIRECT_XATTR_TRUSTED
+        }
+    }
+
+    #[inline]
+    fn metacopy_xattr(&self) -> &'static str {
+        if self.userxattr {
+            METACOPY_XATTR_USER
+        } else {
+            METACOPY_XATTR_TRUSTED
+        }
+    }
+}
 
 /// Backing directory reference pinned by an OverlayFS mount.
 #[derive(Clone)]
@@ -86,6 +163,7 @@ impl OverlayLayer {
 pub struct OverlayFs {
     fs_id: u64,
     stack_depth: u8,
+    config: OverlayConfig,
     upper: Option<OverlayLayer>,
     work: Option<OverlayLayer>,
     lowers: AdmittedVec<OverlayLayer>,
@@ -146,8 +224,8 @@ impl core::borrow::Borrow<str> for EntryName {
     }
 }
 
-/// A `(filesystem, inode)` pair referencing a single lower-layer backing inode.
-type LowerBacking = (Arc<dyn FileSystem>, Arc<dyn Inode>);
+/// A `(lower_layer_index, filesystem, inode)` tuple referencing a single lower-layer backing inode.
+type LowerBacking = (usize, Arc<dyn FileSystem>, Arc<dyn Inode>);
 
 /// Mutable state of a single overlay inode.
 struct OverlayInodeState {
@@ -158,11 +236,17 @@ struct OverlayInodeState {
     parent: Option<(Arc<OverlayInode>, EntryName)>,
     /// Upper-layer backing inode if present or copied up.
     upper: Option<Arc<dyn Inode>>,
+    /// Topmost lower-layer metadata-only (`metacopy`) backing inode when `upper` is absent
+    /// and a stacked lower layer overrides metadata for a regular file whose data lives in `lowers[0]`.
+    lower_meta: Option<LowerBacking>,
     /// Lower-layer backing inodes visible at this path (topmost-first).
-    /// Directories may span multiple lower layers; non-directories hold at most one.
+    /// Directories may span multiple lower layers; non-directories hold at most one data backing.
     lowers: AdmittedVec<LowerBacking>,
     /// True when the upper directory carries `trusted.overlay.opaque = "y"`.
     opaque: bool,
+    /// True when `upper` is a metadata-only copy-up (`trusted.overlay.metacopy`)
+    /// whose file data still lives in `lowers[0]` until lazy data copy-up.
+    metacopy: bool,
     /// True once a directory inode has been unlinked or overwritten via `rename`.
     /// Prevents open `dirfd`s from resurrecting lower entries while keeping
     /// `lowers[0]` intact so `fstat(dirfd)` remains valid.
@@ -170,7 +254,7 @@ struct OverlayInodeState {
     /// Weak cache of live child overlay inodes for copy-up and parent-link coherence.
     children: AdmittedMap<EntryName, Weak<OverlayInode>>,
     /// Exact lower backing inode and count of active read-only `MAP_SHARED`
-    /// attachments made before copy-up, ensuring `munmap` detaches from the
+    /// attachments made before full data copy-up, ensuring `munmap` detaches from the
     /// same backing inode even if a concurrent writable open copied the file up.
     ro_mmap_lower: Option<Arc<dyn Inode>>,
     ro_mmap_lower_count: usize,
@@ -237,8 +321,8 @@ fn try_clone_lowers(src: &[LowerBacking]) -> Result<AdmittedVec<LowerBacking>, F
     let mut dst = AdmittedVec::new(HeapClass::Vfs);
     dst.try_reserve_exact(src.len())
         .map_err(|_| FsError::NoMem)?;
-    for (fs, ino) in src {
-        dst.try_push((Arc::clone(fs), Arc::clone(ino)))
+    for (idx, fs, ino) in src {
+        dst.try_push((*idx, Arc::clone(fs), Arc::clone(ino)))
             .map_err(|_| FsError::NoMem)?;
     }
     Ok(dst)
@@ -252,24 +336,162 @@ fn is_whiteout_inode(inode: &Arc<dyn Inode>) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` when `inode` carries the `trusted.overlay.opaque = "y"` xattr.
-fn is_opaque_dir(fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) -> bool {
+/// Returns `true` when `inode` carries the overlay opaque xattr (`"y"`).
+fn is_opaque_dir_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    inode: &Arc<dyn Inode>,
+) -> bool {
     let mut buf = [0u8; 4];
-    match crate::xattr::store_getxattr(fs.fs_id(), inode.ino(), OPAQUE_XATTR_NAME, Some(&mut buf)) {
+    match crate::xattr::store_getxattr(fs.fs_id(), inode.ino(), cfg.opaque_xattr(), Some(&mut buf))
+    {
         Ok(1) => buf[0] == b'y',
         _ => false,
     }
 }
 
-/// Mark an upper directory inode as opaque via `trusted.overlay.opaque = "y"`.
-fn mark_dir_opaque(fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) -> Result<(), FsError> {
-    crate::xattr::store_setxattr(fs.fs_id(), inode.ino(), OPAQUE_XATTR_NAME, b"y", 0)
+/// Mark an upper directory inode as opaque via the overlay opaque xattr (`"y"`).
+fn mark_dir_opaque_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    inode: &Arc<dyn Inode>,
+) -> Result<(), FsError> {
+    crate::xattr::store_setxattr(fs.fs_id(), inode.ino(), cfg.opaque_xattr(), b"y", 0)
         .map_err(|_| FsError::NoSpace)
 }
 
 /// Remove the opaque xattr from an upper directory inode (best-effort cleanup).
-fn clear_dir_opaque(fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) {
-    let _ = crate::xattr::store_removexattr(fs.fs_id(), inode.ino(), OPAQUE_XATTR_NAME);
+fn clear_dir_opaque_cfg(cfg: &OverlayConfig, fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) {
+    let _ = crate::xattr::store_removexattr(fs.fs_id(), inode.ino(), cfg.opaque_xattr());
+}
+
+/// Returns `true` when `inode` carries the overlay `metacopy` xattr.
+fn is_metacopy_file_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    inode: &Arc<dyn Inode>,
+) -> bool {
+    crate::xattr::store_getxattr(fs.fs_id(), inode.ino(), cfg.metacopy_xattr(), None).is_ok()
+}
+
+/// Mark an upper regular file as metadata-only copied-up (`trusted.overlay.metacopy = ""`).
+fn mark_file_metacopy_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    inode: &Arc<dyn Inode>,
+) -> Result<(), FsError> {
+    crate::xattr::store_setxattr(fs.fs_id(), inode.ino(), cfg.metacopy_xattr(), b"", 0)
+        .map_err(|_| FsError::NoSpace)
+}
+
+/// Remove the `metacopy` xattr from an upper regular file after data copy-up or unlink.
+fn clear_file_metacopy_cfg(cfg: &OverlayConfig, fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) {
+    let _ = crate::xattr::store_removexattr(fs.fs_id(), inode.ino(), cfg.metacopy_xattr());
+}
+
+/// Strictly validate a Linux `trusted.overlay.redirect` value.
+///
+/// Returns `Ok(true)` for a valid absolute redirect (`"/a/b/c"`), `Ok(false)` for
+/// a valid single-component relative redirect (`"oldname"`), or `Err(FsError::Io)`
+/// if the xattr contains empty segments, `.`, `..`, NUL bytes, trailing slashes,
+/// or exceeds path/component length bounds (fail-closed against path traversal).
+fn validate_redirect_path(redir: &str) -> Result<bool, FsError> {
+    if redir.is_empty() || redir.len() > MAX_REDIRECT_PATH_LEN || redir.as_bytes().contains(&0) {
+        return Err(FsError::Io);
+    }
+    if let Some(rest) = redir.strip_prefix('/') {
+        if rest.is_empty() || rest.ends_with('/') {
+            return Err(FsError::Io);
+        }
+        for comp in rest.split('/') {
+            if comp.is_empty() || comp.len() > MAX_NAME_LEN || comp == "." || comp == ".." {
+                return Err(FsError::Io);
+            }
+        }
+        Ok(true)
+    } else {
+        if redir.contains('/') || redir.len() > MAX_NAME_LEN || redir == "." || redir == ".." {
+            return Err(FsError::Io);
+        }
+        Ok(false)
+    }
+}
+
+/// Read and validate the overlay `redirect` xattr from `(fs, inode)`.
+/// Returns `Ok(None)` when absent, `Ok(Some(path))` when valid, or `Err(FsError::Io)` when corrupt.
+fn get_redirect_xattr_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    inode: &Arc<dyn Inode>,
+) -> Result<Option<AdmittedString>, FsError> {
+    let len =
+        match crate::xattr::store_getxattr(fs.fs_id(), inode.ino(), cfg.redirect_xattr(), None) {
+            Ok(n) => n,
+            Err(kernel_core::syscall::SyscallError::ENODATA) => return Ok(None),
+            Err(_) => return Err(FsError::Io),
+        };
+    if len == 0 || len > MAX_REDIRECT_PATH_LEN {
+        return Err(FsError::Io);
+    }
+    let mut buf = AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, len).map_err(|_| FsError::NoMem)?;
+    let got = crate::xattr::store_getxattr(
+        fs.fs_id(),
+        inode.ino(),
+        cfg.redirect_xattr(),
+        Some(buf.as_mut_slice()),
+    )
+    .map_err(|_| FsError::Io)?;
+    let s = core::str::from_utf8(&buf.as_slice()[..got]).map_err(|_| FsError::Io)?;
+    let _ = validate_redirect_path(s)?;
+    AdmittedString::try_from_str(HeapClass::Vfs, s)
+        .map(Some)
+        .map_err(|_| FsError::NoMem)
+}
+
+/// Store a validated overlay `redirect` xattr on `(fs, inode)`.
+fn set_redirect_xattr_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    inode: &Arc<dyn Inode>,
+    redirect: &str,
+) -> Result<(), FsError> {
+    let _ = validate_redirect_path(redirect)?;
+    crate::xattr::store_setxattr(
+        fs.fs_id(),
+        inode.ino(),
+        cfg.redirect_xattr(),
+        redirect.as_bytes(),
+        0,
+    )
+    .map_err(|_| FsError::NoSpace)
+}
+
+/// Remove the overlay `redirect` xattr from `(fs, inode)` (best-effort cleanup).
+fn clear_redirect_xattr_cfg(cfg: &OverlayConfig, fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) {
+    let _ = crate::xattr::store_removexattr(fs.fs_id(), inode.ino(), cfg.redirect_xattr());
+}
+
+/// Returns `true` when `ancestor` equals or is a parent directory of `descendant`
+/// within the live overlay directory tree (without creating any upper directories).
+fn is_overlay_ancestor(
+    ancestor: &OverlayInode,
+    descendant: &OverlayInode,
+) -> Result<bool, FsError> {
+    if ancestor.ino == descendant.ino {
+        return Ok(true);
+    }
+    let mut cur = descendant.upgrade_self()?;
+    for _ in 0..MAX_ANCESTRY_WALK {
+        let next = cur.inner.read().parent.as_ref().map(|(p, _)| Arc::clone(p));
+        let Some(p) = next else {
+            return Ok(false);
+        };
+        if p.ino == ancestor.ino {
+            return Ok(true);
+        }
+        cur = p;
+    }
+    Err(FsError::SymlinkLoop)
 }
 
 /// Check whether `dir` currently contains any non-`.`/`..` entries.
@@ -333,17 +555,34 @@ fn backing_dirs_overlap(a: &OverlayLayer, b: &OverlayLayer) -> Result<bool, FsEr
 }
 
 impl OverlayFs {
-    /// Construct a new OverlayFS mount from validated backing layers without mount writer guards.
+    /// Construct a new OverlayFS mount with default options (`redirect_dir=off,metacopy=off`).
     pub fn try_new(
         lowers: AdmittedVec<OverlayLayer>,
         upper: Option<OverlayLayer>,
         work: Option<OverlayLayer>,
     ) -> Result<Arc<Self>, FsError> {
-        Self::try_new_with_guards(lowers, upper, work, None, None)
+        Self::try_new_with_config_and_guards(
+            lowers,
+            upper,
+            work,
+            OverlayConfig::default(),
+            None,
+            None,
+        )
     }
 
-    /// Construct a new OverlayFS mount from validated backing layers and optional
-    /// mount writer guards pinning the backing upper/work mounts writable.
+    /// Construct a new OverlayFS mount with explicit `OverlayConfig` (used by tests & internal callers).
+    pub fn try_new_with_config(
+        lowers: AdmittedVec<OverlayLayer>,
+        upper: Option<OverlayLayer>,
+        work: Option<OverlayLayer>,
+        config: OverlayConfig,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_config_and_guards(lowers, upper, work, config, None, None)
+    }
+
+    /// Construct a new OverlayFS mount from validated backing layers, explicit
+    /// `OverlayConfig`, and optional mount writer guards pinning backing mounts writable.
     ///
     /// - `lowers` must be non-empty (`1..=MAX_LOWER_LAYERS`), ordered topmost-first.
     /// - `upper` and `work` must either both be `Some(...)` (writable mount) or both
@@ -351,15 +590,33 @@ impl OverlayFs {
     /// - When `upper` and `work` are `Some`, they must live on the same upper-capable
     ///   filesystem, must not overlap with each other, and must not overlap with any lower.
     /// - Overlay nesting depth must not exceed `MAX_OVERLAY_STACK_DEPTH`.
-    pub(crate) fn try_new_with_guards(
+    pub(crate) fn try_new_with_config_and_guards(
         lowers: AdmittedVec<OverlayLayer>,
         upper: Option<OverlayLayer>,
         work: Option<OverlayLayer>,
+        config: OverlayConfig,
         upper_writer_guard: Option<crate::path::MountWriterGuard>,
         work_writer_guard: Option<crate::path::MountWriterGuard>,
     ) -> Result<Arc<Self>, FsError> {
         if lowers.is_empty() || lowers.len() > MAX_LOWER_LAYERS {
             return Err(FsError::Invalid);
+        }
+        // Linux `ovl_fs_params_verify`:
+        // - `userxattr` is incompatible with `metacopy=on` and any redirect mode other
+        //   than `NoFollow` (unprivileged users can set `user.overlay.*` xattrs).
+        // - `metacopy=on` requires `redirect_dir=on` on writable mounts and redirect
+        //   following on read-only mounts.
+        if config.userxattr && (config.metacopy || config.redirect_dir != RedirectDirMode::NoFollow)
+        {
+            return Err(FsError::Invalid);
+        }
+        if config.metacopy {
+            if config.redirect_dir == RedirectDirMode::NoFollow {
+                return Err(FsError::Invalid);
+            }
+            if upper.is_some() && config.redirect_dir != RedirectDirMode::On {
+                return Err(FsError::Invalid);
+            }
         }
         let mut max_lower_depth = 0u8;
         for lower in lowers.as_slice() {
@@ -402,17 +659,17 @@ impl OverlayFs {
         let root_upper = upper.as_ref().map(|u| Arc::clone(&u.root));
         let root_opaque = upper
             .as_ref()
-            .is_some_and(|u| is_opaque_dir(&u.fs, &u.root));
+            .is_some_and(|u| is_opaque_dir_cfg(&config, &u.fs, &u.root));
         let mut root_lowers = AdmittedVec::new(HeapClass::Vfs);
         if !root_opaque {
             root_lowers
                 .try_reserve_exact(lowers.len())
                 .map_err(|_| FsError::NoMem)?;
-            for lower in lowers.as_slice() {
+            for (idx, lower) in lowers.as_slice().iter().enumerate() {
                 root_lowers
-                    .try_push((Arc::clone(&lower.fs), Arc::clone(&lower.root)))
+                    .try_push((idx, Arc::clone(&lower.fs), Arc::clone(&lower.root)))
                     .map_err(|_| FsError::NoMem)?;
-                if is_opaque_dir(&lower.fs, &lower.root) {
+                if is_opaque_dir_cfg(&config, &lower.fs, &lower.root) {
                     break;
                 }
             }
@@ -424,7 +681,7 @@ impl OverlayFs {
                 .try_insert((up.fs.fs_id(), up.root.ino()), 1)
                 .map_err(|_| FsError::NoMem)?;
         }
-        for (lower_fs, lower_root) in root_lowers.as_slice() {
+        for (_, lower_fs, lower_root) in root_lowers.as_slice() {
             ino_map
                 .try_insert((lower_fs.fs_id(), lower_root.ino()), 1)
                 .map_err(|_| FsError::NoMem)?;
@@ -451,8 +708,10 @@ impl OverlayFs {
             inner: RwLock::new(OverlayInodeState {
                 parent: None,
                 upper: root_upper,
+                lower_meta: None,
                 lowers: root_lowers,
                 opaque: root_opaque,
+                metacopy: false,
                 removed: false,
                 children: AdmittedMap::new(HeapClass::Vfs),
                 ro_mmap_lower: None,
@@ -466,6 +725,7 @@ impl OverlayFs {
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
+            config,
             upper,
             work,
             lowers,
@@ -483,6 +743,11 @@ impl OverlayFs {
         fs.self_weak.call_once(|| weak_fs.clone());
         fs.root.fs.call_once(|| weak_fs);
         Ok(fs)
+    }
+
+    #[inline]
+    pub fn config(&self) -> OverlayConfig {
+        self.config
     }
 
     #[inline]
@@ -551,14 +816,17 @@ impl OverlayFs {
             .ok_or(FsError::Invalid)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn alloc_inode(
         &self,
         ino: u64,
         parent: Option<(Arc<OverlayInode>, EntryName)>,
         file_type: FileType,
         upper: Option<Arc<dyn Inode>>,
+        lower_meta: Option<LowerBacking>,
         lowers: AdmittedVec<LowerBacking>,
         opaque: bool,
+        metacopy: bool,
     ) -> Result<Arc<OverlayInode>, FsError> {
         let charge_bytes = arc_charge_bytes::<OverlayInode>().map_err(|_| FsError::NoMem)?;
         let charge = try_reserve_heap(HeapClass::Vfs, charge_bytes)
@@ -577,8 +845,10 @@ impl OverlayFs {
             inner: RwLock::new(OverlayInodeState {
                 parent,
                 upper,
+                lower_meta,
                 lowers,
                 opaque,
+                metacopy,
                 removed: false,
                 children: AdmittedMap::new(HeapClass::Vfs),
                 ro_mmap_lower: None,
@@ -599,8 +869,241 @@ impl OverlayFs {
         self.work.as_ref().ok_or(FsError::ReadOnly)
     }
 
+    /// Walk `abs_path` (validated leading-`/` path) starting from `self.lowers[layer_idx].root`.
+    ///
+    /// Returns `(found_inode, stop_deeper, mid_deeper_redirect)`:
+    /// - `found_inode`: `Some(inode)` if found at `abs_path` in `layer_idx`, `None` otherwise.
+    /// - `stop_deeper`: `true` if a whiteout, non-directory intermediate, or opaque ancestor
+    ///   (without a subsequent absolute intermediate redirect) shadows deeper lower layers.
+    /// - `mid_deeper_redirect`: `Some(abs_redir)` if any non-opaque intermediate directory on
+    ///   `abs_path` carried a `redirect` xattr (when `follow_redirects` is enabled), splicing
+    ///   the remaining path tail so deeper layers continue under the redirected origin subtree.
+    fn lookup_lower_abs_in_layer(
+        &self,
+        layer_idx: usize,
+        abs_path: &str,
+        follow_redirects: bool,
+    ) -> Result<(Option<Arc<dyn Inode>>, bool, Option<AdmittedString>), FsError> {
+        let Some(layer) = self.lowers.as_slice().get(layer_idx) else {
+            return Ok((None, true, None));
+        };
+        let rest = abs_path.strip_prefix('/').ok_or(FsError::Io)?;
+        let mut cur = Arc::clone(&layer.root);
+        let mut stop_deeper = is_opaque_dir_cfg(&self.config, &layer.fs, &cur);
+        let mut deeper_prefix = AdmittedString::new(HeapClass::Vfs);
+        let mut any_mid_redir = false;
+
+        let mut iter = rest.split('/').peekable();
+        while let Some(comp) = iter.next() {
+            let is_last = iter.peek().is_none();
+            match layer.fs.lookup(&cur, comp) {
+                Ok(child) => {
+                    if is_whiteout_inode(&child) {
+                        return Ok((None, true, None));
+                    }
+                    if is_last {
+                        let mid_redir = if any_mid_redir && !stop_deeper {
+                            let mut combined = AdmittedString::new(HeapClass::Vfs);
+                            combined
+                                .try_push_str(deeper_prefix.as_str())
+                                .map_err(|_| FsError::NoMem)?;
+                            combined.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                            combined.try_push_str(comp).map_err(|_| FsError::NoMem)?;
+                            let _ = validate_redirect_path(combined.as_str())?;
+                            Some(combined)
+                        } else {
+                            None
+                        };
+                        return Ok((Some(child), stop_deeper, mid_redir));
+                    }
+                    if !child.is_dir() {
+                        // A non-directory in this layer shadows deeper lower subtrees.
+                        return Ok((None, true, None));
+                    }
+                    if is_opaque_dir_cfg(&self.config, &layer.fs, &child) {
+                        stop_deeper = true;
+                        any_mid_redir = false;
+                        deeper_prefix = AdmittedString::new(HeapClass::Vfs);
+                    } else if follow_redirects {
+                        if let Some(mid_r) =
+                            get_redirect_xattr_cfg(&self.config, &layer.fs, &child)?
+                        {
+                            if mid_r.as_str().starts_with('/') {
+                                deeper_prefix = mid_r;
+                                stop_deeper = false;
+                                any_mid_redir = true;
+                            } else if !stop_deeper {
+                                deeper_prefix
+                                    .try_push_str("/")
+                                    .map_err(|_| FsError::NoMem)?;
+                                deeper_prefix
+                                    .try_push_str(mid_r.as_str())
+                                    .map_err(|_| FsError::NoMem)?;
+                                any_mid_redir = true;
+                            }
+                        } else if !stop_deeper {
+                            deeper_prefix
+                                .try_push_str("/")
+                                .map_err(|_| FsError::NoMem)?;
+                            deeper_prefix
+                                .try_push_str(comp)
+                                .map_err(|_| FsError::NoMem)?;
+                        }
+                    } else if !stop_deeper {
+                        deeper_prefix
+                            .try_push_str("/")
+                            .map_err(|_| FsError::NoMem)?;
+                        deeper_prefix
+                            .try_push_str(comp)
+                            .map_err(|_| FsError::NoMem)?;
+                    }
+                    cur = child;
+                }
+                Err(FsError::NotFound) => {
+                    let mid_redir = if any_mid_redir && !stop_deeper {
+                        let mut combined = AdmittedString::new(HeapClass::Vfs);
+                        combined
+                            .try_push_str(deeper_prefix.as_str())
+                            .map_err(|_| FsError::NoMem)?;
+                        combined.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                        combined.try_push_str(comp).map_err(|_| FsError::NoMem)?;
+                        for rem in iter {
+                            combined.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                            combined.try_push_str(rem).map_err(|_| FsError::NoMem)?;
+                        }
+                        let _ = validate_redirect_path(combined.as_str())?;
+                        Some(combined)
+                    } else {
+                        None
+                    };
+                    return Ok((None, stop_deeper, mid_redir));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((None, stop_deeper, None))
+    }
+
+    /// Compute the absolute lower-layer origin path of `dir_node` (empty string for
+    /// overlay root, else `"/c1/c2/..."`), honoring any existing `redirect` xattrs on
+    /// ancestors so cross-directory renames under already-redirected parents compute
+    /// the exact lower-layer origin path.
+    fn compute_lower_origin_abs_path(
+        &self,
+        dir_node: &OverlayInode,
+    ) -> Result<AdmittedString, FsError> {
+        let mut parts: AdmittedVec<AdmittedString> = AdmittedVec::new(HeapClass::Vfs);
+        let mut cur = dir_node.upgrade_self()?;
+        let mut anchored_prefix: Option<AdmittedString> = None;
+        let mut reached_anchor = false;
+
+        for _ in 0..MAX_ANCESTRY_WALK {
+            if cur.ino == 1 {
+                reached_anchor = true;
+                break;
+            }
+            let (cur_upper, parent_info) = {
+                let guard = cur.inner.read();
+                let up = guard.upper.clone();
+                let pinfo = match guard.parent.as_ref() {
+                    Some((p, n)) => Some((
+                        Arc::clone(p),
+                        AdmittedString::try_from_str(HeapClass::Vfs, n.as_str())
+                            .map_err(|_| FsError::NoMem)?,
+                    )),
+                    None => None,
+                };
+                (up, pinfo)
+            };
+            if let (Some(ref upper_layer), Some(ref up_ino)) = (&self.upper, &cur_upper) {
+                if let Some(redir) = get_redirect_xattr_cfg(&self.config, &upper_layer.fs, up_ino)?
+                {
+                    if redir.as_str().starts_with('/') {
+                        anchored_prefix = Some(redir);
+                        reached_anchor = true;
+                        break;
+                    }
+                    parts.try_push(redir).map_err(|_| FsError::NoMem)?;
+                    let Some((p, _)) = parent_info else {
+                        return Err(FsError::NotFound);
+                    };
+                    cur = p;
+                    continue;
+                }
+            }
+            let Some((p, name_str)) = parent_info else {
+                return Err(FsError::NotFound);
+            };
+            parts.try_push(name_str).map_err(|_| FsError::NoMem)?;
+            cur = p;
+        }
+        if !reached_anchor {
+            return Err(FsError::SymlinkLoop);
+        }
+
+        let mut out = AdmittedString::new(HeapClass::Vfs);
+        if let Some(prefix) = anchored_prefix {
+            out.try_push_str(prefix.as_str())
+                .map_err(|_| FsError::NoMem)?;
+        }
+        for part in parts.into_iter().rev() {
+            out.try_push_str("/").map_err(|_| FsError::NoMem)?;
+            out.try_push_str(part.as_str())
+                .map_err(|_| FsError::NoMem)?;
+        }
+        Ok(out)
+    }
+
+    /// Compute the `trusted.overlay.redirect` value to attach to `src` when moving it
+    /// from `(old_pnode, old_name)` to `(new_pnode, new_name)`.
+    fn compute_rename_redirect(
+        &self,
+        src: &OverlayInode,
+        old_pnode: &OverlayInode,
+        old_name: &str,
+        new_pnode: &OverlayInode,
+    ) -> Result<AdmittedString, FsError> {
+        let same_parent = old_pnode.ino == new_pnode.ino;
+        let existing_redir = if let (Some(ref upper_layer), Some(ref up_ino)) =
+            (&self.upper, &src.inner.read().upper.clone())
+        {
+            get_redirect_xattr_cfg(&self.config, &upper_layer.fs, up_ino)?
+        } else {
+            None
+        };
+        if let Some(redir) = existing_redir {
+            if redir.as_str().starts_with('/') || same_parent {
+                return Ok(redir);
+            }
+            // Cross-directory move of an entry that previously held a relative redirect:
+            // promote to absolute path anchored at `old_pnode`'s lower origin.
+            let mut abs = self.compute_lower_origin_abs_path(old_pnode)?;
+            abs.try_push_str("/").map_err(|_| FsError::NoMem)?;
+            abs.try_push_str(redir.as_str())
+                .map_err(|_| FsError::NoMem)?;
+            let _ = validate_redirect_path(abs.as_str())?;
+            return Ok(abs);
+        }
+        if same_parent {
+            let rel = AdmittedString::try_from_str(HeapClass::Vfs, old_name)
+                .map_err(|_| FsError::NoMem)?;
+            let _ = validate_redirect_path(rel.as_str())?;
+            Ok(rel)
+        } else {
+            let mut abs = self.compute_lower_origin_abs_path(old_pnode)?;
+            abs.try_push_str("/").map_err(|_| FsError::NoMem)?;
+            abs.try_push_str(old_name).map_err(|_| FsError::NoMem)?;
+            let _ = validate_redirect_path(abs.as_str())?;
+            Ok(abs)
+        }
+    }
+
     /// Look up `name` in `parent_node`, returning a live cached or freshly constructed
     /// `Arc<OverlayInode>` with a stable canonical inode number.
+    ///
+    /// Supports both `redirect_dir` (`trusted.overlay.redirect`, relative and absolute,
+    /// across upper and stacked lower layers) and `metacopy` (`trusted.overlay.metacopy`,
+    /// resolving the lower regular data backing inode).
     fn lookup_overlay_child(
         &self,
         parent_node: &OverlayInode,
@@ -642,9 +1145,12 @@ impl OverlayFs {
             )
         };
 
+        let follow_redirects = self.config.redirect_follow(self.is_readonly());
         let mut upper_child: Option<Arc<dyn Inode>> = None;
         let mut upper_opaque = false;
+        let mut upper_metacopy = false;
         let mut resolved_type: Option<FileType> = None;
+        let mut active_redirect: Option<AdmittedString> = None;
 
         if let (Some(upper_layer), Some(upper_dir)) = (&self.upper, &parent_upper) {
             match upper_layer.fs.lookup(upper_dir, name) {
@@ -655,7 +1161,23 @@ impl OverlayFs {
                     let st = child.stat()?;
                     resolved_type = Some(st.mode.file_type);
                     if st.mode.is_dir() {
-                        upper_opaque = is_opaque_dir(&upper_layer.fs, &child);
+                        upper_opaque = is_opaque_dir_cfg(&self.config, &upper_layer.fs, &child);
+                        if !upper_opaque && follow_redirects {
+                            active_redirect =
+                                get_redirect_xattr_cfg(&self.config, &upper_layer.fs, &child)?;
+                        }
+                    } else if st.mode.file_type == FileType::Regular
+                        && is_metacopy_file_cfg(&self.config, &upper_layer.fs, &child)
+                    {
+                        // Fail closed if a metacopy upper file is encountered on a `metacopy=off` mount.
+                        if !self.config.metacopy {
+                            return Err(FsError::Io);
+                        }
+                        upper_metacopy = true;
+                        if follow_redirects {
+                            active_redirect =
+                                get_redirect_xattr_cfg(&self.config, &upper_layer.fs, &child)?;
+                        }
                     }
                     upper_child = Some(child);
                 }
@@ -664,64 +1186,435 @@ impl OverlayFs {
             }
         }
 
-        let mut lower_children: AdmittedVec<LowerBacking> = AdmittedVec::new(HeapClass::Vfs);
-        let search_lowers = !parent_opaque
-            && !upper_opaque
+        // Determine whether lower layers must be searched:
+        // - No upper entry -> search lowers.
+        // - Upper directory (non-opaque) -> search lowers (even under an opaque parent if
+        //   `active_redirect` is an absolute path rooted at `self.lowers[i].root`!).
+        // - Upper metacopy regular file -> MUST find the lower data regular file.
+        let has_abs_redirect = active_redirect
+            .as_ref()
+            .is_some_and(|r| r.as_str().starts_with('/'));
+        let search_lowers = !upper_opaque
+            && (!parent_opaque || has_abs_redirect)
             && match resolved_type {
                 None => true,
                 Some(FileType::Directory) => true,
+                Some(FileType::Regular) => upper_metacopy,
                 Some(_) => false,
             };
 
+        let mut lower_meta: Option<LowerBacking> = None;
+        let mut lower_children: AdmittedVec<LowerBacking> = AdmittedVec::new(HeapClass::Vfs);
         if search_lowers {
-            for (lower_fs, lower_dir) in parent_lowers.as_slice() {
-                match lower_fs.lookup(lower_dir, name) {
-                    Ok(child) => {
-                        if is_whiteout_inode(&child) {
+            let mut next_layer_min = 0usize;
+            let mut redirect_hops = 0usize;
+
+            while next_layer_min < self.lowers.len() {
+                let mut redirected_further = false;
+                if let Some(ref redir) = active_redirect {
+                    if redir.as_str().starts_with('/') {
+                        // Absolute redirect: walk `redir` from each remaining lower layer's root.
+                        let mut found_abs_redirect: Option<(
+                            usize,
+                            AdmittedString,
+                            Option<AdmittedString>,
+                        )> = None;
+                        for layer_idx in next_layer_min..self.lowers.len() {
+                            let (found_opt, stop_deeper, mid_deeper_redir) = self
+                                .lookup_lower_abs_in_layer(
+                                    layer_idx,
+                                    redir.as_str(),
+                                    follow_redirects,
+                                )?;
+                            let lower_fs = &self.lowers.as_slice()[layer_idx].fs;
+                            if let Some(child) = found_opt {
+                                let st = child.stat()?;
+                                match resolved_type {
+                                    None => {
+                                        resolved_type = Some(st.mode.file_type);
+                                        let child_is_dir = st.mode.is_dir();
+                                        let child_opaque = child_is_dir
+                                            && is_opaque_dir_cfg(&self.config, lower_fs, &child);
+                                        if child_is_dir {
+                                            lower_children
+                                                .try_push((
+                                                    layer_idx,
+                                                    Arc::clone(lower_fs),
+                                                    Arc::clone(&child),
+                                                ))
+                                                .map_err(|_| FsError::NoMem)?;
+                                            if child_opaque {
+                                                break;
+                                            }
+                                            if follow_redirects {
+                                                if let Some(next_r) = get_redirect_xattr_cfg(
+                                                    &self.config,
+                                                    lower_fs,
+                                                    &child,
+                                                )? {
+                                                    if !stop_deeper
+                                                        || next_r.as_str().starts_with('/')
+                                                    {
+                                                        found_abs_redirect = Some((
+                                                            layer_idx + 1,
+                                                            next_r,
+                                                            mid_deeper_redir,
+                                                        ));
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if stop_deeper {
+                                                break;
+                                            }
+                                            if let Some(mid_r) = mid_deeper_redir {
+                                                found_abs_redirect =
+                                                    Some((layer_idx + 1, mid_r, None));
+                                                break;
+                                            }
+                                        } else if st.mode.file_type == FileType::Regular
+                                            && is_metacopy_file_cfg(&self.config, lower_fs, &child)
+                                        {
+                                            if !self.config.metacopy {
+                                                return Err(FsError::Io);
+                                            }
+                                            lower_meta = Some((
+                                                layer_idx,
+                                                Arc::clone(lower_fs),
+                                                Arc::clone(&child),
+                                            ));
+                                            if follow_redirects {
+                                                if let Some(next_r) = get_redirect_xattr_cfg(
+                                                    &self.config,
+                                                    lower_fs,
+                                                    &child,
+                                                )? {
+                                                    if !stop_deeper
+                                                        || next_r.as_str().starts_with('/')
+                                                    {
+                                                        found_abs_redirect = Some((
+                                                            layer_idx + 1,
+                                                            next_r,
+                                                            mid_deeper_redir,
+                                                        ));
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if stop_deeper {
+                                                break;
+                                            }
+                                            if let Some(mid_r) = mid_deeper_redir {
+                                                found_abs_redirect =
+                                                    Some((layer_idx + 1, mid_r, None));
+                                                break;
+                                            }
+                                            continue;
+                                        } else {
+                                            lower_children
+                                                .try_push((layer_idx, Arc::clone(lower_fs), child))
+                                                .map_err(|_| FsError::NoMem)?;
+                                            break;
+                                        }
+                                    }
+                                    Some(FileType::Directory) => {
+                                        if !st.mode.is_dir() {
+                                            break;
+                                        }
+                                        let child_opaque =
+                                            is_opaque_dir_cfg(&self.config, lower_fs, &child);
+                                        lower_children
+                                            .try_push((
+                                                layer_idx,
+                                                Arc::clone(lower_fs),
+                                                Arc::clone(&child),
+                                            ))
+                                            .map_err(|_| FsError::NoMem)?;
+                                        if child_opaque {
+                                            break;
+                                        }
+                                        if follow_redirects {
+                                            if let Some(next_r) = get_redirect_xattr_cfg(
+                                                &self.config,
+                                                lower_fs,
+                                                &child,
+                                            )? {
+                                                if !stop_deeper || next_r.as_str().starts_with('/')
+                                                {
+                                                    found_abs_redirect = Some((
+                                                        layer_idx + 1,
+                                                        next_r,
+                                                        mid_deeper_redir,
+                                                    ));
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        if stop_deeper {
+                                            break;
+                                        }
+                                        if let Some(mid_r) = mid_deeper_redir {
+                                            found_abs_redirect = Some((layer_idx + 1, mid_r, None));
+                                            break;
+                                        }
+                                    }
+                                    Some(FileType::Regular)
+                                        if upper_metacopy || lower_meta.is_some() =>
+                                    {
+                                        if st.mode.file_type != FileType::Regular {
+                                            return Err(FsError::Io);
+                                        }
+                                        if is_metacopy_file_cfg(&self.config, lower_fs, &child) {
+                                            if !self.config.metacopy {
+                                                return Err(FsError::Io);
+                                            }
+                                            if follow_redirects {
+                                                if let Some(next_r) = get_redirect_xattr_cfg(
+                                                    &self.config,
+                                                    lower_fs,
+                                                    &child,
+                                                )? {
+                                                    if !stop_deeper
+                                                        || next_r.as_str().starts_with('/')
+                                                    {
+                                                        found_abs_redirect = Some((
+                                                            layer_idx + 1,
+                                                            next_r,
+                                                            mid_deeper_redir,
+                                                        ));
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if stop_deeper {
+                                                break;
+                                            }
+                                            if let Some(mid_r) = mid_deeper_redir {
+                                                found_abs_redirect =
+                                                    Some((layer_idx + 1, mid_r, None));
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        lower_children
+                                            .try_push((layer_idx, Arc::clone(lower_fs), child))
+                                            .map_err(|_| FsError::NoMem)?;
+                                        break;
+                                    }
+                                    Some(_) => break,
+                                }
+                            } else if stop_deeper {
+                                break;
+                            } else if let Some(mid_r) = mid_deeper_redir {
+                                found_abs_redirect = Some((layer_idx + 1, mid_r, None));
+                                break;
+                            }
+                        }
+                        if let Some((next_idx, next_r, mid_base)) = found_abs_redirect {
+                            redirect_hops += 1;
+                            if redirect_hops > MAX_REDIRECT_HOPS {
+                                return Err(FsError::SymlinkLoop);
+                            }
+                            if next_r.as_str().starts_with('/') {
+                                active_redirect = Some(next_r);
+                            } else {
+                                // Relative redirect inside an absolute walk: replace final component
+                                // relative to any intermediate redirected ancestor base or `redir`.
+                                let base_path = mid_base
+                                    .as_ref()
+                                    .map(|m| m.as_str())
+                                    .unwrap_or(redir.as_str());
+                                let parent_prefix =
+                                    base_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                                let mut combined = AdmittedString::new(HeapClass::Vfs);
+                                combined
+                                    .try_push_str(parent_prefix)
+                                    .map_err(|_| FsError::NoMem)?;
+                                combined.try_push_str("/").map_err(|_| FsError::NoMem)?;
+                                combined
+                                    .try_push_str(next_r.as_str())
+                                    .map_err(|_| FsError::NoMem)?;
+                                let _ = validate_redirect_path(combined.as_str())?;
+                                active_redirect = Some(combined);
+                            }
+                            next_layer_min = next_idx;
+                            redirected_further = true;
+                        }
+                        if !redirected_further {
                             break;
                         }
-                        let st = child.stat()?;
-                        match resolved_type {
-                            None => {
-                                resolved_type = Some(st.mode.file_type);
-                                let child_is_dir = st.mode.is_dir();
-                                let child_opaque = child_is_dir && is_opaque_dir(lower_fs, &child);
-                                lower_children
-                                    .try_push((Arc::clone(lower_fs), child))
-                                    .map_err(|_| FsError::NoMem)?;
-                                if !child_is_dir || child_opaque {
-                                    break;
-                                }
-                            }
-                            Some(FileType::Directory) => {
-                                if !st.mode.is_dir() {
-                                    // Higher directory shadows lower non-directory.
-                                    break;
-                                }
-                                let child_opaque = is_opaque_dir(lower_fs, &child);
-                                lower_children
-                                    .try_push((Arc::clone(lower_fs), child))
-                                    .map_err(|_| FsError::NoMem)?;
-                                if child_opaque {
-                                    break;
-                                }
-                            }
-                            Some(_) => break,
-                        }
+                        continue;
                     }
-                    Err(FsError::NotFound) => continue,
-                    Err(e) => return Err(e),
+                }
+
+                // Relative lookup (either `name` or relative `active_redirect`) inside `parent_lowers`.
+                let lookup_name = active_redirect.as_ref().map(|r| r.as_str()).unwrap_or(name);
+                let mut found_next_redirect: Option<(usize, AdmittedString)> = None;
+                for (layer_idx, lower_fs, lower_dir) in parent_lowers.as_slice() {
+                    if *layer_idx < next_layer_min {
+                        continue;
+                    }
+                    match lower_fs.lookup(lower_dir, lookup_name) {
+                        Ok(child) => {
+                            if is_whiteout_inode(&child) {
+                                break;
+                            }
+                            let st = child.stat()?;
+                            match resolved_type {
+                                None => {
+                                    resolved_type = Some(st.mode.file_type);
+                                    let child_is_dir = st.mode.is_dir();
+                                    let child_opaque = child_is_dir
+                                        && is_opaque_dir_cfg(&self.config, lower_fs, &child);
+                                    if child_is_dir {
+                                        lower_children
+                                            .try_push((
+                                                *layer_idx,
+                                                Arc::clone(lower_fs),
+                                                Arc::clone(&child),
+                                            ))
+                                            .map_err(|_| FsError::NoMem)?;
+                                        if child_opaque {
+                                            break;
+                                        }
+                                        if follow_redirects {
+                                            if let Some(next_r) = get_redirect_xattr_cfg(
+                                                &self.config,
+                                                lower_fs,
+                                                &child,
+                                            )? {
+                                                found_next_redirect =
+                                                    Some((*layer_idx + 1, next_r));
+                                                break;
+                                            }
+                                        }
+                                    } else if st.mode.file_type == FileType::Regular
+                                        && is_metacopy_file_cfg(&self.config, lower_fs, &child)
+                                    {
+                                        if !self.config.metacopy {
+                                            return Err(FsError::Io);
+                                        }
+                                        // Preserve topmost lower metacopy inode for metadata (`stat`/copy-up)
+                                        // while continuing deeper lowers for the non-metacopy data backing.
+                                        lower_meta = Some((
+                                            *layer_idx,
+                                            Arc::clone(lower_fs),
+                                            Arc::clone(&child),
+                                        ));
+                                        if follow_redirects {
+                                            if let Some(next_r) = get_redirect_xattr_cfg(
+                                                &self.config,
+                                                lower_fs,
+                                                &child,
+                                            )? {
+                                                found_next_redirect =
+                                                    Some((*layer_idx + 1, next_r));
+                                                break;
+                                            }
+                                        }
+                                        continue;
+                                    } else {
+                                        lower_children
+                                            .try_push((*layer_idx, Arc::clone(lower_fs), child))
+                                            .map_err(|_| FsError::NoMem)?;
+                                        break;
+                                    }
+                                }
+                                Some(FileType::Directory) => {
+                                    if !st.mode.is_dir() {
+                                        // Higher directory shadows lower non-directory.
+                                        break;
+                                    }
+                                    let child_opaque =
+                                        is_opaque_dir_cfg(&self.config, lower_fs, &child);
+                                    lower_children
+                                        .try_push((
+                                            *layer_idx,
+                                            Arc::clone(lower_fs),
+                                            Arc::clone(&child),
+                                        ))
+                                        .map_err(|_| FsError::NoMem)?;
+                                    if child_opaque {
+                                        break;
+                                    }
+                                    if follow_redirects {
+                                        if let Some(next_r) =
+                                            get_redirect_xattr_cfg(&self.config, lower_fs, &child)?
+                                        {
+                                            found_next_redirect = Some((*layer_idx + 1, next_r));
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(FileType::Regular)
+                                    if upper_metacopy || lower_meta.is_some() =>
+                                {
+                                    if st.mode.file_type != FileType::Regular {
+                                        return Err(FsError::Io);
+                                    }
+                                    if is_metacopy_file_cfg(&self.config, lower_fs, &child) {
+                                        if !self.config.metacopy {
+                                            return Err(FsError::Io);
+                                        }
+                                        if follow_redirects {
+                                            if let Some(next_r) = get_redirect_xattr_cfg(
+                                                &self.config,
+                                                lower_fs,
+                                                &child,
+                                            )? {
+                                                found_next_redirect =
+                                                    Some((*layer_idx + 1, next_r));
+                                                break;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    lower_children
+                                        .try_push((*layer_idx, Arc::clone(lower_fs), child))
+                                        .map_err(|_| FsError::NoMem)?;
+                                    break;
+                                }
+                                Some(_) => break,
+                            }
+                        }
+                        Err(FsError::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some((next_idx, next_r)) = found_next_redirect {
+                    redirect_hops += 1;
+                    if redirect_hops > MAX_REDIRECT_HOPS {
+                        return Err(FsError::SymlinkLoop);
+                    }
+                    active_redirect = Some(next_r);
+                    next_layer_min = next_idx;
+                    redirected_further = true;
+                }
+                if !redirected_further {
+                    break;
                 }
             }
         }
 
         let file_type = resolved_type.ok_or(FsError::NotFound)?;
 
-        // Determine canonical persistent overlay inode number from the primary backing inode.
+        // Fail closed if a metacopy regular file (upper or stacked lower) failed to resolve
+        // a non-metacopy lower data inode.
+        if (upper_metacopy || lower_meta.is_some()) && lower_children.is_empty() {
+            return Err(FsError::Io);
+        }
+        if upper_child.is_none() && lower_children.is_empty() {
+            return Err(FsError::Io);
+        }
+
+        // Determine canonical persistent overlay inode number from the primary metadata backing
+        // (`upper` -> `lower_meta` -> `lower_children[0]`), matching `collect_merged_entries`.
         let (primary_fs_id, primary_ino) =
             if let (Some(ref up_layer), Some(ref up_child)) = (&self.upper, &upper_child) {
                 (up_layer.fs.fs_id(), up_child.ino())
-            } else if let Some((ref low_fs, ref low_child)) = lower_children.as_slice().first() {
+            } else if let Some((_, ref meta_fs, ref meta_child)) = lower_meta {
+                (meta_fs.fs_id(), meta_child.ino())
+            } else if let Some((_, ref low_fs, ref low_child)) = lower_children.as_slice().first() {
                 (low_fs.fs_id(), low_child.ino())
             } else {
                 return Err(FsError::NotFound);
@@ -736,8 +1629,10 @@ impl OverlayFs {
             Some((Arc::clone(parent_arc), owned_name)),
             file_type,
             upper_child,
+            lower_meta,
             lower_children,
             upper_opaque,
+            upper_metacopy,
         )?;
 
         // Re-check under write lock in case of a concurrent lookup race.
@@ -816,7 +1711,7 @@ impl OverlayFs {
                     .lowers
                     .as_slice()
                     .first()
-                    .map(|(_, ino)| Arc::clone(ino))
+                    .map(|(_, _, ino)| Arc::clone(ino))
                     .ok_or(FsError::NotFound)?
             };
             let lower_stat = lower_inode.stat()?;
@@ -933,19 +1828,307 @@ impl OverlayFs {
         Ok(parent_upper)
     }
 
-    /// Perform copy-up of `node` from its topmost lower layer into `upperdir`,
-    /// returning the upper backing inode.
+    /// Stage a 0-byte upper regular file with the lower layer's metadata (preserving
+    /// stacked `lower_meta` when present) and atomically rename it into `upperdir`.
     ///
-    /// For regular files, symlinks, FIFOs, and sockets, stages the copied object
-    /// in `workdir` before atomically renaming it into `upperdir` so a partially
-    /// copied entry is never visible.
-    fn copy_up_with_context(
+    /// - When `mark_metacopy` is `true`, marks `trusted.overlay.metacopy` so data reads
+    ///   continue to use `lowers[0]` until lazy data copy-up.
+    /// - When `mark_metacopy` is `false` (used by `truncate(0)` / `open(O_TRUNC)` on a
+    ///   pure-lower regular file), creates a real 0-byte non-metacopy upper file without
+    ///   copying any lower data bytes.
+    fn copy_up_empty_regular_with_context(
+        &self,
+        node: &OverlayInode,
+        mark_metacopy: bool,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        {
+            let guard = node.inner.read();
+            if let Some(existing) = guard.upper.clone() {
+                if mark_metacopy || !guard.metacopy {
+                    return Ok(existing);
+                }
+                drop(guard);
+                return self.copy_up_data_with_context(node, true, context);
+            }
+        }
+        if node.file_type != FileType::Regular {
+            return self.copy_up_full_with_context(node, context);
+        }
+        if mark_metacopy && !self.config.metacopy {
+            return self.copy_up_full_with_context(node, context);
+        }
+
+        let upper_layer = self.upper_layer()?;
+        let work_layer = self.work_layer()?;
+
+        let (parent_arc, name, lower_meta_inode) = {
+            let guard = node.inner.read();
+            if let Some(existing) = guard.upper.clone() {
+                if mark_metacopy || !guard.metacopy {
+                    return Ok(existing);
+                }
+                drop(guard);
+                return self.copy_up_data_with_context(node, true, context);
+            }
+            let (parent_strong, ref entry_name) = guard.parent.as_ref().ok_or(FsError::NotFound)?;
+            let owned = try_vfs_string(entry_name.as_str())?;
+            let meta_lower = guard
+                .lower_meta
+                .as_ref()
+                .or_else(|| guard.lowers.as_slice().first())
+                .map(|(_, _, ino)| Arc::clone(ino))
+                .ok_or(FsError::NotFound)?;
+            (Arc::clone(parent_strong), owned, meta_lower)
+        };
+
+        let lower_stat = lower_meta_inode.stat()?;
+        if lower_stat.mode.file_type != FileType::Regular {
+            return self.copy_up_full_with_context(node, context);
+        }
+
+        let parent_upper = self.ensure_upper_dir(&parent_arc, context)?;
+        let entry_name = name.as_str();
+
+        // Stage a 0-byte upper regular file in `workdir` with lower's metadata (and
+        // optional `trusted.overlay.metacopy`), then atomically rename into `upperdir`.
+        let seq = self.alloc_work_seq()?;
+        let tmp_prefix = if mark_metacopy {
+            ".metacopy-"
+        } else {
+            ".trunc-"
+        };
+        let tmp_name = try_work_tmp_name(tmp_prefix, seq)?;
+
+        let staged = work_layer.fs.create(
+            &work_layer.root,
+            tmp_name.as_str(),
+            FileMode::regular(lower_stat.mode.perm),
+            context,
+        )?;
+        if let Err(e) = staged.setattr(
+            &SetAttr {
+                mode: Some(lower_stat.mode.perm),
+                uid: Some(lower_stat.uid),
+                gid: Some(lower_stat.gid),
+                atime: Some(lower_stat.atime),
+                mtime: Some(lower_stat.mtime),
+                clear_setid: false,
+            },
+            context,
+        ) {
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                tmp_name.as_str(),
+                staged.ino(),
+                Some(false),
+                context,
+            );
+            return Err(e);
+        }
+        if mark_metacopy {
+            if let Err(e) = mark_file_metacopy_cfg(&self.config, &upper_layer.fs, &staged) {
+                let _ = work_layer.fs.unlink(
+                    &work_layer.root,
+                    tmp_name.as_str(),
+                    staged.ino(),
+                    Some(false),
+                    context,
+                );
+                return Err(e);
+            }
+        }
+        if let Err(e) = self.alias_ino(upper_layer.fs.fs_id(), staged.ino(), node.ino) {
+            if mark_metacopy {
+                clear_file_metacopy_cfg(&self.config, &upper_layer.fs, &staged);
+            }
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                tmp_name.as_str(),
+                staged.ino(),
+                Some(false),
+                context,
+            );
+            return Err(e);
+        }
+        let existing_dest_ino = upper_layer
+            .fs
+            .lookup(&parent_upper, entry_name)
+            .ok()
+            .map(|i| i.ino());
+        if let Err(e) = upper_layer.fs.rename(
+            &work_layer.root,
+            tmp_name.as_str(),
+            &parent_upper,
+            entry_name,
+            false,
+            staged.ino(),
+            existing_dest_ino,
+            context,
+        ) {
+            self.forget_ino(upper_layer.fs.fs_id(), staged.ino());
+            if mark_metacopy {
+                clear_file_metacopy_cfg(&self.config, &upper_layer.fs, &staged);
+            }
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                tmp_name.as_str(),
+                staged.ino(),
+                Some(false),
+                context,
+            );
+            return Err(e);
+        }
+
+        let mut guard = node.inner.write();
+        guard.upper = Some(Arc::clone(&staged));
+        guard.metacopy = mark_metacopy;
+        Ok(staged)
+    }
+
+    /// Perform metadata-only copy-up of a lower regular file when `metacopy=on`,
+    /// creating a 0-byte upper inode with matching metadata and `trusted.overlay.metacopy`
+    /// while keeping file data in `lowers[0]` until the first write/truncate.
+    fn copy_up_meta_with_context(
         &self,
         node: &OverlayInode,
         context: &MutationContext<'_>,
     ) -> Result<Arc<dyn Inode>, FsError> {
-        if let Some(existing) = node.inner.read().upper.clone() {
-            return Ok(existing);
+        self.copy_up_empty_regular_with_context(node, true, context)
+    }
+
+    /// Ensure `node` has a complete (non-metacopy) data-bearing upper inode.
+    ///
+    /// - If `upper` is absent and `truncate_to_zero` is true for a regular file, stages a
+    ///   0-byte non-metacopy upper file without copying lower data bytes.
+    /// - If `upper` is absent otherwise, performs full copy-up from `lowers[0]`.
+    /// - If `upper` is a metadata-only copy-up (`metacopy == true`), lazily copies
+    ///   data from `lowers[0]` into `upper` (unless `truncate_to_zero` is true),
+    ///   restores upper's metadata, and clears `metacopy` + `redirect` xattrs.
+    fn copy_up_data_with_context(
+        &self,
+        node: &OverlayInode,
+        truncate_to_zero: bool,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        let (existing_upper, is_metacopy, lower_opt) = {
+            let guard = node.inner.read();
+            (
+                guard.upper.clone(),
+                guard.metacopy,
+                guard
+                    .lowers
+                    .as_slice()
+                    .first()
+                    .map(|(_, _, ino)| Arc::clone(ino)),
+            )
+        };
+        let Some(upper_inode) = existing_upper else {
+            if truncate_to_zero && node.file_type == FileType::Regular {
+                return self.copy_up_empty_regular_with_context(node, false, context);
+            }
+            return self.copy_up_full_with_context(node, context);
+        };
+        if !is_metacopy {
+            return Ok(upper_inode);
+        }
+
+        let upper_layer = self.upper_layer()?;
+        let upper_stat = upper_inode.stat()?;
+
+        if truncate_to_zero {
+            upper_inode.truncate(0)?;
+            clear_file_metacopy_cfg(&self.config, &upper_layer.fs, &upper_inode);
+            clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, &upper_inode);
+            let mut guard = node.inner.write();
+            guard.metacopy = false;
+            return Ok(upper_inode);
+        }
+
+        let lower_inode = lower_opt.ok_or(FsError::Io)?;
+        upper_inode.truncate(0)?;
+
+        let mut buf =
+            AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, 4096).map_err(|_| FsError::NoMem)?;
+        let buf_slice = buf.as_mut_slice();
+        let mut offset = 0u64;
+        let copy_res = loop {
+            match lower_inode.read_at(offset, buf_slice) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    let mut written = 0usize;
+                    let mut write_err: Option<FsError> = None;
+                    while written < n {
+                        match upper_inode.write_at(offset + written as u64, &buf_slice[written..n])
+                        {
+                            Ok(0) => {
+                                write_err = Some(FsError::Io);
+                                break;
+                            }
+                            Ok(w) => written += w,
+                            Err(e) => {
+                                write_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = write_err {
+                        break Err(e);
+                    }
+                    offset = offset.saturating_add(n as u64);
+                }
+                Err(e) => break Err(e),
+            }
+        };
+
+        let restore_attr = SetAttr {
+            mode: Some(upper_stat.mode.perm),
+            uid: Some(upper_stat.uid),
+            gid: Some(upper_stat.gid),
+            atime: Some(upper_stat.atime),
+            mtime: Some(upper_stat.mtime),
+            clear_setid: false,
+        };
+        if let Err(e) = copy_res {
+            let _ = upper_inode.truncate(0);
+            let _ = upper_inode.setattr(&restore_attr, context);
+            return Err(e);
+        }
+        if let Err(e) = upper_inode.setattr(&restore_attr, context) {
+            let _ = upper_inode.truncate(0);
+            return Err(e);
+        }
+
+        // Data copy-up succeeded: clear `metacopy` and `redirect` xattrs atomically
+        // after data + metadata are complete so readers see consistent upper bytes.
+        clear_file_metacopy_cfg(&self.config, &upper_layer.fs, &upper_inode);
+        clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, &upper_inode);
+        let mut guard = node.inner.write();
+        guard.metacopy = false;
+        Ok(upper_inode)
+    }
+
+    /// Perform full data+metadata copy-up of `node` from its topmost lower layer into
+    /// `upperdir`, returning the upper backing inode.
+    ///
+    /// For regular files, symlinks, FIFOs, and sockets, stages the copied object
+    /// in `workdir` before atomically renaming it into `upperdir` so a partially
+    /// copied entry is never visible.
+    fn copy_up_full_with_context(
+        &self,
+        node: &OverlayInode,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        {
+            let guard = node.inner.read();
+            if let Some(ref existing) = guard.upper {
+                if !guard.metacopy {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+        if node.inner.read().metacopy {
+            return self.copy_up_data_with_context(node, false, context);
         }
         if node.file_type == FileType::Directory {
             return self.ensure_upper_dir(node, context);
@@ -954,10 +2137,12 @@ impl OverlayFs {
         let upper_layer = self.upper_layer()?;
         let work_layer = self.work_layer()?;
 
-        let (parent_arc, name, lower_inode) = {
+        let (parent_arc, name, lower_inode, lower_meta_inode) = {
             let guard = node.inner.read();
             if let Some(existing) = guard.upper.clone() {
-                return Ok(existing);
+                if !guard.metacopy {
+                    return Ok(existing);
+                }
             }
             let (parent_strong, ref entry_name) = guard.parent.as_ref().ok_or(FsError::NotFound)?;
             let owned = try_vfs_string(entry_name.as_str())?;
@@ -965,12 +2150,17 @@ impl OverlayFs {
                 .lowers
                 .as_slice()
                 .first()
-                .map(|(_, ino)| Arc::clone(ino))
+                .map(|(_, _, ino)| Arc::clone(ino))
                 .ok_or(FsError::NotFound)?;
-            (Arc::clone(parent_strong), owned, lower)
+            let meta_lower = guard
+                .lower_meta
+                .as_ref()
+                .map(|(_, _, ino)| Arc::clone(ino))
+                .unwrap_or_else(|| Arc::clone(&lower));
+            (Arc::clone(parent_strong), owned, lower, meta_lower)
         };
 
-        let lower_stat = lower_inode.stat()?;
+        let lower_stat = lower_meta_inode.stat()?;
         if matches!(
             lower_stat.mode.file_type,
             FileType::CharDevice | FileType::BlockDevice
@@ -1268,20 +2458,30 @@ impl OverlayFs {
 
         let mut guard = node.inner.write();
         guard.upper = Some(Arc::clone(&upper_inode));
+        guard.metacopy = false;
         Ok(upper_inode)
     }
 
-    /// Copy-up helper for paths that do not already hold `topology::write()`
+    /// Data copy-up helper for paths that do not already hold `topology::write()`
     /// (`open(O_WRONLY|O_RDWR)`, `write_at`, `append_write`, `truncate`, `fallocate`).
-    fn copy_up_standalone(&self, node: &OverlayInode) -> Result<Arc<dyn Inode>, FsError> {
-        if let Some(existing) = node.inner.read().upper.clone() {
-            return Ok(existing);
+    fn copy_up_data_standalone(
+        &self,
+        node: &OverlayInode,
+        truncate_to_zero: bool,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        {
+            let guard = node.inner.read();
+            if let Some(ref existing) = guard.upper {
+                if !guard.metacopy {
+                    return Ok(Arc::clone(existing));
+                }
+            }
         }
         let _ = self.upper_layer()?;
         let (uid, gid) = node.stat().map(|st| (st.uid, st.gid)).unwrap_or((0, 0));
         let topology = crate::topology::write();
         let mutation = topology.setup(uid, gid);
-        self.copy_up_with_context(node, &mutation)
+        self.copy_up_data_with_context(node, truncate_to_zero, &mutation)
     }
 
     /// Check whether a merged overlay directory has zero visible entries.
@@ -1348,7 +2548,7 @@ impl OverlayFs {
             scan_layer(&upper_layer.fs, upper_dir)?;
         }
         if !opaque {
-            for (lower_fs, lower_dir) in lowers.as_slice() {
+            for (_, lower_fs, lower_dir) in lowers.as_slice() {
                 scan_layer(lower_fs, lower_dir)?;
             }
         }
@@ -1375,7 +2575,7 @@ impl OverlayFs {
         if opaque {
             return Ok(false);
         }
-        for (lower_fs, lower_dir) in lowers.as_slice() {
+        for (_, lower_fs, lower_dir) in lowers.as_slice() {
             match lower_fs.lookup(lower_dir, name) {
                 Ok(child) => return Ok(!is_whiteout_inode(&child)),
                 Err(FsError::NotFound) => continue,
@@ -1617,7 +2817,7 @@ impl FileSystem for OverlayFs {
                 }
             };
             if make_opaque {
-                if let Err(e) = mark_dir_opaque(&upper_layer.fs, &dir_or_file) {
+                if let Err(e) = mark_dir_opaque_cfg(&self.config, &upper_layer.fs, &dir_or_file) {
                     let _ = upper_layer.fs.unlink(
                         &parent_upper,
                         name,
@@ -1638,7 +2838,7 @@ impl FileSystem for OverlayFs {
             Ok(i) => i,
             Err(e) => {
                 if make_opaque {
-                    clear_dir_opaque(&upper_layer.fs, &created_upper);
+                    clear_dir_opaque_cfg(&self.config, &upper_layer.fs, &created_upper);
                 }
                 let _ = upper_layer.fs.unlink(
                     &parent_upper,
@@ -1659,14 +2859,16 @@ impl FileSystem for OverlayFs {
             Some((Arc::clone(&parent_arc), owned_name)),
             mode.file_type,
             Some(Arc::clone(&created_upper)),
+            None,
             AdmittedVec::new(HeapClass::Vfs),
             make_opaque,
+            false,
         ) {
             Ok(c) => c,
             Err(e) => {
                 self.forget_ino(upper_layer.fs.fs_id(), created_upper.ino());
                 if make_opaque {
-                    clear_dir_opaque(&upper_layer.fs, &created_upper);
+                    clear_dir_opaque_cfg(&self.config, &upper_layer.fs, &created_upper);
                 }
                 let _ = upper_layer.fs.unlink(
                     &parent_upper,
@@ -1691,7 +2893,7 @@ impl FileSystem for OverlayFs {
             drop(pguard);
             self.forget_ino(upper_layer.fs.fs_id(), created_upper.ino());
             if make_opaque {
-                clear_dir_opaque(&upper_layer.fs, &created_upper);
+                clear_dir_opaque_cfg(&self.config, &upper_layer.fs, &created_upper);
             }
             let _ = upper_layer.fs.unlink(
                 &parent_upper,
@@ -1772,6 +2974,8 @@ impl FileSystem for OverlayFs {
                     return Err(e);
                 }
                 if upper_target.stat().map(|s| s.nlink == 0).unwrap_or(false) {
+                    clear_file_metacopy_cfg(&self.config, &upper_layer.fs, upper_target);
+                    clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
                     self.forget_ino(upper_layer.fs.fs_id(), upper_target.ino());
                 }
             }
@@ -1779,7 +2983,11 @@ impl FileSystem for OverlayFs {
                 // Pre-stage whiteout before removing the upper directory so installing
                 // the whiteout after `rmdir` needs no new inode allocation.
                 let (wh_tmp, wh_inode) = self.stage_whiteout(context)?;
-                let was_opaque = is_opaque_dir(&upper_layer.fs, upper_target);
+                let was_opaque = is_opaque_dir_cfg(&self.config, &upper_layer.fs, upper_target);
+                let prev_redir =
+                    get_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target)
+                        .ok()
+                        .flatten();
                 let purged = match self.purge_upper_whiteouts(upper_target, context) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1793,7 +3001,8 @@ impl FileSystem for OverlayFs {
                         return Err(e);
                     }
                 };
-                clear_dir_opaque(&upper_layer.fs, upper_target);
+                clear_dir_opaque_cfg(&self.config, &upper_layer.fs, upper_target);
+                clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
                 if let Err(e) = upper_layer.fs.unlink(
                     &parent_upper,
                     name,
@@ -1802,7 +3011,15 @@ impl FileSystem for OverlayFs {
                     context,
                 ) {
                     if was_opaque {
-                        let _ = mark_dir_opaque(&upper_layer.fs, upper_target);
+                        let _ = mark_dir_opaque_cfg(&self.config, &upper_layer.fs, upper_target);
+                    }
+                    if let Some(ref r) = prev_redir {
+                        let _ = set_redirect_xattr_cfg(
+                            &self.config,
+                            &upper_layer.fs,
+                            upper_target,
+                            r.as_str(),
+                        );
                     }
                     for wh in purged {
                         let _ = self.create_whiteout(upper_target, wh.as_str(), context);
@@ -1840,10 +3057,19 @@ impl FileSystem for OverlayFs {
                 }
             }
             (Some(upper_target), false, _) => {
-                let was_opaque = is_dir && is_opaque_dir(&upper_layer.fs, upper_target);
+                let was_opaque =
+                    is_dir && is_opaque_dir_cfg(&self.config, &upper_layer.fs, upper_target);
+                let prev_redir = if is_dir {
+                    get_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
                 let purged = if is_dir {
                     let p = self.purge_upper_whiteouts(upper_target, context)?;
-                    clear_dir_opaque(&upper_layer.fs, upper_target);
+                    clear_dir_opaque_cfg(&self.config, &upper_layer.fs, upper_target);
+                    clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
                     p
                 } else {
                     AdmittedVec::new(HeapClass::Vfs)
@@ -1856,7 +3082,15 @@ impl FileSystem for OverlayFs {
                     context,
                 ) {
                     if was_opaque {
-                        let _ = mark_dir_opaque(&upper_layer.fs, upper_target);
+                        let _ = mark_dir_opaque_cfg(&self.config, &upper_layer.fs, upper_target);
+                    }
+                    if let Some(ref r) = prev_redir {
+                        let _ = set_redirect_xattr_cfg(
+                            &self.config,
+                            &upper_layer.fs,
+                            upper_target,
+                            r.as_str(),
+                        );
                     }
                     for wh in purged {
                         let _ = self.create_whiteout(upper_target, wh.as_str(), context);
@@ -1864,6 +3098,8 @@ impl FileSystem for OverlayFs {
                     return Err(e);
                 }
                 if is_dir || upper_target.stat().map(|s| s.nlink == 0).unwrap_or(false) {
+                    clear_file_metacopy_cfg(&self.config, &upper_layer.fs, upper_target);
+                    clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
                     self.forget_ino(upper_layer.fs.fs_id(), upper_target.ino());
                 }
             }
@@ -1960,11 +3196,37 @@ impl FileSystem for OverlayFs {
             }
         }
 
-        // Standard Linux OverlayFS (without redirect_dir=on) returns EXDEV when
-        // renaming a merged or lower-layer directory.
-        if src_is_dir && !src.inner.read().lowers.is_empty() {
+        let (src_has_lowers, src_is_metacopy_or_lower_reg) = {
+            let sguard = src.inner.read();
+            let has_lowers = !sguard.lowers.is_empty();
+            let meta_or_lower_reg = src.file_type == FileType::Regular
+                && has_lowers
+                && (sguard.upper.is_none() || sguard.metacopy);
+            (has_lowers, meta_or_lower_reg)
+        };
+
+        // Standard Linux OverlayFS returns EXDEV when renaming a merged or lower-layer
+        // directory unless `redirect_dir=on` is enabled.
+        if src_is_dir && src_has_lowers && !self.config.redirect_create() {
             return Err(FsError::CrossDev);
         }
+
+        // Validate overlay directory-into-self ancestry loop BEFORE mutating any upper layer.
+        if src_is_dir && is_overlay_ancestor(&src, new_pnode)? {
+            return Err(FsError::Invalid);
+        }
+
+        // Determine whether this rename uses `trusted.overlay.redirect` (merged/lower
+        // directories with `redirect_dir=on`, or regular files staying metacopy when
+        // `metacopy=on` and `redirect_dir=on`).
+        let use_metacopy_rename =
+            self.config.metacopy && src_is_metacopy_or_lower_reg && self.config.redirect_create();
+        let need_redirect = (src_is_dir && src_has_lowers) || use_metacopy_rename;
+        let new_redirect = if need_redirect {
+            Some(self.compute_rename_redirect(&src, old_pnode, old_name, new_pnode)?)
+        } else {
+            None
+        };
 
         // Pre-allocate all cache strings and reserve destination map capacity BEFORE
         // performing any backing rename so post-rename state update is infallible.
@@ -1986,12 +3248,21 @@ impl FileSystem for OverlayFs {
                 .map_err(|_| FsError::NoMem)?;
         }
 
-        // Copy up source file/symlink if it only exists in a lower layer.
-        let src_upper = self.copy_up_with_context(&src, context)?;
+        // Copy up source into upper:
+        // - Merged/lower directory (`redirect_dir=on`): `ensure_upper_dir` (empty upper dir + redirect).
+        // - Lower/metacopy regular file (`metacopy=on` + `redirect_dir=on`): `copy_up_meta_with_context`.
+        // - Otherwise: full data+metadata copy-up.
+        let src_upper = if src_is_dir {
+            self.ensure_upper_dir(&src, context)?
+        } else if use_metacopy_rename {
+            self.copy_up_meta_with_context(&src, context)?
+        } else {
+            self.copy_up_full_with_context(&src, context)?
+        };
         let old_upper_parent = self.ensure_upper_dir(old_pnode, context)?;
         let new_upper_parent = self.ensure_upper_dir(new_pnode, context)?;
 
-        // Validate directory-into-self ancestry loop BEFORE mutating destination state.
+        // Defense-in-depth backing ancestry loop check.
         if src_is_dir && is_same_fs_ancestor(&upper_layer.fs, &src_upper, &new_upper_parent)? {
             return Err(FsError::Invalid);
         }
@@ -2025,15 +3296,19 @@ impl FileSystem for OverlayFs {
             .and_then(|d| d.inner.read().upper.clone());
 
         // If destination is an upper directory containing hidden whiteouts, purge them
-        // while keeping the purged list + opaque state for rollback if rename fails.
+        // while keeping the purged list + opaque/redirect state for rollback if rename fails.
         let mut purged_dest_wh: AdmittedVec<EntryName> = AdmittedVec::new(HeapClass::Vfs);
         let mut dest_was_opaque = false;
+        let mut dest_prev_redir: Option<AdmittedString> = None;
         if let Some(ref dest_upper) = overwritten_upper {
             if existing_dest
                 .as_ref()
                 .is_some_and(|d| d.file_type == FileType::Directory)
             {
-                dest_was_opaque = is_opaque_dir(&upper_layer.fs, dest_upper);
+                dest_was_opaque = is_opaque_dir_cfg(&self.config, &upper_layer.fs, dest_upper);
+                dest_prev_redir = get_redirect_xattr_cfg(&self.config, &upper_layer.fs, dest_upper)
+                    .ok()
+                    .flatten();
                 match self.purge_upper_whiteouts(dest_upper, context) {
                     Ok(p) => purged_dest_wh = p,
                     Err(e) => {
@@ -2041,14 +3316,23 @@ impl FileSystem for OverlayFs {
                         return Err(e);
                     }
                 }
-                clear_dir_opaque(&upper_layer.fs, dest_upper);
+                clear_dir_opaque_cfg(&self.config, &upper_layer.fs, dest_upper);
+                clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, dest_upper);
             }
         }
 
         let restore_dest_dir = |purged: AdmittedVec<EntryName>| {
             if let Some(ref dest_upper) = overwritten_upper {
                 if dest_was_opaque {
-                    let _ = mark_dir_opaque(&upper_layer.fs, dest_upper);
+                    let _ = mark_dir_opaque_cfg(&self.config, &upper_layer.fs, dest_upper);
+                }
+                if let Some(ref r) = dest_prev_redir {
+                    let _ = set_redirect_xattr_cfg(
+                        &self.config,
+                        &upper_layer.fs,
+                        dest_upper,
+                        r.as_str(),
+                    );
                 }
                 for wh in purged {
                     let _ = self.create_whiteout(dest_upper, wh.as_str(), context);
@@ -2088,12 +3372,41 @@ impl FileSystem for OverlayFs {
             }
         };
 
-        // If moving a pure-upper directory onto a lower-backed name or whiteout, mark opaque.
+        // Pure-upper directories (`!src_has_lowers`) moved onto a lower-backed name
+        // or whiteout are marked opaque; merged/redirected directories (`src_has_lowers`)
+        // must NOT be marked opaque because they resolve their own lower origin via redirect.
         let prev_opaque = src.inner.read().opaque;
-        let newly_marked_opaque =
-            src_is_dir && (dest_had_lower || removed_dest_whiteout) && !prev_opaque;
+        let newly_marked_opaque = src_is_dir
+            && !src_has_lowers
+            && (dest_had_lower || removed_dest_whiteout)
+            && !prev_opaque;
         if newly_marked_opaque {
-            if let Err(e) = mark_dir_opaque(&upper_layer.fs, &src_upper) {
+            if let Err(e) = mark_dir_opaque_cfg(&self.config, &upper_layer.fs, &src_upper) {
+                if removed_dest_whiteout {
+                    let _ = self.create_whiteout(&new_upper_parent, new_name, context);
+                }
+                restore_dest_dir(purged_dest_wh);
+                cleanup_staged_wh(staged_old_wh);
+                return Err(e);
+            }
+        }
+
+        // Write `trusted.overlay.redirect` onto `src_upper` BEFORE the atomic upper
+        // rename so the renamed entry is never visible without its redirect xattr.
+        let prev_src_redir = if new_redirect.is_some() {
+            get_redirect_xattr_cfg(&self.config, &upper_layer.fs, &src_upper)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(ref redir) = new_redirect {
+            if let Err(e) =
+                set_redirect_xattr_cfg(&self.config, &upper_layer.fs, &src_upper, redir.as_str())
+            {
+                if newly_marked_opaque {
+                    clear_dir_opaque_cfg(&self.config, &upper_layer.fs, &src_upper);
+                }
                 if removed_dest_whiteout {
                     let _ = self.create_whiteout(&new_upper_parent, new_name, context);
                 }
@@ -2113,8 +3426,20 @@ impl FileSystem for OverlayFs {
             upper_dest_ino,
             context,
         ) {
+            if new_redirect.is_some() {
+                if let Some(ref old_r) = prev_src_redir {
+                    let _ = set_redirect_xattr_cfg(
+                        &self.config,
+                        &upper_layer.fs,
+                        &src_upper,
+                        old_r.as_str(),
+                    );
+                } else {
+                    clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, &src_upper);
+                }
+            }
             if newly_marked_opaque {
-                clear_dir_opaque(&upper_layer.fs, &src_upper);
+                clear_dir_opaque_cfg(&self.config, &upper_layer.fs, &src_upper);
             }
             if removed_dest_whiteout {
                 let _ = self.create_whiteout(&new_upper_parent, new_name, context);
@@ -2125,9 +3450,11 @@ impl FileSystem for OverlayFs {
         }
 
         // Rename committed! Immediately reclaim overwritten upper `ino_map` entry
-        // and update in-memory parent/children caches so caches never desync.
+        // and internal overlay xattrs, and update in-memory parent/children caches.
         if let Some(ref dest_upper) = overwritten_upper {
             if src_is_dir || dest_upper.stat().map(|s| s.nlink == 0).unwrap_or(false) {
+                clear_file_metacopy_cfg(&self.config, &upper_layer.fs, dest_upper);
+                clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, dest_upper);
                 self.forget_ino(upper_layer.fs.fs_id(), dest_upper.ino());
             }
         }
@@ -2285,7 +3612,9 @@ impl FileSystem for OverlayFs {
             Some((Arc::clone(&parent_arc), owned_name)),
             FileType::Symlink,
             Some(Arc::clone(&link_upper)),
+            None,
             AdmittedVec::new(HeapClass::Vfs),
+            false,
             false,
         ) {
             Ok(c) => c,
@@ -2365,7 +3694,7 @@ impl FileSystem for OverlayFs {
             .try_reserve(1)
             .map_err(|_| FsError::NoMem)?;
 
-        let target_upper = self.copy_up_with_context(target_node, context)?;
+        let target_upper = self.copy_up_full_with_context(target_node, context)?;
         let parent_upper = self.ensure_upper_dir(parent_node, context)?;
 
         let mut removed_whiteout = false;
@@ -2445,17 +3774,37 @@ impl OverlayInode {
             .ok_or(FsError::Invalid)
     }
 
-    /// Return the active backing inode (upper if present, else topmost lower).
-    fn active_backing(&self) -> Result<Arc<dyn Inode>, FsError> {
+    /// Return the active data-bearing backing inode: `upper` when present and NOT
+    /// metadata-only (`!metacopy`), otherwise the topmost lower data backing inode.
+    fn data_backing(&self) -> Result<Arc<dyn Inode>, FsError> {
         let guard = self.inner.read();
         if let Some(ref upper) = guard.upper {
-            return Ok(Arc::clone(upper));
+            if !guard.metacopy {
+                return Ok(Arc::clone(upper));
+            }
         }
         guard
             .lowers
             .as_slice()
             .first()
-            .map(|(_, ino)| Arc::clone(ino))
+            .map(|(_, _, ino)| Arc::clone(ino))
+            .ok_or(FsError::NotFound)
+    }
+
+    /// Return the active metadata-bearing backing inode (`upper` -> `lower_meta` -> topmost lower).
+    fn active_backing(&self) -> Result<Arc<dyn Inode>, FsError> {
+        let guard = self.inner.read();
+        if let Some(ref upper) = guard.upper {
+            return Ok(Arc::clone(upper));
+        }
+        if let Some((_, _, ref meta_ino)) = guard.lower_meta {
+            return Ok(Arc::clone(meta_ino));
+        }
+        guard
+            .lowers
+            .as_slice()
+            .first()
+            .map(|(_, _, ino)| Arc::clone(ino))
             .ok_or(FsError::NotFound)
     }
 
@@ -2492,26 +3841,48 @@ impl Inode for OverlayInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        let (backing, is_merged_dir, is_removed) = {
+        let (backing, lower_data, is_merged_dir, is_removed) = {
             let guard = self.inner.read();
-            let backing = if let Some(ref upper) = guard.upper {
-                Arc::clone(upper)
-            } else {
-                guard
+            let (backing, lower_data) = if let Some(ref upper) = guard.upper {
+                let ld = if guard.metacopy {
+                    guard
+                        .lowers
+                        .as_slice()
+                        .first()
+                        .map(|(_, _, ino)| Arc::clone(ino))
+                } else {
+                    None
+                };
+                (Arc::clone(upper), ld)
+            } else if let Some((_, _, ref meta_ino)) = guard.lower_meta {
+                let ld = guard
                     .lowers
                     .as_slice()
                     .first()
-                    .map(|(_, ino)| Arc::clone(ino))
-                    .ok_or(FsError::NotFound)?
+                    .map(|(_, _, ino)| Arc::clone(ino));
+                (Arc::clone(meta_ino), ld)
+            } else {
+                let first = guard
+                    .lowers
+                    .as_slice()
+                    .first()
+                    .map(|(_, _, ino)| Arc::clone(ino))
+                    .ok_or(FsError::NotFound)?;
+                (first, None)
             };
             let merged = self.file_type == FileType::Directory
                 && !guard.removed
                 && !guard.opaque
                 && !guard.lowers.is_empty()
                 && (guard.upper.is_some() || guard.lowers.len() > 1);
-            (backing, merged, guard.removed)
+            (backing, lower_data, merged, guard.removed)
         };
         let mut st = backing.stat()?;
+        if let Some(lower_ino) = lower_data {
+            let lower_st = lower_ino.stat()?;
+            st.size = lower_st.size;
+            st.blocks = lower_st.blocks;
+        }
         st.dev = self.fs_id;
         st.ino = self.ino;
         if is_removed {
@@ -2553,10 +3924,18 @@ impl Inode for OverlayInode {
                 return Ok(prepared.finalize_fifo(inode, flags, end));
             }
             FileType::Regular => {
-                // Only writable opens of regular files trigger copy-up.
+                // Writable opens without `O_TRUNC` trigger full data copy-up here
+                // (including lazy data copy-up for `metacopy` upper files).
+                // For `O_TRUNC`, defer copy-up/truncation until `finish_open_using()`
+                // calls `truncate(0)` after LSM, Landlock, swap-file, and FD/cap checks
+                // succeed (KSA-004 atomic open contract), failing fast only on RO mounts.
                 if flags.is_writable() {
                     let fs = self.upgrade_fs()?;
-                    fs.copy_up_standalone(&self)?;
+                    if flags.is_truncate() {
+                        let _ = fs.upper_layer()?;
+                    } else {
+                        fs.copy_up_data_standalone(&self, false)?;
+                    }
                 }
             }
             FileType::Directory | FileType::Symlink => {}
@@ -2627,7 +4006,7 @@ impl Inode for OverlayInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let backing = self.active_backing()?;
+        let backing = self.data_backing()?;
         backing.read_at(offset, buf)
     }
 
@@ -2636,7 +4015,7 @@ impl Inode for OverlayInode {
             return Err(FsError::IsDir);
         }
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_standalone(self)?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
         upper.write_at(offset, data)
     }
 
@@ -2645,7 +4024,7 @@ impl Inode for OverlayInode {
             return Err(FsError::IsDir);
         }
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_standalone(self)?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
         upper.write_buffered_at(offset, data)
     }
 
@@ -2654,7 +4033,7 @@ impl Inode for OverlayInode {
             return Err(FsError::IsDir);
         }
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_standalone(self)?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
         upper.append_write(data)
     }
 
@@ -2663,7 +4042,7 @@ impl Inode for OverlayInode {
             return Err(FsError::IsDir);
         }
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_standalone(self)?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
         upper.append_write_buffered(data)
     }
 
@@ -2672,7 +4051,7 @@ impl Inode for OverlayInode {
             return Err(FsError::IsDir);
         }
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_standalone(self)?;
+        let upper = fs.copy_up_data_standalone(self, len == 0)?;
         upper.truncate(len)
     }
 
@@ -2681,7 +4060,7 @@ impl Inode for OverlayInode {
             return Err(FsError::IsDir);
         }
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_standalone(self)?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
         upper.fallocate(mode, offset, len)
     }
 
@@ -2695,12 +4074,16 @@ impl Inode for OverlayInode {
 
     fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
         let fs = self.upgrade_fs()?;
-        let upper = fs.copy_up_with_context(self, context)?;
+        let upper = if fs.config.metacopy && self.file_type == FileType::Regular {
+            fs.copy_up_meta_with_context(self, context)?
+        } else {
+            fs.copy_up_full_with_context(self, context)?
+        };
         upper.setattr(attr, context)
     }
 
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
-        self.active_backing()?.mmap_get_page(page_index)
+        self.data_backing()?.mmap_get_page(page_index)
     }
 
     fn mmap_sync_page(
@@ -2709,48 +4092,63 @@ impl Inode for OverlayInode {
         page: &mm::PageCacheEntry,
         sync_to_disk: bool,
     ) -> Result<(), FsError> {
-        self.active_backing()?
+        self.data_backing()?
             .mmap_sync_page(page_index, page, sync_to_disk)
     }
 
     fn mmap_sync_file(&self) -> Result<(), FsError> {
-        if let Some(upper) = self.inner.read().upper.clone() {
-            upper.mmap_sync_file()
-        } else {
-            Ok(())
+        let guard = self.inner.read();
+        if let Some(ref upper) = guard.upper {
+            if !guard.metacopy {
+                let upper = Arc::clone(upper);
+                drop(guard);
+                return upper.mmap_sync_file();
+            }
         }
+        Ok(())
     }
 
     fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
         if writable {
-            // Writable MAP_SHARED requires an already-copied-up upper inode
+            // Writable MAP_SHARED requires an already-data-copied-up upper inode
             // (guaranteed by `OverlayInode::open` for `O_RDWR`); never acquire
             // `topology::write()` here because callers may hold mm/PCB locks.
-            let upper = self.inner.read().upper.clone().ok_or(FsError::ReadOnly)?;
+            let guard = self.inner.read();
+            if guard.metacopy {
+                return Err(FsError::ReadOnly);
+            }
+            let upper = guard.upper.clone().ok_or(FsError::ReadOnly)?;
+            drop(guard);
             upper.try_mmap_shared_attach(true)
         } else {
             let mut guard = self.inner.write();
             if let Some(ref upper) = guard.upper {
-                let upper = Arc::clone(upper);
-                drop(guard);
-                upper.try_mmap_shared_attach(false)
-            } else {
-                let lower = guard
-                    .lowers
-                    .as_slice()
-                    .first()
-                    .map(|(_, ino)| Arc::clone(ino))
-                    .ok_or(FsError::NotFound)?;
-                lower.try_mmap_shared_attach(false)?;
-                guard.ro_mmap_lower = Some(lower);
-                guard.ro_mmap_lower_count = guard.ro_mmap_lower_count.saturating_add(1);
-                Ok(())
+                if !guard.metacopy {
+                    let upper = Arc::clone(upper);
+                    drop(guard);
+                    return upper.try_mmap_shared_attach(false);
+                }
             }
+            let lower = guard
+                .lowers
+                .as_slice()
+                .first()
+                .map(|(_, _, ino)| Arc::clone(ino))
+                .ok_or(FsError::NotFound)?;
+            lower.try_mmap_shared_attach(false)?;
+            guard.ro_mmap_lower = Some(lower);
+            guard.ro_mmap_lower_count = guard.ro_mmap_lower_count.saturating_add(1);
+            Ok(())
         }
     }
 
     fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
-        let upper = self.inner.read().upper.clone().ok_or(FsError::ReadOnly)?;
+        let guard = self.inner.read();
+        if guard.metacopy {
+            return Err(FsError::ReadOnly);
+        }
+        let upper = guard.upper.clone().ok_or(FsError::ReadOnly)?;
+        drop(guard);
         upper.try_mmap_shared_upgrade_writable()
     }
 
@@ -2769,11 +4167,20 @@ impl Inode for OverlayInode {
                     } else {
                         guard.ro_mmap_lower.clone()
                     }
+                } else if !guard.metacopy {
+                    guard.upper.clone().or_else(|| {
+                        guard
+                            .lowers
+                            .as_slice()
+                            .first()
+                            .map(|(_, _, i)| Arc::clone(i))
+                    })
                 } else {
                     guard
-                        .upper
-                        .clone()
-                        .or_else(|| guard.lowers.as_slice().first().map(|(_, i)| Arc::clone(i)))
+                        .lowers
+                        .as_slice()
+                        .first()
+                        .map(|(_, _, i)| Arc::clone(i))
                 }
             };
             if let Some(backing) = backing {
@@ -3293,5 +4700,806 @@ mod tests {
             ),
             Err(FsError::Invalid)
         ));
+    }
+
+    #[test]
+    fn overlay_redirect_dir_rename_chained_cross_dir_and_remount_persistence() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let lower = RamFs::try_new().expect("lower");
+        let l_dir = make_ramfs_dir(&lower, &lower.root_inode(), "olddir");
+        make_ramfs_file(&lower, &l_dir, "hello.txt", b"lower-payload");
+        let l_sub = make_ramfs_dir(&lower, &l_dir, "sub");
+        make_ramfs_file(&lower, &l_sub, "nested.txt", b"nested-payload");
+
+        let upper_fs = RamFs::try_new().expect("upper_fs");
+        let upper_root = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "upper");
+        let work_root = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "work");
+
+        let cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::On,
+            metacopy: false,
+            userxattr: false,
+        };
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_root.clone(),
+            )),
+            cfg,
+        )
+        .expect("overlay redirect_dir=on");
+        let root = ovl.root_inode();
+
+        // 1. Same-directory rename of lower-only directory sets relative redirect `"olddir"`
+        //    and leaves a whiteout at `olddir`, eliminating EXDEV.
+        let src = ovl.lookup(&root, "olddir").expect("lookup olddir");
+        let orig_ino = src.ino();
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            ovl.rename(
+                &root,
+                "olddir",
+                &root,
+                "renamed",
+                false,
+                src.ino(),
+                None,
+                &ctx,
+            )
+            .expect("redirect_dir same-dir rename");
+        }
+        assert!(matches!(
+            ovl.lookup(&root, "olddir"),
+            Err(FsError::NotFound)
+        ));
+        let moved = ovl.lookup(&root, "renamed").expect("lookup renamed");
+        assert_eq!(moved.ino(), orig_ino);
+        let f = ovl.lookup(&moved, "hello.txt").expect("lookup hello");
+        assert_eq!(read_all(&f), b"lower-payload");
+
+        // Verify xattr on upper directory is relative `"olddir"`.
+        let up_renamed = upper_fs
+            .lookup(&upper_root, "renamed")
+            .expect("upper renamed");
+        let redir1 = get_redirect_xattr_cfg(
+            &cfg,
+            &(upper_fs.clone() as Arc<dyn FileSystem>),
+            &up_renamed,
+        )
+        .expect("read redir1");
+        assert_eq!(redir1.as_ref().map(|s| s.as_str()), Some("olddir"));
+
+        // 2. Cross-directory chained rename into a brand-new pure-upper parent `bucket`
+        //    promotes the redirect to absolute `"/olddir"`.
+        let bucket = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let b = ovl
+                .create(&root, "bucket", FileMode::directory(0o755), &ctx)
+                .expect("mkdir bucket");
+            ovl.rename(
+                &root,
+                "renamed",
+                &b,
+                "finaldir",
+                false,
+                moved.ino(),
+                None,
+                &ctx,
+            )
+            .expect("cross-dir redirect rename");
+            b
+        };
+        assert!(matches!(
+            ovl.lookup(&root, "renamed"),
+            Err(FsError::NotFound)
+        ));
+        let finaldir = ovl.lookup(&bucket, "finaldir").expect("lookup finaldir");
+        assert_eq!(finaldir.ino(), orig_ino);
+        let sub = ovl.lookup(&finaldir, "sub").expect("lookup sub");
+        let nested = ovl.lookup(&sub, "nested.txt").expect("lookup nested");
+        assert_eq!(read_all(&nested), b"nested-payload");
+
+        // Reject renaming redirected directory into its own descendant (`EINVAL`).
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            assert!(matches!(
+                ovl.rename(
+                    &bucket,
+                    "finaldir",
+                    &sub,
+                    "loop",
+                    false,
+                    finaldir.ino(),
+                    None,
+                    &ctx,
+                ),
+                Err(FsError::Invalid)
+            ));
+        }
+
+        // 3. Remount with a fresh `OverlayFs` (cold caches) using `redirect_dir=follow`
+        //    and verify absolute redirect `"/olddir"` resolves through pure-upper `bucket`.
+        drop(nested);
+        drop(sub);
+        drop(finaldir);
+        drop(bucket);
+        drop(moved);
+        drop(src);
+        drop(root);
+        drop(ovl);
+
+        let ovl_remount = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_root.clone(),
+            )),
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Follow,
+                metacopy: false,
+                userxattr: false,
+            },
+        )
+        .expect("remount redirect_dir=follow");
+        let r2 = ovl_remount.root_inode();
+        assert!(matches!(
+            ovl_remount.lookup(&r2, "olddir"),
+            Err(FsError::NotFound)
+        ));
+        let b2 = ovl_remount.lookup(&r2, "bucket").expect("remount bucket");
+        let fdir2 = ovl_remount
+            .lookup(&b2, "finaldir")
+            .expect("remount finaldir");
+        let h2 = ovl_remount
+            .lookup(&fdir2, "hello.txt")
+            .expect("remount hello");
+        assert_eq!(read_all(&h2), b"lower-payload");
+        let sub2 = ovl_remount.lookup(&fdir2, "sub").expect("remount sub");
+        let n2 = ovl_remount
+            .lookup(&sub2, "nested.txt")
+            .expect("remount nested");
+        assert_eq!(read_all(&n2), b"nested-payload");
+
+        // 4. Corrupt redirect xattr (`"../escape"`) MUST fail closed with `FsError::Io`.
+        let up_bucket = upper_fs.lookup(&upper_root, "bucket").expect("up bucket");
+        let up_final = upper_fs
+            .lookup(&up_bucket, "finaldir")
+            .expect("up finaldir");
+        crate::xattr::store_setxattr(
+            upper_fs.fs_id(),
+            up_final.ino(),
+            REDIRECT_XATTR_TRUSTED,
+            b"../escape",
+            0,
+        )
+        .expect("inject corrupt redirect");
+        let ovl_bad = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(upper_fs, work_root)),
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Follow,
+                metacopy: false,
+                userxattr: false,
+            },
+        )
+        .expect("ovl_bad mount");
+        let rb = ovl_bad.root_inode();
+        let bb = ovl_bad.lookup(&rb, "bucket").expect("bad bucket");
+        assert!(matches!(ovl_bad.lookup(&bb, "finaldir"), Err(FsError::Io)));
+    }
+
+    #[test]
+    fn overlay_metacopy_metadata_copyup_rename_and_lazy_data_copyup() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let lower = RamFs::try_new().expect("lower");
+        make_ramfs_file(&lower, &lower.root_inode(), "big.bin", b"0123456789abcdef");
+
+        let upper_fs = RamFs::try_new().expect("upper_fs");
+        let upper_root = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "upper");
+        let work_root = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "work");
+
+        // Invalid option combination (`metacopy=on` + `redirect_dir=off` on rw mount) rejected.
+        assert!(matches!(
+            OverlayFs::try_new_with_config(
+                layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode(),)]),
+                Some(OverlayLayer::standalone(
+                    upper_fs.clone(),
+                    upper_root.clone(),
+                )),
+                Some(OverlayLayer::standalone(
+                    upper_fs.clone(),
+                    work_root.clone(),
+                )),
+                OverlayConfig {
+                    redirect_dir: RedirectDirMode::Off,
+                    metacopy: true,
+                    userxattr: false,
+                },
+            ),
+            Err(FsError::Invalid)
+        ));
+
+        let cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::On,
+            metacopy: true,
+            userxattr: false,
+        };
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_root.clone(),
+            )),
+            cfg,
+        )
+        .expect("overlay metacopy=on");
+        let root = ovl.root_inode();
+
+        // 1. Metadata-only mutation (`chmod` 0o600 + `chown` uid=1000) creates a 0-byte upper
+        //    file carrying `trusted.overlay.metacopy` without copying data bytes.
+        let big = ovl.lookup(&root, "big.bin").expect("lookup big.bin");
+        let orig_ino = big.ino();
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            big.setattr(
+                &SetAttr {
+                    mode: Some(0o600),
+                    uid: Some(1000),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .expect("setattr metacopy");
+        }
+        let up_big = upper_fs
+            .lookup(&upper_root, "big.bin")
+            .expect("upper metacopy file");
+        assert_eq!(
+            up_big.stat().expect("up stat").size,
+            0,
+            "metacopy upper file must remain 0 bytes before write"
+        );
+        assert!(is_metacopy_file_cfg(
+            &cfg,
+            &(upper_fs.clone() as Arc<dyn FileSystem>),
+            &up_big
+        ));
+        let ovl_st = big.stat().expect("ovl stat");
+        assert_eq!(ovl_st.ino, orig_ino);
+        assert_eq!(ovl_st.mode.perm, 0o600);
+        assert_eq!(ovl_st.uid, 1000);
+        assert_eq!(ovl_st.size, 16, "stat must report lower data size");
+        assert_eq!(read_all(&big), b"0123456789abcdef");
+
+        // 2. Cross-directory rename of the metacopy file sets absolute redirect `"/big.bin"`
+        //    and STILL copies zero data bytes.
+        let sub = {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let s = ovl
+                .create(&root, "sub", FileMode::directory(0o755), &ctx)
+                .expect("mkdir sub");
+            ovl.rename(
+                &root,
+                "big.bin",
+                &s,
+                "moved.bin",
+                false,
+                big.ino(),
+                None,
+                &ctx,
+            )
+            .expect("rename metacopy file");
+            s
+        };
+        assert_eq!(up_big.stat().expect("still 0B").size, 0);
+
+        // 3. Cold remount with `metacopy=off` MUST fail closed (`FsError::Io`) on metacopy file.
+        let ovl_nometa = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_root.clone(),
+            )),
+            OverlayConfig::default(),
+        )
+        .expect("remount metacopy=off");
+        let sub_nm = ovl_nometa
+            .lookup(&ovl_nometa.root_inode(), "sub")
+            .expect("sub nm");
+        assert!(matches!(
+            ovl_nometa.lookup(&sub_nm, "moved.bin"),
+            Err(FsError::Io)
+        ));
+        drop(sub_nm);
+        drop(ovl_nometa);
+
+        // 4. Cold remount with `metacopy=on` resolves `sub/moved.bin` via redirect `"/big.bin"`,
+        //    preserves metadata + lower data, and performs lazy data copy-up on `write_at`.
+        drop(sub);
+        drop(big);
+        drop(root);
+        drop(ovl);
+
+        let ovl2 = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_root.clone(),
+            )),
+            cfg,
+        )
+        .expect("remount metacopy=on");
+        let sub2 = ovl2.lookup(&ovl2.root_inode(), "sub").expect("sub2");
+        let moved2 = ovl2.lookup(&sub2, "moved.bin").expect("moved2");
+        assert_eq!(read_all(&moved2), b"0123456789abcdef");
+        assert_eq!(moved2.stat().expect("st2").mode.perm, 0o600);
+        assert_eq!(moved2.stat().expect("st2").uid, 1000);
+
+        // Trigger lazy data copy-up via partial write at offset 4.
+        moved2
+            .write_at(4, b"XXXX")
+            .expect("lazy data copy-up write");
+        assert_eq!(read_all(&moved2), b"0123XXXX89abcdef");
+        assert_eq!(moved2.stat().expect("post-write perm").mode.perm, 0o600);
+        assert_eq!(moved2.stat().expect("post-write uid").uid, 1000);
+        // Upper backing now holds full 16 bytes and no longer carries `metacopy` or `redirect`.
+        assert_eq!(up_big.stat().expect("up size after write").size, 16);
+        assert!(!is_metacopy_file_cfg(
+            &cfg,
+            &(upper_fs.clone() as Arc<dyn FileSystem>),
+            &up_big
+        ));
+        assert!(
+            get_redirect_xattr_cfg(&cfg, &(upper_fs.clone() as Arc<dyn FileSystem>), &up_big)
+                .expect("redir cleared")
+                .is_none()
+        );
+        // Lower file remains completely unmodified.
+        let lower_big = lower
+            .lookup(&lower.root_inode(), "big.bin")
+            .expect("lower big");
+        assert_eq!(read_all(&lower_big), b"0123456789abcdef");
+    }
+
+    #[test]
+    fn overlay_stacked_lower_metacopy_multi_lower_redirect_and_ro_follow() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. Stacked lower metacopy: `lower0` holds a 0-byte metacopy inode (chmod 0o600,
+        //    uid 2000) with absolute redirect `"/orig.bin"` pointing to `lower1:/orig.bin`
+        //    (mode 0o4755, uid 0, payload b"secret-lower1-data").
+        let lower0 = RamFs::try_new().expect("lower0");
+        let lower1 = RamFs::try_new().expect("lower1");
+        make_ramfs_file(
+            &lower1,
+            &lower1.root_inode(),
+            "orig.bin",
+            b"secret-lower1-data",
+        );
+        let l1_orig = lower1
+            .lookup(&lower1.root_inode(), "orig.bin")
+            .expect("l1 orig.bin");
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            l1_orig
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o4755),
+                        uid: Some(0),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .expect("set l1 suid");
+        }
+        make_ramfs_file(&lower0, &lower0.root_inode(), "hardened.bin", b"");
+        let l0_meta = lower0
+            .lookup(&lower0.root_inode(), "hardened.bin")
+            .expect("l0 hardened.bin");
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            l0_meta
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o600),
+                        uid: Some(2000),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .expect("set l0 meta");
+        }
+        let cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::On,
+            metacopy: true,
+            userxattr: false,
+        };
+        mark_file_metacopy_cfg(&cfg, &(lower0.clone() as Arc<dyn FileSystem>), &l0_meta)
+            .expect("mark l0 metacopy");
+        set_redirect_xattr_cfg(
+            &cfg,
+            &(lower0.clone() as Arc<dyn FileSystem>),
+            &l0_meta,
+            "/orig.bin",
+        )
+        .expect("set l0 abs redirect");
+
+        // 2. Multi-lower directory redirect: `lower0:/redir` redirects to `"/deep/orig"`
+        //    where `lower1:/deep/orig/b.txt` lives only in `lower1`.
+        let l1_deep = make_ramfs_dir(&lower1, &lower1.root_inode(), "deep");
+        let l1_orig_dir = make_ramfs_dir(&lower1, &l1_deep, "orig");
+        make_ramfs_file(&lower1, &l1_orig_dir, "b.txt", b"from-lower1-deep");
+        let l0_redir = make_ramfs_dir(&lower0, &lower0.root_inode(), "redir");
+        set_redirect_xattr_cfg(
+            &cfg,
+            &(lower0.clone() as Arc<dyn FileSystem>),
+            &l0_redir,
+            "/deep/orig",
+        )
+        .expect("set l0 dir redirect");
+
+        // Also test opaque ancestor + absolute redirect escape in lower0.
+        let l1_esc = make_ramfs_dir(&lower1, &lower1.root_inode(), "escaped_src");
+        make_ramfs_file(&lower1, &l1_esc, "ok.txt", b"escaped-ok");
+        let l0_op = make_ramfs_dir(&lower0, &lower0.root_inode(), "opdir");
+        mark_dir_opaque_cfg(&cfg, &(lower0.clone() as Arc<dyn FileSystem>), &l0_op)
+            .expect("mark l0_op opaque");
+        let l0_op_child = make_ramfs_dir(&lower0, &l0_op, "jump");
+        set_redirect_xattr_cfg(
+            &cfg,
+            &(lower0.clone() as Arc<dyn FileSystem>),
+            &l0_op_child,
+            "/escaped_src",
+        )
+        .expect("set escape abs redirect");
+
+        // 3. Read-only lower-only mount with default `RedirectDirMode::Off` follows redirects!
+        let ovl_ro = OverlayFs::try_new_with_config(
+            layers(&[
+                OverlayLayer::standalone(lower0.clone(), lower0.root_inode()),
+                OverlayLayer::standalone(lower1.clone(), lower1.root_inode()),
+            ]),
+            None,
+            None,
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Off,
+                metacopy: true,
+                userxattr: false,
+            },
+        )
+        .expect("ro overlay");
+        let ro_root = ovl_ro.root_inode();
+        let ro_hard = ovl_ro
+            .lookup(&ro_root, "hardened.bin")
+            .expect("ro hardened.bin");
+        let ro_st = ro_hard.stat().expect("ro stat");
+        assert_eq!(ro_st.mode.perm, 0o600, "must preserve lower0 metacopy mode");
+        assert_eq!(ro_st.uid, 2000, "must preserve lower0 metacopy uid");
+        assert_eq!(ro_st.size, 18, "must report lower1 data size");
+        assert_eq!(read_all(&ro_hard), b"secret-lower1-data");
+        // Verify `d_ino == st_ino` for stacked lower metacopy file.
+        let mut found_dino = None;
+        let mut off = 0usize;
+        while let Some((next, ent)) = ro_root.readdir(off).expect("ro readdir") {
+            off = next;
+            if ent.name == "hardened.bin" {
+                found_dino = Some(ent.ino);
+            }
+        }
+        assert_eq!(found_dino, Some(ro_st.ino), "d_ino must match st_ino");
+        // Verify RO redirect follow works on `redir/b.txt` and `opdir/jump/ok.txt`.
+        let ro_redir = ovl_ro.lookup(&ro_root, "redir").expect("ro redir");
+        let ro_b = ovl_ro.lookup(&ro_redir, "b.txt").expect("ro b.txt");
+        assert_eq!(read_all(&ro_b), b"from-lower1-deep");
+        let ro_op = ovl_ro.lookup(&ro_root, "opdir").expect("ro opdir");
+        let ro_jump = ovl_ro.lookup(&ro_op, "jump").expect("ro jump");
+        let ro_ok = ovl_ro.lookup(&ro_jump, "ok.txt").expect("ro ok.txt");
+        assert_eq!(read_all(&ro_ok), b"escaped-ok");
+        drop((
+            ro_ok, ro_jump, ro_op, ro_b, ro_redir, ro_hard, ro_root, ovl_ro,
+        ));
+
+        // 4. Writable mount: rename `redir/b.txt` -> `other/b2.txt` (multi-lower dir redirect),
+        //    copy-up stacked lower metacopy preserves 0o600, and `truncate(0)` on pure-lower
+        //    file avoids copying lower bytes.
+        let upper_fs = RamFs::try_new().expect("upper_fs");
+        let upper_root = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "upper");
+        let work_root = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "work");
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[
+                OverlayLayer::standalone(lower0.clone(), lower0.root_inode()),
+                OverlayLayer::standalone(lower1.clone(), lower1.root_inode()),
+            ]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                work_root.clone(),
+            )),
+            cfg,
+        )
+        .expect("rw stacked overlay");
+        let root = ovl.root_inode();
+
+        // Rename `redir/b.txt` -> `other/b2.txt`
+        let redir_dir = ovl.lookup(&root, "redir").expect("redir dir");
+        let b_node = ovl.lookup(&redir_dir, "b.txt").expect("b.txt");
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let other = ovl
+                .create(&root, "other", FileMode::directory(0o755), &ctx)
+                .expect("mkdir other");
+            ovl.rename(
+                &redir_dir,
+                "b.txt",
+                &other,
+                "b2.txt",
+                false,
+                b_node.ino(),
+                None,
+                &ctx,
+            )
+            .expect("rename lower1 child under lower0 redirected dir");
+        }
+
+        // Copy-up `hardened.bin` via write preserves lower0's 0o600 & uid 2000 (not lower1's 0o4755!)
+        let hard = ovl.lookup(&root, "hardened.bin").expect("rw hardened.bin");
+        hard.write_at(0, b"SECRET").expect("copy-up write");
+        let hard_st = hard.stat().expect("hard post-write stat");
+        assert_eq!(hard_st.mode.perm, 0o600);
+        assert_eq!(hard_st.uid, 2000);
+        assert_eq!(read_all(&hard), b"SECRET-lower1-data");
+
+        // `truncate(0)` on pure-lower `orig.bin` creates a 0-byte non-metacopy upper file directly.
+        let orig = ovl.lookup(&root, "orig.bin").expect("orig.bin");
+        orig.truncate(0).expect("truncate 0 pure-lower");
+        assert_eq!(orig.stat().expect("orig truncated stat").size, 0);
+        assert_eq!(read_all(&orig), b"");
+        let up_orig = upper_fs.lookup(&upper_root, "orig.bin").expect("up orig");
+        assert!(!is_metacopy_file_cfg(
+            &cfg,
+            &(upper_fs.clone() as Arc<dyn FileSystem>),
+            &up_orig
+        ));
+
+        // Cold remount resolves `other/b2.txt` across `upper:/other/b2.txt` (`redirect="/redir/b.txt"`)
+        // -> `lower0:/redir` (`redirect="/deep/orig"`) -> `lower1:/deep/orig/b.txt`!
+        drop((orig, hard, b_node, redir_dir, root, ovl));
+        let ovl2 = OverlayFs::try_new_with_config(
+            layers(&[
+                OverlayLayer::standalone(lower0.clone(), lower0.root_inode()),
+                OverlayLayer::standalone(lower1.clone(), lower1.root_inode()),
+            ]),
+            Some(OverlayLayer::standalone(
+                upper_fs.clone(),
+                upper_root.clone(),
+            )),
+            Some(OverlayLayer::standalone(upper_fs, work_root)),
+            cfg,
+        )
+        .expect("cold remount stacked overlay");
+        let r2 = ovl2.root_inode();
+        let other2 = ovl2.lookup(&r2, "other").expect("remount other");
+        let b2 = ovl2.lookup(&other2, "b2.txt").expect("remount b2.txt");
+        assert_eq!(read_all(&b2), b"from-lower1-deep");
+        // Verify RO lower-only default mount (`RedirectDirMode::Off`, `metacopy=false`) ALSO
+        // follows directory redirects by default (Linux `ovl_fs_params_verify` parity).
+        let ovl_ro_nometa = OverlayFs::try_new_with_config(
+            layers(&[
+                OverlayLayer::standalone(lower0.clone(), lower0.root_inode()),
+                OverlayLayer::standalone(lower1.clone(), lower1.root_inode()),
+            ]),
+            None,
+            None,
+            OverlayConfig::default(),
+        )
+        .expect("ro overlay default config");
+        let r_ro = ovl_ro_nometa.root_inode();
+        let redir_ro = ovl_ro_nometa
+            .lookup(&r_ro, "redir")
+            .expect("ro nometa redir");
+        let b_ro = ovl_ro_nometa
+            .lookup(&redir_ro, "b.txt")
+            .expect("ro nometa b.txt");
+        assert_eq!(read_all(&b_ro), b"from-lower1-deep");
+        // And `hardened.bin` (metacopy) fails closed when `metacopy=false`.
+        assert!(matches!(
+            ovl_ro_nometa.lookup(&r_ro, "hardened.bin"),
+            Err(FsError::Io)
+        ));
+
+        // 5. Verify Linux `ovl_fs_params_verify` option guards:
+        //    - `metacopy=on,redirect_dir=follow` rejected on writable mount.
+        //    - `userxattr` rejected with `metacopy=on` or `redirect_dir != NoFollow`.
+        //    - `userxattr` + `RedirectDirMode::NoFollow` isolates `user.overlay.opaque`
+        //      from `trusted.overlay.opaque`.
+        let ufs2 = RamFs::try_new().expect("ufs2");
+        let ur2 = make_ramfs_dir(&ufs2, &ufs2.root_inode(), "u");
+        let wr2 = make_ramfs_dir(&ufs2, &ufs2.root_inode(), "w");
+        assert!(matches!(
+            OverlayFs::try_new_with_config(
+                layers(&[OverlayLayer::standalone(
+                    lower1.clone(),
+                    lower1.root_inode()
+                )]),
+                Some(OverlayLayer::standalone(ufs2.clone(), ur2.clone())),
+                Some(OverlayLayer::standalone(ufs2.clone(), wr2.clone())),
+                OverlayConfig {
+                    redirect_dir: RedirectDirMode::Follow,
+                    metacopy: true,
+                    userxattr: false,
+                },
+            ),
+            Err(FsError::Invalid)
+        ));
+        for bad_cfg in [
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::NoFollow,
+                metacopy: true,
+                userxattr: true,
+            },
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::On,
+                metacopy: false,
+                userxattr: true,
+            },
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Follow,
+                metacopy: false,
+                userxattr: true,
+            },
+            OverlayConfig {
+                redirect_dir: RedirectDirMode::Off,
+                metacopy: false,
+                userxattr: true,
+            },
+        ] {
+            assert!(matches!(
+                OverlayFs::try_new_with_config(
+                    layers(&[OverlayLayer::standalone(
+                        lower1.clone(),
+                        lower1.root_inode()
+                    )]),
+                    Some(OverlayLayer::standalone(ufs2.clone(), ur2.clone())),
+                    Some(OverlayLayer::standalone(ufs2.clone(), wr2.clone())),
+                    bad_cfg,
+                ),
+                Err(FsError::Invalid)
+            ));
+        }
+
+        // `userxattr` + `NoFollow` uses `user.overlay.opaque` (ignoring `trusted.overlay.opaque`).
+        let user_cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::NoFollow,
+            metacopy: false,
+            userxattr: true,
+        };
+        let ovl_user = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(
+                lower1.clone(),
+                lower1.root_inode(),
+            )]),
+            Some(OverlayLayer::standalone(ufs2.clone(), ur2.clone())),
+            Some(OverlayLayer::standalone(ufs2.clone(), wr2.clone())),
+            user_cfg,
+        )
+        .expect("userxattr nofollow mount");
+        let ur_root = ovl_user.root_inode();
+        // Recreate `deep` in userxattr overlay -> sets `user.overlay.opaque`, NOT `trusted.overlay.opaque`.
+        {
+            let guard = crate::topology::write();
+            let ctx = guard.setup(0, 0);
+            let deep_node = ovl_user.lookup(&ur_root, "deep").expect("lookup deep");
+            let orig_dir = ovl_user.lookup(&deep_node, "orig").expect("lookup orig");
+            let b_file = ovl_user.lookup(&orig_dir, "b.txt").expect("lookup b.txt");
+            ovl_user
+                .unlink(&orig_dir, "b.txt", b_file.ino(), Some(false), &ctx)
+                .expect("unlink b.txt");
+            ovl_user
+                .unlink(&deep_node, "orig", orig_dir.ino(), Some(true), &ctx)
+                .expect("rmdir orig");
+            ovl_user
+                .unlink(&ur_root, "deep", deep_node.ino(), Some(true), &ctx)
+                .expect("rmdir deep");
+            let _ = ovl_user
+                .create(&ur_root, "deep", FileMode::directory(0o755), &ctx)
+                .expect("mkdir opaque deep");
+        }
+        let up_deep = ufs2.lookup(&ur2, "deep").expect("upper deep");
+        assert!(
+            crate::xattr::store_getxattr(ufs2.fs_id(), up_deep.ino(), OPAQUE_XATTR_USER, None)
+                .is_ok()
+        );
+        assert!(crate::xattr::store_getxattr(
+            ufs2.fs_id(),
+            up_deep.ino(),
+            OPAQUE_XATTR_TRUSTED,
+            None
+        )
+        .is_err());
+
+        // 6. Verify `OverlayInode::open(O_WRONLY | O_TRUNC)` does NOT prematurely truncate
+        //    pure-lower or metacopy files before `finish_open` calls `truncate(0)`.
+        let orig_ro = ovl_user.lookup(&ur_root, "orig.bin").expect("orig.bin");
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepare handle")
+            .bind_filesystem(ovl_user.clone() as Arc<dyn FileSystem>);
+        let _fd = orig_ro
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                prepared,
+            )
+            .expect("open O_WRONLY|O_TRUNC");
+        assert!(
+            ufs2.lookup(&ur2, "orig.bin").is_err(),
+            "open(O_TRUNC) must not copy-up or truncate before finish_open authorization"
+        );
+        assert_eq!(read_all(&orig_ro), b"secret-lower1-data");
+        // Subsequent `truncate(0)` (invoked by `finish_open_using`) creates 0-byte upper file.
+        orig_ro.truncate(0).expect("deferred truncate(0)");
+        assert_eq!(orig_ro.stat().expect("truncated stat").size, 0);
+        assert_eq!(read_all(&orig_ro), b"");
+
+        // Also verify `open(O_WRONLY | O_TRUNC)` on a metacopy upper file does not clear
+        // `metacopy` or lose data before `truncate(0)` is called.
+        let prepared_mc = PreparedFileHandle::try_new()
+            .expect("prepare mc handle")
+            .bind_filesystem(ovl2.clone() as Arc<dyn FileSystem>);
+        let _fd_mc = b2
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                prepared_mc,
+            )
+            .expect("open metacopy O_WRONLY|O_TRUNC");
+        assert_eq!(
+            read_all(&b2),
+            b"from-lower1-deep",
+            "open(O_TRUNC) on metacopy file must preserve lower data until finish_open truncates"
+        );
+        b2.truncate(0).expect("deferred truncate(0) on metacopy");
+        assert_eq!(b2.stat().expect("b2 truncated stat").size, 0);
+        assert_eq!(read_all(&b2), b"");
     }
 }
