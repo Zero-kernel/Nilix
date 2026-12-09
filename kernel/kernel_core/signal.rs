@@ -1104,7 +1104,11 @@ impl SignalTable {
         }
         let mut snapshot = *source.lock();
         for act in snapshot.iter_mut() {
-            if act.is_handler() {
+            if act.handler == SIG_IGN {
+                act.flags = 0;
+                act.restorer = 0;
+                act.mask = 0;
+            } else {
                 *act = SigAction::default_action();
             }
         }

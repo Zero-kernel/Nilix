@@ -1171,6 +1171,9 @@ impl PidNamespace {
         if by_ns.contains_key(&requested_ns_pid) {
             return Err(PidNamespaceError::PidAlreadyExists);
         }
+        if self.init_global_pid().is_none() && requested_ns_pid != 1 {
+            return Err(PidNamespaceError::InvalidPid);
+        }
         if requested_ns_pid == 1 && self.init_global_pid().is_some() {
             return Err(PidNamespaceError::PidAlreadyExists);
         }
@@ -1626,15 +1629,21 @@ pub fn assign_pid_chain_with_requested(
         if !ns.is_root() {
             prior_next[index] = Some(*ns.next_pid.lock());
         }
-        let req_pid = set_tid_leaf_to_root.get(index).copied().unwrap_or(0);
-        let allocation = if ns.is_root() {
-            if req_pid != 0 && req_pid != global_pid {
-                Err(PidNamespaceError::MappingConflict)
+        let explicit_req = set_tid_leaf_to_root.get(index).copied();
+        let allocation = if let Some(req_pid) = explicit_req {
+            if req_pid == 0 {
+                Err(PidNamespaceError::InvalidPid)
+            } else if ns.is_root() {
+                if req_pid != global_pid {
+                    Err(PidNamespaceError::MappingConflict)
+                } else {
+                    ns.attach_root_pid_reserved(global_pid).map(|()| global_pid)
+                }
             } else {
-                ns.attach_root_pid_reserved(global_pid).map(|()| global_pid)
+                ns.alloc_specific_pid_reserved(global_pid, req_pid)
             }
-        } else if req_pid != 0 {
-            ns.alloc_specific_pid_reserved(global_pid, req_pid)
+        } else if ns.is_root() {
+            ns.attach_root_pid_reserved(global_pid).map(|()| global_pid)
         } else {
             ns.alloc_pid_reserved(global_pid)
         };
@@ -1666,9 +1675,7 @@ pub fn assign_pid_chain_with_requested(
     // This ensures we don't leave init_global_pid set for a namespace whose process
     // failed to allocate PIDs further down the chain.
     for membership in &chain {
-        let needs_init = membership.pid == 1
-            || (!membership.ns.is_root() && membership.ns.init_global_pid().is_none());
-        if !needs_init {
+        if membership.pid != 1 {
             continue;
         }
 

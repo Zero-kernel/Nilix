@@ -92,7 +92,6 @@ pub enum ForkError {
 /// Full optional clone configuration for non-`CLONE_VM` `clone(2)` / `clone3(2)`
 /// callers (container runtimes such as `crun` / `runc` / `unshare -f` creating
 /// isolated namespaces with an independent COW address space and optional stack).
-#[derive(Default)]
 pub(crate) struct ForkCloneConfig {
     pub tid: ForkChildTidConfig,
     /// Optional non-zero alternate user stack top (`clone(..., stack)`).
@@ -106,12 +105,15 @@ pub(crate) struct ForkCloneConfig {
     /// When `CLONE_INTO_CGROUP` is set, attach the child directly into this
     /// target cgroup (instead of inheriting `parent.cgroup_id`).
     pub into_cgroup_id: Option<crate::cgroup::CgroupId>,
+    /// Authorization snapshot `(host_euid, is_host_root, has_cap_admin)` used to
+    /// re-validate `authorize_cgroup_migrate` under the held `parent` PCB lock.
+    pub into_cgroup_auth: (Option<u32>, bool, bool),
     /// When `CLONE_PIDFD` is set, write a newly allocated `O_CLOEXEC` pidfd
     /// referencing the child to this user address before scheduling the child.
     pub pidfd_user_ptr: u64,
     /// Optional `clone3(set_tid)` requested PIDs ordered from innermost
     /// namespace (`set_tid[0]`) to outermost (`set_tid[set_tid_len - 1]`).
-    pub set_tid: [ProcessId; 32],
+    pub set_tid: [ProcessId; crate::pid_namespace::MAX_PID_NS_LEVEL as usize + 1],
     pub set_tid_len: usize,
     /// When `CLONE_PARENT_SETTID` is set on a non-`CLONE_VM` clone, write the
     /// child's parent-view TID to this user address BEFORE making the child
@@ -125,6 +127,31 @@ pub(crate) struct ForkCloneConfig {
     pub new_cgroup_ns: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
     pub new_net_ns: Option<Arc<crate::net_namespace::NetNamespace>>,
     pub new_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+}
+
+impl Default for ForkCloneConfig {
+    fn default() -> Self {
+        Self {
+            tid: ForkChildTidConfig::default(),
+            stack_top: 0,
+            clone_parent: false,
+            clear_sighand: false,
+            into_cgroup_id: None,
+            into_cgroup_auth: (None, false, false),
+            pidfd_user_ptr: 0,
+            set_tid: [0; crate::pid_namespace::MAX_PID_NS_LEVEL as usize + 1],
+            set_tid_len: 0,
+            parent_set_tid: 0,
+            new_pid_ns: None,
+            new_mount_ns: None,
+            new_mount_fs_state: None,
+            new_ipc_ns: None,
+            new_uts_ns: None,
+            new_cgroup_ns: None,
+            new_net_ns: None,
+            new_user_ns: None,
+        }
+    }
 }
 
 /// Optional TID-address setup for non-`CLONE_VM` `clone(2)` / `clone3(2)` calls
@@ -386,6 +413,30 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
 
     // Get target cgroup_id for child attachment (`CLONE_INTO_CGROUP` or parent's cgroup).
     let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
+    // Authoritative TOCTOU re-check under the held parent PCB lock when targeting
+    // a cgroup different from `parent.cgroup_id` (matching `sys_cgroup_attach`).
+    if let Some(target_cg) = clone_config.into_cgroup_id {
+        if target_cg != parent.cgroup_id {
+            let (host_euid, is_host_root, has_cap_admin) = clone_config.into_cgroup_auth;
+            if let Err(auth_err) = crate::cgroup::authorize_cgroup_migrate(
+                parent.cgroup_id,
+                target_cg,
+                host_euid,
+                is_host_root,
+                has_cap_admin,
+            ) {
+                parent.children.retain(|&pid| pid != child_pid);
+                drop(parent);
+                drop(scheduler_permit);
+                cleanup_partial_child(child_pid);
+                return Err(match auth_err {
+                    crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
+                    crate::cgroup::CgroupError::OutOfMemory => ForkError::MemoryAllocationFailed,
+                    _ => ForkError::SecurityDenied,
+                });
+            }
+        }
+    }
     // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
     // This eliminates the pids.max TOCTOU window where multiple concurrent forks
     // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
@@ -485,6 +536,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
                 )
                 .map_err(|e| match e {
                     crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                    crate::syscall::SyscallError::EPERM => ForkError::SecurityDenied,
                     _ => ForkError::MemoryAllocationFailed,
                 })?
             };
