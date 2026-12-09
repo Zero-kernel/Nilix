@@ -349,6 +349,10 @@ fn with_shard_lock<R>(shard: &AlignedRmapShard, f: impl FnOnce(&mut RmapShard) -
 /// Sharded O(1) physical reverse-mapping table.
 pub struct RmapTable {
     shards: [AlignedRmapShard; RMAP_SHARDS],
+    /// Seqlock-style counter bumped to odd while a 2 MiB -> 512 × 4 KiB split
+    /// is updating both shards, and back to even on completion, so checked
+    /// interior-frame lookups never miss a mapping across a concurrent split.
+    split_seq: AtomicU64,
     active_entries: AtomicUsize,
     inserts: AtomicU64,
     removals: AtomicU64,
@@ -360,6 +364,7 @@ impl RmapTable {
     pub const fn new() -> Self {
         Self {
             shards: [const { AlignedRmapShard::new() }; RMAP_SHARDS],
+            split_seq: AtomicU64::new(0),
             active_entries: AtomicUsize::new(0),
             inserts: AtomicU64::new(0),
             removals: AtomicU64::new(0),
@@ -452,12 +457,39 @@ impl RmapTable {
         None
     }
 
+    /// Atomically replace a single 2 MiB huge reverse-mapping entry with 512
+    /// equivalent 4 KiB entries under `split_seq` protection: inserts the 512
+    /// subpage entries before removing the huge head entry, and brackets both
+    /// phases with `split_seq` odd/even transitions so concurrent checked
+    /// interior-frame lookups either retry cleanly or observe `incomplete = true`.
+    pub fn split_huge_2m(&self, base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u8) {
+        let base_aligned = base_phys & !0x1f_ffff;
+        let va_aligned = va_2m & !0x1f_ffff;
+        let leaf_flags = sub_flags & !RMAP_FLAG_HUGE_2M;
+
+        self.split_seq.fetch_add(1, Ordering::AcqRel);
+        // Install subpages 1..512 FIRST, then replace the head entry (page 0)
+        // in place by removing the huge entry and adding the 4 KiB head entry.
+        for i in 1..512usize {
+            let _ = self.add(
+                base_aligned + (i as u64) * 4096,
+                as_id,
+                va_aligned + i * 4096,
+                leaf_flags,
+            );
+        }
+        let _ = self.remove(base_aligned, as_id, va_aligned);
+        let _ = self.add(base_aligned, as_id, va_aligned, leaf_flags);
+        self.split_seq.fetch_add(1, Ordering::Release);
+    }
+
     /// Copy up to `out.len()` reverse mappings for `phys_addr` (including any
     /// covering 2 MiB huge-page mapping whose interior contains `phys_addr`) into
     /// `out`, dropping leaf shard locks before returning.
     ///
     /// Reports `incomplete = true` if any queried shard previously suffered
-    /// overflow saturation OR if `total_matching > out.len()`.
+    /// overflow saturation, if a concurrent 2 MiB huge-page split overlapped all
+    /// retry attempts, OR if `total_matching > out.len()`.
     pub fn collect_for_frame_checked(
         &self,
         phys_addr: u64,
@@ -468,35 +500,60 @@ impl RmapTable {
         let sub_offset = (phys_aligned - huge_head) as usize;
         self.lookups.fetch_add(1, Ordering::Relaxed);
 
-        let mut written = 0usize;
-        let (mut total_matching, mut incomplete) =
-            with_shard_lock(self.shard_for(phys_aligned), |shard| {
-                shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
-            });
-
-        if sub_offset != 0 {
-            let (huge_matched, huge_incomplete) =
-                with_shard_lock(self.shard_for(huge_head), |shard| {
-                    shard.collect_matching(
-                        huge_head,
-                        phys_aligned,
-                        sub_offset,
-                        true,
-                        out,
-                        &mut written,
-                    )
+        const MAX_SPLIT_RETRIES: usize = 4;
+        for _ in 0..MAX_SPLIT_RETRIES {
+            let seq1 = self.split_seq.load(Ordering::Acquire);
+            let mut written = 0usize;
+            let (mut total_matching, mut incomplete) =
+                with_shard_lock(self.shard_for(phys_aligned), |shard| {
+                    shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
                 });
-            total_matching += huge_matched;
-            incomplete |= huge_incomplete;
-        }
-        if total_matching > out.len() {
-            incomplete = true;
+
+            if sub_offset != 0 {
+                let (huge_matched, huge_incomplete) =
+                    with_shard_lock(self.shard_for(huge_head), |shard| {
+                        shard.collect_matching(
+                            huge_head,
+                            phys_aligned,
+                            sub_offset,
+                            true,
+                            out,
+                            &mut written,
+                        )
+                    });
+                total_matching += huge_matched;
+                incomplete |= huge_incomplete;
+            }
+            let seq2 = self.split_seq.load(Ordering::Acquire);
+            if (seq1 & 1) == 0 && seq1 == seq2 {
+                if total_matching > out.len() {
+                    incomplete = true;
+                }
+                return RmapCollectResult {
+                    entries: written,
+                    total_matching,
+                    incomplete,
+                };
+            }
+            core::hint::spin_loop();
         }
 
+        // Concurrent huge-page split remained active across retries: surface an
+        // incomplete snapshot so callers can fall back to a page-table walk.
+        let mut written = 0usize;
+        let (mut total_matching, _) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+            shard.collect_matching(phys_aligned, phys_aligned, 0, false, out, &mut written)
+        });
+        if sub_offset != 0 {
+            let (huge_matched, _) = with_shard_lock(self.shard_for(huge_head), |shard| {
+                shard.collect_matching(huge_head, phys_aligned, sub_offset, true, out, &mut written)
+            });
+            total_matching += huge_matched;
+        }
         RmapCollectResult {
             entries: written,
             total_matching,
-            incomplete,
+            incomplete: true,
         }
     }
 
@@ -508,25 +565,48 @@ impl RmapTable {
 
     /// Return the count of tracked mappings referencing `phys_addr` (including
     /// any covering 2 MiB huge-page entry) along with an `incomplete` flag when
-    /// an affected shard experienced overflow drops.
+    /// an affected shard experienced overflow drops or a concurrent huge-page split.
     pub fn mapping_count_checked(&self, phys_addr: u64) -> RmapCountResult {
         let phys_aligned = phys_addr & !0xfff;
         let huge_head = phys_aligned & !0x1f_ffff;
         let sub_offset = (phys_aligned - huge_head) as usize;
         self.lookups.fetch_add(1, Ordering::Relaxed);
 
-        let (mut count, mut incomplete) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+        const MAX_SPLIT_RETRIES: usize = 4;
+        for _ in 0..MAX_SPLIT_RETRIES {
+            let seq1 = self.split_seq.load(Ordering::Acquire);
+            let (mut count, mut incomplete) =
+                with_shard_lock(self.shard_for(phys_aligned), |shard| {
+                    shard.count_matching(phys_aligned, false)
+                });
+            if sub_offset != 0 {
+                let (huge_count, huge_incomplete) =
+                    with_shard_lock(self.shard_for(huge_head), |shard| {
+                        shard.count_matching(huge_head, true)
+                    });
+                count += huge_count;
+                incomplete |= huge_incomplete;
+            }
+            let seq2 = self.split_seq.load(Ordering::Acquire);
+            if (seq1 & 1) == 0 && seq1 == seq2 {
+                return RmapCountResult { count, incomplete };
+            }
+            core::hint::spin_loop();
+        }
+
+        let (mut count, _) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
             shard.count_matching(phys_aligned, false)
         });
         if sub_offset != 0 {
-            let (huge_count, huge_incomplete) =
-                with_shard_lock(self.shard_for(huge_head), |shard| {
-                    shard.count_matching(huge_head, true)
-                });
+            let (huge_count, _) = with_shard_lock(self.shard_for(huge_head), |shard| {
+                shard.count_matching(huge_head, true)
+            });
             count += huge_count;
-            incomplete |= huge_incomplete;
         }
-        RmapCountResult { count, incomplete }
+        RmapCountResult {
+            count,
+            incomplete: true,
+        }
     }
 
     /// Return the count of tracked mappings referencing `phys_addr`.
@@ -556,6 +636,11 @@ pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
 #[inline]
 pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
     KERNEL_RMAP.remove(phys_addr, as_id, va)
+}
+
+#[inline]
+pub fn rmap_split_huge_2m(base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u8) {
+    KERNEL_RMAP.split_huge_2m(base_phys, as_id, va_2m, sub_flags);
 }
 
 #[inline]
@@ -696,5 +781,23 @@ mod tests {
         assert!(two.iter().any(|e| e.phys_addr == sub_phys
             && e.as_id == 9
             && e.va == huge_va + 0x20_0000 + 5 * 0x1000));
+
+        // Splitting AS 7's 2 MiB huge entry keeps interior lookup count == 2
+        // (1 exact 4K entry for AS 7 + 1 covering huge entry for AS 9).
+        table.split_huge_2m(huge_phys, 7, huge_va, RMAP_FLAG_ANON);
+        let after_split = table.mapping_count_checked(sub_phys);
+        assert_eq!(after_split.count, 2);
+        assert!(!after_split.incomplete);
+
+        // An overlapping in-progress split (odd `split_seq`) MUST surface
+        // `incomplete = true` on both checked lookup APIs.
+        table.split_seq.fetch_add(1, Ordering::AcqRel);
+        assert!(table.mapping_count_checked(sub_phys).incomplete);
+        assert!(
+            table
+                .collect_for_frame_checked(sub_phys, &mut two)
+                .incomplete
+        );
+        table.split_seq.fetch_add(1, Ordering::Release);
     }
 }

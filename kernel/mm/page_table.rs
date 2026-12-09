@@ -2312,7 +2312,8 @@ impl PageTableManager {
             crate::tlb_shootdown::flush_page_local(page.start_address());
         }
 
-        if page.start_address().as_u64() < USER_HALF_END
+        if rmap_flags != 0
+            && page.start_address().as_u64() < USER_HALF_END
             && flags.contains(PageTableFlags::USER_ACCESSIBLE)
         {
             let _ = crate::rmap::rmap_add(
@@ -3109,7 +3110,10 @@ impl PageTableManager {
         }
         let new_flags = PageTableFlags::from_bits_truncate(raw);
         let new_phys = raw & 0x000f_ffff_ffff_f000;
-        if new_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+        let new_has_frame = new_flags
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || (!new_flags.contains(PageTableFlags::PRESENT) && !is_swap_pte(raw) && new_phys != 0);
+        if new_has_frame {
             let _ = crate::rmap::rmap_add(
                 new_phys,
                 self.root_phys,
@@ -3233,7 +3237,10 @@ impl PageTableManager {
         }
         let new_flags = PageTableFlags::from_bits_truncate(raw);
         let new_phys = raw & 0x000f_ffff_ffff_f000;
-        if new_flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+        let new_has_frame = new_flags
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || (!new_flags.contains(PageTableFlags::PRESENT) && !is_swap_pte(raw) && new_phys != 0);
+        if new_has_frame {
             let _ = crate::rmap::rmap_add(
                 new_phys,
                 self.root_phys,
@@ -3622,22 +3629,14 @@ impl PageTableManager {
         let pde_atomic = unsafe { &*(pde as *mut PageTableEntry as *const AtomicU64) };
         pde_atomic.store(new_pde_raw, Ordering::Release);
 
-        // Update reverse-mapping table from the single 2 MiB entry to 512 4 KiB
-        // entries (preserving backing classification) and notify `hugetlb` that
-        // this span was split into order-0 pages.
+        // Atomically replace the single 2 MiB rmap entry with 512 4 KiB entries
+        // under `split_seq` protection (preserving backing classification) and
+        // notify `hugetlb` that this span was split into order-0 pages.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
         let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
             .unwrap_or(crate::rmap::RMAP_FLAG_ANON)
             & !crate::rmap::RMAP_FLAG_HUGE_2M;
-        let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, va_2m);
-        for i in 0..512usize {
-            let _ = crate::rmap::rmap_add(
-                base_phys + (i as u64) * 4096,
-                self.root_phys,
-                va_2m + i * 4096,
-                sub_rflags,
-            );
-        }
+        crate::rmap::rmap_split_huge_2m(base_phys, self.root_phys, va_2m, sub_rflags);
         let _ = crate::hugetlb::notify_2m_hugepage_split(base_phys);
 
         Ok(Some(pt_frame))

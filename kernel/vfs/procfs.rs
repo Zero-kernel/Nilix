@@ -7703,7 +7703,7 @@ impl Inode for ProcVmHugepagesInode {
         let val = if self.overcommit {
             stats.max_overcommit
         } else {
-            stats.total
+            stats.persistent()
         };
         let mut text = String::new();
         text.try_reserve(24).map_err(|_| FsError::NoMem)?;

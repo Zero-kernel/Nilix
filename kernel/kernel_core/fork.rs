@@ -3177,22 +3177,50 @@ static DEFERRED_HUGE_FREES: [core::sync::atomic::AtomicU64; 16] =
 static DEFERRED_4K_FREES: [core::sync::atomic::AtomicU64; 32] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 32];
 
-/// Enqueue a pre-zeroed 2 MiB span for non-blocking deferred release in process
-/// context. If the ring is full, drops back to freeing directly (rare under
-/// simultaneous >16-CPU races).
+/// Return or enqueue an untouched pre-zeroed 2 MiB span aborted inside `#PF`
+/// without ever leaving a buddy-freed address stranded in `POOL_2M.checked_out`:
+/// 1. Try returning directly to `POOL_2M` via the lock-free/nonblocking leaf path.
+/// 2. If `POOL_2M` is transiently contended, enqueue in `DEFERRED_HUGE_FREES` for
+///    process-context drain.
+/// 3. If all 16 deferred slots are also full, spin-retry the nanosecond leaf
+///    return until either `POOL_2M` absorbs/untracks the span or a deferred slot
+///    opens, so buddy release NEVER leaves a stale `checked_out` entry.
 unsafe fn defer_free_prezeroed_2m_huge_span(base_frame: PhysFrame<Size4KiB>) {
     let phys = base_frame.start_address().as_u64();
-    if phys != 0 {
-        for slot in DEFERRED_HUGE_FREES.iter() {
-            if slot
-                .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
+    loop {
+        match mm::hugetlb::try_return_prezeroed_2m_hugepage_nonblocking(base_frame) {
+            Ok(true) => return,
+            Ok(false) => {
+                // Span is untracked by `POOL_2M` (or was cleanly removed from
+                // `checked_out`); defer buddy release if a slot is available.
+                if phys != 0 {
+                    for slot in DEFERRED_HUGE_FREES.iter() {
+                        if slot
+                            .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+                free_prezeroed_2m_huge_span(base_frame);
                 return;
+            }
+            Err(_) => {
+                if phys != 0 {
+                    for slot in DEFERRED_HUGE_FREES.iter() {
+                        if slot
+                            .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+                core::hint::spin_loop();
             }
         }
     }
-    free_prezeroed_2m_huge_span(base_frame);
 }
 
 /// Return an unused pre-zeroed 4 KiB frame from `#PF` without ever blocking or leaking.
@@ -3223,8 +3251,8 @@ pub(crate) fn drain_deferred_huge_frees() {
         let phys = slot.swap(0, Ordering::AcqRel);
         if phys != 0 {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-            if !mm::hugetlb::try_return_prezeroed_2m_hugepage(frame) {
-                // SAFETY: only untouched pre-zeroed 2 MiB spans are enqueued.
+            // SAFETY: only exclusively owned, untouched pre-zeroed 2 MiB spans are enqueued.
+            if !unsafe { mm::hugetlb::try_return_prezeroed_2m_hugepage(frame) } {
                 unsafe { free_prezeroed_2m_huge_span(frame) };
             }
         }
@@ -4358,6 +4386,10 @@ pub fn handle_elf_demand_page_fault(
                     AlreadyMapped,
                     Failed,
                 }
+                let rmap_flags = match demand_source {
+                    DemandSource::SharedFile { .. } => mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                    DemandSource::Elf => mm::RMAP_FLAG_FILE,
+                };
                 let map_res = unsafe {
                     mm::page_table::with_user_root_manager_sync(
                         root_phys,
@@ -4370,7 +4402,7 @@ pub fn handle_elf_demand_page_fault(
                                 page,
                                 frame,
                                 flags,
-                                mm::RMAP_FLAG_FILE,
+                                rmap_flags,
                                 &mut pt_rec,
                             ) {
                                 Ok(()) => (MapStep::Ok, true),

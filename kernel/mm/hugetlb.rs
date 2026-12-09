@@ -55,6 +55,14 @@ pub struct HugeTlbPoolStats {
     pub max_overcommit: usize,
 }
 
+impl HugeTlbPoolStats {
+    /// Persistent (non-surplus) hugepage count exposed by `/proc/sys/vm/nr_hugepages`.
+    #[inline]
+    pub const fn persistent(&self) -> usize {
+        self.total.saturating_sub(self.surplus)
+    }
+}
+
 /// Physical 2 MiB backing allocator abstraction (real buddy on bare metal,
 /// mock/synthetic backend in hosted unit tests).
 pub trait HugePage2MBackend: Sync {
@@ -178,12 +186,13 @@ pub struct PhysicalHugeTlbPool<B: HugePage2MBackend> {
 
 struct HugeTlb2MState {
     target_nr: usize,
-    /// Total live 2 MiB hugepages in this pool (`free_frames + checked_out + hugetlbfs_in_use`).
+    /// Total live 2 MiB hugepages in this pool (`free_frames + checked_out + hugetlbfs_frames`).
     total: usize,
-    /// Total reserved 2 MiB hugepages (`unclaimed_reserved + hugetlbfs_in_use`).
+    /// Total reserved 2 MiB hugepages (`unclaimed_reserved + hugetlbfs_frames.len()`).
     reserved: usize,
-    /// Number of reserved 2 MiB physical spans currently owned by `hugetlbfs` files.
-    hugetlbfs_in_use: usize,
+    /// Physical base addresses of reserved 2 MiB spans currently owned by live
+    /// `hugetlbfs` files (verifies ownership on release and prevents double-return).
+    hugetlbfs_frames: Vec<u64>,
     /// Dynamically allocated surplus frames above the static pool (capped by `max_overcommit`).
     surplus: usize,
     max_overcommit: usize,
@@ -200,7 +209,7 @@ impl HugeTlb2MState {
             target_nr: 0,
             total: 0,
             reserved: 0,
-            hugetlbfs_in_use: 0,
+            hugetlbfs_frames: Vec::new(),
             surplus: 0,
             max_overcommit: default_overcommit,
             free_frames: Vec::new(),
@@ -210,19 +219,21 @@ impl HugeTlb2MState {
 
     #[inline]
     fn unclaimed_reserved(&self) -> usize {
-        self.reserved.saturating_sub(self.hugetlbfs_in_use)
+        self.reserved.saturating_sub(self.hugetlbfs_frames.len())
     }
 
     #[inline]
     fn pinned_in_free(&self) -> usize {
         let unclaimed = self.unclaimed_reserved();
-        let surplus_in_free = self.surplus.saturating_sub(self.hugetlbfs_in_use);
+        let surplus_in_free = self.surplus.saturating_sub(self.hugetlbfs_frames.len());
         unclaimed.max(surplus_in_free)
     }
 
     #[inline]
     fn in_use(&self) -> usize {
-        self.checked_out.len().saturating_add(self.hugetlbfs_in_use)
+        self.checked_out
+            .len()
+            .saturating_add(self.hugetlbfs_frames.len())
     }
 
     /// Number of persistent (non-surplus) 2 MiB hugepages currently owned by the
@@ -503,7 +514,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 // Atomically release surplus reservations together with popping
                 // their backing frames so concurrent `pop_pooled()` can never
                 // steal surplus frames between lock acquisitions.
-                let surplus_in_free = st.surplus.saturating_sub(st.hugetlbfs_in_use);
+                let surplus_in_free = st.surplus.saturating_sub(st.hugetlbfs_frames.len());
                 let surplus_batch = rem
                     .min(surplus_in_free)
                     .min(st.free_frames.len())
@@ -516,7 +527,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                         free_count += 1;
                     }
                 }
-                let rem_surplus_after = st.surplus.saturating_sub(st.hugetlbfs_in_use);
+                let rem_surplus_after = st.surplus.saturating_sub(st.hugetlbfs_frames.len());
                 if rem_surplus_after > 0 && free_count < rem {
                     st.reserved -= free_count;
                     free_count
@@ -546,9 +557,12 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         let fast = self.with_state(|st| {
             let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
             if avail_pool > 0 {
+                if st.hugetlbfs_frames.try_reserve(1).is_err() {
+                    return Some(Err(()));
+                }
                 let phys = st.free_frames.pop()?;
+                st.hugetlbfs_frames.push(phys);
                 st.reserved += 1;
-                st.hugetlbfs_in_use += 1;
                 return Some(Ok(phys));
             }
             if st.surplus >= st.max_overcommit {
@@ -565,19 +579,19 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         let mut excess = None;
         let res = self.with_state(|st| {
             let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
-            if avail_pool > 0 {
+            if avail_pool > 0 && st.hugetlbfs_frames.try_reserve(1).is_ok() {
                 if let Some(pooled) = st.free_frames.pop() {
+                    st.hugetlbfs_frames.push(pooled);
                     st.reserved += 1;
-                    st.hugetlbfs_in_use += 1;
                     excess = Some(phys);
                     return Ok(pooled);
                 }
             }
-            if st.surplus < st.max_overcommit {
+            if st.surplus < st.max_overcommit && st.hugetlbfs_frames.try_reserve(1).is_ok() {
+                st.hugetlbfs_frames.push(phys);
                 st.surplus += 1;
                 st.total += 1;
                 st.reserved += 1;
-                st.hugetlbfs_in_use += 1;
                 Ok(phys)
             } else {
                 excess = Some(phys);
@@ -593,16 +607,27 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
     }
 
     /// Release one 2 MiB physical frame previously acquired by `hugetlbfs`:
-    /// frees surplus frames back to buddy outside the lock, or scrubs and returns
-    /// static pool frames back into `free_frames` when `total <= target_nr`.
-    pub fn release_hugetlbfs_frame(&self, phys_base: u64) {
+    /// verifies live ownership in `hugetlbfs_frames`, then frees surplus frames
+    /// back to buddy outside the lock or scrubs and returns static pool frames
+    /// back into `free_frames` when `persistent_total <= target_nr`.
+    ///
+    /// # Safety
+    ///
+    /// Caller must transfer exclusive ownership of `phys_base`, which MUST have
+    /// been returned by [`Self::acquire_hugetlbfs_frame`] and must never be
+    /// accessed or released again after this call.
+    pub unsafe fn release_hugetlbfs_frame(&self, phys_base: u64) {
         enum Action {
+            NotOwned,
             FreeUsed,
             ScrubAndReturn,
         }
         let action = self.with_state(|st| {
+            let Some(pos) = st.hugetlbfs_frames.iter().position(|&p| p == phys_base) else {
+                return Action::NotOwned;
+            };
+            st.hugetlbfs_frames.swap_remove(pos);
             st.reserved = st.reserved.saturating_sub(1);
-            st.hugetlbfs_in_use = st.hugetlbfs_in_use.saturating_sub(1);
             if st.surplus > 0 {
                 st.surplus -= 1;
                 st.total = st.total.saturating_sub(1);
@@ -617,13 +642,12 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         });
 
         match action {
-            Action::FreeUsed => unsafe {
+            Action::NotOwned => {}
+            Action::FreeUsed => {
                 self.backend.free_used_2m(phys_base);
-            },
+            }
             Action::ScrubAndReturn => {
-                unsafe {
-                    self.backend.zero_2m(phys_base);
-                }
+                self.backend.zero_2m(phys_base);
                 let kept = self.with_state(|st| {
                     let need_checked_cap = st
                         .free_frames
@@ -647,9 +671,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                     }
                 });
                 if !kept {
-                    unsafe {
-                        self.backend.free_2m(phys_base);
-                    }
+                    self.backend.free_2m(phys_base);
                 }
             }
         }
@@ -722,7 +744,13 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
     /// Return an untouched pre-zeroed 2 MiB frame back into the static pool
     /// (e.g. rollback on mapping failure). Returns `true` if absorbed by the
     /// pool, or `false` if the caller must free it back to buddy.
-    pub fn try_return_prezeroed(&self, phys_base: u64) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold exclusive ownership of `phys_base`, which MUST be a
+    /// valid 2 MiB-aligned, completely zeroed 512-page buddy span with zero
+    /// remaining mappings or references.
+    pub unsafe fn try_return_prezeroed(&self, phys_base: u64) -> bool {
         if phys_base & ((HugePageSize::Size2M.bytes() as u64) - 1) != 0 {
             return false;
         }
@@ -762,12 +790,60 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         })
     }
 
+    /// Nonblocking, zero-allocation counterpart to [`Self::try_return_prezeroed`]
+    /// safe inside `#PF`: returns `Err(AllocError::Busy)` on lock contention,
+    /// `Ok(true)` if returned to `free_frames`, or `Ok(false)` if untracked/excess
+    /// (caller frees to buddy).
+    ///
+    /// # Safety
+    ///
+    /// Same exclusive-ownership and zeroed preconditions as [`Self::try_return_prezeroed`].
+    pub unsafe fn try_return_prezeroed_nonblocking(
+        &self,
+        phys_base: u64,
+    ) -> Result<bool, AllocError> {
+        if phys_base & ((HugePageSize::Size2M.bytes() as u64) - 1) != 0 {
+            return Ok(false);
+        }
+        self.try_with_state(|st| {
+            if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
+                st.checked_out.swap_remove(pos);
+                if st.persistent_total() <= st.target_nr
+                    && st.total <= self.cap
+                    && st.free_frames.len() < st.free_frames.capacity()
+                {
+                    st.free_frames.push(phys_base);
+                    return true;
+                }
+                st.total = st.total.saturating_sub(1);
+                return false;
+            }
+            if st.persistent_total() < st.target_nr
+                && st.total < self.cap
+                && st.free_frames.len() < st.free_frames.capacity()
+                && st.checked_out.len() < st.checked_out.capacity()
+            {
+                st.free_frames.push(phys_base);
+                st.total += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .ok_or(AllocError::Busy)
+    }
+
     /// Return a mapped/written 2 MiB frame back into the static pool after its
     /// final mapping has been unmapped and TLB-flushed: scrubs all 2 MiB strictly
     /// OUTSIDE `self.state.lock()` before placing it back into `free_frames`.
     /// Returns `true` if absorbed by the pool (caller must NOT free to buddy),
     /// or `false` if the caller must free its 512 subpages to buddy.
-    pub fn try_return_used(&self, phys_base: u64) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// Caller must transfer exclusive ownership of `phys_base` strictly after
+    /// all page-table mappings and cross-CPU TLB entries for it have been flushed.
+    pub unsafe fn try_return_used(&self, phys_base: u64) -> bool {
         if phys_base & ((HugePageSize::Size2M.bytes() as u64) - 1) != 0 {
             return false;
         }
@@ -785,9 +861,7 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             return false;
         }
         // Scrub all 2 MiB strictly outside `self.state.lock()`.
-        unsafe {
-            self.backend.zero_2m(phys_base);
-        }
+        self.backend.zero_2m(phys_base);
         self.with_state(|st| {
             let need_checked_cap = st
                 .free_frames
@@ -979,14 +1053,36 @@ pub fn notify_2m_hugepage_split(phys_base: u64) -> bool {
 
 /// Return an untouched pre-zeroed 2 MiB frame back to `POOL_2M` if tracked or
 /// below `nr_hugepages`; otherwise return `false`.
-pub fn try_return_prezeroed_2m_hugepage(frame: PhysFrame<Size4KiB>) -> bool {
+///
+/// # Safety
+///
+/// Caller must transfer exclusive ownership of an untouched, completely zeroed
+/// 2 MiB-aligned 512-page buddy span.
+pub unsafe fn try_return_prezeroed_2m_hugepage(frame: PhysFrame<Size4KiB>) -> bool {
     POOL_2M.try_return_prezeroed(frame.start_address().as_u64())
+}
+
+/// Nonblocking, zero-allocation variant of [`try_return_prezeroed_2m_hugepage`]
+/// safe inside `#PF`.
+///
+/// # Safety
+///
+/// Same exclusive-ownership and zeroed preconditions as [`try_return_prezeroed_2m_hugepage`].
+pub unsafe fn try_return_prezeroed_2m_hugepage_nonblocking(
+    frame: PhysFrame<Size4KiB>,
+) -> Result<bool, AllocError> {
+    POOL_2M.try_return_prezeroed_nonblocking(frame.start_address().as_u64())
 }
 
 /// Scrub and return a mapped/used 2 MiB frame back to `POOL_2M` after its final
 /// mapping has been unmapped and TLB-flushed. Returns `true` if absorbed by
 /// `POOL_2M` (caller must NOT free to buddy), or `false` if caller must free.
-pub fn try_return_used_2m_hugepage(frame: PhysFrame<Size4KiB>) -> bool {
+///
+/// # Safety
+///
+/// Caller must transfer exclusive ownership of `frame` strictly after all page-table
+/// mappings and cross-CPU TLB entries for its 512 subpages have been flushed.
+pub unsafe fn try_return_used_2m_hugepage(frame: PhysFrame<Size4KiB>) -> bool {
     POOL_2M.try_return_used(frame.start_address().as_u64())
 }
 
@@ -1113,7 +1209,11 @@ impl HugePage2MBacking {
 
 impl Drop for HugePage2MBacking {
     fn drop(&mut self) {
-        POOL_2M.release_hugetlbfs_frame(self.phys_base);
+        // SAFETY: `HugePage2MBacking` holds sole ownership of `self.phys_base`
+        // obtained from `POOL_2M.acquire_hugetlbfs_frame()` and is dropped once.
+        unsafe {
+            POOL_2M.release_hugetlbfs_frame(self.phys_base);
+        }
     }
 }
 
@@ -1213,7 +1313,7 @@ mod tests {
         assert_eq!(popped & ((2 * 1024 * 1024) - 1), 0);
         assert_eq!(pool.stats().total, 4);
         assert_eq!(pool.stats().free, 3);
-        assert!(pool.try_return_prezeroed(popped));
+        assert!(unsafe { pool.try_return_prezeroed(popped) });
         assert_eq!(pool.stats().total, 4);
         assert_eq!(pool.stats().free, 4);
 
@@ -1221,7 +1321,7 @@ mod tests {
         let used = pool.pop_pooled().expect("pop 2M frame for mapping");
         assert_eq!(pool.stats().total, 4);
         assert_eq!(pool.stats().free, 3);
-        assert!(pool.try_return_used(used));
+        assert!(unsafe { pool.try_return_used(used) });
         assert_eq!(pool.backend.zero_calls.load(Ordering::Relaxed), 1);
         assert_eq!(pool.stats().total, 4);
         assert_eq!(pool.stats().free, 4);
@@ -1301,7 +1401,11 @@ mod tests {
         assert_eq!(pool.stats().surplus, 1);
 
         // Release returns surplus frame directly to buddy with zero leaks.
-        pool.release_hugetlbfs_frame(hf);
+        unsafe {
+            pool.release_hugetlbfs_frame(hf);
+            // Defensive double-release of an unowned address is a safe no-op.
+            pool.release_hugetlbfs_frame(hf);
+        }
         assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 0);
         assert_eq!(pool.stats().total, 0);
         assert_eq!(pool.stats().reserved, 0);
@@ -1320,18 +1424,22 @@ mod tests {
             .acquire_hugetlbfs_frame()
             .expect("acquire 1 surplus hugetlbfs span");
         assert_eq!(pool.stats().total, 2);
+        assert_eq!(pool.stats().persistent(), 1);
         assert_eq!(pool.stats().surplus, 1);
         assert_eq!(pool.stats().free, 0);
 
         // Exiting the mapping MUST retain its static span (persistent_total=1 <= target_nr=1),
         // even though total=2 > target_nr=1 due to the active surplus page.
-        assert!(pool.try_return_used(static_span));
+        assert!(unsafe { pool.try_return_used(static_span) });
         assert_eq!(pool.stats().total, 2);
+        assert_eq!(pool.stats().persistent(), 1);
         assert_eq!(pool.stats().free, 1);
         assert_eq!(pool.stats().surplus, 1);
 
         // Releasing the surplus hugetlbfs span leaves the 1 configured static page intact!
-        pool.release_hugetlbfs_frame(surplus_span);
+        unsafe {
+            pool.release_hugetlbfs_frame(surplus_span);
+        }
         assert_eq!(pool.stats().total, 1);
         assert_eq!(pool.stats().free, 1);
         assert_eq!(pool.stats().surplus, 0);

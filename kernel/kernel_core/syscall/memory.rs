@@ -10688,7 +10688,9 @@ fn populate_huge_2m_pages(
                 }
             }
             Err(_) => {
-                if !mm::hugetlb::try_return_prezeroed_2m_hugepage(huge_frame) {
+                // SAFETY: `huge_frame` is an untouched pre-zeroed 2 MiB span
+                // owned exclusively by this failed mapping rollback.
+                if !unsafe { mm::hugetlb::try_return_prezeroed_2m_hugepage(huge_frame) } {
                     unsafe { crate::fork::free_prezeroed_2m_huge_span(huge_frame) };
                 }
                 let rollback_tables = if mapped_bytes > 0 {
@@ -10714,10 +10716,18 @@ fn populate_huge_2m_pages(
 
 /// Unmap all present leaves in `[base, base + len)`, perform cross-CPU TLB
 /// shootdown BEFORE releasing `PAGE_REF_COUNT`, and batch-free last-reference
+/// Striped per-span serialization locks so two processes concurrently unmapping
+/// the same intact forked 2 MiB huge page cannot interleave their 512-subpage
+/// `PAGE_REF_COUNT.release()` loops into two bogus partial releases.
+static HUGE_SPAN_RELEASE_LOCKS: [spin::Mutex<()>; 16] = [const { spin::Mutex::new(()) }; 16];
+
 /// Release `PAGE_REF_COUNT` for an intact 2 MiB contiguous huge-page span
 /// strictly after its cross-CPU TLB shootdown has completed (zero heap
 /// allocation, shared by `sys_munmap_impl`, `unmap_vma_pt_range`, and
 /// `free_address_space`):
+/// - Serializes the 512-subpage refcount release per physical 2 MiB span so
+///   concurrent parent/child unmaps resolve cleanly as `(0, 512)` rather than
+///   split halves.
 /// - All 512 subpages reach final release -> scrub & return to `POOL_2M` when
 ///   tracked/below `target_nr`, otherwise free all 512 subpages to buddy.
 /// - Zero subpages reach final release -> another intact 2 MiB mapping still
@@ -10730,17 +10740,23 @@ pub(crate) fn release_contiguous_2m_huge_span(base_phys: u64) {
 
     let mut freed_mask = [0u64; 8];
     let mut freed_count = 0usize;
-    for i in 0..mm::HUGE_PAGE_2M_PAGES {
-        let phys_addr = (base_phys + (i as u64) * 4096) as usize;
-        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-            freed_mask[i / 64] |= 1u64 << (i % 64);
-            freed_count += 1;
+    {
+        let stripe = ((base_phys >> 21) as usize) & (HUGE_SPAN_RELEASE_LOCKS.len() - 1);
+        let _span_guard = HUGE_SPAN_RELEASE_LOCKS[stripe].lock();
+        for i in 0..mm::HUGE_PAGE_2M_PAGES {
+            let phys_addr = (base_phys + (i as u64) * 4096) as usize;
+            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                freed_mask[i / 64] |= 1u64 << (i % 64);
+                freed_count += 1;
+            }
         }
     }
 
     if freed_count == mm::HUGE_PAGE_2M_PAGES {
         let first_frame = PhysFrame::containing_address(PhysAddr::new(base_phys));
-        if !mm::hugetlb::try_return_used_2m_hugepage(first_frame) {
+        // SAFETY: all 512 subpages reached final refcount release strictly after
+        // cross-CPU TLB shootdown, granting exclusive ownership of `base_phys`.
+        if !unsafe { mm::hugetlb::try_return_used_2m_hugepage(first_frame) } {
             unsafe { mm::hugetlb::free_2m_used_span(base_phys) };
         }
     } else if freed_count > 0 {
@@ -13069,8 +13085,9 @@ fn populate_mmio_shared_pages(
                     let pa = PhysAddr::new(start_phys + (page_idx as u64) * 0x1000);
                     let page = Page::containing_address(va);
                     let frame = PhysFrame::containing_address(pa);
+                    // Device MMIO frames are not RAM and are excluded from rmap (rmap_flags = 0).
                     if manager
-                        .map_page(page, frame, mmio_flags, &mut recorder)
+                        .map_page_with_rmap_flags(page, frame, mmio_flags, 0, &mut recorder)
                         .is_err()
                     {
                         return Err(SyscallError::ENOMEM);
