@@ -844,7 +844,7 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
             pwrite_fn(fd, tmp.as_slice(), offset as u64)
         }
     };
-    if res.is_ok() {
+    if matches!(res, Ok(n) if n > 0) {
         crate::bdi_flush::balance_dirty_pages();
     }
     res
@@ -1180,7 +1180,7 @@ fn sys_pwritev_common(
     } else {
         pwritev_stream_iovecs(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
     };
-    if res.is_ok() {
+    if matches!(res, Ok(n) if n > 0) {
         crate::bdi_flush::balance_dirty_pages();
     }
     res
@@ -1370,9 +1370,11 @@ fn write_direct_buffered(
     count: usize,
 ) -> SyscallResult {
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
-    let n = direct.write(tmp.as_slice())?;
-    crate::bdi_flush::balance_dirty_pages();
-    Ok(n.min(count))
+    let n = direct.write(tmp.as_slice())?.min(count);
+    if n > 0 && direct.is_buffered_file() {
+        crate::bdi_flush::balance_dirty_pages();
+    }
+    Ok(n)
 }
 
 #[inline(never)]
@@ -1414,10 +1416,12 @@ fn write_slow_buffered(
         {
             coverage::trace_pc(1013); // sys_write fd callback path
         }
-        let bytes_written = direct.write(tmp.as_slice())?;
-        crate::bdi_flush::balance_dirty_pages();
+        let bytes_written = direct.write(tmp.as_slice())?.min(count);
+        if bytes_written > 0 && direct.is_buffered_file() {
+            crate::bdi_flush::balance_dirty_pages();
+        }
         // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-        Ok(bytes_written.min(count))
+        Ok(bytes_written)
     } else {
         #[cfg(feature = "kcov")]
         {
@@ -1427,11 +1431,13 @@ fn write_slow_buffered(
         let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
 
         // 在锁外执行写入
-        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)?;
-        crate::bdi_flush::balance_dirty_pages();
+        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)?.min(count);
+        if bytes_written > 0 {
+            crate::bdi_flush::balance_dirty_pages();
+        }
 
         // Z-4 安全修复：将回调返回值 clamp 到请求的大小
-        Ok(bytes_written.min(count))
+        Ok(bytes_written)
     }
 }
 
@@ -1754,9 +1760,11 @@ pub(super) fn sys_write(
                     // lint-repr-c-copy: allow (initialized u8 byte slice)
                     let slice =
                         unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
-                    let n = direct.write(slice)?;
-                    crate::bdi_flush::balance_dirty_pages();
-                    return Ok(n.min(count));
+                    let n = direct.write(slice)?.min(count);
+                    if n > 0 && direct.is_buffered_file() {
+                        crate::bdi_flush::balance_dirty_pages();
+                    }
+                    return Ok(n);
                 }
                 return write_direct_buffered(&direct, buf, count);
             }
@@ -1885,21 +1893,24 @@ pub(super) fn sys_write(
         // SAFETY: `copy_from_user_uninit` initialized all `count` bytes above.
         // lint-repr-c-copy: allow (initialized u8 byte slice)
         let slice = unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
-        let bytes_written = if let Some(direct) = direct_rw {
+        let (bytes_written, is_buffered) = if let Some(direct) = direct_rw {
             #[cfg(feature = "kcov")]
             {
                 coverage::trace_pc(1013);
             }
-            direct.write(slice)?
+            (direct.write(slice)?.min(count), direct.is_buffered_file())
         } else {
             #[cfg(feature = "kcov")]
             {
                 coverage::trace_pc(1013);
             }
             let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
-            write_fn(fd, slice, entry_proc)?
+            (write_fn(fd, slice, entry_proc)?.min(count), true)
         };
-        return Ok(bytes_written.min(count));
+        if bytes_written > 0 && is_buffered {
+            crate::bdi_flush::balance_dirty_pages();
+        }
+        return Ok(bytes_written);
     }
 
     write_slow_buffered(fd, buf, count, console, direct_rw, entry_proc)
@@ -2058,10 +2069,15 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
     match fd_kind {
         RwFdLookup::Console(console) => return sys_writev_console(console, &iov_array),
         RwFdLookup::Direct(direct) => {
-            if total_req <= SMALL_IO_STACK_BUF {
-                return writev_direct_small(&direct, &iov_array, total_req);
+            let res = if total_req <= SMALL_IO_STACK_BUF {
+                writev_direct_small(&direct, &iov_array, total_req)
+            } else {
+                writev_direct_stream(&direct, &iov_array, total_req)
+            };
+            if direct.is_buffered_file() && matches!(res, Ok(n) if n > 0) {
+                crate::bdi_flush::balance_dirty_pages();
             }
-            return writev_direct_stream(&direct, &iov_array, total_req);
+            return res;
         }
         RwFdLookup::Socket(ResolvedSocketFd::Unix {
             cap_id,
@@ -2359,9 +2375,6 @@ fn writev_direct_stream(
         if short_write {
             break;
         }
-    }
-    if total_written > 0 {
-        crate::bdi_flush::balance_dirty_pages();
     }
     Ok(total_written)
 }
@@ -8245,7 +8258,7 @@ pub(super) fn sys_pwrite64_fast_on_cpu(
             fd_ref.try_pwrite_fast(offset as u64, bytes, false)
         })
     }?;
-    if step.is_ok() {
+    if matches!(step, Ok(n) if n > 0) {
         crate::bdi_flush::balance_dirty_pages();
     }
     Some(step)
@@ -9206,7 +9219,7 @@ fn sys_write_fast_staged(
     }?;
     match step {
         WriteFastStep::Done(res) => {
-            if res.is_ok() {
+            if matches!(res, Ok(n) if n > 0) {
                 crate::bdi_flush::balance_dirty_pages();
             }
             Some(res)

@@ -123,10 +123,10 @@ pub fn poll_or_wake_bdi_flush(now_ms: u64) -> usize {
         }
         let last_wake = BDI_FLUSH_LAST_POLL_WAKE_MS.load(Ordering::Relaxed);
         if now_ms.saturating_sub(last_wake) >= BDI_FLUSH_POLL_INTERVAL_MS
-            && mm::page_cache::needs_background_writeback(now_ms)
             && BDI_FLUSH_LAST_POLL_WAKE_MS
                 .compare_exchange(last_wake, now_ms, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
+            && mm::page_cache::needs_background_writeback(now_ms)
         {
             wakeup_bdi_flush();
         }
@@ -206,19 +206,27 @@ pub fn run_bdi_flush_pass(now_ms: u64) -> usize {
         return 0;
     }
 
+    let periodic_due = mm::page_cache::is_periodic_writeback_due(now_ms);
     BDI_FLUSH_PASSES.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
     let mut total_flushed = 0usize;
+    let mut ran_batch = false;
+    let mut last_step_ms = now_ms;
     for batch_idx in 0..BDI_FLUSH_MAX_BATCHES_PER_WAKE {
         if kthread_should_stop() || BDI_FLUSH_STOP_REQUESTED.load(Ordering::Acquire) {
             break;
         }
         let step_ms = crate::time::current_timestamp_ms().max(now_ms);
+        last_step_ms = step_ms;
         if batch_idx > 0 && !mm::page_cache::needs_background_writeback(step_ms) {
             break;
         }
         match mm::page_cache::run_writeback_batch(BDI_FLUSH_BATCH_PAGES, false, step_ms) {
-            Some(0) => break,
+            Some(0) => {
+                ran_batch = true;
+                break;
+            }
             Some(n) => {
+                ran_batch = true;
                 total_flushed = total_flushed.saturating_add(n);
                 BDI_FLUSH_PAGES_WRITTEN.fetch_add(n as u64, Ordering::Relaxed);
             }
@@ -227,6 +235,9 @@ pub fn run_bdi_flush_pass(now_ms: u64) -> usize {
         if batch_idx + 1 < BDI_FLUSH_MAX_BATCHES_PER_WAKE {
             crate::scheduler_hook::force_reschedule();
         }
+    }
+    if periodic_due && ran_batch {
+        mm::page_cache::mark_periodic_writeback_done(last_step_ms);
     }
     total_flushed
 }
@@ -241,6 +252,7 @@ fn bdi_flush_thread_fn(gen: usize) -> i32 {
     }
     BDI_FLUSH_RUNNING.store(true, Ordering::Release);
     let _running = RunningGuard;
+    mm::page_cache::seed_periodic_writeback_clock(crate::time::current_timestamp_ms());
 
     let mut no_progress_backoff = false;
     while BDI_FLUSH_GEN.load(Ordering::Acquire) == gen

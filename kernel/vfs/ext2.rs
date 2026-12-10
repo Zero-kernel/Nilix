@@ -4930,6 +4930,18 @@ const MAX_DIRTY_INODES_PER_FS: usize = 32;
 struct Ext2DirtyPage {
     block_index: u32,
     frame: Ext2PageFrame,
+    /// `true` while this buffered page is accounted in `mm::page_cache`'s
+    /// external dirty counter (because it is not currently marked dirty in
+    /// `PAGE_CACHE`). Cleared automatically if promoted into `PAGE_CACHE` or on drop.
+    counted_external: bool,
+}
+
+impl Drop for Ext2DirtyPage {
+    fn drop(&mut self) {
+        if self.counted_external {
+            mm::page_cache::sub_external_dirty_pages(1);
+        }
+    }
 }
 
 /// Per-inode POSIX buffered-write state flushed via ordered-data JBD2 on
@@ -18423,10 +18435,11 @@ impl Ext2Inode {
         Ok(bytes_read)
     }
 
-    fn publish_cached_write(&self, cursor: u64, data: &[u8], mark_dirty: bool) {
+    fn publish_cached_write(&self, cursor: u64, data: &[u8], mark_dirty: bool) -> bool {
         let inode_id = self.cache_id;
         let mut remaining = data.len();
         let mut cache_cursor = cursor;
+        let mut all_resident_uptodate = !data.is_empty();
         #[cfg(not(any(test, feature = "host_harness")))]
         let mut data_pos = 0usize;
         while remaining > 0 {
@@ -18434,12 +18447,14 @@ impl Ext2Inode {
             let offset_in_page = (cache_cursor % PAGE_SIZE as u64) as usize;
             let page_room = PAGE_SIZE - offset_in_page;
             let chunk = cmp::min(remaining, page_room);
+            let mut hit_uptodate = false;
             if let Some(page) = PAGE_CACHE.find_get_page(inode_id, page_index) {
                 // Serialize with a concurrent cache-miss fill or writeback.
                 // Without the page I/O lock, a loader can overwrite these
                 // committed bytes and leave a stale Uptodate cache page.
                 let _io_lock = page.lock_io();
                 if page.is_uptodate() {
+                    hit_uptodate = true;
                     #[cfg(not(any(test, feature = "host_harness")))]
                     {
                         let page_virt =
@@ -18464,6 +18479,9 @@ impl Ext2Inode {
                     }
                 }
             }
+            if !hit_uptodate {
+                all_resident_uptodate = false;
+            }
             remaining -= chunk;
             cache_cursor += chunk as u64;
             #[cfg(not(any(test, feature = "host_harness")))]
@@ -18471,6 +18489,7 @@ impl Ext2Inode {
                 data_pos += chunk;
             }
         }
+        all_resident_uptodate
     }
 
     /// EXT2-MUT: zero resident cache bytes in `[start, end)` under the writer's
@@ -19059,6 +19078,7 @@ impl Ext2Inode {
         let mut flushed_tx = false;
         let mut flush_err: Option<FsError> = None;
         let mut recoverable = false;
+        let mut completed_pages = 0usize;
         let flush_ts = truncate_limit.and_then(|(_, _, ts)| ts).unwrap_or(saved_ts);
 
         if pages.is_empty() && saved_ts_dirty && truncate_limit.is_none() {
@@ -19170,6 +19190,7 @@ impl Ext2Inode {
                         flush_err = Some(error);
                         break;
                     }
+                    completed_pages += 1;
                 }
                 Err(error) => {
                     if !fs.io_faulted.load(Ordering::Acquire)
@@ -19192,9 +19213,21 @@ impl Ext2Inode {
             }
         }
 
+        if completed_pages > 0 {
+            mm::page_cache::record_pages_written(completed_pages as u64);
+        }
+
         if let Some(error) = flush_err {
             if recoverable {
                 pages.drain(0..drain_count);
+                if flushed_count > drain_count {
+                    if let Some(boundary) = pages.first_mut() {
+                        if !boundary.counted_external {
+                            boundary.counted_external = true;
+                            mm::page_cache::add_external_dirty_pages(1);
+                        }
+                    }
+                }
                 fs.dec_dirty_pages_total(drain_count);
                 let still_dirty = !pages.is_empty();
                 if still_dirty {
@@ -19224,6 +19257,14 @@ impl Ext2Inode {
 
         if truncate_limit.is_some() {
             pages.drain(0..drain_count);
+            if flushed_count > drain_count {
+                if let Some(boundary) = pages.first_mut() {
+                    if !boundary.counted_external {
+                        boundary.counted_external = true;
+                        mm::page_cache::add_external_dirty_pages(1);
+                    }
+                }
+            }
             fs.dec_dirty_pages_total(drain_count);
             let still_dirty = !pages.is_empty() || (saved_ts_dirty && !flushed_tx);
             if still_dirty {
@@ -19607,6 +19648,7 @@ impl Ext2Inode {
                             Ext2DirtyPage {
                                 block_index: block_idx,
                                 frame,
+                                counted_external: false,
                             },
                         );
                     }
@@ -19632,7 +19674,24 @@ impl Ext2Inode {
                 dirty.ts_dirty = true;
             }
             self.size.store(new_size, Ordering::Release);
-            self.publish_cached_write(cursor, &data[written..written + to_copy], true);
+            let cached_dirty =
+                self.publish_cached_write(cursor, &data[written..written + to_copy], true);
+            {
+                let mut dirty = self.dirty.write();
+                if let Ok(pos) = dirty
+                    .pages
+                    .binary_search_by_key(&block_idx, |p| p.block_index)
+                {
+                    let page = &mut dirty.pages[pos];
+                    if cached_dirty && page.counted_external {
+                        page.counted_external = false;
+                        mm::page_cache::sub_external_dirty_pages(1);
+                    } else if !cached_dirty && !page.counted_external {
+                        page.counted_external = true;
+                        mm::page_cache::add_external_dirty_pages(1);
+                    }
+                }
+            }
             written += to_copy;
             cursor = chunk_end;
         }
@@ -20548,6 +20607,7 @@ impl Inode for Ext2Inode {
             if sync_to_disk {
                 let _ = self.write_at(page_off, &tmp[..valid_len])?;
                 PAGE_CACHE.clear_dirty(page);
+                mm::page_cache::record_pages_written(1);
             } else {
                 let _ = self.write_buffered_at(page_off, &tmp[..valid_len])?;
             }

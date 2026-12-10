@@ -7400,7 +7400,7 @@ impl Inode for ProcVmstatInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let vm = mm::reclaim::vmstat_snapshot();
         let nr_dirty = mm::page_cache::dirty_page_count();
-        let nr_written = mm::page_cache::writeback_reclaim_stats().dirty_writeback_flushed;
+        let nr_written = mm::page_cache::pages_written_count();
         let content = try_format_content(format_args!(
             "nr_active_anon {}\n\
              nr_inactive_anon {}\n\

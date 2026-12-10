@@ -1283,9 +1283,11 @@ impl GlobalPageCache {
                 .saturating_add(1);
             if core::ptr::eq(self, &*PAGE_CACHE) {
                 let max_pages = self.max_pages();
+                let total_dirty =
+                    new_dirty.saturating_add(EXTERNAL_DIRTY_PAGES.load(Ordering::Acquire));
                 let (bg_thresh, _) =
                     dirty_thresholds_pages(max_pages, dirty_background_ratio(), dirty_ratio());
-                if max_pages > 0 && new_dirty >= bg_thresh {
+                if max_pages > 0 && total_dirty >= bg_thresh {
                     WRITEBACK_BG_WAKE_HINT.store(true, Ordering::Release);
                 }
             }
@@ -2461,11 +2463,17 @@ static WRITEBACK_RECLAIM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WRITEBACK_URGENT: AtomicBool = AtomicBool::new(false);
 static WRITEBACK_BG_WAKE_HINT: AtomicBool = AtomicBool::new(false);
 static EXTERNAL_DIRTY_HINT: AtomicBool = AtomicBool::new(false);
+/// Distinct buffered dirty pages held by mounted filesystems (e.g. ext2) that
+/// are not concurrently marked dirty inside `PAGE_CACHE`.
+static EXTERNAL_DIRTY_PAGES: AtomicU64 = AtomicU64::new(0);
 static CURRENT_WRITEBACK_CLOCK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_BG_WRITEBACK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_BG_PERIODIC_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
 static PAGES_RECLAIMED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DIRTY_WRITEBACK_FLUSHED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Cumulative count of completed dirty-page writes across both explicit flushes
+/// (`fsync`/`fdatasync`/`sync`) and background writeback (`bdi-flush`/`kswapd`).
+static PAGES_WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DIRTY_WRITEBACK_RUNS: AtomicU64 = AtomicU64::new(0);
 static DIRTY_THROTTLE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -2533,7 +2541,13 @@ pub fn set_dirty_writeback_centisecs(val: u64) -> Result<(), ()> {
     if val > MAX_DIRTY_CENTISECS {
         return Err(());
     }
-    DIRTY_WRITEBACK_CENTISECS.store(val, Ordering::Release);
+    let prev = DIRTY_WRITEBACK_CENTISECS.swap(val, Ordering::AcqRel);
+    if val > 0 && val > prev {
+        let now_ms = CURRENT_WRITEBACK_CLOCK_MS.load(Ordering::Relaxed);
+        if now_ms != 0 {
+            LAST_BG_PERIODIC_FLUSH_MS.store(now_ms, Ordering::Release);
+        }
+    }
     WRITEBACK_BG_WAKE_HINT.store(true, Ordering::Release);
     Ok(())
 }
@@ -2578,10 +2592,66 @@ pub fn dirty_thresholds_pages(max_pages: u64, bg_ratio: u64, throttle_ratio: u64
     (bg_thresh, dirty_limit)
 }
 
-/// Current number of dirty pages tracked in the global page cache.
+/// Record `delta` newly buffered dirty pages in an external filesystem store
+/// (such as ext2 dirty buffers on a `PAGE_CACHE` miss) that are not already
+/// counted in `PAGE_CACHE.nr_dirty`.
+#[inline]
+pub fn add_external_dirty_pages(delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let prev = EXTERNAL_DIRTY_PAGES.fetch_add(delta, Ordering::AcqRel);
+    EXTERNAL_DIRTY_HINT.store(true, Ordering::Release);
+    let max_pages = PAGE_CACHE.max_pages();
+    if max_pages > 0 {
+        let total_dirty = PAGE_CACHE
+            .nr_dirty
+            .load(Ordering::Acquire)
+            .saturating_add(prev.saturating_add(delta));
+        let (bg_thresh, _) =
+            dirty_thresholds_pages(max_pages, dirty_background_ratio(), dirty_ratio());
+        if total_dirty >= bg_thresh {
+            WRITEBACK_BG_WAKE_HINT.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Remove `delta` external filesystem dirty pages that have been flushed,
+/// discarded, or transitioned to resident dirty tracking in `PAGE_CACHE`.
+#[inline]
+pub fn sub_external_dirty_pages(delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = EXTERNAL_DIRTY_PAGES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(delta))
+    });
+}
+
+/// Current number of distinct outstanding dirty pages tracked across both
+/// `PAGE_CACHE` and external filesystem dirty buffers (e.g. ext2).
 #[inline]
 pub fn dirty_page_count() -> u64 {
-    PAGE_CACHE.nr_dirty.load(Ordering::Acquire)
+    PAGE_CACHE
+        .nr_dirty
+        .load(Ordering::Acquire)
+        .saturating_add(EXTERNAL_DIRTY_PAGES.load(Ordering::Acquire))
+}
+
+/// Record `pages` completed durable dirty-page writes at a filesystem's common
+/// flush completion point (covering both explicit `fsync`/`sync` and background
+/// writeback exactly once).
+#[inline]
+pub fn record_pages_written(pages: u64) {
+    if pages > 0 {
+        PAGES_WRITTEN_TOTAL.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// Cumulative count of completed dirty-page writes for `/proc/vmstat` `nr_written`.
+#[inline]
+pub fn pages_written_count() -> u64 {
+    PAGES_WRITTEN_TOTAL.load(Ordering::Relaxed)
 }
 
 /// Record one `balance_dirty_pages` writer throttle event.
@@ -2604,6 +2674,46 @@ pub fn update_writeback_clock(now_ms: u64) {
     }
 }
 
+/// Seed the periodic writeback baseline timestamp once if unset, so a freshly
+/// booted system waits one full `dirty_writeback_centisecs` interval before
+/// periodic expiry writeback runs.
+#[inline]
+pub fn seed_periodic_writeback_clock(now_ms: u64) {
+    if now_ms != 0 {
+        let _ = LAST_BG_PERIODIC_FLUSH_MS.compare_exchange(
+            0,
+            now_ms,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Mark a periodic writeback window as completed at `now_ms`.
+#[inline]
+pub fn mark_periodic_writeback_done(now_ms: u64) {
+    if now_ms != 0 {
+        LAST_BG_PERIODIC_FLUSH_MS.store(now_ms, Ordering::Release);
+    }
+}
+
+#[inline]
+fn periodic_writeback_due(now_ms: u64, writeback_ms: u64) -> bool {
+    if writeback_ms == 0 || now_ms == 0 {
+        return false;
+    }
+    let last_periodic = LAST_BG_PERIODIC_FLUSH_MS.load(Ordering::Acquire);
+    now_ms.saturating_sub(last_periodic) >= writeback_ms
+}
+
+/// Return `true` when the configured `dirty_writeback_centisecs` periodic
+/// interval has elapsed since the previous periodic writeback pass.
+#[inline]
+pub fn is_periodic_writeback_due(now_ms: u64) -> bool {
+    let writeback_ms = dirty_writeback_centisecs().saturating_mul(10);
+    periodic_writeback_due(now_ms, writeback_ms)
+}
+
 /// Consume and return whether any dirty-threshold transition or sysctl update
 /// asked `bdi-flush` to wake up.
 #[inline]
@@ -2619,7 +2729,7 @@ pub fn needs_dirty_throttle() -> bool {
     if DIRTY_WRITEBACK_HOOK.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let nr_dirty = PAGE_CACHE.nr_dirty.load(Ordering::Relaxed);
+    let nr_dirty = dirty_page_count();
     if nr_dirty == 0 {
         return false;
     }
@@ -2643,27 +2753,21 @@ pub fn needs_background_writeback(now_ms: u64) -> bool {
         return true;
     }
     let max_pages = PAGE_CACHE.max_pages();
-    let nr_dirty = PAGE_CACHE.nr_dirty.load(Ordering::Acquire);
+    let nr_dirty = dirty_page_count();
     let (bg_thresh, _) = dirty_thresholds_pages(max_pages, dirty_background_ratio(), dirty_ratio());
     if max_pages > 0 && nr_dirty > 0 && nr_dirty >= bg_thresh {
         return true;
     }
     let writeback_ms = dirty_writeback_centisecs().saturating_mul(10);
-    if writeback_ms == 0 {
+    if !periodic_writeback_due(now_ms, writeback_ms) {
         return false;
     }
     let expire_ms = dirty_expire_centisecs().saturating_mul(10);
-    if nr_dirty > 0 && PAGE_CACHE.oldest_dirty_age_ms(now_ms) >= expire_ms {
+    let cache_dirty = PAGE_CACHE.nr_dirty.load(Ordering::Acquire);
+    if cache_dirty > 0 && PAGE_CACHE.oldest_dirty_age_ms(now_ms) >= expire_ms {
         return true;
     }
-    let external_dirty = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire);
-    if external_dirty {
-        let last_periodic = LAST_BG_PERIODIC_FLUSH_MS.load(Ordering::Relaxed);
-        if last_periodic == 0 || now_ms.saturating_sub(last_periodic) >= writeback_ms {
-            return true;
-        }
-    }
-    false
+    EXTERNAL_DIRTY_HINT.load(Ordering::Acquire) || EXTERNAL_DIRTY_PAGES.load(Ordering::Acquire) > 0
 }
 
 /// Execute one bounded writeback batch in safe top-level process context
@@ -2672,16 +2776,14 @@ pub fn needs_background_writeback(now_ms: u64) -> bool {
 pub fn run_writeback_batch(max_pages: usize, nonblocking: bool, now_ms: u64) -> Option<usize> {
     update_writeback_clock(now_ms);
     let urgent_taken = WRITEBACK_URGENT.swap(false, Ordering::AcqRel);
-    let external_dirty = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire);
+    let external_dirty = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire)
+        || EXTERNAL_DIRTY_PAGES.load(Ordering::Acquire) > 0;
     let Some(flushed) = invoke_writeback_hook(max_pages, nonblocking, external_dirty) else {
         if urgent_taken {
             WRITEBACK_URGENT.store(true, Ordering::Release);
         }
         return None;
     };
-    if now_ms != 0 && (external_dirty || flushed > 0) {
-        LAST_BG_PERIODIC_FLUSH_MS.store(now_ms, Ordering::Release);
-    }
     Some(flushed)
 }
 
@@ -2696,6 +2798,7 @@ pub fn register_writeback_hook(hook: DirtyWritebackHook) {
 #[inline]
 pub fn request_background_writeback() {
     WRITEBACK_URGENT.store(true, Ordering::Release);
+    WRITEBACK_BG_WAKE_HINT.store(true, Ordering::Release);
 }
 
 /// Hint that a mounted filesystem buffered dirty pages outside `PAGE_CACHE.nr_dirty`
@@ -2816,18 +2919,18 @@ fn maybe_run_background_writeback_inner(now_ms: u64, evict_after_flush: bool) ->
 
     let urgent_taken = WRITEBACK_URGENT.swap(false, Ordering::AcqRel);
     let max_pages = PAGE_CACHE.max_pages();
-    let nr_dirty = PAGE_CACHE.nr_dirty.load(Ordering::Relaxed);
+    let nr_dirty = dirty_page_count();
     let (bg_thresh, _) = dirty_thresholds_pages(max_pages, dirty_background_ratio(), dirty_ratio());
     let dirty_ratio_high = max_pages > 0 && nr_dirty > 0 && nr_dirty >= bg_thresh;
     let writeback_ms = dirty_writeback_centisecs().saturating_mul(10);
+    let periodic_window = periodic_writeback_due(now_ms, writeback_ms);
     let expire_ms = dirty_expire_centisecs().saturating_mul(10);
+    let cache_dirty = PAGE_CACHE.nr_dirty.load(Ordering::Relaxed);
     let dirty_age_expired =
-        writeback_ms > 0 && nr_dirty > 0 && PAGE_CACHE.oldest_dirty_age_ms(now_ms) >= expire_ms;
-    let external_dirty = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire);
-    let last_periodic = LAST_BG_PERIODIC_FLUSH_MS.load(Ordering::Relaxed);
-    let periodic_due = writeback_ms > 0
-        && external_dirty
-        && (last_periodic == 0 || now_ms.saturating_sub(last_periodic) >= writeback_ms);
+        periodic_window && cache_dirty > 0 && PAGE_CACHE.oldest_dirty_age_ms(now_ms) >= expire_ms;
+    let external_dirty = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire)
+        || EXTERNAL_DIRTY_PAGES.load(Ordering::Acquire) > 0;
+    let periodic_due = periodic_window && external_dirty;
 
     if !urgent_taken && !dirty_ratio_high && !dirty_age_expired && !periodic_due {
         return 0;
@@ -2839,7 +2942,7 @@ fn maybe_run_background_writeback_inner(now_ms: u64, evict_after_flush: bool) ->
         }
         return 0;
     };
-    if periodic_due {
+    if dirty_age_expired || periodic_due {
         LAST_BG_PERIODIC_FLUSH_MS.store(now_ms, Ordering::Release);
     }
     if evict_after_flush && flushed > 0 && urgent_taken {
@@ -2876,8 +2979,7 @@ pub fn reclaim_pages_budgeted(
     }
     let out = PAGE_CACHE.shrink_nonblocking_budgeted(nr_to_reclaim, max_scan, allow_active_demote);
     if out.reclaimed < nr_to_reclaim
-        && (PAGE_CACHE.nr_dirty.load(Ordering::Relaxed) > 0
-            || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
+        && (dirty_page_count() > 0 || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
     {
         request_background_writeback();
     }
@@ -2895,8 +2997,7 @@ pub fn reclaim_pages_with_status(nr_to_reclaim: usize) -> (usize, bool) {
     }
     let (reclaimed, contended) = PAGE_CACHE.shrink_nonblocking(nr_to_reclaim);
     if reclaimed < nr_to_reclaim
-        && (PAGE_CACHE.nr_dirty.load(Ordering::Relaxed) > 0
-            || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
+        && (dirty_page_count() > 0 || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
     {
         request_background_writeback();
     }
@@ -3417,8 +3518,11 @@ mod tests {
         assert_eq!(cache.stats().nr_pages, 0);
     }
 
+    static WRITEBACK_POLICY_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn dirty_age_and_writeback_hook_are_non_reentrant() {
+        let _guard = WRITEBACK_POLICY_TEST_LOCK.lock();
         let cache = GlobalPageCache::new(8);
         let p = find_or_create_page_in(&cache, 105, 0, 1, |_, _| true, noop_uncharge, || Some(201))
             .expect("insert page");
@@ -3778,6 +3882,8 @@ mod tests {
 
     #[test]
     fn dirty_ratio_tunables_thresholds_and_throttle_bounds() {
+        let _guard = WRITEBACK_POLICY_TEST_LOCK.lock();
+
         // Pure threshold calculation: defaults (10% bg, 20% throttle) on 1000-page cache.
         assert_eq!(dirty_thresholds_pages(1000, 10, 20), (100, 200));
         // bg_ratio == 0 triggers background writeback on the very first dirty page.
@@ -3805,7 +3911,60 @@ mod tests {
         assert!(set_dirty_expire_centisecs(1500).is_ok());
         assert_eq!(dirty_expire_centisecs(), 1500);
 
-        // Restore Linux defaults.
+        // External filesystem dirty pages (e.g. cold ext2 writes that miss PAGE_CACHE)
+        // must count toward `dirty_page_count()`, `needs_dirty_throttle()`, and
+        // `needs_background_writeback()` even when periodic writeback is disabled.
+        fn noop_hook(_target: usize, _nonblocking: bool) -> usize {
+            0
+        }
+        let prev_hook = DIRTY_WRITEBACK_HOOK.load(Ordering::Acquire);
+        let prev_ext_hint = EXTERNAL_DIRTY_HINT.load(Ordering::Acquire);
+        let prev_urgent = WRITEBACK_URGENT.load(Ordering::Acquire);
+        let prev_last_periodic = LAST_BG_PERIODIC_FLUSH_MS.load(Ordering::Acquire);
+        let prev_clock = CURRENT_WRITEBACK_CLOCK_MS.load(Ordering::Acquire);
+        register_writeback_hook(noop_hook);
+        WRITEBACK_URGENT.store(false, Ordering::Release);
+        EXTERNAL_DIRTY_HINT.store(false, Ordering::Release);
+        assert!(set_dirty_writeback_centisecs(0).is_ok());
+        let max_pages = PAGE_CACHE.max_pages();
+        let (bg_thresh, dirty_limit) = dirty_thresholds_pages(max_pages, 15, 30);
+        let base_dirty = dirty_page_count();
+        add_external_dirty_pages(dirty_limit);
+        assert_eq!(dirty_page_count(), base_dirty + dirty_limit);
+        assert!(needs_dirty_throttle());
+        assert!(needs_background_writeback(1_000));
+        sub_external_dirty_pages(dirty_limit);
+        assert_eq!(dirty_page_count(), base_dirty);
+
+        // Age-triggered expiry must honor `dirty_writeback_centisecs`: with
+        // `dirty_expire_centisecs = 0` and `dirty_writeback_centisecs = 360_000` (1 h),
+        // a single dirty page below `bg_thresh` must NOT trigger before 1 h elapses,
+        // while urgent reclaim still triggers immediately.
+        assert!(bg_thresh > 1);
+        update_writeback_clock(10_000);
+        LAST_BG_PERIODIC_FLUSH_MS.store(10_000, Ordering::Release);
+        assert!(set_dirty_writeback_centisecs(360_000).is_ok());
+        assert!(set_dirty_expire_centisecs(0).is_ok());
+        EXTERNAL_DIRTY_HINT.store(false, Ordering::Release);
+        add_external_dirty_pages(1);
+        assert!(!needs_background_writeback(10_500));
+        assert!(needs_background_writeback(10_000 + 3_600_000));
+        request_background_writeback();
+        assert!(needs_background_writeback(10_500));
+        WRITEBACK_URGENT.store(false, Ordering::Release);
+        sub_external_dirty_pages(1);
+
+        // Unified `nr_written` counter records explicit and background flushes.
+        let written_before = pages_written_count();
+        record_pages_written(7);
+        assert_eq!(pages_written_count(), written_before + 7);
+
+        // Restore prior global state and Linux defaults.
+        DIRTY_WRITEBACK_HOOK.store(prev_hook, Ordering::Release);
+        EXTERNAL_DIRTY_HINT.store(prev_ext_hint, Ordering::Release);
+        WRITEBACK_URGENT.store(prev_urgent, Ordering::Release);
+        LAST_BG_PERIODIC_FLUSH_MS.store(prev_last_periodic, Ordering::Release);
+        CURRENT_WRITEBACK_CLOCK_MS.store(prev_clock, Ordering::Release);
         assert!(set_dirty_background_ratio(DEFAULT_DIRTY_BACKGROUND_RATIO).is_ok());
         assert!(set_dirty_ratio(DEFAULT_DIRTY_RATIO).is_ok());
         assert!(set_dirty_writeback_centisecs(DEFAULT_DIRTY_WRITEBACK_CENTISECS).is_ok());
