@@ -1923,7 +1923,8 @@ extern "C" fn nmi_handler(_stack_frame: &mut InterruptStackFrameValue) {
     // task-context admission rejects every NMI before a CPU pin or mutex probe.
     cpu_local::nmi_enter();
     clac_if_smap();
-    if KEXEC_HALT_ON_NMI.load(Ordering::Acquire) {
+    let cpu = cpu_local::current_cpu_id();
+    if cpu < 64 && (KEXEC_HALT_NMI_MASK.load(Ordering::Acquire) & (1u64 << cpu)) != 0 {
         x86_interrupts::disable();
         mark_current_cpu_halted();
         loop {
@@ -4584,10 +4585,10 @@ extern "C" fn tlb_shootdown_ipi_handler(_stack_frame: &mut InterruptStackFrameVa
 /// via `panic_ipi_handler` or kexec NMI stop escalation.
 pub(crate) static HALTED_CPU_MASK: AtomicU64 = AtomicU64::new(0);
 
-/// When `true`, `nmi_handler` permanently halts the receiving CPU and sets its
-/// bit in `HALTED_CPU_MASK` (used as kexec's unmaskable fallback when a peer is
-/// stuck in an `IF = 0` section during fixed-vector `IpiType::Panic` stop).
-pub(crate) static KEXEC_HALT_ON_NMI: AtomicBool = AtomicBool::new(false);
+/// Bitmask of peer CPUs (0..64) targeted for unmaskable NMI halt escalation
+/// during kexec. Scoped strictly to unhalted peers (never the coordinating CPU)
+/// so a hardware NMI on the coordinator cannot self-halt the handoff.
+pub(crate) static KEXEC_HALT_NMI_MASK: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn mark_current_cpu_halted() {

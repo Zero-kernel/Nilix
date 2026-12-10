@@ -251,20 +251,31 @@ fn bump_slot_generation(counter: &AtomicU64) {
 
 /// Unload the normal (`on_crash == false`) or crashkernel (`on_crash == true`) image slot.
 pub fn unload_image(on_crash: bool) {
-    let old = if on_crash {
+    if on_crash {
         #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
-        machine::clear_crash_plan();
-        let mut slot = CRASH_IMAGE.lock();
-        bump_slot_generation(&CRASH_GENERATION);
-        CRASH_LOADED.store(false, Ordering::Release);
-        slot.take()
+        {
+            machine::unload_crash_image_and_plan();
+            return;
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+        {
+            let old = {
+                let mut slot = CRASH_IMAGE.lock();
+                bump_slot_generation(&CRASH_GENERATION);
+                CRASH_LOADED.store(false, Ordering::Release);
+                slot.take()
+            };
+            drop(old);
+        }
     } else {
-        let mut slot = NORMAL_IMAGE.lock();
-        bump_slot_generation(&NORMAL_GENERATION);
-        NORMAL_LOADED.store(false, Ordering::Release);
-        slot.take()
-    };
-    drop(old);
+        let old = {
+            let mut slot = NORMAL_IMAGE.lock();
+            bump_slot_generation(&NORMAL_GENERATION);
+            NORMAL_LOADED.store(false, Ordering::Release);
+            slot.take()
+        };
+        drop(old);
+    }
 }
 
 /// Install a validated staged kexec image atomically into its target slot.
@@ -335,16 +346,14 @@ fn align_up_4k(val: usize) -> Result<usize, SyscallError> {
 /// Parse an ELF64 x86-64 kernel image into page-aligned physical `StagedSegment`s
 /// for `kexec_file_load(2)`.
 ///
-/// - When ELF64 program headers (`e_phnum > 0`) are present, extracts each
-///   `PT_LOAD` (`p_type == 1`, `p_memsz > 0`) segment at its page-aligned
-///   `p_paddr` (falling back to `p_vaddr` if `p_paddr == 0`), preserving
-///   sub-page leading offsets and trailing BSS (`p_memsz > p_filesz`), and
-///   translates `e_entry` (regardless of lower-half or high-half address) to
-///   its physical address via the containing `PT_LOAD` segment. An `e_entry`
-///   that does not resolve within any `PT_LOAD` segment is rejected with
-///   `ENOEXEC`.
-/// - When `e_phnum == 0` (minimal header-only fixtures), falls back to staging
-///   the raw image bytes at `e_entry & !0xfff` for backward compatibility.
+/// Requires at least one loadable `PT_LOAD` (`p_type == 1`, `p_memsz > 0`)
+/// program header: header-only ELFs with `e_phnum == 0` are rejected with
+/// `ENOEXEC` so the file-load path never stages or jumps into raw ELF header
+/// bytes. Extracts each `PT_LOAD` segment at its page-aligned `p_paddr`
+/// (falling back to `p_vaddr` if `p_paddr == 0`), preserving sub-page leading
+/// offsets and trailing BSS (`p_memsz > p_filesz`), and translates `e_entry`
+/// (regardless of lower-half or high-half address) to its physical address via
+/// the containing `PT_LOAD` segment.
 pub fn parse_elf64_load_segments(
     bytes: &[u8],
 ) -> Result<(usize, Vec<StagedSegment>), SyscallError> {
@@ -353,26 +362,9 @@ pub fn parse_elf64_load_segments(
     let e_phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
     let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
 
-    if e_phnum == 0 {
-        let memsz = align_up_4k(bytes.len())?.max(KEXEC_PAGE_SIZE);
-        let mut data = Vec::new();
-        data.try_reserve_exact(bytes.len())
-            .map_err(|_| SyscallError::ENOMEM)?;
-        data.extend_from_slice(bytes);
-        let mut staged = Vec::new();
-        staged
-            .try_reserve_exact(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        staged.push(StagedSegment {
-            mem: raw_entry & !0xfff,
-            memsz,
-            data,
-        });
-        return Ok((raw_entry, staged));
-    }
-
-    // Standard ELF64 Elf64_Phdr is 56 bytes.
-    if e_phentsize < 56 {
+    // Reject header-only ELF images (no program headers) so kexec_file_load
+    // can never stage and jump into raw ELF header bytes.
+    if e_phnum == 0 || e_phentsize < 56 {
         return Err(SyscallError::ENOEXEC);
     }
     let ph_table_bytes = e_phnum
@@ -757,10 +749,23 @@ mod machine {
         }
     }
 
-    /// Release any pre-prepared crashkernel plan frames.
-    pub(super) fn clear_crash_plan() {
-        let old = CRASH_PLAN.lock().take();
-        drop(old);
+    /// Atomically remove both `CRASH_IMAGE` and `CRASH_PLAN` under the same
+    /// lock order used by `install_crash_image_with_plan`, dropping both
+    /// outside the locks so a concurrent install can never leave an orphaned
+    /// plan pinned after an unload.
+    pub(super) fn unload_crash_image_and_plan() {
+        let old_image;
+        let old_plan;
+        {
+            let mut img_guard = CRASH_IMAGE.lock();
+            let mut plan_guard = CRASH_PLAN.lock();
+            bump_slot_generation(&CRASH_GENERATION);
+            CRASH_LOADED.store(false, Ordering::Release);
+            old_image = img_guard.take();
+            old_plan = plan_guard.take();
+        }
+        drop(old_plan);
+        drop(old_image);
     }
 
     /// Eagerly prepare the physical relocation plan for a crashkernel image and
@@ -1602,6 +1607,20 @@ mod tests {
         low_elf[24..32].copy_from_slice(&0x90_0000u64.to_le_bytes());
         assert_eq!(
             parse_elf64_load_segments(&low_elf),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 4. Header-only ELF (e_phnum == 0) must be rejected with ENOEXEC.
+        let mut hdr_only = [0u8; 64];
+        hdr_only[0..4].copy_from_slice(b"\x7fELF");
+        hdr_only[4] = 2;
+        hdr_only[5] = 1;
+        hdr_only[6] = 1;
+        hdr_only[16..18].copy_from_slice(&2u16.to_le_bytes());
+        hdr_only[18..20].copy_from_slice(&62u16.to_le_bytes());
+        hdr_only[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&hdr_only),
             Err(SyscallError::ENOEXEC)
         );
     }

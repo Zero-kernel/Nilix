@@ -187,13 +187,14 @@ pub fn all_peers_halted(peer_mask: u64, halted_mask: u64) -> bool {
 /// Stop every online peer CPU and wait for explicit halt acknowledgement in
 /// `interrupts::HALTED_CPU_MASK`:
 /// 1. Broadcast fixed-vector `IpiType::Panic` and poll for peer acknowledgements.
-/// 2. If any peer remains running (e.g. stuck in an `IF = 0` section), escalate
-///    with an unmaskable NMI (`KEXEC_HALT_ON_NMI = true`) to each remaining peer.
+/// 2. If any peer remains running (e.g. stuck in an `IF = 0` section), publish
+///    only the remaining peer bitmask in `KEXEC_HALT_NMI_MASK` (never self) and
+///    send unmaskable NMIs to those peers.
 /// 3. Return `Ok(())` only once every online peer has confirmed entering its
-///    permanent halt loop; otherwise return `Err(any_peer_halted)` so the caller
-///    refuses relocation and never overwrites a live CPU's code or stack.
+///    permanent halt loop; otherwise return `Err(())` so the caller refuses
+///    relocation and never overwrites a live CPU's code or stack.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn stop_other_cpus_and_wait() -> Result<(), bool> {
+fn stop_other_cpus_and_wait() -> Result<(), ()> {
     use core::sync::atomic::Ordering;
 
     let self_cpu = cpu_local::current_cpu_id();
@@ -212,7 +213,7 @@ fn stop_other_cpus_and_wait() -> Result<(), bool> {
     // If LAPIC is unavailable while peers are online, fail closed rather than
     // relocating over unquiesced CPUs.
     if !crate::apic::lapic_initialized() {
-        return Err(false);
+        return Err(());
     }
 
     const PHASE_WAIT_ITERS: u32 = 2_000_000;
@@ -227,10 +228,11 @@ fn stop_other_cpus_and_wait() -> Result<(), bool> {
         core::hint::spin_loop();
     }
 
-    // Phase 2: Escalate via unmaskable NMI for any peer still inside `cli`.
-    crate::interrupts::KEXEC_HALT_ON_NMI.store(true, Ordering::Release);
+    // Phase 2: Escalate via unmaskable NMI strictly for remaining unhalted peers
+    // (never sets `self_cpu` in `KEXEC_HALT_NMI_MASK`).
     let halted_before_nmi = crate::interrupts::HALTED_CPU_MASK.load(Ordering::Acquire);
     let remaining = peer_mask & !halted_before_nmi;
+    crate::interrupts::KEXEC_HALT_NMI_MASK.store(remaining, Ordering::Release);
     for cpu in 0..max {
         if (remaining & (1u64 << cpu)) != 0 {
             if let Some(dest_lapic) = cpu_local::lapic_id_for_cpu(cpu) {
@@ -248,17 +250,20 @@ fn stop_other_cpus_and_wait() -> Result<(), bool> {
         core::hint::spin_loop();
     }
 
-    crate::interrupts::KEXEC_HALT_ON_NMI.store(false, Ordering::Release);
-    let final_halted = crate::interrupts::HALTED_CPU_MASK.load(Ordering::Acquire);
-    Err((final_halted & peer_mask) != 0)
+    crate::interrupts::KEXEC_HALT_NMI_MASK.store(0, Ordering::Release);
+    Err(())
 }
 
 /// Stop peer CPUs with explicit halt acknowledgement, disarm local timers and
-/// interrupt controllers, flush serial output, switch to the kexec identity
-/// PML4, and jump to the relocation trampoline on the control page.
+/// interrupt controllers, switch to the kexec identity PML4, and jump to the
+/// relocation trampoline on the control page.
 ///
-/// Only returns (with an error) if peer-CPU quiesce times out before relocation;
-/// never overwrites memory while any peer CPU remains unacknowledged.
+/// Sending permanent Panic/NMI stops (after `pre_handoff` VFS shutdown) is a
+/// point of no return: on timeout during normal kexec, this function fail-stops
+/// cleanly in `cli; hlt` rather than returning to a partially stopped SMP
+/// kernel or relocating over live peers. During `on_crash` (panic context), a
+/// timeout returns `EBUSY` with interrupts disabled so `#[panic_handler]` enters
+/// its own halt loop without relocating.
 pub unsafe fn execute_machine_kexec(
     pml4_phys: u64,
     control_page_phys: u64,
@@ -268,32 +273,33 @@ pub unsafe fn execute_machine_kexec(
 ) -> kernel_core::syscall::SyscallError {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        // 1. Disable interrupts on the executing CPU before quiescing peers.
+        // 1. On normal kexec, drain buffered serial output BEFORE disabling
+        //    interrupts and halting peers so we never block on SERIAL_UART_OWNER
+        //    owned by an NMI-halted peer.
+        if !on_crash {
+            drivers::vga_buffer::flush_serial_for_shutdown();
+        }
+
+        // 2. Disable interrupts on the executing CPU before quiescing peers.
         x86_64::instructions::interrupts::disable();
 
-        // 2. Stop all online peer CPUs and wait for explicit halt acks (with
-        //    NMI escalation for IF=0 peers). A timeout strictly prevents
-        //    relocation so no live CPU's code or stack is overwritten.
-        if let Err(any_peer_halted) = stop_other_cpus_and_wait() {
-            klog_always!(
-                "kexec: ABORT — online peer CPUs failed to acknowledge halt; refusing relocation"
-            );
-            drivers::vga_buffer::flush_serial_for_shutdown();
-            if on_crash || !any_peer_halted {
-                if !on_crash {
-                    x86_64::instructions::interrupts::enable();
-                }
+        // 3. Stop all online peer CPUs and wait for explicit halt acks (with
+        //    peer-scoped NMI escalation for IF=0 peers). Never acquire any
+        //    blocking console/UART lock after this point.
+        if stop_other_cpus_and_wait().is_err() {
+            if on_crash {
+                // Panic path already has IF=0; return without relocating so
+                // #[panic_handler] enters its halt loop cleanly.
                 return kernel_core::syscall::SyscallError::EBUSY;
             }
-            // Some peers already entered permanent halt during normal kexec;
-            // fail-stop safely rather than returning to a half-halted SMP kernel
-            // or relocating over still-running peers.
+            // Normal kexec has already executed VFS shutdown and sent permanent
+            // stop IPIs: fail-stop safely without relocating or resuming SMP.
             loop {
                 x86_64::instructions::hlt();
             }
         }
 
-        // 3. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
+        // 4. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
         if crate::apic::lapic_initialized() {
             crate::apic::stop_lapic_timer();
         }
@@ -304,9 +310,6 @@ pub unsafe fn execute_machine_kexec(
             out("al") _,
             options(nomem, nostack, preserves_flags)
         );
-
-        // 4. Drain buffered serial output before transferring control.
-        drivers::vga_buffer::flush_serial_for_shutdown();
 
         // 5. Invoke the transition stub (mapped in both the active kernel CR3
         //    and `pml4_phys`) to switch CR3 and jump to `control_page_phys`.
