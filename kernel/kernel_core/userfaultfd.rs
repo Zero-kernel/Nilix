@@ -1050,6 +1050,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 return Err(SyscallError::EINVAL);
             }
             let proc_arc = target_process_for_uffd(st)?;
+            let expected_mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
             // Hold a THP promotion inhibitor across huge-page splitting AND
             // registration publication so a split `ENOMEM` never mutates or
             // corrupts existing `mm.uffd_ranges` registrations.
@@ -1064,7 +1065,15 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                     }
                 }
             }
-            let validate_register_mm = |mm: &crate::process::MmState| -> Result<(), SyscallError> {
+            let validate_register_mm = |proc: &crate::process::Process,
+                                        mm: &crate::process::MmState|
+             -> Result<(), SyscallError> {
+                if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !Arc::ptr_eq(&proc.mm, &expected_mm)
+                    || mm.mm_exec_gen != st.owner_mm_gen
+                {
+                    return Err(SyscallError::ESRCH);
+                }
                 if mm.fork_in_progress {
                     return Err(SyscallError::EAGAIN);
                 }
@@ -1107,7 +1116,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             let pre_split = {
                 let proc = proc_arc.lock();
                 let mut mm = proc.mm.lock();
-                validate_register_mm(&mm)?;
+                validate_register_mm(&proc, &mm)?;
                 if mm.may_have_huge_pages(start, end) {
                     mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
                     let in_flight = mm.swap_out_in_progress;
@@ -1125,9 +1134,16 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                         }
                     }
                     crate::scheduler_hook::force_reschedule();
-                    in_flight = mm_arc.lock().swap_out_in_progress;
+                    let mm_snap = mm_arc.lock();
+                    if mm_snap.mm_exec_gen != st.owner_mm_gen {
+                        return Err(SyscallError::ESRCH);
+                    }
+                    in_flight = mm_snap.swap_out_in_progress;
                 }
                 loop {
+                    if mm_arc.lock().mm_exec_gen != st.owner_mm_gen {
+                        return Err(SyscallError::ESRCH);
+                    }
                     match crate::syscall::split_huge_pages_in_range(
                         &proc_arc,
                         &mm_arc,
@@ -1150,7 +1166,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             {
                 let proc = proc_arc.lock();
                 let mut mm = proc.mm.lock();
-                validate_register_mm(&mm)?;
+                validate_register_mm(&proc, &mm)?;
                 // Deduplicate any overlapping range already registered on this same uffd.
                 let _ = mm.remove_uffd_range_collect(start, end, Some(st.id));
                 if mm.uffd_ranges.len() >= MAX_UFFD_RANGES {

@@ -2213,9 +2213,8 @@ fn fork_prepare_child_state(
             file_regions: child_file_regions,
             sealed_ranges: child_sealed_ranges,
             huge_ranges: child_huge_ranges,
-            thp_2m_spans: parent_mm.thp_2m_spans,
-            thp_2m_span_len: parent_mm.thp_2m_span_len,
-            thp_2m_spans_overflow: parent_mm.thp_2m_spans_overflow,
+            thp_huge_pages_count: parent_mm.thp_huge_pages_count,
+            khugepaged_sweep_gen: 0,
             madv_flags: child_madv_flags,
             mbind_policies: child_mbind_policies,
             // Linux io_setup(2): AIO contexts are NOT inherited across fork().

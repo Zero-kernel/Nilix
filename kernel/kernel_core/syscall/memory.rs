@@ -5131,7 +5131,8 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
             if mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
-            if mm.may_have_huge_pages(addr, end)
+            if mm.range_has_huge_policy(addr, end)
+                || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
                 || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
             {
                 return None;
@@ -6563,7 +6564,9 @@ fn sys_munmap_impl(
             return Err(SyscallError::EINVAL);
         }
 
-        let has_huge_policy = mm.may_have_huge_pages(addr, addr.saturating_add(recorded_length));
+        let has_huge_policy = mm.range_has_huge_policy(addr, addr.saturating_add(recorded_length))
+            || (mm.thp_huge_pages_count > 0
+                && (recorded_length != 0x1000 || current_as_va_has_huge_2m(addr)));
 
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
@@ -7456,7 +7459,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
                     return Some(Err(SyscallError::EPERM));
                 }
-                if mm.may_have_huge_pages(addr, end)
+                if mm.range_has_huge_policy(addr, end)
+                    || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
                     || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
                 {
                     return None;
@@ -10648,6 +10652,24 @@ fn split_partial_boundary_huge_pages_current(start: usize, len: usize) -> Result
     Ok(())
 }
 
+/// Return `true` if `addr` in the current address space is mapped by a 2 MiB
+/// huge PDE (used by single-page 4 KiB fast paths so unrelated 4 KiB VMAs keep
+/// their fast path even when THPs are active elsewhere in the same `MmState`).
+#[inline]
+fn current_as_va_has_huge_2m(addr: usize) -> bool {
+    use mm::page_table::{with_current_manager, UserLeafEntry};
+    use x86_64::VirtAddr;
+
+    unsafe {
+        with_current_manager(VirtAddr::new(0), |manager| {
+            matches!(
+                manager.inspect_user_leaf(VirtAddr::new(addr as u64)),
+                Some(UserLeafEntry::Huge2M { .. })
+            )
+        })
+    }
+}
+
 /// Split one 2 MiB huge page at `va_2m` (2 MiB aligned) in `process`'s address
 /// space (`mm_arc`), supporting both current-process and remote-process callers
 /// (`ptrace`, `process_vm_writev`, cross-process `userfaultfd`). Allocates the
@@ -10732,10 +10754,7 @@ fn split_single_2m_huge_page_for_process(
                 };
                 match r {
                     Some(Ok(Some(pt_frame))) => {
-                        mm.clear_thp_2m_spans_in_range(
-                            va_2m,
-                            va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE),
-                        );
+                        mm.note_thp_2m_split();
                         // Charge and record the replacement PT BEFORE releasing
                         // `proc`/`mm` locks so a concurrent `munmap` cannot
                         // prune and free the PT before it enters the ledger.
@@ -11680,7 +11699,9 @@ pub(super) fn sys_madvise_on_cpu(
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
-            if mm.may_have_huge_pages(addr, end) {
+            if mm.range_has_huge_policy(addr, end)
+                || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
+            {
                 return None;
             }
             let entry = *mm.mmap_regions.get(&addr)?;

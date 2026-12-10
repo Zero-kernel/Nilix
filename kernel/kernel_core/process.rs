@@ -2790,16 +2790,14 @@ pub struct MmState {
     /// (`HUGE_POLICY_HUGETLB`, `HUGE_POLICY_THP`, or `HUGE_POLICY_NOHUGE`).
     /// Inherited across `fork()`, trimmed on `munmap`/`mremap`, cleared on `execve()`.
     pub huge_ranges: mm::AdmittedMap<usize, (usize, u8)>,
-    /// Inline fixed-capacity set of 2 MiB-aligned virtual addresses where
-    /// automatic or `khugepaged` transparent huge pages have been installed
-    /// (zero heap allocation in `#PF`), keeping huge-page checks local to
-    /// affected 2 MiB spans.
-    pub thp_2m_spans: [usize; 16],
-    /// Number of valid entries in `thp_2m_spans`.
-    pub thp_2m_span_len: u8,
-    /// Fail-closed sticky fallback if more than 16 distinct 2 MiB THP spans
-    /// are simultaneously tracked in this `MmState`.
-    pub thp_2m_spans_overflow: bool,
+    /// Count of 2 MiB transparent huge pages installed in this address space
+    /// (including automatic `always`-mode THPs without a `huge_ranges` entry);
+    /// reset on `exec` and decremented on 2 MiB split.
+    pub thp_huge_pages_count: u32,
+    /// Last `khugepaged` sweep generation that visited this `MmState`, used to
+    /// deduplicate shared `CLONE_VM` / `vfork` processes across unlimited
+    /// concurrent address spaces without growing `MmState` or `ScanCursor`.
+    pub khugepaged_sweep_gen: u32,
 
     /// Per-range `madvise(2)` VMA behavior bitmask intervals `start -> (end, mask)`
     /// (`VMA_MADV_DONTFORK`, `VMA_MADV_WIPEONFORK`, `VMA_MADV_DONTDUMP`).
@@ -3588,65 +3586,25 @@ impl MmState {
         false
     }
 
-    /// Record a resident 2 MiB THP span at `va_2m` (2 MiB aligned) without any
-    /// heap allocation (safe in `#PF` with `IF=0`); sets `thp_2m_spans_overflow`
-    /// fail-closed if all 16 inline slots are occupied.
+    /// Record a resident 2 MiB THP installation without any heap allocation
+    /// (safe in `#PF` with `IF=0`).
     #[inline]
-    pub fn record_thp_2m_span(&mut self, va_2m: usize) {
-        let aligned = va_2m & !(mm::HUGE_PAGE_2M_SIZE - 1);
-        let len = self.thp_2m_span_len as usize;
-        if self.thp_2m_spans[..len].contains(&aligned) {
-            return;
-        }
-        if len < self.thp_2m_spans.len() {
-            self.thp_2m_spans[len] = aligned;
-            self.thp_2m_span_len = (len + 1) as u8;
-        } else {
-            self.thp_2m_spans_overflow = true;
-        }
+    pub fn record_thp_2m_span(&mut self, _va_2m: usize) {
+        self.thp_huge_pages_count = self.thp_huge_pages_count.saturating_add(1);
     }
 
-    /// Clear tracked 2 MiB THP span metadata for any span overlapping `[start, end)`.
-    pub fn clear_thp_2m_spans_in_range(&mut self, start: usize, end: usize) {
-        let mut len = self.thp_2m_span_len as usize;
-        if len == 0 || start >= end {
-            return;
-        }
-        let mask = mm::HUGE_PAGE_2M_SIZE - 1;
-        let first_2m = start & !mask;
-        let last_2m = (end - 1) & !mask;
-        let mut i = 0usize;
-        while i < len {
-            let va_2m = self.thp_2m_spans[i];
-            if va_2m >= first_2m && va_2m <= last_2m {
-                len -= 1;
-                self.thp_2m_spans[i] = self.thp_2m_spans[len];
-                self.thp_2m_spans[len] = 0;
-            } else {
-                i += 1;
-            }
-        }
-        self.thp_2m_span_len = len as u8;
+    /// Decrement tracked resident 2 MiB THP count after a 2 MiB split.
+    #[inline]
+    pub fn note_thp_2m_split(&mut self) {
+        self.thp_huge_pages_count = self.thp_huge_pages_count.saturating_sub(1);
     }
 
     /// Return `true` if `[start, end)` may contain a resident 2 MiB huge PDE
-    /// (either via explicit `huge_ranges` policy or tracked THP spans
-    /// overlapping `[start, end)`).
+    /// (either via explicit `huge_ranges` policy or prior automatic/khugepaged
+    /// THP installation in this `MmState`).
     #[inline]
     pub fn may_have_huge_pages(&self, start: usize, end: usize) -> bool {
-        if self.thp_2m_spans_overflow || self.range_has_huge_policy(start, end) {
-            return true;
-        }
-        let len = self.thp_2m_span_len as usize;
-        if len == 0 || start >= end {
-            return false;
-        }
-        let mask = mm::HUGE_PAGE_2M_SIZE - 1;
-        let first_2m = start & !mask;
-        let last_2m = (end - 1) & !mask;
-        self.thp_2m_spans[..len]
-            .iter()
-            .any(|&va_2m| va_2m >= first_2m && va_2m <= last_2m)
+        self.thp_huge_pages_count > 0 || self.range_has_huge_policy(start, end)
     }
 
     /// Return `true` if `[start, end)` overlaps any `HUGE_POLICY_NOHUGE` or
@@ -3762,7 +3720,6 @@ impl MmState {
     /// heap admission exhaustion (falls back to removing overlapping entries if
     /// splitting into two pieces cannot allocate a new map node).
     pub fn clear_huge_policy_range(&mut self, start: usize, end: usize) {
-        self.clear_thp_2m_spans_in_range(start, end);
         if self.huge_ranges.is_empty() || start >= end {
             return;
         }
@@ -4200,9 +4157,8 @@ impl MmState {
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
-            thp_2m_spans: [0; 16],
-            thp_2m_span_len: 0,
-            thp_2m_spans_overflow: false,
+            thp_huge_pages_count: 0,
+            khugepaged_sweep_gen: 0,
             madv_flags: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
