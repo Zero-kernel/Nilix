@@ -739,6 +739,10 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn get_ticks(&self) -> u64 {
         crate::get_ticks()
     }
+
+    fn monotonic_ns(&self) -> u64 {
+        crate::time::monotonic_ns()
+    }
 }
 
 /// Static instance of KernelSocketWaitHooks for registration.
@@ -4473,11 +4477,15 @@ pub(super) fn send_tcp_payload(
                 // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
-                let _ = net::transmit_tcp_batch_opts(
+                let pacing_rate_bps = socket.tcp_pacing_rate_bps();
+                let now_ns = crate::time::monotonic_ns();
+                let _ = net::transmit_tcp_batch_paced_opts(
                     local_ip,
                     remote_ip,
-                    &segments,
+                    segments,
                     net::TCP_ETHERNET_MSS,
+                    pacing_rate_bps,
+                    now_ns,
                     socket.net_ns_id.0,
                     ttl,
                 );

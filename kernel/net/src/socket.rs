@@ -350,6 +350,11 @@ pub trait SocketWaitHooks: Send + Sync {
     /// Replaces the RDTSC-based fallback which assumed a 2GHz TSC frequency.
     /// The kernel tick counter is calibrated and reliable.
     fn get_ticks(&self) -> u64;
+
+    /// Get monotonic nanoseconds since boot (defaults to `get_ticks() * 1_000_000`).
+    fn monotonic_ns(&self) -> u64 {
+        self.get_ticks().saturating_mul(1_000_000)
+    }
 }
 
 /// Static storage for the registered wait hooks.
@@ -405,6 +410,11 @@ fn socket_wait_hooks() -> Option<&'static dyn SocketWaitHooks> {
 /// Public helper for stack.rs to get kernel ticks via hooks.
 pub fn socket_wait_hooks_get_ticks() -> Option<u64> {
     socket_wait_hooks().map(|h| h.get_ticks())
+}
+
+/// Public helper for stack.rs to get monotonic nanoseconds via hooks.
+pub fn socket_wait_hooks_monotonic_ns() -> Option<u64> {
+    socket_wait_hooks().map(|h| h.monotonic_ns())
 }
 
 // ============================================================================
@@ -2707,6 +2717,15 @@ impl SocketState {
         if let Some(ref mut tcp_state) = *tcp_guard {
             tcp_state.control.set_congestion_algorithm(algo);
         }
+    }
+
+    /// Current TCP pacing rate in bytes/sec derived from the attached TCB
+    /// (`0` if the socket has no active TCP control block).
+    pub fn tcp_pacing_rate_bps(&self) -> u64 {
+        let tcp_guard = self.tcp.lock();
+        tcp_guard
+            .as_ref()
+            .map_or(0, |tcp_state| tcp_state.control.pacing_rate_bps())
     }
 
     /// IP_MULTICAST_TTL option (0..=255, default 1).

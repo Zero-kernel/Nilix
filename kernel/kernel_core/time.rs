@@ -911,6 +911,7 @@ pub fn drain_deferred_tcp_timers() {
 /// poll asserts. Uses the same process-context clock as the TCP drain.
 pub fn poll_net_rx_ingress() {
     let _ = net::rx_ingress_poll_throttled(current_timestamp_ms());
+    let _ = net::drain_paced_tx_queue(monotonic_ns(), 32);
 }
 
 // ============================================================================

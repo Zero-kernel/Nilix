@@ -2650,7 +2650,7 @@ pub fn update_congestion_control(
             TcpCongestionData::Bbr(_) => {
                 return update_bbr_on_ack(tcb, acked_bytes, ack_num, now_ms, mss);
             }
-            TcpCongestionData::Cubic(_) | TcpCongestionData::Reno => {
+            TcpCongestionData::Cubic(_) => {
                 return update_cubic_on_ack(tcb, acked_bytes, ack_num, now_ms, mss);
             }
             TcpCongestionData::Reno => {}
@@ -5369,5 +5369,17 @@ mod tests {
         tcb.congestion_data = TcpCongestionData::Bbr(bbr);
         assert_eq!(tcb.pacing_rate_bps(), 5_000_000);
         assert_eq!(tcb.pacing_delay_ns(1_000), 200_000); // 0.2 ms per 1KB at 5 MB/s
+
+        // Reno ACKs in congestion avoidance must follow additive-increase cwnd growth.
+        tcb.congestion_data = TcpCongestionData::Reno;
+        tcb.congestion_state = TcpCongestionState::CongestionAvoidance;
+        tcb.ssthresh = 10_000;
+        tcb.cwnd = 14_600;
+        let before = tcb.cwnd;
+        let _ = update_congestion_control(&mut tcb, 1460, false, 2460, 100);
+        assert!(
+            tcb.cwnd > before,
+            "Reno congestion avoidance must increase cwnd on new ACK"
+        );
     }
 }

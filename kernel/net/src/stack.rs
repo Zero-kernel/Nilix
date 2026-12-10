@@ -7591,9 +7591,32 @@ fn compute_ipv4_partial_pseudo_csum(
     sum as u16
 }
 
+fn compute_ipv6_partial_pseudo_csum(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_hdr: u8,
+    l4_len: u32,
+) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0usize;
+    while i < 16 {
+        sum += u32::from(u16::from_be_bytes([src_ip.0[i], src_ip.0[i + 1]]));
+        sum += u32::from(u16::from_be_bytes([dst_ip.0[i], dst_ip.0[i + 1]]));
+        i += 2;
+    }
+    sum += (l4_len >> 16) & 0xffff;
+    sum += l4_len & 0xffff;
+    sum += u32::from(next_hdr);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
 /// Prepare hardware TX offload metadata (`TxOffload::Tso4` or `TxOffload::Csum`) or
-/// run the software TSOv4 GSO segmenter (`segment_tcp_v4_gso`) when hardware TSO is
-/// unavailable, invoking `emit(frame_bytes, tx_offload)` for each outgoing wire frame.
+/// run the software GSO segmenter (`segment_tcp_v4_gso` / `segment_udp_v4_gso`) when
+/// hardware segmentation is unavailable, invoking `emit(frame_bytes, tx_offload)` for
+/// each outgoing wire frame.
 fn dispatch_eth0_tx_offload_with_tap<F, T>(
     caps: crate::DeviceCaps,
     frame: &mut [u8],
@@ -7607,6 +7630,66 @@ where
     T: FnMut(&[u8]),
 {
     if let Some(mss) = gso_mss {
+        if proto == Ipv4Proto::Udp {
+            // Software UDPv4 GSO (`UDP_SEGMENT`) with optional TX checksum offload.
+            let mut tx_err: Option<TxError> = None;
+            let seg_res = crate::gso_gro::segment_udp_v4_gso(frame, mss, &mut |seg_frame| {
+                if tx_err.is_some() {
+                    return;
+                }
+                on_sw_segment_tap(seg_frame);
+                if caps.tx_checksum
+                    && seg_frame.len()
+                        >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN
+                {
+                    let mut patched = [0u8; DEFAULT_MTU + ETH_HEADER_SIZE + 64];
+                    if seg_frame.len() <= patched.len() {
+                        patched[..seg_frame.len()].copy_from_slice(seg_frame);
+                        let udp_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
+                        let src_ip = Ipv4Addr([
+                            patched[ETH_HEADER_SIZE + 12],
+                            patched[ETH_HEADER_SIZE + 13],
+                            patched[ETH_HEADER_SIZE + 14],
+                            patched[ETH_HEADER_SIZE + 15],
+                        ]);
+                        let dst_ip = Ipv4Addr([
+                            patched[ETH_HEADER_SIZE + 16],
+                            patched[ETH_HEADER_SIZE + 17],
+                            patched[ETH_HEADER_SIZE + 18],
+                            patched[ETH_HEADER_SIZE + 19],
+                        ]);
+                        let l4_len = (seg_frame.len() - udp_off) as u16;
+                        let partial = compute_ipv4_partial_pseudo_csum(
+                            src_ip,
+                            dst_ip,
+                            crate::udp::UDP_PROTO,
+                            l4_len,
+                        );
+                        patched[udp_off + 6..udp_off + 8].copy_from_slice(&partial.to_be_bytes());
+                        if let Err(e) = emit(
+                            &patched[..seg_frame.len()],
+                            crate::TxOffload::Csum {
+                                csum_start: udp_off as u16,
+                                csum_offset: 6,
+                            },
+                        ) {
+                            tx_err = Some(e);
+                        }
+                        return;
+                    }
+                }
+                if let Err(e) = emit(seg_frame, crate::TxOffload::None) {
+                    tx_err = Some(e);
+                }
+            });
+            if let Err(e) = seg_res {
+                return Err(e);
+            }
+            return match tx_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
         if caps.tso4
             && caps.tx_checksum
             && frame.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
@@ -7770,7 +7853,7 @@ fn transmit_eth0_with_offload(
     let caps = dev.capabilities();
     // Single-buffer fast path: reuse `buf` in place without an extra DMA allocation
     // for non-GSO frames and for hardware-TSO4 frames.
-    if gso_mss.is_none() || (caps.tso4 && caps.tx_checksum) {
+    if gso_mss.is_none() || (proto == Ipv4Proto::Tcp && caps.tso4 && caps.tx_checksum) {
         crate::packet_sock::tap_packet_frame(
             net_ns_id,
             crate::route::IFINDEX_ETH0,
@@ -9243,6 +9326,66 @@ pub fn transmit_tcp_batch_opts(
     Ok(())
 }
 
+/// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
+/// whose EDT (`edt_ns <= now_ns`) has matured.
+pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
+    crate::qdisc::fq_drain_ready_tcp_v4(now_ns, budget, |pkt| {
+        let _ = transmit_tcp_segment_opts(
+            pkt.src_ip,
+            pkt.dst_ip,
+            pkt.segment.as_slice(),
+            pkt.net_ns_id,
+            pkt.ttl,
+        );
+    })
+}
+
+/// Transmit a batch of serialized TCP segments with BBR/CUBIC `sch_fq` EDT pacing
+/// on off-box `eth0` routes, falling back to `transmit_tcp_batch_opts` for loopback,
+/// local, virtual-interface, or unpaced (`pacing_rate_bps == 0`) traffic.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_tcp_batch_paced_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: mm::AdmittedVec<WirePacket>,
+    mss: u16,
+    pacing_rate_bps: u64,
+    now_ns: u64,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let is_local_or_virtual = pacing_rate_bps == 0
+        || dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        );
+    if is_local_or_virtual {
+        return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
+    }
+    let seg_count = segments.len();
+    for seg in segments {
+        let _ =
+            transmit_tcp_paced_opts(src_ip, dst_ip, seg, pacing_rate_bps, now_ns, net_ns_id, ttl);
+    }
+    let _ = drain_paced_tx_queue(now_ns, seg_count.max(16));
+    Ok(())
+}
+
 /// Transmit a serialized TCP segment paced through the `sch_fq` Fair Queueing
 /// EDT pacing qdisc using `pacing_rate_bps` (computed from BBR or CUBIC).
 ///
@@ -9286,15 +9429,7 @@ pub fn transmit_tcp_paced_opts(
     };
     match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns) {
         Ok(_) => {
-            crate::qdisc::fq_drain_ready_tcp_v4(now_ns, 16, |pkt| {
-                let _ = transmit_tcp_segment_opts(
-                    pkt.src_ip,
-                    pkt.dst_ip,
-                    pkt.segment.as_slice(),
-                    pkt.net_ns_id,
-                    pkt.ttl,
-                );
-            });
+            let _ = drain_paced_tx_queue(now_ns, 16);
             Ok(())
         }
         Err((_, rejected)) => {
@@ -9412,6 +9547,31 @@ pub fn transmit_udp_datagram_opts(
         net_ns_id,
         None,
         ttl,
+    )
+}
+
+/// Transmit a serialized UDP datagram segmented with software UDPv4 GSO (`UDP_SEGMENT`)
+/// into datagrams of at most `gso_size` payload bytes each.
+pub fn transmit_udp_datagram_gso_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if gso_size == 0 {
+        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+    }
+    build_frame_and_transmit_with_gso(
+        Ipv4Proto::Udp,
+        src_ip,
+        dst_ip,
+        datagram,
+        net_ns_id,
+        None,
+        ttl,
+        Some(gso_size),
     )
 }
 
@@ -10192,10 +10352,102 @@ fn transmit_ipv6_eth_frame_step(
             return Err(TxError::LinkDown);
         }
         let dev = resolve_authorized_tx_device(net_ns_id)?;
+        let caps = dev.capabilities();
+        let raw = frame.as_slice();
+        let tcp_off = ETH_HEADER_SIZE + crate::ipv6::IPV6_HEADER_LEN;
+        let is_oversized_tcp6 = raw.len() > ETH_HEADER_SIZE + DEFAULT_MTU
+            && raw.len() > tcp_off + TCP_HEADER_MIN_LEN
+            && u16::from_be_bytes([raw[12], raw[13]]) == ETHERTYPE_IPV6
+            && raw[ETH_HEADER_SIZE + 6] == crate::tcp::TCP_PROTO;
+        if is_oversized_tcp6 {
+            let tcp_hdr_len = usize::from((raw[tcp_off + 12] >> 4) & 0x0f) * 4;
+            if tcp_hdr_len >= TCP_HEADER_MIN_LEN
+                && raw.len() > tcp_off + tcp_hdr_len
+                && DEFAULT_MTU > crate::ipv6::IPV6_HEADER_LEN + tcp_hdr_len
+            {
+                let mss = (DEFAULT_MTU - crate::ipv6::IPV6_HEADER_LEN - tcp_hdr_len) as u16;
+                if caps.tso6
+                    && caps.tx_checksum
+                    && raw.len() <= DMA_PAGE_SIZE - crate::DEFAULT_HEADROOM
+                {
+                    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+                    let mut buf = NetBuf::new(dma, raw.len(), crate::DEFAULT_HEADROOM, 0)
+                        .ok_or(TxError::InvalidBuffer)?;
+                    let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
+                    data.copy_from_slice(raw);
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        data,
+                    );
+                    let mut src_bytes = [0u8; 16];
+                    let mut dst_bytes = [0u8; 16];
+                    src_bytes.copy_from_slice(&data[ETH_HEADER_SIZE + 8..ETH_HEADER_SIZE + 24]);
+                    dst_bytes.copy_from_slice(&data[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40]);
+                    let l4_len = (raw.len() - tcp_off) as u32;
+                    let partial = compute_ipv6_partial_pseudo_csum(
+                        Ipv6Addr(src_bytes),
+                        Ipv6Addr(dst_bytes),
+                        crate::tcp::TCP_PROTO,
+                        l4_len,
+                    );
+                    data[tcp_off + 16..tcp_off + 18].copy_from_slice(&partial.to_be_bytes());
+                    buf.set_tx_offload(crate::TxOffload::Tso6 {
+                        hdr_len: (tcp_off + tcp_hdr_len) as u16,
+                        gso_size: mss,
+                        csum_start: tcp_off as u16,
+                        csum_offset: 16,
+                    });
+                    return dev.transmit(buf).map_err(|(error, _returned)| error);
+                }
+                // Software TCPv6 GSO fallback when hardware TSO6 is unavailable.
+                let mut tx_err: Option<TxError> = None;
+                let seg_res = crate::gso_gro::segment_tcp_v6_gso(raw, mss, &mut |seg_frame| {
+                    if tx_err.is_some() {
+                        return;
+                    }
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        seg_frame,
+                    );
+                    let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            tx_err = Some(TxError::NoBuffers);
+                            return;
+                        }
+                    };
+                    let Some(mut buf) = NetBuf::with_defaults(dma) else {
+                        tx_err = Some(TxError::NoBuffers);
+                        return;
+                    };
+                    let Some(data) = buf.push_tail(seg_frame.len()) else {
+                        tx_err = Some(TxError::InvalidBuffer);
+                        return;
+                    };
+                    data.copy_from_slice(seg_frame);
+                    if let Err((error, _returned)) = dev.transmit_ref(buf) {
+                        tx_err = Some(error);
+                    }
+                });
+                if let Err(e) = seg_res {
+                    return Err(e);
+                }
+                return match tx_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                };
+            }
+        }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
-        let data = buf.push_tail(frame.len()).ok_or(TxError::InvalidBuffer)?;
-        data.copy_from_slice(frame.as_slice());
+        let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
+        data.copy_from_slice(raw);
         crate::packet_sock::tap_packet_frame(
             net_ns_id,
             crate::route::IFINDEX_ETH0,
@@ -12142,14 +12394,21 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                 };
                 dev_done += 1;
-                // Only coalesce local unicast TCP frames when XDP is inactive so
-                // XDP hooks see raw wire frames and forwarded packets never exceed
-                // egress MTU.
+                // Only coalesce local unicast TCP frames when XDP, AF_PACKET capture,
+                // and netfilter hooks are inactive (preserving exact wire frames for
+                // taps and PRE_ROUTING/NFT_META_LEN rules), and bypass IPv4 GRO while
+                // NAT/forwarding is enabled so DNAT-forwarded TCP segments never exceed
+                // egress `DEFAULT_MTU`.
+                let gro_allowed = !xdp_active
+                    && !crate::packet_sock::has_active_packet_sockets()
+                    && !nft_has_active_hooks();
+                let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(0);
                 let data = buf.data();
-                let gro_eligible = !xdp_active
+                let gro_eligible = gro_allowed
                     && data.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
                     && data[0..6] == cfg.our_mac.0
-                    && ((u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV4
+                    && ((ipv4_gro_allowed
+                        && u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV4
                         && data[ETH_HEADER_SIZE + 9] == crate::tcp::TCP_PROTO
                         && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == cfg.our_ip.0)
                         || (u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV6
@@ -12256,16 +12515,11 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     }
     let pending_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(now_ms);
     drain_parked_ready(0, pending_now_ms);
-    // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc.
-    crate::qdisc::fq_drain_ready_tcp_v4(pending_now_ms.saturating_mul(1_000_000), 16, |pkt| {
-        let _ = transmit_tcp_segment_opts(
-            pkt.src_ip,
-            pkt.dst_ip,
-            pkt.segment.as_slice(),
-            pkt.net_ns_id,
-            pkt.ttl,
-        );
-    });
+    // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc
+    // using the same monotonic nanosecond clock domain as `tcp_send`.
+    let fq_now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+        .unwrap_or_else(|| pending_now_ms.saturating_mul(1_000_000));
+    let _ = drain_paced_tx_queue(fq_now_ns, 16);
     if remaining == 0 {
         RX_INGRESS_STATS
             .budget_exhausted
