@@ -84,7 +84,7 @@
 //! - ASLR for dynamically loaded kernel modules
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Mutex;
+use spin::{Mutex, Once};
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::rng;
@@ -97,9 +97,80 @@ static KPTI_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Full KPTI Meltdown isolation is supported: the user PML4 maps only the
 /// dedicated page-granular `.kpti.text`, `.kpti.data`, and `.kpti.bss` entry
-/// island and unmaps normal kernel `.text`, `.rodata`, `.data`, `.bss`, heap,
-/// task kernel stacks, direct map, and low aliases.
+/// island plus per-address-space private entry-stack frames, and unmaps normal
+/// kernel `.text`, `.rodata`, `.data`, `.bss`, heap, task kernel stacks, direct
+/// map, and low aliases.
 pub const FULL_KPTI_ISOLATION_SUPPORTED: bool = true;
+
+/// Per-address-space private KPTI entry-stack virtual window mapped ONLY in
+/// each process's `user_pml4` under `PML4[511] / PDPT[511] / PD[511] / PT[0..4]`.
+///
+/// Each logical CPU `c` in `0..64` receives a dedicated 256-byte (4 cache-line)
+/// slot backed by physical frames owned exclusively by that address space, so
+/// no other process on any CPU ever maps another process's saved register frames.
+pub const KPTI_USER_ENTRY_STACK_VA_BASE: u64 = 0xFFFF_FFFF_FFE0_0000;
+/// Per-CPU slot size inside the per-address-space KPTI entry-stack window
+/// (256 bytes = 4 cache lines; max hardware+GPR frame is 21 qwords = 168 bytes).
+pub const KPTI_USER_ENTRY_STACK_SLOT_BYTES: u64 = 256;
+/// Number of 4 KiB private frames per address space (64 CPUs * 256 B = 16 KiB).
+pub const KPTI_USER_ENTRY_STACK_PAGES: usize = 4;
+/// PDPT index under `PML4[511]` for `KPTI_USER_ENTRY_STACK_VA_BASE`.
+pub const KPTI_USER_ENTRY_STACK_PDPT_INDEX: usize =
+    ((KPTI_USER_ENTRY_STACK_VA_BASE >> 30) & 0x1ff) as usize;
+/// PD index under `PDPT[511]` for `KPTI_USER_ENTRY_STACK_VA_BASE`.
+pub const KPTI_USER_ENTRY_STACK_PD_INDEX: usize =
+    ((KPTI_USER_ENTRY_STACK_VA_BASE >> 21) & 0x1ff) as usize;
+
+const _: () = {
+    assert!(((KPTI_USER_ENTRY_STACK_VA_BASE >> 39) & 0x1ff) == 511);
+    assert!(KPTI_USER_ENTRY_STACK_PDPT_INDEX == 511);
+    assert!(KPTI_USER_ENTRY_STACK_PD_INDEX == 511);
+    assert!((KPTI_USER_ENTRY_STACK_VA_BASE & 0x1f_ffff) == 0);
+    assert!(KPTI_USER_ENTRY_STACK_PAGES * 4096 == 64 * KPTI_USER_ENTRY_STACK_SLOT_BYTES as usize);
+};
+
+/// Predicate identifying designated unmapped guard pages inside `.kpti.bss`
+/// (registered by `arch::gdt::install_ist_guard_pages_before_smp`).
+type KptiGuardPagePredicate = fn(u64) -> bool;
+static KPTI_BSS_GUARD_PREDICATE: Once<KptiGuardPagePredicate> = Once::new();
+
+/// Live BSP `TSS.IST[0]` (double-fault) and `TSS.IST[1]` (NMI) stack tops
+/// recorded by `arch::gdt` for runtime KPTI entry-island verification.
+static BSP_DOUBLE_FAULT_IST_TOP: AtomicU64 = AtomicU64::new(0);
+static BSP_NMI_IST_TOP: AtomicU64 = AtomicU64::new(0);
+
+/// Register the predicate identifying designated unmapped guard pages inside `.kpti.bss`.
+pub fn register_kpti_bss_guard_predicate(predicate: fn(u64) -> bool) {
+    KPTI_BSS_GUARD_PREDICATE.call_once(|| predicate);
+}
+
+/// Returns true iff `page_vaddr` is a designated unmapped guard page inside `.kpti.bss`.
+#[inline]
+pub fn is_kpti_bss_guard_page(page_vaddr: u64) -> bool {
+    KPTI_BSS_GUARD_PREDICATE
+        .get()
+        .is_some_and(|pred| pred(page_vaddr))
+}
+
+/// Record the live BSP TSS IST stack top for `ist_index` (`0` = #DF, `1` = NMI).
+#[inline]
+pub fn record_bsp_ist_stack_top(ist_index: usize, stack_top: u64) {
+    match ist_index {
+        0 => BSP_DOUBLE_FAULT_IST_TOP.store(stack_top, Ordering::Release),
+        1 => BSP_NMI_IST_TOP.store(stack_top, Ordering::Release),
+        _ => {}
+    }
+}
+
+/// Return the live BSP TSS IST stack top (`0` = #DF, `1` = NMI), or 0 if unset.
+#[inline]
+pub fn bsp_ist_stack_top(ist_index: usize) -> u64 {
+    match ist_index {
+        0 => BSP_DOUBLE_FAULT_IST_TOP.load(Ordering::Acquire),
+        1 => BSP_NMI_IST_TOP.load(Ordering::Acquire),
+        _ => 0,
+    }
+}
 
 /// Whether PCID is enabled (set during init if CPU supports it)
 static PCID_ENABLED: AtomicBool = AtomicBool::new(false);

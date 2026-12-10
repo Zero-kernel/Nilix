@@ -8350,23 +8350,19 @@ pub fn create_fresh_address_space() -> Result<(PhysFrame<Size4KiB>, usize), Fork
     Ok((new_pml4_frame, phys_addr))
 }
 
-/// Shared read-only KPTI entry-island PDPT frame for all real user address
-/// spaces derived from the boot kernel's immutable `PML4[511]` PDPT.
+/// Shared read-only KPTI image Page Directory (`PDPT[510]`) for all real user
+/// address spaces derived from the boot kernel's immutable `PML4[511]` PDPT.
 ///
-/// Every user process's KPTI entry island maps the exact same supervisor-only
-/// top 6 GiB (`PDPT[506..=511]`) while keeping `PDPT[0..506]` absent. Sharing
-/// one dedicated PDPT frame (strictly distinct from the kernel's `PML4[511]`
-/// PDPT) eliminates 1 physical frame allocation, 4 KiB scrub-on-free zeroing,
-/// and 1 frame deallocation on every `fork()` and `exec()`, while synthetic
-/// test roots with non-boot `PML4[511]` PDPTs still build and free private
-/// island frames.
+/// Maps ONLY the present 4 KiB leaves of `.kpti.text` (R-X), `.kpti.data`
+/// (RW-NX), and `.kpti.bss` (RW-NX, keeping designated IST guard pages unmapped).
+/// Each user PML4 combines this shared `PDPT[510]` with a **private**
+/// `user_island_pdpt` and **private** `PDPT[511]` per-address-space entry-stack
+/// pages (`KPTI_USER_ENTRY_STACK_VA_BASE`) so saved user register frames are
+/// never mapped into any other process's address space.
 static SHARED_KPTI_ISLAND_SRC_PDPT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
-static SHARED_KPTI_ISLAND_PDPT: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-/// Snapshot of the 6 `PDPT[506..=511]` words (masked of `USER | ACCESSED | DIRTY`)
-/// copied into `SHARED_KPTI_ISLAND_PDPT`, verified on every reuse so any
-/// Cached `PDPT[510]` word (stripped of A/D/U bits) that backs `SHARED_KPTI_ISLAND_PDPT`.
+static SHARED_KPTI_IMAGE_PD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Cached `PDPT[510]` word (stripped of A/D/U bits) that backs `SHARED_KPTI_IMAGE_PD`.
 static SHARED_KPTI_ISLAND_PDPT510_WORD: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static SHARED_KPTI_ISLAND_LOCK: Mutex<()> = Mutex::new(());
@@ -8443,9 +8439,10 @@ unsafe fn lookup_kernel_image_4k_leaf(
     Some((pte.addr(), pte_flags))
 }
 
-/// Preflight-validate that `kernel_pd` maps the required `.kpti.text` (R-X,
-/// supervisor-only), `.kpti.data` (supervisor-only, present), and at least one
-/// live `.kpti.bss` page (guard pages may legitimately be unmapped).
+/// Preflight-validate that `kernel_pd` maps EVERY required `.kpti.text` (R-X,
+/// supervisor-only), `.kpti.data` (RW-NX, supervisor-only), and every usable
+/// `.kpti.bss` page (RW-NX, supervisor-only), while every designated `.kpti.bss`
+/// IST guard page (`security::is_kpti_bss_guard_page`) is unmapped.
 unsafe fn validate_kpti_source_pd(
     kernel_pd: &PageTable,
     ranges: &security::KptiIslandRanges,
@@ -8481,13 +8478,26 @@ unsafe fn validate_kpti_source_pd(
         let mut any_present = false;
         let mut addr = ranges.bss_start;
         while addr < ranges.bss_end {
-            if let Some((_phys, flags)) = lookup_kernel_image_4k_leaf(kernel_pd, addr) {
-                if flags.contains(PageTableFlags::USER_ACCESSIBLE)
-                    || !flags.contains(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
-                {
-                    return false;
+            let is_guard = security::is_kpti_bss_guard_page(addr);
+            match lookup_kernel_image_4k_leaf(kernel_pd, addr) {
+                Some((_phys, flags)) => {
+                    // Designated IST guard pages must stay unmapped.
+                    if is_guard {
+                        return false;
+                    }
+                    if flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                        || !flags.contains(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
+                    {
+                        return false;
+                    }
+                    any_present = true;
                 }
-                any_present = true;
+                None => {
+                    // Missing usable (non-guard) .kpti.bss page must fail closed.
+                    if !is_guard {
+                        return false;
+                    }
+                }
             }
             addr += 4096;
         }
@@ -8498,77 +8508,113 @@ unsafe fn validate_kpti_source_pd(
     true
 }
 
-/// Recursively free a privately-owned minimal KPTI entry-island PDPT along with
-/// its private PD and PT frames. Never frees the underlying kernel-image leaves
-/// and MUST NOT be called on the permanent `SHARED_KPTI_ISLAND_PDPT`.
-unsafe fn free_private_kpti_island_pdpt(pdpt_frame: PhysFrame<Size4KiB>) {
-    let pdpt = phys_to_virt_table(pdpt_frame.start_address());
-    let pdpte = &mut pdpt[KPTI_IMAGE_PDPT_INDEX];
-    if !pdpte.is_unused()
-        && pdpte.flags().contains(PageTableFlags::PRESENT)
-        && !pdpte.flags().contains(PageTableFlags::HUGE_PAGE)
+/// Free a privately-owned minimal KPTI image PD (`PDPT[510]`) along with all
+/// its child PT frames. Never frees the underlying kernel-image leaf frames
+/// and MUST NOT be called on the permanent `SHARED_KPTI_IMAGE_PD`.
+unsafe fn free_private_kpti_image_pd(pd_frame: PhysFrame<Size4KiB>) {
+    let pd = phys_to_virt_table(pd_frame.start_address());
+    for pde in pd.iter_mut() {
+        if !pde.is_unused()
+            && pde.flags().contains(PageTableFlags::PRESENT)
+            && !pde.flags().contains(PageTableFlags::HUGE_PAGE)
+        {
+            let pt_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(pde.addr());
+            pde.set_unused();
+            mm::buddy_allocator::free_physical_pages_batch(&[pt_frame]);
+        }
+    }
+    mm::buddy_allocator::free_physical_pages_batch(&[pd_frame]);
+}
+
+/// Free a privately-owned per-address-space KPTI entry-stack PD (`PDPT[511]`),
+/// its child PT frame, and its private physical entry-stack leaf frames.
+unsafe fn free_private_kpti_entry_stack_pd(pd_frame: PhysFrame<Size4KiB>) {
+    let pd = phys_to_virt_table(pd_frame.start_address());
+    let pde = &mut pd[security::KPTI_USER_ENTRY_STACK_PD_INDEX];
+    if !pde.is_unused()
+        && pde.flags().contains(PageTableFlags::PRESENT)
+        && !pde.flags().contains(PageTableFlags::HUGE_PAGE)
     {
-        let pd_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(pdpte.addr());
-        pdpte.set_unused();
-        let pd = phys_to_virt_table(pd_frame.start_address());
-        for pde in pd.iter_mut() {
-            if !pde.is_unused()
-                && pde.flags().contains(PageTableFlags::PRESENT)
-                && !pde.flags().contains(PageTableFlags::HUGE_PAGE)
-            {
-                let pt_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(pde.addr());
-                pde.set_unused();
-                mm::buddy_allocator::free_physical_pages_batch(&[pt_frame]);
+        let pt_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(pde.addr());
+        pde.set_unused();
+        let pt = phys_to_virt_table(pt_frame.start_address());
+        for pte in pt.iter_mut().take(security::KPTI_USER_ENTRY_STACK_PAGES) {
+            if !pte.is_unused() && pte.flags().contains(PageTableFlags::PRESENT) {
+                let leaf: PhysFrame<Size4KiB> = PhysFrame::containing_address(pte.addr());
+                pte.set_unused();
+                mm::buddy_allocator::free_physical_pages_batch(&[leaf]);
             }
         }
-        mm::buddy_allocator::free_physical_pages_batch(&[pd_frame]);
+        mm::buddy_allocator::free_physical_pages_batch(&[pt_frame]);
     }
+    mm::buddy_allocator::free_physical_pages_batch(&[pd_frame]);
+}
+
+/// Free a per-user-PML4 `user_island_pdpt` (`PML4[511]`): always frees the
+/// private per-address-space `PDPT[511]` entry-stack hierarchy and the PDPT
+/// frame itself, and frees `PDPT[510]` only if it is not `SHARED_KPTI_IMAGE_PD`.
+unsafe fn free_user_kpti_island_pdpt(pdpt_frame: PhysFrame<Size4KiB>) {
+    let shared_image_pd = SHARED_KPTI_IMAGE_PD.load(Ordering::Acquire);
+    let pdpt = phys_to_virt_table(pdpt_frame.start_address());
+
+    // 1. Always free the private per-address-space entry-stack PD (`PDPT[511]`).
+    let entry_pdpte = &mut pdpt[security::KPTI_USER_ENTRY_STACK_PDPT_INDEX];
+    if !entry_pdpte.is_unused()
+        && entry_pdpte.flags().contains(PageTableFlags::PRESENT)
+        && !entry_pdpte.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        let entry_pd_frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(entry_pdpte.addr());
+        entry_pdpte.set_unused();
+        free_private_kpti_entry_stack_pd(entry_pd_frame);
+    }
+
+    // 2. Free `PDPT[510]` image PD only if it is privately owned (synthetic roots).
+    let img_pdpte = &mut pdpt[KPTI_IMAGE_PDPT_INDEX];
+    if !img_pdpte.is_unused()
+        && img_pdpte.flags().contains(PageTableFlags::PRESENT)
+        && !img_pdpte.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        let img_pd_phys = img_pdpte.addr().as_u64();
+        img_pdpte.set_unused();
+        if shared_image_pd == 0 || img_pd_phys != shared_image_pd {
+            free_private_kpti_image_pd(PhysFrame::containing_address(PhysAddr::new(img_pd_phys)));
+        }
+    }
+
     mm::buddy_allocator::free_physical_pages_batch(&[pdpt_frame]);
 }
 
-/// Build a page-granular minimal KPTI entry-island PDPT hierarchy containing
-/// ONLY the present 4 KiB leaves of `.kpti.text` (R-X), `.kpti.data` (RW-NX),
-/// and `.kpti.bss` (RW-NX, preserving unmapped IST/KPTI-entry-stack guard pages).
-///
-/// Every other entry across `PDPT[0..512]` (including kernel `.text`, `.rodata`,
-/// `.data`, `.bss`, heap, `KSTACK_REGION`, MMIO, and the high-half direct map)
-/// remains completely unmapped in the user PML4.
-unsafe fn build_minimal_kpti_island_pdpt(
+/// Allocate one pre-zeroed 4 KiB frame from `table_pool` or buddy allocator.
+unsafe fn alloc_kpti_table_frame(
+    table_pool: &mut Option<&mut CowTableFramePool>,
+) -> Result<PhysFrame<Size4KiB>, ForkError> {
+    let frame = if let Some(pool) = table_pool.as_deref_mut() {
+        pool.alloc().ok_or(ForkError::MemoryAllocationFailed)?
+    } else {
+        let mut one = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
+        if mm::buddy_allocator::alloc_physical_pages_batch(&mut one) < 1 {
+            return Err(ForkError::MemoryAllocationFailed);
+        }
+        one[0]
+    };
+    debug_assert_table_zeroed(frame);
+    Ok(frame)
+}
+
+/// Build a page-granular minimal KPTI image PD (`PDPT[510]`) containing ONLY
+/// the present 4 KiB leaves of `.kpti.text` (R-X), `.kpti.data` (RW-NX), and
+/// usable `.kpti.bss` pages (RW-NX), keeping designated IST guard pages unmapped.
+unsafe fn build_minimal_kpti_image_pd(
     kernel_pd: &PageTable,
     ranges: &security::KptiIslandRanges,
     table_pool: &mut Option<&mut CowTableFramePool>,
 ) -> Result<PhysFrame<Size4KiB>, ForkError> {
-    let alloc_zeroed =
-        |pool_opt: &mut Option<&mut CowTableFramePool>| -> Result<PhysFrame<Size4KiB>, ForkError> {
-            let frame = if let Some(pool) = pool_opt.as_deref_mut() {
-                pool.alloc().ok_or(ForkError::MemoryAllocationFailed)?
-            } else {
-                let mut one = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
-                if mm::buddy_allocator::alloc_physical_pages_batch(&mut one) < 1 {
-                    return Err(ForkError::MemoryAllocationFailed);
-                }
-                one[0]
-            };
-            debug_assert_table_zeroed(frame);
-            Ok(frame)
-        };
-
-    let island_pdpt_frame = alloc_zeroed(table_pool)?;
-    let island_pd_frame = match alloc_zeroed(table_pool) {
-        Ok(frame) => frame,
-        Err(err) => {
-            mm::buddy_allocator::free_prezeroed_pages_batch(&[island_pdpt_frame]);
-            return Err(err);
-        }
-    };
-
+    let island_pd_frame = alloc_kpti_table_frame(table_pool)?;
     let branch_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-    let island_pdpt = phys_to_virt_table(island_pdpt_frame.start_address());
-    island_pdpt[KPTI_IMAGE_PDPT_INDEX].set_frame(island_pd_frame, branch_flags);
     let island_pd = phys_to_virt_table(island_pd_frame.start_address());
 
     let spans: [(u64, u64, bool, bool); 3] = [
-        // (start, end, is_code, allow_unmapped_guards)
+        // (start, end, is_code, allow_designated_guards)
         (ranges.text_start, ranges.text_end, true, false),
         (ranges.data_start, ranges.data_end, false, false),
         (ranges.bss_start, ranges.bss_end, false, true),
@@ -8577,21 +8623,26 @@ unsafe fn build_minimal_kpti_island_pdpt(
     for (start, end, is_code, allow_guards) in spans {
         let mut vaddr = start;
         while vaddr < end {
+            let is_guard = allow_guards && security::is_kpti_bss_guard_page(vaddr);
             let Some((phys, _src_flags)) = lookup_kernel_image_4k_leaf(kernel_pd, vaddr) else {
-                if allow_guards {
+                if is_guard {
                     vaddr += 4096;
                     continue;
                 }
-                free_private_kpti_island_pdpt(island_pdpt_frame);
+                free_private_kpti_image_pd(island_pd_frame);
                 return Err(ForkError::PageTableCopyFailed);
             };
+            if is_guard {
+                free_private_kpti_image_pd(island_pd_frame);
+                return Err(ForkError::PageTableCopyFailed);
+            }
             let pd_idx = ((vaddr >> 21) & 0x1ff) as usize;
             let pt_idx = ((vaddr >> 12) & 0x1ff) as usize;
             if island_pd[pd_idx].is_unused() {
-                let pt_frame = match alloc_zeroed(table_pool) {
+                let pt_frame = match alloc_kpti_table_frame(table_pool) {
                     Ok(frame) => frame,
                     Err(err) => {
-                        free_private_kpti_island_pdpt(island_pdpt_frame);
+                        free_private_kpti_image_pd(island_pd_frame);
                         return Err(err);
                     }
                 };
@@ -8610,10 +8661,89 @@ unsafe fn build_minimal_kpti_island_pdpt(
         }
     }
 
-    Ok(island_pdpt_frame)
+    Ok(island_pd_frame)
 }
 
-fn try_get_shared_kpti_island_pdpt(
+/// Build the per-address-space private entry-stack PD (`PDPT[511]`) mapping
+/// `KPTI_USER_ENTRY_STACK_VA_BASE .. +16 KiB` (`PD[511] / PT[0..4]`) to 4
+/// newly allocated private physical frames owned exclusively by this user PML4.
+unsafe fn build_private_kpti_entry_stack_pd(
+    table_pool: &mut Option<&mut CowTableFramePool>,
+) -> Result<PhysFrame<Size4KiB>, ForkError> {
+    let entry_pd_frame = alloc_kpti_table_frame(table_pool)?;
+    let entry_pt_frame = match alloc_kpti_table_frame(table_pool) {
+        Ok(frame) => frame,
+        Err(err) => {
+            mm::buddy_allocator::free_prezeroed_pages_batch(&[entry_pd_frame]);
+            return Err(err);
+        }
+    };
+
+    let branch_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    let leaf_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+    let entry_pd = phys_to_virt_table(entry_pd_frame.start_address());
+    entry_pd[security::KPTI_USER_ENTRY_STACK_PD_INDEX].set_frame(entry_pt_frame, branch_flags);
+    let entry_pt = phys_to_virt_table(entry_pt_frame.start_address());
+
+    for page_idx in 0..security::KPTI_USER_ENTRY_STACK_PAGES {
+        let leaf_frame = match alloc_kpti_table_frame(table_pool) {
+            Ok(frame) => frame,
+            Err(err) => {
+                free_private_kpti_entry_stack_pd(entry_pd_frame);
+                return Err(err);
+            }
+        };
+        entry_pt[page_idx].set_addr(leaf_frame.start_address(), leaf_flags);
+    }
+
+    Ok(entry_pd_frame)
+}
+
+/// Resolve the direct-map (`PML4[273]`) top virtual address of CPU `cpu_id`'s
+/// private 256-byte entry-stack slot inside `user_pml4_phys`, or `0` if invalid.
+///
+/// # Safety
+///
+/// `user_pml4_phys` must be a valid physical address of a KPTI user PML4 built
+/// by `create_kpti_user_pml4()`.
+pub(crate) unsafe fn kpti_user_entry_stack_kern_top(user_pml4_phys: u64, cpu_id: usize) -> u64 {
+    if user_pml4_phys == 0 || cpu_id >= 64 {
+        return 0;
+    }
+    let user_pml4 = phys_to_virt_table(PhysAddr::new(user_pml4_phys & !0xfff));
+    let pml4e = &user_pml4[511];
+    if !pml4e.flags().contains(PageTableFlags::PRESENT) {
+        return 0;
+    }
+    let pdpt = phys_to_virt_table(pml4e.addr());
+    let pdpte = &pdpt[security::KPTI_USER_ENTRY_STACK_PDPT_INDEX];
+    if !pdpte.flags().contains(PageTableFlags::PRESENT)
+        || pdpte.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return 0;
+    }
+    let pd = phys_to_virt_table(pdpte.addr());
+    let pde = &pd[security::KPTI_USER_ENTRY_STACK_PD_INDEX];
+    if !pde.flags().contains(PageTableFlags::PRESENT)
+        || pde.flags().contains(PageTableFlags::HUGE_PAGE)
+    {
+        return 0;
+    }
+    let pt = phys_to_virt_table(pde.addr());
+    const SLOTS_PER_PAGE: usize = (4096 / security::KPTI_USER_ENTRY_STACK_SLOT_BYTES) as usize;
+    let page_idx = cpu_id / SLOTS_PER_PAGE;
+    let slot_in_page = (cpu_id % SLOTS_PER_PAGE) as u64;
+    let pte = &pt[page_idx];
+    if !pte.flags().contains(PageTableFlags::PRESENT) {
+        return 0;
+    }
+    let phys_top =
+        pte.addr().as_u64() + (slot_in_page + 1) * security::KPTI_USER_ENTRY_STACK_SLOT_BYTES;
+    mm::phys_to_virt(PhysAddr::new(phys_top)).as_u64()
+}
+
+fn try_get_shared_kpti_image_pd(
     src_pdpt_phys: u64,
     kernel_pdpt: &PageTable,
     kernel_pd: &PageTable,
@@ -8624,7 +8754,7 @@ fn try_get_shared_kpti_island_pdpt(
         return Ok(None);
     }
     if SHARED_KPTI_ISLAND_SRC_PDPT.load(Ordering::Acquire) == src_pdpt_phys {
-        let cached = SHARED_KPTI_ISLAND_PDPT.load(Ordering::Relaxed);
+        let cached = SHARED_KPTI_IMAGE_PD.load(Ordering::Relaxed);
         if cached != 0 && shared_kpti_island_entries_match(kernel_pdpt) {
             return Ok(Some(PhysFrame::containing_address(PhysAddr::new(cached))));
         }
@@ -8650,29 +8780,30 @@ fn try_get_shared_kpti_island_pdpt(
 
     let _guard = SHARED_KPTI_ISLAND_LOCK.lock();
     if SHARED_KPTI_ISLAND_SRC_PDPT.load(Ordering::Acquire) == src_pdpt_phys {
-        let cached = SHARED_KPTI_ISLAND_PDPT.load(Ordering::Relaxed);
+        let cached = SHARED_KPTI_IMAGE_PD.load(Ordering::Relaxed);
         if cached != 0 && shared_kpti_island_entries_match(kernel_pdpt) {
             return Ok(Some(PhysFrame::containing_address(PhysAddr::new(cached))));
         }
         return Ok(None);
     }
 
-    // Validate all `.kpti.*` leaves once before building the shared boot island.
+    // Validate all `.kpti.*` leaves (and designated guard pages) once before
+    // building the shared boot image PD.
     if unsafe { !validate_kpti_source_pd(kernel_pd, ranges) } {
         return Err(ForkError::PageTableCopyFailed);
     }
 
-    let island_frame =
-        unsafe { build_minimal_kpti_island_pdpt(kernel_pd, ranges, &mut table_pool)? };
+    let image_pd_frame =
+        unsafe { build_minimal_kpti_image_pd(kernel_pd, ranges, &mut table_pool)? };
     let pdpt510_word = unsafe {
         let raw_src = (kernel_pdpt as *const PageTable).cast::<u64>();
         *raw_src.add(KPTI_IMAGE_PDPT_INDEX) & KPTI_PDPT_COMPARE_MASK
     };
-    let island_phys = island_frame.start_address().as_u64();
+    let image_pd_phys = image_pd_frame.start_address().as_u64();
     SHARED_KPTI_ISLAND_PDPT510_WORD.store(pdpt510_word, Ordering::Relaxed);
-    SHARED_KPTI_ISLAND_PDPT.store(island_phys, Ordering::Release);
+    SHARED_KPTI_IMAGE_PD.store(image_pd_phys, Ordering::Release);
     SHARED_KPTI_ISLAND_SRC_PDPT.store(src_pdpt_phys, Ordering::Release);
-    Ok(Some(island_frame))
+    Ok(Some(image_pd_frame))
 }
 
 /// KPTI: Create a user-mode PML4 root for full KPTI dual page tables.
@@ -8682,18 +8813,14 @@ fn try_get_shared_kpti_island_pdpt(
 ///   kernel PML4.
 /// - **Kernel half (PML4[256..510])**: Empty — direct map, recursive slot, and
 ///   all non-island kernel mappings are absent.
-/// - **Minimal entry island (PML4[511] / PDPT[510])**: Maps ONLY the present
-///   4 KiB pages of `.kpti.text` (R-X), `.kpti.data` (RW-NX), and `.kpti.bss`
-///   (RW-NX, preserving unmapped IST/KPTI-entry-stack guard pages), all
-///   supervisor-only (`USER_ACCESSIBLE` cleared). Normal kernel `.text`,
-///   `.rodata`, `.data`, `.bss`, heap, `KSTACK_REGION`, MMIO, and the high-half
-///   direct-map window are completely absent from `user_pml4`.
-///
-/// # Lifetime
-///
-/// The user PML4 root frame is privately owned. Call `free_kpti_user_pml4()` to
-/// release the private root (and any private entry-island hierarchy for
-/// synthetic roots).
+/// - **Minimal image island (PML4[511] / PDPT[510])**: Maps ONLY the present
+///   4 KiB pages of `.kpti.text` (R-X), `.kpti.data` (RW-NX), and usable
+///   `.kpti.bss` pages (RW-NX, keeping designated IST guard pages unmapped),
+///   all supervisor-only.
+/// - **Per-address-space private entry stacks (PML4[511] / PDPT[511])**: Maps
+///   `KPTI_USER_ENTRY_STACK_VA_BASE..+16 KiB` (`PD[511]/PT[0..4]`) to private
+///   physical frames owned exclusively by this address space, so no other
+///   process on any CPU maps another process's saved register frames.
 pub fn create_kpti_user_pml4(
     kernel_pml4_phys: usize,
 ) -> Result<(PhysFrame<Size4KiB>, usize), ForkError> {
@@ -8714,7 +8841,8 @@ fn create_kpti_user_pml4_with_pool(
     const USER_HALF_END: usize = 256;
     /// Recursive page table slot — must be empty in user PML4
     const RECURSIVE_INDEX: usize = 510;
-    /// Entry island slot — contains ONLY the minimal `.kpti.*` entry island
+    /// Entry island slot — contains ONLY the minimal `.kpti.*` image island +
+    /// per-address-space private entry-stack window
     const ENTRY_ISLAND_INDEX: usize = 511;
 
     let kernel_pml4_frame: PhysFrame<Size4KiB> =
@@ -8739,51 +8867,69 @@ fn create_kpti_user_pml4_with_pool(
         (flags, pdpt_addr.as_u64(), kernel_pdpt, kernel_pd)
     };
 
-    // Fast path: reuse the shared immutable minimal KPTI entry-island PDPT for
-    // live boot kernel roots (O(1) on cache hits, skipping the full leaf scan
-    // already validated at first construction). Synthetic probe roots validate
-    // their source PD and build a private minimal entry-island hierarchy so
-    // rollback/teardown accounting stays self-contained.
-    let shared_island = try_get_shared_kpti_island_pdpt(
+    // Fast path: reuse the shared immutable minimal KPTI image PD (`PDPT[510]`)
+    // for live boot kernel roots (O(1) on cache hits). Synthetic probe roots
+    // validate their source PD and build a private image PD.
+    let shared_image_pd = try_get_shared_kpti_image_pd(
         src_pdpt_phys,
         kernel_pdpt_ref,
         kernel_pd_ref,
         &kpti_ranges,
         table_pool.as_deref_mut(),
     )?;
-    let (entry_island_pdpt_frame, island_is_private) = if let Some(shared_frame) = shared_island {
-        (shared_frame, false)
+    let (image_pd_frame, image_pd_is_private) = if let Some(shared_pd) = shared_image_pd {
+        (shared_pd, false)
     } else {
         if unsafe { !validate_kpti_source_pd(kernel_pd_ref, &kpti_ranges) } {
             return Err(ForkError::PageTableCopyFailed);
         }
-        let private_frame = unsafe {
-            build_minimal_kpti_island_pdpt(kernel_pd_ref, &kpti_ranges, &mut table_pool)?
-        };
-        (private_frame, true)
+        let private_pd =
+            unsafe { build_minimal_kpti_image_pd(kernel_pd_ref, &kpti_ranges, &mut table_pool)? };
+        (private_pd, true)
     };
 
-    let user_pml4_frame = match if let Some(pool) = table_pool {
-        pool.alloc().ok_or(ForkError::MemoryAllocationFailed)
-    } else {
-        let mut one = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
-        if mm::buddy_allocator::alloc_physical_pages_batch(&mut one) < 1 {
-            Err(ForkError::MemoryAllocationFailed)
-        } else {
-            Ok(one[0])
-        }
-    } {
-        Ok(frame) => {
-            unsafe {
-                debug_assert_table_zeroed(frame);
-            }
-            frame
-        }
+    // Allocate the private per-address-space `user_island_pdpt`, `PDPT[511]`
+    // private entry-stack hierarchy, and `user_pml4_frame`, with full rollback
+    // on any OOM so zero frames are ever leaked.
+    let user_island_pdpt_frame = match unsafe { alloc_kpti_table_frame(&mut table_pool) } {
+        Ok(frame) => frame,
         Err(err) => {
-            if island_is_private {
+            if image_pd_is_private {
                 unsafe {
-                    free_private_kpti_island_pdpt(entry_island_pdpt_frame);
+                    free_private_kpti_image_pd(image_pd_frame);
                 }
+            }
+            return Err(err);
+        }
+    };
+
+    let branch_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    unsafe {
+        let island_pdpt = phys_to_virt_table(user_island_pdpt_frame.start_address());
+        island_pdpt[KPTI_IMAGE_PDPT_INDEX].set_frame(image_pd_frame, branch_flags);
+    }
+
+    let entry_stack_pd_frame = match unsafe { build_private_kpti_entry_stack_pd(&mut table_pool) } {
+        Ok(frame) => frame,
+        Err(err) => {
+            unsafe {
+                free_user_kpti_island_pdpt(user_island_pdpt_frame);
+            }
+            return Err(err);
+        }
+    };
+
+    unsafe {
+        let island_pdpt = phys_to_virt_table(user_island_pdpt_frame.start_address());
+        island_pdpt[security::KPTI_USER_ENTRY_STACK_PDPT_INDEX]
+            .set_frame(entry_stack_pd_frame, branch_flags);
+    }
+
+    let user_pml4_frame = match unsafe { alloc_kpti_table_frame(&mut table_pool) } {
+        Ok(frame) => frame,
+        Err(err) => {
+            unsafe {
+                free_user_kpti_island_pdpt(user_island_pdpt_frame);
             }
             return Err(err);
         }
@@ -8839,8 +8985,8 @@ fn create_kpti_user_pml4_with_pool(
         // ── Ensure no recursive mapping ──
         user_pml4[RECURSIVE_INDEX].set_unused();
 
-        // ── Attach minimal KPTI entry island (PML4[511]) ──
-        user_pml4[ENTRY_ISLAND_INDEX].set_frame(entry_island_pdpt_frame, island_flags);
+        // ── Attach per-address-space KPTI island PDPT (PML4[511]) ──
+        user_pml4[ENTRY_ISLAND_INDEX].set_frame(user_island_pdpt_frame, island_flags);
     }
 
     let phys_addr = user_pml4_frame.start_address().as_u64() as usize;
@@ -8873,9 +9019,11 @@ pub(crate) fn kernel_stack_pdpt_entry_ready(entry: &PageTableEntry) -> bool {
 }
 
 /// Detach and sparse-clear a KPTI user PML4 root without returning its root
-/// frame to PCP/buddy yet. Any privately-owned minimal entry-island hierarchy
-/// (synthetic probe roots only; the permanent boot-shared island is never freed)
-/// is recursively released here. Returns the pre-zeroed user PML4 root frame.
+/// frame to PCP/buddy yet. Releases this user PML4's private `user_island_pdpt`,
+/// its private `PDPT[511]` per-address-space entry-stack frames/tables, and any
+/// private `PDPT[510]` image PD (synthetic probe roots only; the permanent
+/// boot-shared `SHARED_KPTI_IMAGE_PD` is never freed). Returns the pre-zeroed
+/// user PML4 root frame.
 ///
 /// # Safety
 ///
@@ -8891,11 +9039,6 @@ pub(crate) unsafe fn detach_and_zero_kpti_user_pml4(
     let root_frame: PhysFrame<Size4KiB> =
         PhysFrame::containing_address(PhysAddr::new(user_memory_space as u64));
 
-    // Extract any privately-owned entry-island PDPT frame (PML4[511]) without
-    // freeing the permanent boot-shared entry-island PDPT, and sparse-clear
-    // every non-zero entry in `user_pml4[0..512]` so the user PML4 root is
-    // provably 100% zeroed before pre-zeroed PCP return.
-    let shared_island_phys = SHARED_KPTI_ISLAND_PDPT.load(Ordering::Acquire);
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
     const ENTRY_ISLAND_INDEX: usize = 511;
@@ -8903,9 +9046,7 @@ pub(crate) unsafe fn detach_and_zero_kpti_user_pml4(
     if !user_pml4[ENTRY_ISLAND_INDEX].is_unused() {
         let pdpt_phys = user_pml4[ENTRY_ISLAND_INDEX].addr();
         user_pml4[ENTRY_ISLAND_INDEX].set_unused();
-        if shared_island_phys == 0 || pdpt_phys.as_u64() != shared_island_phys {
-            free_private_kpti_island_pdpt(PhysFrame::containing_address(pdpt_phys));
-        }
+        free_user_kpti_island_pdpt(PhysFrame::containing_address(pdpt_phys));
     }
     let raw = &mut *(user_pml4 as *mut PageTable).cast::<[u64; 512]>();
     let mut base = 0usize;

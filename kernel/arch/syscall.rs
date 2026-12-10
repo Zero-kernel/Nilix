@@ -325,10 +325,14 @@ pub struct SyscallPerCpu {
     /// Reentrancy guard for this CPU's hardware IRQ stack (0 = on task stack,
     /// 1 = already switched onto `hardirq_stack_top`).
     pub hardirq_stack_in_use: u64,
-    /// Top of this CPU's KPTI entry/exit trampoline stack (`gdt::kpti_entry_stack_top`).
-    /// Mapped in both kernel and user PML4 so Ring-3 `IRETQ` frames remain accessible
-    /// after switching `CR3` to `kpti_user_cr3` when per-task kernel stacks are unmapped.
-    pub kpti_entry_stack_top: u64,
+    /// Top user-CR3 VA of this CPU's slot in the active address space's private
+    /// KPTI entry-stack window (`gdt::kpti_user_entry_stack_top(cpu)`), or `0`
+    /// when KPTI is inactive on this CPU.
+    pub kpti_entry_stack_user_top: u64,
+    /// Direct-map (`PML4[273]`) alias of the exact same per-address-space KPTI
+    /// entry-stack slot top for this CPU, used while `CR3 == kpti_kernel_cr3`,
+    /// or `0` when KPTI is inactive on this CPU.
+    pub kpti_entry_stack_kern_top: u64,
 }
 
 impl SyscallPerCpu {
@@ -350,7 +354,8 @@ impl SyscallPerCpu {
             kernel_rsp0: 0,
             hardirq_stack_top: 0,
             hardirq_stack_in_use: 0,
-            kpti_entry_stack_top: 0,
+            kpti_entry_stack_user_top: 0,
+            kpti_entry_stack_kern_top: 0,
         }
     }
 }
@@ -374,32 +379,44 @@ pub(crate) unsafe fn set_percpu_kernel_rsp0(cpu_id: usize, stack_top: u64) {
 static mut SYSCALL_PERCPU: [SyscallPerCpu; SYSCALL_MAX_CPUS] =
     [SyscallPerCpu::new(); SYSCALL_MAX_CPUS];
 
-/// KPTI: Update the per-CPU dual-CR3 pair used by the syscall trampoline.
+/// Return true iff CPU `cpu_id` currently has a per-address-space KPTI entry
+/// stack active (in which case hardware `TSS.RSP0` stays pinned to it).
+#[inline]
+pub(crate) fn cpu_has_kpti_entry_stack(cpu_id: usize) -> bool {
+    if cpu_id >= SYSCALL_MAX_CPUS {
+        return false;
+    }
+    unsafe { SYSCALL_PERCPU[cpu_id].kpti_entry_stack_user_top != 0 }
+}
+
+/// KPTI: Update the per-CPU dual-CR3 pair and per-address-space private KPTI
+/// entry-stack aliases used by the syscall/interrupt/IRETQ trampolines.
 ///
-/// Called from `activate_memory_space()` during context switch when the active
-/// address space changes.  The assembly entry/exit trampoline reads these values
-/// via `gs:[PERCPU_KPTI_KERNEL_CR3_OFFSET]` and `gs:[PERCPU_KPTI_USER_CR3_OFFSET]`.
-///
-/// When KPTI is disabled (user_cr3 == kernel_cr3), the trampoline's `cmp/je` skips
-/// the `mov cr3` instruction entirely — no overhead on non-KPTI configurations.
-///
-/// # Safety
-///
-/// Must be called with interrupts disabled (or from a context where no interrupt
-/// handler on this CPU can observe a partially-written pair).  Context switch paths
-/// already satisfy this constraint.
-pub fn arch_set_kpti_cr3s(user_cr3: u64, kernel_cr3: u64) {
+/// Called from `activate_memory_space()` during context switch with interrupts
+/// disabled. When `entry_stack_kern_top != 0`, hardware `TSS.RSP0` is pinned
+/// to `gdt::kpti_user_entry_stack_top(cpu)` (mapped exclusively in the active
+/// process's `user_pml4`); otherwise `TSS.RSP0` tracks the task's kernel stack.
+pub fn arch_set_kpti_cr3s(user_cr3: u64, kernel_cr3: u64, entry_stack_kern_top: u64) {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id >= SYSCALL_MAX_CPUS {
         return;
     }
     // SAFETY: single-writer (interrupts disabled during context switch), no aliasing.
-    // The syscall entry/exit assembly on this CPU reads these fields only while
-    // interrupts are disabled or after SFMASK has cleared IF, so there is no
-    // concurrent reader on the same CPU.
     unsafe {
         SYSCALL_PERCPU[cpu_id].kpti_kernel_cr3 = kernel_cr3;
         SYSCALL_PERCPU[cpu_id].kpti_user_cr3 = user_cr3;
+        SYSCALL_PERCPU[cpu_id].kpti_entry_stack_kern_top = entry_stack_kern_top;
+        if entry_stack_kern_top != 0 {
+            let user_top = gdt::kpti_user_entry_stack_top(cpu_id);
+            SYSCALL_PERCPU[cpu_id].kpti_entry_stack_user_top = user_top;
+            gdt::set_tss_rsp0_raw(cpu_id, user_top);
+        } else {
+            SYSCALL_PERCPU[cpu_id].kpti_entry_stack_user_top = 0;
+            let task_rsp0 = gdt::get_kernel_stack().as_u64();
+            if task_rsp0 != 0 {
+                gdt::set_tss_rsp0_raw(cpu_id, task_rsp0);
+            }
+        }
     }
 }
 
@@ -439,8 +456,10 @@ pub const PERCPU_KERNEL_RSP0_OFFSET: usize = 104;
 pub const PERCPU_HARDIRQ_STACK_TOP_OFFSET: usize = 112;
 /// Offset of `hardirq_stack_in_use` in SyscallPerCpu (0 = task stack, 1 = on hardirq stack).
 pub const PERCPU_HARDIRQ_STACK_IN_USE_OFFSET: usize = 120;
-/// Offset of `kpti_entry_stack_top` in SyscallPerCpu (top of this CPU's KPTI entry stack).
-pub const PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET: usize = 128;
+/// Offset of `kpti_entry_stack_user_top` in SyscallPerCpu (user-CR3 VA top of this CPU's slot).
+pub const PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET: usize = 128;
+/// Offset of `kpti_entry_stack_kern_top` in SyscallPerCpu (direct-map alias top of this CPU's slot).
+pub const PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET: usize = 136;
 
 // Compile-time assertions that the offsets match the struct layout.
 // If SyscallPerCpu is reordered, these will produce a build error.
@@ -515,9 +534,14 @@ const _: () = {
         "PERCPU_HARDIRQ_STACK_IN_USE_OFFSET does not match struct layout"
     );
     assert!(
-        core::mem::offset_of!(SyscallPerCpu, kpti_entry_stack_top)
-            == PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
-        "PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET does not match struct layout"
+        core::mem::offset_of!(SyscallPerCpu, kpti_entry_stack_user_top)
+            == PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        "PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET does not match struct layout"
+    );
+    assert!(
+        core::mem::offset_of!(SyscallPerCpu, kpti_entry_stack_kern_top)
+            == PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
+        "PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET does not match struct layout"
     );
     assert!(
         PERCPU_PER_CPU_DATA_PTR_OFFSET == cpu_local::GS_PER_CPU_DATA_PTR_OFFSET,
@@ -1104,7 +1128,8 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
     SYSCALL_PERCPU[cpu_id].kernel_rsp0 = gdt::get_kernel_stack().as_u64();
     SYSCALL_PERCPU[cpu_id].hardirq_stack_top = gdt::hardirq_stack_top(cpu_id);
     SYSCALL_PERCPU[cpu_id].hardirq_stack_in_use = 0;
-    SYSCALL_PERCPU[cpu_id].kpti_entry_stack_top = gdt::kpti_entry_stack_top(cpu_id);
+    SYSCALL_PERCPU[cpu_id].kpti_entry_stack_user_top = 0;
+    SYSCALL_PERCPU[cpu_id].kpti_entry_stack_kern_top = 0;
 
     // Program kernel GS base to point to this CPU's SyscallPerCpu
     // After SWAPGS, GS:0 will point to SYSCALL_PERCPU[cpu_id]
@@ -1419,10 +1444,14 @@ unsafe extern "C" fn syscall_iretq_trampoline(
         // rsi = ret_val (restored into rax)
         // rdx = validated canonical low-half user_rip
         // rcx = sanitized safe_rflags (IF=1, privileged bits cleared)
-        // KPTI: switch RSP to this CPU's KPTI entry stack (mapped in both kernel
-        // and user CR3) before building the 5-qword IRETQ frame so `iretq` stays
-        // valid after loading `kpti_user_cr3`.
-        "mov rsp, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
+        // KPTI: if a per-address-space private entry stack is active, build the
+        // 5-qword IRETQ frame via its direct-map alias under `kernel_cr3`, then
+        // switch RSP to its user-CR3 VA alias after loading `kpti_user_cr3`.
+        "mov rax, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "test rax, rax",
+        "jz 1f",
+        "mov rsp, rax",
+        "1:",
         "push {user_ss}",
         "push qword ptr [rdi + {off_rsp}]",
         "push rcx",
@@ -1453,6 +1482,11 @@ unsafe extern "C" fn syscall_iretq_trampoline(
         "mov cr3, rdx",
         "2:",
         "mov rdx, qword ptr gs:[{percpu_kpti_tmp}]",
+        "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+        "je 21f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+        "sub rsp, 40",
+        "21:",
         "swapgs",
         "lfence",
         "iretq",
@@ -1476,7 +1510,8 @@ unsafe extern "C" fn syscall_iretq_trampoline(
         percpu_kpti_kernel_cr3 = const PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const PERCPU_KPTI_TMP_OFFSET,
-        percpu_kpti_entry_stack_top = const PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+        percpu_kpti_entry_user_top = const PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        percpu_kpti_entry_kern_top = const PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
     );
 }
 
@@ -1997,16 +2032,24 @@ mod tests {
         assert_eq!(core::mem::size_of::<SyscallPerCpu>(), 192);
         assert_eq!(PERCPU_HARDIRQ_STACK_TOP_OFFSET, 112);
         assert_eq!(PERCPU_HARDIRQ_STACK_IN_USE_OFFSET, 120);
-        assert_eq!(PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET, 128);
+        assert_eq!(PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET, 128);
+        assert_eq!(PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET, 136);
         assert_eq!(crate::gdt::HARDIRQ_STACK_SIZE, 8 * 4096);
-        assert_eq!(crate::gdt::KPTI_ENTRY_STACK_SIZE, 2 * 4096);
+        assert_eq!(crate::gdt::KPTI_ENTRY_STACK_SLOT_SIZE, 256);
         let top0 = crate::gdt::hardirq_stack_top(0);
         assert_ne!(top0, 0);
         assert_eq!(top0 & 0xF, 0);
         assert_eq!(crate::gdt::hardirq_stack_top(crate::gdt::MAX_CPUS), 0);
-        let kpti_top0 = crate::gdt::kpti_entry_stack_top(0);
-        assert_ne!(kpti_top0, 0);
+        let kpti_top0 = crate::gdt::kpti_user_entry_stack_top(0);
+        assert_eq!(
+            kpti_top0,
+            kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE
+                + kernel_core::KPTI_USER_ENTRY_STACK_SLOT_BYTES
+        );
         assert_eq!(kpti_top0 & 0xF, 0);
-        assert_eq!(crate::gdt::kpti_entry_stack_top(crate::gdt::MAX_CPUS), 0);
+        assert_eq!(
+            crate::gdt::kpti_user_entry_stack_top(crate::gdt::MAX_CPUS),
+            0
+        );
     }
 }

@@ -55,14 +55,12 @@ pub const NMI_STACK_SIZE: usize = 8 * 4096;
 /// generous headroom for device MSI/virtio-net IRQ paths).
 pub const HARDIRQ_STACK_SIZE: usize = 8 * 4096;
 
-/// Per-CPU KPTI entry/exit trampoline stack size (8 KiB = 4 KiB unmapped bottom
-/// guard page + 4 KiB usable entry stack mapped in both kernel and user PML4).
-///
-/// `TSS.RSP0` permanently points to the top of this per-CPU stack so Ring-3
-/// interrupts and exceptions never push onto an unmapped per-task kernel stack
-/// while `CR3 == kpti_user_cr3`, and `switch_to_user`/`syscall_iretq_trampoline`
-/// build their 5-qword `IRETQ` frame here before switching to `kpti_user_cr3`.
-pub const KPTI_ENTRY_STACK_SIZE: usize = 2 * 4096;
+/// Per-CPU slot size inside each address space's private KPTI entry-stack window
+/// (`security::KPTI_USER_ENTRY_STACK_VA_BASE`, mapped exclusively in that
+/// address space's `user_pml4` so no other process can ever map another
+/// process's saved register frames).
+pub const KPTI_ENTRY_STACK_SLOT_SIZE: usize =
+    kernel_core::KPTI_USER_ENTRY_STACK_SLOT_BYTES as usize;
 
 /// Page-aligned kernel stack structure.
 ///
@@ -102,20 +100,13 @@ static mut AP_NMI_STACKS: [AlignedStack<NMI_STACK_SIZE>; MAX_CPUS] = {
     [INIT; MAX_CPUS]
 };
 
-/// Per-CPU KPTI entry/exit stacks (in `.bss.kpti`, mapped in both kernel and
-/// user PML4 with an unmapped bottom 4 KiB guard page per CPU).
-#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
-static mut PER_CPU_KPTI_ENTRY_STACKS: [AlignedStack<KPTI_ENTRY_STACK_SIZE>; MAX_CPUS] = {
-    const INIT: AlignedStack<KPTI_ENTRY_STACK_SIZE> = AlignedStack([0; KPTI_ENTRY_STACK_SIZE]);
-    [INIT; MAX_CPUS]
-};
-
 /// Per-CPU active task kernel stack top (`RSP0` logical value for syscalls and
 /// Ring-3 exception frame relocation after switching to `kpti_kernel_cr3`).
 ///
-/// Unlike `PER_CPU_TSS[cpu].privilege_stack_table[0]` (which stays pinned to
-/// `PER_CPU_KPTI_ENTRY_STACKS[cpu]`), this tracks the currently scheduled task's
-/// private kernel stack top in `KSTACK_REGION`.
+/// When a KPTI user address space is active on this CPU, hardware
+/// `PER_CPU_TSS[cpu].privilege_stack_table[0]` points at that address space's
+/// private KPTI entry-stack slot (`kpti_user_entry_stack_top(cpu)`), while this
+/// tracks the currently scheduled task's private kernel stack top in `KSTACK_REGION`.
 static PER_CPU_TASK_RSP0: [AtomicU64; MAX_CPUS] = {
     const INIT: AtomicU64 = AtomicU64::new(0);
     [INIT; MAX_CPUS]
@@ -209,15 +200,18 @@ unsafe fn init_per_cpu_gdt(
     PER_CPU_TASK_RSP0[cpu_id].store(kernel_stack_top, Ordering::Release);
     crate::syscall::set_percpu_kernel_rsp0(cpu_id, kernel_stack_top);
 
-    // Initialize this CPU's TSS: hardware RSP0 is permanently pinned to the
-    // KPTI entry stack (mapped in both kernel and user CR3) so Ring-3 -> Ring-0
-    // interrupts never fault on an unmapped per-task kernel stack.
-    let entry_stack_top = kpti_entry_stack_top(cpu_id);
+    // Initialize this CPU's TSS. Hardware RSP0 starts at `kernel_stack_top` for
+    // kernel-only/non-KPTI execution and is switched to `kpti_user_entry_stack_top(cpu)`
+    // by `arch_set_kpti_cr3s` whenever a KPTI user address space is active.
     let tss = &mut PER_CPU_TSS[cpu_id];
-    tss.privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] = VirtAddr::new(entry_stack_top);
+    tss.privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] = VirtAddr::new(kernel_stack_top);
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_stack_top);
     // Configure dedicated NMI IST stack
     tss.interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_stack_top);
+    if cpu_id == 0 {
+        kernel_core::record_bsp_ist_stack_top(DOUBLE_FAULT_IST_INDEX as usize, df_stack_top);
+        kernel_core::record_bsp_ist_stack_top(NMI_IST_INDEX as usize, nmi_stack_top);
+    }
 
     // Create this CPU's GDT with its TSS
     let mut gdt = GlobalDescriptorTable::new();
@@ -322,7 +316,8 @@ pub fn selectors() -> &'static Selectors {
 /// 更新当前 CPU 的任务内核栈指针 (逻辑 RSP0)
 ///
 /// 在切换到用户态进程前调用，设置从用户态进入内核态并切换到内核页表后使用的栈。
-/// 硬件 `TSS.RSP0` 保持固定指向当前 CPU 的 KPTI entry stack。
+/// 当当前 CPU 处于 KPTI 双页表模式时，硬件 `TSS.RSP0` 保持指向当前进程私有
+/// KPTI 入口栈槽位；否则同步更新硬件 `TSS.RSP0`。
 ///
 /// # Safety
 ///
@@ -332,6 +327,24 @@ pub unsafe fn set_kernel_stack(stack_top: u64) {
     if cpu_id < MAX_CPUS {
         PER_CPU_TASK_RSP0[cpu_id].store(stack_top, Ordering::Release);
         crate::syscall::set_percpu_kernel_rsp0(cpu_id, stack_top);
+        if !crate::syscall::cpu_has_kpti_entry_stack(cpu_id) {
+            PER_CPU_TSS[cpu_id].privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] =
+                VirtAddr::new(stack_top);
+        }
+    }
+}
+
+/// Directly program hardware `TSS.RSP0` for `cpu_id` (used by `arch_set_kpti_cr3s`
+/// to toggle between per-address-space KPTI entry stacks and task kernel stacks).
+///
+/// # Safety
+///
+/// Must be called on `cpu_id` with interrupts disabled and a valid stack top.
+#[inline]
+pub(crate) unsafe fn set_tss_rsp0_raw(cpu_id: usize, rsp0: u64) {
+    if cpu_id < MAX_CPUS {
+        PER_CPU_TSS[cpu_id].privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] =
+            VirtAddr::new(rsp0);
     }
 }
 
@@ -375,10 +388,39 @@ fn hardirq_guard_page(cpu_id: usize) -> Page<Size4KiB> {
     Page::containing_address(start)
 }
 
-#[inline]
-fn kpti_entry_guard_page(cpu_id: usize) -> Page<Size4KiB> {
-    let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_KPTI_ENTRY_STACKS[cpu_id].0 });
-    Page::containing_address(start)
+/// Return `true` iff the 4 KiB page at `page_vaddr` is one of the designated
+/// unmapped IST guard pages inside `.kpti.bss` (BSP #DF, BSP NMI, AP #DF[1..64],
+/// AP NMI[1..64]). Used by KPTI island construction and `mitigation_probe` to
+/// reject any unexpected missing usable `.kpti.bss` page while keeping guard
+/// pages unmapped.
+pub fn is_kpti_bss_guard_page(page_vaddr: u64) -> bool {
+    if (page_vaddr & 0xfff) != 0 {
+        return false;
+    }
+    if page_vaddr == bsp_double_fault_guard_page().start_address().as_u64()
+        || page_vaddr == bsp_nmi_guard_page().start_address().as_u64()
+    {
+        return true;
+    }
+    let ap_df_base = unsafe { &raw const AP_DOUBLE_FAULT_STACKS[0].0 as u64 };
+    let ap_df_stride = DOUBLE_FAULT_STACK_SIZE as u64;
+    let ap_df_end = ap_df_base + (MAX_CPUS as u64) * ap_df_stride;
+    if page_vaddr >= ap_df_base + ap_df_stride && page_vaddr < ap_df_end {
+        let offset = page_vaddr - ap_df_base;
+        if offset.is_multiple_of(ap_df_stride) {
+            return true;
+        }
+    }
+    let ap_nmi_base = unsafe { &raw const AP_NMI_STACKS[0].0 as u64 };
+    let ap_nmi_stride = NMI_STACK_SIZE as u64;
+    let ap_nmi_end = ap_nmi_base + (MAX_CPUS as u64) * ap_nmi_stride;
+    if page_vaddr >= ap_nmi_base + ap_nmi_stride && page_vaddr < ap_nmi_end {
+        let offset = page_vaddr - ap_nmi_base;
+        if offset.is_multiple_of(ap_nmi_stride) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Return the 16-byte-aligned top address of CPU `cpu_id`'s dedicated hardware
@@ -392,15 +434,15 @@ pub fn hardirq_stack_top(cpu_id: usize) -> u64 {
     (start + HARDIRQ_STACK_SIZE as u64).as_u64()
 }
 
-/// Return the 16-byte-aligned top address of CPU `cpu_id`'s dedicated KPTI
-/// entry/exit trampoline stack (0 if `cpu_id >= MAX_CPUS`).
+/// Return the 16-byte-aligned top virtual address of CPU `cpu_id`'s slot inside
+/// the per-address-space private KPTI entry-stack window (0 if `cpu_id >= MAX_CPUS`).
 #[inline]
-pub fn kpti_entry_stack_top(cpu_id: usize) -> u64 {
+pub fn kpti_user_entry_stack_top(cpu_id: usize) -> u64 {
     if cpu_id >= MAX_CPUS {
         return 0;
     }
-    let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_KPTI_ENTRY_STACKS[cpu_id].0 });
-    (start + KPTI_ENTRY_STACK_SIZE as u64).as_u64()
+    kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE
+        + ((cpu_id as u64) + 1) * kernel_core::KPTI_USER_ENTRY_STACK_SLOT_BYTES
 }
 
 fn ensure_guard_pte(
@@ -497,12 +539,10 @@ pub fn install_ist_guard_pages_before_smp(
     ensure_guard_pte(bsp_double_fault_guard_page(), frame_allocator);
     ensure_guard_pte(bsp_nmi_guard_page(), frame_allocator);
     ensure_guard_pte(hardirq_guard_page(0), frame_allocator);
-    ensure_guard_pte(kpti_entry_guard_page(0), frame_allocator);
     for cpu_id in 1..MAX_CPUS {
         ensure_guard_pte(ap_double_fault_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(ap_nmi_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(hardirq_guard_page(cpu_id), frame_allocator);
-        ensure_guard_pte(kpti_entry_guard_page(cpu_id), frame_allocator);
     }
 
     unsafe {
@@ -510,7 +550,6 @@ pub fn install_ist_guard_pages_before_smp(
             unmap_guard_page(manager, bsp_double_fault_guard_page(), 0, "double-fault");
             unmap_guard_page(manager, bsp_nmi_guard_page(), 0, "NMI");
             unmap_guard_page(manager, hardirq_guard_page(0), 0, "hardirq");
-            unmap_guard_page(manager, kpti_entry_guard_page(0), 0, "kpti-entry");
             for cpu_id in 1..MAX_CPUS {
                 unmap_guard_page(
                     manager,
@@ -520,10 +559,10 @@ pub fn install_ist_guard_pages_before_smp(
                 );
                 unmap_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
                 unmap_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
-                unmap_guard_page(manager, kpti_entry_guard_page(cpu_id), cpu_id, "kpti-entry");
             }
         });
     }
+    kernel_core::register_kpti_bss_guard_predicate(is_kpti_bss_guard_page);
     IST_GUARDS_PREPARED.store(true, Ordering::Release);
 }
 
@@ -536,6 +575,9 @@ pub unsafe fn set_ist_stack(index: usize, stack_top: VirtAddr) {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id < MAX_CPUS && index < 7 {
         PER_CPU_TSS[cpu_id].interrupt_stack_table[index] = stack_top;
+        if cpu_id == 0 {
+            kernel_core::record_bsp_ist_stack_top(index, stack_top.as_u64());
+        }
     }
 }
 
@@ -605,7 +647,6 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
             );
             verify_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
             verify_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
-            verify_guard_page(manager, kpti_entry_guard_page(cpu_id), cpu_id, "kpti-entry");
         });
     }
 

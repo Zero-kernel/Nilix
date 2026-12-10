@@ -223,6 +223,10 @@ pub use process::{
     MAX_FD,
     NGROUPS_MAX,
 };
+pub use security::{
+    record_bsp_ist_stack_top, register_kpti_bss_guard_predicate, KPTI_USER_ENTRY_STACK_SLOT_BYTES,
+    KPTI_USER_ENTRY_STACK_VA_BASE,
+};
 pub use user_stack::{build_initial_user_stack, StackCreds, UserStackLayout};
 // Re-export capability types for convenience
 pub use cap::{

@@ -122,8 +122,9 @@ fn checked_phys_add(base: PhysAddr, offset: u64) -> Option<PhysAddr> {
 /// (LEAD-KSTACK-WINDOW-1, `mm::KSTACK_REGION_BASE`)
 const KERNEL_STACK_REGION_BASE: u64 = 0xFFFF_FFFF_7000_0000;
 
-/// 双重错误栈区域基址
-/// 同样位于 PML4[511] 的未映射 PDPT 槽位中
+/// 双重错误栈区域保留边界（保留用于验证 BSP_STACK_REGION_BASE 不越界；
+/// 实际 BSP IST0 保持指向 `.kpti.bss` 内带守护页的 `BSP_DOUBLE_FAULT_STACK`，
+/// 确保在用户态 KPTI 页表下发生 #DF 时硬件仍能压栈而不触发三重错误）。
 const DOUBLE_FAULT_STACK_REGION_BASE: u64 = 0xFFFF_FFFF_6F00_0000;
 
 /// Approach A: the BSP's boot, shell and idle stack (guard page
@@ -302,45 +303,13 @@ pub unsafe fn install() -> Result<(), GuardPageError> {
             Err(e) => return Err(e),
         };
 
-        // 立即更新 RSP0，即使后续 IST 设置失败也能保护内核栈
+        // 立即更新 RSP0，保护 BSP 内核栈
         arch::set_kernel_stack(kernel_stack_top.as_u64());
 
-        // 2. 安装双重错误栈（IST0）
-        let double_fault_stack_result = map_guarded_stack(
-            mgr,
-            &mut frame_alloc,
-            VirtAddr::new(DOUBLE_FAULT_STACK_REGION_BASE),
-            arch::DOUBLE_FAULT_STACK_SIZE,
-        );
-
-        let double_fault_stack_top = match double_fault_stack_result {
-            Ok(top) => top,
-            Err(e) => {
-                // 内核栈已设置，IST 设置失败
-                // 打印警告但继续运行（内核栈仍受保护）
-                klog!(Warn, "  Warning: Failed to set up IST guard stack: {:?}", e);
-                klog!(
-                    Warn,
-                    "  Double-fault handler will use static stack (less safe)"
-                );
-                // 仍然返回成功，因为内核栈已设置
-                klog!(Info, "  Guard page stack installed (partial):");
-                klog!(
-                    Info,
-                    "    - Kernel stack: 0x{:x} ({}KB + 4KB guard)",
-                    kernel_stack_top.as_u64(),
-                    arch::KERNEL_STACK_SIZE / 1024
-                );
-                return Ok(());
-            }
-        };
-
-        // 3. 更新 IST0
-        arch::set_ist_stack(
-            arch::DOUBLE_FAULT_IST_INDEX as usize,
-            double_fault_stack_top,
-        );
-
+        // 2. 保持 BSP IST0 指向 `.kpti.bss` 中的静态 `BSP_DOUBLE_FAULT_STACK`：
+        //    `arch::gdt::install_ist_guard_pages_before_smp()` 会取消映射其底部 4 KiB
+        //    作为守护页，同时该栈位于 KPTI 入口岛 `.kpti.bss` 内，因此在用户态
+        //    `kpti_user_cr3` 下发生 #DF 时仍保持可访问（不会因 PDPT[509] 缺页而三重错误）。
         klog!(Info, "  Guard page stacks installed:");
         klog!(
             Info,
@@ -350,9 +319,8 @@ pub unsafe fn install() -> Result<(), GuardPageError> {
         );
         klog!(
             Info,
-            "    - Double-fault IST: 0x{:x} ({}KB + 4KB guard)",
-            double_fault_stack_top.as_u64(),
-            arch::DOUBLE_FAULT_STACK_SIZE / 1024
+            "    - Double-fault IST: 0x{:x} (static .kpti.bss stack + 4KB guard)",
+            security::bsp_ist_stack_top(arch::DOUBLE_FAULT_IST_INDEX as usize)
         );
 
         Ok(())

@@ -66,14 +66,18 @@ use x86_64::VirtAddr;
 
 // Re-export public types
 pub use kaslr::{
-    enable_partial_kaslr, get_kernel_layout, init as init_kaslr, install_kpti_context,
-    is_kaslr_enabled, is_kpti_enabled, is_partial_kaslr_enabled, kernel_stack_slide,
-    kpti_island_ranges, partial_kaslr_status, randomized_interp_base, randomized_mmap_base,
-    randomized_pie_base, randomized_user_stack_top, randomized_vdso_vvar_base, text_kaslr_status,
-    BootKaslrState, KernelLayout, KptiContext, KptiIslandRanges, PartialKaslrFeature,
-    PartialKaslrStatus, TextKaslrStatus, TrampolineDesc, INTERP_ASLR_MAX_OFFSET, KERNEL_PHYS_BASE,
-    KERNEL_VIRT_BASE, KSTACK_MAX_SLIDE, PIE_ASLR_MAX_OFFSET, USER_STACK_ASLR_GRANULARITY,
-    USER_STACK_ASLR_MAX_OFFSET, VDSO_VVAR_PAIR_SIZE,
+    bsp_ist_stack_top, enable_partial_kaslr, get_kernel_layout, init as init_kaslr,
+    install_kpti_context, is_kaslr_enabled, is_kpti_bss_guard_page, is_kpti_enabled,
+    is_partial_kaslr_enabled, kernel_stack_slide, kpti_island_ranges, partial_kaslr_status,
+    randomized_interp_base, randomized_mmap_base, randomized_pie_base, randomized_user_stack_top,
+    randomized_vdso_vvar_base, record_bsp_ist_stack_top, register_kpti_bss_guard_predicate,
+    text_kaslr_status, BootKaslrState, KernelLayout, KptiContext, KptiIslandRanges,
+    PartialKaslrFeature, PartialKaslrStatus, TextKaslrStatus, TrampolineDesc,
+    INTERP_ASLR_MAX_OFFSET, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, KPTI_USER_ENTRY_STACK_PAGES,
+    KPTI_USER_ENTRY_STACK_PDPT_INDEX, KPTI_USER_ENTRY_STACK_PD_INDEX,
+    KPTI_USER_ENTRY_STACK_SLOT_BYTES, KPTI_USER_ENTRY_STACK_VA_BASE, KSTACK_MAX_SLIDE,
+    PIE_ASLR_MAX_OFFSET, USER_STACK_ASLR_GRANULARITY, USER_STACK_ASLR_MAX_OFFSET,
+    VDSO_VVAR_PAIR_SIZE,
 };
 pub use kptr::{kptr_strongly_seeded, KptrGuard};
 pub use memory_hardening::{

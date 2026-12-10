@@ -499,16 +499,20 @@ macro_rules! define_idt_stub_no_err {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
-                // KPTI: if entered from Ring 3 (on KPTI_ENTRY_STACK), relocate the
-                // 20-qword frame onto this task's private kernel stack before calling Rust.
-                "mov rax, [rsp + {gpr_bytes} + 8]",
-                "test al, 3",
+                // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+                // stack (`rsp >= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword
+                // frame from its direct-map alias onto this task's private kernel stack.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
                 "jz 15f",
                 "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
                 "test rdi, rdi",
                 "jz 15f",
+                "sub rsi, {frame_bytes}",
                 "sub rdi, {frame_bytes}",
-                "mov rsi, rsp",
                 "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
@@ -526,18 +530,16 @@ macro_rules! define_idt_stub_no_err {
                 "test al, 3",
                 "jz 2f",
                 "cli",
-                // KPTI: copy the 20-qword frame back onto this CPU's KPTI entry stack
-                // (mapped in user_cr3) before switching CR3 back to user mode.
-                "mov rdi, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
+                // KPTI: copy the 20-qword frame into this address space's private
+                // entry-stack slot (direct-map alias) before switching CR3.
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
                 "test rdi, rdi",
                 "jz 16f",
                 "sub rdi, {frame_bytes}",
                 "mov rsi, rsp",
-                "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
                 "rep movsq",
-                "mov rsp, rax",
                 "16:",
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
@@ -546,6 +548,11 @@ macro_rules! define_idt_stub_no_err {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -567,8 +574,10 @@ macro_rules! define_idt_stub_no_err {
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
                 percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
-                percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
@@ -614,15 +623,19 @@ macro_rules! define_idt_stub_err {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
-                // KPTI: relocate the 21-qword frame onto this task's private kernel stack.
-                "mov rax, [rsp + {gpr_bytes} + 16]",
-                "test al, 3",
+                // KPTI: relocate the 21-qword frame from the private entry-stack
+                // direct-map alias onto this task's private kernel stack.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
                 "jz 15f",
                 "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
                 "test rdi, rdi",
                 "jz 15f",
+                "sub rsi, {frame_bytes}",
                 "sub rdi, {frame_bytes}",
-                "mov rsi, rsp",
                 "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
@@ -641,17 +654,16 @@ macro_rules! define_idt_stub_err {
                 "test al, 3",
                 "jz 2f",
                 "cli",
-                // KPTI: copy the 21-qword frame back onto this CPU's KPTI entry stack.
-                "mov rdi, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
+                // KPTI: copy the 21-qword frame into this address space's private
+                // entry-stack slot (direct-map alias) before switching CR3.
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
                 "test rdi, rdi",
                 "jz 16f",
                 "sub rdi, {frame_bytes}",
                 "mov rsi, rsp",
-                "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
                 "rep movsq",
-                "mov rsp, rax",
                 "16:",
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
@@ -660,6 +672,11 @@ macro_rules! define_idt_stub_err {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -683,8 +700,10 @@ macro_rules! define_idt_stub_err {
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
                 percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
-                percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
@@ -928,17 +947,21 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
-                // KPTI: if entered from Ring 3 (on KPTI_ENTRY_STACK), relocate the
-                // 21-qword frame onto this task's private kernel stack so #PF can
-                // re-enable interrupts, sleep (userfaultfd/demand-page), or migrate CPUs.
-                "mov rax, [rsp + {gpr_bytes} + 16]",
-                "test al, 3",
+                // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+                // stack, relocate the 21-qword frame from its direct-map alias onto this
+                // task's private kernel stack so #PF can re-enable interrupts, sleep
+                // (userfaultfd/demand-page), or migrate CPUs.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
                 "jz 15f",
                 "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
                 "test rdi, rdi",
                 "jz 15f",
+                "sub rsi, {frame_bytes}",
                 "sub rdi, {frame_bytes}",
-                "mov rsi, rsp",
                 "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
@@ -958,17 +981,16 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "test al, 3",
                 "jz 2f",
                 "cli",
-                // KPTI: copy the 21-qword frame back onto this CPU's KPTI entry stack.
-                "mov rdi, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
+                // KPTI: copy the 21-qword frame into this address space's private
+                // entry-stack slot (direct-map alias) before switching CR3.
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
                 "test rdi, rdi",
                 "jz 16f",
                 "sub rdi, {frame_bytes}",
                 "mov rsi, rsp",
-                "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
                 "rep movsq",
-                "mov rsp, rax",
                 "16:",
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
@@ -977,6 +999,11 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -999,8 +1026,10 @@ macro_rules! define_idt_stub_err_with_gprs {
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
                 percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
-                percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
@@ -1078,18 +1107,22 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "mov cr3, rax",
                 "mov r14d, 1",
                 "2:",
-                // KPTI: for Ring-3 #DB/#BP (arrived on TSS.RSP0 = KPTI_ENTRY_STACK),
-                // relocate the 20-qword frame onto this task's private kernel stack so
+                // KPTI: for Ring-3 #DB/#BP (arrived on user-only per-address-space entry
+                // stack `>= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword frame
+                // from its direct-map alias onto this task's private kernel stack so
                 // ptrace stops and signal delivery can sleep, enable IRQs, or migrate CPUs.
                 // Preserves r12d/r13/r14d.
-                "mov rax, [rsp + {gpr_bytes} + 8]",
-                "test al, 3",
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
                 "jz 15f",
                 "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
                 "test rdi, rdi",
                 "jz 15f",
+                "sub rsi, {frame_bytes}",
                 "sub rdi, {frame_bytes}",
-                "mov rsi, rsp",
                 "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
@@ -1103,27 +1136,32 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "cld",
                 "call {body}",
                 "mov rsp, rbp",
-                // KPTI: for Ring-3 #DB/#BP return, copy the 20-qword frame back onto
-                // this CPU's KPTI entry stack (mapped in user_cr3) before restoring CR3.
+                // KPTI: for Ring-3 #DB/#BP return, copy the 20-qword frame into this
+                // address space's private entry-stack slot (direct-map alias) and set
+                // r14d bit 1 so RSP pivots to the user-CR3 VA alias after CR3 restore.
                 "mov rax, [rsp + {gpr_bytes} + 8]",
                 "test al, 3",
                 "jz 16f",
                 "cli",
-                "mov rdi, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
                 "test rdi, rdi",
                 "jz 16f",
                 "sub rdi, {frame_bytes}",
                 "mov rsi, rsp",
-                "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
                 "rep movsq",
-                "mov rsp, rax",
+                "or r14d, 2",
                 "16:",
-                "test r14d, r14d",
+                "test r14d, 1",
                 "jz 3f",
                 "mov cr3, r13",
                 "3:",
+                "test r14d, 2",
+                "jz 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "test r12d, r12d",
                 "jz 4f",
                 "swapgs",
@@ -1148,8 +1186,10 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
                 percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
-                percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 body = sym $body,
             );
@@ -1204,6 +1244,18 @@ macro_rules! define_hw_irq_stub {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
+                // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+                // stack, remap `rsp` to its direct-map alias under `kernel_cr3` (zero
+                // copy: hardware IRQs run with IF=0 on HARDIRQ_STACK and never sleep).
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rax, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rax, rax",
+                "jz 15f",
+                "sub rax, {frame_bytes}",
+                "mov rsp, rax",
+                "15:",
                 // rdi = &mut InterruptStackFrameValue (lives on the interrupted stack).
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
@@ -1238,6 +1290,11 @@ macro_rules! define_hw_irq_stub {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -1257,6 +1314,10 @@ macro_rules! define_hw_irq_stub {
                 "pop rax",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
@@ -3301,18 +3362,23 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "je 1f",
         "mov cr3, rax",
         "1:",
-        // KPTI: if entered from Ring 3 (hardware pushed onto TSS.RSP0 = KPTI_ENTRY_STACK),
-        // relocate the 20-qword frame onto this task's private kernel stack so Phase 2
-        // (`timer_irq_exit_user`) can preempt, deliver signals, or migrate CPUs safely.
-        // Placed AFTER label `1:` so `mitigation_check.py`'s entry CS-guard remains exact.
-        "mov rax, [rsp + {gpr_bytes} + 8]",
-        "test al, 3",
+        // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+        // stack (`rsp >= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword
+        // frame from its direct-map alias onto this task's private kernel stack so
+        // Phase 2 (`timer_irq_exit_user`) can preempt, deliver signals, or migrate
+        // CPUs safely. Placed AFTER label `1:` so `mitigation_check.py`'s entry
+        // CS-guard remains exact.
+        "mov rax, {kpti_tramp_va_base}",
+        "cmp rsp, rax",
+        "jb 15f",
+        "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "test rsi, rsi",
         "jz 15f",
         "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
         "test rdi, rdi",
         "jz 15f",
+        "sub rsi, {frame_bytes}",
         "sub rdi, {frame_bytes}",
-        "mov rsi, rsp",
         "mov rax, rdi",
         "mov ecx, {frame_qwords}",
         "cld",
@@ -3358,20 +3424,20 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "call {user_exit_body}",
         "mov rsp, rbp",
         "cli",
-        // KPTI: copy the (possibly signal-modified) 20-qword frame back onto this
-        // CPU's KPTI entry stack (mapped in user_cr3) before switching CR3 back to
-        // user mode. Placed BEFORE the exit CS-guard so `mitigation_check.py`'s
-        // adjacency check remains exact.
-        "mov rdi, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
+        // KPTI: copy the (possibly signal-modified) 20-qword frame into this
+        // address space's private entry-stack slot (via its direct-map alias)
+        // before switching CR3 back to user mode. `rsp` remains on the task
+        // kernel stack across the exit CS-guard so `mitigation_check.py`'s
+        // adjacency check remains exact, then pivots to the user-CR3 VA alias
+        // immediately after `mov cr3, rax`.
+        "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
         "test rdi, rdi",
         "jz 16f",
         "sub rdi, {frame_bytes}",
         "mov rsi, rsp",
-        "mov rax, rdi",
         "mov ecx, {frame_qwords}",
         "cld",
         "rep movsq",
-        "mov rsp, rax",
         "16:",
         // Re-verify hardware-frame CS.RPL directly adjacent to KPTI user-CR3
         // restore + swapgs (defense-in-depth and satisfies mitigation_check.py).
@@ -3386,6 +3452,11 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "je 3f",
         "mov cr3, rax",
         "3:",
+        "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+        "je 31f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+        "sub rsp, {frame_bytes}",
+        "31:",
         "swapgs",
         "2:",
         // Restore in reverse push order.
@@ -3408,8 +3479,10 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         gpr_bytes = const IRQ_GPR_FRAME_BYTES,
         frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
         frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
+        kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
         percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
-        percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+        percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
         percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
