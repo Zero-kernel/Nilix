@@ -546,6 +546,12 @@ pub const E820_MAX_ENTRIES_ZEROPAGE: usize = 128;
 pub const E820_TYPE_RAM: u32 = 1;
 /// Linux E820 memory type for reserved regions (`E820_RESERVED`).
 pub const E820_TYPE_RESERVED: u32 = 2;
+/// Linux E820 memory type for ACPI reclaimable tables (`E820_ACPI`).
+pub const E820_TYPE_ACPI: u32 = 3;
+/// Linux E820 memory type for ACPI non-volatile storage (`E820_NVS`).
+pub const E820_TYPE_NVS: u32 = 4;
+/// Linux E820 memory type for unusable memory (`E820_UNUSABLE`).
+pub const E820_TYPE_UNUSABLE: u32 = 5;
 /// Linux x86-64 64-bit boot protocol entry offset (`startup_64 = load_addr + 0x200`).
 pub const BZIMAGE_ENTRY_64_OFFSET: u64 = 0x200;
 /// Minimum physical load address for bzImage payloads and boot structures (1 MiB,
@@ -766,6 +772,28 @@ pub fn parse_bzimage_load_segments_with_ram_and_rsdp(
     ram_spans: &[(u64, u64)],
     acpi_rsdp_addr: u64,
 ) -> Result<ParsedBzImage, SyscallError> {
+    parse_bzimage_load_segments_with_platform(
+        kernel_bytes,
+        initrd_bytes,
+        cmdline,
+        ram_spans,
+        &[],
+        acpi_rsdp_addr,
+    )
+}
+
+/// Parse a Linux x86-64 `bzImage` image with explicit writable RAM spans (for
+/// segment placement), optional typed E820 memory map entries `(start, end, type)`
+/// (preserving firmware ACPI/NVS/Reserved ranges in `boot_params.e820_table`),
+/// and firmware ACPI RSDP physical address (`0` if absent).
+pub fn parse_bzimage_load_segments_with_platform(
+    kernel_bytes: &[u8],
+    initrd_bytes: &[u8],
+    cmdline: &str,
+    ram_spans: &[(u64, u64)],
+    e820_map: &[(u64, u64, u32)],
+    acpi_rsdp_addr: u64,
+) -> Result<ParsedBzImage, SyscallError> {
     if !is_bzimage_header(kernel_bytes) {
         return Err(SyscallError::ENOEXEC);
     }
@@ -862,7 +890,14 @@ pub fn parse_bzimage_load_segments_with_ram_and_rsdp(
             .try_into()
             .unwrap(),
     ) as u64;
+    let relocatable = kernel_bytes[BP_OFF_RELOCATABLE] != 0;
+    // Linux `startup_64` decrements `boot_params.hdr.kernel_alignment` in EAX
+    // when relocating (`decl %eax`), which turns `0` into `0xffffffff` and
+    // rounds the base up to a 4 GiB boundary outside the staged segment.
     let kernel_align = if raw_align == 0 {
+        if relocatable {
+            return Err(SyscallError::ENOEXEC);
+        }
         BZIMAGE_DEFAULT_ALIGNMENT
     } else {
         if raw_align < KEXEC_PAGE_SIZE as u64 || !raw_align.is_power_of_two() {
@@ -870,7 +905,6 @@ pub fn parse_bzimage_load_segments_with_ram_and_rsdp(
         }
         raw_align
     };
-    let relocatable = kernel_bytes[BP_OFF_RELOCATABLE] != 0;
     let raw_initrd_max = u32::from_le_bytes(
         kernel_bytes[BP_OFF_INITRD_ADDR_MAX..BP_OFF_INITRD_ADDR_MAX + 4]
             .try_into()
@@ -1098,24 +1132,46 @@ pub fn parse_bzimage_load_segments_with_ram_and_rsdp(
     };
 
     // Linux `append_e820_table` rejects a 1-entry E820 map (`nr_entries < 2`).
-    // When usable RAM coalesces into a single span, include an accurate
-    // non-overlapping `E820_RESERVED` region (the legacy VGA/BIOS ROM hole
-    // `[0xA0000, 0x100000)` when RAM starts at/above 1 MiB, or a trailing page
-    // guard immediately after the span otherwise) in sorted address order.
-    let valid_spans = ram_spans
-        .iter()
-        .filter(|&&(s, e)| e > s)
-        .take(E820_MAX_ENTRIES_ZEROPAGE)
-        .count();
-    let single_ram_span = if valid_spans == 1 {
-        ram_spans.iter().copied().find(|&(s, e)| e > s)
-    } else {
-        None
-    };
+    // When a full typed firmware E820 map is available, emit all recorded
+    // entries (preserving `E820_TYPE_RAM`, `E820_TYPE_ACPI`, `E820_TYPE_NVS`,
+    // `E820_TYPE_RESERVED`, etc.); otherwise synthesize from `ram_spans`.
+    // If only a single valid entry exists, include an accurate non-overlapping
+    // `E820_RESERVED` region in sorted address order so `e820_entries >= 2`.
     const LEGACY_BIOS_HOLE_START: u64 = 0x000a_0000;
     const LEGACY_BIOS_HOLE_SIZE: u64 = 0x0006_0000;
+    let use_typed_e820 = e820_map.iter().any(|&(_, e, _)| e > 0);
+    let (valid_entries, single_span) = if use_typed_e820 {
+        let cnt = e820_map
+            .iter()
+            .filter(|&&(s, e, _)| e > s)
+            .take(E820_MAX_ENTRIES_ZEROPAGE)
+            .count();
+        let single = if cnt == 1 {
+            e820_map
+                .iter()
+                .copied()
+                .find(|&(s, e, _)| e > s)
+                .map(|(s, e, _)| (s, e))
+        } else {
+            None
+        };
+        (cnt, single)
+    } else {
+        let cnt = ram_spans
+            .iter()
+            .filter(|&&(s, e)| e > s)
+            .take(E820_MAX_ENTRIES_ZEROPAGE)
+            .count();
+        let single = if cnt == 1 {
+            ram_spans.iter().copied().find(|&(s, e)| e > s)
+        } else {
+            None
+        };
+        (cnt, single)
+    };
+    let _ = valid_entries;
     let prepend_bios_reserved =
-        single_ram_span.is_some_and(|(s, _)| s >= LEGACY_BIOS_HOLE_START + LEGACY_BIOS_HOLE_SIZE);
+        single_span.is_some_and(|(s, _)| s >= LEGACY_BIOS_HOLE_START + LEGACY_BIOS_HOLE_SIZE);
     if prepend_bios_reserved {
         let _ = write_e820(
             LEGACY_BIOS_HOLE_START,
@@ -1123,15 +1179,26 @@ pub fn parse_bzimage_load_segments_with_ram_and_rsdp(
             E820_TYPE_RESERVED,
         );
     }
-    for &(span_start, span_end) in ram_spans {
-        if span_end <= span_start {
-            continue;
+    if use_typed_e820 {
+        for &(span_start, span_end, entry_type) in e820_map {
+            if span_end <= span_start {
+                continue;
+            }
+            if !write_e820(span_start, span_end - span_start, entry_type) {
+                break;
+            }
         }
-        if !write_e820(span_start, span_end - span_start, E820_TYPE_RAM) {
-            break;
+    } else {
+        for &(span_start, span_end) in ram_spans {
+            if span_end <= span_start {
+                continue;
+            }
+            if !write_e820(span_start, span_end - span_start, E820_TYPE_RAM) {
+                break;
+            }
         }
     }
-    if let Some((_, span_end)) = single_ram_span.filter(|&(_, end)| {
+    if let Some((_, span_end)) = single_span.filter(|&(_, end)| {
         !prepend_bios_reserved && end.checked_add(KEXEC_PAGE_SIZE as u64).is_some()
     }) {
         let _ = write_e820(span_end, KEXEC_PAGE_SIZE as u64, E820_TYPE_RESERVED);
@@ -1212,12 +1279,15 @@ pub fn parse_bzimage_load_segments(
     cmdline: &str,
 ) -> Result<ParsedBzImage, SyscallError> {
     let mut ram_spans = [(0u64, 0u64); E820_MAX_ENTRIES_ZEROPAGE];
-    let count = mm::copy_usable_ram_spans(&mut ram_spans);
-    parse_bzimage_load_segments_with_ram_and_rsdp(
+    let ram_count = mm::copy_usable_ram_spans(&mut ram_spans);
+    let mut e820_map = [(0u64, 0u64, 0u32); E820_MAX_ENTRIES_ZEROPAGE];
+    let e820_count = mm::copy_boot_e820_map(&mut e820_map);
+    parse_bzimage_load_segments_with_platform(
         kernel_bytes,
         initrd_bytes,
         cmdline,
-        &ram_spans[..count],
+        &ram_spans[..ram_count],
+        &e820_map[..e820_count],
         mm::acpi_rsdp_address(),
     )
 }
@@ -3017,6 +3087,43 @@ mod tests {
             &[(0x70000, 0x9f000), (0x0010_0000, 0x0400_0000)],
             0x60000
         ));
+        // Zero kernel_alignment on a relocatable image must be rejected
+        // (Linux `startup_64` decrements EAX, turning 0 into 0xffffffff).
+        let mut zero_align_reloc = bz.clone();
+        zero_align_reloc[BP_OFF_KERNEL_ALIGNMENT..BP_OFF_KERNEL_ALIGNMENT + 4].fill(0);
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&zero_align_reloc, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Typed firmware E820 map preserves ACPI Reclaim & ACPI NVS ranges while
+        // still placing segments strictly in writable `ram_spans`.
+        let typed_e820 = [
+            (0x0010_0000u64, 0x0400_0000u64, E820_TYPE_RAM),
+            (0x0400_0000u64, 0x0401_0000u64, E820_TYPE_ACPI),
+            (0x0401_0000u64, 0x0403_0000u64, E820_TYPE_NVS),
+        ];
+        let parsed_e820 = parse_bzimage_load_segments_with_platform(
+            &bz,
+            &[],
+            "",
+            &[(0x0010_0000u64, 0x0400_0000u64)],
+            &typed_e820,
+            test_rsdp,
+        )
+        .unwrap();
+        let bp_e820 = &parsed_e820.segments[1].data;
+        assert_eq!(bp_e820[BP_OFF_E820_ENTRIES], 3);
+        let t1 = u32::from_le_bytes(
+            bp_e820[BP_OFF_E820_TABLE + 36..BP_OFF_E820_TABLE + 40]
+                .try_into()
+                .unwrap(),
+        );
+        let t2 = u32::from_le_bytes(
+            bp_e820[BP_OFF_E820_TABLE + 56..BP_OFF_E820_TABLE + 60]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!((t1, t2), (E820_TYPE_ACPI, E820_TYPE_NVS));
         // Interior NUL or oversized cmdline rejected with EINVAL; exact `cmdline_size`
         // bytes (excluding NUL) is accepted per Linux boot protocol.
         assert!(matches!(

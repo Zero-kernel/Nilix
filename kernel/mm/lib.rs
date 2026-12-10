@@ -91,7 +91,7 @@ pub use heap_budget::{
     TRANSIENT_PEAK_BYTES,
 };
 pub use memory::{
-    acpi_rsdp_address, compute_heap_scale_for_ram, copy_usable_ram_spans,
+    acpi_rsdp_address, compute_heap_scale_for_ram, copy_boot_e820_map, copy_usable_ram_spans,
     cow_refcount_slot_for_phys, drain_slab_per_cpu_caches, emergency_heap_base,
     emergency_heap_free_bytes, heap_free_bytes, heap_peak_used_bytes, heap_scale_factor,
     heap_used_bytes, is_range_covered_by_spans, is_usable_ram_range, managed_physical_total_pages,
