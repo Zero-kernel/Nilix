@@ -19,7 +19,7 @@
 //!   after the shootdown completes.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
@@ -79,11 +79,16 @@ pub enum CollapseOutcome {
     AllocFailed,
 }
 
-/// Resumable `(pid, va)` scanner cursor across bounded `khugepaged` passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Resumable `(pid, va)` scanner cursor carried across `khugepaged` wakeups,
+/// including sweep-wide weak references to visited `MmState` instances so
+/// multi-pass scans deduplicate shared `CLONE_VM` threads across sleep
+/// boundaries without raw-pointer aliasing hazards.
+#[derive(Debug, Clone)]
 pub struct ScanCursor {
     pub pid: Option<ProcessId>,
     pub next_va: usize,
+    visited_mms: [Option<Weak<OwnerCpuMutex<MmState>>>; 64],
+    visited_mm_len: usize,
 }
 
 impl ScanCursor {
@@ -91,6 +96,42 @@ impl ScanCursor {
         Self {
             pid: None,
             next_va: 0,
+            visited_mms: [const { None }; 64],
+            visited_mm_len: 0,
+        }
+    }
+
+    fn reset_sweep(&mut self) {
+        self.pid = None;
+        self.next_va = 0;
+        for slot in &mut self.visited_mms[..self.visited_mm_len] {
+            *slot = None;
+        }
+        self.visited_mm_len = 0;
+    }
+
+    fn has_visited_mm(&self, mm: &Arc<OwnerCpuMutex<MmState>>) -> bool {
+        self.visited_mms[..self.visited_mm_len]
+            .iter()
+            .flatten()
+            .any(|w| w.upgrade().is_some_and(|live| Arc::ptr_eq(&live, mm)))
+    }
+
+    fn record_visited_mm(&mut self, mm: &Arc<OwnerCpuMutex<MmState>>) {
+        if self.has_visited_mm(mm) {
+            return;
+        }
+        if self.visited_mm_len < self.visited_mms.len() {
+            self.visited_mms[self.visited_mm_len] = Some(Arc::downgrade(mm));
+            self.visited_mm_len += 1;
+            return;
+        }
+        // Reuse any dead slot from an exited address space if full.
+        for slot in &mut self.visited_mms {
+            if slot.as_ref().is_none_or(|w| w.strong_count() == 0) {
+                *slot = Some(Arc::downgrade(mm));
+                return;
+            }
         }
     }
 }
@@ -832,12 +873,10 @@ pub fn collapse_huge_2m_page(
 enum CandidateSearch {
     Found {
         va_2m: usize,
-        mm_ptr: usize,
         skipped_spans: usize,
     },
     BudgetExhausted {
         next_va: usize,
-        mm_ptr: usize,
         checked_spans: usize,
     },
     EndOfMm {
@@ -862,7 +901,6 @@ fn next_candidate_2m_span(
     {
         return CandidateSearch::EndOfMm { checked_spans: 0 };
     }
-    let mm_ptr = Arc::as_ptr(&proc.mm) as usize;
     let Some(mm_guard) = proc.mm.try_lock() else {
         return CandidateSearch::EndOfMm { checked_spans: 0 };
     };
@@ -889,7 +927,6 @@ fn next_candidate_2m_span(
             if entries_visited > max_entries {
                 return CandidateSearch::BudgetExhausted {
                     next_va: r_start.max(min_va),
-                    mm_ptr,
                     checked_spans: checked_spans.max(1),
                 };
             }
@@ -910,14 +947,12 @@ fn next_candidate_2m_span(
                 if checked_spans >= max_checks {
                     return CandidateSearch::BudgetExhausted {
                         next_va: va_2m,
-                        mm_ptr,
                         checked_spans,
                     };
                 }
                 if vma_allows_thp_collapse(&mm_guard, va_2m, mode).is_some() {
                     return CandidateSearch::Found {
                         va_2m,
-                        mm_ptr,
                         skipped_spans: checked_spans,
                     };
                 }
@@ -947,7 +982,6 @@ fn next_candidate_2m_span(
         if entries_visited > max_entries {
             return CandidateSearch::BudgetExhausted {
                 next_va: base.max(min_va),
-                mm_ptr,
                 checked_spans: checked_spans.max(1),
             };
         }
@@ -974,14 +1008,12 @@ fn next_candidate_2m_span(
             if checked_spans >= max_checks {
                 return CandidateSearch::BudgetExhausted {
                     next_va: va_2m,
-                    mm_ptr,
                     checked_spans,
                 };
             }
             if vma_allows_thp_collapse(&mm_guard, va_2m, mode).is_some() {
                 return CandidateSearch::Found {
                     va_2m,
-                    mm_ptr,
                     skipped_spans: checked_spans,
                 };
             }
@@ -1022,8 +1054,6 @@ pub fn run_khugepaged_scan_pass(
     let mut pages_collapsed = 0usize;
     let mut alloc_failed = false;
     let mut completed_full_scan = false;
-    let mut visited_mms = [0usize; 32];
-    let mut visited_mm_len = 0usize;
     let mut procs_checked = 0usize;
 
     record_khugepaged_scan_run();
@@ -1044,8 +1074,7 @@ pub fn run_khugepaged_scan_pass(
         };
         let Some((pid, process)) = target_proc else {
             // Reached the end of PROCESS_TABLE: reset cursor and count one full sweep.
-            cursor.pid = None;
-            cursor.next_va = 0;
+            cursor.reset_sweep();
             completed_full_scan = true;
             record_khugepaged_full_scan();
             break;
@@ -1053,17 +1082,44 @@ pub fn run_khugepaged_scan_pass(
         cursor.pid = Some(pid);
         procs_checked += 1;
 
+        // Deduplicate shared `CLONE_VM` threads across the entire sweep before
+        // scanning a new process's VMAs.
+        if cursor.next_va == 0 {
+            let mm_arc = process.try_lock().and_then(|p| {
+                if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || p.memory_space == 0
+                {
+                    None
+                } else {
+                    Some(Arc::clone(&p.mm))
+                }
+            });
+            if let Some(mm_arc) = mm_arc {
+                if cursor.has_visited_mm(&mm_arc) {
+                    match find_next_live_user_process(Some(pid)) {
+                        Some((next_pid, _)) => cursor.pid = Some(next_pid),
+                        None => {
+                            cursor.reset_sweep();
+                            completed_full_scan = true;
+                            record_khugepaged_full_scan();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                cursor.record_visited_mm(&mm_arc);
+            }
+        }
+
         let remaining_budget = max_pmds.saturating_sub(pmds_scanned).max(1);
-        let (va_2m, mm_ptr, skipped_spans) =
+        let (va_2m, skipped_spans) =
             match next_candidate_2m_span(&process, cursor.next_va, mode, remaining_budget) {
                 CandidateSearch::Found {
                     va_2m,
-                    mm_ptr,
                     skipped_spans,
-                } => (va_2m, mm_ptr, skipped_spans),
+                } => (va_2m, skipped_spans),
                 CandidateSearch::BudgetExhausted {
                     next_va,
-                    mm_ptr: _,
                     checked_spans,
                 } => {
                     cursor.next_va = next_va;
@@ -1076,7 +1132,7 @@ pub fn run_khugepaged_scan_pass(
                     match find_next_live_user_process(Some(pid)) {
                         Some((next_pid, _)) => cursor.pid = Some(next_pid),
                         None => {
-                            cursor.pid = None;
+                            cursor.reset_sweep();
                             completed_full_scan = true;
                             record_khugepaged_full_scan();
                             break;
@@ -1085,24 +1141,6 @@ pub fn run_khugepaged_scan_pass(
                     continue;
                 }
             };
-
-        // Deduplicate shared `CLONE_VM` threads within one pass when starting a new mm.
-        if cursor.next_va == 0 && visited_mms[..visited_mm_len].contains(&mm_ptr) {
-            match find_next_live_user_process(Some(pid)) {
-                Some((next_pid, _)) => cursor.pid = Some(next_pid),
-                None => {
-                    cursor.pid = None;
-                    completed_full_scan = true;
-                    record_khugepaged_full_scan();
-                    break;
-                }
-            }
-            continue;
-        }
-        if !visited_mms[..visited_mm_len].contains(&mm_ptr) && visited_mm_len < visited_mms.len() {
-            visited_mms[visited_mm_len] = mm_ptr;
-            visited_mm_len += 1;
-        }
 
         cursor.next_va = va_2m.saturating_add(HUGE_PAGE_2M_SIZE);
         pmds_scanned = pmds_scanned.saturating_add(skipped_spans.saturating_add(1));

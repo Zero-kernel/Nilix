@@ -10736,6 +10736,11 @@ fn split_single_2m_huge_page_for_process(
                             va_2m,
                             va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE),
                         );
+                        // Charge and record the replacement PT BEFORE releasing
+                        // `proc`/`mm` locks so a concurrent `munmap` cannot
+                        // prune and free the PT before it enters the ledger.
+                        mm.record_pt_charge(&[pt_frame]);
+                        cgroup::charge_memory_forced(proc.cgroup_id, 0x1000);
                         (Ok(Some(pt_frame)), is_cur)
                     }
                     Some(Ok(None)) => (Ok(None), is_cur),
@@ -10766,8 +10771,6 @@ pub(crate) fn split_huge_pages_in_range(
     start: usize,
     len: usize,
 ) -> Result<(), SyscallError> {
-    use x86_64::structures::paging::PhysFrame;
-
     if len == 0 {
         return Ok(());
     }
@@ -10776,33 +10779,14 @@ pub(crate) fn split_huge_pages_in_range(
     let Some(end) = start.checked_add(len) else {
         return Err(SyscallError::ENOMEM);
     };
-    let span_count = ((end - 1) & !mask).saturating_sub(first_2m) / mm::HUGE_PAGE_2M_SIZE + 1;
-    let mut new_pts: vec::Vec<PhysFrame> = vec::Vec::new();
-    new_pts
-        .try_reserve_exact(span_count)
-        .map_err(|_| SyscallError::ENOMEM)?;
 
     let mut cur = first_2m;
     while cur < end {
-        match split_single_2m_huge_page_for_process(process, mm_arc, cur) {
-            Ok(Some(pt_frame)) => {
-                new_pts.push(pt_frame);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                if !new_pts.is_empty() {
-                    charge_process_split_pts(process, mm_arc, &new_pts);
-                }
-                return Err(e);
-            }
-        }
+        let _ = split_single_2m_huge_page_for_process(process, mm_arc, cur)?;
         cur = match cur.checked_add(mm::HUGE_PAGE_2M_SIZE) {
             Some(next) => next,
             None => break,
         };
-    }
-    if !new_pts.is_empty() {
-        charge_process_split_pts(process, mm_arc, &new_pts);
     }
     Ok(())
 }

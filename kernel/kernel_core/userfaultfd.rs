@@ -1050,9 +1050,21 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 return Err(SyscallError::EINVAL);
             }
             let proc_arc = target_process_for_uffd(st)?;
-            let (mm_arc, needs_huge_split) = {
-                let proc = proc_arc.lock();
-                let mut mm = proc.mm.lock();
+            // Hold a THP promotion inhibitor across huge-page splitting AND
+            // registration publication so a split `ENOMEM` never mutates or
+            // corrupts existing `mm.uffd_ranges` registrations.
+            struct UffdRegInhibitGuard(
+                Option<Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>>,
+            );
+            impl Drop for UffdRegInhibitGuard {
+                fn drop(&mut self) {
+                    if let Some(mm) = self.0.take() {
+                        let mut guard = mm.lock();
+                        guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+                    }
+                }
+            }
+            let validate_register_mm = |mm: &crate::process::MmState| -> Result<(), SyscallError> {
                 if mm.fork_in_progress {
                     return Err(SyscallError::EAGAIN);
                 }
@@ -1088,6 +1100,57 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                         return Err(SyscallError::EBUSY);
                     }
                 }
+                Ok(())
+            };
+
+            let mut _inhibit_guard = UffdRegInhibitGuard(None);
+            let pre_split = {
+                let proc = proc_arc.lock();
+                let mut mm = proc.mm.lock();
+                validate_register_mm(&mm)?;
+                if mm.may_have_huge_pages(start, end) {
+                    mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
+                    let in_flight = mm.swap_out_in_progress;
+                    Some((Arc::clone(&proc.mm), in_flight))
+                } else {
+                    None
+                }
+            };
+            if let Some((mm_arc, mut in_flight)) = pre_split {
+                _inhibit_guard.0 = Some(Arc::clone(&mm_arc));
+                while in_flight {
+                    if let Some(pid) = current_pid() {
+                        if crate::signal::pending_fatal_signal(pid).is_some() {
+                            return Err(SyscallError::EINTR);
+                        }
+                    }
+                    crate::scheduler_hook::force_reschedule();
+                    in_flight = mm_arc.lock().swap_out_in_progress;
+                }
+                loop {
+                    match crate::syscall::split_huge_pages_in_range(
+                        &proc_arc,
+                        &mm_arc,
+                        start,
+                        end - start,
+                    ) {
+                        Ok(()) => break,
+                        Err(SyscallError::EAGAIN) => {
+                            if let Some(pid) = current_pid() {
+                                if crate::signal::pending_fatal_signal(pid).is_some() {
+                                    return Err(SyscallError::EINTR);
+                                }
+                            }
+                            crate::scheduler_hook::force_reschedule();
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            {
+                let proc = proc_arc.lock();
+                let mut mm = proc.mm.lock();
+                validate_register_mm(&mm)?;
                 // Deduplicate any overlapping range already registered on this same uffd.
                 let _ = mm.remove_uffd_range_collect(start, end, Some(st.id));
                 if mm.uffd_ranges.len() >= MAX_UFFD_RANGES {
@@ -1101,38 +1164,6 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                         uffd: Arc::clone(st),
                     })
                     .map_err(|_| SyscallError::ENOMEM)?;
-                let needs_split = mm.may_have_huge_pages(start, end);
-                (Arc::clone(&proc.mm), needs_split)
-            };
-            // Split any resident 2 MiB huge pages overlapping `[start, end)`
-            // AFTER publishing `MmUffdRange` (which prevents fresh THP
-            // promotion/collapse in this range). Roll back on split failure.
-            if needs_huge_split {
-                loop {
-                    match crate::syscall::split_huge_pages_in_range(
-                        &proc_arc,
-                        &mm_arc,
-                        start,
-                        end - start,
-                    ) {
-                        Ok(()) => break,
-                        Err(SyscallError::EAGAIN) => {
-                            if let Some(pid) = current_pid() {
-                                if crate::signal::pending_fatal_signal(pid).is_some() {
-                                    let _proc = proc_arc.lock();
-                                    mm_arc.lock().remove_uffd_range(start, end, Some(st.id));
-                                    return Err(SyscallError::EINTR);
-                                }
-                            }
-                            crate::scheduler_hook::force_reschedule();
-                        }
-                        Err(err) => {
-                            let _proc = proc_arc.lock();
-                            mm_arc.lock().remove_uffd_range(start, end, Some(st.id));
-                            return Err(err);
-                        }
-                    }
-                }
             }
             {
                 let mut inner = st.inner.lock();
