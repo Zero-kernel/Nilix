@@ -739,6 +739,10 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn get_ticks(&self) -> u64 {
         crate::get_ticks()
     }
+
+    fn monotonic_ns(&self) -> u64 {
+        crate::time::monotonic_ns()
+    }
 }
 
 /// Static instance of KernelSocketWaitHooks for registration.
@@ -4473,11 +4477,15 @@ pub(super) fn send_tcp_payload(
                 // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
-                let _ = net::transmit_tcp_batch_opts(
+                let pacing_rate_bps = socket.tcp_pacing_rate_bps();
+                let now_ns = crate::time::monotonic_ns();
+                let _ = net::transmit_tcp_batch_paced_opts(
                     local_ip,
                     remote_ip,
-                    &segments,
+                    segments,
                     net::TCP_ETHERNET_MSS,
+                    pacing_rate_bps,
+                    now_ns,
                     socket.net_ns_id.0,
                     ttl,
                 );
@@ -4547,6 +4555,11 @@ pub(super) fn send_udp_payload(
             return Ok(sent);
         }
     }
+    let udp_gso_size = socket.udp_gso_size();
+    if udp_gso_size > 0 && data.len().div_ceil(usize::from(udp_gso_size)) > net::UDP_GSO_MAX_SEGS {
+        return Err(SyscallError::EINVAL);
+    }
+
     if dst_ip.is_multicast() {
         let mcast_if = socket.multicast_if();
         let mcast_src = if !mcast_if.is_unspecified() {
@@ -4554,6 +4567,24 @@ pub(super) fn send_udp_payload(
         } else {
             src_ip
         };
+        if udp_gso_size > 0 && data.len() > usize::from(udp_gso_size) {
+            for chunk in data.chunks(usize::from(udp_gso_size)) {
+                let datagram = net::socket_table()
+                    .send_to_udp(socket, ctx, cap_id, mcast_src, dst_ip, dst_port, chunk)
+                    .map_err(socket_error_to_syscall)?;
+                net::transmit_udp_multicast_opts(
+                    (!mcast_src.is_unspecified()).then_some(mcast_src),
+                    dst_ip,
+                    &datagram,
+                    socket.net_ns_id.0,
+                    socket.multicast_ttl(),
+                    socket.multicast_loop(),
+                )
+                .map_err(tx_error_to_syscall)?;
+                net::socket_table().commit_udp_send(socket, chunk.len());
+            }
+            return Ok(data.len());
+        }
         let datagram = net::socket_table()
             .send_to_udp(socket, ctx, cap_id, mcast_src, dst_ip, dst_port, data)
             .map_err(socket_error_to_syscall)?;
@@ -4574,14 +4605,26 @@ pub(super) fn send_udp_payload(
         .send_to_udp(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
         .map_err(socket_error_to_syscall)?;
 
-    net::transmit_udp_datagram_opts(
-        (!src_ip.is_unspecified()).then_some(src_ip),
-        dst_ip,
-        &datagram,
-        socket.net_ns_id.0,
-        socket.ip_ttl(),
-    )
-    .map_err(tx_error_to_syscall)?;
+    if udp_gso_size > 0 {
+        net::transmit_udp_datagram_gso_opts(
+            (!src_ip.is_unspecified()).then_some(src_ip),
+            dst_ip,
+            &datagram,
+            udp_gso_size,
+            socket.net_ns_id.0,
+            socket.ip_ttl(),
+        )
+        .map_err(tx_error_to_syscall)?;
+    } else {
+        net::transmit_udp_datagram_opts(
+            (!src_ip.is_unspecified()).then_some(src_ip),
+            dst_ip,
+            &datagram,
+            socket.net_ns_id.0,
+            socket.ip_ttl(),
+        )
+        .map_err(tx_error_to_syscall)?;
+    }
     net::socket_table().commit_udp_send(socket, data.len());
 
     Ok(data.len())
@@ -7287,6 +7330,19 @@ pub(super) fn sys_setsockopt(
             }
             Ok(0)
         }
+        (17, 103) => {
+            // SOL_UDP (17) / UDP_SEGMENT (103): Linux UDPv4 GSO segment size (0..=65535).
+            if socket.domain != net::SocketDomain::Inet4 || socket.proto != net::SocketProtocol::Udp
+            {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(0..=u16::MAX as i32).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_udp_gso_size(val as u16);
+            Ok(0)
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }
@@ -7657,6 +7713,14 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(i32::from(socket.ipv6_multicast_loop()))
+        }
+        (17, 103) => {
+            // SOL_UDP (17) / UDP_SEGMENT (103)
+            if socket.domain != net::SocketDomain::Inet4 || socket.proto != net::SocketProtocol::Udp
+            {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.udp_gso_size()))
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }

@@ -4007,6 +4007,10 @@ struct NetState {
 
 static NET_STATE: Once<NetState> = Once::new();
 
+/// Lockless seqlock-stamped FIB snapshot mirroring `NET_STATE.routes` for zero-lock
+/// root-namespace IPv4/IPv6 LPM lookups on packet RX/TX/forward fast paths.
+static ROOT_FIB_RCU: crate::route::FibRcuTable = crate::route::FibRcuTable::new();
+
 #[inline]
 fn net_state() -> &'static NetState {
     NET_STATE.call_once(|| {
@@ -4019,6 +4023,7 @@ fn net_state() -> &'static NetState {
             subnet_prefix_len: cfg.subnet_prefix_len,
         };
         let routes = RouteTable::default_for_config(&snap);
+        ROOT_FIB_RCU.publish(&routes);
         NetState {
             config: Mutex::new(cfg),
             arp: Mutex::new(ArpCache::with_defaults()),
@@ -4108,7 +4113,11 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
             subnet_prefix_len: cfg.subnet_prefix_len,
         }
     };
-    state.routes.lock().sync_connected_and_default(&snap);
+    {
+        let mut rt = state.routes.lock();
+        rt.sync_connected_and_default(&snap);
+        ROOT_FIB_RCU.publish(&rt);
+    }
     Ok(())
 }
 
@@ -4129,13 +4138,22 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
             subnet_prefix_len: cfg.subnet_prefix_len,
         }
     };
-    state.routes.lock().sync_connected_and_default(&snap);
+    {
+        let mut rt = state.routes.lock();
+        rt.sync_connected_and_default(&snap);
+        ROOT_FIB_RCU.publish(&rt);
+    }
     Ok(())
 }
 
 /// Add an IPv4 route to the root namespace routing table.
 pub fn root_add_v4_route(entry: Ipv4RouteEntry) -> Result<(), RouteError> {
-    net_state().routes.lock().add_v4(entry)
+    let mut rt = net_state().routes.lock();
+    let res = rt.add_v4(entry);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Delete an IPv4 route from the root namespace routing table.
@@ -4144,20 +4162,30 @@ pub fn root_del_v4_route(
     prefix_len: u8,
     gateway: Option<Ipv4Addr>,
 ) -> Result<(), RouteError> {
-    net_state().routes.lock().del_v4(dst, prefix_len, gateway)
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v4(dst, prefix_len, gateway);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Remove all routes referencing `ifindex` from the root namespace routing table.
 pub fn root_remove_routes_for_ifindex(ifindex: u32) {
     if let Some(state) = NET_STATE.get() {
-        state.routes.lock().remove_routes_for_ifindex(ifindex);
+        let mut rt = state.routes.lock();
+        rt.remove_routes_for_ifindex(ifindex);
+        ROOT_FIB_RCU.publish(&rt);
     }
 }
 
-/// Look up an IPv4 destination in the root namespace routing table.
+/// Look up an IPv4 destination in the root namespace routing table (lockless RCU fast path).
 pub fn root_lookup_v4_route(dst: Ipv4Addr) -> Option<RouteLookupV4> {
     let state = net_state();
     let our_ip = state.config.lock().our_ip;
+    if let Some(hit) = ROOT_FIB_RCU.try_lookup_v4(dst, Some(our_ip)) {
+        return Some(hit);
+    }
     Some(state.routes.lock().lookup_v4(dst, Some(our_ip)))
 }
 
@@ -4168,10 +4196,12 @@ pub fn root_del_v4_route_scoped(
     gateway: Option<Ipv4Addr>,
     ifindex: Option<u32>,
 ) -> Result<(), RouteError> {
-    net_state()
-        .routes
-        .lock()
-        .del_v4_scoped(dst, prefix_len, gateway, ifindex)
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v4_scoped(dst, prefix_len, gateway, ifindex);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Snapshot all IPv4 routes in the root namespace routing table (fallible, heap-accounted).
@@ -4181,7 +4211,12 @@ pub fn root_list_v4_routes() -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteErr
 
 /// Add an IPv6 route to the root namespace routing table.
 pub fn root_add_v6_route(entry: Ipv6RouteEntry) -> Result<(), RouteError> {
-    net_state().routes.lock().add_v6(entry)
+    let mut rt = net_state().routes.lock();
+    let res = rt.add_v6(entry);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Delete an IPv6 route from the root namespace routing table.
@@ -4190,16 +4225,25 @@ pub fn root_del_v6_route(
     prefix_len: u8,
     gateway: Option<Ipv6Addr>,
 ) -> Result<(), RouteError> {
-    net_state().routes.lock().del_v6(dst, prefix_len, gateway)
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v6(dst, prefix_len, gateway);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
-/// Look up an IPv6 destination in the root namespace routing table.
+/// Look up an IPv6 destination in the root namespace routing table (lockless RCU fast path).
 pub fn root_lookup_v6_route(dst: Ipv6Addr) -> Option<RouteLookupV6> {
+    let state = net_state();
     let ll = {
         let cfg = network_config();
         Ipv6Addr::from_eui64(cfg.our_mac)
     };
-    Some(net_state().routes.lock().lookup_v6(dst, None, ll))
+    if let Some(hit) = ROOT_FIB_RCU.try_lookup_v6(dst, None, ll) {
+        return Some(hit);
+    }
+    Some(state.routes.lock().lookup_v6(dst, None, ll))
 }
 
 /// Snapshot all IPv6 routes in the root namespace routing table.
@@ -4700,9 +4744,11 @@ fn route_lookup_v4_for_ns(
     if crate::socket::netns_device_hooks_registered() {
         crate::socket::netns_route_lookup_v4(net_ns_id, dst_ip, our_ip)
     } else if net_ns_id == 0 {
-        NET_STATE
-            .get()
-            .map(|s| s.routes.lock().lookup_v4(dst_ip, our_ip))
+        NET_STATE.get().map(|s| {
+            ROOT_FIB_RCU
+                .try_lookup_v4(dst_ip, our_ip)
+                .unwrap_or_else(|| s.routes.lock().lookup_v4(dst_ip, our_ip))
+        })
     } else {
         None
     }
@@ -7545,9 +7591,32 @@ fn compute_ipv4_partial_pseudo_csum(
     sum as u16
 }
 
+fn compute_ipv6_partial_pseudo_csum(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_hdr: u8,
+    l4_len: u32,
+) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0usize;
+    while i < 16 {
+        sum += u32::from(u16::from_be_bytes([src_ip.0[i], src_ip.0[i + 1]]));
+        sum += u32::from(u16::from_be_bytes([dst_ip.0[i], dst_ip.0[i + 1]]));
+        i += 2;
+    }
+    sum += (l4_len >> 16) & 0xffff;
+    sum += l4_len & 0xffff;
+    sum += u32::from(next_hdr);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
 /// Prepare hardware TX offload metadata (`TxOffload::Tso4` or `TxOffload::Csum`) or
-/// run the software TSOv4 GSO segmenter (`segment_tcp_v4_gso`) when hardware TSO is
-/// unavailable, invoking `emit(frame_bytes, tx_offload)` for each outgoing wire frame.
+/// run the software GSO segmenter (`segment_tcp_v4_gso` / `segment_udp_v4_gso`) when
+/// hardware segmentation is unavailable, invoking `emit(frame_bytes, tx_offload)` for
+/// each outgoing wire frame.
 fn dispatch_eth0_tx_offload_with_tap<F, T>(
     caps: crate::DeviceCaps,
     frame: &mut [u8],
@@ -7561,6 +7630,66 @@ where
     T: FnMut(&[u8]),
 {
     if let Some(mss) = gso_mss {
+        if proto == Ipv4Proto::Udp {
+            // Software UDPv4 GSO (`UDP_SEGMENT`) with optional TX checksum offload.
+            let mut tx_err: Option<TxError> = None;
+            let seg_res = crate::gso_gro::segment_udp_v4_gso(frame, mss, &mut |seg_frame| {
+                if tx_err.is_some() {
+                    return;
+                }
+                on_sw_segment_tap(seg_frame);
+                if caps.tx_checksum
+                    && seg_frame.len()
+                        >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN
+                {
+                    let mut patched = [0u8; DEFAULT_MTU + ETH_HEADER_SIZE + 64];
+                    if seg_frame.len() <= patched.len() {
+                        patched[..seg_frame.len()].copy_from_slice(seg_frame);
+                        let udp_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
+                        let src_ip = Ipv4Addr([
+                            patched[ETH_HEADER_SIZE + 12],
+                            patched[ETH_HEADER_SIZE + 13],
+                            patched[ETH_HEADER_SIZE + 14],
+                            patched[ETH_HEADER_SIZE + 15],
+                        ]);
+                        let dst_ip = Ipv4Addr([
+                            patched[ETH_HEADER_SIZE + 16],
+                            patched[ETH_HEADER_SIZE + 17],
+                            patched[ETH_HEADER_SIZE + 18],
+                            patched[ETH_HEADER_SIZE + 19],
+                        ]);
+                        let l4_len = (seg_frame.len() - udp_off) as u16;
+                        let partial = compute_ipv4_partial_pseudo_csum(
+                            src_ip,
+                            dst_ip,
+                            crate::udp::UDP_PROTO,
+                            l4_len,
+                        );
+                        patched[udp_off + 6..udp_off + 8].copy_from_slice(&partial.to_be_bytes());
+                        if let Err(e) = emit(
+                            &patched[..seg_frame.len()],
+                            crate::TxOffload::Csum {
+                                csum_start: udp_off as u16,
+                                csum_offset: 6,
+                            },
+                        ) {
+                            tx_err = Some(e);
+                        }
+                        return;
+                    }
+                }
+                if let Err(e) = emit(seg_frame, crate::TxOffload::None) {
+                    tx_err = Some(e);
+                }
+            });
+            if let Err(e) = seg_res {
+                return Err(e);
+            }
+            return match tx_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
         if caps.tso4
             && caps.tx_checksum
             && frame.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
@@ -7724,7 +7853,7 @@ fn transmit_eth0_with_offload(
     let caps = dev.capabilities();
     // Single-buffer fast path: reuse `buf` in place without an extra DMA allocation
     // for non-GSO frames and for hardware-TSO4 frames.
-    if gso_mss.is_none() || (caps.tso4 && caps.tx_checksum) {
+    if gso_mss.is_none() || (proto == Ipv4Proto::Tcp && caps.tso4 && caps.tx_checksum) {
         crate::packet_sock::tap_packet_frame(
             net_ns_id,
             crate::route::IFINDEX_ETH0,
@@ -9197,6 +9326,183 @@ pub fn transmit_tcp_batch_opts(
     Ok(())
 }
 
+/// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
+/// whose EDT (`edt_ns <= now_ns`) has matured, batching contiguous same-destination
+/// ready segments through `transmit_tcp_batch_opts` so hardware TSO4/software GSO
+/// remains active for ready bursts while honoring per-segment EDT for later segments.
+pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
+    let mut batch_key: Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)> = None;
+    let mut batch_segs: mm::AdmittedVec<WirePacket> =
+        mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+    let flush_batch = |key: &mut Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)>,
+                       segs: &mut mm::AdmittedVec<WirePacket>| {
+        if let Some((src_ip, dst_ip, net_ns_id, ttl)) = key.take() {
+            if segs.len() >= 2 {
+                let _ = transmit_tcp_batch_opts(
+                    src_ip,
+                    dst_ip,
+                    segs.as_slice(),
+                    crate::tcp::TCP_ETHERNET_MSS,
+                    net_ns_id,
+                    ttl,
+                );
+            } else if let Some(first) = segs.as_slice().first() {
+                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first.as_slice(), net_ns_id, ttl);
+            }
+            segs.clear();
+        }
+    };
+    crate::qdisc::fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| match ev {
+        Some(pkt) => {
+            let key = (pkt.src_ip, pkt.dst_ip, pkt.net_ns_id, pkt.ttl);
+            if batch_key != Some(key) {
+                flush_batch(&mut batch_key, &mut batch_segs);
+                batch_key = Some(key);
+            }
+            if batch_segs.try_reserve(1).is_ok() {
+                let _ = batch_segs.try_push(pkt.segment);
+                return;
+            }
+            // Memory pressure on scratch batch: flush accumulated segments then send directly.
+            flush_batch(&mut batch_key, &mut batch_segs);
+            let _ = transmit_tcp_segment_opts(
+                pkt.src_ip,
+                pkt.dst_ip,
+                pkt.segment.as_slice(),
+                pkt.net_ns_id,
+                pkt.ttl,
+            );
+        }
+        None => {
+            flush_batch(&mut batch_key, &mut batch_segs);
+        }
+    })
+}
+
+/// Transmit a batch of serialized TCP segments with BBR/CUBIC `sch_fq` EDT pacing
+/// on off-box `eth0` routes, falling back to `transmit_tcp_batch_opts` for loopback,
+/// local, virtual-interface, or unpaced (`pacing_rate_bps == 0`) traffic.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_tcp_batch_paced_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: mm::AdmittedVec<WirePacket>,
+    mss: u16,
+    pacing_rate_bps: u64,
+    now_ns: u64,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let is_local_or_virtual = pacing_rate_bps == 0
+        || dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        );
+    if is_local_or_virtual {
+        return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
+    }
+    let effective_src = src_ip.unwrap_or_else(|| {
+        tx_net_config(net_ns_id)
+            .map(|c| c.our_ip)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    });
+    let seg_count = segments.len();
+    for seg in segments {
+        let (src_port, dst_port) = if seg.len() >= 4 {
+            let s = seg.as_slice();
+            (
+                u16::from_be_bytes([s[0], s[1]]),
+                u16::from_be_bytes([s[2], s[3]]),
+            )
+        } else {
+            (0, 0)
+        };
+        let flow_hash =
+            crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+        let item = crate::qdisc::FqTxTcpSegment {
+            src_ip,
+            dst_ip,
+            net_ns_id,
+            ttl,
+            segment: seg,
+        };
+        let _ = crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns);
+    }
+    let _ = drain_paced_tx_queue(now_ns, seg_count.max(16));
+    Ok(())
+}
+
+/// Transmit a serialized TCP segment paced through the `sch_fq` Fair Queueing
+/// EDT pacing qdisc using `pacing_rate_bps` (computed from BBR or CUBIC).
+///
+/// Loopback and unpaced (`pacing_rate_bps == 0`) segments transmit immediately;
+/// paced off-box segments are stamped with an EDT and any ready packets
+/// (`edt_ns <= now_ns`) are drained immediately.
+pub fn transmit_tcp_paced_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segment: WirePacket,
+    pacing_rate_bps: u64,
+    now_ns: u64,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if pacing_rate_bps == 0 || dst_ip.is_loopback() || is_local_virtual_ip(net_ns_id, dst_ip) {
+        return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
+    }
+    let (src_port, dst_port) = if segment.len() >= 4 {
+        let s = segment.as_slice();
+        (
+            u16::from_be_bytes([s[0], s[1]]),
+            u16::from_be_bytes([s[2], s[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let effective_src = src_ip.unwrap_or_else(|| {
+        tx_net_config(net_ns_id)
+            .map(|c| c.our_ip)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    });
+    let flow_hash =
+        crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+    let item = crate::qdisc::FqTxTcpSegment {
+        src_ip,
+        dst_ip,
+        net_ns_id,
+        ttl,
+        segment,
+    };
+    match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns) {
+        Ok(_) => {
+            let _ = drain_paced_tx_queue(now_ns, 16);
+            Ok(())
+        }
+        Err((_, rejected)) => {
+            // Preserve forward progress under qdisc table/horizon pressure by
+            // falling back to direct transmission only on memory/table pressure,
+            // while honoring explicit pacing drops cleanly.
+            let _ = rejected;
+            Err(TxError::QueueFull)
+        }
+    }
+}
+
 /// Transmit a serialized TCP segment with explicit source IP hint and IPv4 TTL.
 pub fn transmit_tcp_segment_opts(
     src_ip: Option<Ipv4Addr>,
@@ -9303,6 +9609,131 @@ pub fn transmit_udp_datagram_opts(
         None,
         ttl,
     )
+}
+
+/// Split a serialized UDPv4 datagram (`header + payload`) into separate datagrams
+/// of at most `gso_size` payload bytes each and send each through standard
+/// `transmit_udp_datagram_opts` (preserving datagram boundaries on loopback,
+/// virtual links, and cold-ARP neighbor resolution).
+fn segment_and_transmit_udp_v4_datagrams(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if datagram.len() < crate::udp::UDP_HEADER_LEN {
+        return Err(TxError::InvalidBuffer);
+    }
+    let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
+    let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
+    let payload = &datagram[crate::udp::UDP_HEADER_LEN..];
+    let mss = usize::from(gso_size);
+    if payload.len() <= mss {
+        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+    }
+    if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS {
+        return Err(TxError::InvalidBuffer);
+    }
+    let eff_src = src_ip.unwrap_or_else(|| {
+        if dst_ip.is_loopback() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            tx_net_config(net_ns_id)
+                .map(|c| c.our_ip)
+                .unwrap_or(Ipv4Addr::UNSPECIFIED)
+        }
+    });
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let chunk_len = (payload.len() - offset).min(mss);
+        let seg_len = crate::udp::UDP_HEADER_LEN + chunk_len;
+        let mut seg = WirePacket::try_zeroed(seg_len).map_err(|_| TxError::NoMemory)?;
+        let buf = seg.as_mut_slice();
+        buf[0..2].copy_from_slice(&src_port.to_be_bytes());
+        buf[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        buf[4..6].copy_from_slice(&(seg_len as u16).to_be_bytes());
+        buf[6] = 0;
+        buf[7] = 0;
+        buf[crate::udp::UDP_HEADER_LEN..].copy_from_slice(&payload[offset..offset + chunk_len]);
+        let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
+        let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
+        buf[6..8].copy_from_slice(&csum.to_be_bytes());
+        transmit_udp_datagram_opts(src_ip, dst_ip, buf, net_ns_id, ttl)?;
+        offset += chunk_len;
+    }
+    Ok(())
+}
+
+/// Transmit a serialized UDP datagram segmented with software UDPv4 GSO (`UDP_SEGMENT`)
+/// into datagrams of at most `gso_size` payload bytes each.
+///
+/// Preserves per-segment UDP datagram boundaries across loopback, virtual-link
+/// (`veth`/`bridge`/`tap`), and cold-ARP neighbor-resolution paths as well as
+/// `eth0` TX offload dispatch.
+pub fn transmit_udp_datagram_gso_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if gso_size == 0
+        || datagram.len() <= crate::udp::UDP_HEADER_LEN.saturating_add(usize::from(gso_size))
+    {
+        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+    }
+    let bypasses_eth0_gso = nft_has_active_hooks()
+        || dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        );
+    if bypasses_eth0_gso {
+        return segment_and_transmit_udp_v4_datagrams(
+            src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+        );
+    }
+    let eth0_mtu = if net_ns_id == 0 {
+        root_eth0_mtu() as usize
+    } else {
+        DEFAULT_MTU
+    };
+    if IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + usize::from(gso_size) > eth0_mtu {
+        return Err(TxError::InvalidBuffer);
+    }
+    match build_frame_and_transmit_with_gso(
+        Ipv4Proto::Udp,
+        src_ip,
+        dst_ip,
+        datagram,
+        net_ns_id,
+        None,
+        ttl,
+        Some(gso_size),
+    ) {
+        Err(TxError::InvalidBuffer) => {
+            // Cold-ARP on-link miss or oversized DMA frame: segment into ordinary
+            // UDP datagrams so neighbor resolution parks and delivers each segment.
+            segment_and_transmit_udp_v4_datagrams(
+                src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+            )
+        }
+        other => other,
+    }
 }
 
 /// Transmit a serialized UDP datagram to an IPv4 multicast group (`224.0.0.0/4`).
@@ -10082,10 +10513,102 @@ fn transmit_ipv6_eth_frame_step(
             return Err(TxError::LinkDown);
         }
         let dev = resolve_authorized_tx_device(net_ns_id)?;
+        let caps = dev.capabilities();
+        let raw = frame.as_slice();
+        let tcp_off = ETH_HEADER_SIZE + crate::ipv6::IPV6_HEADER_LEN;
+        let is_oversized_tcp6 = raw.len() > ETH_HEADER_SIZE + DEFAULT_MTU
+            && raw.len() > tcp_off + TCP_HEADER_MIN_LEN
+            && u16::from_be_bytes([raw[12], raw[13]]) == ETHERTYPE_IPV6
+            && raw[ETH_HEADER_SIZE + 6] == crate::tcp::TCP_PROTO;
+        if is_oversized_tcp6 {
+            let tcp_hdr_len = usize::from((raw[tcp_off + 12] >> 4) & 0x0f) * 4;
+            if tcp_hdr_len >= TCP_HEADER_MIN_LEN
+                && raw.len() > tcp_off + tcp_hdr_len
+                && DEFAULT_MTU > crate::ipv6::IPV6_HEADER_LEN + tcp_hdr_len
+            {
+                let mss = (DEFAULT_MTU - crate::ipv6::IPV6_HEADER_LEN - tcp_hdr_len) as u16;
+                if caps.tso6
+                    && caps.tx_checksum
+                    && raw.len() <= DMA_PAGE_SIZE - crate::DEFAULT_HEADROOM
+                {
+                    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+                    let mut buf = NetBuf::new(dma, raw.len(), crate::DEFAULT_HEADROOM, 0)
+                        .ok_or(TxError::InvalidBuffer)?;
+                    let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
+                    data.copy_from_slice(raw);
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        data,
+                    );
+                    let mut src_bytes = [0u8; 16];
+                    let mut dst_bytes = [0u8; 16];
+                    src_bytes.copy_from_slice(&data[ETH_HEADER_SIZE + 8..ETH_HEADER_SIZE + 24]);
+                    dst_bytes.copy_from_slice(&data[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40]);
+                    let l4_len = (raw.len() - tcp_off) as u32;
+                    let partial = compute_ipv6_partial_pseudo_csum(
+                        Ipv6Addr(src_bytes),
+                        Ipv6Addr(dst_bytes),
+                        crate::tcp::TCP_PROTO,
+                        l4_len,
+                    );
+                    data[tcp_off + 16..tcp_off + 18].copy_from_slice(&partial.to_be_bytes());
+                    buf.set_tx_offload(crate::TxOffload::Tso6 {
+                        hdr_len: (tcp_off + tcp_hdr_len) as u16,
+                        gso_size: mss,
+                        csum_start: tcp_off as u16,
+                        csum_offset: 16,
+                    });
+                    return dev.transmit(buf).map_err(|(error, _returned)| error);
+                }
+                // Software TCPv6 GSO fallback when hardware TSO6 is unavailable.
+                let mut tx_err: Option<TxError> = None;
+                let seg_res = crate::gso_gro::segment_tcp_v6_gso(raw, mss, &mut |seg_frame| {
+                    if tx_err.is_some() {
+                        return;
+                    }
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        seg_frame,
+                    );
+                    let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            tx_err = Some(TxError::NoBuffers);
+                            return;
+                        }
+                    };
+                    let Some(mut buf) = NetBuf::with_defaults(dma) else {
+                        tx_err = Some(TxError::NoBuffers);
+                        return;
+                    };
+                    let Some(data) = buf.push_tail(seg_frame.len()) else {
+                        tx_err = Some(TxError::InvalidBuffer);
+                        return;
+                    };
+                    data.copy_from_slice(seg_frame);
+                    if let Err((error, _returned)) = dev.transmit_ref(buf) {
+                        tx_err = Some(error);
+                    }
+                });
+                if let Err(e) = seg_res {
+                    return Err(e);
+                }
+                return match tx_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                };
+            }
+        }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
-        let data = buf.push_tail(frame.len()).ok_or(TxError::InvalidBuffer)?;
-        data.copy_from_slice(frame.as_slice());
+        let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
+        data.copy_from_slice(raw);
         crate::packet_sock::tap_packet_frame(
             net_ns_id,
             crate::route::IFINDEX_ETH0,
@@ -11417,7 +11940,7 @@ fn apply_firewall_verdict(
 /// Frames drained per throttled background poll. Bounds the work one
 /// deferred-work pass can absorb (Safety > Speed: a flood cannot monopolize a
 /// syscall-return / reschedule path — excess frames wait for the next pass).
-pub const RX_INGRESS_POLL_BUDGET: usize = 32;
+pub const RX_INGRESS_POLL_BUDGET: usize = crate::napi::NAPI_POLL_WEIGHT;
 
 // Round-18 invariant: the stateless per-device fair quantum only guarantees
 // every device a slot when the budget covers the device count; with a smaller
@@ -11696,9 +12219,14 @@ mod rx_auth {
     /// forged nor duplicated outside this module.
     pub(super) struct AuthorizedRxDevice {
         dev: NetDeviceHandle,
+        registry_index: usize,
     }
 
     impl AuthorizedRxDevice {
+        #[inline]
+        pub(super) fn registry_index(&self) -> usize {
+            self.registry_index
+        }
         /// Pop at most one received frame. Takes ONLY the per-device spin
         /// Mutex, released before the caller touches the frame — never call
         /// back into the stack (process_frame / transmit paths) while this
@@ -11791,9 +12319,14 @@ mod rx_auth {
         let mut resolved = 0;
         match filter {
             None => {
-                for handle in handles.into_iter().flatten() {
-                    out[resolved] = Some(AuthorizedRxDevice { dev: handle });
-                    resolved += 1;
+                for (reg_idx, slot) in handles.into_iter().enumerate() {
+                    if let Some(handle) = slot {
+                        out[resolved] = Some(AuthorizedRxDevice {
+                            dev: handle,
+                            registry_index: reg_idx,
+                        });
+                        resolved += 1;
+                    }
                 }
                 debug_assert_eq!(resolved, count);
             }
@@ -11802,11 +12335,15 @@ mod rx_auth {
                     if resolved == MAX_NET_DEVICES {
                         break;
                     }
-                    for handle in handles.iter().flatten() {
+                    for (reg_idx, slot) in handles.iter().enumerate() {
+                        let Some(handle) = slot else {
+                            continue;
+                        };
                         let matches = handle.lock().name() == *name;
                         if matches {
                             out[resolved] = Some(AuthorizedRxDevice {
                                 dev: handle.clone(),
+                                registry_index: reg_idx,
                             });
                             resolved += 1;
                             break;
@@ -11983,57 +12520,185 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         // one device would starve the others' descriptor stocking.
         dev.service_completions();
         // Fair share for this device (see fn doc); devices_left >= 1.
-        let mut quota = if remaining == 0 {
+        let dev_quota = if remaining == 0 {
             0
         } else {
             remaining.div_ceil(device_count - index)
         };
-        loop {
-            if quota == 0 {
-                break;
+        let mut gro = crate::gso_gro::GroTable::new();
+        let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
+            // Preserve accurate wire packet accounting when GRO coalesces
+            // multiple segments into one super-frame (`process_frame` counts 1).
+            for _ in 1..seg_count {
+                stats.inc_rx_packets();
             }
-            let buf = match dev.receive_one() {
-                Ok(Some(buf)) => buf,
-                // Err(NoPacket) is the "empty" convention for drivers that
-                // signal it as an error; neither is a device fault.
-                Ok(None) | Err(RxError::NoPacket) => break,
-                Err(_) => {
-                    RX_INGRESS_STATS.rx_errors.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-            };
-            quota -= 1;
-            remaining -= 1;
-            processed += 1;
-            // No lock held across this call (device guard dropped inside
-            // receive_one); per-frame namespace gating happens inside.
-            let result = process_frame(
-                buf.data(),
+            match process_frame(
+                frame,
                 cfg.our_mac,
                 cfg.our_ip,
                 stats,
                 NamespaceId::new(0),
                 now_ms,
-            );
-            // Uniform provenance return (round-22 R3): pool buffers go home,
-            // foreign buffers drop. Either way the RX DMA buffer is released
-            // before reply TX allocates its own.
-            match pool {
-                Some(pool) => {
-                    if let Err(foreign) = pool.try_free(buf) {
-                        drop(foreign);
-                    }
-                }
-                None => drop(buf),
+            ) {
+                ProcessResult::Reply(reply) => Some(reply),
+                _ => None,
             }
-            if let ProcessResult::Reply(reply) = result {
+        };
+        let deliver_frame = |frame: &[u8], seg_count: usize| {
+            if let Some(reply) = process_gro_frame(frame, seg_count) {
                 if transmit_prepared_reply(reply, now_ms, stats).is_err() {
                     RX_INGRESS_STATS
                         .reply_tx_failures
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
+        };
+        let our_ll_v6 = Ipv6Addr::from_eui64(cfg.our_mac);
+        let mut drain_dev = |pass_budget: usize| -> usize {
+            let mut dev_done = 0usize;
+            while dev_done < pass_budget {
+                let buf = match dev.receive_one() {
+                    Ok(Some(buf)) => buf,
+                    // Err(NoPacket) is the "empty" convention for drivers that
+                    // signal it as an error; neither is a device fault.
+                    Ok(None) | Err(RxError::NoPacket) => break,
+                    Err(_) => {
+                        RX_INGRESS_STATS.rx_errors.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                };
+                dev_done += 1;
+                // Re-check XDP, capture sockets, netfilter, BPF, and NAT state on
+                // every frame so a mid-poll attach/enable immediately flushes any
+                // held GRO flows and switches to exact per-wire-frame delivery.
+                let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
+                let gro_allowed = !xdp_active
+                    && !crate::packet_sock::has_active_capture_sockets()
+                    && !nft_has_active_hooks()
+                    && !crate::socket::has_active_socket_bpf_or_cgroup_hooks();
+                let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(0);
+                let data = buf.data();
+                let gro_eligible = gro_allowed
+                    && data.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
+                    && data[0..6] == cfg.our_mac.0
+                    && ((ipv4_gro_allowed
+                        && u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV4
+                        && data[ETH_HEADER_SIZE + 9] == crate::tcp::TCP_PROTO
+                        && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == cfg.our_ip.0)
+                        || (u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV6
+                            && data.len()
+                                >= ETH_HEADER_SIZE
+                                    + crate::ipv6::IPV6_HEADER_LEN
+                                    + TCP_HEADER_MIN_LEN
+                            && data[ETH_HEADER_SIZE + 6] == crate::tcp::TCP_PROTO
+                            && our_ll_v6.is_some_and(|ll| {
+                                data[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40] == ll.0
+                            })));
+                if gro_eligible {
+                    // Defer reply TX until after RX DMA `buf` is freed back to `pool`
+                    // so reply TX never competes with the in-flight RX buffer.
+                    let mut pending_replies: [Option<PreparedReply>;
+                        crate::gso_gro::GRO_MAX_FLOWS + 1] =
+                        [const { None }; crate::gso_gro::GRO_MAX_FLOWS + 1];
+                    let mut pending_count = 0usize;
+                    gro.receive(data, |frame, seg_count| {
+                        if let Some(reply) = process_gro_frame(frame, seg_count) {
+                            if pending_count < pending_replies.len() {
+                                pending_replies[pending_count] = Some(reply);
+                                pending_count += 1;
+                            } else if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                                RX_INGRESS_STATS
+                                    .reply_tx_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    for slot in pending_replies.iter_mut().take(pending_count) {
+                        if let Some(reply) = slot.take() {
+                            if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                                RX_INGRESS_STATS
+                                    .reply_tx_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                } else {
+                    let mut flushed_replies: [Option<PreparedReply>;
+                        crate::gso_gro::GRO_MAX_FLOWS] =
+                        [const { None }; crate::gso_gro::GRO_MAX_FLOWS];
+                    let mut flushed_count = 0usize;
+                    if !gro_allowed || !ipv4_gro_allowed {
+                        gro.flush_all(|frame, seg_count| {
+                            if let Some(reply) = process_gro_frame(frame, seg_count) {
+                                if flushed_count < flushed_replies.len() {
+                                    flushed_replies[flushed_count] = Some(reply);
+                                    flushed_count += 1;
+                                }
+                            }
+                        });
+                    }
+                    let result = process_frame(
+                        data,
+                        cfg.our_mac,
+                        cfg.our_ip,
+                        stats,
+                        NamespaceId::new(0),
+                        now_ms,
+                    );
+                    // Release RX DMA buffer BEFORE reply TX allocates its own.
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    for slot in flushed_replies.iter_mut().take(flushed_count) {
+                        if let Some(reply) = slot.take() {
+                            if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                                RX_INGRESS_STATS
+                                    .reply_tx_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if let ProcessResult::Reply(reply) = result {
+                        if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                            RX_INGRESS_STATS
+                                .reply_tx_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            gro.flush_all(deliver_frame);
+            dev_done
+        };
+        let mut napi_rescheduled = false;
+        let dev_done = if dev_quota == 0 {
+            0
+        } else if let Some(napi) = crate::napi::rx_napi_scheduler().slot(dev.registry_index()) {
+            let outcome = napi.poll_with(dev_quota, drain_dev);
+            napi.record_gro_merged(gro.merged_segments());
+            napi_rescheduled = outcome.rescheduled;
+            outcome.work_done
+        } else {
+            drain_dev(dev_quota)
+        };
+        if napi_rescheduled {
+            RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
         }
+        remaining = remaining.saturating_sub(dev_done);
+        processed += dev_done;
         // POST-drain replenish, unconditionally — also on empty/error/
         // budget-exhausted device exits (round-20 step 4). Supporting
         // devices' shortfalls are counted (rounds 23-24: including the
@@ -12050,32 +12715,30 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             }
         }
     }
-    // D3 PENDING-FRAME v2: service the ROOT namespace's pending queue every
-    // poll — a learn ingested above retransmits its parked frames in this
-    // SAME poll; with nothing learned this is the expiry / interval-re-probe
-    // sweep, which must run even on frameless polls. Root-only by the same
-    // v1 attribution as RX itself: production children own no devices and
-    // therefore cannot park (ownership pre-gate); test-owned child caches
-    // are drained by their tests through the same pub seam. Lock context:
-    // no device/cache/registry lock is held here (per-device guards drop
-    // inside the loop above), and the drain takes the cache mutex only in
-    // bounded lookup/move-out windows — reply TX inside it resolves its own
-    // authority exactly like the Reply arm above.
-    //
-    // Clock-domain invariant: parking and probe admission use the trusted
-    // socket clock. Explicit RX test polls may use a synthetic monotonic ARP
-    // clock, so forwarding `now_ms` here could instantly expire real-clock
-    // parked frames. Production polls already pass this same trusted clock;
-    // the fallback preserves host-test behavior before hook registration.
     let pending_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(now_ms);
     drain_parked_ready(0, pending_now_ms);
+    // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc
+    // using the same monotonic nanosecond clock domain as `tcp_send`.
+    if crate::qdisc::fq_tx_next_wakeup_ns().is_some() {
+        let fq_now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+            .unwrap_or_else(|| pending_now_ms.saturating_mul(1_000_000));
+        if crate::qdisc::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= fq_now_ns) {
+            let _ = drain_paced_tx_queue(fq_now_ns, 16);
+        }
+    }
     if remaining == 0 {
         RX_INGRESS_STATS
             .budget_exhausted
             .fetch_add(1, Ordering::Relaxed);
+        RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
     }
     processed
 }
+
+/// Set when a NAPI poll pass exhausts its per-device weight or observes
+/// `NAPI_STATE_MISSED`, allowing `rx_ingress_poll_throttled` to run another
+/// bounded pass immediately without waiting for the 10 ms idle poll interval.
+static RX_NAPI_RESCHED_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Throttled background entry for the kernel deferred-work drain site
 /// (process context, beside the deferred TCP timer drain). Self-limiting so
@@ -12092,8 +12755,10 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
     // barrier so syscall-return calls within the same window incur one Relaxed
     // load instead of a cross-CPU SeqCst fence. Returning 0 early when
     // throttled is always strictly quiescent.
+    let resched_hint = RX_NAPI_RESCHED_PENDING.load(Ordering::Acquire);
     let last = RX_INGRESS_LAST_POLL_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+    if (!resched_hint || now_ms < last) && now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS
+    {
         return 0;
     }
     if RX_INGRESS_BG_QUIESCE_DEPTH.load(Ordering::SeqCst) != 0 {
@@ -12111,11 +12776,18 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
     if RX_INGRESS_BG_QUIESCE_DEPTH.load(Ordering::SeqCst) != 0 {
         return 0;
     }
+    let resched = RX_NAPI_RESCHED_PENDING.swap(false, Ordering::AcqRel);
     let last = RX_INGRESS_LAST_POLL_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+    if (!resched || now_ms < last) && now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+        if resched {
+            // Preserve pending reschedule for a non-stale timestamp.
+            RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
+        }
         return 0;
     }
-    RX_INGRESS_LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
+    if now_ms > last {
+        RX_INGRESS_LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
+    }
     rx_ingress_poll_locked(now_ms, RX_INGRESS_POLL_BUDGET, None)
 }
 

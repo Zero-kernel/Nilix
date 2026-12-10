@@ -1755,6 +1755,57 @@ impl TcpControlBlock {
         true
     }
 
+    /// Compute the socket's current target TX pacing rate in bytes/second
+    /// (`sk_pacing_rate`) from the active congestion control algorithm (BBR or CUBIC)
+    /// for consumption by [`crate::qdisc::FqPacingQdisc`].
+    ///
+    /// - **BBR**: returns `bbr.pacing_rate_bps` once bandwidth estimation has
+    ///   converged, falling back to `cwnd * STARTUP_GAIN / srtt` during initial
+    ///   startup before the first delivery sample.
+    /// - **CUBIC**: mirrors Linux `tcp_update_pacing_rate` (`cwnd * gain / srtt`
+    ///   with `2.0x` gain in Slow Start and `1.2x` gain in Congestion Avoidance).
+    pub fn pacing_rate_bps(&self) -> u64 {
+        let rtt_us = if self.srtt_us > 0 {
+            self.srtt_us
+        } else {
+            self.rto_ms.saturating_mul(1_000).max(1_000)
+        };
+        let cwnd = u64::from(self.cwnd.max(u32::from(self.snd_mss.max(536))));
+        match &self.congestion_data {
+            TcpCongestionData::Bbr(bbr) => {
+                if bbr.pacing_rate_bps > 0 {
+                    bbr.pacing_rate_bps
+                } else {
+                    let rate = ((cwnd as u128)
+                        .saturating_mul(1_000_000u128)
+                        .saturating_mul(u128::from(bbr.pacing_gain_num)))
+                        / ((rtt_us as u128).saturating_mul(u128::from(BbrState::GAIN_UNIT)));
+                    rate.clamp(1, u64::MAX as u128) as u64
+                }
+            }
+            TcpCongestionData::Cubic(_) | TcpCongestionData::Reno => {
+                // Linux `tcp_update_pacing_rate`: 200% in Slow Start, 120% in CA.
+                let gain_pct: u128 = if self.cwnd < self.ssthresh / 2 {
+                    200
+                } else {
+                    120
+                };
+                let rate = ((cwnd as u128)
+                    .saturating_mul(1_000_000u128)
+                    .saturating_mul(gain_pct))
+                    / ((rtt_us as u128).saturating_mul(100u128));
+                rate.clamp(1, u64::MAX as u128) as u64
+            }
+        }
+    }
+
+    /// Compute the EDT inter-packet pacing delay in nanoseconds for a segment
+    /// of `pkt_bytes` at this connection's current [`Self::pacing_rate_bps`].
+    #[inline]
+    pub fn pacing_delay_ns(&self, pkt_bytes: usize) -> u64 {
+        crate::qdisc::FqPacingQdisc::<()>::pacing_delay_ns(pkt_bytes, self.pacing_rate_bps())
+    }
+
     /// Check if window scaling is enabled for this connection.
     ///
     /// Window scaling is only active if both sides exchanged WSopt during handshake.
@@ -5289,5 +5340,46 @@ mod tests {
         );
         tfo_cache_cleanup_namespace(77);
         assert_eq!(tfo_cache_lookup(77, key, 100), None);
+    }
+
+    #[test]
+    fn tcp_pacing_rate_computes_cubic_and_bbr_rates_for_fq_qdisc() {
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 2, 15]),
+            40000,
+            Ipv4Addr([10, 0, 2, 2]),
+            80,
+            1000,
+        );
+        tcb.srtt_us = 10_000; // 10ms RTT
+        tcb.cwnd = 10_000; // 10 KB cwnd
+        tcb.ssthresh = 100_000; // Slow Start -> 2.0x gain -> 2 MB/s
+
+        tcb.congestion_data = TcpCongestionData::for_algorithm(TcpCongestionAlgorithm::Cubic);
+        assert_eq!(tcb.pacing_rate_bps(), 2_000_000);
+        assert_eq!(tcb.pacing_delay_ns(1_000), 500_000); // 0.5 ms per 1KB at 2 MB/s
+
+        // In Congestion Avoidance (cwnd >= ssthresh/2), CUBIC uses 1.2x gain -> 1.2 MB/s.
+        tcb.ssthresh = 15_000;
+        assert_eq!(tcb.pacing_rate_bps(), 1_200_000);
+
+        // BBR uses its explicit `pacing_rate_bps` when populated.
+        let mut bbr = BbrState::new();
+        bbr.pacing_rate_bps = 5_000_000;
+        tcb.congestion_data = TcpCongestionData::Bbr(bbr);
+        assert_eq!(tcb.pacing_rate_bps(), 5_000_000);
+        assert_eq!(tcb.pacing_delay_ns(1_000), 200_000); // 0.2 ms per 1KB at 5 MB/s
+
+        // Reno ACKs in congestion avoidance must follow additive-increase cwnd growth.
+        tcb.congestion_data = TcpCongestionData::Reno;
+        tcb.congestion_state = TcpCongestionState::CongestionAvoidance;
+        tcb.ssthresh = 10_000;
+        tcb.cwnd = 14_600;
+        let before = tcb.cwnd;
+        let _ = update_congestion_control(&mut tcb, 1460, false, 2460, 100);
+        assert!(
+            tcb.cwnd > before,
+            "Reno congestion avoidance must increase cwnd on new ACK"
+        );
     }
 }

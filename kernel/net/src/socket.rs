@@ -350,6 +350,11 @@ pub trait SocketWaitHooks: Send + Sync {
     /// Replaces the RDTSC-based fallback which assumed a 2GHz TSC frequency.
     /// The kernel tick counter is calibrated and reliable.
     fn get_ticks(&self) -> u64;
+
+    /// Get monotonic nanoseconds since boot (defaults to `get_ticks() * 1_000_000`).
+    fn monotonic_ns(&self) -> u64 {
+        self.get_ticks().saturating_mul(1_000_000)
+    }
 }
 
 /// Static storage for the registered wait hooks.
@@ -405,6 +410,24 @@ fn socket_wait_hooks() -> Option<&'static dyn SocketWaitHooks> {
 /// Public helper for stack.rs to get kernel ticks via hooks.
 pub fn socket_wait_hooks_get_ticks() -> Option<u64> {
     socket_wait_hooks().map(|h| h.get_ticks())
+}
+
+/// Count of sockets currently carrying a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER`
+/// filter so ingress GRO can bypass coalescing and preserve per-segment filter
+/// evaluation.
+static ACTIVE_SOCKET_BPF_FILTERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` if any cgroup-inet ingress BPF hook or per-socket BPF filter
+/// is currently active.
+#[inline]
+pub fn has_active_socket_bpf_or_cgroup_hooks() -> bool {
+    ACTIVE_SOCKET_BPF_FILTERS.load(Ordering::Acquire) != 0
+        || bpf_net_hooks().is_some_and(|h| h.has_active_cgroup_inet())
+}
+
+/// Public helper for stack.rs to get monotonic nanoseconds via hooks.
+pub fn socket_wait_hooks_monotonic_ns() -> Option<u64> {
+    socket_wait_hooks().map(|h| h.monotonic_ns())
 }
 
 // ============================================================================
@@ -2171,6 +2194,8 @@ pub struct SocketState {
     opt_ipv6_tclass: AtomicU8,
     /// IPPROTO_TCP / TCP_CONGESTION algorithm selector
     opt_tcp_cc: AtomicU8,
+    /// SOL_UDP / UDP_SEGMENT GSO segment size in bytes (0 = disabled)
+    opt_udp_gso_size: AtomicU16,
     /// IPPROTO_TCP / TCP_FASTOPEN server pending-TFO queue limit (0 = disabled)
     opt_tcp_fastopen_qlen: AtomicU32,
     /// IPPROTO_TCP / TCP_FASTOPEN_CONNECT client TFO toggle
@@ -2285,6 +2310,7 @@ impl SocketState {
             opt_ipv6_unicast_hops: AtomicU8::new(crate::ipv6::DEFAULT_IPV6_HOP_LIMIT),
             opt_ipv6_tclass: AtomicU8::new(0),
             opt_tcp_cc: AtomicU8::new(crate::tcp::default_congestion_algorithm().as_u8()),
+            opt_udp_gso_size: AtomicU16::new(0),
             opt_tcp_fastopen_qlen: AtomicU32::new(0),
             opt_tcp_fastopen_connect: AtomicBool::new(false),
             deferred_tfo_connect: Mutex::new(None),
@@ -2309,6 +2335,9 @@ impl SocketState {
         let old = {
             let mut guard = self.bpf_filter.lock();
             let prev = guard.replace(filter);
+            if prev.is_none() {
+                ACTIVE_SOCKET_BPF_FILTERS.fetch_add(1, Ordering::Release);
+            }
             self.has_bpf_filter.store(true, Ordering::Release);
             prev
         };
@@ -2320,6 +2349,13 @@ impl SocketState {
         let old = {
             let mut guard = self.bpf_filter.lock();
             let prev = guard.take();
+            if prev.is_some() {
+                let _ = ACTIVE_SOCKET_BPF_FILTERS.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
             self.has_bpf_filter.store(false, Ordering::Release);
             prev
         };
@@ -2707,6 +2743,27 @@ impl SocketState {
         if let Some(ref mut tcp_state) = *tcp_guard {
             tcp_state.control.set_congestion_algorithm(algo);
         }
+    }
+
+    /// SOL_UDP / UDP_SEGMENT GSO segment size (`0` = disabled).
+    #[inline]
+    pub fn udp_gso_size(&self) -> u16 {
+        self.opt_udp_gso_size.load(Ordering::Relaxed)
+    }
+
+    /// Set SOL_UDP / UDP_SEGMENT GSO segment size (`0` = disabled).
+    #[inline]
+    pub fn set_udp_gso_size(&self, gso_size: u16) {
+        self.opt_udp_gso_size.store(gso_size, Ordering::Relaxed);
+    }
+
+    /// Current TCP pacing rate in bytes/sec derived from the attached TCB
+    /// (`0` if the socket has no active TCP control block).
+    pub fn tcp_pacing_rate_bps(&self) -> u64 {
+        let tcp_guard = self.tcp.lock();
+        tcp_guard
+            .as_ref()
+            .map_or(0, |tcp_state| tcp_state.control.pacing_rate_bps())
     }
 
     /// IP_MULTICAST_TTL option (0..=255, default 1).
@@ -3760,6 +3817,13 @@ impl SocketState {
 /// dropped with unread datagrams still in its rx_queue.
 impl Drop for SocketState {
     fn drop(&mut self) {
+        if self.bpf_filter.get_mut().take().is_some() {
+            let _ = ACTIVE_SOCKET_BPF_FILTERS.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+        }
         self.leave_all_multicast_groups();
         self.leave_all_ipv6_multicast_groups();
         let queued_bytes: usize = self
@@ -11151,11 +11215,13 @@ impl SocketTable {
         dst_port: u16,
         payload: &[u8],
     ) -> Result<Option<usize>, LoopbackUdpFastError> {
+        let gso_size = sock.udp_gso_size();
         if sock.domain != SocketDomain::Inet4
             || sock.ty != SocketType::Dgram
             || sock.proto != SocketProtocol::Udp
             || !dst_ip.is_loopback()
             || payload.len() > crate::udp::UDP_MAX_PAYLOAD
+            || (gso_size > 0 && payload.len() > usize::from(gso_size))
         {
             return Ok(None);
         }
