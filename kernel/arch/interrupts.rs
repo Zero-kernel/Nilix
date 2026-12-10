@@ -3409,9 +3409,11 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
 
     let uses_tsc_deadline = apic::cpu_uses_tsc_deadline(cpu_id);
     // Expire any due per-CPU nanosecond hrtimers BEFORE re-arming the LAPIC
-    // TSC-deadline one-shot timer so sub-ms deadlines program accurately.
+    // TSC-deadline one-shot timer; compute remaining delta against a fresh
+    // `monotonic_ns()` read so time spent inside callbacks is accounted for.
     let next_hrtimer_delta_ns =
-        kernel_core::hrtimer::hrtimer_interrupt(cpu_id, kernel_core::time::monotonic_ns());
+        kernel_core::hrtimer::hrtimer_interrupt(cpu_id, kernel_core::time::monotonic_ns())
+            .map(|next_abs_ns| next_abs_ns.saturating_sub(kernel_core::time::monotonic_ns()));
     let delta_ticks = if uses_tsc_deadline {
         apic::on_tsc_deadline_timer_irq_with_hrtimer(cpu_id, next_hrtimer_delta_ns)
     } else {

@@ -140,10 +140,14 @@ pub fn register_arch_hooks(hooks: HrTimerArchHooks) {
     ARCH_HOOKS.call_once(|| hooks);
 }
 
-/// Returns `true` if the executing CPU has high-resolution LAPIC TSC-deadline
-/// one-shot hrtimer support active.
+/// Returns `true` if the executing CPU has BOTH a continuously advancing
+/// sub-millisecond monotonic clocksource (HPET or calibrated invariant TSC)
+/// AND LAPIC TSC-deadline one-shot hrtimer support active.
 #[inline]
 pub fn is_highres_active() -> bool {
+    if !crate::time::has_subms_monotonic_clock() {
+        return false;
+    }
     let cpu = current_cpu_index();
     ARCH_HOOKS
         .get()
@@ -611,14 +615,32 @@ pub fn reprogram_local_cpu(cpu: usize, now_mono_ns: u64) -> bool {
     })
 }
 
+/// Returns `true` iff `id` is currently queued and active on its owning CPU.
+pub fn hrtimer_is_active(id: HrTimerId) -> bool {
+    let cpu = id.cpu();
+    let slot_idx = id.slot();
+    let gen = id.generation();
+    if cpu >= cpu_local::MAX_CPUS || slot_idx >= HRTIMERS_PER_CPU || gen == 0 {
+        return false;
+    }
+    with_irq_disabled(|| {
+        let base = &HRTIMER_BASES[cpu];
+        let q = base.queue.lock();
+        let slot = &q.slots[slot_idx];
+        slot.active && slot.in_heap && slot.generation == gen
+    })
+}
+
 /// Process all expired hrtimers on `cpu` whose `soft_expires_ns <= now_mono_ns`.
 ///
 /// Invoked from the timer hard-IRQ handler (`timer_hardirq_body`) BEFORE
 /// re-arming the LAPIC TSC-deadline timer. Executes callbacks strictly OUTSIDE
 /// the per-CPU base lock so callbacks may re-arm or cancel timers cleanly.
 ///
-/// Returns `Some(next_delta_ns)` for the earliest remaining hard deadline on
-/// `cpu` (or `None` if no hrtimers remain queued on `cpu`).
+/// Returns `Some(next_hard_expiry_ns)` as an absolute monotonic nanosecond
+/// timestamp for the earliest remaining hard deadline on `cpu` (or `None` if
+/// no hrtimers remain queued on `cpu`), so the caller can subtract a fresh
+/// post-callback `monotonic_ns()` sample before programming hardware.
 pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
     if cpu >= cpu_local::MAX_CPUS {
         return None;
@@ -722,7 +744,7 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
     if next_hard == u64::MAX {
         None
     } else {
-        Some(next_hard.saturating_sub(now_mono_ns))
+        Some(next_hard)
     }
 }
 
@@ -733,24 +755,40 @@ pub fn hrtimer_resched_wakeup_cb(_id: HrTimerId, _cpu: usize, _arg: u64) -> HrTi
     HrTimerRestart::NoRestart
 }
 
-/// RAII guard that arms a one-shot nanosecond wakeup hrtimer and guarantees
-/// synchronous cancellation on drop (normal wakeup, `EINTR`, or ptrace stop).
+/// RAII guard that publishes a task's monotonic nanosecond sleep deadline
+/// (`Process::sleep_until_ns`), arms a one-shot nanosecond wakeup hrtimer
+/// BEFORE yielding (so even `SCHED_FIFO` tasks yield cleanly and wake on
+/// time), and guarantees synchronous cleanup on drop.
 pub struct HrTimerSleepGuard {
+    pid: Option<crate::process::ProcessId>,
     armed: Option<HrTimerId>,
 }
 
 impl HrTimerSleepGuard {
-    pub const fn new() -> Self {
-        Self { armed: None }
+    pub const fn new(pid: Option<crate::process::ProcessId>) -> Self {
+        Self { pid, armed: None }
     }
 
-    /// Arm (or re-arm) a nanosecond one-shot wakeup hrtimer at `deadline_mono_ns`
-    /// with `slack_ns` range coalescing on the current CPU.
-    pub fn arm_at(&mut self, deadline_mono_ns: u64, slack_ns: u64) {
+    fn set_sleep_until_ns(&self, deadline_mono_ns: u64) {
+        if let Some(pid) = self.pid {
+            let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                proc_arc
+                    .lock()
+                    .sleep_until_ns
+                    .store(deadline_mono_ns, Ordering::Release);
+            });
+        }
+    }
+
+    /// Publish `sleep_until_ns` (making this task ineligible to the scheduler
+    /// until `deadline_mono_ns`) and arm a local one-shot wakeup hrtimer BEFORE
+    /// invoking `force_reschedule()`.
+    pub fn arm_before_yield(&mut self, deadline_mono_ns: u64, slack_ns: u64) {
         self.disarm();
         if !is_highres_active() {
             return;
         }
+        self.set_sleep_until_ns(deadline_mono_ns);
         let now_mono = crate::time::monotonic_ns();
         let cpu = current_cpu_index();
         if let Ok(id) = hrtimer_start_on_cpu(
@@ -765,8 +803,43 @@ impl HrTimerSleepGuard {
         }
     }
 
-    /// Cancel any currently armed wakeup hrtimer.
+    /// Ensure an active wakeup hrtimer is armed on the CURRENT CPU while local
+    /// IRQs are disabled right before `sti; hlt` (handles task migration across
+    /// CPUs during `force_reschedule()` or an early firing prior to `hlt`).
+    ///
+    /// Never spins waiting for a remote running callback under disabled IRQs.
+    pub fn ensure_armed_on_current_cpu_irq_disabled(
+        &mut self,
+        deadline_mono_ns: u64,
+        slack_ns: u64,
+    ) {
+        if !is_highres_active() {
+            return;
+        }
+        let cpu = current_cpu_index();
+        if let Some(id) = self.armed {
+            if id.cpu() == cpu && hrtimer_is_active(id) {
+                return;
+            }
+            let _ = hrtimer_try_to_cancel(id);
+            self.armed = None;
+        }
+        let now_mono = crate::time::monotonic_ns();
+        if let Ok(id) = hrtimer_start_on_cpu(
+            cpu,
+            deadline_mono_ns,
+            slack_ns,
+            hrtimer_resched_wakeup_cb,
+            0,
+            now_mono,
+        ) {
+            self.armed = Some(id);
+        }
+    }
+
+    /// Clear `sleep_until_ns` and synchronously cancel any armed wakeup hrtimer.
     pub fn disarm(&mut self) {
+        self.set_sleep_until_ns(0);
         if let Some(id) = self.armed.take() {
             let _ = hrtimer_cancel(id);
         }
@@ -881,9 +954,10 @@ mod tests {
 
         assert_eq!(next_expiry_ns(cpu), 150_000);
 
-        // Firing at 150_000 coalesces both A (soft=100k) and B (soft=120k) in order!
-        let next_delta = hrtimer_interrupt(cpu, 150_000);
-        assert_eq!(next_delta, Some(350_000));
+        // Firing at 150_000 coalesces both A (soft=100k) and B (soft=120k) in order
+        // and returns C's absolute hard expiry (500_000).
+        let next_abs = hrtimer_interrupt(cpu, 150_000);
+        assert_eq!(next_abs, Some(500_000));
         assert_eq!(FIRE_ORDER_LEN.load(Ordering::SeqCst), 2);
         assert_eq!(FIRE_ORDER[0].load(Ordering::SeqCst), 1);
         assert_eq!(FIRE_ORDER[1].load(Ordering::SeqCst), 2);
@@ -911,9 +985,9 @@ mod tests {
         let pid = hrtimer_start_on_cpu(cpu, 100_000, 10_000, periodic_cb, 100_000, 0).unwrap();
         assert_eq!(next_expiry_ns(cpu), 110_000);
 
-        assert_eq!(hrtimer_interrupt(cpu, 100_000), Some(110_000));
+        assert_eq!(hrtimer_interrupt(cpu, 100_000), Some(210_000));
         assert_eq!(PERIODIC_COUNT.load(Ordering::SeqCst), 1);
-        assert_eq!(hrtimer_interrupt(cpu, 200_000), Some(110_000));
+        assert_eq!(hrtimer_interrupt(cpu, 200_000), Some(310_000));
         assert_eq!(PERIODIC_COUNT.load(Ordering::SeqCst), 2);
         assert_eq!(hrtimer_interrupt(cpu, 300_000), None);
         assert_eq!(PERIODIC_COUNT.load(Ordering::SeqCst), 3);

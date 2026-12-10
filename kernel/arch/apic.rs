@@ -316,11 +316,33 @@ static PER_CPU_TSC_DEADLINE_ENABLED: [AtomicBool; cpu_local::MAX_CPUS] =
 static PER_CPU_NEXT_DEADLINE_TSC: [AtomicU64; cpu_local::MAX_CPUS] =
     [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
 
+/// Maximum TSC cycle delta permitted for signed wrap-safe `tsc_target_earlier`
+/// comparisons (`< i64::MAX / 2` so a far-future timer can never wrap past half
+/// the 64-bit cycle space and compare earlier than the pending 1 ms tick).
+const MAX_TSC_DEADLINE_DELTA_CYCLES: u64 = (i64::MAX as u64) >> 1;
+
 /// Wrap-safe signed comparison returning `true` iff TSC deadline `a` is strictly
 /// earlier than `b`.
 #[inline]
 const fn tsc_target_earlier(a: u64, b: u64) -> bool {
     (a.wrapping_sub(b) as i64) < 0
+}
+
+/// Convert `delta_ns` into TSC cycles bounded to `1..=MAX_TSC_DEADLINE_DELTA_CYCLES`
+/// so adding it to `now_tsc` is always signed-safe under [`tsc_target_earlier`].
+#[inline]
+const fn ns_to_tsc_cycles_bounded(delta_ns: u64, tsc_per_ms: u64) -> u64 {
+    if delta_ns == 0 || tsc_per_ms == 0 {
+        return 1;
+    }
+    let raw = ns_to_tsc_cycles(delta_ns, tsc_per_ms);
+    if raw == 0 {
+        1
+    } else if raw > MAX_TSC_DEADLINE_DELTA_CYCLES {
+        MAX_TSC_DEADLINE_DELTA_CYCLES
+    } else {
+        raw
+    }
 }
 
 #[inline]
@@ -543,11 +565,7 @@ pub fn program_tsc_deadline_oneshot_ns(cpu: usize, delta_ns: u64) -> bool {
         return false;
     }
     let now_tsc = read_tsc_serialized().max(1);
-    let delta_cycles = if delta_ns == 0 {
-        1
-    } else {
-        ns_to_tsc_cycles(delta_ns, tsc_per_ms).max(1)
-    };
+    let delta_cycles = ns_to_tsc_cycles_bounded(delta_ns, tsc_per_ms);
     let want_tsc = now_tsc.wrapping_add(delta_cycles);
     let cur_armed = PER_CPU_NEXT_DEADLINE_TSC[cpu].load(Ordering::Acquire);
     if cur_armed == 0 || tsc_target_earlier(want_tsc, cur_armed) {
@@ -604,11 +622,7 @@ pub fn on_tsc_deadline_timer_irq_with_hrtimer(
     }
     if tsc_per_ms > 0 {
         if let Some(hr_delta_ns) = next_hrtimer_delta_ns {
-            let hr_cycles = if hr_delta_ns == 0 {
-                1
-            } else {
-                ns_to_tsc_cycles(hr_delta_ns, tsc_per_ms).max(1)
-            };
+            let hr_cycles = ns_to_tsc_cycles_bounded(hr_delta_ns, tsc_per_ms);
             let hr_target = now_tsc.wrapping_add(hr_cycles);
             if tsc_target_earlier(hr_target, next_target) {
                 next_target = hr_target;
@@ -2007,5 +2021,13 @@ mod tests {
         assert!(!tsc_target_earlier(20, u64::MAX - 10));
         // Sub-millisecond 50 us at 2.5 GHz = 125_000 cycles.
         assert_eq!(ns_to_tsc_cycles(50_000, 2_500_000), 125_000);
+        // Far-future timer (`u64::MAX` ns) must stay signed-safe and NEVER compare
+        // earlier than a pending 1 ms tick.
+        let now_tsc = 1_000_000_000u64;
+        let tick_target = now_tsc.wrapping_add(2_500_000);
+        let far_cycles = ns_to_tsc_cycles_bounded(u64::MAX, 2_500_000);
+        assert!(far_cycles <= MAX_TSC_DEADLINE_DELTA_CYCLES);
+        let far_target = now_tsc.wrapping_add(far_cycles);
+        assert!(!tsc_target_earlier(far_target, tick_target));
     }
 }

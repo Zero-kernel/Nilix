@@ -7244,6 +7244,12 @@ pub struct Process {
     /// `SCHED_FIFO`/`SCHED_RR` tasks to yield the CPU cleanly.
     pub sleep_until_tick: AtomicU64,
 
+    /// Non-zero monotonic nanosecond deadline while this task is sleeping on a
+    /// high-resolution `hrtimer` in `nanosleep` / `clock_nanosleep`. Treated as
+    /// non-runnable by the scheduler until `monotonic_ns() >= sleep_until_ns`
+    /// (or an interrupting signal/kill/ptrace arrives).
+    pub sleep_until_ns: AtomicU64,
+
     /// When `true`, `sleep_until_tick` represents an uninterruptible kernel wait
     /// fallback (e.g. when the global waiter table is full) that must not wake
     /// early on pending signals, kills, or ptrace stops.
@@ -8459,6 +8465,7 @@ impl Process {
                 eevdf: _,
                 dl: _,
                 sleep_until_tick: _,
+                sleep_until_ns: _,
                 sleep_uninterruptible: _,
                 oom_score_adj: _,
                 pdeathsig: _,
@@ -8668,6 +8675,7 @@ impl Process {
         ));
         addr_of_mut!((*dst).dl).write(crate::sched_policy::DeadlineEntity::default());
         addr_of_mut!((*dst).sleep_until_tick).write(AtomicU64::new(0));
+        addr_of_mut!((*dst).sleep_until_ns).write(AtomicU64::new(0));
         addr_of_mut!((*dst).sleep_uninterruptible).write(AtomicBool::new(false));
         addr_of_mut!((*dst).oom_score_adj).write(0);
         addr_of_mut!((*dst).pdeathsig).write(0);
@@ -9365,12 +9373,20 @@ impl Process {
     /// an uninterruptible kernel fallback sleep.
     #[inline]
     pub fn active_sleep_deadline(&self, now_tick: u64) -> Option<u64> {
-        let wake = self.sleep_until_tick.load(Ordering::Acquire);
-        if wake == 0 || now_tick >= wake {
+        let wake_tick = self.sleep_until_tick.load(Ordering::Acquire);
+        let tick_sleeping = wake_tick != 0 && now_tick < wake_tick;
+        let wake_ns = self.sleep_until_ns.load(Ordering::Acquire);
+        let ns_sleeping = wake_ns != 0 && crate::time::monotonic_ns() < wake_ns;
+        if !tick_sleeping && !ns_sleeping {
             return None;
         }
+        let effective_wake = if tick_sleeping {
+            wake_tick
+        } else {
+            now_tick.saturating_add(1)
+        };
         if self.sleep_uninterruptible.load(Ordering::Acquire) {
-            return Some(wake);
+            return Some(effective_wake);
         }
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
@@ -9380,7 +9396,7 @@ impl Process {
         {
             return None;
         }
-        Some(wake)
+        Some(effective_wake)
     }
 
     #[inline]
@@ -11991,6 +12007,7 @@ fn try_pop_recycled_pcb_for_fork(
                 eevdf: _,
                 dl: _,
                 sleep_until_tick: _,
+                sleep_until_ns: _,
                 sleep_uninterruptible: _,
                 oom_score_adj: _,
                 pdeathsig: _,
@@ -12174,6 +12191,7 @@ fn try_pop_recycled_pcb_for_fork(
             crate::sched_policy::EevdfEntity::new_initial(crate::sched_policy::NICE_0_LOAD);
         proc.dl.release_bandwidth();
         proc.sleep_until_tick.store(0, Ordering::Release);
+        proc.sleep_until_ns.store(0, Ordering::Release);
         proc.sleep_uninterruptible.store(false, Ordering::Release);
         proc.oom_score_adj = 0;
         proc.pdeathsig = 0;
@@ -17559,6 +17577,7 @@ pub(crate) fn request_process_exit_locked(
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
+        proc.sleep_until_ns.store(0, Ordering::Release);
     }
     proc.pending_kill.store(true, Ordering::Release);
     bump_syscall_slow_event_seq();
@@ -18017,6 +18036,7 @@ pub fn resume_job_control_locked(
         || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
+        proc.sleep_until_ns.store(0, Ordering::Release);
     }
     if make_ready {
         proc.enter_ready_at(crate::get_ticks());
@@ -18054,6 +18074,7 @@ pub(crate) fn resume_ptrace_stop_locked(
         || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
+        proc.sleep_until_ns.store(0, Ordering::Release);
     }
     if make_ready {
         proc.enter_ready_at(crate::get_ticks());

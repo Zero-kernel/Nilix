@@ -47,12 +47,19 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             .max(1)
     };
 
+    // Preserve original monotonic nanosecond deadline across ptrace restarts
+    // consistently across both high-res and tick-fallback paths (syscall 35).
+    let now_mono = crate::time::monotonic_ns();
+    let fresh_deadline_mono = now_mono.saturating_add(total_ns);
+    let deadline_mono = current_pid()
+        .and_then(|pid| super::ptrace::take_ptrace_restart_deadline(pid, 35))
+        .map_or(fresh_deadline_mono, |saved| saved.min(fresh_deadline_mono));
+
     // High-resolution sub-millisecond fast path when LAPIC TSC-deadline hrtimer
-    // mode is active: avoids rounding sub-ms sleeps up to a full 1 ms tick.
+    // mode and a sub-ms monotonic clocksource are active.
     if total_ns < NS_PER_MS && crate::hrtimer::is_highres_active() {
-        let deadline_mono = crate::time::monotonic_ns().saturating_add(total_ns);
         let slack_ns = (total_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
-        let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new();
+        let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(current_pid());
         let mut interrupted = false;
         while crate::time::monotonic_ns() < deadline_mono {
             hr_guard.disarm();
@@ -66,6 +73,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                     super::ptrace::WaitPtraceAction::None => {}
                     super::ptrace::WaitPtraceAction::ContinueWait => continue,
                     super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        super::ptrace::save_ptrace_restart_deadline(pid, 35, deadline_mono);
                         interrupted = true;
                         break;
                     }
@@ -78,6 +86,10 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             if crate::time::monotonic_ns() >= deadline_mono {
                 break;
             }
+            // Mark task ineligible (`sleep_until_ns`) and arm wakeup hrtimer
+            // BEFORE `force_reschedule()` so sleeping SCHED_FIFO tasks yield
+            // cleanly and wake on schedule even if another task runs.
+            hr_guard.arm_before_yield(deadline_mono, slack_ns);
             crate::scheduler_hook::force_reschedule();
             if crate::time::monotonic_ns() >= deadline_mono {
                 break;
@@ -88,11 +100,11 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                     break;
                 }
             }
-            // Atomic `cli; check; arm_at; sti; hlt`: prevents task migration or
-            // an early hrtimer IRQ landing between arming and `hlt`.
+            // Atomic `cli; check; ensure_armed; sti; hlt`: handles migration or
+            // early hrtimer firing before halting.
             x86_64::instructions::interrupts::disable();
             if crate::time::monotonic_ns() < deadline_mono {
-                hr_guard.arm_at(deadline_mono, slack_ns);
+                hr_guard.ensure_armed_on_current_cpu_irq_disabled(deadline_mono, slack_ns);
                 unsafe {
                     core::arch::asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
                 }
@@ -126,11 +138,21 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     }
 
     // Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
+    let rem_ns_initial = deadline_mono.saturating_sub(now_mono);
+    let rem_ms_initial = if rem_ns_initial == 0 {
+        0
+    } else {
+        (rem_ns_initial / NS_PER_MS)
+            .saturating_add(if rem_ns_initial % NS_PER_MS != 0 {
+                1
+            } else {
+                0
+            })
+            .max(1)
+            .min(total_ms)
+    };
     let start = crate::time::get_ticks();
-    let fresh_deadline = start.saturating_add(total_ms);
-    let deadline_tick = current_pid()
-        .and_then(|pid| super::ptrace::take_ptrace_restart_deadline(pid, 35))
-        .map_or(fresh_deadline, |saved| saved.min(fresh_deadline));
+    let deadline_tick = start.saturating_add(rem_ms_initial);
     // RAII guard clearing `sleep_until_tick` on every return (deadline or EINTR).
     struct SleepDeadlineGuard {
         pid: Option<ProcessId>,
@@ -182,7 +204,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 super::ptrace::WaitPtraceAction::None => {}
                 super::ptrace::WaitPtraceAction::ContinueWait => continue,
                 super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                    super::ptrace::save_ptrace_restart_deadline(pid, 35, deadline_tick);
+                    super::ptrace::save_ptrace_restart_deadline(pid, 35, deadline_mono);
                     interrupted = true;
                     break;
                 }
@@ -712,7 +734,7 @@ pub(super) fn sys_clock_nanosleep(
         }
     }
     let sleep_guard = ClockSleepGuard { pid: current_pid() };
-    let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new();
+    let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(current_pid());
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
         sleep_guard.disarm();
@@ -747,9 +769,12 @@ pub(super) fn sys_clock_nanosleep(
         let highres = crate::hrtimer::is_highres_active();
         let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
         if highres {
+            // Publish `sleep_until_ns` and arm wakeup hrtimer BEFORE yielding
+            // so even the final sub-ms remainder makes SCHED_FIFO ineligible
+            // and wakes on schedule if another task runs.
+            hr_guard.arm_before_yield(deadline_mono, slack_ns);
             if rem_ns >= 1_000_000 {
-                // Park on the scheduler sleep tracker only for whole milliseconds
-                // so the final sub-millisecond remainder wakes on the exact hrtimer.
+                // Also record whole-millisecond tick hint for tick-based trackers.
                 let wake_tick = crate::time::get_ticks().saturating_add(rem_ns / 1_000_000);
                 sleep_guard.arm(wake_tick);
             }
@@ -777,7 +802,7 @@ pub(super) fn sys_clock_nanosleep(
         if highres {
             x86_64::instructions::interrupts::disable();
             if crate::time::monotonic_ns() < deadline_mono {
-                hr_guard.arm_at(deadline_mono, slack_ns);
+                hr_guard.ensure_armed_on_current_cpu_irq_disabled(deadline_mono, slack_ns);
                 unsafe {
                     core::arch::asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
                 }
