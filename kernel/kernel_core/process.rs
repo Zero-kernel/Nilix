@@ -14151,6 +14151,31 @@ pub fn address_space_share_count(memory_space: usize) -> usize {
         .count()
 }
 
+/// Find any non-Terminated process that still owns `(memory_space, mm)`.
+///
+/// Used by swap-out rollback when the initially selected thread exited or
+/// detached via `execve` while a `CLONE_VM` sibling or `vfork` parent still
+/// shares the original address space. Call with NO lock held.
+pub(crate) fn find_live_process_by_memory_space_and_mm(
+    memory_space: usize,
+    mm: &Arc<OwnerCpuMutex<MmState>>,
+) -> Option<ProcessArc> {
+    if memory_space == 0 {
+        return None;
+    }
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter().flatten() {
+        let proc = slot.lock();
+        if proc.state != ProcessState::Terminated
+            && proc.memory_space == memory_space
+            && Arc::ptr_eq(&proc.mm, mm)
+        {
+            return Some(Arc::clone(slot));
+        }
+    }
+    None
+}
+
 /// leader exec: tasks outside `group` that share `memory_space`, such as
 /// a `CLONE_VM` child that is not a thread. Zombies count, as in
 /// `address_space_share_count`. Call with no lock held.

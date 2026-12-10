@@ -2772,6 +2772,25 @@ extern "C" fn page_fault_handler(
                     // then retry the still-read-only instruction without a budget.
                     return;
                 }
+                kernel_core::fork::CowFaultResult::SwapOutInProgress => {
+                    // Swap-out is transiently write-protecting this page (or
+                    // just committed a Swap PTE). If we trapped from Ring-3 or
+                    // an IF=1 context, re-entering through IRETQ allows timers
+                    // and scheduling to advance swap-out and then cleanly retry
+                    // (or trap as a not-present swap-in). If we trapped from a
+                    // Ring-0 IF=0 guarded usercopy, retrying in place could spin
+                    // forever if swap-out was descheduled on THIS CPU — fall
+                    // through to the exception-table fixup so usercopy unwinds
+                    // and retries from schedulable IF=1 context.
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        || stack_frame
+                            .cpu_flags
+                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        mm::tlb_shootdown::drain_from_fault();
+                        return;
+                    }
+                }
                 kernel_core::fork::CowFaultResult::NotCow => {
                     // Genuinely not a COW page - fall through to normal handling
                 }

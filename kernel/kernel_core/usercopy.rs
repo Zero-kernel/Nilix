@@ -1699,7 +1699,9 @@ fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
 fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) -> usize {
     let mut count = 0usize;
     if crate::swap::has_active_swap() {
-        count = count.saturating_add(crate::swap::try_swap_in_user_range_for_pid(pid, base, len));
+        count = count.saturating_add(crate::swap::try_swap_in_user_range_for_pid_access(
+            pid, base, len, is_write,
+        ));
     }
     if count == 0 && crate::elf_loader::has_active_demand_elf() {
         count = count.saturating_add(crate::fork::try_fault_in_elf_demand_range_for_pid(

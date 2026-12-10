@@ -890,6 +890,19 @@ pub fn swap_in_user_range(
 /// enabled (`IF=1`) after a usercopy helper faults with `Err(())`. Returns the
 /// number of Swap PTEs successfully brought back into RAM (up to 64 per call).
 pub fn try_swap_in_user_range_for_pid(pid: ProcessId, base: usize, len: usize) -> usize {
+    try_swap_in_user_range_for_pid_access(pid, base, len, false)
+}
+
+/// Access-aware variant of [`try_swap_in_user_range_for_pid`] used by the
+/// guarded usercopy slow path after unwinding from a `#PF` in schedulable
+/// (`IF=1`) context. Also waits cooperatively if any page in the range is
+/// transiently write-protected by `PTE_SWAP_WP`.
+pub fn try_swap_in_user_range_for_pid_access(
+    pid: ProcessId,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> usize {
     if !has_active_swap() || pid == 0 || len == 0 {
         return 0;
     }
@@ -905,43 +918,73 @@ pub fn try_swap_in_user_range_for_pid(pid: ProcessId, base: usize, len: usize) -
 
     let page_start = base & !0xfff;
     let page_end = (end + 0xfff) & !0xfff;
-    let mut batch = [(0usize, 0u64); 64];
-    let mut batch_len = 0usize;
-    {
-        let proc = process.lock();
-        if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
-            return 0;
-        }
-        let root_phys = proc.memory_space as u64;
-        let user_root_phys = proc.user_memory_space as u64;
-        let _mm_guard = proc.mm.lock();
-        unsafe {
-            with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
-                let mut va = page_start;
-                while va < page_end && batch_len < batch.len() {
-                    if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(va as u64)) {
-                        if is_swap_pte(raw) {
-                            batch[batch_len] = (va, raw);
-                            batch_len += 1;
-                        }
-                    }
-                    va += 4096;
-                }
-                ((), false)
-            });
-        }
-    }
+    let mut resolved = 0usize;
+    let mut waited_wp = false;
+    const MAX_WP_WAIT_ITERS: usize = 256;
 
-    let mut swapped_in = 0usize;
-    for &(va, raw) in &batch[..batch_len] {
-        if matches!(
-            swap_in_page_for_process(&process, va, raw, false, false),
-            Ok(true)
-        ) {
-            swapped_in += 1;
+    for _ in 0..MAX_WP_WAIT_ITERS {
+        let mut batch = [(0usize, 0u64); 64];
+        let mut batch_len = 0usize;
+        let mut saw_swap_wp = false;
+        let mut already_accessible = false;
+        {
+            let proc = process.lock();
+            if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
+                return resolved;
+            }
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let _mm_guard = proc.mm.lock();
+            unsafe {
+                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                    let mut va = page_start;
+                    while va < page_end && batch_len < batch.len() {
+                        if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(va as u64)) {
+                            if is_swap_pte(raw) {
+                                batch[batch_len] = (va, raw);
+                                batch_len += 1;
+                            } else if (raw & PageTableFlags::PRESENT.bits()) != 0 {
+                                if (raw & mm::page_table::PTE_SWAP_WP.bits()) != 0 {
+                                    saw_swap_wp = true;
+                                } else if (raw & PageTableFlags::USER_ACCESSIBLE.bits()) != 0
+                                    && (raw & mm::page_table::PTE_UFFD_WP.bits()) == 0
+                                    && (!is_write || (raw & PageTableFlags::WRITABLE.bits()) != 0)
+                                {
+                                    already_accessible = true;
+                                }
+                            }
+                        }
+                        va += 4096;
+                    }
+                    ((), false)
+                });
+            }
         }
+
+        for &(va, raw) in &batch[..batch_len] {
+            if matches!(
+                swap_in_page_for_process(&process, va, raw, false, false),
+                Ok(true)
+            ) {
+                resolved += 1;
+            }
+        }
+
+        if !saw_swap_wp {
+            if resolved == 0 && (waited_wp || already_accessible) {
+                // Transient `PTE_SWAP_WP` cleared (or another thread resolved
+                // the page before we inspected it): let usercopy retry once.
+                resolved = 1;
+            }
+            break;
+        }
+        waited_wp = true;
+        if crate::signal::pending_fatal_signal(pid).is_some() {
+            break;
+        }
+        crate::scheduler_hook::force_reschedule();
     }
-    swapped_in
+    resolved
 }
 
 /// Swap out eligible private anonymous pages in `[addr, addr + len)` for `process`
@@ -970,63 +1013,84 @@ pub fn swap_out_user_range(
 /// the live PTE still maps `expected_phys` with `PTE_SWAP_WP`, `was_writable`
 /// was true, the live VMA still permits writes, and neither CoW nor UFFD-WP is
 /// active.
+///
+/// Always targets the original `(orig_root_phys, pinned_mm)` address space,
+/// resolving a surviving `CLONE_VM` sibling or `vfork` parent if `process`
+/// exited or switched address spaces via `execve` while swap I/O was in flight.
 fn rollback_swap_wp_pte(
     process: &ProcessArc,
+    pinned_mm: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    orig_root_phys: u64,
     page_va: usize,
     expected_phys: usize,
     was_writable: bool,
 ) {
     let virt = VirtAddr::new(page_va as u64);
     let page = Page::<Size4KiB>::containing_address(virt);
-    let flushed_current_as: Option<bool> = {
-        let proc = process.lock();
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            || proc.memory_space == 0
+
+    let try_rollback_with_owner = |owner: &ProcessArc| -> Option<Option<bool>> {
+        let proc = owner.lock();
+        if proc.state == ProcessState::Terminated
+            || proc.memory_space as u64 != orig_root_phys
+            || !Arc::ptr_eq(&proc.mm, pinned_mm)
         {
-            None
-        } else {
-            let root_phys = proc.memory_space as u64;
-            let user_root_phys = proc.user_memory_space as u64;
-            let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
-            let mm_guard = proc.mm.lock();
-            let vma_writable = mm_guard
-                .mmap_regions
-                .range(..=page_va)
-                .next_back()
-                .is_some_and(|(&base, &entry)| {
-                    page_va < base.saturating_add(entry.len()) && entry.prot_write()
-                });
-            let updated = unsafe {
-                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
-                    let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
-                        mgr.inspect_user_leaf(virt)
-                    else {
-                        return (false, false);
-                    };
-                    if frame.start_address().as_u64() as usize != expected_phys
-                        || !flags.contains(mm::page_table::PTE_SWAP_WP)
-                    {
-                        return (false, false);
-                    }
-                    let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
-                    if was_writable
-                        && vma_writable
-                        && !restored.contains(crate::fork::cow_flag())
-                        && !restored.contains(mm::page_table::PTE_UFFD_WP)
-                    {
-                        restored |= PageTableFlags::WRITABLE;
-                    }
-                    (mgr.update_flags(page, restored).is_ok(), false)
-                })
-            }
-            .unwrap_or(false);
-            if updated {
-                Some(is_current_as)
-            } else {
-                None
+            return None;
+        }
+        let user_root_phys = proc.user_memory_space as u64;
+        let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
+        let mm_guard = proc.mm.lock();
+        let vma_writable = mm_guard
+            .mmap_regions
+            .range(..=page_va)
+            .next_back()
+            .is_some_and(|(&base, &entry)| {
+                page_va < base.saturating_add(entry.len()) && entry.prot_write()
+            });
+        let updated = unsafe {
+            with_user_root_manager_sync(orig_root_phys, user_root_phys, |mgr| -> (bool, bool) {
+                let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
+                    mgr.inspect_user_leaf(virt)
+                else {
+                    return (false, false);
+                };
+                if frame.start_address().as_u64() as usize != expected_phys
+                    || !flags.contains(mm::page_table::PTE_SWAP_WP)
+                {
+                    return (false, false);
+                }
+                let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
+                if was_writable
+                    && vma_writable
+                    && !restored.contains(crate::fork::cow_flag())
+                    && !restored.contains(mm::page_table::PTE_UFFD_WP)
+                {
+                    restored |= PageTableFlags::WRITABLE;
+                }
+                (mgr.update_flags(page, restored).is_ok(), false)
+            })
+        }
+        .unwrap_or(false);
+        Some(if updated { Some(is_current_as) } else { None })
+    };
+
+    let mut flushed_current_as: Option<bool> = None;
+    if let Some(res) = try_rollback_with_owner(process) {
+        flushed_current_as = res;
+    } else {
+        for _ in 0..4 {
+            let Some(surviving) = crate::process::find_live_process_by_memory_space_and_mm(
+                orig_root_phys as usize,
+                pinned_mm,
+            ) else {
+                break;
+            };
+            if let Some(res) = try_rollback_with_owner(&surviving) {
+                flushed_current_as = res;
+                break;
             }
         }
-    };
+    }
+
     if let Some(is_current_as) = flushed_current_as {
         if is_current_as {
             mm::tlb_shootdown::flush_current_as_page(virt);
@@ -1061,15 +1125,16 @@ fn swap_out_user_range_inner(
     // two workers cannot clear hardware `DIRTY` / `PTE_SWAP_WP` bits beneath each other.
     // Capture the exact `Arc<OwnerCpuMutex<MmState>>` so `SwapOutGuard` always
     // releases the same `MmState` even if a `vfork` child detaches via `execve`.
-    let pinned_mm = {
+    let (pinned_mm, orig_root_phys) = {
         let proc = process.lock();
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
             || proc.memory_space == 0
         {
             return Ok(0);
         }
+        let root_phys = proc.memory_space as u64;
         if let Some((_, exp_as)) = expected_phys_and_as {
-            if proc.memory_space as u64 != exp_as {
+            if root_phys != exp_as {
                 return Ok(0);
             }
         }
@@ -1080,7 +1145,7 @@ fn swap_out_user_range_inner(
         }
         mm_guard.swap_out_in_progress = true;
         drop(mm_guard);
-        mm_arc
+        (mm_arc, root_phys)
     };
     struct SwapOutGuard(Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>);
     impl Drop for SwapOutGuard {
@@ -1088,7 +1153,7 @@ fn swap_out_user_range_inner(
             self.0.lock().swap_out_in_progress = false;
         }
     }
-    let _swap_out_guard = SwapOutGuard(pinned_mm);
+    let _swap_out_guard = SwapOutGuard(Arc::clone(&pinned_mm));
 
     let mut owned_stage_buf;
     let stage_buf: &mut mm::AdmittedVec<u8> = match shared_stage_buf {
@@ -1135,16 +1200,12 @@ fn swap_out_user_range_inner(
         let step1: Step1Outcome = {
             let proc = process.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                || proc.memory_space == 0
+                || proc.memory_space as u64 != orig_root_phys
+                || !Arc::ptr_eq(&proc.mm, &pinned_mm)
             {
                 return Ok(swapped_out);
             }
-            let root_phys = proc.memory_space as u64;
-            if let Some((_, exp_as)) = expected_phys_and_as {
-                if root_phys != exp_as {
-                    return Ok(swapped_out);
-                }
-            }
+            let root_phys = orig_root_phys;
             let user_root_phys = proc.user_memory_space as u64;
             let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
             let mm_guard = proc.mm.lock();
@@ -1214,8 +1275,9 @@ fn swap_out_user_range_inner(
                                 }
                                 // Quiesce concurrent writers before snapshotting: if writable
                                 // or sole-owner CoW, remove WRITABLE, clear DIRTY, and mark
-                                // `PTE_SWAP_WP` so write faults retry via `CowFaultResult::Busy`
-                                // until Swap PTE commit or rollback completes.
+                                // `PTE_SWAP_WP` so write faults return
+                                // `CowFaultResult::SwapOutInProgress` until Swap PTE commit or
+                                // rollback completes.
                                 let was_writable = flags.contains(PageTableFlags::WRITABLE);
                                 let needs_wp =
                                     was_writable || flags.contains(crate::fork::cow_flag());
@@ -1276,8 +1338,12 @@ fn swap_out_user_range_inner(
 
         // RAII guard guaranteeing `PTE_SWAP_WP` is always rolled back (restoring
         // `WRITABLE` if still appropriate) on any non-commit exit path.
+        // Declared inside the loop so it always drops BEFORE `_swap_out_guard`
+        // clears `swap_out_in_progress`.
         struct SwapWpRollbackGuard<'a> {
             process: &'a ProcessArc,
+            pinned_mm: &'a Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+            orig_root_phys: u64,
             page_va: usize,
             expected_phys: usize,
             was_writable: bool,
@@ -1288,6 +1354,8 @@ fn swap_out_user_range_inner(
                 if self.active {
                     rollback_swap_wp_pte(
                         self.process,
+                        self.pinned_mm,
+                        self.orig_root_phys,
                         self.page_va,
                         self.expected_phys,
                         self.was_writable,
@@ -1297,6 +1365,8 @@ fn swap_out_user_range_inner(
         }
         let mut wp_guard = SwapWpRollbackGuard {
             process,
+            pinned_mm: &pinned_mm,
+            orig_root_phys,
             page_va: cur,
             expected_phys: cand_phys,
             was_writable: cand_was_writable,
@@ -1317,11 +1387,12 @@ fn swap_out_user_range_inner(
         let copied = {
             let proc = process.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                || proc.memory_space == 0
+                || proc.memory_space as u64 != orig_root_phys
+                || !Arc::ptr_eq(&proc.mm, &pinned_mm)
             {
                 false
             } else {
-                let root_phys = proc.memory_space as u64;
+                let root_phys = orig_root_phys;
                 let user_root_phys = proc.user_memory_space as u64;
                 let mm_guard = proc.mm.lock();
                 if mm_guard.fork_in_progress {
@@ -1391,12 +1462,13 @@ fn swap_out_user_range_inner(
         let frame_to_free: Option<(PhysFrame<Size4KiB>, bool)> = {
             let proc = process.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                || proc.memory_space == 0
+                || proc.memory_space as u64 != orig_root_phys
+                || !Arc::ptr_eq(&proc.mm, &pinned_mm)
                 || area.swapoff_in_progress.load(Ordering::Acquire)
             {
                 None
             } else {
-                let root_phys = proc.memory_space as u64;
+                let root_phys = orig_root_phys;
                 let user_root_phys = proc.user_memory_space as u64;
                 let is_current_as =
                     is_current_address_space(proc.memory_space, proc.user_memory_space);

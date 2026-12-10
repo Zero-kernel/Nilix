@@ -454,9 +454,17 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 }
 
                 // Transfer any unused anonymous scan capacity (e.g. when InactiveAnon
-                // held a single 2 MiB huge page) back to file aging and eviction.
+                // held fewer nodes than budgeted) back to file aging and eviction.
+                // Also, if an anonymous pass made zero reclaim progress while file
+                // pages remain (e.g. swappiness == 200 with a list of cold
+                // unswappable 2 MiB huge pages consuming the whole anon scan
+                // budget), reserve a fallback file scan slice so clean file cache
+                // is never starved.
                 let unused_anon_budget = anon_evict_budget.saturating_sub(anon_evict_scanned);
-                let file_budget = base_file_budget.saturating_add(unused_anon_budget);
+                let mut file_budget = base_file_budget.saturating_add(unused_anon_budget);
+                if file_budget == 0 && total_file > 0 && freed == 0 && anon_evict_budget > 0 {
+                    file_budget = (rem_after_anon_age / 4).max(1).min(total_file);
+                }
                 let age_budget = target.min((file_budget / 2).max(usize::from(file_budget > 0)));
                 let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
                 let evict_budget = file_budget.saturating_sub(aged_scanned);
