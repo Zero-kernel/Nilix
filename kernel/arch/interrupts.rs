@@ -28,7 +28,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cpu_local::{current_cpu, CpuLocal, NO_FPU_OWNER};
 use kernel_core::on_scheduler_tick;
 use kernel_core::process::{current_pid, get_process, try_get_process};
-use lazy_static::lazy_static;
 use mm::tlb_shootdown;
 use x86_64::instructions::interrupts as x86_interrupts;
 use x86_64::registers::control::{Cr0, Cr0Flags};
@@ -469,6 +468,7 @@ macro_rules! define_idt_stub_no_err {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -499,6 +499,26 @@ macro_rules! define_idt_stub_no_err {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
+                // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+                // stack (`rsp >= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword
+                // frame from its direct-map alias onto this task's private kernel stack.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
+                "jz 15f",
+                "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
+                "test rdi, rdi",
+                "jz 15f",
+                "sub rsi, {frame_bytes}",
+                "sub rdi, {frame_bytes}",
+                "mov rax, rdi",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "mov rsp, rax",
+                "15:",
                 // rdi = &mut InterruptStackFrameValue
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
@@ -509,6 +529,18 @@ macro_rules! define_idt_stub_no_err {
                 "mov rax, [rsp + {gpr_bytes} + 8]",
                 "test al, 3",
                 "jz 2f",
+                "cli",
+                // KPTI: copy the 20-qword frame into this address space's private
+                // entry-stack slot (direct-map alias) before switching CR3.
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rdi, rdi",
+                "jz 16f",
+                "sub rdi, {frame_bytes}",
+                "mov rsi, rsp",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "16:",
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
                 "jz 3f",
@@ -516,6 +548,11 @@ macro_rules! define_idt_stub_no_err {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -535,6 +572,12 @@ macro_rules! define_idt_stub_no_err {
                 "pop rax",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
+                frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
@@ -547,6 +590,7 @@ macro_rules! define_idt_stub_err {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -579,6 +623,25 @@ macro_rules! define_idt_stub_err {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
+                // KPTI: relocate the 21-qword frame from the private entry-stack
+                // direct-map alias onto this task's private kernel stack.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
+                "jz 15f",
+                "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
+                "test rdi, rdi",
+                "jz 15f",
+                "sub rsi, {frame_bytes}",
+                "sub rdi, {frame_bytes}",
+                "mov rax, rdi",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "mov rsp, rax",
+                "15:",
                 // rdi = &mut InterruptStackFrameValue, rsi = error_code
                 "lea rdi, [rsp + {gpr_bytes} + 8]",
                 "mov rsi, [rsp + {gpr_bytes}]",
@@ -590,6 +653,18 @@ macro_rules! define_idt_stub_err {
                 "mov rax, [rsp + {gpr_bytes} + 16]",
                 "test al, 3",
                 "jz 2f",
+                "cli",
+                // KPTI: copy the 21-qword frame into this address space's private
+                // entry-stack slot (direct-map alias) before switching CR3.
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rdi, rdi",
+                "jz 16f",
+                "sub rdi, {frame_bytes}",
+                "mov rsi, rsp",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "16:",
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
                 "jz 3f",
@@ -597,6 +672,11 @@ macro_rules! define_idt_stub_err {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -618,6 +698,12 @@ macro_rules! define_idt_stub_err {
                 "add rsp, 8",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                frame_bytes = const IRQ_ERR_FRAME_BYTES,
+                frame_qwords = const IRQ_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
@@ -630,6 +716,7 @@ macro_rules! define_paranoid_idt_stub_no_err {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -659,7 +746,7 @@ macro_rules! define_paranoid_idt_stub_no_err {
                 "mov ecx, 0xC0000102",
                 "rdmsr",
                 "test edx, edx",
-                "jns 2f",
+                "jns 15f",
                 "swapgs",
                 "lfence",
                 "mov r12d, 1",
@@ -678,17 +765,39 @@ macro_rules! define_paranoid_idt_stub_no_err {
                 "mov cr3, rax",
                 "mov r14d, 1",
                 "2:",
+                // KPTI: if a non-IST paranoid exception (e.g. #MC) entered while RSP is on
+                // the user-only per-address-space entry stack (`>= KPTI_USER_ENTRY_STACK_VA_BASE`),
+                // remap `rsp` to its direct-map alias under `kernel_cr3` preserving exact offset
+                // (and set bit 1 of r14d so exit pivots back after restoring CR3).
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rcx, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "test rcx, rcx",
+                "jz 15f",
+                "mov rax, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rax, rax",
+                "jz 15f",
+                "sub rsp, rcx",
+                "add rsp, rax",
+                "or r14d, 2",
+                "15:",
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
                 "and rsp, -16",
                 "cld",
                 "call {body}",
                 "mov rsp, rbp",
-                // Paranoid exit: restore CR3 first, then swapgs if entry swapped.
-                "test r14d, r14d",
+                // Paranoid exit: restore CR3 first, then pivot RSP back if remapped, then swapgs.
+                "test r14d, 1",
                 "jz 3f",
                 "mov cr3, r13",
                 "3:",
+                "test r14d, 2",
+                "jz 31f",
+                "sub rsp, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "add rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "31:",
                 "test r12d, r12d",
                 "jz 4f",
                 "swapgs",
@@ -711,6 +820,9 @@ macro_rules! define_paranoid_idt_stub_no_err {
                 "pop rax",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 body = sym $body,
             );
@@ -722,6 +834,7 @@ macro_rules! define_paranoid_idt_stub_err {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -829,6 +942,7 @@ macro_rules! define_idt_stub_err_with_gprs {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -858,6 +972,27 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
+                // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+                // stack, relocate the 21-qword frame from its direct-map alias onto this
+                // task's private kernel stack so #PF can re-enable interrupts, sleep
+                // (userfaultfd/demand-page), or migrate CPUs.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
+                "jz 15f",
+                "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
+                "test rdi, rdi",
+                "jz 15f",
+                "sub rsi, {frame_bytes}",
+                "sub rdi, {frame_bytes}",
+                "mov rax, rdi",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "mov rsp, rax",
+                "15:",
                 // rdi = &mut InterruptStackFrameValue, rsi = error_code, rdx = &mut ParanoidGprFrame
                 "lea rdi, [rsp + {gpr_bytes} + 8]",
                 "mov rsi, [rsp + {gpr_bytes}]",
@@ -870,6 +1005,18 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "mov rax, [rsp + {gpr_bytes} + 16]",
                 "test al, 3",
                 "jz 2f",
+                "cli",
+                // KPTI: copy the 21-qword frame into this address space's private
+                // entry-stack slot (direct-map alias) before switching CR3.
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rdi, rdi",
+                "jz 16f",
+                "sub rdi, {frame_bytes}",
+                "mov rsi, rsp",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "16:",
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
                 "jz 3f",
@@ -877,6 +1024,11 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -897,6 +1049,12 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "add rsp, 8",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                frame_bytes = const IRQ_ERR_FRAME_BYTES,
+                frame_qwords = const IRQ_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
@@ -931,6 +1089,7 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -973,6 +1132,28 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "mov cr3, rax",
                 "mov r14d, 1",
                 "2:",
+                // KPTI: for Ring-3 #DB/#BP (arrived on user-only per-address-space entry
+                // stack `>= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword frame
+                // from its direct-map alias onto this task's private kernel stack so
+                // ptrace stops and signal delivery can sleep, enable IRQs, or migrate CPUs.
+                // Preserves r12d/r13/r14d.
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rsi, rsi",
+                "jz 15f",
+                "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
+                "test rdi, rdi",
+                "jz 15f",
+                "sub rsi, {frame_bytes}",
+                "sub rdi, {frame_bytes}",
+                "mov rax, rdi",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "mov rsp, rax",
+                "15:",
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rsi, rsp",
                 "mov rbp, rsp",
@@ -980,10 +1161,32 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "cld",
                 "call {body}",
                 "mov rsp, rbp",
-                "test r14d, r14d",
+                // KPTI: for Ring-3 #DB/#BP return, copy the 20-qword frame into this
+                // address space's private entry-stack slot (direct-map alias) and set
+                // r14d bit 1 so RSP pivots to the user-CR3 VA alias after CR3 restore.
+                "mov rax, [rsp + {gpr_bytes} + 8]",
+                "test al, 3",
+                "jz 16f",
+                "cli",
+                "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rdi, rdi",
+                "jz 16f",
+                "sub rdi, {frame_bytes}",
+                "mov rsi, rsp",
+                "mov ecx, {frame_qwords}",
+                "cld",
+                "rep movsq",
+                "or r14d, 2",
+                "16:",
+                "test r14d, 1",
                 "jz 3f",
                 "mov cr3, r13",
                 "3:",
+                "test r14d, 2",
+                "jz 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "test r12d, r12d",
                 "jz 4f",
                 "swapgs",
@@ -1006,6 +1209,12 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "pop rax",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
+                frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 body = sym $body,
             );
@@ -1029,6 +1238,7 @@ macro_rules! define_hw_irq_stub {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
         #[unsafe(naked)]
+        #[cfg_attr(target_os = "none", link_section = ".kpti.text")]
         unsafe extern "C" fn $stub() -> ! {
             core::arch::naked_asm!(
                 "push rax",
@@ -1059,6 +1269,18 @@ macro_rules! define_hw_irq_stub {
                 "je 1f",
                 "mov cr3, rax",
                 "1:",
+                // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+                // stack, remap `rsp` to its direct-map alias under `kernel_cr3` (zero
+                // copy: hardware IRQs run with IF=0 on HARDIRQ_STACK and never sleep).
+                "mov rax, {kpti_tramp_va_base}",
+                "cmp rsp, rax",
+                "jb 15f",
+                "mov rax, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+                "test rax, rax",
+                "jz 15f",
+                "sub rax, {frame_bytes}",
+                "mov rsp, rax",
+                "15:",
                 // rdi = &mut InterruptStackFrameValue (lives on the interrupted stack).
                 "lea rdi, [rsp + {gpr_bytes}]",
                 "mov rbp, rsp",
@@ -1093,6 +1315,11 @@ macro_rules! define_hw_irq_stub {
                 "je 3f",
                 "mov cr3, rax",
                 "3:",
+                "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+                "je 31f",
+                "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+                "sub rsp, {frame_bytes}",
+                "31:",
                 "swapgs",
                 "2:",
                 "pop r15",
@@ -1112,6 +1339,10 @@ macro_rules! define_hw_irq_stub {
                 "pop rax",
                 "iretq",
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+                frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
+                kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+                percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+                percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
                 percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
@@ -1176,122 +1407,131 @@ define_msi_irq_entry!(msi_irq_13_stub, msi_irq_13_handler, 13);
 define_msi_irq_entry!(msi_irq_14_stub, msi_irq_14_handler, 14);
 define_msi_irq_entry!(msi_irq_15_stub, msi_irq_15_handler, 15);
 
-lazy_static! {
-    /// 全局中断描述符表
-    static ref IDT: InterruptDescriptorTable = {
-        let mut idt = InterruptDescriptorTable::new();
+/// 全局中断描述符表，驻留在 `.data.kpti` 使其在用户态 KPTI 页表下始终可读，
+/// 避免 Ring-3 中断/异常在切换 CR3 之前查表时触发页错误。
+#[cfg_attr(target_os = "none", link_section = ".data.kpti")]
+static mut IDT_STORAGE: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
-        // Issue #109 §2.1: ALL 27 IDT entries target naked SWAPGS/KPTI stubs so
-        // `IA32_GS_BASE == &SYSCALL_PERCPU[cpu]` holds across every Ring-0 vector.
-        // SAFETY: Every stub is a valid naked interrupt/exception entry in kernel .text
-        // that saves/restores all 15 GPRs, establishes kernel GS/KPTI CR3 on entry,
-        // pops any hardware error code, and exits via IRETQ (or diverges for #DF/#MC).
-        unsafe {
-            // CPU异常处理器 (0-31)
-            idt.divide_error.set_handler_addr(x86_64::VirtAddr::new(divide_error_stub as u64));
-            idt.debug.set_handler_addr(x86_64::VirtAddr::new(debug_stub as u64));
-            // NMI uses a dedicated IST stack to prevent stack corruption
-            // when NMI fires during other exception handlers with a near-full kernel stack.
-            idt.non_maskable_interrupt
-                .set_handler_addr(x86_64::VirtAddr::new(nmi_stub as u64))
-                .set_stack_index(gdt::NMI_IST_INDEX);
-            idt.breakpoint
-                .set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as u64))
-                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
-            idt.overflow.set_handler_addr(x86_64::VirtAddr::new(overflow_stub as u64));
-            idt.bound_range_exceeded
-                .set_handler_addr(x86_64::VirtAddr::new(bound_range_exceeded_stub as u64));
-            idt.invalid_opcode
-                .set_handler_addr(x86_64::VirtAddr::new(invalid_opcode_stub as u64));
-            idt.device_not_available
-                .set_handler_addr(x86_64::VirtAddr::new(device_not_available_stub as u64));
+static IDT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-            // 双重错误使用 IST 栈，防止栈溢出导致三重错误
-            idt.double_fault
-                .set_handler_addr(x86_64::VirtAddr::new(double_fault_stub as u64))
-                .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+/// Populate `IDT_STORAGE` once on the BSP before loading IDTR and before SMP.
+unsafe fn init_idt_storage() {
+    if IDT_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let idt = &mut *(&raw mut IDT_STORAGE);
+    *idt = InterruptDescriptorTable::new();
 
-            idt.invalid_tss.set_handler_addr(x86_64::VirtAddr::new(invalid_tss_stub as u64));
-            idt.segment_not_present
-                .set_handler_addr(x86_64::VirtAddr::new(segment_not_present_stub as u64));
-            idt.stack_segment_fault
-                .set_handler_addr(x86_64::VirtAddr::new(stack_segment_fault_stub as u64));
-            idt.general_protection_fault
-                .set_handler_addr(x86_64::VirtAddr::new(general_protection_fault_stub as u64));
-            idt.page_fault.set_handler_addr(x86_64::VirtAddr::new(page_fault_stub as u64));
-            idt.x87_floating_point
-                .set_handler_addr(x86_64::VirtAddr::new(x87_floating_point_stub as u64));
-            idt.alignment_check
-                .set_handler_addr(x86_64::VirtAddr::new(alignment_check_stub as u64));
-            idt.machine_check
-                .set_handler_addr(x86_64::VirtAddr::new(machine_check_stub as u64));
-            idt.simd_floating_point
-                .set_handler_addr(x86_64::VirtAddr::new(simd_floating_point_stub as u64));
-            idt.virtualization
-                .set_handler_addr(x86_64::VirtAddr::new(virtualization_stub as u64));
+    // Issue #109 §2.1: ALL 27+ IDT entries target naked SWAPGS/KPTI stubs in `.kpti.text`
+    // so `IA32_GS_BASE == &SYSCALL_PERCPU[cpu]` holds across every Ring-0 vector.
+    // SAFETY: Every stub is a valid naked interrupt/exception entry in `.kpti.text`
+    // that saves/restores all 15 GPRs, establishes kernel GS/KPTI CR3 on entry,
+    // pops any hardware error code, and exits via IRETQ (or diverges for #DF/#MC).
+    // CPU异常处理器 (0-31)
+    idt.divide_error
+        .set_handler_addr(x86_64::VirtAddr::new(divide_error_stub as u64));
+    idt.debug
+        .set_handler_addr(x86_64::VirtAddr::new(debug_stub as u64));
+    // NMI uses a dedicated IST stack (in `.bss.kpti`) to prevent stack corruption
+    // when NMI fires during other exception handlers or under user CR3.
+    idt.non_maskable_interrupt
+        .set_handler_addr(x86_64::VirtAddr::new(nmi_stub as u64))
+        .set_stack_index(gdt::NMI_IST_INDEX);
+    idt.breakpoint
+        .set_handler_addr(x86_64::VirtAddr::new(breakpoint_stub as u64))
+        .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    idt.overflow
+        .set_handler_addr(x86_64::VirtAddr::new(overflow_stub as u64));
+    idt.bound_range_exceeded
+        .set_handler_addr(x86_64::VirtAddr::new(bound_range_exceeded_stub as u64));
+    idt.invalid_opcode
+        .set_handler_addr(x86_64::VirtAddr::new(invalid_opcode_stub as u64));
+    idt.device_not_available
+        .set_handler_addr(x86_64::VirtAddr::new(device_not_available_stub as u64));
 
-            // 硬件中断处理器 (32-255)
-            // IRQ 0: Timer (also passes &mut IrqGprFrame for preemptive signal delivery)
-            idt[32].set_handler_addr(x86_64::VirtAddr::new(timer_interrupt_stub as u64));
-            // IRQ 1: Keyboard
-            idt[33].set_handler_addr(x86_64::VirtAddr::new(keyboard_interrupt_stub as u64));
-            #[cfg(feature = "iommu_device_probe")]
-            idt[0x31].set_handler_addr(x86_64::VirtAddr::new(iommu_probe_irq_stub as u64));
-            // IRQ 4: Serial COM1
-            idt[36].set_handler_addr(x86_64::VirtAddr::new(serial_interrupt_stub as u64));
-            // IRQ 12: PS/2 Auxiliary Mouse (vector 32 + 12 = 44)
-            idt[44].set_handler_addr(x86_64::VirtAddr::new(mouse_interrupt_stub as u64));
+    // 双重错误使用 IST 栈（位于 `.bss.kpti`），防止栈溢出导致三重错误
+    idt.double_fault
+        .set_handler_addr(x86_64::VirtAddr::new(double_fault_stub as u64))
+        .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
 
-            // PCI MSI / MSI-X vectors (0x40..0x50)
-            let msi_stubs: [u64; crate::msi::MSI_VECTOR_COUNT] = [
-                msi_irq_0_stub as u64,
-                msi_irq_1_stub as u64,
-                msi_irq_2_stub as u64,
-                msi_irq_3_stub as u64,
-                msi_irq_4_stub as u64,
-                msi_irq_5_stub as u64,
-                msi_irq_6_stub as u64,
-                msi_irq_7_stub as u64,
-                msi_irq_8_stub as u64,
-                msi_irq_9_stub as u64,
-                msi_irq_10_stub as u64,
-                msi_irq_11_stub as u64,
-                msi_irq_12_stub as u64,
-                msi_irq_13_stub as u64,
-                msi_irq_14_stub as u64,
-                msi_irq_15_stub as u64,
-            ];
-            for (slot, &stub_addr) in msi_stubs.iter().enumerate() {
-                idt[crate::msi::MSI_VECTOR_BASE + slot as u8]
-                    .set_handler_addr(x86_64::VirtAddr::new(stub_addr));
-            }
+    idt.invalid_tss
+        .set_handler_addr(x86_64::VirtAddr::new(invalid_tss_stub as u64));
+    idt.segment_not_present
+        .set_handler_addr(x86_64::VirtAddr::new(segment_not_present_stub as u64));
+    idt.stack_segment_fault
+        .set_handler_addr(x86_64::VirtAddr::new(stack_segment_fault_stub as u64));
+    idt.general_protection_fault
+        .set_handler_addr(x86_64::VirtAddr::new(general_protection_fault_stub as u64));
+    idt.page_fault
+        .set_handler_addr(x86_64::VirtAddr::new(page_fault_stub as u64));
+    idt.x87_floating_point
+        .set_handler_addr(x86_64::VirtAddr::new(x87_floating_point_stub as u64));
+    idt.alignment_check
+        .set_handler_addr(x86_64::VirtAddr::new(alignment_check_stub as u64));
+    idt.machine_check
+        .set_handler_addr(x86_64::VirtAddr::new(machine_check_stub as u64));
+    idt.simd_floating_point
+        .set_handler_addr(x86_64::VirtAddr::new(simd_floating_point_stub as u64));
+    idt.virtualization
+        .set_handler_addr(x86_64::VirtAddr::new(virtualization_stub as u64));
 
-            // IPI handlers (high vectors)
-            idt[ipi::IPI_VECTOR_RESCHEDULE]
-                .set_handler_addr(x86_64::VirtAddr::new(reschedule_ipi_stub as u64));
-            idt[ipi::IPI_VECTOR_TLB_SHOOTDOWN]
-                .set_handler_addr(x86_64::VirtAddr::new(tlb_shootdown_ipi_stub as u64));
-            // Register panic IPI handler (vector 0xFD, moved from 0xFF)
-            idt[ipi::IPI_VECTOR_PANIC]
-                .set_handler_addr(x86_64::VirtAddr::new(panic_ipi_stub as u64));
+    // 硬件中断处理器 (32-255)
+    // IRQ 0: Timer (also passes &mut IrqGprFrame for preemptive signal delivery)
+    idt[32].set_handler_addr(x86_64::VirtAddr::new(timer_interrupt_stub as u64));
+    // IRQ 1: Keyboard
+    idt[33].set_handler_addr(x86_64::VirtAddr::new(keyboard_interrupt_stub as u64));
+    #[cfg(feature = "iommu_device_probe")]
+    idt[0x31].set_handler_addr(x86_64::VirtAddr::new(iommu_probe_irq_stub as u64));
+    // IRQ 4: Serial COM1
+    idt[36].set_handler_addr(x86_64::VirtAddr::new(serial_interrupt_stub as u64));
+    // IRQ 12: PS/2 Auxiliary Mouse (vector 32 + 12 = 44)
+    idt[44].set_handler_addr(x86_64::VirtAddr::new(mouse_interrupt_stub as u64));
 
-            // Register PMU overflow handler (vector 0xF9)
-            idt[crate::pmu::PMU_OVERFLOW_VECTOR]
-                .set_handler_addr(x86_64::VirtAddr::new(pmu_overflow_stub as u64));
-            kernel_core::syscall::register_pmu_hw_callbacks(
-                kernel_core::syscall::PmuHwCallbacks {
-                    arm: crate::pmu::arm_pmu_overflow_irq,
-                    disarm: crate::pmu::disarm_pmu_overflow_irq,
-                },
-            );
-            // LAPIC Spurious Interrupt Vector (SIVR = 0xFF).
-            // Per Intel SDM Vol. 3A Section 10.9, spurious interrupts must NOT
-            // receive EOI. This handler is intentionally a no-op.
-            idt[0xFF].set_handler_addr(x86_64::VirtAddr::new(spurious_interrupt_stub as u64));
-        }
+    // PCI MSI / MSI-X vectors (0x40..0x50)
+    let msi_stubs: [u64; crate::msi::MSI_VECTOR_COUNT] = [
+        msi_irq_0_stub as u64,
+        msi_irq_1_stub as u64,
+        msi_irq_2_stub as u64,
+        msi_irq_3_stub as u64,
+        msi_irq_4_stub as u64,
+        msi_irq_5_stub as u64,
+        msi_irq_6_stub as u64,
+        msi_irq_7_stub as u64,
+        msi_irq_8_stub as u64,
+        msi_irq_9_stub as u64,
+        msi_irq_10_stub as u64,
+        msi_irq_11_stub as u64,
+        msi_irq_12_stub as u64,
+        msi_irq_13_stub as u64,
+        msi_irq_14_stub as u64,
+        msi_irq_15_stub as u64,
+    ];
+    for (slot, &stub_addr) in msi_stubs.iter().enumerate() {
+        idt[crate::msi::MSI_VECTOR_BASE + slot as u8]
+            .set_handler_addr(x86_64::VirtAddr::new(stub_addr));
+    }
 
-        idt
-    };
+    // IPI handlers (high vectors)
+    idt[ipi::IPI_VECTOR_RESCHEDULE]
+        .set_handler_addr(x86_64::VirtAddr::new(reschedule_ipi_stub as u64));
+    idt[ipi::IPI_VECTOR_TLB_SHOOTDOWN]
+        .set_handler_addr(x86_64::VirtAddr::new(tlb_shootdown_ipi_stub as u64));
+    // Register panic IPI handler (vector 0xFD, moved from 0xFF)
+    idt[ipi::IPI_VECTOR_PANIC].set_handler_addr(x86_64::VirtAddr::new(panic_ipi_stub as u64));
+
+    // Register PMU overflow handler (vector 0xF9)
+    idt[crate::pmu::PMU_OVERFLOW_VECTOR]
+        .set_handler_addr(x86_64::VirtAddr::new(pmu_overflow_stub as u64));
+    kernel_core::syscall::register_pmu_hw_callbacks(kernel_core::syscall::PmuHwCallbacks {
+        arm: crate::pmu::arm_pmu_overflow_irq,
+        disarm: crate::pmu::disarm_pmu_overflow_irq,
+    });
+    // LAPIC Spurious Interrupt Vector (SIVR = 0xFF).
+    // Per Intel SDM Vol. 3A Section 10.9, spurious interrupts must NOT
+    // receive EOI. This handler is intentionally a no-op.
+    idt[0xFF].set_handler_addr(x86_64::VirtAddr::new(spurious_interrupt_stub as u64));
+
+    IDT_INITIALIZED.store(true, Ordering::Release);
 }
 
 /// 初始化中断处理
@@ -1311,8 +1551,11 @@ pub fn init() {
         pic_init();
     }
 
-    // 加载中断描述符表（必须在初始化硬件中断之前）
-    IDT.load();
+    // 初始化并加载驻留在 `.bss.kpti` 的中断描述符表（必须在初始化硬件中断之前）
+    unsafe {
+        init_idt_storage();
+        (*(&raw const IDT_STORAGE)).load();
+    }
 
     // 初始化串口接收中断（用于 -nographic 模式输入）
     // 注意：必须在 IDT 加载后调用，确保中断处理器已就绪
@@ -1348,7 +1591,11 @@ pub fn init() {
 /// - Must only be called on APs during SMP bring-up
 /// - BSP must have already initialized the IDT
 pub unsafe fn load_idt_for_ap() {
-    IDT.load();
+    assert!(
+        IDT_INITIALIZED.load(Ordering::Acquire),
+        "load_idt_for_ap called before BSP initialized IDT_STORAGE"
+    );
+    (*(&raw const IDT_STORAGE)).load();
 }
 
 /// 初始化串口接收中断
@@ -3095,6 +3342,7 @@ extern "C" fn virtualization_handler(_stack_frame: &mut InterruptStackFrameValue
 /// before ANY code path that might call the scheduler. Performance: ~13 cycles on
 /// Ring-3 timer (every 1ms) = 0.001% overhead. Negligible.
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
 unsafe extern "C" fn timer_interrupt_stub() -> ! {
     // Push the 15 general-purpose registers so the interrupted user (or kernel) GPR
     // state is contiguous on the stack directly below the CPU-pushed InterruptStackFrame.
@@ -3139,6 +3387,29 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "je 1f",
         "mov cr3, rax",
         "1:",
+        // KPTI: if entered from Ring 3 on the user-only per-address-space entry
+        // stack (`rsp >= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword
+        // frame from its direct-map alias onto this task's private kernel stack so
+        // Phase 2 (`timer_irq_exit_user`) can preempt, deliver signals, or migrate
+        // CPUs safely. Placed AFTER label `1:` so `mitigation_check.py`'s entry
+        // CS-guard remains exact.
+        "mov rax, {kpti_tramp_va_base}",
+        "cmp rsp, rax",
+        "jb 15f",
+        "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "test rsi, rsi",
+        "jz 15f",
+        "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
+        "test rdi, rdi",
+        "jz 15f",
+        "sub rsi, {frame_bytes}",
+        "sub rdi, {frame_bytes}",
+        "mov rax, rdi",
+        "mov ecx, {frame_qwords}",
+        "cld",
+        "rep movsq",
+        "mov rsp, rax",
+        "15:",
         // Phase 1: execute the pure hard-IRQ tick body (`timer_hardirq_body`) on
         // this CPU's dedicated 16 KiB HARDIRQ_STACK (mirroring Linux x86-64
         // `call_on_irqstack`), so Ring-0 timer ticks never consume the interrupted
@@ -3177,6 +3448,22 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "cld",
         "call {user_exit_body}",
         "mov rsp, rbp",
+        "cli",
+        // KPTI: copy the (possibly signal-modified) 20-qword frame into this
+        // address space's private entry-stack slot (via its direct-map alias)
+        // before switching CR3 back to user mode. `rsp` remains on the task
+        // kernel stack across the exit CS-guard so `mitigation_check.py`'s
+        // adjacency check remains exact, then pivots to the user-CR3 VA alias
+        // immediately after `mov cr3, rax`.
+        "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "test rdi, rdi",
+        "jz 16f",
+        "sub rdi, {frame_bytes}",
+        "mov rsi, rsp",
+        "mov ecx, {frame_qwords}",
+        "cld",
+        "rep movsq",
+        "16:",
         // Re-verify hardware-frame CS.RPL directly adjacent to KPTI user-CR3
         // restore + swapgs (defense-in-depth and satisfies mitigation_check.py).
         "mov rax, [rsp + {gpr_bytes} + 8]",
@@ -3190,6 +3477,11 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "je 3f",
         "mov cr3, rax",
         "3:",
+        "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+        "je 31f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+        "sub rsp, {frame_bytes}",
+        "31:",
         "swapgs",
         "2:",
         // Restore in reverse push order.
@@ -3210,6 +3502,12 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "pop rax",
         "iretq",
         gpr_bytes = const IRQ_GPR_FRAME_BYTES,
+        frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
+        frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
+        kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
+        percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+        percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
         percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_hardirq_top = const crate::syscall::PERCPU_HARDIRQ_STACK_TOP_OFFSET,
@@ -3246,6 +3544,12 @@ pub struct IrqGprFrame {
 /// Byte size of the pushed GPR block (15 × 8 = 120 = 0x78). The stub uses this as the
 /// offset from the saved GPRs to the CPU-pushed InterruptStackFrame.
 const IRQ_GPR_FRAME_BYTES: usize = 0x78;
+/// Total size of a no-error-code interrupt frame (15 GPRs + 5-qword hardware ISF = 20 qwords).
+const IRQ_NO_ERR_FRAME_QWORDS: usize = 20;
+const IRQ_NO_ERR_FRAME_BYTES: usize = IRQ_NO_ERR_FRAME_QWORDS * 8;
+/// Total size of an error-code exception frame (15 GPRs + error code + 5-qword ISF = 21 qwords).
+const IRQ_ERR_FRAME_QWORDS: usize = 21;
+const IRQ_ERR_FRAME_BYTES: usize = IRQ_ERR_FRAME_QWORDS * 8;
 
 // ────────────────────────────────────────────────────────────────────────────────
 // IRQ-context signal delivery helpers

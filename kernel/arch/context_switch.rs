@@ -442,6 +442,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
 /// - When `post_switch_tail` is `Some`, `next_kstack_top` must be the non-zero,
 ///   mapped, unused top of the incoming task's private kernel stack.
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
 pub unsafe extern "C" fn switch_to_user(
     _old_ctx: *mut Context,
     _new_ctx: *const Context,
@@ -581,7 +582,14 @@ pub unsafe extern "C" fn switch_to_user(
         "mov r12, [rdi + 0x60]",
         "mov r13, [rdi + 0x68]",
         "mov r14, [rdi + 0x70]",
-        // Build IRETQ frame (low->high: RIP, CS, RFLAGS, RSP, SS). Forced user selectors.
+        // Build IRETQ frame (low->high: RIP, CS, RFLAGS, RSP, SS) via the
+        // direct-map alias of this address space's private KPTI entry-stack slot
+        // (when KPTI is active), then pivot RSP to the user-CR3 VA alias after
+        // loading `kpti_user_cr3`. Forced user selectors.
+        "cmp qword ptr gs:[{percpu_kpti_entry_kern_top}], 0",
+        "je 40f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "40:",
         "push {user_ss}",
         "push qword ptr [rdi + 0x38]",
         "push r15",
@@ -601,6 +609,12 @@ pub unsafe extern "C" fn switch_to_user(
         "mov cr3, rdx",
         "4:",
         "mov rdx, qword ptr gs:[{percpu_kpti_tmp}]",
+        "mov qword ptr gs:[{percpu_kpti_tmp}], 0",
+        "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+        "je 41f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+        "sub rsp, 40",
+        "41:",
         "swapgs",
         "iretq",
         // Illegal user RIP/RSP -> #UD (never reached on a valid context).
@@ -616,6 +630,8 @@ pub unsafe extern "C" fn switch_to_user(
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const crate::syscall::PERCPU_KPTI_TMP_OFFSET,
         percpu_dr_dirty = const crate::syscall::PERCPU_DR_DIRTY_OFFSET,
+        percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
         user_cs = const USER_CODE_SELECTOR,
         user_ss = const USER_DATA_SELECTOR,
     )
@@ -795,6 +811,7 @@ const RFLAGS_USER_MASK: u64 = crate::syscall::RFLAGS_USER_MASK;
 /// - ctx.rsp 必须是有效的用户态栈地址（规范且 bit 47 == 0）
 /// - 调用前必须设置 TSS RSP0
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text.enter_usermode")]
 pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
     core::arch::naked_asm!(
         // Clear the per-CPU syscall_active + frame_ptr on EVERY user
@@ -897,6 +914,13 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         // 我们需要先 push SS，最后 push RIP
         // Y-6 安全修复：强制使用用户态段选择子，不信任上下文值
 
+        // KPTI: build the IRETQ frame via the direct-map alias of this address
+        // space's private KPTI entry-stack slot with interrupts disabled.
+        "cli",
+        "cmp qword ptr gs:[{percpu_kpti_entry_kern_top}], 0",
+        "je 40f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
+        "40:",
         // SS (强制用户数据段)
         "push {user_ss}",
         // RSP (用户栈)
@@ -939,6 +963,12 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "mov cr3, rdx",
         "4:",
         "mov rdx, qword ptr gs:[{percpu_kpti_tmp}]",
+        "mov qword ptr gs:[{percpu_kpti_tmp}], 0",
+        "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
+        "je 41f",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
+        "sub rsp, 40",
+        "41:",
 
         "swapgs",
         // 执行 IRETQ 进入用户态（IRETQ 会从栈帧恢复 RFLAGS.IF）
@@ -963,6 +993,8 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const crate::syscall::PERCPU_KPTI_TMP_OFFSET,
         percpu_dr_dirty = const crate::syscall::PERCPU_DR_DIRTY_OFFSET,
+        percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
+        percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
         user_cs = const USER_CODE_SELECTOR,
         user_ss = const USER_DATA_SELECTOR,
     );

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove the implemented dual-root mechanism; full KPTI/retpoline stay unsupported."""
+"""Prove full KPTI dual-root isolation; compiler retpoline stays unsupported."""
 import argparse
 from dataclasses import dataclass, replace
 import hashlib
@@ -406,8 +406,8 @@ def verify_mutations(symbols):
 
 
 MAP_FIELDS = {"shared_user": "true", "recursive_absent": "true", "private_island": "true",
-              "lower_island_absent": "true", "text_retained": "true", "data_retained": "true",
-              "heap_retained": "true", "stack_retained": "true", "full_isolation": "false"}
+              "lower_island_absent": "true", "text_retained": "false", "data_retained": "false",
+              "heap_retained": "false", "stack_retained": "false", "full_isolation": "true"}
 
 
 def complete_serial_prefix(raw):
@@ -429,7 +429,7 @@ def parse_mapping_records(serial):
         require(len(fields) == len(pairs) and set(fields) == set(MAP_FIELDS) | {"kernel", "user", "low_alias"},
                 "mapping fields missing, duplicated or unexpected")
         require(all(fields[key] == value for key, value in MAP_FIELDS.items()),
-                "mapping record contradicts partial-isolation contract")
+                "mapping record contradicts full-isolation contract")
         require(fields["low_alias"] in ("true", "false"), "invalid low_alias observation")
         # Approach A: user roots carry no low identity alias any more.
         require(fields["low_alias"] == "false", "low identity alias present in a user root")
@@ -1085,7 +1085,7 @@ def main():
     output = Path(tempfile.mkdtemp(prefix="run-", dir=args.artifacts.resolve()))
     result = {"status": 2, "static": "not-run", "dynamic": "not-run",
               "full_isolation": False, "compiler_retpoline": "unsupported",
-              "scope": "implemented dual-root paths; no speculative-side-channel or physical-hardware qualification"}
+              "scope": "full KPTI dual-root isolation; no speculative-side-channel or physical-hardware qualification"}
     write_json(output / "command.json", sys.argv)
     active_stage = "static"
     try:
@@ -1130,6 +1130,7 @@ def main():
             require(bool(anchor_bytes), "retained relocation anchor has no instruction bytes")
             result["runtime"] = runtime(args, output, sites, identity["kernel_elf"]["sha256"], linked, anchor_bytes)
             result["dynamic"] = "pass"
+            result["full_isolation"] = True
         else:
             result["limitation"] = "runtime mapping and actual CR3 transitions not run; use --runtime"
     except ProofFailure as error:
@@ -1149,7 +1150,8 @@ def main():
         (output / "gate.status").write_text(str(result["status"]) + "\n")
         write_json(output / "artifacts.sha256.json", {str(path.relative_to(output)): digest(path)
                    for path in sorted(output.rglob("*")) if path.is_file()})
-        print(f"MITIGATION-PROOF status={result['status']} static={result['static']} dynamic={result['dynamic']} full_isolation=false retpoline=unsupported artifacts={output}")
+        full_iso = str(result["full_isolation"]).lower()
+        print(f"MITIGATION-PROOF status={result['status']} static={result['static']} dynamic={result['dynamic']} full_isolation={full_iso} retpoline=unsupported artifacts={output}")
         if "error" in result:
             print(result["error"])
     return result["status"]

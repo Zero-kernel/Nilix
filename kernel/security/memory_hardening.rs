@@ -81,10 +81,16 @@ extern "C" {
     static kernel_end: u8;
     static text_start: u8;
     static text_end: u8;
+    static kpti_text_start: u8;
+    static kpti_text_end: u8;
     static rodata_start: u8;
     static rodata_end: u8;
+    static kpti_data_start: u8;
+    static kpti_data_end: u8;
     static data_start: u8;
     static data_end: u8;
+    static kpti_bss_start: u8;
+    static kpti_bss_end: u8;
     static bss_start: u8;
     static bss_end: u8;
 }
@@ -98,13 +104,25 @@ static text_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static text_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
+static kpti_text_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_text_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
 static rodata_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static rodata_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
+static kpti_data_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_data_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
 static data_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static data_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_bss_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_bss_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static bss_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
@@ -281,11 +299,20 @@ pub fn enforce_nx_for_kernel(
     let text = SectionRange::new(unsafe { &text_start as *const u8 as u64 }, unsafe {
         &text_end as *const u8 as u64
     });
+    let kpti_text = SectionRange::new(unsafe { &kpti_text_start as *const u8 as u64 }, unsafe {
+        &kpti_text_end as *const u8 as u64
+    });
     let rodata = SectionRange::new(unsafe { &rodata_start as *const u8 as u64 }, unsafe {
         &rodata_end as *const u8 as u64
     });
+    let kpti_data = SectionRange::new(unsafe { &kpti_data_start as *const u8 as u64 }, unsafe {
+        &kpti_data_end as *const u8 as u64
+    });
     let data = SectionRange::new(unsafe { &data_start as *const u8 as u64 }, unsafe {
         &data_end as *const u8 as u64
+    });
+    let kpti_bss = SectionRange::new(unsafe { &kpti_bss_start as *const u8 as u64 }, unsafe {
+        &kpti_bss_end as *const u8 as u64
     });
     let bss = SectionRange::new(unsafe { &bss_start as *const u8 as u64 }, unsafe {
         &bss_end as *const u8 as u64
@@ -306,14 +333,38 @@ pub fn enforce_nx_for_kernel(
         ));
     }
 
-    // Demote huge pages to 4KB granularity across all sections
+    // Demote huge pages to 4KB granularity across all sections (including KPTI island sections)
     unsafe {
         ensure_pte_range(VirtAddr::new(text.start), text.size(), frame_allocator)
             .map_err(map_error_to_hardening)?;
+        if kpti_text.size() > 0 {
+            ensure_pte_range(
+                VirtAddr::new(kpti_text.start),
+                kpti_text.size(),
+                frame_allocator,
+            )
+            .map_err(map_error_to_hardening)?;
+        }
         ensure_pte_range(VirtAddr::new(rodata.start), rodata.size(), frame_allocator)
             .map_err(map_error_to_hardening)?;
+        if kpti_data.size() > 0 {
+            ensure_pte_range(
+                VirtAddr::new(kpti_data.start),
+                kpti_data.size(),
+                frame_allocator,
+            )
+            .map_err(map_error_to_hardening)?;
+        }
         ensure_pte_range(VirtAddr::new(data.start), data.size(), frame_allocator)
             .map_err(map_error_to_hardening)?;
+        if kpti_bss.size() > 0 {
+            ensure_pte_range(
+                VirtAddr::new(kpti_bss.start),
+                kpti_bss.size(),
+                frame_allocator,
+            )
+            .map_err(map_error_to_hardening)?;
+        }
         ensure_pte_range(VirtAddr::new(bss.start), bss.size(), frame_allocator)
             .map_err(map_error_to_hardening)?;
     }
@@ -355,7 +406,18 @@ pub fn enforce_nx_for_kernel(
             // eviction in that window faulted on the kernel's own code (NX i-fetch,
             // CR2==RIP), a layout x KASLR-slide Heisenbug. Single-pass eliminates
             // the window entirely and is also cheaper (one walk instead of five).
-            apply_wxorx_single_pass(pd, phys_offset, &text, &rodata, &data, &bss, &mut summary)?;
+            apply_wxorx_single_pass(
+                pd,
+                phys_offset,
+                &text,
+                &kpti_text,
+                &rodata,
+                &kpti_data,
+                &data,
+                &kpti_bss,
+                &bss,
+                &mut summary,
+            )?;
 
             // Use PCID-aware flush instead of raw tlb::flush_all()
             mm::tlb_shootdown::flush_all_local();
@@ -453,8 +515,11 @@ fn apply_wxorx_single_pass(
     pd: &mut PageTable,
     phys_offset: VirtAddr,
     text: &SectionRange,
+    kpti_text: &SectionRange,
     rodata: &SectionRange,
+    kpti_data: &SectionRange,
     data: &SectionRange,
+    kpti_bss: &SectionRange,
     bss: &SectionRange,
     summary: &mut NxEnforcementSummary,
 ) -> Result<(), HardeningError> {
@@ -469,8 +534,11 @@ fn apply_wxorx_single_pass(
             let huge_start = pd_base_vaddr(pd_idx);
             let huge_end = huge_start + 0x20_0000;
             if section_overlaps(huge_start, huge_end, text)
+                || section_overlaps(huge_start, huge_end, kpti_text)
                 || section_overlaps(huge_start, huge_end, rodata)
+                || section_overlaps(huge_start, huge_end, kpti_data)
                 || section_overlaps(huge_start, huge_end, data)
+                || section_overlaps(huge_start, huge_end, kpti_bss)
                 || section_overlaps(huge_start, huge_end, bss)
             {
                 return Err(HardeningError::UnsafeOperation(
@@ -514,9 +582,9 @@ fn apply_wxorx_single_pass(
 
             // Kernel sections are disjoint and page-aligned (linker script), so a
             // page matches at most one range.
-            if in_section(page_vaddr, text) {
+            if in_section(page_vaddr, text) || in_section(page_vaddr, kpti_text) {
                 // R-X: NO_EXECUTE is CLEARED here and never set — the invariant
-                // that makes this walk safe to run from `.text`.
+                // that makes this walk safe to run from `.text` and `.kpti.text`.
                 new_flags.remove(PageTableFlags::WRITABLE);
                 new_flags.remove(PageTableFlags::NO_EXECUTE);
                 summary.text_rx_pages += 1;
@@ -525,7 +593,11 @@ fn apply_wxorx_single_pass(
                 new_flags.remove(PageTableFlags::WRITABLE);
                 new_flags.insert(PageTableFlags::NO_EXECUTE);
                 summary.ro_pages += 1;
-            } else if in_section(page_vaddr, data) || in_section(page_vaddr, bss) {
+            } else if in_section(page_vaddr, kpti_data)
+                || in_section(page_vaddr, data)
+                || in_section(page_vaddr, kpti_bss)
+                || in_section(page_vaddr, bss)
+            {
                 // RW-NX: read-write, non-executable.
                 new_flags.insert(PageTableFlags::WRITABLE);
                 new_flags.insert(PageTableFlags::NO_EXECUTE);

@@ -859,7 +859,7 @@ fn prepare_usermode_elf_with_interp(
         Info,
         "  KPTI: {}",
         if user_memory_space != 0 {
-            "dual roots prepared; full isolation unsupported"
+            "dual roots prepared; full KPTI isolation enabled"
         } else {
             "single-root"
         }

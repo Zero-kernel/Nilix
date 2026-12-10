@@ -28,6 +28,20 @@ SECTIONS {
         PROVIDE(text_end = .);
     }
 
+    /* Full KPTI entry-island code: syscall, IRETQ/user-entry, and IDT naked stubs.
+     * Kept page-aligned and disjoint from `.text` so user PML4 maps ONLY these
+     * R-X supervisor pages and unmaps the rest of kernel `.text`.
+     * Do NOT use KEEP() here so --gc-sections continues to strip dormant symbols
+     * (e.g. enter_usermode) verified absent by mitigation_check.py. */
+    . = ALIGN(4096);
+    .kpti.text : AT(KERNEL_PHYS_BASE + (ADDR(.kpti.text) - KERNEL_TEXT_BASE)) {
+        PROVIDE(kpti_text_start = .);
+        *(.kpti.text .kpti.text.*)
+        . = ALIGN(4096);
+        PROVIDE(kpti_text_end = .);
+    } =0xCCCCCCCC
+
+    . = ALIGN(4096);
     .rodata : AT(KERNEL_PHYS_BASE + (ADDR(.rodata) - KERNEL_TEXT_BASE)) {
         PROVIDE(rodata_start = .);
         *(.rodata .rodata.*)
@@ -40,6 +54,18 @@ SECTIONS {
         PROVIDE(rodata_end = .);
     }
 
+    /* Full KPTI entry-island initialized data (SYSCALL_PERCPU, PER_CPU_TSS,
+     * PER_CPU_GDT, IDT_STORAGE). Placed before `.data` so `*(.data.kpti*)` is
+     * captured before `*(.data .data.*)` and starts on its own 4 KiB page. */
+    . = ALIGN(4096);
+    .kpti.data : AT(KERNEL_PHYS_BASE + (ADDR(.kpti.data) - KERNEL_TEXT_BASE)) {
+        PROVIDE(kpti_data_start = .);
+        *(.data.kpti .data.kpti.*)
+        . = ALIGN(4096);
+        PROVIDE(kpti_data_end = .);
+    }
+
+    . = ALIGN(4096);
     .data : AT(KERNEL_PHYS_BASE + (ADDR(.data) - KERNEL_TEXT_BASE)) {
         PROVIDE(data_start = .);
         *(.data .data.*)
@@ -47,6 +73,18 @@ SECTIONS {
         PROVIDE(data_end = .);
     }
 
+    /* Full KPTI entry-island zero-initialized data (KPTI entry stacks, syscall
+     * scratch stacks, IST stacks). Placed before `.bss` without (NOLOAD) so
+     * LLD keeps it SHT_NOBITS inside the RW PT_LOAD segment (zero ELF bloat). */
+    . = ALIGN(4096);
+    .kpti.bss : AT(KERNEL_PHYS_BASE + (ADDR(.kpti.bss) - KERNEL_TEXT_BASE)) {
+        PROVIDE(kpti_bss_start = .);
+        *(.bss.kpti .bss.kpti.*)
+        . = ALIGN(4096);
+        PROVIDE(kpti_bss_end = .);
+    }
+
+    . = ALIGN(4096);
     .bss : AT(KERNEL_PHYS_BASE + (ADDR(.bss) - KERNEL_TEXT_BASE)) {
         PROVIDE(bss_start = .);
         *(.bss .bss.*)
