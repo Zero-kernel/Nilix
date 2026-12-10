@@ -39,7 +39,7 @@ SECTIONS {
         *(.kpti.text .kpti.text.*)
         . = ALIGN(4096);
         PROVIDE(kpti_text_end = .);
-    }
+    } =0xCCCCCCCC
 
     . = ALIGN(4096);
     .rodata : AT(KERNEL_PHYS_BASE + (ADDR(.rodata) - KERNEL_TEXT_BASE)) {

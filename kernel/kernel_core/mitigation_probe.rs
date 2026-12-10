@@ -8,9 +8,19 @@ use x86_64::PhysAddr;
 #[no_mangle]
 pub static ZERO_MITIGATION_PROBE_RELEASE: AtomicU8 = AtomicU8::new(0);
 static RENDEZVOUS_STARTED: AtomicBool = AtomicBool::new(false);
-/// Physical address of the first observed user root's private entry-stack frame 0
-/// (used to prove distinct user roots never share entry-stack physical pages).
-static FIRST_OBSERVED_ENTRY_STACK_PHYS: AtomicU64 = AtomicU64::new(0);
+/// Physical address of a currently-live observed user root's private entry-stack
+/// frame 0 (cleared on teardown so freed & reused frames never false-positive).
+static LIVE_OBSERVED_ENTRY_STACK_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Notify the probe that a user root's private entry-stack frame is being freed.
+pub(crate) fn note_entry_stack_freed(frame_phys: u64) {
+    let _ = LIVE_OBSERVED_ENTRY_STACK_PHYS.compare_exchange(
+        frame_phys & ADDRESS,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
 
 #[no_mangle]
 #[inline(never)]
@@ -253,16 +263,16 @@ pub(crate) unsafe fn inspect(kernel: u64, user: u64) {
                 let frame_phys = pte & ADDRESS;
                 assert_ne!(frame_phys, 0);
                 if pt_idx == 0 {
-                    let prev = FIRST_OBSERVED_ENTRY_STACK_PHYS.compare_exchange(
+                    let prev = LIVE_OBSERVED_ENTRY_STACK_PHYS.compare_exchange(
                         0,
                         frame_phys,
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     );
-                    if let Err(first_phys) = prev {
+                    if let Err(live_phys) = prev {
                         assert_ne!(
-                            frame_phys, first_phys,
-                            "distinct user roots aliased the same KPTI entry-stack frame"
+                            frame_phys, live_phys,
+                            "two simultaneously live user roots aliased the same KPTI entry-stack frame"
                         );
                     }
                 }

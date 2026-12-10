@@ -1482,6 +1482,7 @@ unsafe extern "C" fn syscall_iretq_trampoline(
         "mov cr3, rdx",
         "2:",
         "mov rdx, qword ptr gs:[{percpu_kpti_tmp}]",
+        "mov qword ptr gs:[{percpu_kpti_tmp}], 0",
         "cmp qword ptr gs:[{percpu_kpti_entry_user_top}], 0",
         "je 21f",
         "mov rsp, qword ptr gs:[{percpu_kpti_entry_user_top}]",
@@ -1611,7 +1612,7 @@ extern "C" fn syscall_get_kernel_rsp0_preserve() -> u64 {
 ///
 /// 此函数不应被直接调用，仅作为 LSTAR 的目标。
 #[unsafe(naked)]
-#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text.syscall_entry_stub")]
 pub unsafe extern "C" fn syscall_entry_stub() -> ! {
     core::arch::naked_asm!(
         // ========================================
@@ -1720,8 +1721,10 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov [rsp + {off_r15}], r15",               // callee-saved
         "mov rax, qword ptr gs:[{percpu_user_rsp}]",
         "mov [rsp + {off_rsp}], rax",               // 用户 RSP
+        "mov qword ptr gs:[{percpu_user_rsp}], 0",  // Scrub residual user RSP from shared slot
         "mov rax, qword ptr gs:[{percpu_kpti_tmp}]",
         "mov [rsp + {off_rax}], rax",               // 系统调用号
+        "mov qword ptr gs:[{percpu_kpti_tmp}], 0",  // Scrub residual syscall_num from shared slot
 
         // Shift live user registers directly into System V AMD64 ABI arguments for
         // `syscall_dispatcher_bridge(num, a0, a1, a2, a3, a4, a5)`.
@@ -1864,6 +1867,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov cr3, rdx",
         "6:",
         "mov rdx, qword ptr gs:[{percpu_kpti_tmp}]",
+        "mov qword ptr gs:[{percpu_kpti_tmp}], 0",
 
         // CVE-2019-1125 SWAPGS 防护：
         // 返回用户态前执行 SWAPGS 恢复用户 GS 基址

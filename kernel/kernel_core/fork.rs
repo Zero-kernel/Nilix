@@ -8541,6 +8541,8 @@ unsafe fn free_private_kpti_entry_stack_pd(pd_frame: PhysFrame<Size4KiB>) {
         for pte in pt.iter_mut().take(security::KPTI_USER_ENTRY_STACK_PAGES) {
             if !pte.is_unused() && pte.flags().contains(PageTableFlags::PRESENT) {
                 let leaf: PhysFrame<Size4KiB> = PhysFrame::containing_address(pte.addr());
+                #[cfg(feature = "mitigation_probe")]
+                crate::mitigation_probe::note_entry_stack_freed(leaf.start_address().as_u64());
                 pte.set_unused();
                 mm::buddy_allocator::free_physical_pages_batch(&[leaf]);
             }
