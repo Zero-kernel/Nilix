@@ -5492,6 +5492,88 @@ fn write_remote_vm_chunk(
     Ok(written)
 }
 
+/// Copy `out.len()` bytes from `remote_addr` in `target_arc`'s verified address
+/// space into kernel slice `out` (safe from kthread / `io-wq` / `SQPOLL` context
+/// without switching CR3; honors user-page read permissions and fails closed on
+/// exit/exec).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_from_process_vm(
+    target_arc: &ProcessArc,
+    expected_mm_ptr: usize,
+    expected_root_phys: u64,
+    expected_mm_exec_gen: Option<u64>,
+    user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    remote_addr: usize,
+    out: &mut [u8],
+) -> Result<(), SyscallError> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let mut off = 0usize;
+    while off < out.len() {
+        let addr = remote_addr.checked_add(off).ok_or(SyscallError::EFAULT)?;
+        let n = read_remote_vm_chunk(
+            target_arc,
+            expected_mm_ptr,
+            expected_root_phys,
+            None,
+            expected_mm_exec_gen,
+            addr,
+            &mut out[off..],
+            false,
+            user_ns,
+            true,
+        )?;
+        if n == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        off += n;
+    }
+    Ok(())
+}
+
+/// Copy `src.len()` bytes from kernel slice `src` into `remote_addr` in
+/// `target_arc`'s verified address space (safe from kthread / `io-wq` / `SQPOLL`
+/// context; handles demand faults and CoW breaks under normal write permissions).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_to_process_vm(
+    target_arc: &ProcessArc,
+    expected_mm_ptr: usize,
+    expected_root_phys: u64,
+    expected_mm_exec_gen: Option<u64>,
+    caller_pid: ProcessId,
+    user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    remote_addr: usize,
+    src: &[u8],
+) -> Result<(), SyscallError> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let mut off = 0usize;
+    while off < src.len() {
+        let addr = remote_addr.checked_add(off).ok_or(SyscallError::EFAULT)?;
+        let n = write_remote_vm_chunk(
+            target_arc,
+            expected_mm_ptr,
+            expected_root_phys,
+            None,
+            expected_mm_exec_gen,
+            caller_pid,
+            addr,
+            &src[off..],
+            false,
+            user_ns,
+            true,
+            false,
+        )?;
+        if n == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        off += n;
+    }
+    Ok(())
+}
+
 /// Shared implementation for `process_vm_readv(310)` and `process_vm_writev(311)`.
 fn process_vm_rw_inner<F>(
     pid: i32,
