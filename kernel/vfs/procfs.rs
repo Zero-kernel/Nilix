@@ -7528,7 +7528,7 @@ impl Inode for ProcSysVmOvercommitInode {
     }
 }
 
-/// `/proc/sys/vm/swappiness` (ino 71) — live-wired to `mm::reclaim::swappiness` (`0..=200`).
+/// `/proc/sys/vm/swappiness` (ino 74) — live-wired to `mm::reclaim::swappiness` (`0..=200`).
 struct ProcSysVmSwappinessInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -7536,7 +7536,7 @@ struct ProcSysVmSwappinessInode {
 
 impl Inode for ProcSysVmSwappinessInode {
     fn ino(&self) -> u64 {
-        71
+        74
     }
 
     fn fs_id(&self) -> u64 {
@@ -7546,7 +7546,7 @@ impl Inode for ProcSysVmSwappinessInode {
     fn stat(&self) -> Result<Stat, FsError> {
         Ok(Stat {
             dev: self.fs_id,
-            ino: 71,
+            ino: 74,
             mode: FileMode::regular(0o644),
             nlink: 1,
             uid: 0,
@@ -7717,7 +7717,7 @@ impl Inode for ProcSysVmDirInode {
                 5,
                 DirEntry {
                     name: crate::types::try_dirent_name("swappiness")?,
-                    ino: 71,
+                    ino: 74,
                     file_type: FileType::Regular,
                 },
             ))),

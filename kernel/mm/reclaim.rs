@@ -44,26 +44,24 @@ pub fn set_swappiness(val: u32) -> Result<(), ()> {
 }
 
 /// Split a bounded reclaim scan budget `total_budget` into `(anon_budget, file_budget)`
-/// according to `vm.swappiness`, swap availability, and current inactive list sizes.
+/// according to `vm.swappiness`, swap availability, inactive anonymous count, and
+/// total file-cache residency (`active_file + inactive_file`).
 ///
-/// Guarantees `anon_budget + file_budget <= total_budget`:
-/// - When `!has_swap`, `swappiness == 0`, or `inactive_anon == 0`, returns `(0, total_budget)`.
-/// - When `inactive_file == 0`, gives up to `total_budget.min(inactive_anon)` to anon
-///   (and the remainder to file aging/scan).
-/// - Otherwise weights anonymous reclaim by `swappiness / MAX_SWAPPINESS`, caps
-///   `anon_budget` at `inactive_anon`, and returns unused budget to `file_budget`.
+/// Passing `total_file = active_file + inactive_file` ensures active file pages
+/// still receive aging budget even when `inactive_file == 0` and `inactive_anon`
+/// holds unswappable/huge pages. Guarantees `anon_budget + file_budget <= total_budget`.
 pub fn split_reclaim_scan_budget(
     total_budget: usize,
     swappiness: u32,
     has_swap: bool,
     inactive_anon: usize,
-    inactive_file: usize,
+    total_file: usize,
 ) -> (usize, usize) {
     if total_budget == 0 || !has_swap || swappiness == 0 || inactive_anon == 0 {
         return (0, total_budget);
     }
     let clamped = swappiness.min(MAX_SWAPPINESS) as u64;
-    if inactive_file == 0 {
+    if total_file == 0 {
         let anon = total_budget.min(inactive_anon);
         return (anon, total_budget.saturating_sub(anon));
     }
@@ -1529,7 +1527,10 @@ mod tests {
         assert_eq!(split_reclaim_scan_budget(100, 100, true, 80, 80), (50, 50));
         // Excess anon budget overflows cleanly to file when inactive_anon is small.
         assert_eq!(split_reclaim_scan_budget(100, 200, true, 10, 80), (10, 90));
-        // No file pages -> anon uses up to inactive_anon.
+        // Active-only file cache (total_file > 0) with 512 inactive anon base pages
+        // (e.g. one 2 MiB huge page) STILL preserves 70% file aging budget at swappiness=60!
+        assert_eq!(split_reclaim_scan_budget(100, 60, true, 512, 16), (30, 70));
+        // No file pages at all -> anon uses up to inactive_anon.
         assert_eq!(split_reclaim_scan_budget(64, 60, true, 20, 0), (20, 44));
     }
 

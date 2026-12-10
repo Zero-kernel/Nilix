@@ -755,7 +755,6 @@ fn swap_in_page_for_process(
             if outcome == Some(true) {
                 replaced_pte = true;
                 installed_frame = true;
-                let _ = mm::rmap_add(new_phys as u64, root_phys, page_base, mm::RMAP_FLAG_ANON);
                 if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
                     mm_guard.lazy_anon_resident_bytes =
                         mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
@@ -784,7 +783,6 @@ fn swap_in_page_for_process(
             if outcome == Some(true) {
                 replaced_pte = true;
                 installed_frame = true;
-                let _ = mm::rmap_add(new_phys as u64, root_phys, page_base, mm::RMAP_FLAG_ANON);
                 if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
                     mm_guard.lazy_anon_resident_bytes =
                         mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
@@ -964,7 +962,78 @@ pub fn swap_out_user_range(
     start: usize,
     len: usize,
 ) -> Result<usize, SyscallError> {
-    swap_out_user_range_inner(process, start, len, false, None)
+    swap_out_user_range_inner(process, start, len, false, None, None)
+}
+
+/// Restore a transiently write-protected (`PTE_SWAP_WP`) PTE if swap-out aborts
+/// or rolls back before installing a Swap PTE. Restores `WRITABLE` only when
+/// the live PTE still maps `expected_phys` with `PTE_SWAP_WP`, `was_writable`
+/// was true, the live VMA still permits writes, and neither CoW nor UFFD-WP is
+/// active.
+fn rollback_swap_wp_pte(
+    process: &ProcessArc,
+    page_va: usize,
+    expected_phys: usize,
+    was_writable: bool,
+) {
+    let virt = VirtAddr::new(page_va as u64);
+    let page = Page::<Size4KiB>::containing_address(virt);
+    let flushed_current_as: Option<bool> = {
+        let proc = process.lock();
+        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc.memory_space == 0
+        {
+            None
+        } else {
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
+            let mm_guard = proc.mm.lock();
+            let vma_writable = mm_guard
+                .mmap_regions
+                .range(..=page_va)
+                .next_back()
+                .is_some_and(|(&base, &entry)| {
+                    page_va < base.saturating_add(entry.len()) && entry.prot_write()
+                });
+            let updated = unsafe {
+                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
+                    let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
+                        mgr.inspect_user_leaf(virt)
+                    else {
+                        return (false, false);
+                    };
+                    if frame.start_address().as_u64() as usize != expected_phys
+                        || !flags.contains(mm::page_table::PTE_SWAP_WP)
+                    {
+                        return (false, false);
+                    }
+                    let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
+                    if was_writable
+                        && vma_writable
+                        && !restored.contains(crate::fork::cow_flag())
+                        && !restored.contains(mm::page_table::PTE_UFFD_WP)
+                    {
+                        restored |= PageTableFlags::WRITABLE;
+                    }
+                    (mgr.update_flags(page, restored).is_ok(), false)
+                })
+            }
+            .unwrap_or(false);
+            if updated {
+                Some(is_current_as)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(is_current_as) = flushed_current_as {
+        if is_current_as {
+            mm::tlb_shootdown::flush_current_as_page(virt);
+        } else {
+            mm::tlb_shootdown::flush_all_address_spaces();
+        }
+    }
 }
 
 fn swap_out_user_range_inner(
@@ -972,6 +1041,7 @@ fn swap_out_user_range_inner(
     start: usize,
     len: usize,
     honor_accessed: bool,
+    expected_phys_and_as: Option<(usize, u64)>,
     shared_stage_buf: Option<&mut mm::AdmittedVec<u8>>,
 ) -> Result<usize, SyscallError> {
     if !has_active_swap() || len == 0 {
@@ -988,7 +1058,7 @@ fn swap_out_user_range_inner(
     }
 
     // Serialize concurrent `swap_out_user_range` calls on the same `MmState` so
-    // two workers cannot clear hardware `DIRTY` bits beneath each other.
+    // two workers cannot clear hardware `DIRTY` / `PTE_SWAP_WP` bits beneath each other.
     // Capture the exact `Arc<OwnerCpuMutex<MmState>>` so `SwapOutGuard` always
     // releases the same `MmState` even if a `vfork` child detaches via `execve`.
     let pinned_mm = {
@@ -997,6 +1067,11 @@ fn swap_out_user_range_inner(
             || proc.memory_space == 0
         {
             return Ok(0);
+        }
+        if let Some((_, exp_as)) = expected_phys_and_as {
+            if proc.memory_space as u64 != exp_as {
+                return Ok(0);
+            }
         }
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm_guard = mm_arc.lock();
@@ -1040,11 +1115,21 @@ fn swap_out_user_range_inner(
 
         let virt = VirtAddr::new(cur as u64);
 
-        // Step 1a: Validate VMA + PTE and clear hardware DIRTY (or ACCESSED on
-        // background kswapd second-chance pass).
+        // Step 1a: Validate VMA + PTE (and candidate phys/as_id if provided),
+        // then quiesce concurrent writers via transient write-protection
+        // (`PTE_SWAP_WP`, clearing `WRITABLE` and `DIRTY`) so no CPU can store
+        // to the frame between snapshot copy and Swap PTE commit.
         enum Step1Outcome {
-            Candidate { phys: usize, is_current_as: bool },
-            AccessedPromoted { phys: usize, is_current_as: bool },
+            Candidate {
+                phys: usize,
+                is_current_as: bool,
+                was_writable: bool,
+                wp_installed: bool,
+            },
+            AccessedPromoted {
+                phys: usize,
+                is_current_as: bool,
+            },
             Skip,
         }
         let step1: Step1Outcome = {
@@ -1055,6 +1140,11 @@ fn swap_out_user_range_inner(
                 return Ok(swapped_out);
             }
             let root_phys = proc.memory_space as u64;
+            if let Some((_, exp_as)) = expected_phys_and_as {
+                if root_phys != exp_as {
+                    return Ok(swapped_out);
+                }
+            }
             let user_root_phys = proc.user_memory_space as u64;
             let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
             let mm_guard = proc.mm.lock();
@@ -1094,11 +1184,17 @@ fn swap_out_user_range_inner(
                                 if !flags.contains(
                                     PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
                                 ) || flags.contains(mm::page_table::PTE_UFFD_WP)
+                                    || flags.contains(mm::page_table::PTE_SWAP_WP)
                                     || crate::vdso::is_shared_frame(frame)
                                 {
                                     return (Step1Outcome::Skip, false);
                                 }
                                 let phys = frame.start_address().as_u64() as usize;
+                                if let Some((exp_phys, _)) = expected_phys_and_as {
+                                    if phys != exp_phys {
+                                        return (Step1Outcome::Skip, false);
+                                    }
+                                }
                                 if !PAGE_REF_COUNT.is_sole_owner(phys) {
                                     return (Step1Outcome::Skip, false);
                                 }
@@ -1116,11 +1212,20 @@ fn swap_out_user_range_inner(
                                         false,
                                     );
                                 }
-                                // Clear hardware DIRTY bit so any write after the TLB flush
-                                // below will set DIRTY=1 and abort the swap-out cleanly.
-                                let clean_flags = flags & !PageTableFlags::DIRTY;
-                                if clean_flags != flags
-                                    && mgr.update_flags(page, clean_flags).is_err()
+                                // Quiesce concurrent writers before snapshotting: if writable
+                                // or sole-owner CoW, remove WRITABLE, clear DIRTY, and mark
+                                // `PTE_SWAP_WP` so write faults retry via `CowFaultResult::Busy`
+                                // until Swap PTE commit or rollback completes.
+                                let was_writable = flags.contains(PageTableFlags::WRITABLE);
+                                let needs_wp =
+                                    was_writable || flags.contains(crate::fork::cow_flag());
+                                let mut quiesced_flags = flags & !PageTableFlags::DIRTY;
+                                if needs_wp {
+                                    quiesced_flags.remove(PageTableFlags::WRITABLE);
+                                    quiesced_flags.insert(mm::page_table::PTE_SWAP_WP);
+                                }
+                                if quiesced_flags != flags
+                                    && mgr.update_flags(page, quiesced_flags).is_err()
                                 {
                                     return (Step1Outcome::Skip, false);
                                 }
@@ -1128,6 +1233,8 @@ fn swap_out_user_range_inner(
                                     Step1Outcome::Candidate {
                                         phys,
                                         is_current_as,
+                                        was_writable,
+                                        wp_installed: needs_wp,
                                     },
                                     false,
                                 )
@@ -1141,11 +1248,13 @@ fn swap_out_user_range_inner(
             }
         };
 
-        let (cand_phys, cand_is_current_as) = match step1 {
+        let (cand_phys, cand_is_current_as, cand_was_writable, cand_wp_installed) = match step1 {
             Step1Outcome::Candidate {
                 phys,
                 is_current_as,
-            } => (phys, is_current_as),
+                was_writable,
+                wp_installed,
+            } => (phys, is_current_as, was_writable, wp_installed),
             Step1Outcome::AccessedPromoted {
                 phys,
                 is_current_as,
@@ -1164,11 +1273,38 @@ fn swap_out_user_range_inner(
                 continue;
             }
         };
-        let cand_phys_u64 = cand_phys as u64;
-        let _ = cand_phys_u64;
 
-        // Flush TLB after clearing DIRTY so any CPU with a cached dirty TLB entry
-        // must re-walk and set DIRTY=1 on any subsequent write.
+        // RAII guard guaranteeing `PTE_SWAP_WP` is always rolled back (restoring
+        // `WRITABLE` if still appropriate) on any non-commit exit path.
+        struct SwapWpRollbackGuard<'a> {
+            process: &'a ProcessArc,
+            page_va: usize,
+            expected_phys: usize,
+            was_writable: bool,
+            active: bool,
+        }
+        impl Drop for SwapWpRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    rollback_swap_wp_pte(
+                        self.process,
+                        self.page_va,
+                        self.expected_phys,
+                        self.was_writable,
+                    );
+                }
+            }
+        }
+        let mut wp_guard = SwapWpRollbackGuard {
+            process,
+            page_va: cur,
+            expected_phys: cand_phys,
+            was_writable: cand_was_writable,
+            active: cand_wp_installed,
+        };
+
+        // Complete TLB shootdown across all CPUs BEFORE snapshotting so NO CPU
+        // retains a writable TLB entry for `virt`.
         if cand_is_current_as {
             mm::tlb_shootdown::flush_current_as_page(virt);
         } else {
@@ -1202,7 +1338,10 @@ fn swap_out_user_range_inner(
                                     return (false, false);
                                 };
                                 if frame.start_address().as_u64() as usize != cand_phys
+                                    || flags.contains(PageTableFlags::WRITABLE)
                                     || flags.contains(PageTableFlags::DIRTY)
+                                    || (cand_wp_installed
+                                        && !flags.contains(mm::page_table::PTE_SWAP_WP))
                                     || !PAGE_REF_COUNT.is_sole_owner(cand_phys)
                                 {
                                     return (false, false);
@@ -1303,14 +1442,18 @@ fn swap_out_user_range_inner(
                                     || !flags.contains(
                                         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
                                     )
+                                    || flags.contains(PageTableFlags::WRITABLE)
                                     || flags.contains(PageTableFlags::DIRTY)
+                                    || (cand_wp_installed
+                                        && !flags.contains(mm::page_table::PTE_SWAP_WP))
                                     || flags.contains(mm::page_table::PTE_UFFD_WP)
                                     || !PAGE_REF_COUNT.is_sole_owner(cand_phys)
                                 {
                                     return (None, false);
                                 }
                                 let live_prot_r = entry.prot_read();
-                                let live_prot_w = (flags.contains(PageTableFlags::WRITABLE)
+                                let live_prot_w = (cand_was_writable
+                                    || flags.contains(PageTableFlags::WRITABLE)
                                     || flags.contains(crate::fork::cow_flag()))
                                     && entry.prot_write();
                                 let live_prot_x = !flags.contains(PageTableFlags::NO_EXECUTE)
@@ -1337,7 +1480,6 @@ fn swap_out_user_range_inner(
                     }
                     .flatten();
                     if let Some(frame) = committed {
-                        let _ = mm::rmap_remove(cand_phys as u64, root_phys, cur);
                         if entry.is_lazy_anon() {
                             mm_guard.lazy_anon_resident_bytes =
                                 mm_guard.lazy_anon_resident_bytes.saturating_sub(0x1000);
@@ -1353,6 +1495,8 @@ fn swap_out_user_range_inner(
         };
 
         if let Some((frame, is_current_as)) = frame_to_free {
+            // Swap PTE replaced the `PTE_SWAP_WP` leaf cleanly; disarm rollback.
+            wp_guard.active = false;
             // Mandatory ordering: flush TLB across all CPUs BEFORE releasing refcount/frame!
             if is_current_as {
                 mm::tlb_shootdown::flush_current_as_page(virt);
@@ -1366,6 +1510,7 @@ fn swap_out_user_range_inner(
             swapped_out += 1;
         } else {
             free_swap_slot(slot_token);
+            drop(wp_guard);
         }
 
         cur += 4096;
@@ -1453,9 +1598,14 @@ pub fn swap_out_inactive_anon_candidates(
             continue;
         };
         attempted += 1;
-        if let Ok(n) =
-            swap_out_user_range_inner(&proc_arc, mapping.va, 4096, true, Some(&mut stage_buf))
-        {
+        if let Ok(n) = swap_out_user_range_inner(
+            &proc_arc,
+            mapping.va,
+            4096,
+            true,
+            Some((phys as usize, mapping.as_id)),
+            Some(&mut stage_buf),
+        ) {
             swapped = swapped.saturating_add(n);
         }
     }

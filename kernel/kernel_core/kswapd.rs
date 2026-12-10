@@ -418,25 +418,21 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let swappiness = mm::reclaim::swappiness();
                 let has_swap = crate::swap::has_active_swap();
                 let (_active_anon, inactive_anon) = mm::reclaim::active_inactive_anon_counts();
-                let (_active_file, inactive_file) = mm::page_cache::active_inactive_file_counts();
-                let (anon_evict_budget, file_budget) = mm::reclaim::split_reclaim_scan_budget(
+                let (active_file, inactive_file) = mm::page_cache::active_inactive_file_counts();
+                let total_file = active_file.saturating_add(inactive_file);
+                let (anon_evict_budget, base_file_budget) = mm::reclaim::split_reclaim_scan_budget(
                     rem_after_anon_age,
                     swappiness,
                     has_swap,
                     inactive_anon,
-                    inactive_file,
+                    total_file,
                 );
 
-                let age_budget = target.min(file_budget / 2);
-                let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
-                let evict_budget = file_budget.saturating_sub(aged_scanned);
-                let out = mm::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
-                let mut lru_stolen = out.reclaimed;
-                let mut freed = lru_stolen;
-
+                let mut lru_stolen = 0usize;
+                let mut freed = 0usize;
                 let mut anon_evict_scanned = 0usize;
                 let mut anon_more_work = false;
-                if has_swap && swappiness > 0 && anon_evict_budget > 0 && freed < target {
+                if has_swap && swappiness > 0 && anon_evict_budget > 0 {
                     let mut cands = [0u64; KSWAPD_ANON_SWAP_BATCH_CAP];
                     let scan = mm::reclaim::lru_scan_inactive_anon_candidates(
                         anon_evict_budget,
@@ -447,7 +443,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     if scan.candidates > 0 {
                         let (_attempted, swapped) = crate::swap::swap_out_inactive_anon_candidates(
                             &cands[..scan.candidates],
-                            target - freed,
+                            target,
                         );
                         if swapped > 0 {
                             lru_stolen = lru_stolen.saturating_add(swapped);
@@ -456,6 +452,18 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         }
                     }
                 }
+
+                // Transfer any unused anonymous scan capacity (e.g. when InactiveAnon
+                // held a single 2 MiB huge page) back to file aging and eviction.
+                let unused_anon_budget = anon_evict_budget.saturating_sub(anon_evict_scanned);
+                let file_budget = base_file_budget.saturating_add(unused_anon_budget);
+                let age_budget = target.min((file_budget / 2).max(usize::from(file_budget > 0)));
+                let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
+                let evict_budget = file_budget.saturating_sub(aged_scanned);
+                let file_target = target.saturating_sub(freed);
+                let out = mm::page_cache::reclaim_pages_budgeted(file_target, evict_budget, false);
+                lru_stolen = lru_stolen.saturating_add(out.reclaimed);
+                freed = freed.saturating_add(out.reclaimed);
 
                 if freed < target {
                     freed = freed.saturating_add(mm::reclaim_slab_caches_budgeted(target - freed));
