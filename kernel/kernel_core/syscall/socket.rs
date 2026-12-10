@@ -4555,6 +4555,11 @@ pub(super) fn send_udp_payload(
             return Ok(sent);
         }
     }
+    let udp_gso_size = socket.udp_gso_size();
+    if udp_gso_size > 0 && data.len().div_ceil(usize::from(udp_gso_size)) > net::UDP_GSO_MAX_SEGS {
+        return Err(SyscallError::EINVAL);
+    }
+
     if dst_ip.is_multicast() {
         let mcast_if = socket.multicast_if();
         let mcast_src = if !mcast_if.is_unspecified() {

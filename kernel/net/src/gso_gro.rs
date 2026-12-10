@@ -37,6 +37,9 @@ pub const GRO_MAX_FLOWS: usize = 8;
 /// `payload_len` never overflow.
 pub const GRO_MAX_COALESCED_BYTES: usize = 16_384;
 
+/// Maximum UDP GSO segments permitted per datagram (matches Linux `UDP_MAX_SEGMENTS = 64`).
+pub const UDP_GSO_MAX_SEGS: usize = 64;
+
 /// Maximum stack-buffered GSO segment size before falling back to an admitted
 /// heap scratch buffer (covers standard 1500B Ethernet frames with zero alloc).
 const GSO_STACK_BUF_CAP: usize = 2048;
@@ -73,7 +76,41 @@ pub fn segment_tcp_v4_gso(
     let payload = &frame[hdr_len..];
     let mss = usize::from(gso_size);
     if payload.len() <= mss {
-        emit(frame);
+        if frame[tcp_off + 16] != 0 || frame[tcp_off + 17] != 0 {
+            emit(frame);
+            return Ok(1);
+        }
+        // Finalize TCP checksum for callers that hand in a zero-checksum
+        // coalesced super-segment whose combined payload fits within one MSS.
+        let src_ip = Ipv4Addr([
+            frame[ETH_HEADER_SIZE + 12],
+            frame[ETH_HEADER_SIZE + 13],
+            frame[ETH_HEADER_SIZE + 14],
+            frame[ETH_HEADER_SIZE + 15],
+        ]);
+        let dst_ip = Ipv4Addr([
+            frame[ETH_HEADER_SIZE + 16],
+            frame[ETH_HEADER_SIZE + 17],
+            frame[ETH_HEADER_SIZE + 18],
+            frame[ETH_HEADER_SIZE + 19],
+        ]);
+        let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
+        let mut heap_buf = if frame.len() > GSO_STACK_BUF_CAP {
+            Some(
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
+                    .map_err(|_| TxError::InvalidBuffer)?,
+            )
+        } else {
+            None
+        };
+        let seg_buf: &mut [u8] = match heap_buf.as_mut() {
+            Some(v) => v.as_mut_slice(),
+            None => &mut stack_buf[..frame.len()],
+        };
+        seg_buf.copy_from_slice(frame);
+        let tcp_csum = compute_tcp_checksum(src_ip, dst_ip, &seg_buf[tcp_off..]);
+        seg_buf[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+        emit(seg_buf);
         return Ok(1);
     }
     let seg_cap = hdr_len.checked_add(mss).ok_or(TxError::InvalidBuffer)?;
@@ -186,7 +223,33 @@ pub fn segment_tcp_v6_gso(
     let payload = &frame[hdr_len..];
     let mss = usize::from(gso_size);
     if payload.len() <= mss {
-        emit(frame);
+        if frame[tcp_off + 16] != 0 || frame[tcp_off + 17] != 0 {
+            emit(frame);
+            return Ok(1);
+        }
+        let mut src_bytes = [0u8; 16];
+        let mut dst_bytes = [0u8; 16];
+        src_bytes.copy_from_slice(&frame[ETH_HEADER_SIZE + 8..ETH_HEADER_SIZE + 24]);
+        dst_bytes.copy_from_slice(&frame[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40]);
+        let src_ip = Ipv6Addr(src_bytes);
+        let dst_ip = Ipv6Addr(dst_bytes);
+        let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
+        let mut heap_buf = if frame.len() > GSO_STACK_BUF_CAP {
+            Some(
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
+                    .map_err(|_| TxError::InvalidBuffer)?,
+            )
+        } else {
+            None
+        };
+        let seg_buf: &mut [u8] = match heap_buf.as_mut() {
+            Some(v) => v.as_mut_slice(),
+            None => &mut stack_buf[..frame.len()],
+        };
+        seg_buf.copy_from_slice(frame);
+        let tcp_csum = compute_tcp_checksum_v6(src_ip, dst_ip, &seg_buf[tcp_off..]);
+        seg_buf[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
+        emit(seg_buf);
         return Ok(1);
     }
     let seg_cap = hdr_len.checked_add(mss).ok_or(TxError::InvalidBuffer)?;
@@ -287,6 +350,9 @@ pub fn segment_udp_v4_gso(
     if payload.len() <= mss {
         emit(frame);
         return Ok(1);
+    }
+    if payload.len().div_ceil(mss) > UDP_GSO_MAX_SEGS {
+        return Err(TxError::InvalidBuffer);
     }
     let seg_cap = hdr_len.checked_add(mss).ok_or(TxError::InvalidBuffer)?;
     if ip_ihl + UDP_HEADER_LEN + mss > usize::from(u16::MAX) {

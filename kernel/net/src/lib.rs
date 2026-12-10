@@ -160,7 +160,7 @@ pub use fragment::{
 };
 pub use gso_gro::{
     segment_tcp_v4_gso, segment_tcp_v6_gso, segment_udp_v4_gso, GroTable, GRO_MAX_COALESCED_BYTES,
-    GRO_MAX_FLOWS,
+    GRO_MAX_FLOWS, UDP_GSO_MAX_SEGS,
 };
 pub use icmp::{
     build_dest_unreachable_limited, build_echo_reply, build_time_exceeded_limited, parse_icmp,

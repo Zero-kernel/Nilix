@@ -9633,6 +9633,9 @@ fn segment_and_transmit_udp_v4_datagrams(
     if payload.len() <= mss {
         return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
     }
+    if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS {
+        return Err(TxError::InvalidBuffer);
+    }
     let eff_src = src_ip.unwrap_or_else(|| {
         if dst_ip.is_loopback() {
             Ipv4Addr::LOCALHOST
@@ -12637,15 +12640,20 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             gro.flush_all(deliver_frame);
             dev_done
         };
+        let mut napi_rescheduled = false;
         let dev_done = if dev_quota == 0 {
             0
         } else if let Some(napi) = crate::napi::rx_napi_scheduler().slot(index) {
             let outcome = napi.poll_with(dev_quota, drain_dev);
             napi.record_gro_merged(gro.merged_segments());
+            napi_rescheduled = outcome.rescheduled;
             outcome.work_done
         } else {
             drain_dev(dev_quota)
         };
+        if napi_rescheduled {
+            RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
+        }
         remaining = remaining.saturating_sub(dev_done);
         processed += dev_done;
         // POST-drain replenish, unconditionally — also on empty/error/
@@ -12675,9 +12683,15 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         RX_INGRESS_STATS
             .budget_exhausted
             .fetch_add(1, Ordering::Relaxed);
+        RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
     }
     processed
 }
+
+/// Set when a NAPI poll pass exhausts its per-device weight or observes
+/// `NAPI_STATE_MISSED`, allowing `rx_ingress_poll_throttled` to run another
+/// bounded pass immediately without waiting for the 10 ms idle poll interval.
+static RX_NAPI_RESCHED_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Throttled background entry for the kernel deferred-work drain site
 /// (process context, beside the deferred TCP timer drain). Self-limiting so
@@ -12694,8 +12708,10 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
     // barrier so syscall-return calls within the same window incur one Relaxed
     // load instead of a cross-CPU SeqCst fence. Returning 0 early when
     // throttled is always strictly quiescent.
+    let resched_hint = RX_NAPI_RESCHED_PENDING.load(Ordering::Acquire);
     let last = RX_INGRESS_LAST_POLL_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+    if (!resched_hint || now_ms < last) && now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS
+    {
         return 0;
     }
     if RX_INGRESS_BG_QUIESCE_DEPTH.load(Ordering::SeqCst) != 0 {
@@ -12713,11 +12729,18 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
     if RX_INGRESS_BG_QUIESCE_DEPTH.load(Ordering::SeqCst) != 0 {
         return 0;
     }
+    let resched = RX_NAPI_RESCHED_PENDING.swap(false, Ordering::AcqRel);
     let last = RX_INGRESS_LAST_POLL_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+    if (!resched || now_ms < last) && now_ms.saturating_sub(last) < RX_INGRESS_MIN_INTERVAL_MS {
+        if resched {
+            // Preserve pending reschedule for a non-stale timestamp.
+            RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
+        }
         return 0;
     }
-    RX_INGRESS_LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
+    if now_ms > last {
+        RX_INGRESS_LAST_POLL_MS.store(now_ms, Ordering::Relaxed);
+    }
     rx_ingress_poll_locked(now_ms, RX_INGRESS_POLL_BUDGET, None)
 }
 
