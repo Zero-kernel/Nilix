@@ -244,11 +244,12 @@ class ObservationTests(unittest.TestCase):
             with self.assertRaises(proof.EvidenceUnavailable):
                 proof.parse_anchor_symbols(symbols)
 
-    def test_mapping_is_partial_and_requires_every_field(self):
+    def test_mapping_is_full_isolation_and_requires_every_field(self):
         parsed = proof.parse_mapping_records(mapping())
         self.assertEqual((parsed[0]["kernel"], parsed[0]["user"]), (0x1000, 0x2000))
-        for text in [mapping().replace("full_isolation=false", "full_isolation=true"),
-                     mapping().replace("stack_retained=true", ""),
+        for text in [mapping().replace("full_isolation=true", "full_isolation=false"),
+                     mapping().replace("stack_retained=false", "stack_retained=true"),
+                     mapping().replace("stack_retained=false", ""),
                      mapping() + " kernel=1000", mapping(0x1000, 0x1000), mapping(0x1001, 0x2000)]:
             with self.assertRaises(proof.ProofFailure):
                 proof.parse_mapping_records(text)

@@ -80,49 +80,78 @@ pub(crate) unsafe fn inspect(kernel: u64, user: u64) {
     let user_island = word(user, 511);
     assert_ne!(kernel_island & ADDRESS, user_island & ADDRESS);
     assert_eq!(user_island & (PRESENT | USER), PRESENT);
-    let island_first = crate::fork::KPTI_ISLAND_FIRST_PDPT;
-    for index in 0..island_first {
-        assert_eq!(word(user_island, index) & PRESENT, 0);
-    }
-    for index in island_first..512 {
-        assert_eq!(
-            word(user_island, index) & !(USER | 0x60),
-            word(kernel_island, index) & !(USER | 0x60)
-        );
-        assert_eq!(word(user_island, index) & USER, 0);
-    }
-    // LEAD-KSTACK-WINDOW-1: the kernel-stack directories exist before any user
-    // root, so a stack mapped after this root was built is still reachable.
-    for index in island_first..=crate::fork::KSTACK_LAST_PDPT {
-        assert_eq!(
-            word(user_island, index) & (PRESENT | WRITABLE | USER | HUGE),
-            PRESENT | WRITABLE
-        );
+    let image_pdpt = crate::fork::KPTI_IMAGE_PDPT_INDEX;
+    for index in 0..512 {
+        if index == image_pdpt {
+            let user_pd = word(user_island, index);
+            let kernel_pd = word(kernel_island, index);
+            assert_eq!(
+                user_pd & (PRESENT | WRITABLE | USER | HUGE),
+                PRESENT | WRITABLE
+            );
+            // Minimal entry island uses a private PD (never aliasing the full kernel PD).
+            assert_ne!(user_pd & ADDRESS, kernel_pd & ADDRESS);
+        } else {
+            // All non-image PDPT entries (including KSTACK_REGION 506..=507, heap 508,
+            // MMIO 509, and 511) must be completely absent in the user root.
+            assert_eq!(word(user_island, index) & PRESENT, 0);
+        }
     }
     let layout = security::get_kernel_layout();
     let stack_sample = 0u8;
-    let samples = [
+    let isolated_samples = [
         layout.text_start,
         layout.data_start,
         layout.heap_start,
         &stack_sample as *const u8 as u64,
     ];
-    for address in samples {
+    for address in isolated_samples {
         let original = translate(kernel, address, |table, index| word(table, index));
-        let retained = translate(user, address, |table, index| word(table, index));
-        assert!(original.is_some() && retained.is_some());
-        assert_eq!(original.unwrap().0, retained.unwrap().0);
+        let user_view = translate(user, address, |table, index| word(table, index));
+        assert!(original.is_some(), "kernel sample missing from kernel root");
         assert!(
-            !retained.unwrap().1,
-            "retained kernel sample became user accessible"
+            user_view.is_none(),
+            "kernel sample unexpectedly retained in user root"
         );
+    }
+    // Positive proof: the dedicated `.kpti.text`, `.kpti.data`, and present
+    // `.kpti.bss` pages ARE mapped identically (supervisor-only) in the user root,
+    // while unmapped IST/KPTI-entry-stack guard pages remain unmapped.
+    let kpti = security::kpti_island_ranges();
+    assert!(kpti.is_valid(), "KPTI entry-island linker ranges invalid");
+    for &(start, end, require_all_present) in &[
+        (kpti.text_start, kpti.text_end, true),
+        (kpti.data_start, kpti.data_end, true),
+        (kpti.bss_start, kpti.bss_end, false),
+    ] {
+        let mut any_present = false;
+        let mut addr = start;
+        while addr < end {
+            let original = translate(kernel, addr, |table, index| word(table, index));
+            let user_view = translate(user, addr, |table, index| word(table, index));
+            match (original, user_view) {
+                (Some((kphys, kuser)), Some((uphys, uuser))) => {
+                    assert_eq!(kphys, uphys, "KPTI island physical mismatch");
+                    assert!(!kuser && !uuser, "KPTI island became user accessible");
+                    any_present = true;
+                }
+                (None, None) => {
+                    assert!(!require_all_present, "required KPTI page missing");
+                }
+                _ => panic!("KPTI island presence mismatch between kernel and user roots"),
+            }
+            addr += 4096;
+        }
+        if start < end {
+            assert!(any_present, "KPTI island section had no present pages");
+        }
     }
     let low_mapping = translate(user, 0x10_0000, |table, index| word(table, index));
     assert_low_mapping_safe(low_mapping);
     // Approach A: a supervisor translation here is the identity alias;
     // a user page a task mapped at 1 MiB is not.
     let low_alias = low_mapping.is_some_and(|(_, accessible)| !accessible);
-    klog::klog_always!("MITIGATION-MAP PASS kernel={:x} user={:x} shared_user=true recursive_absent=true private_island=true lower_island_absent=true text_retained=true data_retained=true heap_retained=true stack_retained=true low_alias={} full_isolation=false", kernel, user, low_alias);
+    klog::klog_always!("MITIGATION-MAP PASS kernel={:x} user={:x} shared_user=true recursive_absent=true private_island=true lower_island_absent=true text_retained=false data_retained=false heap_retained=false stack_retained=false low_alias={} full_isolation=true", kernel, user, low_alias);
     // Flush synchronously so a subsequent GDB breakpoint in mitigation_check.py
     // cannot freeze QEMU while the tail of this 245-byte marker is still queued.
     drivers::vga_buffer::flush_serial_sync();

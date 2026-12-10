@@ -12,7 +12,7 @@
 //! - Each CPU has its own GDT (because TSS descriptor points to per-CPU TSS)
 //! - Segment selectors are identical across all CPUs
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Once;
 use x86_64::{
     instructions::tables::load_tss,
@@ -55,6 +55,15 @@ pub const NMI_STACK_SIZE: usize = 8 * 4096;
 /// generous headroom for device MSI/virtio-net IRQ paths).
 pub const HARDIRQ_STACK_SIZE: usize = 8 * 4096;
 
+/// Per-CPU KPTI entry/exit trampoline stack size (8 KiB = 4 KiB unmapped bottom
+/// guard page + 4 KiB usable entry stack mapped in both kernel and user PML4).
+///
+/// `TSS.RSP0` permanently points to the top of this per-CPU stack so Ring-3
+/// interrupts and exceptions never push onto an unmapped per-task kernel stack
+/// while `CR3 == kpti_user_cr3`, and `switch_to_user`/`syscall_iretq_trampoline`
+/// build their 5-qword `IRETQ` frame here before switching to `kpti_user_cr3`.
+pub const KPTI_ENTRY_STACK_SIZE: usize = 2 * 4096;
+
 /// Page-aligned kernel stack structure.
 ///
 /// Changed from 16-byte to 4096-byte alignment so that the
@@ -67,24 +76,48 @@ struct AlignedStack<const SIZE: usize>([u8; SIZE]);
 static mut BSP_KERNEL_STACK: AlignedStack<KERNEL_STACK_SIZE> = AlignedStack([0; KERNEL_STACK_SIZE]);
 
 /// BSP 双重错误独立栈 (防止栈溢出导致三重错误)
+/// Placed in `.bss.kpti` so hardware IST0 delivery works under `kpti_user_cr3`.
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut BSP_DOUBLE_FAULT_STACK: AlignedStack<DOUBLE_FAULT_STACK_SIZE> =
     AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
 
-/// BSP NMI IST stack
+/// BSP NMI IST stack (in `.bss.kpti` so Ring-3 NMIs never triple-fault).
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut BSP_NMI_STACK: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
 
 /// Per-AP dedicated double-fault IST stacks.  Without these,
 /// APs reuse their kernel stack for #DF handling, so a stack overflow
 /// triggers #PF → #DF on the same corrupted stack → triple fault.
 /// Uses AlignedStack to guarantee 16-byte alignment for x86-interrupt ABI.
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut AP_DOUBLE_FAULT_STACKS: [AlignedStack<DOUBLE_FAULT_STACK_SIZE>; MAX_CPUS] = {
     const INIT: AlignedStack<DOUBLE_FAULT_STACK_SIZE> = AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
     [INIT; MAX_CPUS]
 };
 
-/// Per-AP dedicated NMI IST stacks.
+/// Per-AP dedicated NMI IST stacks (in `.bss.kpti`).
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut AP_NMI_STACKS: [AlignedStack<NMI_STACK_SIZE>; MAX_CPUS] = {
     const INIT: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
+    [INIT; MAX_CPUS]
+};
+
+/// Per-CPU KPTI entry/exit stacks (in `.bss.kpti`, mapped in both kernel and
+/// user PML4 with an unmapped bottom 4 KiB guard page per CPU).
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
+static mut PER_CPU_KPTI_ENTRY_STACKS: [AlignedStack<KPTI_ENTRY_STACK_SIZE>; MAX_CPUS] = {
+    const INIT: AlignedStack<KPTI_ENTRY_STACK_SIZE> = AlignedStack([0; KPTI_ENTRY_STACK_SIZE]);
+    [INIT; MAX_CPUS]
+};
+
+/// Per-CPU active task kernel stack top (`RSP0` logical value for syscalls and
+/// Ring-3 exception frame relocation after switching to `kpti_kernel_cr3`).
+///
+/// Unlike `PER_CPU_TSS[cpu].privilege_stack_table[0]` (which stays pinned to
+/// `PER_CPU_KPTI_ENTRY_STACKS[cpu]`), this tracks the currently scheduled task's
+/// private kernel stack top in `KSTACK_REGION`.
+static PER_CPU_TASK_RSP0: [AtomicU64; MAX_CPUS] = {
+    const INIT: AtomicU64 = AtomicU64::new(0);
     [INIT; MAX_CPUS]
 };
 
@@ -119,21 +152,25 @@ pub struct Selectors {
 // Per-CPU TSS and GDT Storage
 // ============================================================================
 
-/// Per-CPU TSS storage.
+/// Per-CPU TSS storage (in `.data.kpti` so hardware reads TSS.RSP0 / IST
+/// while `CR3 == kpti_user_cr3`).
 ///
 /// Each CPU must have its own TSS because:
 /// 1. TSS is marked "busy" after LTR instruction
-/// 2. Each CPU needs its own RSP0 for privilege level transitions
+/// 2. Each CPU needs its own RSP0 (pinned to its KPTI entry stack)
 /// 3. Each CPU needs its own IST stacks for exception handling
+#[cfg_attr(target_os = "none", link_section = ".data.kpti")]
 static mut PER_CPU_TSS: [TaskStateSegment; MAX_CPUS] = {
     const INIT: TaskStateSegment = TaskStateSegment::new();
     [INIT; MAX_CPUS]
 };
 
-/// Per-CPU GDT storage.
+/// Per-CPU GDT storage (in `.data.kpti` so hardware reads segment descriptors
+/// on Ring-3 interrupt/exception/IRETQ while `CR3 == kpti_user_cr3`).
 ///
 /// Each CPU needs its own GDT because the TSS descriptor points to
 /// that CPU's specific TSS. All other segment descriptors are identical.
+#[cfg_attr(target_os = "none", link_section = ".data.kpti")]
 static mut PER_CPU_GDT: [Option<(GlobalDescriptorTable, Selectors)>; MAX_CPUS] = {
     const INIT: Option<(GlobalDescriptorTable, Selectors)> = None;
     [INIT; MAX_CPUS]
@@ -168,9 +205,16 @@ unsafe fn init_per_cpu_gdt(
         panic!("CPU ID {} exceeds MAX_CPUS {}", cpu_id, MAX_CPUS);
     }
 
-    // Initialize this CPU's TSS
+    // Track this CPU's logical task kernel stack top (used after CR3 -> kernel_cr3).
+    PER_CPU_TASK_RSP0[cpu_id].store(kernel_stack_top, Ordering::Release);
+    crate::syscall::set_percpu_kernel_rsp0(cpu_id, kernel_stack_top);
+
+    // Initialize this CPU's TSS: hardware RSP0 is permanently pinned to the
+    // KPTI entry stack (mapped in both kernel and user CR3) so Ring-3 -> Ring-0
+    // interrupts never fault on an unmapped per-task kernel stack.
+    let entry_stack_top = kpti_entry_stack_top(cpu_id);
     let tss = &mut PER_CPU_TSS[cpu_id];
-    tss.privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] = VirtAddr::new(kernel_stack_top);
+    tss.privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] = VirtAddr::new(entry_stack_top);
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_stack_top);
     // Configure dedicated NMI IST stack
     tss.interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_stack_top);
@@ -275,9 +319,10 @@ pub fn selectors() -> &'static Selectors {
     SELECTORS_CACHE.get().expect("GDT not initialized")
 }
 
-/// 更新当前 CPU 的 TSS RSP0 (内核栈指针)
+/// 更新当前 CPU 的任务内核栈指针 (逻辑 RSP0)
 ///
-/// 在切换到用户态进程前调用，设置从用户态返回内核态时使用的栈。
+/// 在切换到用户态进程前调用，设置从用户态进入内核态并切换到内核页表后使用的栈。
+/// 硬件 `TSS.RSP0` 保持固定指向当前 CPU 的 KPTI entry stack。
 ///
 /// # Safety
 ///
@@ -285,17 +330,16 @@ pub fn selectors() -> &'static Selectors {
 pub unsafe fn set_kernel_stack(stack_top: u64) {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id < MAX_CPUS {
-        PER_CPU_TSS[cpu_id].privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] =
-            VirtAddr::new(stack_top);
+        PER_CPU_TASK_RSP0[cpu_id].store(stack_top, Ordering::Release);
         crate::syscall::set_percpu_kernel_rsp0(cpu_id, stack_top);
     }
 }
 
-/// 获取当前 CPU 的内核栈指针 (RSP0)
+/// 获取当前 CPU 的任务内核栈指针 (逻辑 RSP0)
 pub fn get_kernel_stack() -> VirtAddr {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id < MAX_CPUS {
-        unsafe { PER_CPU_TSS[cpu_id].privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] }
+        VirtAddr::new(PER_CPU_TASK_RSP0[cpu_id].load(Ordering::Acquire))
     } else {
         VirtAddr::new(0)
     }
@@ -331,6 +375,12 @@ fn hardirq_guard_page(cpu_id: usize) -> Page<Size4KiB> {
     Page::containing_address(start)
 }
 
+#[inline]
+fn kpti_entry_guard_page(cpu_id: usize) -> Page<Size4KiB> {
+    let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_KPTI_ENTRY_STACKS[cpu_id].0 });
+    Page::containing_address(start)
+}
+
 /// Return the 16-byte-aligned top address of CPU `cpu_id`'s dedicated hardware
 /// IRQ stack (0 if `cpu_id >= MAX_CPUS`).
 #[inline]
@@ -340,6 +390,17 @@ pub fn hardirq_stack_top(cpu_id: usize) -> u64 {
     }
     let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_HARDIRQ_STACKS[cpu_id].0 });
     (start + HARDIRQ_STACK_SIZE as u64).as_u64()
+}
+
+/// Return the 16-byte-aligned top address of CPU `cpu_id`'s dedicated KPTI
+/// entry/exit trampoline stack (0 if `cpu_id >= MAX_CPUS`).
+#[inline]
+pub fn kpti_entry_stack_top(cpu_id: usize) -> u64 {
+    if cpu_id >= MAX_CPUS {
+        return 0;
+    }
+    let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_KPTI_ENTRY_STACKS[cpu_id].0 });
+    (start + KPTI_ENTRY_STACK_SIZE as u64).as_u64()
 }
 
 fn ensure_guard_pte(
@@ -436,10 +497,12 @@ pub fn install_ist_guard_pages_before_smp(
     ensure_guard_pte(bsp_double_fault_guard_page(), frame_allocator);
     ensure_guard_pte(bsp_nmi_guard_page(), frame_allocator);
     ensure_guard_pte(hardirq_guard_page(0), frame_allocator);
+    ensure_guard_pte(kpti_entry_guard_page(0), frame_allocator);
     for cpu_id in 1..MAX_CPUS {
         ensure_guard_pte(ap_double_fault_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(ap_nmi_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(hardirq_guard_page(cpu_id), frame_allocator);
+        ensure_guard_pte(kpti_entry_guard_page(cpu_id), frame_allocator);
     }
 
     unsafe {
@@ -447,6 +510,7 @@ pub fn install_ist_guard_pages_before_smp(
             unmap_guard_page(manager, bsp_double_fault_guard_page(), 0, "double-fault");
             unmap_guard_page(manager, bsp_nmi_guard_page(), 0, "NMI");
             unmap_guard_page(manager, hardirq_guard_page(0), 0, "hardirq");
+            unmap_guard_page(manager, kpti_entry_guard_page(0), 0, "kpti-entry");
             for cpu_id in 1..MAX_CPUS {
                 unmap_guard_page(
                     manager,
@@ -456,6 +520,7 @@ pub fn install_ist_guard_pages_before_smp(
                 );
                 unmap_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
                 unmap_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
+                unmap_guard_page(manager, kpti_entry_guard_page(cpu_id), cpu_id, "kpti-entry");
             }
         });
     }
@@ -483,8 +548,8 @@ pub unsafe fn set_ist_stack(index: usize, stack_top: VirtAddr) {
 pub fn default_kernel_stack_top() -> u64 {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id < MAX_CPUS && PER_CPU_INIT[cpu_id].load(Ordering::Acquire) {
-        // Return this CPU's TSS RSP0 (set during init)
-        unsafe { PER_CPU_TSS[cpu_id].privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX].as_u64() }
+        // Return this CPU's logical task kernel stack top (set during init/schedule)
+        PER_CPU_TASK_RSP0[cpu_id].load(Ordering::Acquire)
     } else {
         // Fallback for early boot (before per-CPU init)
         let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_KERNEL_STACK.0 });
@@ -540,6 +605,7 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
             );
             verify_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
             verify_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
+            verify_guard_page(manager, kpti_entry_guard_page(cpu_id), cpu_id, "kpti-entry");
         });
     }
 

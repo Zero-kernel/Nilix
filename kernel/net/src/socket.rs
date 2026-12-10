@@ -20447,13 +20447,25 @@ mod tests {
     #[unsafe(no_mangle)]
     static text_end: u8 = 0;
     #[unsafe(no_mangle)]
+    static kpti_text_start: u8 = 0;
+    #[unsafe(no_mangle)]
+    static kpti_text_end: u8 = 0;
+    #[unsafe(no_mangle)]
     static rodata_start: u8 = 0;
     #[unsafe(no_mangle)]
     static rodata_end: u8 = 0;
     #[unsafe(no_mangle)]
+    static kpti_data_start: u8 = 0;
+    #[unsafe(no_mangle)]
+    static kpti_data_end: u8 = 0;
+    #[unsafe(no_mangle)]
     static data_start: u8 = 0;
     #[unsafe(no_mangle)]
     static data_end: u8 = 0;
+    #[unsafe(no_mangle)]
+    static kpti_bss_start: u8 = 0;
+    #[unsafe(no_mangle)]
+    static kpti_bss_end: u8 = 0;
     #[unsafe(no_mangle)]
     static bss_start: u8 = 0;
     #[unsafe(no_mangle)]

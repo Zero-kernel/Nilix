@@ -442,6 +442,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
 /// - When `post_switch_tail` is `Some`, `next_kstack_top` must be the non-zero,
 ///   mapped, unused top of the incoming task's private kernel stack.
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
 pub unsafe extern "C" fn switch_to_user(
     _old_ctx: *mut Context,
     _new_ctx: *const Context,
@@ -581,7 +582,10 @@ pub unsafe extern "C" fn switch_to_user(
         "mov r12, [rdi + 0x60]",
         "mov r13, [rdi + 0x68]",
         "mov r14, [rdi + 0x70]",
-        // Build IRETQ frame (low->high: RIP, CS, RFLAGS, RSP, SS). Forced user selectors.
+        // Build IRETQ frame (low->high: RIP, CS, RFLAGS, RSP, SS) on this CPU's
+        // KPTI entry stack (mapped in both kernel and user CR3) so `iretq` stays
+        // valid after loading `kpti_user_cr3`. Forced user selectors.
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
         "push {user_ss}",
         "push qword ptr [rdi + 0x38]",
         "push r15",
@@ -616,6 +620,7 @@ pub unsafe extern "C" fn switch_to_user(
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const crate::syscall::PERCPU_KPTI_TMP_OFFSET,
         percpu_dr_dirty = const crate::syscall::PERCPU_DR_DIRTY_OFFSET,
+        percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
         user_cs = const USER_CODE_SELECTOR,
         user_ss = const USER_DATA_SELECTOR,
     )
@@ -897,6 +902,10 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         // 我们需要先 push SS，最后 push RIP
         // Y-6 安全修复：强制使用用户态段选择子，不信任上下文值
 
+        // KPTI: build the IRETQ frame on this CPU's KPTI entry stack (mapped in
+        // both kernel and user CR3) with interrupts disabled before switching CR3.
+        "cli",
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
         // SS (强制用户数据段)
         "push {user_ss}",
         // RSP (用户栈)
@@ -963,6 +972,7 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const crate::syscall::PERCPU_KPTI_TMP_OFFSET,
         percpu_dr_dirty = const crate::syscall::PERCPU_DR_DIRTY_OFFSET,
+        percpu_kpti_entry_stack_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
         user_cs = const USER_CODE_SELECTOR,
         user_ss = const USER_DATA_SELECTOR,
     );

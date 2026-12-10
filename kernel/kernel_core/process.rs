@@ -26811,13 +26811,8 @@ fn free_address_space_with_kpti_inner(
 
         // KPTI: detach/clear user PML4 before touching kernel sub-tables.
         if user_memory_space != 0 {
-            let (kpti_root, private_island_pdpt) =
-                crate::fork::detach_and_zero_kpti_user_pml4(user_memory_space);
-            if let Some(root) = kpti_root {
+            if let Some(root) = crate::fork::detach_and_zero_kpti_user_pml4(user_memory_space) {
                 pt_batch.push_prezeroed(root);
-            }
-            if let Some(pdpt) = private_island_pdpt {
-                data_batch.push(pdpt);
             }
         }
 

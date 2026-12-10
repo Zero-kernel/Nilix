@@ -195,6 +195,7 @@ const _: () = {
 /// - 每个 CPU 只访问自己的 slot，通过 CPU ID 索引
 /// - 数组元素继承 AlignedStack 的 16 字节对齐属性
 #[no_mangle]
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut SYSCALL_SCRATCH_STACKS: [AlignedStack<SYSCALL_SCRATCH_SIZE>; SYSCALL_MAX_CPUS] =
     [AlignedStack([0; SYSCALL_SCRATCH_SIZE]); SYSCALL_MAX_CPUS];
 
@@ -322,9 +323,12 @@ pub struct SyscallPerCpu {
     /// Linux x86-64 `hardirq_stack_ptr` (`arch/x86/kernel/irq_64.c`).
     pub hardirq_stack_top: u64,
     /// Reentrancy guard for this CPU's hardware IRQ stack (0 = on task stack,
-    /// 1 = already switched onto `hardirq_stack_top`). Keeps nested/early-boot
-    /// interrupts safe while occupying the final 8 bytes of the 128-byte struct.
+    /// 1 = already switched onto `hardirq_stack_top`).
     pub hardirq_stack_in_use: u64,
+    /// Top of this CPU's KPTI entry/exit trampoline stack (`gdt::kpti_entry_stack_top`).
+    /// Mapped in both kernel and user PML4 so Ring-3 `IRETQ` frames remain accessible
+    /// after switching `CR3` to `kpti_user_cr3` when per-task kernel stacks are unmapped.
+    pub kpti_entry_stack_top: u64,
 }
 
 impl SyscallPerCpu {
@@ -346,6 +350,7 @@ impl SyscallPerCpu {
             kernel_rsp0: 0,
             hardirq_stack_top: 0,
             hardirq_stack_in_use: 0,
+            kpti_entry_stack_top: 0,
         }
     }
 }
@@ -362,8 +367,10 @@ pub(crate) unsafe fn set_percpu_kernel_rsp0(cpu_id: usize, stack_top: u64) {
 }
 
 /// Per-CPU syscall metadata array, indexed by CPU ID.
-/// Each entry is 64-byte aligned for cache line isolation.
+/// Each entry is 64-byte aligned for cache line isolation and placed in
+/// `.data.kpti` so GS-relative accesses work under both kernel and user CR3.
 #[no_mangle]
+#[cfg_attr(target_os = "none", link_section = ".data.kpti")]
 static mut SYSCALL_PERCPU: [SyscallPerCpu; SYSCALL_MAX_CPUS] =
     [SyscallPerCpu::new(); SYSCALL_MAX_CPUS];
 
@@ -432,6 +439,8 @@ pub const PERCPU_KERNEL_RSP0_OFFSET: usize = 104;
 pub const PERCPU_HARDIRQ_STACK_TOP_OFFSET: usize = 112;
 /// Offset of `hardirq_stack_in_use` in SyscallPerCpu (0 = task stack, 1 = on hardirq stack).
 pub const PERCPU_HARDIRQ_STACK_IN_USE_OFFSET: usize = 120;
+/// Offset of `kpti_entry_stack_top` in SyscallPerCpu (top of this CPU's KPTI entry stack).
+pub const PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET: usize = 128;
 
 // Compile-time assertions that the offsets match the struct layout.
 // If SyscallPerCpu is reordered, these will produce a build error.
@@ -506,16 +515,17 @@ const _: () = {
         "PERCPU_HARDIRQ_STACK_IN_USE_OFFSET does not match struct layout"
     );
     assert!(
-        core::mem::size_of::<SyscallPerCpu>() == 128,
-        "SyscallPerCpu must remain two 64-byte cache lines"
+        core::mem::offset_of!(SyscallPerCpu, kpti_entry_stack_top)
+            == PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
+        "PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET does not match struct layout"
     );
     assert!(
         PERCPU_PER_CPU_DATA_PTR_OFFSET == cpu_local::GS_PER_CPU_DATA_PTR_OFFSET,
         "PERCPU_PER_CPU_DATA_PTR_OFFSET must match cpu_local::GS_PER_CPU_DATA_PTR_OFFSET"
     );
     assert!(
-        core::mem::size_of::<SyscallPerCpu>() == 128,
-        "SyscallPerCpu must stay within its existing two cache lines (128 bytes)"
+        core::mem::size_of::<SyscallPerCpu>() == 192,
+        "SyscallPerCpu must remain three 64-byte cache lines (192 bytes)"
     );
 };
 
@@ -1094,6 +1104,7 @@ pub unsafe fn init_syscall_percpu(cpu_id: usize) {
     SYSCALL_PERCPU[cpu_id].kernel_rsp0 = gdt::get_kernel_stack().as_u64();
     SYSCALL_PERCPU[cpu_id].hardirq_stack_top = gdt::hardirq_stack_top(cpu_id);
     SYSCALL_PERCPU[cpu_id].hardirq_stack_in_use = 0;
+    SYSCALL_PERCPU[cpu_id].kpti_entry_stack_top = gdt::kpti_entry_stack_top(cpu_id);
 
     // Program kernel GS base to point to this CPU's SyscallPerCpu
     // After SWAPGS, GS:0 will point to SYSCALL_PERCPU[cpu_id]
@@ -1396,6 +1407,7 @@ unsafe fn syscall_return_via_iretq(
 }
 
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
 unsafe extern "C" fn syscall_iretq_trampoline(
     frame_ptr: *const SyscallFrame,
     ret_val: u64,
@@ -1403,10 +1415,14 @@ unsafe extern "C" fn syscall_iretq_trampoline(
     safe_rflags: u64,
 ) -> ! {
     core::arch::naked_asm!(
-        // rdi = frame_ptr (above current rsp on the kernel stack)
+        // rdi = frame_ptr (in kernel_cr3 on the task's kernel stack)
         // rsi = ret_val (restored into rax)
         // rdx = validated canonical low-half user_rip
         // rcx = sanitized safe_rflags (IF=1, privileged bits cleared)
+        // KPTI: switch RSP to this CPU's KPTI entry stack (mapped in both kernel
+        // and user CR3) before building the 5-qword IRETQ frame so `iretq` stays
+        // valid after loading `kpti_user_cr3`.
+        "mov rsp, qword ptr gs:[{percpu_kpti_entry_stack_top}]",
         "push {user_ss}",
         "push qword ptr [rdi + {off_rsp}]",
         "push rcx",
@@ -1460,6 +1476,7 @@ unsafe extern "C" fn syscall_iretq_trampoline(
         percpu_kpti_kernel_cr3 = const PERCPU_KPTI_KERNEL_CR3_OFFSET,
         percpu_kpti_user_cr3 = const PERCPU_KPTI_USER_CR3_OFFSET,
         percpu_kpti_tmp = const PERCPU_KPTI_TMP_OFFSET,
+        percpu_kpti_entry_stack_top = const PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET,
     );
 }
 
@@ -1559,6 +1576,7 @@ extern "C" fn syscall_get_kernel_rsp0_preserve() -> u64 {
 ///
 /// 此函数不应被直接调用，仅作为 LSTAR 的目标。
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text")]
 pub unsafe extern "C" fn syscall_entry_stub() -> ! {
     core::arch::naked_asm!(
         // ========================================
@@ -1976,13 +1994,19 @@ mod tests {
 
     #[test]
     fn hardirq_stack_percpu_layout_and_bounds() {
-        assert_eq!(core::mem::size_of::<SyscallPerCpu>(), 128);
+        assert_eq!(core::mem::size_of::<SyscallPerCpu>(), 192);
         assert_eq!(PERCPU_HARDIRQ_STACK_TOP_OFFSET, 112);
         assert_eq!(PERCPU_HARDIRQ_STACK_IN_USE_OFFSET, 120);
+        assert_eq!(PERCPU_KPTI_ENTRY_STACK_TOP_OFFSET, 128);
         assert_eq!(crate::gdt::HARDIRQ_STACK_SIZE, 8 * 4096);
+        assert_eq!(crate::gdt::KPTI_ENTRY_STACK_SIZE, 2 * 4096);
         let top0 = crate::gdt::hardirq_stack_top(0);
         assert_ne!(top0, 0);
         assert_eq!(top0 & 0xF, 0);
         assert_eq!(crate::gdt::hardirq_stack_top(crate::gdt::MAX_CPUS), 0);
+        let kpti_top0 = crate::gdt::kpti_entry_stack_top(0);
+        assert_ne!(kpti_top0, 0);
+        assert_eq!(kpti_top0 & 0xF, 0);
+        assert_eq!(crate::gdt::kpti_entry_stack_top(crate::gdt::MAX_CPUS), 0);
     }
 }

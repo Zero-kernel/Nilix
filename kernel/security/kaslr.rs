@@ -95,9 +95,11 @@ static KASLR_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Whether KPTI is enabled (future: set during init)
 static KPTI_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// The current user root retains kernel data, heap, stacks and low aliases.
-/// Dual-root switching therefore does not provide full Meltdown isolation.
-pub const FULL_KPTI_ISOLATION_SUPPORTED: bool = false;
+/// Full KPTI Meltdown isolation is supported: the user PML4 maps only the
+/// dedicated page-granular `.kpti.text`, `.kpti.data`, and `.kpti.bss` entry
+/// island and unmaps normal kernel `.text`, `.rodata`, `.data`, `.bss`, heap,
+/// task kernel stacks, direct map, and low aliases.
+pub const FULL_KPTI_ISOLATION_SUPPORTED: bool = true;
 
 /// Whether PCID is enabled (set during init if CPU supports it)
 static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -649,10 +651,16 @@ extern "C" {
     static kernel_start: u8;
     static text_start: u8;
     static text_end: u8;
+    static kpti_text_start: u8;
+    static kpti_text_end: u8;
     static rodata_start: u8;
     static rodata_end: u8;
+    static kpti_data_start: u8;
+    static kpti_data_end: u8;
     static data_start: u8;
     static data_end: u8;
+    static kpti_bss_start: u8;
+    static kpti_bss_end: u8;
     static bss_start: u8;
     static bss_end: u8;
     static kernel_end: u8;
@@ -665,19 +673,85 @@ static text_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static text_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
+static kpti_text_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_text_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
 static rodata_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static rodata_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
+static kpti_data_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_data_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
 static data_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static data_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_bss_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static kpti_bss_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static bss_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static bss_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static kernel_end: u8 = 0;
+
+/// Page-aligned virtual address ranges of the dedicated KPTI entry-island
+/// linker sections (`.kpti.text`, `.kpti.data`, `.kpti.bss`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KptiIslandRanges {
+    /// Start of `.kpti.text` (R-X supervisor entry/exit trampolines).
+    pub text_start: u64,
+    /// Exclusive end of `.kpti.text`.
+    pub text_end: u64,
+    /// Start of `.kpti.data` (RW-NX per-CPU syscall/TSS/GDT metadata).
+    pub data_start: u64,
+    /// Exclusive end of `.kpti.data`.
+    pub data_end: u64,
+    /// Start of `.kpti.bss` (RW-NX IDT, KPTI entry stacks, scratch & IST stacks).
+    pub bss_start: u64,
+    /// Exclusive end of `.kpti.bss`.
+    pub bss_end: u64,
+}
+
+impl KptiIslandRanges {
+    /// Returns true if the ranges are well-formed (page-aligned, non-inverted,
+    /// and containing a non-empty `.kpti.text` section and at least one KPTI
+    /// data/bss section).
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        let aligned = (self.text_start & 0xfff) == 0
+            && (self.text_end & 0xfff) == 0
+            && (self.data_start & 0xfff) == 0
+            && (self.data_end & 0xfff) == 0
+            && (self.bss_start & 0xfff) == 0
+            && (self.bss_end & 0xfff) == 0;
+        let ordered = self.text_start < self.text_end
+            && self.data_start <= self.data_end
+            && self.bss_start <= self.bss_end;
+        let has_data = self.data_start < self.data_end || self.bss_start < self.bss_end;
+        aligned && ordered && has_data
+    }
+}
+
+/// Return the live (KASLR-relocated) virtual address ranges of the KPTI
+/// entry-island linker sections.
+pub fn kpti_island_ranges() -> KptiIslandRanges {
+    // Safety: symbols are provided by kernel.ld and relocated with KASLR slide.
+    unsafe {
+        KptiIslandRanges {
+            text_start: sym_addr(&kpti_text_start),
+            text_end: sym_addr(&kpti_text_end),
+            data_start: sym_addr(&kpti_data_start),
+            data_end: sym_addr(&kpti_data_end),
+            bss_start: sym_addr(&kpti_bss_start),
+            bss_end: sym_addr(&kpti_bss_end),
+        }
+    }
+}
 
 /// Convert a linker symbol reference to its virtual address
 #[inline]
@@ -1625,7 +1699,7 @@ pub fn init(boot_state: Option<BootKaslrState>) {
         layout.text_size
     );
     klog_always!(
-        "  Dual-root mechanism: {}; full KPTI isolation unsupported",
+        "  Dual-root mechanism: {}; full KPTI isolation supported",
         if is_kpti_enabled() {
             "enabled"
         } else {
