@@ -2181,6 +2181,8 @@ pub struct SocketState {
     opt_ipv6_tclass: AtomicU8,
     /// IPPROTO_TCP / TCP_CONGESTION algorithm selector
     opt_tcp_cc: AtomicU8,
+    /// SOL_UDP / UDP_SEGMENT GSO segment size in bytes (0 = disabled)
+    opt_udp_gso_size: AtomicU16,
     /// IPPROTO_TCP / TCP_FASTOPEN server pending-TFO queue limit (0 = disabled)
     opt_tcp_fastopen_qlen: AtomicU32,
     /// IPPROTO_TCP / TCP_FASTOPEN_CONNECT client TFO toggle
@@ -2295,6 +2297,7 @@ impl SocketState {
             opt_ipv6_unicast_hops: AtomicU8::new(crate::ipv6::DEFAULT_IPV6_HOP_LIMIT),
             opt_ipv6_tclass: AtomicU8::new(0),
             opt_tcp_cc: AtomicU8::new(crate::tcp::default_congestion_algorithm().as_u8()),
+            opt_udp_gso_size: AtomicU16::new(0),
             opt_tcp_fastopen_qlen: AtomicU32::new(0),
             opt_tcp_fastopen_connect: AtomicBool::new(false),
             deferred_tfo_connect: Mutex::new(None),
@@ -2717,6 +2720,18 @@ impl SocketState {
         if let Some(ref mut tcp_state) = *tcp_guard {
             tcp_state.control.set_congestion_algorithm(algo);
         }
+    }
+
+    /// SOL_UDP / UDP_SEGMENT GSO segment size (`0` = disabled).
+    #[inline]
+    pub fn udp_gso_size(&self) -> u16 {
+        self.opt_udp_gso_size.load(Ordering::Relaxed)
+    }
+
+    /// Set SOL_UDP / UDP_SEGMENT GSO segment size (`0` = disabled).
+    #[inline]
+    pub fn set_udp_gso_size(&self, gso_size: u16) {
+        self.opt_udp_gso_size.store(gso_size, Ordering::Relaxed);
     }
 
     /// Current TCP pacing rate in bytes/sec derived from the attached TCB

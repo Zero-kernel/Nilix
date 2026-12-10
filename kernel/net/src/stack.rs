@@ -9327,16 +9327,55 @@ pub fn transmit_tcp_batch_opts(
 }
 
 /// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
-/// whose EDT (`edt_ns <= now_ns`) has matured.
+/// whose EDT (`edt_ns <= now_ns`) has matured, batching contiguous same-destination
+/// ready segments through `transmit_tcp_batch_opts` so hardware TSO4/software GSO
+/// remains active for ready bursts while honoring per-segment EDT for later segments.
 pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
-    crate::qdisc::fq_drain_ready_tcp_v4(now_ns, budget, |pkt| {
-        let _ = transmit_tcp_segment_opts(
-            pkt.src_ip,
-            pkt.dst_ip,
-            pkt.segment.as_slice(),
-            pkt.net_ns_id,
-            pkt.ttl,
-        );
+    let mut batch_key: Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)> = None;
+    let mut batch_segs: mm::AdmittedVec<WirePacket> =
+        mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+    let flush_batch = |key: &mut Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)>,
+                       segs: &mut mm::AdmittedVec<WirePacket>| {
+        if let Some((src_ip, dst_ip, net_ns_id, ttl)) = key.take() {
+            if segs.len() >= 2 {
+                let _ = transmit_tcp_batch_opts(
+                    src_ip,
+                    dst_ip,
+                    segs.as_slice(),
+                    crate::tcp::TCP_ETHERNET_MSS,
+                    net_ns_id,
+                    ttl,
+                );
+            } else if let Some(first) = segs.as_slice().first() {
+                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first.as_slice(), net_ns_id, ttl);
+            }
+            segs.clear();
+        }
+    };
+    crate::qdisc::fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| match ev {
+        Some(pkt) => {
+            let key = (pkt.src_ip, pkt.dst_ip, pkt.net_ns_id, pkt.ttl);
+            if batch_key != Some(key) {
+                flush_batch(&mut batch_key, &mut batch_segs);
+                batch_key = Some(key);
+            }
+            if batch_segs.try_reserve(1).is_ok() {
+                let _ = batch_segs.try_push(pkt.segment);
+                return;
+            }
+            // Memory pressure on scratch batch: flush accumulated segments then send directly.
+            flush_batch(&mut batch_key, &mut batch_segs);
+            let _ = transmit_tcp_segment_opts(
+                pkt.src_ip,
+                pkt.dst_ip,
+                pkt.segment.as_slice(),
+                pkt.net_ns_id,
+                pkt.ttl,
+            );
+        }
+        None => {
+            flush_batch(&mut batch_key, &mut batch_segs);
+        }
     })
 }
 
@@ -9377,10 +9416,32 @@ pub fn transmit_tcp_batch_paced_opts(
     if is_local_or_virtual {
         return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
     }
+    let effective_src = src_ip.unwrap_or_else(|| {
+        tx_net_config(net_ns_id)
+            .map(|c| c.our_ip)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    });
     let seg_count = segments.len();
     for seg in segments {
-        let _ =
-            transmit_tcp_paced_opts(src_ip, dst_ip, seg, pacing_rate_bps, now_ns, net_ns_id, ttl);
+        let (src_port, dst_port) = if seg.len() >= 4 {
+            let s = seg.as_slice();
+            (
+                u16::from_be_bytes([s[0], s[1]]),
+                u16::from_be_bytes([s[2], s[3]]),
+            )
+        } else {
+            (0, 0)
+        };
+        let flow_hash =
+            crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+        let item = crate::qdisc::FqTxTcpSegment {
+            src_ip,
+            dst_ip,
+            net_ns_id,
+            ttl,
+            segment: seg,
+        };
+        let _ = crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns);
     }
     let _ = drain_paced_tx_queue(now_ns, seg_count.max(16));
     Ok(())
@@ -9550,8 +9611,63 @@ pub fn transmit_udp_datagram_opts(
     )
 }
 
+/// Split a serialized UDPv4 datagram (`header + payload`) into separate datagrams
+/// of at most `gso_size` payload bytes each and send each through standard
+/// `transmit_udp_datagram_opts` (preserving datagram boundaries on loopback,
+/// virtual links, and cold-ARP neighbor resolution).
+fn segment_and_transmit_udp_v4_datagrams(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if datagram.len() < crate::udp::UDP_HEADER_LEN {
+        return Err(TxError::InvalidBuffer);
+    }
+    let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
+    let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
+    let payload = &datagram[crate::udp::UDP_HEADER_LEN..];
+    let mss = usize::from(gso_size);
+    if payload.len() <= mss {
+        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+    }
+    let eff_src = src_ip.unwrap_or_else(|| {
+        if dst_ip.is_loopback() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            tx_net_config(net_ns_id)
+                .map(|c| c.our_ip)
+                .unwrap_or(Ipv4Addr::UNSPECIFIED)
+        }
+    });
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let chunk_len = (payload.len() - offset).min(mss);
+        let seg_len = crate::udp::UDP_HEADER_LEN + chunk_len;
+        let mut seg = WirePacket::try_zeroed(seg_len).map_err(|_| TxError::NoMemory)?;
+        let buf = seg.as_mut_slice();
+        buf[0..2].copy_from_slice(&src_port.to_be_bytes());
+        buf[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        buf[4..6].copy_from_slice(&(seg_len as u16).to_be_bytes());
+        buf[6] = 0;
+        buf[7] = 0;
+        buf[crate::udp::UDP_HEADER_LEN..].copy_from_slice(&payload[offset..offset + chunk_len]);
+        let csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
+        buf[6..8].copy_from_slice(&csum.to_be_bytes());
+        transmit_udp_datagram_opts(src_ip, dst_ip, buf, net_ns_id, ttl)?;
+        offset += chunk_len;
+    }
+    Ok(())
+}
+
 /// Transmit a serialized UDP datagram segmented with software UDPv4 GSO (`UDP_SEGMENT`)
 /// into datagrams of at most `gso_size` payload bytes each.
+///
+/// Preserves per-segment UDP datagram boundaries across loopback, virtual-link
+/// (`veth`/`bridge`/`tap`), and cold-ARP neighbor-resolution paths as well as
+/// `eth0` TX offload dispatch.
 pub fn transmit_udp_datagram_gso_opts(
     src_ip: Option<Ipv4Addr>,
     dst_ip: Ipv4Addr,
@@ -9560,10 +9676,33 @@ pub fn transmit_udp_datagram_gso_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    if gso_size == 0 {
+    if gso_size == 0
+        || datagram.len() <= crate::udp::UDP_HEADER_LEN.saturating_add(usize::from(gso_size))
+    {
         return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
     }
-    build_frame_and_transmit_with_gso(
+    let bypasses_eth0_gso = dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        );
+    if bypasses_eth0_gso {
+        return segment_and_transmit_udp_v4_datagrams(
+            src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+        );
+    }
+    match build_frame_and_transmit_with_gso(
         Ipv4Proto::Udp,
         src_ip,
         dst_ip,
@@ -9572,7 +9711,16 @@ pub fn transmit_udp_datagram_gso_opts(
         None,
         ttl,
         Some(gso_size),
-    )
+    ) {
+        Err(TxError::InvalidBuffer) => {
+            // Cold-ARP on-link miss or oversized DMA frame: segment into ordinary
+            // UDP datagrams so neighbor resolution parks and delivers each segment.
+            segment_and_transmit_udp_v4_datagrams(
+                src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+            )
+        }
+        other => other,
+    }
 }
 
 /// Transmit a serialized UDP datagram to an IPv4 multicast group (`224.0.0.0/4`).

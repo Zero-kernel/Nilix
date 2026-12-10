@@ -361,32 +361,45 @@ pub fn segment_udp_v4_gso(
 // Software TCPv4 & TCPv6 GRO (Generic Receive Offload)
 // ============================================================================
 
+/// Connection 5-tuple identity used to match held GRO slots so control frames
+/// (e.g. RST/FIN) with changed TTL/TOS/MAC still locate and flush held data first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroFlowKey {
+enum GroFlowId {
     V4 {
-        eth_src: [u8; 6],
-        eth_dst: [u8; 6],
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
-        tos: u8,
-        ttl: u8,
         src_port: u16,
         dst_port: u16,
     },
     V6 {
-        eth_src: [u8; 6],
-        eth_dst: [u8; 6],
         src_ip: Ipv6Addr,
         dst_ip: Ipv6Addr,
-        tc_fl: [u8; 4],
-        hop_limit: u8,
         src_port: u16,
         dst_port: u16,
     },
 }
 
+/// Per-segment L2/L3 merge-compatibility attributes checked only when deciding
+/// whether an incoming segment may be coalesced into an existing held flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroMergeAttrs {
+    V4 {
+        eth_src: [u8; 6],
+        eth_dst: [u8; 6],
+        tos: u8,
+        ttl: u8,
+    },
+    V6 {
+        eth_src: [u8; 6],
+        eth_dst: [u8; 6],
+        tc_fl: [u8; 4],
+        hop_limit: u8,
+    },
+}
+
 struct GroFlowSlot {
-    key: GroFlowKey,
+    flow_id: GroFlowId,
+    attrs: GroMergeAttrs,
     /// Full coalesced Ethernet + L3 + L4 + TCP payload buffer (heap-admitted).
     frame: mm::AdmittedVec<u8>,
     /// Offset of the TCP header inside `frame`.
@@ -412,8 +425,8 @@ impl GroFlowSlot {
         }
         let total_len = self.frame.len();
         let buf = self.frame.as_mut_slice();
-        match self.key {
-            GroFlowKey::V4 { src_ip, dst_ip, .. } => {
+        match self.flow_id {
+            GroFlowId::V4 { src_ip, dst_ip, .. } => {
                 let ip_total_len = (total_len - ETH_HEADER_SIZE) as u16;
                 buf[ETH_HEADER_SIZE + 2..ETH_HEADER_SIZE + 4]
                     .copy_from_slice(&ip_total_len.to_be_bytes());
@@ -429,7 +442,7 @@ impl GroFlowSlot {
                 let tcp_csum = compute_tcp_checksum(src_ip, dst_ip, &buf[self.tcp_off..total_len]);
                 buf[self.tcp_off + 16..self.tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
             }
-            GroFlowKey::V6 { src_ip, dst_ip, .. } => {
+            GroFlowId::V6 { src_ip, dst_ip, .. } => {
                 let ipv6_payload_len = (total_len - self.tcp_off) as u16;
                 buf[ETH_HEADER_SIZE + 4..ETH_HEADER_SIZE + 6]
                     .copy_from_slice(&ipv6_payload_len.to_be_bytes());
@@ -445,7 +458,8 @@ impl GroFlowSlot {
 }
 
 struct ParsedTcpGro<'a> {
-    key: GroFlowKey,
+    flow_id: GroFlowId,
+    attrs: GroMergeAttrs,
     tcp_off: usize,
     tcp_hdr_len: usize,
     seq: u32,
@@ -535,15 +549,17 @@ fn parse_tcp_gro_candidate<'a>(frame: &'a [u8]) -> Option<ParsedTcpGro<'a>> {
             let flags = frame[tcp_off + 13];
             let window = u16::from_be_bytes([frame[tcp_off + 14], frame[tcp_off + 15]]);
             Some(ParsedTcpGro {
-                key: GroFlowKey::V4 {
-                    eth_src,
-                    eth_dst,
+                flow_id: GroFlowId::V4 {
                     src_ip,
                     dst_ip,
-                    tos: frame[ETH_HEADER_SIZE + 1],
-                    ttl: frame[ETH_HEADER_SIZE + 8],
                     src_port,
                     dst_port,
+                },
+                attrs: GroMergeAttrs::V4 {
+                    eth_src,
+                    eth_dst,
+                    tos: frame[ETH_HEADER_SIZE + 1],
+                    ttl: frame[ETH_HEADER_SIZE + 8],
                 },
                 tcp_off,
                 tcp_hdr_len,
@@ -604,15 +620,17 @@ fn parse_tcp_gro_candidate<'a>(frame: &'a [u8]) -> Option<ParsedTcpGro<'a>> {
             let flags = frame[tcp_off + 13];
             let window = u16::from_be_bytes([frame[tcp_off + 14], frame[tcp_off + 15]]);
             Some(ParsedTcpGro {
-                key: GroFlowKey::V6 {
-                    eth_src,
-                    eth_dst,
+                flow_id: GroFlowId::V6 {
                     src_ip,
                     dst_ip,
-                    tc_fl,
-                    hop_limit: frame[ETH_HEADER_SIZE + 7],
                     src_port,
                     dst_port,
+                },
+                attrs: GroMergeAttrs::V6 {
+                    eth_src,
+                    eth_dst,
+                    tc_fl,
+                    hop_limit: frame[ETH_HEADER_SIZE + 7],
                 },
                 tcp_off,
                 tcp_hdr_len,
@@ -692,11 +710,13 @@ impl GroTable {
             return;
         };
 
-        // Find any existing held flow slot matching this 5-tuple / L2-L3 key.
+        // Find any existing held flow slot matching this connection's 5-tuple
+        // identity (L2/TTL/TOS differences are checked below so a RST/FIN with a
+        // different TTL still flushes held data before being delivered).
         let match_idx = self
             .slots
             .iter()
-            .position(|s| s.as_ref().is_some_and(|slot| slot.key == cand.key));
+            .position(|s| s.as_ref().is_some_and(|slot| slot.flow_id == cand.flow_id));
 
         let eligible = !cand.payload.is_empty() && (cand.flags & DISALLOWED_FLAGS) == 0;
         let flush_on_push_or_fin = (cand.flags & (TCP_FLAG_PSH | TCP_FLAG_FIN)) != 0;
@@ -704,7 +724,8 @@ impl GroTable {
         if let Some(idx) = match_idx {
             let can_append = eligible
                 && self.slots[idx].as_ref().is_some_and(|slot| {
-                    slot.tcp_hdr_len == cand.tcp_hdr_len
+                    slot.attrs == cand.attrs
+                        && slot.tcp_hdr_len == cand.tcp_hdr_len
                         && slot.next_seq == cand.seq
                         && slot.ack_num == cand.ack
                         && slot.window == cand.window
@@ -799,7 +820,8 @@ impl GroTable {
             }
         }
         self.slots[target_idx] = Some(GroFlowSlot {
-            key: cand.key,
+            flow_id: cand.flow_id,
+            attrs: cand.attrs,
             frame: buf,
             tcp_off: cand.tcp_off,
             tcp_hdr_len: cand.tcp_hdr_len,

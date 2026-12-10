@@ -4582,14 +4582,27 @@ pub(super) fn send_udp_payload(
         .send_to_udp(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
         .map_err(socket_error_to_syscall)?;
 
-    net::transmit_udp_datagram_opts(
-        (!src_ip.is_unspecified()).then_some(src_ip),
-        dst_ip,
-        &datagram,
-        socket.net_ns_id.0,
-        socket.ip_ttl(),
-    )
-    .map_err(tx_error_to_syscall)?;
+    let udp_gso_size = socket.udp_gso_size();
+    if udp_gso_size > 0 {
+        net::transmit_udp_datagram_gso_opts(
+            (!src_ip.is_unspecified()).then_some(src_ip),
+            dst_ip,
+            &datagram,
+            udp_gso_size,
+            socket.net_ns_id.0,
+            socket.ip_ttl(),
+        )
+        .map_err(tx_error_to_syscall)?;
+    } else {
+        net::transmit_udp_datagram_opts(
+            (!src_ip.is_unspecified()).then_some(src_ip),
+            dst_ip,
+            &datagram,
+            socket.net_ns_id.0,
+            socket.ip_ttl(),
+        )
+        .map_err(tx_error_to_syscall)?;
+    }
     net::socket_table().commit_udp_send(socket, data.len());
 
     Ok(data.len())
@@ -7295,6 +7308,18 @@ pub(super) fn sys_setsockopt(
             }
             Ok(0)
         }
+        (17, 103) => {
+            // SOL_UDP (17) / UDP_SEGMENT (103): Linux UDP GSO segment size (0..=65535).
+            if socket.proto != net::SocketProtocol::Udp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(0..=u16::MAX as i32).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_udp_gso_size(val as u16);
+            Ok(0)
+        }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
 }
@@ -7665,6 +7690,13 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(i32::from(socket.ipv6_multicast_loop()))
+        }
+        (17, 103) => {
+            // SOL_UDP (17) / UDP_SEGMENT (103)
+            if socket.proto != net::SocketProtocol::Udp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.udp_gso_size()))
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }

@@ -453,22 +453,62 @@ pub fn fq_enqueue_tcp_v4(
         .enqueue(flow_hash, item, wire_len, pacing_rate_bps, now_ns)
 }
 
+/// Serializes concurrent `fq_drain_ready_tcp_v4` callers across dequeue and TX
+/// submission so two ready packets of one flow are never transmitted out of order
+/// while keeping `FQ_TX_QDISC` unlocked during device TX.
+static FQ_TX_DRAINING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+struct FqDrainGuard;
+impl Drop for FqDrainGuard {
+    fn drop(&mut self) {
+        FQ_TX_DRAINING.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Drain up to `budget` ready (`edt_ns <= now_ns`) segments from the global FQ
-/// pacing qdisc, invoking `tx_fn` strictly outside the qdisc lock.
-pub fn fq_drain_ready_tcp_v4<F>(now_ns: u64, budget: usize, mut tx_fn: F) -> usize
+/// pacing qdisc under a single-drainer claim, invoking `on_event(Some(pkt))`
+/// for each ready packet strictly outside the qdisc lock and `on_event(None)`
+/// once before releasing the drainer claim.
+pub fn fq_drain_ready_tcp_v4_scoped<F>(now_ns: u64, budget: usize, mut on_event: F) -> usize
 where
-    F: FnMut(FqTxTcpSegment),
+    F: FnMut(Option<FqTxTcpSegment>),
 {
+    if FQ_TX_DRAINING
+        .compare_exchange(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return 0;
+    }
+    let _guard = FqDrainGuard;
     let mut sent = 0usize;
     while sent < budget {
         let next = FQ_TX_QDISC.lock().dequeue(now_ns);
         let Some(item) = next else {
             break;
         };
-        tx_fn(item.payload);
+        on_event(Some(item.payload));
         sent += 1;
     }
+    on_event(None);
     sent
+}
+
+/// Drain up to `budget` ready (`edt_ns <= now_ns`) segments from the global FQ
+/// pacing qdisc, invoking `tx_fn` strictly outside the qdisc lock.
+pub fn fq_drain_ready_tcp_v4<F>(now_ns: u64, budget: usize, mut tx_fn: F) -> usize
+where
+    F: FnMut(FqTxTcpSegment),
+{
+    fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| {
+        if let Some(pkt) = ev {
+            tx_fn(pkt);
+        }
+    })
 }
 
 /// Earliest pending EDT wakeup timestamp across the global FQ TX qdisc.
