@@ -1226,14 +1226,14 @@ pub(super) fn sys_kexec_load(
         });
     }
 
-    kexec::install_image(StagedKexecImage {
+    kexec::install_image_checked(StagedKexecImage {
         entry,
         on_crash,
         preserve_context,
         segments: staged,
         cmdline: alloc::string::String::new(),
         initrd_bytes: 0,
-    });
+    })?;
     Ok(0)
 }
 
@@ -1331,14 +1331,14 @@ pub(super) fn sys_kexec_file_load(
         0
     };
 
-    kexec::install_image(StagedKexecImage {
+    kexec::install_image_checked(StagedKexecImage {
         entry,
         on_crash,
         preserve_context: false,
         segments: staged,
         cmdline: cmdline_str,
         initrd_bytes,
-    });
+    })?;
     Ok(0)
 }
 

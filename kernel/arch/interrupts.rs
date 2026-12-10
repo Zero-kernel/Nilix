@@ -1923,6 +1923,13 @@ extern "C" fn nmi_handler(_stack_frame: &mut InterruptStackFrameValue) {
     // task-context admission rejects every NMI before a CPU pin or mutex probe.
     cpu_local::nmi_enter();
     clac_if_smap();
+    if KEXEC_HALT_ON_NMI.load(Ordering::Acquire) {
+        x86_interrupts::disable();
+        mark_current_cpu_halted();
+        loop {
+            x86_64::instructions::hlt();
+        }
+    }
     // NMI：可能是硬件错误，静默处理
     cpu_local::nmi_exit();
 }
@@ -4573,13 +4580,31 @@ extern "C" fn tlb_shootdown_ipi_handler(_stack_frame: &mut InterruptStackFrameVa
     current_cpu().irq_exit();
 }
 
+/// Bitmask of CPUs (0..64) that have entered a permanent halt loop (`cli; hlt`)
+/// via `panic_ipi_handler` or kexec NMI stop escalation.
+pub(crate) static HALTED_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// When `true`, `nmi_handler` permanently halts the receiving CPU and sets its
+/// bit in `HALTED_CPU_MASK` (used as kexec's unmaskable fallback when a peer is
+/// stuck in an `IF = 0` section during fixed-vector `IpiType::Panic` stop).
+pub(crate) static KEXEC_HALT_ON_NMI: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn mark_current_cpu_halted() {
+    let cpu = cpu_local::current_cpu_id();
+    if cpu < 64 {
+        HALTED_CPU_MASK.fetch_or(1u64 << cpu, Ordering::Release);
+    }
+}
+
 /// Panic IPI Handler (vector 0xFD)
 ///
 /// Called when this CPU receives a panic broadcast from another CPU.
 /// This handler:
 /// 1. Clears SMAP if active (CLAC)
 /// 2. Sends LAPIC EOI to acknowledge the IPI
-/// 3. Disables interrupts and enters a permanent halt loop
+/// 3. Disables interrupts, publishes halt acknowledgement in `HALTED_CPU_MASK`,
+///    and enters a permanent halt loop
 ///
 /// The originating CPU's panic handler broadcasts this IPI to stop all
 /// other CPUs from executing further, preventing concurrent access to
@@ -4600,9 +4625,11 @@ extern "C" fn panic_ipi_handler(_stack_frame: &mut InterruptStackFrameValue) {
         apic::lapic_eoi();
     }
 
-    // Permanently halt this CPU. Disable interrupts to prevent any further
-    // execution after entering the halt loop.
+    // Permanently halt this CPU. Disable interrupts first, then publish our
+    // acknowledgement bit so kexec/panic coordinators know this CPU will never
+    // touch memory again.
     x86_interrupts::disable();
+    mark_current_cpu_halted();
     loop {
         x86_64::instructions::hlt();
     }

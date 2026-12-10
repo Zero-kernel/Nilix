@@ -2264,6 +2264,10 @@ fn panic(info: &PanicInfo) -> ! {
         // Only emits once per boot (atomic guard prevents duplicate dumps).
         trace::kdump::emit_encrypted_dump(crash_dump);
 
+        // If a crashkernel was pre-loaded via KEXEC_ON_CRASH / KEXEC_FILE_ON_CRASH,
+        // transfer control using its pre-prepared allocation-free relocation plan.
+        kernel_core::kexec::crash_kexec();
+
         // The reentry probe image ends QEMU here, so its gate can
         // tell this fail-stop from a hang (isa-debug-exit 0x11: status 35).
         #[cfg(feature = "shared_fault_reentry_probe")]

@@ -167,33 +167,136 @@ pub fn switch_stub_va_range() -> (u64, u64) {
     }
 }
 
-/// Stop peer CPUs, disarm local timers/interrupt controllers, flush serial
-/// output, switch to the kexec identity PML4, and jump to the relocation
-/// trampoline on the control page. Never returns.
+/// Compute the bitmask of online peer CPUs (excluding `self_cpu`).
+#[inline]
+pub fn peer_online_mask(self_cpu: usize, online_mask: u64) -> u64 {
+    if self_cpu < 64 {
+        online_mask & !(1u64 << self_cpu)
+    } else {
+        online_mask
+    }
+}
+
+/// Returns `true` iff every bit set in `peer_mask` is also acknowledged in
+/// `halted_mask`.
+#[inline]
+pub fn all_peers_halted(peer_mask: u64, halted_mask: u64) -> bool {
+    (halted_mask & peer_mask) == peer_mask
+}
+
+/// Stop every online peer CPU and wait for explicit halt acknowledgement in
+/// `interrupts::HALTED_CPU_MASK`:
+/// 1. Broadcast fixed-vector `IpiType::Panic` and poll for peer acknowledgements.
+/// 2. If any peer remains running (e.g. stuck in an `IF = 0` section), escalate
+///    with an unmaskable NMI (`KEXEC_HALT_ON_NMI = true`) to each remaining peer.
+/// 3. Return `Ok(())` only once every online peer has confirmed entering its
+///    permanent halt loop; otherwise return `Err(any_peer_halted)` so the caller
+///    refuses relocation and never overwrites a live CPU's code or stack.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+fn stop_other_cpus_and_wait() -> Result<(), bool> {
+    use core::sync::atomic::Ordering;
+
+    let self_cpu = cpu_local::current_cpu_id();
+    let max = cpu_local::max_cpus().min(64);
+    let mut online_mask = 0u64;
+    for cpu in 0..max {
+        if cpu_local::is_cpu_online(cpu) {
+            online_mask |= 1u64 << cpu;
+        }
+    }
+    let peer_mask = peer_online_mask(self_cpu, online_mask);
+    if peer_mask == 0 {
+        return Ok(());
+    }
+
+    // If LAPIC is unavailable while peers are online, fail closed rather than
+    // relocating over unquiesced CPUs.
+    if !crate::apic::lapic_initialized() {
+        return Err(false);
+    }
+
+    const PHASE_WAIT_ITERS: u32 = 2_000_000;
+
+    // Phase 1: Fixed-vector Panic IPI to every online peer.
+    crate::ipi::broadcast_ipi(crate::ipi::IpiType::Panic);
+    for _ in 0..PHASE_WAIT_ITERS {
+        let halted = crate::interrupts::HALTED_CPU_MASK.load(Ordering::Acquire);
+        if all_peers_halted(peer_mask, halted) {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+
+    // Phase 2: Escalate via unmaskable NMI for any peer still inside `cli`.
+    crate::interrupts::KEXEC_HALT_ON_NMI.store(true, Ordering::Release);
+    let halted_before_nmi = crate::interrupts::HALTED_CPU_MASK.load(Ordering::Acquire);
+    let remaining = peer_mask & !halted_before_nmi;
+    for cpu in 0..max {
+        if (remaining & (1u64 << cpu)) != 0 {
+            if let Some(dest_lapic) = cpu_local::lapic_id_for_cpu(cpu) {
+                unsafe {
+                    crate::apic::send_ipi_raw(dest_lapic, 0, crate::apic::icr_delivery::NMI);
+                }
+            }
+        }
+    }
+    for _ in 0..PHASE_WAIT_ITERS {
+        let halted = crate::interrupts::HALTED_CPU_MASK.load(Ordering::Acquire);
+        if all_peers_halted(peer_mask, halted) {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+
+    crate::interrupts::KEXEC_HALT_ON_NMI.store(false, Ordering::Release);
+    let final_halted = crate::interrupts::HALTED_CPU_MASK.load(Ordering::Acquire);
+    Err((final_halted & peer_mask) != 0)
+}
+
+/// Stop peer CPUs with explicit halt acknowledgement, disarm local timers and
+/// interrupt controllers, flush serial output, switch to the kexec identity
+/// PML4, and jump to the relocation trampoline on the control page.
+///
+/// Only returns (with an error) if peer-CPU quiesce times out before relocation;
+/// never overwrites memory while any peer CPU remains unacknowledged.
 pub unsafe fn execute_machine_kexec(
     pml4_phys: u64,
     control_page_phys: u64,
     indirection_head_phys: u64,
     entry_phys: u64,
-) -> ! {
+    on_crash: bool,
+) -> kernel_core::syscall::SyscallError {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
         // 1. Disable interrupts on the executing CPU before quiescing peers.
         x86_64::instructions::interrupts::disable();
 
-        // 2. Stop all other online CPUs via the registered Panic/Halt IPI so
-        //    no AP touches physical RAM while the trampoline overwrites memory.
-        if crate::apic::lapic_initialized() {
-            if cpu_local::num_online_cpus() > 1 {
-                crate::ipi::broadcast_ipi(crate::ipi::IpiType::Panic);
-                for _ in 0..200_000u32 {
-                    core::hint::spin_loop();
+        // 2. Stop all online peer CPUs and wait for explicit halt acks (with
+        //    NMI escalation for IF=0 peers). A timeout strictly prevents
+        //    relocation so no live CPU's code or stack is overwritten.
+        if let Err(any_peer_halted) = stop_other_cpus_and_wait() {
+            klog_always!(
+                "kexec: ABORT — online peer CPUs failed to acknowledge halt; refusing relocation"
+            );
+            drivers::vga_buffer::flush_serial_for_shutdown();
+            if on_crash || !any_peer_halted {
+                if !on_crash {
+                    x86_64::instructions::interrupts::enable();
                 }
+                return kernel_core::syscall::SyscallError::EBUSY;
             }
-            crate::apic::stop_lapic_timer();
+            // Some peers already entered permanent halt during normal kexec;
+            // fail-stop safely rather than returning to a half-halted SMP kernel
+            // or relocating over still-running peers.
+            loop {
+                x86_64::instructions::hlt();
+            }
         }
 
-        // 3. Mask legacy 8259 PIC IMRs so no spurious legacy IRQ remains armed.
+        // 3. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
+        if crate::apic::lapic_initialized() {
+            crate::apic::stop_lapic_timer();
+        }
         core::arch::asm!(
             "mov al, 0xFF",
             "out 0x21, al",
@@ -225,8 +328,9 @@ pub unsafe fn execute_machine_kexec(
             control_page_phys,
             indirection_head_phys,
             entry_phys,
+            on_crash,
         );
-        unreachable!("execute_machine_kexec is bare-metal x86_64 only")
+        kernel_core::syscall::SyscallError::ENOSYS
     }
 }
 
@@ -278,5 +382,13 @@ mod tests {
             "kexec_switch_and_jump stub ({} bytes) should remain tiny",
             sw_len
         );
+
+        // Verify peer-CPU halt acknowledgement mask helpers.
+        let peers = peer_online_mask(0, 0b1111);
+        assert_eq!(peers, 0b1110);
+        assert!(!all_peers_halted(peers, 0b0110));
+        assert!(all_peers_halted(peers, 0b1110));
+        assert!(all_peers_halted(peers, 0b1111));
+        assert!(all_peers_halted(peer_online_mask(0, 0b0001), 0));
     }
 }

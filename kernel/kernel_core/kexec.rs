@@ -9,7 +9,10 @@
 //!   physical destination `mem`/`memsz`, `bufsz <= memsz`, overlap & overflow
 //!   rejection, `KEXEC_ARCH_DEFAULT` / `KEXEC_ARCH_X86_64`, bounded total size)
 //! - ELF64 `PT_LOAD` segment extraction for `kexec_file_load(2)` with fallback
-//!   for header-only test fixtures and virtual-to-physical `e_entry` translation
+//!   for header-only test fixtures and full virtual-to-physical `e_entry`
+//!   resolution across both lower-half and high-half segments
+//! - Physical RAM map verification (`mm::is_usable_ram_range`) rejecting PCI
+//!   MMIO holes, firmware tables, and addresses beyond installed RAM
 //! - Overlap-safe physical page staging (`alloc_non_overlapping_frame`) ensuring
 //!   control page, indirection pages, staged source pages, and identity page
 //!   tables never collide with any destination `[seg.mem, seg.mem + seg.memsz)`
@@ -18,12 +21,14 @@
 //! - Fresh 4-level x86-64 identity-mapped page table covering the control page,
 //!   indirection list, source pages, destination pages, entry point, and the
 //!   live kernel's `kexec_switch_and_jump` transition page(s)
-//! - Clean RAII rollback on any pre-point-of-no-return allocation/validation
-//!   error so a failed `LINUX_REBOOT_CMD_KEXEC` leaves the live kernel intact
+//! - Pre-prepared crashkernel plans (`CRASH_PLAN`) so `crash_kexec()` from the
+//!   panic handler executes with zero allocator calls
+//! - Generation-guarded RAII rollback and strict prepare-before-VFS-shutdown
+//!   ordering so any pre-point-of-no-return error leaves the live kernel intact
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::syscall::SyscallError;
@@ -91,7 +96,7 @@ pub struct KexecSegment {
 const _: () = assert!(core::mem::size_of::<KexecSegment>() == 32);
 
 /// Staged kexec segment retained in kernel memory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedSegment {
     pub mem: usize,
     pub memsz: usize,
@@ -119,18 +124,23 @@ pub struct MachineKexecHooks {
     /// Returns `[start_va, end_va)` of the short `kexec_switch_and_jump` stub
     /// in kernel `.text` that loads `CR3` and jumps to the identity control page.
     pub switch_stub_va_range: fn() -> (u64, u64),
-    /// Quiesces peer CPUs, masks interrupts, flushes serial output, switches to
-    /// `pml4_phys`, and jumps to `control_page_phys` (never returns).
+    /// Quiesces peer CPUs with explicit halt acknowledgement, masks interrupts,
+    /// flushes serial output, switches to `pml4_phys`, and jumps to
+    /// `control_page_phys`. Returns an error only if peer-CPU halt times out
+    /// before relocation; on success never returns.
     pub execute: unsafe fn(
         pml4_phys: u64,
         control_page_phys: u64,
         indirection_head_phys: u64,
         entry_phys: u64,
-    ) -> !,
+        on_crash: bool,
+    ) -> SyscallError,
 }
 
 static NORMAL_LOADED: AtomicBool = AtomicBool::new(false);
 static CRASH_LOADED: AtomicBool = AtomicBool::new(false);
+static NORMAL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CRASH_GENERATION: AtomicU64 = AtomicU64::new(0);
 static NORMAL_IMAGE: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
 static CRASH_IMAGE: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
 static MACHINE_KEXEC_HOOKS: Mutex<Option<MachineKexecHooks>> = Mutex::new(None);
@@ -213,14 +223,46 @@ pub fn validate_segments(segments: &[KexecSegment]) -> Result<usize, SyscallErro
     Ok(total_bufsz)
 }
 
+/// Generation-guarded rollback helper: restores `image` into `slot` only when
+/// no concurrent `install_image` or `unload_image` mutated the slot since
+/// `expected_gen` was captured. Returns `true` if the image was restored.
+pub fn try_restore_slot_if_unchanged(
+    slot: &Mutex<Option<StagedKexecImage>>,
+    loaded_flag: &AtomicBool,
+    gen_counter: &AtomicU64,
+    expected_gen: u64,
+    image: StagedKexecImage,
+) -> bool {
+    let mut guard = slot.lock();
+    if gen_counter.load(Ordering::Acquire) == expected_gen && guard.is_none() {
+        *guard = Some(image);
+        loaded_flag.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn bump_slot_generation(counter: &AtomicU64) {
+    let next = counter.load(Ordering::Relaxed).wrapping_add(1);
+    counter.store(next, Ordering::Release);
+}
+
 /// Unload the normal (`on_crash == false`) or crashkernel (`on_crash == true`) image slot.
 pub fn unload_image(on_crash: bool) {
     let old = if on_crash {
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        machine::clear_crash_plan();
+        let mut slot = CRASH_IMAGE.lock();
+        bump_slot_generation(&CRASH_GENERATION);
         CRASH_LOADED.store(false, Ordering::Release);
-        CRASH_IMAGE.lock().take()
+        slot.take()
     } else {
+        let mut slot = NORMAL_IMAGE.lock();
+        bump_slot_generation(&NORMAL_GENERATION);
         NORMAL_LOADED.store(false, Ordering::Release);
-        NORMAL_IMAGE.lock().take()
+        slot.take()
     };
     drop(old);
 }
@@ -230,16 +272,37 @@ pub fn install_image(image: StagedKexecImage) {
     let on_crash = image.on_crash;
     let old = if on_crash {
         let mut slot = CRASH_IMAGE.lock();
+        bump_slot_generation(&CRASH_GENERATION);
         let prev = slot.replace(image);
         CRASH_LOADED.store(true, Ordering::Release);
         prev
     } else {
         let mut slot = NORMAL_IMAGE.lock();
+        bump_slot_generation(&NORMAL_GENERATION);
         let prev = slot.replace(image);
         NORMAL_LOADED.store(true, Ordering::Release);
         prev
     };
     drop(old);
+}
+
+/// Validate and install a kexec image for syscall paths (`kexec_load` /
+/// `kexec_file_load`).
+///
+/// For crashkernel images (`image.on_crash == true`), eagerly prepares the
+/// physical relocation plan at load time on bare-metal x86-64 so `crash_kexec()`
+/// in the panic path executes with zero allocator calls.
+pub fn install_image_checked(image: StagedKexecImage) -> Result<(), SyscallError> {
+    if image.on_crash {
+        validate_image_for_execution(&image)?;
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        {
+            machine::install_crash_image_with_plan(image)?;
+            return Ok(());
+        }
+    }
+    install_image(image);
+    Ok(())
 }
 
 /// Minimal ELF64 x86-64 kernel image header validation for `kexec_file_load(2)`.
@@ -276,8 +339,10 @@ fn align_up_4k(val: usize) -> Result<usize, SyscallError> {
 ///   `PT_LOAD` (`p_type == 1`, `p_memsz > 0`) segment at its page-aligned
 ///   `p_paddr` (falling back to `p_vaddr` if `p_paddr == 0`), preserving
 ///   sub-page leading offsets and trailing BSS (`p_memsz > p_filesz`), and
-///   translates high-half virtual `e_entry` to its physical address via the
-///   containing `PT_LOAD` segment.
+///   translates `e_entry` (regardless of lower-half or high-half address) to
+///   its physical address via the containing `PT_LOAD` segment. An `e_entry`
+///   that does not resolve within any `PT_LOAD` segment is rejected with
+///   `ENOEXEC`.
 /// - When `e_phnum == 0` (minimal header-only fixtures), falls back to staging
 ///   the raw image bytes at `e_entry & !0xfff` for backward compatibility.
 pub fn parse_elf64_load_segments(
@@ -324,7 +389,7 @@ pub fn parse_elf64_load_segments(
     let mut staged: Vec<StagedSegment> = Vec::new();
     let mut total_bufsz: usize = 0;
     let mut total_memsz: usize = 0;
-    let mut resolved_entry = raw_entry;
+    let mut resolved_entry: Option<usize> = None;
 
     for idx in 0..e_phnum {
         let off = e_phoff + idx * e_phentsize;
@@ -355,21 +420,23 @@ pub fn parse_elf64_load_segments(
             return Err(SyscallError::ENOEXEC);
         }
 
-        // Translate virtual high-half e_entry to physical address if it lies
-        // inside this PT_LOAD segment and p_paddr is a valid lower-half address.
-        if (raw_entry as u64) >= KEXEC_MAX_IDENTITY_PHYS {
+        // Always resolve `e_entry` through its containing PT_LOAD segment
+        // regardless of whether `e_entry` is in the lower half or high half.
+        let raw_phys = if p_paddr != 0 { p_paddr } else { p_vaddr };
+        if resolved_entry.is_none() {
             if let Some(vaddr_end) = p_vaddr.checked_add(p_memsz) {
-                if raw_entry >= p_vaddr && raw_entry < vaddr_end && p_paddr != 0 {
-                    if let Some(phys_entry) = p_paddr.checked_add(raw_entry - p_vaddr) {
-                        if (phys_entry as u64) < KEXEC_MAX_IDENTITY_PHYS {
-                            resolved_entry = phys_entry;
-                        }
+                if raw_entry >= p_vaddr && raw_entry < vaddr_end {
+                    let phys_entry = raw_phys
+                        .checked_add(raw_entry - p_vaddr)
+                        .ok_or(SyscallError::ENOEXEC)?;
+                    if phys_entry == 0 || (phys_entry as u64) >= KEXEC_MAX_IDENTITY_PHYS {
+                        return Err(SyscallError::ENOEXEC);
                     }
+                    resolved_entry = Some(phys_entry);
                 }
             }
         }
 
-        let raw_phys = if p_paddr != 0 { p_paddr } else { p_vaddr };
         let seg_mem = raw_phys & !(KEXEC_PAGE_SIZE - 1);
         let leading_pad = raw_phys - seg_mem;
         let padded_filesz = leading_pad
@@ -427,7 +494,9 @@ pub fn parse_elf64_load_segments(
         return Err(SyscallError::ENOEXEC);
     }
 
-    Ok((resolved_entry, staged))
+    // Reject ELF images whose entry point does not map to any loaded PT_LOAD.
+    let entry = resolved_entry.ok_or(SyscallError::ENOEXEC)?;
+    Ok((entry, staged))
 }
 
 /// Snapshot metadata about the currently staged image for diagnostics/kdump.
@@ -640,10 +709,15 @@ mod machine {
     const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
     const MAX_COLLISION_RETRIES: usize = 16_384;
 
+    /// Pre-prepared crashkernel relocation plan built at load time so
+    /// `crash_kexec()` in the panic path executes with zero allocator calls.
+    static CRASH_PLAN: Mutex<Option<PreparedKexecPlan>> = Mutex::new(None);
+
     /// RAII container owning every physical frame allocated for `machine_kexec`.
-    /// If preparation fails before the point of no return, `Drop` returns every
-    /// frame cleanly to `mm::buddy_allocator`.
-    struct PreparedKexecPlan {
+    /// If preparation fails before the point of no return (or peer-CPU stop
+    /// aborts without halting any peer), `Drop` returns every frame cleanly to
+    /// `mm::buddy_allocator`.
+    pub(super) struct PreparedKexecPlan {
         control_page: PhysFrame<Size4KiB>,
         ind_pages: Vec<PhysFrame<Size4KiB>>,
         src_pages: Vec<PhysFrame<Size4KiB>>,
@@ -681,6 +755,36 @@ mod machine {
                 mm::buddy_allocator::free_physical_pages_batch(&self.pt_frames);
             }
         }
+    }
+
+    /// Release any pre-prepared crashkernel plan frames.
+    pub(super) fn clear_crash_plan() {
+        let old = CRASH_PLAN.lock().take();
+        drop(old);
+    }
+
+    /// Eagerly prepare the physical relocation plan for a crashkernel image and
+    /// install both image and plan atomically so `crash_kexec()` needs zero
+    /// allocations during a kernel panic.
+    pub(super) fn install_crash_image_with_plan(
+        image: StagedKexecImage,
+    ) -> Result<(), SyscallError> {
+        let hooks = MACHINE_KEXEC_HOOKS.lock().ok_or(SyscallError::ENOSYS)?;
+        let plan = prepare_kexec_plan(&image, hooks)?;
+
+        let old_plan;
+        let old_image;
+        {
+            let mut img_guard = CRASH_IMAGE.lock();
+            let mut plan_guard = CRASH_PLAN.lock();
+            bump_slot_generation(&CRASH_GENERATION);
+            old_image = img_guard.replace(image);
+            old_plan = plan_guard.replace(plan);
+            CRASH_LOADED.store(true, Ordering::Release);
+        }
+        drop(old_plan);
+        drop(old_image);
+        Ok(())
     }
 
     /// Allocate a single 4 KiB physical frame guaranteed not to overlap any
@@ -831,6 +935,24 @@ mod machine {
         hooks: MachineKexecHooks,
     ) -> Result<PreparedKexecPlan, SyscallError> {
         let dest_ranges = validate_image_for_execution(image)?;
+
+        // Validate every destination segment range AND the target entry page
+        // against the machine's UEFI physical RAM map so PCI MMIO holes,
+        // firmware tables, and addresses beyond installed RAM are rejected
+        // cleanly before any irreversible transition.
+        for &(start, end) in &dest_ranges {
+            if !mm::is_usable_ram_range(start, end) {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        let entry_page = (image.entry as u64) & !0xfff;
+        let entry_page_end = entry_page
+            .checked_add(KEXEC_PAGE_SIZE as u64)
+            .ok_or(SyscallError::EINVAL)?;
+        if !mm::is_usable_ram_range(entry_page, entry_page_end) {
+            return Err(SyscallError::EINVAL);
+        }
+
         let code = (hooks.relocate_code)();
         if code.is_empty() || code.len() > KEXEC_CONTROL_CODE_MAX {
             return Err(SyscallError::EINVAL);
@@ -980,7 +1102,6 @@ mod machine {
             }
 
             // 5e. Entry-point page identity mapping (in case entry lies outside segments).
-            let entry_page = plan.entry_phys & !0xfff;
             map_4k_in_kexec_pml4(
                 entry_page,
                 entry_page,
@@ -1013,78 +1134,153 @@ mod machine {
     /// Execute the staged normal (`on_crash == false`) or crashkernel (`on_crash == true`)
     /// image via the x86-64 identity-mapped relocation trampoline.
     ///
-    /// Returns `Err(...)` cleanly without crashing the live kernel if no image
-    /// is loaded, hooks are unregistered, validation fails, or memory allocation
-    /// fails before the point of no return. Once the point of no return is
-    /// reached, never returns.
-    pub fn execute_staged_image(on_crash: bool) -> Result<(), SyscallError> {
+    /// Runs all fallible preparation BEFORE `pre_handoff` (e.g. VFS/FUSE
+    /// shutdown sync), and restores the image only if no concurrent unload or
+    /// replacement occurred (generation-guarded rollback).
+    pub(super) fn execute_staged_image(
+        on_crash: bool,
+        pre_handoff: Option<fn()>,
+    ) -> Result<(), SyscallError> {
         let hooks = MACHINE_KEXEC_HOOKS.lock().ok_or(SyscallError::ENOSYS)?;
 
-        let image = if on_crash {
+        let (image, taken_gen) = if on_crash {
             let mut guard = CRASH_IMAGE.try_lock().ok_or(SyscallError::EBUSY)?;
+            let gen = CRASH_GENERATION.load(Ordering::Acquire);
             let img = guard.take().ok_or(SyscallError::EINVAL)?;
             CRASH_LOADED.store(false, Ordering::Release);
-            img
+            (img, gen)
         } else {
             let mut guard = NORMAL_IMAGE.lock();
+            let gen = NORMAL_GENERATION.load(Ordering::Acquire);
             let img = guard.take().ok_or(SyscallError::EINVAL)?;
             NORMAL_LOADED.store(false, Ordering::Release);
-            img
+            (img, gen)
         };
 
-        let plan = match prepare_kexec_plan(&image, hooks) {
-            Ok(p) => p,
-            Err(err) => {
-                // Restore staged image on pre-point-of-no-return failure so the
-                // live kernel and /proc/sys/kernel/kexec_loaded stay consistent.
-                if on_crash {
-                    if let Some(mut guard) = CRASH_IMAGE.try_lock() {
-                        if guard.is_none() {
-                            *guard = Some(image);
-                            CRASH_LOADED.store(true, Ordering::Release);
-                        }
-                    }
-                } else {
-                    let mut guard = NORMAL_IMAGE.lock();
-                    if guard.is_none() {
-                        *guard = Some(image);
-                        NORMAL_LOADED.store(true, Ordering::Release);
-                    }
-                }
-                return Err(err);
-            }
+        // For crash slot, reuse the pre-prepared plan if present; otherwise
+        // build it now.
+        let prebuilt_crash = if on_crash {
+            CRASH_PLAN.try_lock().and_then(|mut g| g.take())
+        } else {
+            None
         };
+
+        let plan = match prebuilt_crash {
+            Some(p) => p,
+            None => match prepare_kexec_plan(&image, hooks) {
+                Ok(p) => p,
+                Err(err) => {
+                    if on_crash {
+                        try_restore_slot_if_unchanged(
+                            &CRASH_IMAGE,
+                            &CRASH_LOADED,
+                            &CRASH_GENERATION,
+                            taken_gen,
+                            image,
+                        );
+                    } else {
+                        try_restore_slot_if_unchanged(
+                            &NORMAL_IMAGE,
+                            &NORMAL_LOADED,
+                            &NORMAL_GENERATION,
+                            taken_gen,
+                            image,
+                        );
+                    }
+                    return Err(err);
+                }
+            },
+        };
+
+        // All fallible preparation succeeded; now run pre-handoff hooks
+        // (e.g. VFS/FUSE sync) while CPUs & interrupts are still live.
+        if let Some(cb) = pre_handoff {
+            cb();
+        }
 
         let pml4_phys = plan.pml4_phys();
         let control_page_phys = plan.control_page_phys();
         let indirection_head_phys = plan.indirection_head_phys();
         let entry_phys = plan.entry_phys;
 
-        // Point of no return: transfer ownership of staged physical frames to
-        // the relocation trampoline and never return.
-        core::mem::forget(plan);
-        unsafe {
+        // If execute succeeds it transfers control to the new kernel and never
+        // returns. If peer-CPU halt times out without halting any peer, it
+        // returns an error and `plan` drops cleanly, releasing all frames.
+        let err = unsafe {
             (hooks.execute)(
                 pml4_phys,
                 control_page_phys,
                 indirection_head_phys,
                 entry_phys,
+                on_crash,
+            )
+        };
+        drop(plan);
+        if on_crash {
+            try_restore_slot_if_unchanged(
+                &CRASH_IMAGE,
+                &CRASH_LOADED,
+                &CRASH_GENERATION,
+                taken_gen,
+                image,
+            );
+        } else {
+            try_restore_slot_if_unchanged(
+                &NORMAL_IMAGE,
+                &NORMAL_LOADED,
+                &NORMAL_GENERATION,
+                taken_gen,
+                image,
             );
         }
+        Err(err)
+    }
+
+    /// Allocation-free, lock-safe crashkernel handoff for `#[panic_handler]`.
+    /// Only runs if a crash plan was pre-prepared at `kexec_load` time.
+    pub(super) fn execute_preprepared_crash_kexec() {
+        let Some(hooks) = MACHINE_KEXEC_HOOKS.try_lock().and_then(|g| *g) else {
+            return;
+        };
+        let Some(mut plan_guard) = CRASH_PLAN.try_lock() else {
+            return;
+        };
+        let Some(plan) = plan_guard.take() else {
+            return;
+        };
+        drop(plan_guard);
+        CRASH_LOADED.store(false, Ordering::Release);
+
+        let pml4_phys = plan.pml4_phys();
+        let control_page_phys = plan.control_page_phys();
+        let indirection_head_phys = plan.indirection_head_phys();
+        let entry_phys = plan.entry_phys;
+
+        // Avoid touching buddy_allocator in panic context even if peer stop
+        // times out and returns.
+        core::mem::forget(plan);
+        let _ = unsafe {
+            (hooks.execute)(
+                pml4_phys,
+                control_page_phys,
+                indirection_head_phys,
+                entry_phys,
+                true,
+            )
+        };
     }
 }
 
 /// Execute the staged normal (`on_crash == false`) or crashkernel (`on_crash == true`)
-/// kexec image.
-///
-/// On bare-metal x86-64, builds the overlap-safe physical indirection chain and
-/// 4-level identity page table, stops peer CPUs, switches `CR3`, relocates all
-/// segments to their physical destinations, and jumps to the new kernel entry
-/// point. In hosted test harnesses, validates the staged image for execution.
-pub fn machine_kexec(on_crash: bool) -> Result<(), SyscallError> {
+/// kexec image, invoking `pre_handoff` ONLY after all fallible validation and
+/// physical relocation-plan preparation succeed.
+pub fn machine_kexec_with_pre_handoff(
+    on_crash: bool,
+    pre_handoff: Option<fn()>,
+) -> Result<(), SyscallError> {
     #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
     {
-        machine::execute_staged_image(on_crash)
+        machine::execute_staged_image(on_crash, pre_handoff)
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     {
@@ -1095,15 +1291,33 @@ pub fn machine_kexec(on_crash: bool) -> Result<(), SyscallError> {
         };
         let image = guard.as_ref().ok_or(SyscallError::EINVAL)?;
         validate_image_for_execution(image)?;
+        drop(guard);
+        if let Some(cb) = pre_handoff {
+            cb();
+        }
         Ok(())
     }
 }
 
-/// Best-effort panic/kdump entry point: if a crashkernel image is loaded in the
-/// `KEXEC_ON_CRASH` slot, attempt to transfer control to it. Returns quietly if
-/// no crashkernel is loaded or preparation fails.
+/// Convenience wrapper for `machine_kexec_with_pre_handoff(on_crash, None)`.
+pub fn machine_kexec(on_crash: bool) -> Result<(), SyscallError> {
+    machine_kexec_with_pre_handoff(on_crash, None)
+}
+
+/// Panic/kdump entry point: if a crashkernel image is loaded in the
+/// `KEXEC_ON_CRASH` slot, attempt allocation-free handoff using its
+/// pre-prepared relocation plan. Returns quietly if no crashkernel is loaded or
+/// if peer quiesce times out.
 pub fn crash_kexec() {
-    if has_loaded_image(true) {
+    if !has_loaded_image(true) {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        machine::execute_preprepared_crash_kexec();
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
         let _ = machine_kexec(true);
     }
 }
@@ -1256,9 +1470,6 @@ mod tests {
 
     #[test]
     fn kexec_simulate_multipage_indirection_and_bss_zero_fill() {
-        // Build a synthetic image spanning > 512 indirection entries (forces
-        // multi-page IND_INDIRECTION chaining), with both data pages and BSS
-        // zero-fill pages, overwriting dirty pre-existing RAM at destinations.
         const NUM_PAGES: usize = 520;
         let dest_base: u64 = 0x100_0000;
         let src_base: u64 = 0x400_0000;
@@ -1270,14 +1481,11 @@ mod tests {
         entries.push(dest_base | IND_DESTINATION);
 
         for i in 0..NUM_PAGES {
-            // Pre-fill every destination page with stale 0xAA poison bytes.
             ram.insert(dest_base + (i as u64) * 4096, [0xAAu8; KEXEC_PAGE_SIZE]);
 
             if i % 4 == 3 {
-                // BSS tail / zero page -> IND_ZERO
                 entries.push(IND_ZERO);
             } else {
-                // Non-zero source page at non-overlapping physical address.
                 let src_phys = src_base + (i as u64) * 4096;
                 let mut page = [0u8; KEXEC_PAGE_SIZE];
                 let tag = (i as u32).to_le_bytes();
@@ -1322,10 +1530,7 @@ mod tests {
 
     #[test]
     fn kexec_parse_elf64_pt_load_segments_and_entry_translation() {
-        // Construct a valid ELF64 image with two PT_LOAD segments:
-        //   Seg 0 (.text): vaddr=0xffffffff80100000, paddr=0x100000, filesz=16, memsz=4096
-        //   Seg 1 (.data+.bss): vaddr=0xffffffff80200100, paddr=0x200100, filesz=8, memsz=8192
-        //   e_entry = 0xffffffff80100008 -> translates to physical 0x100008.
+        // 1. High-half ELF64 with two PT_LOAD segments.
         let mut elf = alloc::vec![0u8; 512];
         elf[0..4].copy_from_slice(b"\x7fELF");
         elf[4] = 2; // ELFCLASS64
@@ -1338,24 +1543,22 @@ mod tests {
         elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
 
-        // Phdr 0 at offset 64
         let ph0 = 64;
         elf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        elf[ph0 + 8..ph0 + 16].copy_from_slice(&256u64.to_le_bytes()); // p_offset
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&256u64.to_le_bytes());
         elf[ph0 + 16..ph0 + 24].copy_from_slice(&0xffff_ffff_8010_0000u64.to_le_bytes());
         elf[ph0 + 24..ph0 + 32].copy_from_slice(&0x10_0000u64.to_le_bytes());
-        elf[ph0 + 32..ph0 + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
-        elf[ph0 + 40..ph0 + 48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&16u64.to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&4096u64.to_le_bytes());
         elf[256..272].copy_from_slice(&[0xCCu8; 16]);
 
-        // Phdr 1 at offset 120 (sub-page p_paddr = 0x200100)
         let ph1 = 120;
         elf[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        elf[ph1 + 8..ph1 + 16].copy_from_slice(&320u64.to_le_bytes()); // p_offset
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&320u64.to_le_bytes());
         elf[ph1 + 16..ph1 + 24].copy_from_slice(&0xffff_ffff_8020_0100u64.to_le_bytes());
         elf[ph1 + 24..ph1 + 32].copy_from_slice(&0x20_0100u64.to_le_bytes());
-        elf[ph1 + 32..ph1 + 40].copy_from_slice(&8u64.to_le_bytes()); // p_filesz
-        elf[ph1 + 40..ph1 + 48].copy_from_slice(&8192u64.to_le_bytes()); // p_memsz
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&8u64.to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&8192u64.to_le_bytes());
         elf[320..328].copy_from_slice(&[0x5Au8; 8]);
 
         let (entry, segs) = parse_elf64_load_segments(&elf).unwrap();
@@ -1365,10 +1568,112 @@ mod tests {
         assert_eq!(segs[0].memsz, 4096);
         assert_eq!(segs[0].data, alloc::vec![0xCCu8; 16]);
         assert_eq!(segs[1].mem, 0x20_0000);
-        // 0x100 leading pad + 8192 memsz = 8448 -> aligned up to 12288 (3 pages)
         assert_eq!(segs[1].memsz, 12288);
         assert_eq!(segs[1].data.len(), 0x100 + 8);
         assert!(segs[1].data[..0x100].iter().all(|&b| b == 0));
         assert_eq!(&segs[1].data[0x100..], &[0x5Au8; 8]);
+
+        // 2. Lower-half ELF64 linked at vaddr 0x400000, loaded at paddr 0x100000:
+        //    e_entry = 0x400080 must translate to physical 0x100080.
+        let mut low_elf = alloc::vec![0u8; 320];
+        low_elf[0..4].copy_from_slice(b"\x7fELF");
+        low_elf[4] = 2;
+        low_elf[5] = 1;
+        low_elf[6] = 1;
+        low_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        low_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        low_elf[24..32].copy_from_slice(&0x40_0080u64.to_le_bytes());
+        low_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        low_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        low_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        low_elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        low_elf[72..80].copy_from_slice(&192u64.to_le_bytes()); // p_offset
+        low_elf[80..88].copy_from_slice(&0x40_0000u64.to_le_bytes()); // p_vaddr
+        low_elf[88..96].copy_from_slice(&0x10_0000u64.to_le_bytes()); // p_paddr
+        low_elf[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
+        low_elf[104..112].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+
+        let (low_entry, low_segs) = parse_elf64_load_segments(&low_elf).unwrap();
+        assert_eq!(low_entry, 0x10_0080);
+        assert_eq!(low_segs.len(), 1);
+        assert_eq!(low_segs[0].mem, 0x10_0000);
+
+        // 3. Unresolved e_entry outside every PT_LOAD segment must fail with ENOEXEC.
+        low_elf[24..32].copy_from_slice(&0x90_0000u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&low_elf),
+            Err(SyscallError::ENOEXEC)
+        );
+    }
+
+    #[test]
+    fn kexec_rollback_preserves_concurrent_unload_and_pre_handoff_ordering() {
+        static PRE_HANDOFF_CALLED: AtomicBool = AtomicBool::new(false);
+        fn mark_pre_handoff() {
+            PRE_HANDOFF_CALLED.store(true, Ordering::SeqCst);
+        }
+
+        // Generation-guarded rollback: concurrent unload bumps generation and
+        // prevents stale rollback from resurrecting an unloaded image.
+        let slot: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
+        let loaded = AtomicBool::new(false);
+        let gen = AtomicU64::new(7);
+        let img = StagedKexecImage {
+            entry: 0x20_0000,
+            on_crash: false,
+            preserve_context: false,
+            segments: alloc::vec![StagedSegment {
+                mem: 0x20_0000,
+                memsz: 4096,
+                data: alloc::vec![1u8; 16],
+            }],
+            cmdline: String::new(),
+            initrd_bytes: 0,
+        };
+
+        // Unchanged generation restores the image.
+        assert!(try_restore_slot_if_unchanged(
+            &slot,
+            &loaded,
+            &gen,
+            7,
+            img.clone()
+        ));
+        assert!(loaded.load(Ordering::Acquire));
+        assert!(slot.lock().is_some());
+
+        // Simulate taking image at gen 7, followed by a concurrent unload bumping gen to 8.
+        let taken = slot.lock().take().unwrap();
+        loaded.store(false, Ordering::Release);
+        bump_slot_generation(&gen);
+        assert!(!try_restore_slot_if_unchanged(
+            &slot, &loaded, &gen, 7, taken
+        ));
+        assert!(!loaded.load(Ordering::Acquire));
+        assert!(slot.lock().is_none());
+
+        // Pre-handoff callback must NOT run if execution validation fails.
+        PRE_HANDOFF_CALLED.store(false, Ordering::SeqCst);
+        install_image(StagedKexecImage {
+            entry: 0, // invalid entry
+            ..img.clone()
+        });
+        assert_eq!(
+            machine_kexec_with_pre_handoff(false, Some(mark_pre_handoff)),
+            Err(SyscallError::EINVAL)
+        );
+        assert!(
+            !PRE_HANDOFF_CALLED.load(Ordering::SeqCst),
+            "pre_handoff must not run when kexec preparation fails"
+        );
+
+        // Pre-handoff callback runs once validation succeeds.
+        install_image(img);
+        assert_eq!(
+            machine_kexec_with_pre_handoff(false, Some(mark_pre_handoff)),
+            Ok(())
+        );
+        assert!(PRE_HANDOFF_CALLED.load(Ordering::SeqCst));
+        unload_image(false);
     }
 }
