@@ -1416,6 +1416,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         reboot: arch::reboot,
         power_off: arch::shutdown,
     });
+    kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {

@@ -1,0 +1,282 @@
+//! x86-64 `machine_kexec` Identity-Mapped Relocation Trampoline
+//!
+//! Provides the architecture half of `kernel_core::kexec::machine_kexec`:
+//! 1. `kexec_switch_and_jump`: minimal `.text` transition stub mapped at its
+//!    live KASLR virtual address inside the kexec PML4; disables interrupts,
+//!    loads the kexec identity PML4 into `CR3`, and jumps straight to the
+//!    identity-mapped control page.
+//! 2. `kexec_relocate_kernel_start .. kexec_relocate_kernel_end`: strictly
+//!    position-independent x86-64 machine code copied into the allocated
+//!    identity-mapped 4 KiB control page. Switches `RSP` to the top of the
+//!    control page, clears `CR4.{PGE, PCIDE, SMEP, SMAP, CET}`, reloads `CR3`
+//!    to flush global TLB entries, walks the Linux-compatible indirection list
+//!    (`IND_DESTINATION`, `IND_INDIRECTION`, `IND_SOURCE`, `IND_ZERO`,
+//!    `IND_DONE`), zeroes general-purpose registers, and jumps to the target
+//!    kernel's physical entry point.
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .text.kexec_switch, \"ax\", @progbits",
+    ".balign 16",
+    ".globl kexec_switch_and_jump",
+    "kexec_switch_and_jump:",
+    // System V AMD64 ABI arguments:
+    //   rdi = new_cr3 (identity-mapped PML4 physical address, PCID 0)
+    //   rsi = control_page_phys (identity VA of copied relocate_kernel)
+    //   rdx = indirection_head_phys (identity VA of first indirection page)
+    //   rcx = entry_phys (identity VA of target kernel entry point)
+    //   r8  = control_stack_top (control_page_phys + 4096)
+    "cli",
+    "mov cr3, rdi",
+    "jmp rsi",
+    ".globl kexec_switch_and_jump_end",
+    "kexec_switch_and_jump_end:",
+    ".previous",
+);
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .text.kexec_relocate, \"ax\", @progbits",
+    ".balign 16",
+    ".globl kexec_relocate_kernel_start",
+    "kexec_relocate_kernel_start:",
+    // Entered via `jmp rsi` from `kexec_switch_and_jump` at identity VA
+    // `control_page_phys`. All jumps below are short PC-relative so this blob
+    // is 100% position-independent when copied to any 4 KiB control page.
+    //   rdi = new_cr3
+    //   rdx = indirection_head_phys
+    //   rcx = entry_phys
+    //   r8  = control_stack_top
+    "cli",
+    "mov rsp, r8",
+    // Clear CR4.PGE (bit 7), CR4.PCIDE (bit 17), CR4.SMEP (bit 20),
+    // CR4.SMAP (bit 21), and CR4.CET (bit 23). CR3 already holds PCID 0
+    // (bits 11:0 == 0), so clearing CR4.PCIDE is architecturally safe.
+    // Mask: ~((1<<7)|(1<<17)|(1<<20)|(1<<21)|(1<<23)) = ~0xB20080 = -0xB20081.
+    "mov rax, cr4",
+    "and rax, -0xB20081",
+    "mov cr4, rax",
+    // Reload CR3 with CR4.PGE=0 to guarantee all global TLB entries are flushed.
+    "mov cr3, rdi",
+    // Relocation state:
+    //   r9  = indirection list pointer (physical == identity VA)
+    //   r10 = current destination physical write cursor
+    //   r11 = preserved target entry point
+    "mov r9, rdx",
+    "xor r10d, r10d",
+    "mov r11, rcx",
+    "cld",
+    "1:",
+    "mov rax, qword ptr [r9]",
+    "add r9, 8",
+    // IND_DESTINATION (0x1): set destination physical cursor.
+    "test al, 0x01",
+    "jz 2f",
+    "and rax, -4096",
+    "mov r10, rax",
+    "jmp 1b",
+    "2:",
+    // IND_INDIRECTION (0x2): chain to next 4 KiB indirection page.
+    "test al, 0x02",
+    "jz 3f",
+    "and rax, -4096",
+    "mov r9, rax",
+    "jmp 1b",
+    "3:",
+    // IND_DONE (0x4): relocation complete.
+    "test al, 0x04",
+    "jnz 5f",
+    // IND_SOURCE (0x8): copy 4 KiB (512 qwords) from staged source frame to r10.
+    "test al, 0x08",
+    "jz 4f",
+    "and rax, -4096",
+    "mov rsi, rax",
+    "mov rdi, r10",
+    "mov ecx, 512",
+    "rep movsq",
+    "mov r10, rdi",
+    "jmp 1b",
+    "4:",
+    // IND_ZERO (0x10): zero-fill 4 KiB BSS page at r10.
+    "test al, 0x10",
+    "jz 1b",
+    "mov rdi, r10",
+    "xor eax, eax",
+    "mov ecx, 512",
+    "rep stosq",
+    "mov r10, rdi",
+    "jmp 1b",
+    "5:",
+    // Clean x86-64 handoff: zero all GPRs except r11 (target entry) and jump.
+    "xor eax, eax",
+    "xor ebx, ebx",
+    "xor ecx, ecx",
+    "xor edx, edx",
+    "xor esi, esi",
+    "xor edi, edi",
+    "xor ebp, ebp",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "xor r10d, r10d",
+    "xor r12d, r12d",
+    "xor r13d, r13d",
+    "xor r14d, r14d",
+    "xor r15d, r15d",
+    "jmp r11",
+    ".globl kexec_relocate_kernel_end",
+    "kexec_relocate_kernel_end:",
+    ".previous",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    static kexec_switch_and_jump: u8;
+    static kexec_switch_and_jump_end: u8;
+    static kexec_relocate_kernel_start: u8;
+    static kexec_relocate_kernel_end: u8;
+}
+
+/// Return the position-independent `relocate_kernel` machine-code bytes to be
+/// copied into the identity-mapped kexec control page.
+pub fn relocate_kernel_code() -> &'static [u8] {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let start = &raw const kexec_relocate_kernel_start;
+        let end = &raw const kexec_relocate_kernel_end;
+        let len = (end as usize).saturating_sub(start as usize);
+        core::slice::from_raw_parts(start, len)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        &[]
+    }
+}
+
+/// Return the live kernel virtual address range `[start, end)` of the short
+/// `kexec_switch_and_jump` transition stub.
+pub fn switch_stub_va_range() -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let start = (&raw const kexec_switch_and_jump) as usize as u64;
+        let end = (&raw const kexec_switch_and_jump_end) as usize as u64;
+        (start, end)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (0, 0)
+    }
+}
+
+/// Stop peer CPUs, disarm local timers/interrupt controllers, flush serial
+/// output, switch to the kexec identity PML4, and jump to the relocation
+/// trampoline on the control page. Never returns.
+pub unsafe fn execute_machine_kexec(
+    pml4_phys: u64,
+    control_page_phys: u64,
+    indirection_head_phys: u64,
+    entry_phys: u64,
+) -> ! {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        // 1. Disable interrupts on the executing CPU before quiescing peers.
+        x86_64::instructions::interrupts::disable();
+
+        // 2. Stop all other online CPUs via the registered Panic/Halt IPI so
+        //    no AP touches physical RAM while the trampoline overwrites memory.
+        if crate::apic::lapic_initialized() {
+            if cpu_local::num_online_cpus() > 1 {
+                crate::ipi::broadcast_ipi(crate::ipi::IpiType::Panic);
+                for _ in 0..200_000u32 {
+                    core::hint::spin_loop();
+                }
+            }
+            crate::apic::stop_lapic_timer();
+        }
+
+        // 3. Mask legacy 8259 PIC IMRs so no spurious legacy IRQ remains armed.
+        core::arch::asm!(
+            "mov al, 0xFF",
+            "out 0x21, al",
+            "out 0xA1, al",
+            out("al") _,
+            options(nomem, nostack, preserves_flags)
+        );
+
+        // 4. Drain buffered serial output before transferring control.
+        drivers::vga_buffer::flush_serial_for_shutdown();
+
+        // 5. Invoke the transition stub (mapped in both the active kernel CR3
+        //    and `pml4_phys`) to switch CR3 and jump to `control_page_phys`.
+        let switch_fn: extern "C" fn(u64, u64, u64, u64, u64) -> ! =
+            core::mem::transmute(&raw const kexec_switch_and_jump);
+        let control_stack_top = control_page_phys + kernel_core::kexec::KEXEC_PAGE_SIZE as u64;
+        switch_fn(
+            pml4_phys,
+            control_page_phys,
+            indirection_head_phys,
+            entry_phys,
+            control_stack_top,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _ = (
+            pml4_phys,
+            control_page_phys,
+            indirection_head_phys,
+            entry_phys,
+        );
+        unreachable!("execute_machine_kexec is bare-metal x86_64 only")
+    }
+}
+
+/// Build the `kernel_core::kexec::MachineKexecHooks` descriptor for registration
+/// during kernel initialization.
+pub fn machine_kexec_hooks() -> kernel_core::kexec::MachineKexecHooks {
+    kernel_core::kexec::MachineKexecHooks {
+        relocate_code: relocate_kernel_code,
+        switch_stub_va_range,
+        execute: execute_machine_kexec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kexec_trampoline_code_fits_control_page_and_switch_stub_is_compact() {
+        let code = relocate_kernel_code();
+        assert!(
+            !code.is_empty(),
+            "relocate_kernel trampoline must emit machine code"
+        );
+        assert!(
+            code.len() <= kernel_core::kexec::KEXEC_CONTROL_CODE_MAX,
+            "relocate_kernel trampoline ({} bytes) must fit within control-page code budget",
+            code.len()
+        );
+        // Verify trailing indirect jump `jmp r11` (`41 ff e3`) is present.
+        assert!(
+            code.windows(3).any(|w| w == [0x41, 0xff, 0xe3]),
+            "relocate_kernel must end with `jmp r11` (41 ff e3)"
+        );
+        // Verify `rep movsq` (`f3 48 a5`) and `rep stosq` (`f3 48 ab`) are present.
+        assert!(
+            code.windows(3).any(|w| w == [0xf3, 0x48, 0xa5]),
+            "relocate_kernel must include `rep movsq` (f3 48 a5)"
+        );
+        assert!(
+            code.windows(3).any(|w| w == [0xf3, 0x48, 0xab]),
+            "relocate_kernel must include `rep stosq` (f3 48 ab)"
+        );
+
+        let (sw_start, sw_end) = switch_stub_va_range();
+        let sw_len = sw_end.saturating_sub(sw_start);
+        assert!(
+            sw_len > 0 && sw_len <= 32,
+            "kexec_switch_and_jump stub ({} bytes) should remain tiny",
+            sw_len
+        );
+    }
+}
