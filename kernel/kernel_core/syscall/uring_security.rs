@@ -729,16 +729,7 @@ impl IoUringOwnerCtx {
 
     fn close_fd(&self, fd: i32) -> Result<(), SyscallError> {
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
-        let removed = {
-            let mut proc = proc_arc.lock();
-            proc.remove_fd(fd)
-        };
-        if let Some(desc) = removed {
-            drop(desc);
-            Ok(())
-        } else {
-            Err(SyscallError::EBADF)
-        }
+        sys_close(fd, Some(&proc_arc)).map(|_| ())
     }
 
     fn classify_fd(
@@ -887,6 +878,11 @@ static IO_URING_TIMEOUT_JOBS: spin::Mutex<mm::AdmittedMap<u64, u64>> =
 static SQPOLL_ARGS: spin::Mutex<mm::AdmittedMap<u64, Arc<SqpollControl>>> =
     spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::CoreProcess));
 
+/// Serializes ring-to-ring `IORING_OP_POLL_ADD` cycle detection and edge
+/// publication so concurrent submissions on two rings cannot form a mutual
+/// reference cycle.
+static IO_URING_RING_POLL_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 fn io_uring_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
     crate::wait_key::register_io_uring_wait_key_hook(io_uring_on_wait_key_notify);
     let slot = IO_URING_WQ.call_once(|| {
@@ -1024,18 +1020,24 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                let mut queued = false;
                 if let Some(wq) = wq {
-                    if wq
+                    queued = wq
                         .queue_work(io_uring_poll_recheck_work, rid as usize)
-                        .is_err()
-                    {
-                        state.poll_recheck_queued.store(false, Ordering::Release);
-                        crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(
-                            rid,
-                        ));
+                        .is_ok();
+                }
+                if !queued {
+                    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                        queued = sys_wq
+                            .queue_work(io_uring_poll_recheck_work, rid as usize)
+                            .is_ok();
                     }
-                } else {
+                }
+                if !queued {
                     state.poll_recheck_queued.store(false, Ordering::Release);
+                    if !matches!(key, crate::wait_key::WaitKey::IoUring(_)) {
+                        let _ = check_async_polls(&state);
+                    }
                     crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(rid));
                 }
             }
@@ -1511,6 +1513,11 @@ fn finalize_removed_async_req_inner(
         if had_slot {
             state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
             pump_pending_iowq_jobs(state);
+        } else {
+            let mut q = state.pending_iowq.lock();
+            if let Some(pos) = q.as_slice().iter().position(|&id| id == entry.req_id) {
+                let _ = q.remove(pos);
+            }
         }
     }
     let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&entry.req_id);
@@ -1961,19 +1968,18 @@ fn arm_async_timeout(
     } else {
         sqe.off.min(u64::from(u32::MAX)) as u32
     };
-    let start_cq_seq = state.cq_posted_seq.load(Ordering::Acquire);
-
     // Reserve inflight count before publishing into `async_reqs`.
     state
         .inflight_sqes
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::EAGAIN)?;
 
-    // Publish into `state.async_reqs` (and verify/attach `linked_target_id` under
-    // the SAME lock) BEFORE scheduling the delayed work item so a racing worker
-    // can never miss the entry or leave an orphan timer for a completed parent.
+    // Publish into `state.async_reqs`, snapshot `start_cq_seq`, and verify/attach
+    // `linked_target_id` under the SAME `async_reqs` lock so count-based timeout
+    // baselines are strictly serialized with `complete_count_reached_timeouts`.
     let push_res: Result<bool, SyscallError> = {
         let mut reqs = state.async_reqs.lock();
+        let start_cq_seq = state.cq_posted_seq.load(Ordering::Acquire);
         let target_pos = if let Some(tid) = linked_target_id {
             reqs.as_slice().iter().position(|r| r.req_id == tid)
         } else {
@@ -2140,10 +2146,13 @@ fn uring_poll_reaches(start: &IoUringState, target_ring_id: u64) -> bool {
                     if next_id == target_ring_id {
                         return true;
                     }
-                    if n_len < neighbors.len() {
-                        neighbors[n_len] = next_id;
-                        n_len += 1;
+                    if n_len >= neighbors.len() {
+                        // Fail closed when the neighbor buffer saturates so an
+                        // omitted branch cannot hide a ring-to-ring cycle.
+                        return true;
                     }
+                    neighbors[n_len] = next_id;
+                    n_len += 1;
                 }
             }
         }
@@ -2214,16 +2223,11 @@ fn arm_async_poll_add(
         (k, f)
     };
 
-    // Guard against self-polling and ring-to-ring poll cycles.
-    if let Some(target_ring) = file.as_any().downcast_ref::<IoUringFile>() {
-        if uring_poll_reaches(&target_ring.state, state.id) {
-            drop(file);
-            return Err(SyscallError::EINVAL);
-        }
-    }
+    let is_ring_target = file.as_any().is::<IoUringFile>();
 
-    // Fast path for non-multishot, non-IOSQE_ASYNC already-ready descriptors.
-    if !multishot && !force_async {
+    // Fast path for non-multishot, non-IOSQE_ASYNC already-ready descriptors
+    // (still reject ring-to-ring cycles before probing or arming).
+    if !is_ring_target && !multishot && !force_async {
         let revents = super::poll::poll_probe(&kind) & watch;
         if revents != 0 {
             drop(file);
@@ -2235,6 +2239,31 @@ fn arm_async_poll_add(
     let wait_key = kind.wait_key();
     let kind_arc = Arc::try_new(kind).map_err(|_| SyscallError::ENOMEM)?;
 
+    // For ring-to-ring polls, hold `IO_URING_RING_POLL_LOCK` across BOTH cycle
+    // detection and publication into `state.async_reqs` so concurrent mutually
+    // polling submissions cannot race and create an `Arc<IoUringState>` cycle.
+    let _ring_poll_guard = if is_ring_target {
+        let g = IO_URING_RING_POLL_LOCK.lock();
+        if let Some(target_ring) = file.as_any().downcast_ref::<IoUringFile>() {
+            if uring_poll_reaches(&target_ring.state, state.id) {
+                drop(g);
+                drop(file);
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        if !multishot && !force_async {
+            let revents = super::poll::poll_probe(&kind_arc) & watch;
+            if revents != 0 {
+                drop(g);
+                drop(file);
+                return Ok(PollAddOutcome::Immediate((revents as u16) as i32, 0));
+            }
+        }
+        Some(g)
+    } else {
+        None
+    };
+
     state
         .inflight_sqes
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
@@ -2245,6 +2274,7 @@ fn arm_async_poll_add(
     crate::wait_key::inc_active_io_uring_polls();
     if let Some(wk) = wait_key {
         if !register_uring_poll_sub(wk, state.id) {
+            drop(_ring_poll_guard);
             crate::wait_key::dec_active_io_uring_polls();
             if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
@@ -2288,6 +2318,7 @@ fn arm_async_poll_add(
             }
         }
     };
+    drop(_ring_poll_guard);
     if let Err((err, file)) = push_res {
         crate::wait_key::dec_active_io_uring_polls();
         if let Some(wk) = wait_key {
