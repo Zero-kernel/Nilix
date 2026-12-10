@@ -436,11 +436,15 @@ pub fn collapse_huge_2m_page(
                     Ok(frame) => frame,
                     Err(_) => {
                         record_khugepaged_alloc_failed();
+                        crate::kcompactd::wakeup_kcompactd(
+                            mm::buddy_allocator::HUGE_PAGE_2M_ORDER as u32,
+                        );
                         return CollapseOutcome::AllocFailed;
                     }
                 }
             } else {
                 record_khugepaged_alloc_failed();
+                crate::kcompactd::wakeup_kcompactd(mm::buddy_allocator::HUGE_PAGE_2M_ORDER as u32);
                 return CollapseOutcome::AllocFailed;
             }
         }

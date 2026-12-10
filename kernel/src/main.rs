@@ -1190,6 +1190,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ✓ Background dirty writeback kthread started (bdi-flush)");
     }
 
+    if let Err(err) = kernel_core::kcompactd::init_kcompactd() {
+        klog!(Warn, "      ! kcompactd0 initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background memory compaction kthread started (kcompactd0)");
+    }
+
     // Initialize cpuset subsystem after CPU enumeration
     sched::cpuset::init();
     klog_always!("      ✓ Cpuset CPU isolation initialized");
