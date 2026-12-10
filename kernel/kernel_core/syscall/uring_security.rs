@@ -731,6 +731,7 @@ enum AsyncReqKind {
         fixed: bool,
         watch_mask: i16,
         multishot: bool,
+        last_shot_seq: u64,
         kind: Arc<super::poll::FdKind>,
         /// Pins the open file description for the duration of the armed poll.
         file: Option<FileDescriptor>,
@@ -743,11 +744,17 @@ enum AsyncReqKind {
         /// When `Some(req_id)`, this entry is an `IORING_OP_LINK_TIMEOUT`
         /// guarding the async request identified by `req_id`.
         linked_target_id: Option<u64>,
+        /// Generation bumped each time a delayed timer callback starts running,
+        /// synchronizing `work_id` publication with callback startup.
+        timer_gen: u32,
     },
     IoWq {
         fd: i32,
         fixed: bool,
         opcode: u8,
+        /// Set to `true` once a worker commits to executing this request so
+        /// late cancellations return `-EALREADY` instead of discarding results.
+        running: bool,
     },
 }
 
@@ -903,6 +910,10 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
             let Some(state) = state else {
                 continue;
             };
+            // Advance poll notification epoch so multishot polls re-arm on real
+            // source transitions rather than spinning on idle SQPOLL scans.
+            // 64-bit monotonic notification counter; wrap unreachable. lint-fetch-add: allow
+            state.poll_notify_seq.fetch_add(1, Ordering::AcqRel);
             if state
                 .poll_recheck_queued
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -914,11 +925,13 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                         .is_err()
                     {
                         state.poll_recheck_queued.store(false, Ordering::Release);
-                        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(rid));
+                        crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(
+                            rid,
+                        ));
                     }
                 } else {
                     state.poll_recheck_queued.store(false, Ordering::Release);
-                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(rid));
+                    crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(rid));
                 }
             }
         }
@@ -957,65 +970,125 @@ fn io_uring_timeout_work(req_id_arg: usize) {
     let Some(state) = state else {
         return;
     };
-    // Clear the currently executing work_id BEFORE expiring so `finalize_removed_async_req`
-    // never calls `cancel_work_sync` on our own running work item (avoiding self-deadlock).
+    // Claim this timer firing by clearing `work_id` and bumping `timer_gen`
+    // BEFORE expiring, preventing any concurrent `work_id` publication race or
+    // self-deadlock on `cancel_work_sync`.
     {
         let mut reqs = state.async_reqs.lock();
         if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
             entry.work_id = None;
+            if let AsyncReqKind::Timeout {
+                ref mut timer_gen, ..
+            } = entry.kind
+            {
+                *timer_gen = timer_gen.wrapping_add(1);
+            }
         }
     }
     if state.closing.load(Ordering::Acquire) {
         return;
     }
     let now = crate::time::monotonic_ns();
-    check_async_timeouts_at(&state, now);
+    check_async_timeouts_at_inner(&state, now, Some(req_id));
 
     // If the timer fired slightly early due to tick granularity and `req_id` is
     // still armed, re-arm its delayed callback for the remaining interval.
-    let remaining_ns = {
+    let rearm_info = {
         let reqs = state.async_reqs.lock();
         reqs.as_slice()
             .iter()
             .find(|r| r.req_id == req_id)
             .and_then(|r| match r.kind {
-                AsyncReqKind::Timeout { deadline_ns, .. } if deadline_ns > now => {
-                    Some(deadline_ns - now)
-                }
+                AsyncReqKind::Timeout {
+                    deadline_ns,
+                    timer_gen,
+                    ..
+                } => Some((deadline_ns, timer_gen)),
                 _ => None,
             })
     };
-    if let Some(rem) = remaining_ns {
-        if !state.closing.load(Ordering::Acquire) {
-            if let Some(wq) = io_uring_wq() {
-                let delay_ms = rem.saturating_add(999_999) / 1_000_000;
-                if IO_URING_TIMEOUT_JOBS
-                    .lock()
-                    .try_insert(req_id, state.id)
-                    .is_ok()
+    if let Some((deadline_ns, expected_gen)) = rearm_info {
+        if state.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let now2 = crate::time::monotonic_ns();
+        if now2 >= deadline_ns {
+            check_async_timeouts_at_inner(&state, now2, Some(req_id));
+            return;
+        }
+        let rem = deadline_ns - now2;
+        let delay_ms = rem.saturating_add(999_999) / 1_000_000;
+        let mut rearmed = false;
+        if let Some(wq) = io_uring_wq() {
+            let inserted = IO_URING_TIMEOUT_JOBS
+                .lock()
+                .try_insert(req_id, state.id)
+                .is_ok();
+            if inserted {
+                match wq.queue_delayed_work(io_uring_timeout_work, req_id as usize, delay_ms.max(1))
                 {
-                    match wq.queue_delayed_work(
-                        io_uring_timeout_work,
-                        req_id as usize,
-                        delay_ms.max(1),
-                    ) {
-                        Ok(wid) => {
+                    Ok(wid) => {
+                        let stored = {
                             let mut reqs = state.async_reqs.lock();
                             if let Some(entry) =
                                 reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                             {
-                                entry.work_id = Some(wid);
+                                if matches!(
+                                    entry.kind,
+                                    AsyncReqKind::Timeout { timer_gen, .. }
+                                        if timer_gen == expected_gen
+                                ) {
+                                    entry.work_id = Some(wid);
+                                    true
+                                } else {
+                                    // The newly queued timer already started firing.
+                                    true
+                                }
                             } else {
-                                drop(reqs);
-                                let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
-                                let _ = wq.cancel_work_sync(wid);
+                                false
                             }
-                        }
-                        Err(_) => {
+                        };
+                        if !stored {
                             let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
+                            let _ = wq.cancel_work_sync(wid);
                         }
+                        rearmed = true;
+                    }
+                    Err(_) => {
+                        let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
                     }
                 }
+            }
+        }
+        if !rearmed {
+            // Do not strand a timeout on an idle ring if re-arming fails.
+            let removed = {
+                let mut reqs = state.async_reqs.lock();
+                if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
+                    let t = reqs.remove(pos);
+                    if let Some(AsyncReqEntry {
+                        kind:
+                            AsyncReqKind::Timeout {
+                                linked_target_id: Some(tid),
+                                ..
+                            },
+                        ..
+                    }) = t.as_ref()
+                    {
+                        if let Some(target) =
+                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == *tid)
+                        {
+                            target.linked_timeout_id = None;
+                        }
+                    }
+                    t
+                } else {
+                    None
+                }
+            };
+            if let Some(mut entry) = removed {
+                entry.work_id = None;
+                finalize_removed_async_req(&state, entry, SyscallError::EAGAIN as i32, 0);
             }
         }
     }
@@ -1042,6 +1115,7 @@ pub struct IoUringState {
     owner: Option<IoUringOwnerCtx>,
     closing: AtomicBool,
     poll_recheck_queued: AtomicBool,
+    poll_notify_seq: AtomicU64,
     iowq_inflight: AtomicU32,
     pending_iowq: spin::Mutex<mm::AdmittedVec<u64>>,
     async_reqs: spin::Mutex<mm::AdmittedVec<AsyncReqEntry>>,
@@ -1076,7 +1150,8 @@ impl Drop for IoUringState {
             .and_then(|o| o.as_ref())
             .or_else(crate::workqueue::system_unbound_wq);
         for req in drained.into_iter() {
-            if let Some(job) = IO_URING_WQ_JOBS.lock().remove(&req.req_id) {
+            let removed_job = IO_URING_WQ_JOBS.lock().remove(&req.req_id);
+            if let Some(job) = removed_job {
                 if job.slot_acquired {
                     self.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -1154,16 +1229,15 @@ impl IoUringState {
 }
 
 /// Publish one CQE into `state`'s completion ring, wake `poll`/`epoll`/`GETEVENTS`
-/// waiters, signal registered `eventfd` (honoring `eventfd_async` when `from_async`
-/// is true/false), and complete any armed count-based `IORING_OP_TIMEOUT` whose
-/// `target_events` threshold has now been reached.
-fn publish_cqe(
+/// waiters, and signal registered `eventfd` (honoring `eventfd_async`), returning
+/// `Some(new_cq_tail)` when posted. Does NOT trigger count-based timeout scans.
+fn publish_cqe_raw(
     state: &IoUringState,
     user_data: u64,
     res: i32,
     cqe_flags: u32,
     from_async: bool,
-) -> bool {
+) -> Option<u32> {
     let cq_mask = state.cq_entries - 1;
     let (posted_now, new_cq_tail) = {
         let _guard = state.submit_lock.lock();
@@ -1209,51 +1283,53 @@ fn publish_cqe(
                 let _ = ev.try_write_nonblock(&1u64.to_ne_bytes());
             }
         }
-        // Complete any armed standalone `IORING_OP_TIMEOUT` waiting for `target_events` CQEs.
-        complete_count_reached_timeouts(state, new_cq_tail);
+        Some(new_cq_tail)
+    } else {
+        None
     }
-    posted_now
 }
 
-fn complete_count_reached_timeouts(state: &IoUringState, cur_cq_tail: u32) {
+/// Publish one CQE into `state`'s completion ring and iteratively complete any
+/// armed count-based `IORING_OP_TIMEOUT` whose `target_events` threshold has
+/// now been reached.
+fn publish_cqe(
+    state: &IoUringState,
+    user_data: u64,
+    res: i32,
+    cqe_flags: u32,
+    from_async: bool,
+) -> bool {
+    if let Some(new_cq_tail) = publish_cqe_raw(state, user_data, res, cqe_flags, from_async) {
+        complete_count_reached_timeouts(state, new_cq_tail);
+        true
+    } else {
+        false
+    }
+}
+
+/// Iteratively drain all armed standalone count-based `IORING_OP_TIMEOUT`
+/// entries whose `target_events` count has been satisfied, avoiding recursive
+/// stack nesting when many count timeouts complete in cascade.
+fn complete_count_reached_timeouts(state: &IoUringState, mut cur_cq_tail: u32) {
     loop {
-        let mut ready: [Option<AsyncReqEntry>; 8] = [const { None }; 8];
-        let mut ready_len = 0usize;
-        {
+        let next_ready = {
             let mut reqs = state.async_reqs.lock();
-            let mut idx = 0usize;
-            while idx < reqs.len() && ready_len < ready.len() {
-                let reached = match reqs.as_slice()[idx].kind {
-                    AsyncReqKind::Timeout {
-                        start_cq_tail,
-                        target_events,
-                        linked_target_id: None,
-                        ..
-                    } if target_events > 0 => {
-                        cur_cq_tail.wrapping_sub(start_cq_tail) >= target_events
-                    }
-                    _ => false,
-                };
-                if reached {
-                    if let Some(entry) = reqs.remove(idx) {
-                        ready[ready_len] = Some(entry);
-                        ready_len += 1;
-                    }
-                } else {
-                    idx += 1;
-                }
-            }
-        }
-        if ready_len == 0 {
+            let pos = reqs.as_slice().iter().position(|r| match r.kind {
+                AsyncReqKind::Timeout {
+                    start_cq_tail,
+                    target_events,
+                    linked_target_id: None,
+                    ..
+                } if target_events > 0 => cur_cq_tail.wrapping_sub(start_cq_tail) >= target_events,
+                _ => false,
+            });
+            pos.and_then(|idx| reqs.remove(idx))
+        };
+        let Some(entry) = next_ready else {
             break;
-        }
-        for slot in ready.iter_mut().take(ready_len) {
-            if let Some(entry) = slot.take() {
-                finalize_removed_async_req(state, entry, 0, 0);
-            }
-        }
-        if ready_len < ready.len() {
-            break;
+        };
+        if let Some(updated_tail) = finalize_removed_async_req_inner(state, entry, 0, 0, false) {
+            cur_cq_tail = updated_tail;
         }
     }
 }
@@ -1290,17 +1366,27 @@ fn finish_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_re
     let _ = submit_sqe_batch(state, chain.sqes.as_slice(), true, chain.owner.as_ref());
 }
 
-/// Finalize a removed async request entry outside `state.async_reqs`:
-/// cleans up poll subscriptions / workqueue handles / queued `IoWqJob`s /
-/// dropped `FileDescriptor`s, publishes the CQE, cancels any linked timeout,
-/// resumes or cancels any deferred linked successors, and decrements `inflight_sqes`.
+/// Finalize a removed async request entry outside `state.async_reqs`.
 fn finalize_removed_async_req(
     state: &IoUringState,
     entry: AsyncReqEntry,
     res: i32,
     cqe_flags: u32,
 ) {
-    if let Some(job) = IO_URING_WQ_JOBS.lock().remove(&entry.req_id) {
+    let _ = finalize_removed_async_req_inner(state, entry, res, cqe_flags, true);
+}
+
+fn finalize_removed_async_req_inner(
+    state: &IoUringState,
+    entry: AsyncReqEntry,
+    res: i32,
+    cqe_flags: u32,
+    trigger_count_timeouts: bool,
+) -> Option<u32> {
+    // Release `IO_URING_WQ_JOBS` lock BEFORE dropping/pumping pending jobs
+    // (Rust 2021 `if let` would keep the temporary MutexGuard live through the body).
+    let removed_job = IO_URING_WQ_JOBS.lock().remove(&entry.req_id);
+    if let Some(job) = removed_job {
         if let Some((bgid, buf)) = job.picked_buf {
             state.provided_buffers.lock().restore_front(bgid, buf);
         }
@@ -1334,7 +1420,12 @@ fn finalize_removed_async_req(
         }
         drop(file);
     }
-    publish_cqe(state, entry.user_data, res, cqe_flags, true);
+    let posted_tail = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
+    if trigger_count_timeouts {
+        if let Some(tail) = posted_tail {
+            complete_count_reached_timeouts(state, tail);
+        }
+    }
     if let Some(lt_id) = entry.linked_timeout_id {
         cancel_linked_timeout(state, lt_id);
     }
@@ -1343,13 +1434,17 @@ fn finalize_removed_async_req(
     }
     if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+        state.wake_sqpoll();
     }
+    posted_tail
 }
 
 /// Probe all armed `IORING_OP_POLL_ADD` requests on `state` strictly outside
 /// `state.async_reqs` lock in bounded batches, completing ready oneshot polls
-/// and emitting `IORING_CQE_F_MORE` CQEs for ready multishot polls.
+/// and emitting `IORING_CQE_F_MORE` CQEs for ready multishot polls only on
+/// fresh readiness notifications.
 fn check_async_polls(state: &IoUringState) -> usize {
+    let cur_notify_seq = state.poll_notify_seq.load(Ordering::Acquire);
     let mut completed = 0usize;
     let mut cursor_req_id: u64 = 0;
     loop {
@@ -1365,10 +1460,14 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 if let AsyncReqKind::Poll {
                     watch_mask,
                     multishot,
+                    last_shot_seq,
                     ref kind,
                     ..
                 } = req.kind
                 {
+                    if multishot && last_shot_seq == cur_notify_seq {
+                        continue;
+                    }
                     snap[snap_len] = (req.req_id, watch_mask, multishot, Some(Arc::clone(kind)));
                     snap_len += 1;
                     if snap_len == snap.len() {
@@ -1412,22 +1511,37 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         completed += 1;
                     }
                 } else {
+                    // Atomically claim this notification epoch so SQPOLL scans
+                    // do not spin re-emitting CQEs for the same readiness edge.
                     let ud = {
-                        let reqs = state.async_reqs.lock();
-                        reqs.as_slice()
-                            .iter()
+                        let mut reqs = state.async_reqs.lock();
+                        reqs.as_mut_slice()
+                            .iter_mut()
                             .find(|r| r.req_id == req_id)
-                            .map(|r| r.user_data)
+                            .and_then(|r| {
+                                if let AsyncReqKind::Poll {
+                                    ref mut last_shot_seq,
+                                    ..
+                                } = r.kind
+                                {
+                                    if *last_shot_seq == cur_notify_seq {
+                                        return None;
+                                    }
+                                    *last_shot_seq = cur_notify_seq;
+                                }
+                                Some(r.user_data)
+                            })
                     };
                     if let Some(user_data) = ud {
-                        publish_cqe(
+                        if publish_cqe(
                             state,
                             user_data,
                             (revents as u16) as i32,
                             IORING_CQE_F_MORE,
                             true,
-                        );
-                        completed += 1;
+                        ) {
+                            completed += 1;
+                        }
                     }
                 }
             } else {
@@ -1454,16 +1568,26 @@ fn check_async_polls(state: &IoUringState) -> usize {
 /// Expire any armed `IORING_OP_TIMEOUT` or `IORING_OP_LINK_TIMEOUT` whose
 /// monotonic deadline has elapsed. For an expired `LINK_TIMEOUT`, cancels its
 /// linked target async request with `-ECANCELED` and posts `-ETIME` for the
-/// timeout itself.
+/// timeout itself (unless the target is already executing on `io-wq`, in which
+/// case the timeout completes with `-ECANCELED` and the running target finishes).
 fn check_async_timeouts(state: &IoUringState) -> usize {
     let now = crate::time::monotonic_ns();
-    check_async_timeouts_at(state, now)
+    check_async_timeouts_at_inner(state, now, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn check_async_timeouts_at(state: &IoUringState, now_ns: u64) -> usize {
+    check_async_timeouts_at_inner(state, now_ns, None)
+}
+
+fn check_async_timeouts_at_inner(
+    state: &IoUringState,
+    now_ns: u64,
+    executing_req_id: Option<u64>,
+) -> usize {
     let mut total_expired = 0usize;
     loop {
-        let mut expired: [Option<(AsyncReqEntry, Option<AsyncReqEntry>)>; 16] =
+        let mut expired: [Option<(AsyncReqEntry, Option<AsyncReqEntry>, i32)>; 16] =
             [const { None }; 16];
         let mut expired_len = 0usize;
         {
@@ -1475,7 +1599,11 @@ fn check_async_timeouts_at(state: &IoUringState, now_ns: u64) -> usize {
                     _ => false,
                 };
                 if is_expired {
-                    if let Some(t_entry) = reqs.remove(idx) {
+                    if let Some(mut t_entry) = reqs.remove(idx) {
+                        if Some(t_entry.req_id) == executing_req_id {
+                            t_entry.work_id = None;
+                        }
+                        let mut timeout_res = IORING_ERR_ETIME;
                         let target_entry = match t_entry.kind {
                             AsyncReqKind::Timeout {
                                 linked_target_id: Some(tid),
@@ -1485,6 +1613,16 @@ fn check_async_timeouts_at(state: &IoUringState, now_ns: u64) -> usize {
                                 .iter()
                                 .position(|r| r.req_id == tid)
                                 .and_then(|pos| {
+                                    // Do not cancel an `io-wq` request that has already
+                                    // committed to executing I/O; let it finish cleanly.
+                                    if matches!(
+                                        reqs.as_slice()[pos].kind,
+                                        AsyncReqKind::IoWq { running: true, .. }
+                                    ) {
+                                        reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                        timeout_res = IORING_ERR_ECANCELED;
+                                        return None;
+                                    }
                                     if pos < idx {
                                         idx = idx.saturating_sub(1);
                                     }
@@ -1494,7 +1632,7 @@ fn check_async_timeouts_at(state: &IoUringState, now_ns: u64) -> usize {
                                 }),
                             _ => None,
                         };
-                        expired[expired_len] = Some((t_entry, target_entry));
+                        expired[expired_len] = Some((t_entry, target_entry, timeout_res));
                         expired_len += 1;
                     }
                 } else {
@@ -1506,11 +1644,11 @@ fn check_async_timeouts_at(state: &IoUringState, now_ns: u64) -> usize {
             break;
         }
         for slot in expired.iter_mut().take(expired_len) {
-            if let Some((t_entry, target_opt)) = slot.take() {
+            if let Some((t_entry, target_opt, timeout_res)) = slot.take() {
                 if let Some(target) = target_opt {
                     finalize_removed_async_req(state, target, IORING_ERR_ECANCELED, 0);
                 }
-                finalize_removed_async_req(state, t_entry, IORING_ERR_ETIME, 0);
+                finalize_removed_async_req(state, t_entry, timeout_res, 0);
             }
         }
         total_expired += expired_len;
@@ -1578,6 +1716,7 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
 
     let mut canceled: mm::AdmittedVec<AsyncReqEntry> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut saw_running = false;
     {
         let mut reqs = state.async_reqs.lock();
         let mut idx = 0usize;
@@ -1603,6 +1742,14 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
                 entry.user_data == sqe.addr
             };
             if kind_ok && target_ok {
+                if matches!(entry.kind, AsyncReqKind::IoWq { running: true, .. }) {
+                    saw_running = true;
+                    idx += 1;
+                    if !cancel_all {
+                        break;
+                    }
+                    continue;
+                }
                 // Reserve capacity BEFORE removing from `reqs` so allocation failure
                 // never drops a live request without finalizing it.
                 if canceled.try_reserve(1).is_err() {
@@ -1625,7 +1772,11 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
 
     let count = canceled.len();
     if count == 0 {
-        return Err(SyscallError::ENOENT);
+        return if saw_running {
+            Err(SyscallError::EALREADY)
+        } else {
+            Err(SyscallError::ENOENT)
+        };
     }
     for entry in canceled.into_iter() {
         finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
@@ -1723,10 +1874,7 @@ fn arm_async_timeout(
     let push_res: Result<bool, SyscallError> = {
         let mut reqs = state.async_reqs.lock();
         let target_pos = if let Some(tid) = linked_target_id {
-            match reqs.as_slice().iter().position(|r| r.req_id == tid) {
-                Some(pos) => Some(pos),
-                None => None,
-            }
+            reqs.as_slice().iter().position(|r| r.req_id == tid)
         } else {
             None
         };
@@ -1743,6 +1891,7 @@ fn arm_async_timeout(
                     start_cq_tail,
                     target_events,
                     linked_target_id,
+                    timer_gen: 0,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -1764,46 +1913,85 @@ fn arm_async_timeout(
         Ok(false) => {
             if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
             }
             return Ok(TimeoutArmOutcome::LinkedTargetGone);
         }
         Err(err) => {
             if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
             }
             return Err(err);
         }
     }
 
     let delay_ms = deadline_ns.saturating_sub(now_ns).saturating_add(999_999) / 1_000_000;
-    if let Some(wq) = io_uring_wq() {
-        if IO_URING_TIMEOUT_JOBS
+    let schedule_err: Option<SyscallError> = if let Some(wq) = io_uring_wq() {
+        let inserted = IO_URING_TIMEOUT_JOBS
             .lock()
             .try_insert(req_id, state.id)
-            .is_ok()
-        {
+            .is_ok();
+        if !inserted {
+            Some(SyscallError::ENOMEM)
+        } else {
             match wq.queue_delayed_work(io_uring_timeout_work, req_id as usize, delay_ms.max(1)) {
                 Ok(wid) => {
-                    let attached = {
+                    let keep_timer = {
                         let mut reqs = state.async_reqs.lock();
                         if let Some(entry) =
                             reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                         {
-                            entry.work_id = Some(wid);
+                            // Only store `wid` if `io_uring_timeout_work` has NOT already
+                            // started firing (`timer_gen == 0`), avoiding any race where
+                            // we overwrite the cleared handle of an executing callback.
+                            if matches!(entry.kind, AsyncReqKind::Timeout { timer_gen: 0, .. }) {
+                                entry.work_id = Some(wid);
+                            }
                             true
                         } else {
                             false
                         }
                     };
-                    if !attached {
+                    if !keep_timer {
                         let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
                         let _ = wq.cancel_work_sync(wid);
                     }
+                    None
                 }
                 Err(_) => {
                     let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
+                    Some(SyscallError::EAGAIN)
                 }
             }
+        }
+    } else {
+        Some(SyscallError::EAGAIN)
+    };
+
+    if let Some(err) = schedule_err {
+        // Roll back the unpublished timer entry so an idle ring never strands a timeout.
+        let removed = {
+            let mut reqs = state.async_reqs.lock();
+            if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
+                if let Some(tid) = linked_target_id {
+                    if let Some(target) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == tid) {
+                        if target.linked_timeout_id == Some(req_id) {
+                            target.linked_timeout_id = None;
+                        }
+                    }
+                }
+                reqs.remove(pos)
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
+            if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
+            }
+            return Err(err);
         }
     }
 
@@ -1971,6 +2159,7 @@ fn arm_async_poll_add(
                     fixed,
                     watch_mask: watch,
                     multishot,
+                    last_shot_seq: 0,
                     kind: Arc::clone(&kind_arc),
                     file: Some(file),
                     wait_key,
@@ -2096,7 +2285,8 @@ fn pump_pending_iowq_jobs(state: &IoUringState) {
                         .position(|r| r.req_id == req_id)
                         .and_then(|pos| reqs.remove(pos))
                 };
-                if let Some(mut job) = IO_URING_WQ_JOBS.lock().remove(&req_id) {
+                let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+                if let Some(mut job) = removed_job {
                     if let Some((bgid, buf)) = job.picked_buf.take() {
                         state.provided_buffers.lock().restore_front(bgid, buf);
                     }
@@ -2240,6 +2430,7 @@ fn try_dispatch_iowq_sqe(
                     fd: sqe.fd,
                     fixed,
                     opcode: sqe.opcode,
+                    running: false,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -2249,7 +2440,8 @@ fn try_dispatch_iowq_sqe(
         }
     };
     if let Err(err) = push_res {
-        if let Some(j) = IO_URING_WQ_JOBS.lock().remove(&req_id) {
+        let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+        if let Some(j) = removed_job {
             if let Some((bgid, buf)) = j.picked_buf {
                 state.provided_buffers.lock().restore_front(bgid, buf);
             }
@@ -2260,6 +2452,7 @@ fn try_dispatch_iowq_sqe(
         }
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
         }
         return Err(err);
     }
@@ -2282,7 +2475,8 @@ fn try_dispatch_iowq_sqe(
                         .and_then(|pos| reqs.remove(pos))
                 };
                 if let Some(_entry) = removed {
-                    if let Some(j) = IO_URING_WQ_JOBS.lock().remove(&req_id) {
+                    let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+                    if let Some(j) = removed_job {
                         if let Some((bgid, buf)) = j.picked_buf {
                             state.provided_buffers.lock().restore_front(bgid, buf);
                         }
@@ -2295,6 +2489,7 @@ fn try_dispatch_iowq_sqe(
                         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(
                             state.id,
                         ));
+                        state.wake_sqpoll();
                     }
                     return if from_async_ctx {
                         Err(SyscallError::EAGAIN)
@@ -2314,7 +2509,8 @@ fn try_dispatch_iowq_sqe(
                     .and_then(|pos| reqs.remove(pos))
             };
             if removed.is_some() {
-                if let Some(j) = IO_URING_WQ_JOBS.lock().remove(&req_id) {
+                let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+                if let Some(j) = removed_job {
                     if let Some((bgid, buf)) = j.picked_buf {
                         state.provided_buffers.lock().restore_front(bgid, buf);
                     }
@@ -2325,6 +2521,7 @@ fn try_dispatch_iowq_sqe(
                 }
                 if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                     crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                    state.wake_sqpoll();
                 }
                 return Err(SyscallError::ENOMEM);
             }
@@ -2459,15 +2656,25 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
     let Some(state) = state else {
         return;
     };
-    // Verify the request wasn't already canceled before starting I/O.
-    let still_live = !state.closing.load(Ordering::Acquire)
-        && state
-            .async_reqs
-            .lock()
-            .as_slice()
-            .iter()
-            .any(|r| r.req_id == req_id);
-    if !still_live {
+    // Atomically transition the request to `running = true` before starting I/O
+    // so late cancellations return `-EALREADY` instead of discarding committed results.
+    let claimed_running = if state.closing.load(Ordering::Acquire) {
+        false
+    } else {
+        let mut reqs = state.async_reqs.lock();
+        if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
+            if let AsyncReqKind::IoWq {
+                ref mut running, ..
+            } = entry.kind
+            {
+                *running = true;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !claimed_running {
         if let Some((bgid, buf)) = job.picked_buf {
             state.provided_buffers.lock().restore_front(bgid, buf);
         }
@@ -2512,12 +2719,15 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
         }
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
         }
     }
 }
 
 /// Process pending SQEs in `state` from a background `SQPOLL` kthread (or unit
 /// test driver) without requiring a userspace `io_uring_enter` syscall.
+/// Preserves complete linked chains across the per-pass budget and defers
+/// `IOSQE_IO_DRAIN`-marked chains until all earlier in-flight requests finish.
 fn sqpoll_poll_once(state: &IoUringState) -> usize {
     if state.disabled.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
         return 0;
@@ -2529,27 +2739,33 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
     let sq_mask = state.sq_entries - 1;
     let mut processed = 0usize;
     let max_batch = state.sq_entries.min(64) as usize;
+    let max_chain = state.sq_entries as usize;
     let mut batch: mm::AdmittedVec<IoUringSqe> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
 
     while processed < max_batch {
         batch.clear();
         let mut ring_empty = false;
+        let mut drain_blocked = false;
         {
             let _guard = state.submit_lock.lock();
-            while processed + batch.len() < max_batch {
-                let Some(sq_head) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD) else {
-                    ring_empty = true;
-                    break;
-                };
-                let Some(sq_tail) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_TAIL) else {
-                    ring_empty = true;
-                    break;
-                };
-                if sq_head == sq_tail {
+            let Some(start_head) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD) else {
+                break;
+            };
+            let Some(sq_tail) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_TAIL) else {
+                break;
+            };
+            if start_head == sq_tail {
+                break;
+            }
+            let mut peek_head = start_head;
+            let mut has_drain = false;
+            let mut dropped_invalid = false;
+            while batch.len() < max_chain {
+                if peek_head == sq_tail {
                     ring_empty = true;
                     break;
                 }
-                let slot = (sq_head & sq_mask) as usize;
+                let slot = (peek_head & sq_mask) as usize;
                 let mut idx_bytes = [0u8; 4];
                 if state
                     .ring_pages
@@ -2561,16 +2777,19 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
                 }
                 let sqe_idx = u32::from_ne_bytes(idx_bytes);
                 if sqe_idx >= state.sq_entries {
-                    let _ = state
-                        .ring_pages
-                        .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
-                    let dropped = state
-                        .ring_pages
-                        .load_u32_acquire(RING_OFF_SQ_DROPPED)
-                        .unwrap_or(0);
-                    let _ = state
-                        .ring_pages
-                        .store_u32_release(RING_OFF_SQ_DROPPED, dropped.wrapping_add(1));
+                    if batch.is_empty() {
+                        let _ = state
+                            .ring_pages
+                            .store_u32_release(RING_OFF_SQ_HEAD, peek_head.wrapping_add(1));
+                        let dropped = state
+                            .ring_pages
+                            .load_u32_acquire(RING_OFF_SQ_DROPPED)
+                            .unwrap_or(0);
+                        let _ = state
+                            .ring_pages
+                            .store_u32_release(RING_OFF_SQ_DROPPED, dropped.wrapping_add(1));
+                        dropped_invalid = true;
+                    }
                     break;
                 }
                 let mut sqe_raw = [0u8; 64];
@@ -2583,18 +2802,35 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
                     break;
                 }
                 let sqe = decode_sqe_bytes(&sqe_raw);
+                if (sqe.flags & IOSQE_IO_DRAIN) != 0 {
+                    has_drain = true;
+                }
                 let continues_chain = (sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
                 if batch.try_push(sqe).is_err() {
                     ring_empty = true;
                     break;
                 }
-                let _ = state
-                    .ring_pages
-                    .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
+                peek_head = peek_head.wrapping_add(1);
                 if !continues_chain {
                     break;
                 }
             }
+            if !batch.is_empty() {
+                if has_drain && state.inflight_sqes.load(Ordering::Acquire) > 0 {
+                    // Defer drain-marked chain without advancing `RING_OFF_SQ_HEAD`.
+                    batch.clear();
+                    drain_blocked = true;
+                } else {
+                    let _ = state
+                        .ring_pages
+                        .store_u32_release(RING_OFF_SQ_HEAD, peek_head);
+                }
+            } else if dropped_invalid {
+                // Invalid SQ index dropped cleanly; continue checking next entry.
+            }
+        }
+        if drain_blocked {
+            break;
         }
         if batch.is_empty() {
             if ring_empty {
@@ -2648,9 +2884,11 @@ fn sqpoll_thread_fn(ring_id: usize) -> i32 {
             }
         } else {
             // Idle window elapsed: arm `IORING_SQ_NEED_WAKEUP`, recheck SQ to
-            // prevent lost wakeups, then sleep until `IORING_ENTER_SQ_WAKEUP`.
+            // prevent lost wakeups (unless blocked on `IOSQE_IO_DRAIN`), then sleep.
             state.set_sq_need_wakeup(true);
-            if state.has_pending_sqes() || ctrl.closing.load(Ordering::Acquire) {
+            let drain_waiting = state.inflight_sqes.load(Ordering::Acquire) > 0;
+            if (state.has_pending_sqes() && !drain_waiting) || ctrl.closing.load(Ordering::Acquire)
+            {
                 state.set_sq_need_wakeup(false);
                 continue;
             }
@@ -3098,12 +3336,66 @@ fn submit_sqe_batch(
             }
         }
 
-        // Synchronous inline execution (for non-async syscall context or cancel/remove ops).
+        // Synchronous inline execution (for non-async syscall context or ring-local ops).
         let (r, cf) = if from_async_ctx {
             match sqe.opcode {
                 IORING_OP_NOP => (0, 0),
                 IORING_OP_POLL_REMOVE | IORING_OP_TIMEOUT_REMOVE | IORING_OP_ASYNC_CANCEL => {
                     match cancel_async_reqs(state, sqe) {
+                        Ok(v) => (v as i32, 0),
+                        Err(e) => (e as i32, 0),
+                    }
+                }
+                IORING_OP_PROVIDE_BUFFERS => {
+                    let res = if fixed
+                        || sqe.fd <= 0
+                        || sqe.off > u64::from(u16::MAX)
+                        || sqe.op_flags != 0
+                        || (sqe.len as usize) > MAX_RW_SIZE
+                    {
+                        Err(SyscallError::EINVAL)
+                    } else {
+                        let nr = sqe.fd as usize;
+                        nr.checked_mul(sqe.len as usize)
+                            .ok_or(SyscallError::EFAULT)
+                            .and_then(|tb| {
+                                if tb > 0 {
+                                    if sqe.addr == 0 {
+                                        return Err(SyscallError::EFAULT);
+                                    }
+                                    validate_user_ptr_mut(sqe.addr as *mut u8, tb)?;
+                                }
+                                state.provided_buffers.lock().provide(
+                                    sqe.buf_index,
+                                    sqe.addr,
+                                    sqe.len,
+                                    nr,
+                                    sqe.off as u16,
+                                )?;
+                                Ok(0)
+                            })
+                    };
+                    match res {
+                        Ok(v) => (v, 0),
+                        Err(e) => (e as i32, 0),
+                    }
+                }
+                IORING_OP_REMOVE_BUFFERS => {
+                    let res = if fixed
+                        || sqe.fd <= 0
+                        || sqe.addr != 0
+                        || sqe.len != 0
+                        || sqe.off != 0
+                        || sqe.op_flags != 0
+                    {
+                        Err(SyscallError::EINVAL)
+                    } else {
+                        state
+                            .provided_buffers
+                            .lock()
+                            .remove(sqe.buf_index, sqe.fd as usize)
+                    };
+                    match res {
                         Ok(v) => (v as i32, 0),
                         Err(e) => (e as i32, 0),
                     }
@@ -3418,6 +3710,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         owner: Some(owner_ctx),
         closing: AtomicBool::new(false),
         poll_recheck_queued: AtomicBool::new(false),
+        poll_notify_seq: AtomicU64::new(1),
         iowq_inflight: AtomicU32::new(0),
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -4473,6 +4766,7 @@ pub(super) fn sys_io_uring_enter(
         fn drop(&mut self) {
             if self.state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(self.state.id));
+                self.state.wake_sqpoll();
             }
         }
     }
@@ -13049,6 +13343,7 @@ mod uring_wave4_tests {
             owner: None,
             closing: AtomicBool::new(false),
             poll_recheck_queued: AtomicBool::new(false),
+            poll_notify_seq: AtomicU64::new(1),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -13141,6 +13436,7 @@ mod uring_wave4_tests {
                     fixed: false,
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
+                    last_shot_seq: 0,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 999_999,
                     })
@@ -13189,6 +13485,7 @@ mod uring_wave4_tests {
                     start_cq_tail: start_tail,
                     target_events: 2,
                     linked_target_id: None,
+                    timer_gen: 0,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -13220,6 +13517,7 @@ mod uring_wave4_tests {
                     fixed: false,
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
+                    last_shot_seq: 0,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 999_998,
                     })
@@ -13240,6 +13538,7 @@ mod uring_wave4_tests {
                     start_cq_tail: 0,
                     target_events: 0,
                     linked_target_id: Some(linked_poll_id),
+                    timer_gen: 0,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -13273,6 +13572,7 @@ mod uring_wave4_tests {
                         fixed: false,
                         watch_mask: crate::poll::POLLIN,
                         multishot: false,
+                        last_shot_seq: 0,
                         kind: Arc::try_new(super::poll::FdKind::EventFd {
                             eventfd_id: 999_997,
                         })
@@ -13408,5 +13708,42 @@ mod uring_wave4_tests {
         assert_eq!(pop_test_cqe(&state), None);
         assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
         assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+
+        // Verify `SQPOLL` defers `IOSQE_IO_DRAIN` until earlier in-flight async work finishes.
+        push_test_sqe(
+            &state,
+            &IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_ASYNC,
+                user_data: 0xbb01,
+                ..IoUringSqe::default()
+            },
+        );
+        push_test_sqe(
+            &state,
+            &IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_DRAIN,
+                user_data: 0xbb02,
+                ..IoUringSqe::default()
+            },
+        );
+        // First poll dispatches 0xbb01 asynchronously and leaves drain-marked 0xbb02 queued.
+        assert_eq!(sqpoll_poll_once(&state), 1);
+        assert!(state.has_pending_sqes());
+        assert_eq!(pop_test_cqe(&state), None);
+        if let Some(wq) = io_uring_wq() {
+            let _ = wq.run_pending_inline(16);
+        }
+        assert_eq!(pop_test_cqe(&state), Some((0xbb01, 0, 0)));
+        assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
+        // Once in-flight work finishes, `sqpoll_poll_once` consumes and runs 0xbb02.
+        assert_eq!(sqpoll_poll_once(&state), 1);
+        assert!(!state.has_pending_sqes());
+        if let Some(wq) = io_uring_wq() {
+            let _ = wq.run_pending_inline(16);
+        }
+        assert_eq!(pop_test_cqe(&state), Some((0xbb02, 0, 0)));
+        assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
     }
 }

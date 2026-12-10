@@ -686,10 +686,19 @@ pub fn has_active_waiters() -> bool {
 }
 
 pub fn notify_wait_key(key: WaitKey) {
+    notify_wait_key_inner(key, true);
+}
+
+/// Variant of [`notify_wait_key`] that skips invoking `IO_URING_WAIT_KEY_HOOK`
+/// (used by internal `io_uring` fallback wake paths to prevent hook recursion).
+pub fn notify_wait_key_direct(key: WaitKey) {
+    notify_wait_key_inner(key, false);
+}
+
+fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
     let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0;
     let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0;
-    let uring_active =
-        ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0 && !matches!(key, WaitKey::IoUring(_));
+    let uring_active = invoke_uring_hook && ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0;
     if !poll_active && !epoll_active && !uring_active {
         return;
     }
