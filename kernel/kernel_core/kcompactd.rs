@@ -61,7 +61,6 @@ const KCOMPACTD_POLL_WAKE_MIN_MS: u64 = 50;
 static KCOMPACTD_WAITQ: Once<net::WaitQueue> = Once::new();
 static KCOMPACTD_HANDLE: Mutex<Option<KthreadHandle>> = Mutex::new(None);
 static KCOMPACTD_RUNNING: AtomicBool = AtomicBool::new(false);
-static KCOMPACTD_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static KCOMPACTD_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static KCOMPACTD_GEN: AtomicUsize = AtomicUsize::new(0);
 static KCOMPACTD_CURSOR: AtomicUsize = AtomicUsize::new(0);
@@ -148,7 +147,6 @@ pub fn kcompactd_stats() -> KcompactdStats {
 /// asynchronously. Safe only from process context with no waitqueue locks held.
 pub fn wakeup_kcompactd(target_order: u32) {
     mm::reclaim::request_kcompactd(target_order);
-    KCOMPACTD_WAKE_PENDING.store(true, Ordering::Release);
     if let Some(wq) = KCOMPACTD_WAITQ.get() {
         KCOMPACTD_WAKEUPS.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
         wq.wake_all();
@@ -162,7 +160,7 @@ pub fn poll_wake_kcompactd(now_ms: u64) {
     if !is_kcompactd_running() {
         return;
     }
-    if !mm::reclaim::has_kcompactd_request() && !KCOMPACTD_WAKE_PENDING.load(Ordering::Acquire) {
+    if !mm::reclaim::has_kcompactd_request() {
         return;
     }
     let last = KCOMPACTD_LAST_POLL_WAKE_MS.load(Ordering::Relaxed);
@@ -175,7 +173,6 @@ pub fn poll_wake_kcompactd(now_ms: u64) {
     {
         return;
     }
-    KCOMPACTD_WAKE_PENDING.store(true, Ordering::Release);
     if let Some(wq) = KCOMPACTD_WAITQ.get() {
         KCOMPACTD_WAKEUPS.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
         wq.wake_all();
@@ -682,6 +679,10 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
     let mut total_free_scanned = 0usize;
     let mut coalesced = false;
     let mut cands = [0u64; KCOMPACTD_MAX_CANDS_PER_BLOCK];
+    // After a sparse candidate block is rejected as kernel-pinned, switch to
+    // single-block sequential probing (`scan_window = 1`) for subsequent rounds
+    // so repeating sparse pinned blocks cannot starve denser movable neighbors.
+    let mut scan_window = KCOMPACTD_MAX_BLOCKS_PER_SCAN;
 
     for round in 0..KCOMPACTD_MAX_BLOCK_ROUNDS {
         if kthread_should_stop()
@@ -692,16 +693,15 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
         }
 
         let cursor = KCOMPACTD_CURSOR.load(Ordering::Relaxed);
-        let scan = mm::buddy_allocator::scan_compactable_2m_block(
-            cursor,
-            KCOMPACTD_MAX_BLOCKS_PER_SCAN,
-            &mut cands,
-        );
+        let scan = mm::buddy_allocator::scan_compactable_2m_block(cursor, scan_window, &mut cands);
         KCOMPACTD_CURSOR.store(scan.next_cursor, Ordering::Relaxed);
         total_migrate_scanned = total_migrate_scanned.saturating_add(scan.scanned_pages);
         total_free_scanned = total_free_scanned.saturating_add(scan.free_pages_seen);
 
-        if scan.block_phys == 0 || scan.candidate_count == 0 {
+        if scan.block_phys == 0 || scan.block_bytes == 0 || scan.candidate_count == 0 {
+            if scan_window == 1 {
+                continue;
+            }
             break;
         }
 
@@ -713,10 +713,12 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
                 .iter()
                 .all(|&phys| rmap_sole_private_anon_4k(phys).is_some());
             if !all_movable {
+                scan_window = 1;
                 continue;
             }
         }
 
+        let exclude_end = scan.block_phys.saturating_add(scan.block_bytes);
         let mut block_migrated = 0usize;
         for &src_phys in &cands[..scan.candidate_count] {
             if kthread_should_stop()
@@ -726,11 +728,14 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
                 break;
             }
             if rmap_sole_private_anon_4k(src_phys).is_none() {
+                scan_window = 1;
                 break;
             }
-            let Ok(dst_frame) =
-                mm::buddy_allocator::alloc_order0_frame_excluding_2m(scan.block_phys, target_order)
-            else {
+            let Ok(dst_frame) = mm::buddy_allocator::alloc_order0_frame_excluding_range(
+                scan.block_phys,
+                exclude_end,
+                target_order,
+            ) else {
                 break;
             };
             match migrate_anon_page(src_phys, dst_frame) {
@@ -742,7 +747,12 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
                         crate::scheduler_hook::force_reschedule();
                     }
                 }
-                MigrateOutcome::NotEligible | MigrateOutcome::Contended => {
+                MigrateOutcome::NotEligible => {
+                    KCOMPACTD_MIGRATION_FAILED.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                    scan_window = 1;
+                    break;
+                }
+                MigrateOutcome::Contended => {
                     KCOMPACTD_MIGRATION_FAILED.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     break;
                 }
@@ -796,13 +806,7 @@ fn kcompactd_thread_fn(gen: usize) -> i32 {
         let req_order = if no_progress_backoff {
             None
         } else {
-            mm::reclaim::take_kcompactd_request().or_else(|| {
-                if KCOMPACTD_WAKE_PENDING.swap(false, Ordering::AcqRel) {
-                    Some(HUGE_PAGE_2M_ORDER as u32)
-                } else {
-                    None
-                }
-            })
+            mm::reclaim::take_kcompactd_request()
         };
 
         let target_order = match req_order {
@@ -831,14 +835,7 @@ fn kcompactd_thread_fn(gen: usize) -> i32 {
                     break;
                 }
                 no_progress_backoff = false;
-                let woken_order = mm::reclaim::take_kcompactd_request().or_else(|| {
-                    if KCOMPACTD_WAKE_PENDING.swap(false, Ordering::AcqRel) {
-                        Some(HUGE_PAGE_2M_ORDER as u32)
-                    } else {
-                        None
-                    }
-                });
-                match woken_order {
+                match mm::reclaim::take_kcompactd_request() {
                     Some(order) => order as usize,
                     None => continue,
                 }

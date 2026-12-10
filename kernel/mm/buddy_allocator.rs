@@ -1106,26 +1106,33 @@ impl BuddyAllocator {
     }
 
     #[inline]
-    fn aligned_2m_block_bounds(&self) -> (u64, usize) {
-        let base = self.base_addr.as_u64();
-        let zone_end =
-            base.saturating_add((self.total_pages as u64).saturating_mul(PAGE_SIZE as u64));
-        let first_aligned = (base.saturating_add(HUGE_PAGE_2M_MASK)) & !HUGE_PAGE_2M_MASK;
-        if first_aligned < base || zone_end < first_aligned.saturating_add(HUGE_PAGE_2M_SIZE as u64)
-        {
-            return (0, 0);
+    fn compact_span_order(&self) -> usize {
+        if (self.base_addr.as_u64() & HUGE_PAGE_2M_MASK) == 0 {
+            HUGE_PAGE_2M_ORDER
+        } else {
+            HUGE_PAGE_2M_ORDER + 1
         }
-        let count = ((zone_end - first_aligned) / HUGE_PAGE_2M_SIZE as u64) as usize;
-        (first_aligned, count)
     }
 
-    fn inspect_2m_block(&self, block_phys: u64) -> (usize, usize, usize, usize) {
+    #[inline]
+    fn compact_block_bounds(&self) -> (u64, usize, usize) {
+        let span_order = self.compact_span_order();
+        let span_pages = 1usize << span_order;
+        let count = self.total_pages / span_pages;
+        (self.base_addr.as_u64(), count, span_pages)
+    }
+
+    fn inspect_span_block(
+        &self,
+        block_phys: u64,
+        span_pages: usize,
+    ) -> (usize, usize, usize, usize) {
         let start_idx = ((block_phys - self.base_addr.as_u64()) / PAGE_SIZE as u64) as usize;
         let mut free_cnt = 0usize;
         let mut pcp_cnt = 0usize;
         let mut order0_cnt = 0usize;
         let mut unmovable_cnt = 0usize;
-        for idx in start_idx..start_idx + HUGE_PAGE_2M_PAGES {
+        for idx in start_idx..start_idx + span_pages {
             let st = self.page_state.load(idx);
             if is_free_page_state(st) {
                 free_cnt += 1;
@@ -1140,10 +1147,15 @@ impl BuddyAllocator {
         (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt)
     }
 
-    fn collect_2m_block_order0(&self, block_phys: u64, out_frames: &mut [u64]) -> usize {
+    fn collect_span_block_order0(
+        &self,
+        block_phys: u64,
+        span_pages: usize,
+        out_frames: &mut [u64],
+    ) -> usize {
         let start_idx = ((block_phys - self.base_addr.as_u64()) / PAGE_SIZE as u64) as usize;
         let mut written = 0usize;
-        for off in 0..HUGE_PAGE_2M_PAGES {
+        for off in 0..span_pages {
             if written >= out_frames.len() {
                 break;
             }
@@ -1155,7 +1167,8 @@ impl BuddyAllocator {
         written
     }
 
-    /// Scan up to `max_blocks` 2 MiB-aligned pageblocks in this zone starting at
+    /// Scan up to `max_blocks` zone-relative buddy huge-page blocks (order-9 = 2 MiB
+    /// for 2 MiB-aligned zones, order-10 = 4 MiB for unaligned zones) starting at
     /// `block_cursor`, choosing the sparsest partially-occupied block with zero
     /// unmovable/reserved pages and writing its `PAGE_ALLOC_ORDER0` candidate
     /// physical addresses into `out_frames`.
@@ -1168,10 +1181,11 @@ impl BuddyAllocator {
         if self.poisoned || max_blocks == 0 || out_frames.is_empty() {
             return PageblockScanResult::default();
         }
-        let (first_aligned, total_blocks) = self.aligned_2m_block_bounds();
+        let (first_base, total_blocks, span_pages) = self.compact_block_bounds();
         if total_blocks == 0 {
             return PageblockScanResult::default();
         }
+        let span_bytes = (span_pages as u64) * (PAGE_SIZE as u64);
         let to_scan = max_blocks.min(total_blocks);
         let start = block_cursor % total_blocks;
         let mut best_block_phys = 0u64;
@@ -1182,9 +1196,10 @@ impl BuddyAllocator {
 
         for step in 0..to_scan {
             let block_no = (start + step) % total_blocks;
-            let block_phys = first_aligned + (block_no as u64) * HUGE_PAGE_2M_SIZE as u64;
-            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt) = self.inspect_2m_block(block_phys);
-            scanned_pages += HUGE_PAGE_2M_PAGES;
+            let block_phys = first_base + (block_no as u64) * span_bytes;
+            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt) =
+                self.inspect_span_block(block_phys, span_pages);
+            scanned_pages += span_pages;
             free_pages_seen += free_cnt;
             if unmovable_cnt > 0 || order0_cnt == 0 {
                 continue;
@@ -1202,6 +1217,7 @@ impl BuddyAllocator {
         if best_block_phys == 0 {
             return PageblockScanResult {
                 block_phys: 0,
+                block_bytes: 0,
                 candidate_count: 0,
                 total_order0_in_block: 0,
                 scanned_pages,
@@ -1210,9 +1226,11 @@ impl BuddyAllocator {
             };
         }
 
-        let candidate_count = self.collect_2m_block_order0(best_block_phys, out_frames);
+        let candidate_count =
+            self.collect_span_block_order0(best_block_phys, span_pages, out_frames);
         PageblockScanResult {
             block_phys: best_block_phys,
+            block_bytes: span_bytes,
             candidate_count,
             total_order0_in_block: best_order0,
             scanned_pages,
@@ -2096,18 +2114,18 @@ impl BuddyZoneSet {
         false
     }
 
-    fn try_alloc_order0_excluding_2m(
+    fn try_alloc_order0_excluding_range(
         &mut self,
-        exclude_2m_base: u64,
-        max_split_order: usize,
+        exclude_phys_start: u64,
+        exclude_phys_end: u64,
+        target_order: usize,
     ) -> Result<(PhysFrame, bool), AllocError> {
         if self.len == 0 {
             return Err(AllocError::AllocatorUnavailable);
         }
-        let exclude_end = exclude_2m_base.saturating_add(HUGE_PAGE_2M_SIZE as u64);
         let mut last_err = AllocError::Exhausted;
-        // Pass 1: prefer zones that do not overlap the target 2 MiB block.
-        // Pass 2: fall back to the overlapping zone outside `[exclude_2m_base, exclude_end)`.
+        // Pass 1: prefer zones that do not overlap the excluded buddy span.
+        // Pass 2: fall back to the overlapping zone outside `[exclude_phys_start, exclude_phys_end)`.
         for want_overlapping in [false, true] {
             for idx in 0..self.len {
                 let Some(z) = self.zones[idx].as_mut() else {
@@ -2116,14 +2134,19 @@ impl BuddyZoneSet {
                 let z_start = z.base_addr.as_u64();
                 let z_end =
                     z_start.saturating_add((z.total_pages as u64).saturating_mul(PAGE_SIZE as u64));
-                let overlaps = exclude_2m_base < z_end && exclude_end > z_start;
+                let overlaps = exclude_phys_start < z_end && exclude_phys_end > z_start;
                 if overlaps != want_overlapping {
                     continue;
                 }
+                let zone_max_split = if target_order == HUGE_PAGE_2M_ORDER {
+                    z.compact_span_order()
+                } else {
+                    target_order
+                };
                 match z.try_alloc_order0_excluding_range(
-                    exclude_2m_base,
-                    exclude_end,
-                    max_split_order,
+                    exclude_phys_start,
+                    exclude_phys_end,
+                    zone_max_split,
                 ) {
                     Ok(res) => return Ok(res),
                     Err(AllocError::Exhausted) => {}
@@ -2155,11 +2178,13 @@ impl BuddyZoneSet {
         let mut total_blocks = 0usize;
         let mut zone_counts = [0usize; MAX_BUDDY_ZONES];
         let mut zone_first = [0u64; MAX_BUDDY_ZONES];
+        let mut zone_span_pages = [0usize; MAX_BUDDY_ZONES];
         for idx in 0..self.len {
             if let Some(z) = self.zones[idx].as_ref() {
-                let (first, count) = z.aligned_2m_block_bounds();
+                let (first, count, span_pages) = z.compact_block_bounds();
                 zone_first[idx] = first;
                 zone_counts[idx] = count;
+                zone_span_pages[idx] = span_pages;
                 total_blocks = total_blocks.saturating_add(count);
             }
         }
@@ -2170,6 +2195,7 @@ impl BuddyZoneSet {
         let start = cursor % total_blocks;
         let mut best_zone = 0usize;
         let mut best_block_phys = 0u64;
+        let mut best_span_pages = 0usize;
         let mut best_flat_idx = 0usize;
         let mut best_order0 = usize::MAX;
         let mut scanned_pages = 0usize;
@@ -2193,9 +2219,12 @@ impl BuddyZoneSet {
             let Some(z) = self.zones[z_idx].as_ref() else {
                 continue;
             };
-            let block_phys = zone_first[z_idx] + (local_block as u64) * HUGE_PAGE_2M_SIZE as u64;
-            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt) = z.inspect_2m_block(block_phys);
-            scanned_pages += HUGE_PAGE_2M_PAGES;
+            let span_pages = zone_span_pages[z_idx];
+            let span_bytes = (span_pages as u64) * (PAGE_SIZE as u64);
+            let block_phys = zone_first[z_idx] + (local_block as u64) * span_bytes;
+            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt) =
+                z.inspect_span_block(block_phys, span_pages);
+            scanned_pages += span_pages;
             free_pages_seen += free_cnt;
             if unmovable_cnt > 0 || order0_cnt == 0 {
                 continue;
@@ -2207,6 +2236,7 @@ impl BuddyZoneSet {
                 best_order0 = order0_cnt;
                 best_zone = z_idx;
                 best_block_phys = block_phys;
+                best_span_pages = span_pages;
                 best_flat_idx = flat_idx;
             }
         }
@@ -2214,6 +2244,7 @@ impl BuddyZoneSet {
         if best_block_phys == 0 {
             return PageblockScanResult {
                 block_phys: 0,
+                block_bytes: 0,
                 candidate_count: 0,
                 total_order0_in_block: 0,
                 scanned_pages,
@@ -2223,10 +2254,11 @@ impl BuddyZoneSet {
         }
 
         let candidate_count = self.zones[best_zone].as_ref().map_or(0, |z| {
-            z.collect_2m_block_order0(best_block_phys, out_frames)
+            z.collect_span_block_order0(best_block_phys, best_span_pages, out_frames)
         });
         PageblockScanResult {
             block_phys: best_block_phys,
+            block_bytes: (best_span_pages as u64) * (PAGE_SIZE as u64),
             candidate_count,
             total_order0_in_block: best_order0,
             scanned_pages,
@@ -3442,6 +3474,9 @@ impl PcpBuddyPool {
                 break;
             }
         }
+        if order > 0 && order <= HUGE_PAGE_2M_ORDER && !transient_busy {
+            crate::reclaim::request_kcompactd(order as u32);
+        }
         if !run_oom {
             return Err(if transient_busy {
                 AllocError::Busy
@@ -3562,6 +3597,7 @@ impl PcpBuddyPool {
             }
         }
 
+        crate::reclaim::request_kcompactd(HUGE_PAGE_2M_ORDER as u32);
         if !run_oom {
             return Err(AllocError::Exhausted);
         }
@@ -3640,10 +3676,11 @@ impl PcpBuddyPool {
         Ok(frame)
     }
 
-    fn try_alloc_order0_excluding_2m_with<F>(
+    fn try_alloc_order0_excluding_range_with<F>(
         &self,
-        exclude_2m_base: u64,
-        max_split_order: usize,
+        exclude_phys_start: u64,
+        exclude_phys_end: u64,
+        target_order: usize,
         scrub: F,
     ) -> Result<PhysFrame, AllocError>
     where
@@ -3653,7 +3690,11 @@ impl PcpBuddyPool {
             return Err(AllocError::AllocatorPoisoned);
         }
         let mut guard = self.buddy.lock();
-        let res = guard.try_alloc_order0_excluding_2m(exclude_2m_base, max_split_order);
+        let res = guard.try_alloc_order0_excluding_range(
+            exclude_phys_start,
+            exclude_phys_end,
+            target_order,
+        );
         self.sync_buddy_free_pages(&guard);
         if matches!(
             res,
@@ -4529,12 +4570,15 @@ pub fn alloc_2m_huge_frame_as_order0() -> Result<PhysFrame, AllocError> {
     )
 }
 
-/// Result of scanning up to `max_blocks` 2 MiB-aligned physical pageblocks for
-/// a partially-occupied block that `kcompactd0` can evacuate via order-0 migration.
+/// Result of scanning up to `max_blocks` zone-relative buddy huge-page blocks for
+/// a partially-occupied span that `kcompactd0` can evacuate via order-0 migration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageblockScanResult {
-    /// Physical base address of the chosen 2 MiB-aligned pageblock (`0` if none).
+    /// Physical base address of the chosen buddy span (`0` if none).
     pub block_phys: u64,
+    /// Size in bytes of the chosen buddy span (`2 MiB` for 2 MiB-aligned zones,
+    /// `4 MiB` / order-10 for unaligned zones).
+    pub block_bytes: u64,
     /// Number of `PAGE_ALLOC_ORDER0` candidate frames written into `out_frames`.
     pub candidate_count: usize,
     /// Total `PAGE_ALLOC_ORDER0` frames currently allocated inside `block_phys`.
@@ -4556,7 +4600,7 @@ pub fn has_free_order_block(target_order: usize) -> bool {
     GLOBAL_BUDDY.buddy.lock().has_free_order_block(target_order)
 }
 
-/// Scan up to `max_blocks` 2 MiB-aligned pageblocks across all managed buddy
+/// Scan up to `max_blocks` zone-relative buddy huge-page blocks across all managed
 /// zones starting from `cursor`, choosing the sparsest movable candidate block
 /// and filling `out_frames` with its `PAGE_ALLOC_ORDER0` frame addresses.
 pub fn scan_compactable_2m_block(
@@ -4573,17 +4617,19 @@ pub fn scan_compactable_2m_block(
         .scan_compactable_2m_block(cursor, max_blocks, out_frames)
 }
 
-/// Allocate a zeroed order-0 migration destination frame strictly outside the
-/// 2 MiB pageblock `[exclude_2m_base, exclude_2m_base + 2 MiB)`, splitting only
-/// free blocks of order `< max_split_order` so compaction never fragments an
-/// existing free high-order block.
-pub fn alloc_order0_frame_excluding_2m(
-    exclude_2m_base: u64,
-    max_split_order: usize,
+/// Allocate a zeroed order-0 migration destination frame strictly outside
+/// `[exclude_phys_start, exclude_phys_end)`, splitting only free blocks below
+/// `target_order` (or order-10 in unaligned zones when `target_order == 9`) so
+/// compaction never fragments an existing free high-order block.
+pub fn alloc_order0_frame_excluding_range(
+    exclude_phys_start: u64,
+    exclude_phys_end: u64,
+    target_order: usize,
 ) -> Result<PhysFrame, AllocError> {
-    GLOBAL_BUDDY.try_alloc_order0_excluding_2m_with(
-        exclude_2m_base,
-        max_split_order,
+    GLOBAL_BUDDY.try_alloc_order0_excluding_range_with(
+        exclude_phys_start,
+        exclude_phys_end,
+        target_order,
         scrub_frame_phys,
     )
 }
