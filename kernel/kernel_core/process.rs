@@ -27021,7 +27021,7 @@ unsafe fn free_page_table_level(
             if (raw_val & PTE_HUGE_BIT) != 0 {
                 if level == 2 {
                     let base_phys = raw_val & 0x000f_ffff_ffe0_0000;
-                    let _ = mm::rmap::rmap_remove(base_phys, as_id, child_va);
+                    let _ = mm::rmap::rmap_remove_huge_2m(base_phys, as_id, child_va);
                     if mm::hugetlb::should_return_2m_hugepage(base_phys) {
                         crate::syscall::release_contiguous_2m_huge_span(base_phys);
                     } else {

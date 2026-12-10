@@ -2964,7 +2964,11 @@ impl PageTableManager {
                     {
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
                         pde.set_unused();
-                        let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, cur_v as usize);
+                        let _ = crate::rmap::rmap_remove_huge_2m(
+                            base_phys,
+                            self.root_phys,
+                            cur_v as usize,
+                        );
                         for offset in 0..512usize {
                             let frame = PhysFrame::containing_address(PhysAddr::new(
                                 base_phys + (offset as u64) * 4096,
@@ -3876,7 +3880,11 @@ impl PageTableManager {
                         had_huge = true;
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
                         pde.set_unused();
-                        let _ = crate::rmap::rmap_remove(base_phys, self.root_phys, cur_v as usize);
+                        let _ = crate::rmap::rmap_remove_huge_2m(
+                            base_phys,
+                            self.root_phys,
+                            cur_v as usize,
+                        );
                         for offset in 0..512usize {
                             let frame = PhysFrame::containing_address(PhysAddr::new(
                                 base_phys + (offset as u64) * 4096,

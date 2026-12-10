@@ -398,6 +398,38 @@ impl LruCore {
         self.insert_fresh_node(nodes, buckets, phys_aligned, kind, false, LIST_INACTIVE);
     }
 
+    /// Evict a single tracking node when the fixed LRU table is full, scanning
+    /// at most `REPLACEMENT_SCAN_BUDGET` (8) Inactive tail entries before
+    /// falling back to O(1) tail eviction. Keeps fault-path insertion strictly
+    /// O(1) even when interrupts are disabled and every Inactive node is
+    /// referenced.
+    fn evict_one_for_replacement(&mut self, nodes: &mut [LruNode], buckets: &mut [u32]) {
+        const REPLACEMENT_SCAN_BUDGET: usize = 8;
+        let mut scanned = 0usize;
+        while scanned < REPLACEMENT_SCAN_BUDGET && self.inactive_tail != LRU_NONE {
+            let idx = self.inactive_tail;
+            scanned += 1;
+            if nodes[idx as usize].referenced {
+                self.list_unlink(nodes, idx);
+                nodes[idx as usize].referenced = false;
+                self.list_push_front(nodes, idx, LIST_ACTIVE);
+            } else {
+                self.free_slot(nodes, buckets, idx);
+                return;
+            }
+        }
+        if self.free_head == LRU_NONE {
+            let victim = if self.inactive_tail != LRU_NONE {
+                self.inactive_tail
+            } else {
+                self.active_tail
+            };
+            if victim != LRU_NONE {
+                self.free_slot(nodes, buckets, victim);
+            }
+        }
+    }
+
     fn insert_fresh_node(
         &mut self,
         nodes: &mut [LruNode],
@@ -408,19 +440,7 @@ impl LruCore {
         target_list: u8,
     ) {
         if self.free_head == LRU_NONE {
-            let _ = self.evict_cold(nodes, buckets, 1, None);
-            // If every single page was referenced and promoted on the first pass,
-            // force-evict the oldest tail so capacity strictly bounds residency.
-            if self.free_head == LRU_NONE {
-                let victim = if self.inactive_tail != LRU_NONE {
-                    self.inactive_tail
-                } else {
-                    self.active_tail
-                };
-                if victim != LRU_NONE {
-                    self.free_slot(nodes, buckets, victim);
-                }
-            }
+            self.evict_one_for_replacement(nodes, buckets);
         }
         let idx = self.free_head;
         if idx == LRU_NONE {
@@ -1094,7 +1114,7 @@ pub struct VmStatSnapshot {
 /// (covering every resident entry up to the runtime RAM cap with zero tracking
 /// ceiling), while anonymous Active/Inactive counts come from `GLOBAL_LRU`.
 pub fn vmstat_snapshot() -> VmStatSnapshot {
-    let (aa, ia, _, _) = try_with_global_lru(|g| g.core.counts_by_kind()).unwrap_or((0, 0, 0, 0));
+    let (aa, ia, _, _) = with_global_lru(|g| g.core.counts_by_kind());
     let (af, inf) = crate::page_cache::active_inactive_file_counts();
     VmStatSnapshot {
         nr_active_anon: aa,

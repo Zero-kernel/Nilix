@@ -242,8 +242,9 @@ const BOOT_INFO_KASLR_RANDOMIZED: u64 = 1 << 0;
 const MAX_RESERVED_RANGES: usize = 64;
 
 /// F8: reservation slots kept free for the boot metadata ranges (COW
-/// refcount table and buddy allocator metadata) appended after the builder.
-const BOOT_METADATA_RESERVATIONS: usize = 2;
+/// refcount table, per-frame anonymous mapcount table, and buddy allocator
+/// metadata) appended after the builder.
+const BOOT_METADATA_RESERVATIONS: usize = 3;
 
 // ============================================================================
 // 内存配置
@@ -536,6 +537,10 @@ static COW_ZONES: [CowZoneEntry; MAX_BUDDY_ZONES] =
     [const { CowZoneEntry::empty() }; MAX_BUDDY_ZONES];
 static COW_ZONE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+static ANON_MAPCOUNT_ZONES: [CowZoneEntry; MAX_BUDDY_ZONES] =
+    [const { CowZoneEntry::empty() }; MAX_BUDDY_ZONES];
+static ANON_MAPCOUNT_ZONE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// 页大小
 const PAGE_SIZE: u64 = 0x1000;
 /// 最小可用区域（跳过小于 2MB 的碎片区域）
@@ -648,6 +653,15 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
             meta_phys,
             meta_bytes,
         );
+        let (anon_meta_phys, anon_meta_bytes) =
+            place_anon_mapcount_metadata(zone_base, zone_size, &reserved_ranges[..reserved_count]);
+        let reserved_count = push_boot_metadata_reservation(
+            &mut reserved_ranges,
+            reserved_count,
+            anon_meta_phys,
+            anon_meta_bytes,
+            ANON_MAPCOUNT_METADATA_LABEL,
+        );
         let (buddy_meta_phys, buddy_meta_bytes) =
             place_buddy_metadata(zone_base, zone_size, &reserved_ranges[..reserved_count]);
         let reserved_count = push_boot_metadata_reservation(
@@ -697,6 +711,7 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
 
         let zone_pages = zone_size / PAGE_SIZE as usize;
         stage_cow_refcount_zone(published_zones, zone_base, meta_phys, zone_pages);
+        stage_anon_mapcount_zone(published_zones, zone_base, anon_meta_phys, zone_pages);
         zone_allocators[published_zones] = Some(allocator);
         published_zones += 1;
         total_managed_bytes = total_managed_bytes.saturating_add(zone_size as u64);
@@ -778,6 +793,18 @@ pub fn init() {
     );
     let reserved_count =
         push_cow_metadata_reservation(&mut reserved_ranges, 1, meta_phys, meta_bytes);
+    let (anon_meta_phys, anon_meta_bytes) = place_anon_mapcount_metadata(
+        FALLBACK_PHYS_MEM_START,
+        FALLBACK_PHYS_MEM_SIZE,
+        &reserved_ranges[..reserved_count],
+    );
+    let reserved_count = push_boot_metadata_reservation(
+        &mut reserved_ranges,
+        reserved_count,
+        anon_meta_phys,
+        anon_meta_bytes,
+        ANON_MAPCOUNT_METADATA_LABEL,
+    );
     // F8: same boot-reserved buddy metadata as the BootInfo path.
     let (buddy_meta_phys, buddy_meta_bytes) = place_buddy_metadata(
         FALLBACK_PHYS_MEM_START,
@@ -807,6 +834,7 @@ pub fn init() {
     });
     let fallback_pages = FALLBACK_PHYS_MEM_SIZE / PAGE_SIZE as usize;
     stage_cow_refcount_zone(0, FALLBACK_PHYS_MEM_START, meta_phys, fallback_pages);
+    stage_anon_mapcount_zone(0, FALLBACK_PHYS_MEM_START, anon_meta_phys, fallback_pages);
     publish_cow_zones(1);
     publish_managed_phys_windows(
         FALLBACK_PHYS_MEM_START,
@@ -1356,7 +1384,27 @@ fn place_cow_refcount_metadata(
 }
 
 const COW_METADATA_LABEL: &str = "COW refcount metadata";
+const ANON_MAPCOUNT_METADATA_LABEL: &str = "anonymous mapcount metadata";
 const BUDDY_METADATA_LABEL: &str = "buddy allocator metadata";
+
+/// Choose a page-aligned physical placement for the per-frame anonymous
+/// mapcount table (`AtomicU32` per managed page) disjoint from all prior
+/// boot reservations.
+fn place_anon_mapcount_metadata(
+    pmm_base: u64,
+    pmm_size: usize,
+    reservations: &[(u64, u64)],
+) -> (u64, usize) {
+    assert!(pmm_size > 0, "managed window must be non-empty");
+    let managed_pages = pmm_size / PAGE_SIZE as usize;
+    place_boot_metadata(
+        pmm_base,
+        pmm_size,
+        cow_refcount_table_bytes(managed_pages),
+        reservations,
+        ANON_MAPCOUNT_METADATA_LABEL,
+    )
+}
 
 /// F8: place the buddy allocator's per-page state and order bitmaps the
 /// same way as the COW table. Both scale with the managed window; on the 2 MiB
@@ -1587,7 +1635,42 @@ fn stage_cow_refcount_zone(zone_idx: usize, zone_base: u64, meta_phys: u64, mana
     );
 }
 
-/// Publish all staged COW refcount zones atomically with Release ordering.
+/// Zero and stage one zone's boot-reserved per-frame anonymous mapcount table.
+fn stage_anon_mapcount_zone(zone_idx: usize, zone_base: u64, meta_phys: u64, managed_pages: usize) {
+    assert!(
+        zone_idx < MAX_BUDDY_ZONES,
+        "anon mapcount zone index out of range"
+    );
+    assert_eq!(zone_base % PAGE_SIZE, 0);
+    assert_eq!(meta_phys % PAGE_SIZE, 0);
+    assert!(managed_pages > 0);
+    assert_eq!(ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire), 0);
+
+    let meta_bytes = cow_refcount_table_bytes(managed_pages);
+    assert!(meta_phys
+        .checked_add(meta_bytes as u64)
+        .is_some_and(|end| end <= direct_map_limit()));
+    let virt = meta_phys
+        .checked_add(PHYSICAL_MEMORY_OFFSET)
+        .expect("anon mapcount metadata direct-map address overflow");
+    // SAFETY: meta_phys is permanently reserved inside the direct-mapped zone
+    // and exclusively owned during single-threaded early boot.
+    unsafe {
+        core::ptr::write_bytes(virt as *mut u8, 0, meta_bytes);
+    }
+    ANON_MAPCOUNT_ZONES[zone_idx]
+        .base
+        .store(zone_base, Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONES[zone_idx]
+        .pages
+        .store(managed_pages, Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONES[zone_idx]
+        .virt
+        .store(virt as usize, Ordering::Relaxed);
+}
+
+/// Publish all staged COW refcount and per-frame anonymous mapcount zones
+/// atomically with Release ordering.
 fn publish_cow_zones(zone_count: usize) {
     assert!(
         zone_count > 0 && zone_count <= MAX_BUDDY_ZONES,
@@ -1598,6 +1681,7 @@ fn publish_cow_zones(zone_count: usize) {
         0,
         "COW refcount tables must be published exactly once"
     );
+    ANON_MAPCOUNT_ZONE_COUNT.store(zone_count, Ordering::Release);
     COW_ZONE_COUNT.store(zone_count, Ordering::Release);
 }
 
@@ -1718,6 +1802,65 @@ pub fn cow_zone0_snapshot() -> Option<CowZone0Snapshot> {
         pages: COW_ZONES[0].pages.load(Ordering::Relaxed),
         virt,
     })
+}
+
+/// O(zones) lock-free lookup of the per-frame anonymous mapcount metadata slot
+/// for any managed physical page address across all published zones. Survives
+/// bounded rmap-table saturation so `/proc/vmstat` anonymous residency stays
+/// exact across arbitrary physical RAM sizes.
+#[inline]
+pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atomic::AtomicU32> {
+    if phys & (PAGE_SIZE - 1) != 0 {
+        return None;
+    }
+    let count = ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire);
+    for z in 0..count {
+        let zone_base = ANON_MAPCOUNT_ZONES[z].base.load(Ordering::Relaxed);
+        let len = ANON_MAPCOUNT_ZONES[z].pages.load(Ordering::Relaxed);
+        if phys >= zone_base {
+            let idx = ((phys - zone_base) / PAGE_SIZE) as usize;
+            if idx < len {
+                let virt = ANON_MAPCOUNT_ZONES[z].virt.load(Ordering::Relaxed);
+                if virt == 0 {
+                    return None;
+                }
+                // SAFETY: staged and zeroed before `ANON_MAPCOUNT_ZONE_COUNT` Release; idx < len.
+                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU32).add(idx) });
+            }
+        }
+    }
+    None
+}
+
+/// Register a test-only per-frame anonymous mapcount backing slice covering
+/// `[zone_base, zone_base + backing.len() * PAGE_SIZE)` for hosted unit tests.
+#[cfg(test)]
+pub(crate) fn with_test_anon_mapcount_zone<R>(
+    zone_base: u64,
+    backing: &[core::sync::atomic::AtomicU32],
+    f: impl FnOnce() -> R,
+) -> R {
+    // Only safe in tests when no real boot zone is published yet.
+    assert_eq!(ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire), 0);
+    for slot in backing {
+        slot.store(0, Ordering::Relaxed);
+    }
+    ANON_MAPCOUNT_ZONES[0]
+        .base
+        .store(zone_base, Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONES[0]
+        .pages
+        .store(backing.len(), Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONES[0]
+        .virt
+        .store(backing.as_ptr() as usize, Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONE_COUNT.store(1, Ordering::Release);
+    let out = f();
+    ANON_MAPCOUNT_ZONE_COUNT.store(0, Ordering::Release);
+    ANON_MAPCOUNT_ZONES[0].virt.store(0, Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONES[0].pages.store(0, Ordering::Relaxed);
+    ANON_MAPCOUNT_ZONES[0].base.store(0, Ordering::Relaxed);
+    out
 }
 
 /// O(zones) lock-free lookup of the COW refcount slot for any

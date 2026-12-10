@@ -40,9 +40,71 @@ pub const RMAP_FLAG_HUGE_2M: u8 = 1 << 3;
 
 /// Internal per-slot bit indicating that this 4 KiB anonymous physical frame is
 /// currently individually accounted (+1 base page) in `GLOBAL_LRU`'s exact
-/// resident anonymous total. Never exposed through public lookup/collect APIs.
+/// resident anonymous total (fallback when per-frame `ANON_MAPCOUNT` metadata
+/// is absent in hosted unit tests). Never exposed through public APIs.
 const RMAP_FLAG_LRU_ACCOUNTED: u8 = 1 << 7;
 const RMAP_PUBLIC_FLAG_MASK: u8 = !RMAP_FLAG_LRU_ACCOUNTED;
+
+/// Packed per-frame `ANON_MAPCOUNT` `AtomicU32` layout (serialized under the
+/// frame's `RmapShard` lock so counts stay exact even if the bounded rmap table
+/// saturates and drops entries):
+/// - bits `0..15`: count of live 4 KiB anonymous mappings of this frame
+/// - bits `15..30`: on 2 MiB-aligned head frames, count of live 2 MiB huge anon mappings
+/// - bit `31`: set iff this 4 KiB frame is currently individually accounted (+1)
+///   in `GLOBAL_LRU.total_resident_anon`.
+const META_ANON_4K_MASK: u32 = 0x7FFF;
+const META_ANON_2M_SHIFT: u32 = 15;
+const META_ANON_2M_MASK: u32 = 0x7FFF;
+const META_FLAG_ACCOUNTED_4K: u32 = 1 << 31;
+
+#[inline]
+fn meta_has_anon_4k(slot: &core::sync::atomic::AtomicU32) -> bool {
+    (slot.load(Ordering::Relaxed) & META_ANON_4K_MASK) > 0
+}
+
+#[inline]
+fn meta_has_anon_2m(slot: &core::sync::atomic::AtomicU32) -> bool {
+    ((slot.load(Ordering::Relaxed) >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) > 0
+}
+
+#[inline]
+fn meta_has_accounted_4k(slot: &core::sync::atomic::AtomicU32) -> bool {
+    (slot.load(Ordering::Relaxed) & META_FLAG_ACCOUNTED_4K) != 0
+}
+
+#[inline]
+fn meta_set_accounted_4k(slot: &core::sync::atomic::AtomicU32, accounted: bool) {
+    let cur = slot.load(Ordering::Relaxed);
+    let next = if accounted {
+        cur | META_FLAG_ACCOUNTED_4K
+    } else {
+        cur & !META_FLAG_ACCOUNTED_4K
+    };
+    slot.store(next, Ordering::Relaxed);
+}
+
+#[inline]
+fn meta_adjust_counts(slot: &core::sync::atomic::AtomicU32, delta_4k: i32, delta_2m: i32) {
+    let cur = slot.load(Ordering::Relaxed);
+    let c4 = (cur & META_ANON_4K_MASK) as i32;
+    let c2 = ((cur >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) as i32;
+    let n4 = (c4 + delta_4k).clamp(0, META_ANON_4K_MASK as i32) as u32;
+    let n2 = (c2 + delta_2m).clamp(0, META_ANON_2M_MASK as i32) as u32;
+    let flags = cur & META_FLAG_ACCOUNTED_4K;
+    slot.store(flags | (n2 << META_ANON_2M_SHIFT) | n4, Ordering::Relaxed);
+}
+
+#[inline]
+fn flag_anon_class(phys_aligned: u64, huge_head: u64, pub_flags: u8) -> (i32, i32) {
+    if (pub_flags & RMAP_FLAG_ANON) == 0 {
+        return (0, 0);
+    }
+    if phys_aligned == huge_head && (pub_flags & RMAP_FLAG_HUGE_2M) != 0 {
+        (0, 1)
+    } else {
+        (1, 0)
+    }
+}
 
 /// One `(as_id, va, flags)` mapping referencing a physical frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -164,7 +226,18 @@ impl RmapShard {
         ((h ^ (h >> 27)) as usize) & (RMAP_BUCKETS_PER_SHARD - 1)
     }
 
-    fn insert(&mut self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> Result<bool, ()> {
+    /// Insert `(phys_addr, as_id, va)` or update its flags in place.
+    /// Returns:
+    /// - `Ok(None)` when a new slot was allocated
+    /// - `Ok(Some(prev_pub_flags))` when an existing entry was updated idempotently
+    /// - `Err(())` on shard saturation
+    fn insert_with_prev(
+        &mut self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        flags: u8,
+    ) -> Result<Option<u8>, ()> {
         self.ensure_init();
         let b = Self::bucket_idx(phys_addr);
         // Check for existing `(phys_addr, as_id, va)` entry (idempotent update).
@@ -172,8 +245,9 @@ impl RmapShard {
         while cur != NONE_SLOT {
             let slot = &mut self.slots[cur as usize];
             if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                let prev = slot.flags & RMAP_PUBLIC_FLAG_MASK;
                 slot.flags = flags;
-                return Ok(false);
+                return Ok(Some(prev));
             }
             cur = slot.hash_next;
         }
@@ -194,7 +268,7 @@ impl RmapShard {
         slot.hash_next = self.buckets[b];
         self.buckets[b] = idx;
         self.count += 1;
-        Ok(true)
+        Ok(None)
     }
 
     fn remove(&mut self, phys_addr: u64, as_id: u64, va: usize) -> Option<(u8, bool)> {
@@ -565,20 +639,37 @@ impl RmapTable {
     fn reconcile_subpage_lru(&self, huge_head: u64, sub_phys: u64, active_hint: bool) {
         let idx_sub = Self::shard_idx(sub_phys);
         let idx_head = Self::shard_idx(huge_head);
+        let meta_sub = crate::memory::anon_mapcount_slot_for_phys(sub_phys);
+        let meta_head = crate::memory::anon_mapcount_slot_for_phys(huge_head);
         with_two_shard_locks(&self.shards, idx_sub, idx_head, |sub_shard, head_opt| {
-            let huge_covered = match head_opt.as_deref() {
-                Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
-                None => sub_shard.has_anon_huge_2m(huge_head),
+            let huge_covered = match meta_head {
+                Some(m) => meta_has_anon_2m(m),
+                None => match head_opt.as_deref() {
+                    Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
+                    None => sub_shard.has_anon_huge_2m(huge_head),
+                },
             };
-            let has_4k = sub_shard.has_anon_4k(sub_phys);
-            let is_accounted = sub_shard.has_accounted_4k(sub_phys);
+            let has_4k = match meta_sub {
+                Some(m) => meta_has_anon_4k(m),
+                None => sub_shard.has_anon_4k(sub_phys),
+            };
+            let is_accounted = match meta_sub {
+                Some(m) => meta_has_accounted_4k(m),
+                None => sub_shard.has_accounted_4k(sub_phys),
+            };
             if huge_covered || !has_4k {
                 if is_accounted {
-                    sub_shard.set_accounted_4k(sub_phys, false);
+                    match meta_sub {
+                        Some(m) => meta_set_accounted_4k(m, false),
+                        None => sub_shard.set_accounted_4k(sub_phys, false),
+                    }
                     crate::reclaim::lru_anon_account_remove_sync(sub_phys, 1);
                 }
             } else if !is_accounted {
-                sub_shard.set_accounted_4k(sub_phys, true);
+                match meta_sub {
+                    Some(m) => meta_set_accounted_4k(m, true),
+                    None => sub_shard.set_accounted_4k(sub_phys, true),
+                }
                 crate::reclaim::lru_anon_account_add_sync(sub_phys, false, active_hint, 1);
             }
         });
@@ -599,29 +690,83 @@ impl RmapTable {
         flags: u8,
         sync_global_lru: bool,
     ) -> Result<bool, ()> {
+        self.add_or_split_head_internal(phys_addr, as_id, va, flags, false, sync_global_lru)
+    }
+
+    fn add_or_split_head_internal(
+        &self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        flags: u8,
+        is_split_head: bool,
+        sync_global_lru: bool,
+    ) -> Result<bool, ()> {
         let phys_aligned = phys_addr & !0xfff;
         let va_aligned = va & !0xfff;
         let pub_flags = flags & RMAP_PUBLIC_FLAG_MASK;
         let huge_head = phys_aligned & !0x1f_ffff;
         let idx_phys = Self::shard_idx(phys_aligned);
         let idx_head = Self::shard_idx(huge_head);
+        let meta_phys = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(phys_aligned)
+        } else {
+            None
+        };
+        let meta_head = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(huge_head)
+        } else {
+            None
+        };
 
         let mut reconcile_after: Option<bool> = None;
         let res = with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, head_opt| {
             let had_huge_before = if phys_aligned == huge_head {
-                phys_shard.has_anon_huge_2m(huge_head)
+                match meta_head {
+                    Some(m) => meta_has_anon_2m(m),
+                    None => phys_shard.has_anon_huge_2m(huge_head),
+                }
             } else {
                 false
             };
-            let had_accounted_4k_before = phys_shard.has_accounted_4k(phys_aligned);
-            let inserted_new = phys_shard.insert(phys_aligned, as_id, va_aligned, pub_flags)?;
-            if sync_global_lru {
+            let had_accounted_4k_before = match meta_phys {
+                Some(m) => meta_has_accounted_4k(m),
+                None => phys_shard.has_accounted_4k(phys_aligned),
+            };
+            let insert_res =
+                phys_shard.insert_with_prev(phys_aligned, as_id, va_aligned, pub_flags);
+            if let Some(m) = meta_phys {
+                let (new_4k, new_2m) = flag_anon_class(phys_aligned, huge_head, pub_flags);
+                let (old_4k, old_2m) = match insert_res {
+                    Ok(Some(prev_flags)) => flag_anon_class(phys_aligned, huge_head, prev_flags),
+                    Ok(None) | Err(()) => {
+                        if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
+                            // Splitting an overflowed 2 MiB head entry transitions
+                            // one 2 MiB mapping into one 4 KiB mapping on page 0.
+                            (0, 1)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                };
+                meta_adjust_counts(m, new_4k - old_4k, new_2m - old_2m);
+            }
+            if sync_global_lru && (insert_res.is_ok() || meta_phys.is_some()) {
                 if phys_aligned == huge_head {
-                    let has_huge_after = phys_shard.has_anon_huge_2m(huge_head);
-                    let has_4k_after = phys_shard.has_anon_4k(huge_head);
+                    let has_huge_after = match meta_head {
+                        Some(m) => meta_has_anon_2m(m),
+                        None => phys_shard.has_anon_huge_2m(huge_head),
+                    };
+                    let has_4k_after = match meta_phys {
+                        Some(m) => meta_has_anon_4k(m),
+                        None => phys_shard.has_anon_4k(huge_head),
+                    };
                     if !had_huge_before && has_huge_after {
                         let credit = if had_accounted_4k_before {
-                            phys_shard.set_accounted_4k(huge_head, false);
+                            match meta_phys {
+                                Some(m) => meta_set_accounted_4k(m, false),
+                                None => phys_shard.set_accounted_4k(huge_head, false),
+                            }
                             511
                         } else {
                             512
@@ -630,7 +775,10 @@ impl RmapTable {
                         reconcile_after = Some(false);
                     } else if had_huge_before && has_huge_after {
                         if had_accounted_4k_before {
-                            phys_shard.set_accounted_4k(huge_head, false);
+                            match meta_phys {
+                                Some(m) => meta_set_accounted_4k(m, false),
+                                None => phys_shard.set_accounted_4k(huge_head, false),
+                            }
                             crate::reclaim::lru_anon_account_remove_sync(huge_head, 1);
                         }
                         if (pub_flags & RMAP_FLAG_ANON) != 0 {
@@ -638,46 +786,78 @@ impl RmapTable {
                         }
                     } else if had_huge_before && !has_huge_after {
                         if has_4k_after {
-                            phys_shard.set_accounted_4k(huge_head, true);
+                            match meta_phys {
+                                Some(m) => meta_set_accounted_4k(m, true),
+                                None => phys_shard.set_accounted_4k(huge_head, true),
+                            }
                         }
                         let was_active =
                             crate::reclaim::lru_demote_huge_head_sync(huge_head, has_4k_after);
                         reconcile_after = Some(was_active);
                     } else if !had_accounted_4k_before && has_4k_after {
-                        phys_shard.set_accounted_4k(phys_aligned, true);
+                        match meta_phys {
+                            Some(m) => meta_set_accounted_4k(m, true),
+                            None => phys_shard.set_accounted_4k(phys_aligned, true),
+                        }
                         crate::reclaim::lru_anon_account_add_sync(phys_aligned, false, false, 1);
                     } else if had_accounted_4k_before && has_4k_after {
-                        phys_shard.set_accounted_4k(phys_aligned, true);
+                        match meta_phys {
+                            Some(m) => meta_set_accounted_4k(m, true),
+                            None => phys_shard.set_accounted_4k(phys_aligned, true),
+                        }
                         let _ = crate::reclaim::lru_mark_accessed_sync(phys_aligned);
                     } else if had_accounted_4k_before && !has_4k_after {
+                        match meta_phys {
+                            Some(m) => meta_set_accounted_4k(m, false),
+                            None => phys_shard.set_accounted_4k(phys_aligned, false),
+                        }
                         crate::reclaim::lru_anon_account_remove_sync(phys_aligned, 1);
                     }
                 } else {
-                    let huge_covered = match head_opt.as_deref() {
-                        Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
-                        None => phys_shard.has_anon_huge_2m(huge_head),
+                    let huge_covered = match meta_head {
+                        Some(m) => meta_has_anon_2m(m),
+                        None => match head_opt.as_deref() {
+                            Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
+                            None => phys_shard.has_anon_huge_2m(huge_head),
+                        },
                     };
-                    let has_4k_after = phys_shard.has_anon_4k(phys_aligned);
+                    let has_4k_after = match meta_phys {
+                        Some(m) => meta_has_anon_4k(m),
+                        None => phys_shard.has_anon_4k(phys_aligned),
+                    };
                     if huge_covered {
                         if had_accounted_4k_before {
-                            phys_shard.set_accounted_4k(phys_aligned, false);
+                            match meta_phys {
+                                Some(m) => meta_set_accounted_4k(m, false),
+                                None => phys_shard.set_accounted_4k(phys_aligned, false),
+                            }
                             crate::reclaim::lru_anon_account_remove_sync(phys_aligned, 1);
                         }
                         if (pub_flags & RMAP_FLAG_ANON) != 0 {
                             let _ = crate::reclaim::lru_mark_accessed_sync(huge_head);
                         }
                     } else if !had_accounted_4k_before && has_4k_after {
-                        phys_shard.set_accounted_4k(phys_aligned, true);
+                        match meta_phys {
+                            Some(m) => meta_set_accounted_4k(m, true),
+                            None => phys_shard.set_accounted_4k(phys_aligned, true),
+                        }
                         crate::reclaim::lru_anon_account_add_sync(phys_aligned, false, false, 1);
                     } else if had_accounted_4k_before && has_4k_after {
-                        phys_shard.set_accounted_4k(phys_aligned, true);
+                        match meta_phys {
+                            Some(m) => meta_set_accounted_4k(m, true),
+                            None => phys_shard.set_accounted_4k(phys_aligned, true),
+                        }
                         let _ = crate::reclaim::lru_mark_accessed_sync(phys_aligned);
                     } else if had_accounted_4k_before && !has_4k_after {
+                        match meta_phys {
+                            Some(m) => meta_set_accounted_4k(m, false),
+                            None => phys_shard.set_accounted_4k(phys_aligned, false),
+                        }
                         crate::reclaim::lru_anon_account_remove_sync(phys_aligned, 1);
                     }
                 }
             }
-            Ok(inserted_new)
+            insert_res.map(|prev| prev.is_none())
         });
         if let Some(active_hint) = reconcile_after {
             self.reconcile_block_subpages_lru(huge_head, active_hint);
@@ -702,6 +882,7 @@ impl RmapTable {
         phys_addr: u64,
         as_id: u64,
         va: usize,
+        is_huge_hint: bool,
         sync_global_lru: bool,
     ) -> Option<(u8, bool)> {
         let phys_aligned = phys_addr & !0xfff;
@@ -709,36 +890,91 @@ impl RmapTable {
         let huge_head = phys_aligned & !0x1f_ffff;
         let idx_phys = Self::shard_idx(phys_aligned);
         let idx_head = Self::shard_idx(huge_head);
+        let meta_phys = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(phys_aligned)
+        } else {
+            None
+        };
+        let meta_head = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(huge_head)
+        } else {
+            None
+        };
 
         let mut reconcile_after: Option<bool> = None;
         let removed =
             with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, _head_opt| {
                 let had_huge_before = if phys_aligned == huge_head {
-                    phys_shard.has_anon_huge_2m(huge_head)
+                    match meta_head {
+                        Some(m) => meta_has_anon_2m(m),
+                        None => phys_shard.has_anon_huge_2m(huge_head),
+                    }
                 } else {
                     false
                 };
-                let had_accounted_4k_before = phys_shard.has_accounted_4k(phys_aligned);
-                let rem = phys_shard.remove(phys_aligned, as_id, va_aligned)?;
-                if sync_global_lru {
+                let had_accounted_4k_before = match meta_phys {
+                    Some(m) => meta_has_accounted_4k(m),
+                    None => phys_shard.has_accounted_4k(phys_aligned),
+                };
+                let rem = phys_shard.remove(phys_aligned, as_id, va_aligned);
+                let overflow_fallback = rem.is_none() && phys_shard.overflow_drops > 0;
+                if let Some(m) = meta_phys {
+                    if let Some((removed_flags, _)) = rem {
+                        let (d4, d2) = flag_anon_class(
+                            phys_aligned,
+                            huge_head,
+                            removed_flags & RMAP_PUBLIC_FLAG_MASK,
+                        );
+                        meta_adjust_counts(m, -d4, -d2);
+                    } else if overflow_fallback {
+                        if is_huge_hint && phys_aligned == huge_head {
+                            meta_adjust_counts(m, 0, -1);
+                        } else {
+                            meta_adjust_counts(m, -1, 0);
+                        }
+                    }
+                }
+                if sync_global_lru && (rem.is_some() || (overflow_fallback && meta_phys.is_some()))
+                {
                     if phys_aligned == huge_head {
-                        let has_huge_after = phys_shard.has_anon_huge_2m(huge_head);
-                        let has_4k_after = phys_shard.has_anon_4k(huge_head);
+                        let has_huge_after = match meta_head {
+                            Some(m) => meta_has_anon_2m(m),
+                            None => phys_shard.has_anon_huge_2m(huge_head),
+                        };
+                        let has_4k_after = match meta_phys {
+                            Some(m) => meta_has_anon_4k(m),
+                            None => phys_shard.has_anon_4k(huge_head),
+                        };
                         if had_huge_before && !has_huge_after {
                             if has_4k_after {
-                                phys_shard.set_accounted_4k(huge_head, true);
+                                match meta_phys {
+                                    Some(m) => meta_set_accounted_4k(m, true),
+                                    None => phys_shard.set_accounted_4k(huge_head, true),
+                                }
                             }
                             let was_active =
                                 crate::reclaim::lru_demote_huge_head_sync(huge_head, has_4k_after);
                             reconcile_after = Some(was_active);
                         } else if !has_huge_after && had_accounted_4k_before && !has_4k_after {
+                            if let Some(m) = meta_phys {
+                                meta_set_accounted_4k(m, false);
+                            }
                             crate::reclaim::lru_anon_account_remove_sync(phys_aligned, 1);
                         }
-                    } else if had_accounted_4k_before && !phys_shard.has_anon_4k(phys_aligned) {
-                        crate::reclaim::lru_anon_account_remove_sync(phys_aligned, 1);
+                    } else {
+                        let has_4k_after = match meta_phys {
+                            Some(m) => meta_has_anon_4k(m),
+                            None => phys_shard.has_anon_4k(phys_aligned),
+                        };
+                        if had_accounted_4k_before && !has_4k_after {
+                            if let Some(m) = meta_phys {
+                                meta_set_accounted_4k(m, false);
+                            }
+                            crate::reclaim::lru_anon_account_remove_sync(phys_aligned, 1);
+                        }
                     }
                 }
-                Some(rem)
+                rem
             });
         if let Some(active_hint) = reconcile_after {
             self.reconcile_block_subpages_lru(huge_head, active_hint);
@@ -755,17 +991,36 @@ impl RmapTable {
         let huge_head = phys_aligned & !0x1f_ffff;
         let idx_phys = Self::shard_idx(phys_aligned);
         let idx_head = Self::shard_idx(huge_head);
+        let meta_phys = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(phys_aligned)
+        } else {
+            None
+        };
+        let meta_head = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(huge_head)
+        } else {
+            None
+        };
 
         let mut reconcile_after: Option<bool> = None;
         let (removed, had_anon) =
             with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, _head_opt| {
                 let had_huge_before = if phys_aligned == huge_head {
-                    phys_shard.has_anon_huge_2m(huge_head)
+                    match meta_head {
+                        Some(m) => meta_has_anon_2m(m),
+                        None => phys_shard.has_anon_huge_2m(huge_head),
+                    }
                 } else {
                     false
                 };
-                let had_accounted_4k_before = phys_shard.has_accounted_4k(phys_aligned);
+                let had_accounted_4k_before = match meta_phys {
+                    Some(m) => meta_has_accounted_4k(m),
+                    None => phys_shard.has_accounted_4k(phys_aligned),
+                };
                 let (removed, had_anon) = phys_shard.remove_all_for_frame(phys_aligned);
+                if let Some(m) = meta_phys {
+                    m.store(0, Ordering::Relaxed);
+                }
                 if sync_global_lru {
                     if phys_aligned == huge_head && had_huge_before {
                         let was_active =
@@ -796,7 +1051,8 @@ impl RmapTable {
 
     /// Remove the reverse mapping `(phys_addr, as_id, va)`.
     pub fn remove(&self, phys_addr: u64, as_id: u64, va: usize) -> bool {
-        self.remove_internal(phys_addr, as_id, va, false).is_some()
+        self.remove_internal(phys_addr, as_id, va, false, false)
+            .is_some()
     }
 
     /// Remove all reverse mappings referencing `phys_addr` (e.g., on final frame free).
@@ -861,7 +1117,14 @@ impl RmapTable {
                 sync_global_lru,
             );
         }
-        let _ = self.add_internal(base_aligned, as_id, va_aligned, leaf_flags, sync_global_lru);
+        let _ = self.add_or_split_head_internal(
+            base_aligned,
+            as_id,
+            va_aligned,
+            leaf_flags,
+            true,
+            sync_global_lru,
+        );
     }
 
     /// Atomically replace a single 2 MiB huge reverse-mapping entry with 512
@@ -1038,7 +1301,17 @@ pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
 #[inline]
 pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
     KERNEL_RMAP
-        .remove_internal(phys_addr, as_id, va, true)
+        .remove_internal(phys_addr, as_id, va, false, true)
+        .is_some()
+}
+
+/// Remove a 2 MiB huge-page reverse mapping `(base_phys, as_id, va_2m)`.
+/// Passing the huge-page hint lets per-frame anonymous mapcount accounting
+/// debit the 2 MiB refcount cleanly even if the rmap shard previously overflowed.
+#[inline]
+pub fn rmap_remove_huge_2m(base_phys: u64, as_id: u64, va_2m: usize) -> bool {
+    KERNEL_RMAP
+        .remove_internal(base_phys, as_id, va_2m, true, true)
         .is_some()
 }
 
@@ -1253,6 +1526,52 @@ mod tests {
         // A 2 MiB-aligned frame hashing to an untouched shard still reports `incomplete = false`.
         let untouched = 0x0060_0000u64;
         assert!(!table.mapping_count_checked(untouched).incomplete);
+
+        // Verify per-frame anonymous mapcount metadata preserves exact anonymous
+        // residency even when a shard saturates and drops rmap entries.
+        const TEST_BASE: u64 = 0x1000_0000;
+        const BACKING_PAGES: usize = 9000;
+        let backing: alloc::vec::Vec<core::sync::atomic::AtomicU32> = (0..BACKING_PAGES)
+            .map(|_| core::sync::atomic::AtomicU32::new(0))
+            .collect();
+        let mut shard0_frames = alloc::vec::Vec::new();
+        for p in 0..BACKING_PAGES {
+            let phys = TEST_BASE + (p as u64) * 4096;
+            if RmapTable::shard_idx(phys) == 0 {
+                shard0_frames.push(phys);
+                if shard0_frames.len() == RMAP_SLOTS_PER_SHARD + 16 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 16);
+
+        let sat_table = RmapTable::new();
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+            for (i, &phys) in shard0_frames.iter().enumerate() {
+                let ok = sat_table
+                    .add_internal(phys, 77, 0x3000_0000 + i * 4096, RMAP_FLAG_ANON, true)
+                    .is_ok();
+                if i < RMAP_SLOTS_PER_SHARD {
+                    assert!(ok);
+                } else {
+                    assert!(!ok, "expected shard overflow past RMAP_SLOTS_PER_SHARD");
+                }
+            }
+            assert_eq!(sat_table.stats().overflow_drops, 16);
+            let (act, inact) = crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES);
+            assert_eq!(act + inact, RMAP_SLOTS_PER_SHARD + 16);
+
+            // Removing all mappings — including the 16 overflowed entries — debits
+            // every frame cleanly back to zero.
+            for (i, &phys) in shard0_frames.iter().enumerate() {
+                let _ = sat_table.remove_internal(phys, 77, 0x3000_0000 + i * 4096, false, true);
+            }
+            let (act_end, inact_end) =
+                crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES);
+            assert_eq!(act_end + inact_end, 0);
+            assert!(backing.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+        });
     }
 
     #[test]
