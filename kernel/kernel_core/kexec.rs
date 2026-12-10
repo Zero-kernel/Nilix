@@ -346,14 +346,15 @@ fn align_up_4k(val: usize) -> Result<usize, SyscallError> {
 /// Parse an ELF64 x86-64 kernel image into page-aligned physical `StagedSegment`s
 /// for `kexec_file_load(2)`.
 ///
-/// Requires at least one loadable `PT_LOAD` (`p_type == 1`, `p_memsz > 0`)
-/// program header: header-only ELFs with `e_phnum == 0` are rejected with
-/// `ENOEXEC` so the file-load path never stages or jumps into raw ELF header
-/// bytes. Extracts each `PT_LOAD` segment at its page-aligned `p_paddr`
-/// (falling back to `p_vaddr` if `p_paddr == 0`), preserving sub-page leading
-/// offsets and trailing BSS (`p_memsz > p_filesz`), and translates `e_entry`
-/// (regardless of lower-half or high-half address) to its physical address via
-/// the containing `PT_LOAD` segment.
+/// Direct 64-bit `machine_kexec` enters the image under an identity-mapped
+/// PML4 (`va == pa`), so `kexec_file_load` requires:
+/// - At least one loadable `PT_LOAD` (`p_type == 1`, `p_memsz > 0`) segment
+///   (header-only ELFs with `e_phnum == 0` are rejected with `ENOEXEC`).
+/// - Identity-mapped physical addressing for every `PT_LOAD` segment
+///   (`p_vaddr < KEXEC_MAX_IDENTITY_PHYS`, and `p_paddr == 0 || p_paddr == p_vaddr`)
+///   so linked symbol references match the identity PML4 1:1.
+/// - `e_entry` pointing into executable (`PF_X`), file-backed bytes
+///   (`p_vaddr <= e_entry < p_vaddr + p_filesz`) of a loaded `PT_LOAD` segment.
 pub fn parse_elf64_load_segments(
     bytes: &[u8],
 ) -> Result<(usize, Vec<StagedSegment>), SyscallError> {
@@ -378,6 +379,7 @@ pub fn parse_elf64_load_segments(
     }
 
     const PT_LOAD: u32 = 1;
+    const PF_X: u32 = 1;
     let mut staged: Vec<StagedSegment> = Vec::new();
     let mut total_bufsz: usize = 0;
     let mut total_memsz: usize = 0;
@@ -390,6 +392,7 @@ pub fn parse_elf64_load_segments(
         if p_type != PT_LOAD {
             continue;
         }
+        let p_flags = u32::from_le_bytes(ph[4..8].try_into().unwrap());
         let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap()) as usize;
         let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap()) as usize;
         let p_paddr = u64::from_le_bytes(ph[24..32].try_into().unwrap()) as usize;
@@ -412,19 +415,23 @@ pub fn parse_elf64_load_segments(
             return Err(SyscallError::ENOEXEC);
         }
 
-        // Always resolve `e_entry` through its containing PT_LOAD segment
-        // regardless of whether `e_entry` is in the lower half or high half.
-        let raw_phys = if p_paddr != 0 { p_paddr } else { p_vaddr };
-        if resolved_entry.is_none() {
-            if let Some(vaddr_end) = p_vaddr.checked_add(p_memsz) {
-                if raw_entry >= p_vaddr && raw_entry < vaddr_end {
-                    let phys_entry = raw_phys
-                        .checked_add(raw_entry - p_vaddr)
-                        .ok_or(SyscallError::ENOEXEC)?;
-                    if phys_entry == 0 || (phys_entry as u64) >= KEXEC_MAX_IDENTITY_PHYS {
+        // Enforce identity-mapped physical-entry ELF64 contract: the kexec
+        // trampoline installs an identity PML4 (`va == pa`), so reject images
+        // whose linked `p_vaddr` differs from `p_paddr` or lies in high-half VA.
+        if (p_vaddr as u64) >= KEXEC_MAX_IDENTITY_PHYS || (p_paddr != 0 && p_paddr != p_vaddr) {
+            return Err(SyscallError::ENOEXEC);
+        }
+        let raw_phys = p_vaddr;
+
+        // Require `e_entry` to point into executable (`PF_X`), file-backed
+        // (`< p_filesz`) bytes rather than non-executable or BSS-only tails.
+        if resolved_entry.is_none() && (p_flags & PF_X) != 0 && p_filesz > 0 {
+            if let Some(filesz_end) = p_vaddr.checked_add(p_filesz) {
+                if raw_entry >= p_vaddr && raw_entry < filesz_end {
+                    if raw_entry == 0 || (raw_entry as u64) >= KEXEC_MAX_IDENTITY_PHYS {
                         return Err(SyscallError::ENOEXEC);
                     }
-                    resolved_entry = Some(phys_entry);
+                    resolved_entry = Some(raw_entry);
                 }
             }
         }
@@ -792,15 +799,36 @@ mod machine {
         Ok(())
     }
 
+    /// Plan-scoped RAII holder for colliding physical frames set aside across
+    /// the entire `prepare_kexec_plan` pass. Keeping rejected destination pages
+    /// out of the buddy allocator until preparation finishes prevents repeated
+    /// alloc/scrub/free thrashing on every subsequent page allocation.
+    struct RejectedFramesGuard {
+        frames: Vec<PhysFrame<Size4KiB>>,
+    }
+
+    impl RejectedFramesGuard {
+        fn new() -> Self {
+            Self { frames: Vec::new() }
+        }
+    }
+
+    impl Drop for RejectedFramesGuard {
+        fn drop(&mut self) {
+            if !self.frames.is_empty() {
+                mm::buddy_allocator::free_physical_pages_batch(&self.frames);
+            }
+        }
+    }
+
     /// Allocate a single 4 KiB physical frame guaranteed not to overlap any
     /// destination segment range and guaranteed accessible via the direct map
-    /// and 4-level identity page tables.
+    /// and 4-level identity page tables. Colliding frames are retained in
+    /// `rejected` for the duration of the preparation pass.
     fn alloc_non_overlapping_frame(
         dest_ranges: &[(u64, u64)],
+        rejected: &mut RejectedFramesGuard,
     ) -> Result<PhysFrame<Size4KiB>, SyscallError> {
-        let mut rejected: Vec<PhysFrame<Size4KiB>> = Vec::new();
-        let mut found: Option<PhysFrame<Size4KiB>> = None;
-
         for _ in 0..MAX_COLLISION_RETRIES {
             let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
                 break;
@@ -810,20 +838,15 @@ mod machine {
             let identity_ok =
                 phys.saturating_add(KEXEC_PAGE_SIZE as u64) <= KEXEC_MAX_IDENTITY_PHYS;
             if direct_ok && identity_ok && !frame_overlaps_destinations(phys, dest_ranges) {
-                found = Some(frame);
-                break;
+                return Ok(frame);
             }
-            if rejected.try_reserve(1).is_err() {
+            if rejected.frames.try_reserve(1).is_err() {
                 mm::buddy_allocator::free_physical_pages_batch(&[frame]);
                 break;
             }
-            rejected.push(frame);
+            rejected.frames.push(frame);
         }
-
-        if !rejected.is_empty() {
-            mm::buddy_allocator::free_physical_pages_batch(&rejected);
-        }
-        found.ok_or(SyscallError::ENOMEM)
+        Err(SyscallError::ENOMEM)
     }
 
     /// Zero a 4 KiB physical frame through the kernel direct map.
@@ -884,6 +907,7 @@ mod machine {
         leaf_flags: u64,
         dest_ranges: &[(u64, u64)],
         pt_frames: &mut Vec<PhysFrame<Size4KiB>>,
+        rejected: &mut RejectedFramesGuard,
     ) -> Result<(), SyscallError> {
         debug_assert_eq!(va & 0xfff, 0);
         debug_assert_eq!(pa & 0xfff, 0);
@@ -904,7 +928,7 @@ mod machine {
             if (cur & PTE_PRESENT) != 0 {
                 table_phys = cur & PTE_ADDR_MASK;
             } else {
-                let next = alloc_non_overlapping_frame(dest_ranges)?;
+                let next = alloc_non_overlapping_frame(dest_ranges, rejected)?;
                 zero_phys_frame(next);
                 pt_frames.try_reserve(1).map_err(|_| {
                     mm::buddy_allocator::free_physical_pages_batch(&[next]);
@@ -967,8 +991,12 @@ mod machine {
             return Err(SyscallError::EINVAL);
         }
 
+        // Keep colliding frames set aside across the entire preparation pass;
+        // `rejected` frees them cleanly on both success and failure.
+        let mut rejected = RejectedFramesGuard::new();
+
         // 1. Allocate control page (trampoline code at offset 0, stack at top).
-        let control_page = alloc_non_overlapping_frame(&dest_ranges)?;
+        let control_page = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
         unsafe {
             zero_phys_frame(control_page);
             let dst = mm::phys_to_virt(control_page.start_address()).as_mut_ptr::<u8>();
@@ -976,7 +1004,7 @@ mod machine {
         }
 
         // 2. Allocate PML4 root page immediately so PreparedKexecPlan owns everything.
-        let pml4_frame = match alloc_non_overlapping_frame(&dest_ranges) {
+        let pml4_frame = match alloc_non_overlapping_frame(&dest_ranges, &mut rejected) {
             Ok(f) => f,
             Err(e) => {
                 mm::buddy_allocator::free_physical_pages_batch(&[control_page]);
@@ -1022,7 +1050,7 @@ mod machine {
                 if slice.is_empty() || slice.iter().all(|&b| b == 0) {
                     entries.push(IND_ZERO);
                 } else {
-                    let src_frame = alloc_non_overlapping_frame(&dest_ranges)?;
+                    let src_frame = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
                     unsafe {
                         zero_phys_frame(src_frame);
                         let dst = mm::phys_to_virt(src_frame.start_address()).as_mut_ptr::<u8>();
@@ -1051,7 +1079,7 @@ mod machine {
             .try_reserve_exact(ind_page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
         for _ in 0..ind_page_count {
-            let f = alloc_non_overlapping_frame(&dest_ranges)?;
+            let f = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
             unsafe { zero_phys_frame(f) };
             ind_phys_addrs.push(f.start_address().as_u64());
             plan.ind_pages.push(f);
@@ -1078,6 +1106,7 @@ mod machine {
                 rw_exec,
                 &dest_ranges,
                 &mut plan.pt_frames,
+                &mut rejected,
             )?;
 
             // 5b. Indirection pages identity mappings.
@@ -1088,20 +1117,35 @@ mod machine {
                     ro_exec,
                     &dest_ranges,
                     &mut plan.pt_frames,
+                    &mut rejected,
                 )?;
             }
 
             // 5c. Staged source pages identity mappings.
             for frame in &plan.src_pages {
                 let p = frame.start_address().as_u64();
-                map_4k_in_kexec_pml4(p, p, ro_exec, &dest_ranges, &mut plan.pt_frames)?;
+                map_4k_in_kexec_pml4(
+                    p,
+                    p,
+                    ro_exec,
+                    &dest_ranges,
+                    &mut plan.pt_frames,
+                    &mut rejected,
+                )?;
             }
 
             // 5d. All destination segment pages identity mappings.
             for &(start, end) in &dest_ranges {
                 let mut cur = start;
                 while cur < end {
-                    map_4k_in_kexec_pml4(cur, cur, rw_exec, &dest_ranges, &mut plan.pt_frames)?;
+                    map_4k_in_kexec_pml4(
+                        cur,
+                        cur,
+                        rw_exec,
+                        &dest_ranges,
+                        &mut plan.pt_frames,
+                        &mut rejected,
+                    )?;
                     cur += KEXEC_PAGE_SIZE as u64;
                 }
             }
@@ -1113,6 +1157,7 @@ mod machine {
                 rw_exec,
                 &dest_ranges,
                 &mut plan.pt_frames,
+                &mut rejected,
             )?;
 
             // 5f. Transition mapping for the live kernel's `kexec_switch_and_jump`
@@ -1123,7 +1168,14 @@ mod machine {
             let mut va = first_switch_page;
             loop {
                 let pa = translate_active_va_to_phys(va).ok_or(SyscallError::EFAULT)?;
-                map_4k_in_kexec_pml4(va, pa & !0xfff, ro_exec, &dest_ranges, &mut plan.pt_frames)?;
+                map_4k_in_kexec_pml4(
+                    va,
+                    pa & !0xfff,
+                    ro_exec,
+                    &dest_ranges,
+                    &mut plan.pt_frames,
+                    &mut rejected,
+                )?;
                 if va >= last_switch_page {
                     break;
                 }
@@ -1332,8 +1384,13 @@ mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
 
+    /// Serialize hosted tests that mutate the global `NORMAL_IMAGE`/`CRASH_IMAGE`
+    /// slots under Cargo's default parallel test runner.
+    static KEXEC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn kexec_segment_validation_and_slots() {
+        let _serial = KEXEC_TEST_LOCK.lock();
         unload_image(false);
         unload_image(true);
         assert!(!has_loaded_image(false));
@@ -1535,7 +1592,9 @@ mod tests {
 
     #[test]
     fn kexec_parse_elf64_pt_load_segments_and_entry_translation() {
-        // 1. High-half ELF64 with two PT_LOAD segments.
+        // 1. Valid identity-mapped physical-entry ELF64 with two PT_LOAD segments:
+        //    Seg 0 (.text, PF_R|PF_X): vaddr=paddr=0x100000, filesz=16, memsz=4096
+        //    Seg 1 (.data+.bss, PF_R|PF_W): vaddr=paddr=0x200100, filesz=8, memsz=8192
         let mut elf = alloc::vec![0u8; 512];
         elf[0..4].copy_from_slice(b"\x7fELF");
         elf[4] = 2; // ELFCLASS64
@@ -1543,15 +1602,16 @@ mod tests {
         elf[6] = 1; // EV_CURRENT
         elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
         elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-        elf[24..32].copy_from_slice(&0xffff_ffff_8010_0008u64.to_le_bytes()); // e_entry
+        elf[24..32].copy_from_slice(&0x10_0008u64.to_le_bytes()); // e_entry inside filesz
         elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
 
         let ph0 = 64;
         elf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
         elf[ph0 + 8..ph0 + 16].copy_from_slice(&256u64.to_le_bytes());
-        elf[ph0 + 16..ph0 + 24].copy_from_slice(&0xffff_ffff_8010_0000u64.to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&0x10_0000u64.to_le_bytes());
         elf[ph0 + 24..ph0 + 32].copy_from_slice(&0x10_0000u64.to_le_bytes());
         elf[ph0 + 32..ph0 + 40].copy_from_slice(&16u64.to_le_bytes());
         elf[ph0 + 40..ph0 + 48].copy_from_slice(&4096u64.to_le_bytes());
@@ -1559,8 +1619,9 @@ mod tests {
 
         let ph1 = 120;
         elf[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W (non-exec)
         elf[ph1 + 8..ph1 + 16].copy_from_slice(&320u64.to_le_bytes());
-        elf[ph1 + 16..ph1 + 24].copy_from_slice(&0xffff_ffff_8020_0100u64.to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&0x20_0100u64.to_le_bytes());
         elf[ph1 + 24..ph1 + 32].copy_from_slice(&0x20_0100u64.to_le_bytes());
         elf[ph1 + 32..ph1 + 40].copy_from_slice(&8u64.to_le_bytes());
         elf[ph1 + 40..ph1 + 48].copy_from_slice(&8192u64.to_le_bytes());
@@ -1578,39 +1639,40 @@ mod tests {
         assert!(segs[1].data[..0x100].iter().all(|&b| b == 0));
         assert_eq!(&segs[1].data[0x100..], &[0x5Au8; 8]);
 
-        // 2. Lower-half ELF64 linked at vaddr 0x400000, loaded at paddr 0x100000:
-        //    e_entry = 0x400080 must translate to physical 0x100080.
-        let mut low_elf = alloc::vec![0u8; 320];
-        low_elf[0..4].copy_from_slice(b"\x7fELF");
-        low_elf[4] = 2;
-        low_elf[5] = 1;
-        low_elf[6] = 1;
-        low_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
-        low_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
-        low_elf[24..32].copy_from_slice(&0x40_0080u64.to_le_bytes());
-        low_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
-        low_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-        low_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
-        low_elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        low_elf[72..80].copy_from_slice(&192u64.to_le_bytes()); // p_offset
-        low_elf[80..88].copy_from_slice(&0x40_0000u64.to_le_bytes()); // p_vaddr
-        low_elf[88..96].copy_from_slice(&0x10_0000u64.to_le_bytes()); // p_paddr
-        low_elf[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
-        low_elf[104..112].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
-
-        let (low_entry, low_segs) = parse_elf64_load_segments(&low_elf).unwrap();
-        assert_eq!(low_entry, 0x10_0080);
-        assert_eq!(low_segs.len(), 1);
-        assert_eq!(low_segs[0].mem, 0x10_0000);
-
-        // 3. Unresolved e_entry outside every PT_LOAD segment must fail with ENOEXEC.
-        low_elf[24..32].copy_from_slice(&0x90_0000u64.to_le_bytes());
+        // 2. Entry in BSS-only tail (offset >= p_filesz) must be rejected.
+        let mut bss_entry = elf.clone();
+        bss_entry[24..32].copy_from_slice(&0x10_0100u64.to_le_bytes());
         assert_eq!(
-            parse_elf64_load_segments(&low_elf),
+            parse_elf64_load_segments(&bss_entry),
             Err(SyscallError::ENOEXEC)
         );
 
-        // 4. Header-only ELF (e_phnum == 0) must be rejected with ENOEXEC.
+        // 3. Entry in non-executable (no PF_X) segment must be rejected.
+        let mut nx_entry = elf.clone();
+        nx_entry[24..32].copy_from_slice(&0x20_0100u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&nx_entry),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 4. Non-identity-mapped ELF (p_vaddr != p_paddr or high-half VA) must
+        //    be rejected before installation.
+        let mut relocated = elf.clone();
+        relocated[ph0 + 16..ph0 + 24].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        relocated[24..32].copy_from_slice(&0x40_0008u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&relocated),
+            Err(SyscallError::ENOEXEC)
+        );
+        let mut high_half = elf.clone();
+        high_half[ph0 + 16..ph0 + 24].copy_from_slice(&0xffff_ffff_8010_0000u64.to_le_bytes());
+        high_half[24..32].copy_from_slice(&0xffff_ffff_8010_0008u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&high_half),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 5. Header-only ELF (e_phnum == 0) must be rejected with ENOEXEC.
         let mut hdr_only = [0u8; 64];
         hdr_only[0..4].copy_from_slice(b"\x7fELF");
         hdr_only[4] = 2;
@@ -1627,6 +1689,7 @@ mod tests {
 
     #[test]
     fn kexec_rollback_preserves_concurrent_unload_and_pre_handoff_ordering() {
+        let _serial = KEXEC_TEST_LOCK.lock();
         static PRE_HANDOFF_CALLED: AtomicBool = AtomicBool::new(false);
         fn mark_pre_handoff() {
             PRE_HANDOFF_CALLED.store(true, Ordering::SeqCst);
