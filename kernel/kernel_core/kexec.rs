@@ -561,6 +561,7 @@ const BP_OFF_EXT_RAMDISK_SIZE: usize = 0x0c4;
 const BP_OFF_EXT_CMDLINE_PTR: usize = 0x0c8;
 const BP_OFF_E820_ENTRIES: usize = 0x1e8;
 const BP_OFF_SETUP_SECTS: usize = 0x1f1;
+const BP_OFF_SYSSIZE: usize = 0x1f4;
 const BP_OFF_BOOT_FLAG: usize = 0x1fe;
 const BP_OFF_JUMP: usize = 0x200;
 const BP_OFF_HDR_MAGIC: usize = 0x202;
@@ -590,6 +591,19 @@ const BZIMAGE_DEFAULT_INITRD_ADDR_MAX: u32 = 0x37ff_ffff;
 const BZIMAGE_DEFAULT_ALIGNMENT: u64 = 0x0020_0000; // 2 MiB
 const BZIMAGE_TYPE_OF_LOADER_KEXEC: u8 = 0xff;
 const FOUR_GIB: u64 = 0x1_0000_0000;
+/// Linux `arch/x86/boot/compressed/pgtable_64.c` low-memory trampoline bounds.
+const BZIMAGE_BIOS_START_MIN: u64 = 0x0005_0000;
+const BZIMAGE_BIOS_START_MAX: u64 = 0x0009_f000;
+/// Exclusive upper bound of legacy conventional low RAM (640 KiB, below VGA/BIOS hole).
+const BZIMAGE_LOW_MEM_LIMIT: u64 = 0x000a_0000;
+/// Minimum contiguous page-aligned low RAM required for Linux's 32-bit paging
+/// trampoline (`0x5000` on Linux 5.15, `0x6000` on Linux 6.x; require `0x8000`
+/// for version margin).
+const BZIMAGE_TRAMPOLINE_MIN_BYTES: u64 = 0x8000;
+/// BIOS Data Area offsets read by Linux `find_trampoline_placement()` when
+/// `efi_info.efi_loader_signature` is zero.
+const BDA_OFF_EBDA_SEG: u64 = 0x040e;
+const BDA_OFF_BASE_MEM_KIB: u64 = 0x0413;
 
 /// Linux x86-64 `struct boot_e820_entry` (20 bytes packed).
 #[repr(C, packed)]
@@ -638,6 +652,48 @@ fn align_up_u64(val: u64, align: u64) -> Option<u64> {
     debug_assert!(align.is_power_of_two());
     let mask = align - 1;
     val.checked_add(mask).map(|v| v & !mask)
+}
+
+/// Compute the upper physical boundary `bios_start` that Linux's
+/// `find_trampoline_placement()` derives from the legacy BDA words at `0x40e`
+/// (EBDA segment) and `0x413` (conventional memory size in KiB).
+#[inline]
+fn bzimage_bios_start_from_bda(ebda_seg: u16, base_mem_kib: u16) -> u64 {
+    let ebda_start = (ebda_seg as u64) << 4;
+    let mut bios_start = (base_mem_kib as u64) << 10;
+    if !(BZIMAGE_BIOS_START_MIN..=BZIMAGE_BIOS_START_MAX).contains(&bios_start) {
+        bios_start = BZIMAGE_BIOS_START_MAX;
+    }
+    if ebda_start > BZIMAGE_BIOS_START_MIN && ebda_start < bios_start {
+        bios_start = ebda_start;
+    }
+    bios_start & !0xfff
+}
+
+/// Verify that the E820-visible usable RAM spans contain at least one
+/// page-aligned low-memory window of `BZIMAGE_TRAMPOLINE_MIN_BYTES` within
+/// `[KEXEC_PAGE_SIZE, bios_start]` for Linux's `paging_prepare()` trampoline.
+fn has_bzimage_low_trampoline_ram(ram_spans: &[(u64, u64)], bios_start: u64) -> bool {
+    let limit = bios_start.min(BZIMAGE_BIOS_START_MAX) & !0xfff;
+    if limit <= KEXEC_PAGE_SIZE as u64 {
+        return false;
+    }
+    for &(span_start, span_end) in ram_spans.iter().take(E820_MAX_ENTRIES_ZEROPAGE) {
+        if span_end <= span_start {
+            continue;
+        }
+        let Some(lo) = align_up_u64(
+            span_start.max(KEXEC_PAGE_SIZE as u64),
+            KEXEC_PAGE_SIZE as u64,
+        ) else {
+            continue;
+        };
+        let hi = span_end.min(limit) & !0xfff;
+        if hi > lo && (hi - lo) >= BZIMAGE_TRAMPOLINE_MIN_BYTES {
+            return true;
+        }
+    }
+    false
 }
 
 /// Find the lowest `[cand, cand + size)` window inside `ram_spans` that lies
@@ -718,11 +774,13 @@ pub fn parse_bzimage_load_segments_with_ram(
     }
 
     // Linux boot protocol requires `0xeb <rel8>` at 0x200 bounding `setup_header`.
+    // Protocol >= 2.12 mandates `xloadflags`, `pref_address`, and `init_size`
+    // inside `setup_header`, so reject truncated headers that omit `init_size`.
     if kernel_bytes[BP_OFF_JUMP] != 0xeb {
         return Err(SyscallError::ENOEXEC);
     }
     let hdr_end = 0x202usize + (kernel_bytes[BP_OFF_JUMP + 1] as usize);
-    if hdr_end < BP_OFF_CMDLINE_SIZE + 4 || hdr_end > payload_offset {
+    if hdr_end < BP_OFF_INIT_SIZE + 4 || hdr_end > payload_offset {
         return Err(SyscallError::ENOEXEC);
     }
     let setup_hdr_copy_end = hdr_end.min(BP_SETUP_HEADER_MAX_END);
@@ -775,24 +833,16 @@ pub fn parse_bzimage_load_segments_with_ram(
             .try_into()
             .unwrap(),
     ) as u64;
-    let pref_address = if version >= 0x020a && hdr_end >= BP_OFF_PREF_ADDRESS + 8 {
-        u64::from_le_bytes(
-            kernel_bytes[BP_OFF_PREF_ADDRESS..BP_OFF_PREF_ADDRESS + 8]
-                .try_into()
-                .unwrap(),
-        )
-    } else {
-        code32_start
-    };
-    let raw_init_size = if version >= 0x020a && hdr_end >= BP_OFF_INIT_SIZE + 4 {
-        u32::from_le_bytes(
-            kernel_bytes[BP_OFF_INIT_SIZE..BP_OFF_INIT_SIZE + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize
-    } else {
-        0
-    };
+    let pref_address = u64::from_le_bytes(
+        kernel_bytes[BP_OFF_PREF_ADDRESS..BP_OFF_PREF_ADDRESS + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let raw_init_size = u32::from_le_bytes(
+        kernel_bytes[BP_OFF_INIT_SIZE..BP_OFF_INIT_SIZE + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let raw_align = u32::from_le_bytes(
         kernel_bytes[BP_OFF_KERNEL_ALIGNMENT..BP_OFF_KERNEL_ALIGNMENT + 4]
             .try_into()
@@ -824,11 +874,25 @@ pub fn parse_bzimage_load_segments_with_ram(
     };
 
     let payload = &kernel_bytes[payload_offset..];
-    if (payload.len() as u64) <= BZIMAGE_ENTRY_64_OFFSET {
+    let syssize_paras = u32::from_le_bytes(
+        kernel_bytes[BP_OFF_SYSSIZE..BP_OFF_SYSSIZE + 4]
+            .try_into()
+            .unwrap(),
+    ) as u64;
+    let declared_payload_bytes = syssize_paras.checked_mul(16).ok_or(SyscallError::ENOEXEC)?;
+    if declared_payload_bytes <= BZIMAGE_ENTRY_64_OFFSET
+        || (payload.len() as u64) < declared_payload_bytes
+    {
+        return Err(SyscallError::ENOEXEC);
+    }
+    // Linux `startup_64` places its decompression scratch area and early stack
+    // relative to `boot_params.hdr.init_size`; require a non-zero `init_size`
+    // that covers at least the staged protected-mode payload.
+    if raw_init_size == 0 || raw_init_size < payload.len() {
         return Err(SyscallError::ENOEXEC);
     }
 
-    let kernel_memsz = align_up_4k(payload.len().max(raw_init_size))?;
+    let kernel_memsz = align_up_4k(raw_init_size)?;
     let cmdline_data_len = if cmdline.is_empty() {
         0
     } else {
@@ -1649,6 +1713,42 @@ mod machine {
             return Err(SyscallError::EINVAL);
         }
 
+        // For Linux bzImage handoff (`boot_params_phys != 0`), Linux's
+        // `paging_prepare()` -> `find_trampoline_placement()` always reads the
+        // legacy BDA words at physical `0x40e` and `0x413` when
+        // `efi_loader_signature == 0`, then saves/writes its 32-bit trampoline
+        // into low usable RAM below `bios_start`. Verify both page-0 access and
+        // writable low-RAM trampoline availability BEFORE any irreversible
+        // shutdown.
+        let mut low_ram_spans = [(0u64, 0u64); E820_MAX_ENTRIES_ZEROPAGE];
+        let mut low_ram_count = 0usize;
+        let mut alloc_avoid_ranges = Vec::new();
+        alloc_avoid_ranges
+            .try_reserve_exact(dest_ranges.len() + usize::from(image.boot_params_phys != 0))
+            .map_err(|_| SyscallError::ENOMEM)?;
+        alloc_avoid_ranges.extend_from_slice(&dest_ranges);
+        if image.boot_params_phys != 0 {
+            let page0_va = mm::phys_to_virt(PhysAddr::new(0)).as_u64();
+            if unsafe { translate_active_va_to_phys(page0_va) } != Some(0) {
+                return Err(SyscallError::ENOMEM);
+            }
+            let (ebda_seg, base_mem_kib) = unsafe {
+                let ebda = core::ptr::read_volatile(
+                    mm::phys_to_virt(PhysAddr::new(BDA_OFF_EBDA_SEG)).as_ptr::<u16>(),
+                );
+                let base_kib = core::ptr::read_volatile(
+                    mm::phys_to_virt(PhysAddr::new(BDA_OFF_BASE_MEM_KIB)).as_ptr::<u16>(),
+                );
+                (ebda, base_kib)
+            };
+            let bios_start = bzimage_bios_start_from_bda(ebda_seg, base_mem_kib);
+            low_ram_count = mm::copy_usable_ram_spans(&mut low_ram_spans);
+            if !has_bzimage_low_trampoline_ram(&low_ram_spans[..low_ram_count], bios_start) {
+                return Err(SyscallError::ENOMEM);
+            }
+            alloc_avoid_ranges.push((0, BZIMAGE_LOW_MEM_LIMIT));
+        }
+
         let code = (hooks.relocate_code)();
         if code.is_empty() || code.len() > KEXEC_CONTROL_CODE_MAX {
             return Err(SyscallError::EINVAL);
@@ -1663,7 +1763,7 @@ mod machine {
         let mut rejected = RejectedFramesGuard::new();
 
         // 1. Allocate control page (trampoline code at offset 0, stack at top).
-        let control_page = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
+        let control_page = alloc_non_overlapping_frame(&alloc_avoid_ranges, &mut rejected)?;
         unsafe {
             zero_phys_frame(control_page);
             let dst = mm::phys_to_virt(control_page.start_address()).as_mut_ptr::<u8>();
@@ -1671,7 +1771,7 @@ mod machine {
         }
 
         // 2. Allocate PML4 root page immediately so PreparedKexecPlan owns everything.
-        let pml4_frame = match alloc_non_overlapping_frame(&dest_ranges, &mut rejected) {
+        let pml4_frame = match alloc_non_overlapping_frame(&alloc_avoid_ranges, &mut rejected) {
             Ok(f) => f,
             Err(e) => {
                 mm::buddy_allocator::free_physical_pages_batch(&[control_page]);
@@ -1718,7 +1818,8 @@ mod machine {
                 if slice.is_empty() || slice.iter().all(|&b| b == 0) {
                     entries.push(IND_ZERO);
                 } else {
-                    let src_frame = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
+                    let src_frame =
+                        alloc_non_overlapping_frame(&alloc_avoid_ranges, &mut rejected)?;
                     unsafe {
                         zero_phys_frame(src_frame);
                         let dst = mm::phys_to_virt(src_frame.start_address()).as_mut_ptr::<u8>();
@@ -1747,7 +1848,7 @@ mod machine {
             .try_reserve_exact(ind_page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
         for _ in 0..ind_page_count {
-            let f = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
+            let f = alloc_non_overlapping_frame(&alloc_avoid_ranges, &mut rejected)?;
             unsafe { zero_phys_frame(f) };
             ind_phys_addrs.push(f.start_address().as_u64());
             plan.ind_pages.push(f);
@@ -1772,7 +1873,7 @@ mod machine {
                 ctrl_phys,
                 ctrl_phys,
                 rw_exec,
-                &dest_ranges,
+                &alloc_avoid_ranges,
                 &mut plan.pt_frames,
                 &mut rejected,
             )?;
@@ -1783,7 +1884,7 @@ mod machine {
                     ind_phys,
                     ind_phys,
                     ro_exec,
-                    &dest_ranges,
+                    &alloc_avoid_ranges,
                     &mut plan.pt_frames,
                     &mut rejected,
                 )?;
@@ -1796,7 +1897,7 @@ mod machine {
                     p,
                     p,
                     ro_exec,
-                    &dest_ranges,
+                    &alloc_avoid_ranges,
                     &mut plan.pt_frames,
                     &mut rejected,
                 )?;
@@ -1810,7 +1911,7 @@ mod machine {
                         cur,
                         cur,
                         rw_exec,
-                        &dest_ranges,
+                        &alloc_avoid_ranges,
                         &mut plan.pt_frames,
                         &mut rejected,
                     )?;
@@ -1823,7 +1924,7 @@ mod machine {
                 entry_page,
                 entry_page,
                 rw_exec,
-                &dest_ranges,
+                &alloc_avoid_ranges,
                 &mut plan.pt_frames,
                 &mut rejected,
             )?;
@@ -1840,7 +1941,7 @@ mod machine {
                     va,
                     pa & !0xfff,
                     ro_exec,
-                    &dest_ranges,
+                    &alloc_avoid_ranges,
                     &mut plan.pt_frames,
                     &mut rejected,
                 )?;
@@ -1850,6 +1951,41 @@ mod machine {
                 va = va
                     .checked_add(KEXEC_PAGE_SIZE as u64)
                     .ok_or(SyscallError::EINVAL)?;
+            }
+
+            // 5g. Low-memory identity mappings for Linux bzImage decompressor:
+            //     map physical page 0 (for BDA reads at 0x40e and 0x413) and
+            //     every usable low-RAM page below 640 KiB (writable+executable
+            //     for `paging_prepare()`'s 32-bit trampoline).
+            if image.boot_params_phys != 0 {
+                map_4k_in_kexec_pml4(
+                    0,
+                    0,
+                    ro_exec,
+                    &alloc_avoid_ranges,
+                    &mut plan.pt_frames,
+                    &mut rejected,
+                )?;
+                for &(span_start, span_end) in &low_ram_spans[..low_ram_count] {
+                    if span_start >= BZIMAGE_LOW_MEM_LIMIT || span_end <= span_start {
+                        continue;
+                    }
+                    let Some(mut cur) = align_up_u64(span_start, KEXEC_PAGE_SIZE as u64) else {
+                        continue;
+                    };
+                    let hi = span_end.min(BZIMAGE_LOW_MEM_LIMIT) & !0xfff;
+                    while cur < hi {
+                        map_4k_in_kexec_pml4(
+                            cur,
+                            cur,
+                            rw_exec,
+                            &alloc_avoid_ranges,
+                            &mut plan.pt_frames,
+                            &mut rejected,
+                        )?;
+                        cur += KEXEC_PAGE_SIZE as u64;
+                    }
+                }
             }
         }
 
@@ -2513,6 +2649,8 @@ mod tests {
             let payload_off = (sects + 1) * 512;
             let mut img = alloc::vec![0u8; payload_off + payload_len];
             img[BP_OFF_SETUP_SECTS] = setup_sects;
+            let syssize_paras = payload_len.div_ceil(16) as u32;
+            img[BP_OFF_SYSSIZE..BP_OFF_SYSSIZE + 4].copy_from_slice(&syssize_paras.to_le_bytes());
             img[BP_OFF_BOOT_FLAG..BP_OFF_BOOT_FLAG + 2]
                 .copy_from_slice(&BZIMAGE_BOOT_FLAG_MAGIC.to_le_bytes());
             img[BP_OFF_JUMP] = 0xeb;
@@ -2770,6 +2908,75 @@ mod tests {
         assert!(matches!(
             parse_bzimage_load_segments_with_ram(&non_reloc, &[], "", &ram_spans),
             Err(SyscallError::ENOMEM)
+        ));
+        // Truncated mid-payload (file shorter than `syssize * 16` paragraphs).
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&bz[..bz.len() - 512], &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Zero syssize rejected with ENOEXEC.
+        let mut zero_syssize = bz.clone();
+        zero_syssize[BP_OFF_SYSSIZE..BP_OFF_SYSSIZE + 4].fill(0);
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&zero_syssize, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Setup header too short to cover `init_size` (0x260..0x264).
+        let mut short_hdr = bz.clone();
+        short_hdr[BP_OFF_JUMP + 1] = 0x3a; // hdr_end = 0x23c
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&short_hdr, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Zero or undersized `init_size` rejected with ENOEXEC.
+        let zero_init_size = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            BZIMAGE_XLF_KERNEL_64,
+            1,
+            0x0100_0000,
+            0,
+            0x2000,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&zero_init_size, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        let small_init_size = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            BZIMAGE_XLF_KERNEL_64,
+            1,
+            0x0100_0000,
+            0x1000,
+            0x2000,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&small_init_size, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Low-memory trampoline BDA bound & RAM availability helpers.
+        assert_eq!(bzimage_bios_start_from_bda(0, 0), BZIMAGE_BIOS_START_MAX);
+        assert_eq!(bzimage_bios_start_from_bda(0x9fc0, 640), 0x9f000);
+        assert_eq!(bzimage_bios_start_from_bda(0x6000, 636), 0x60000);
+        assert_eq!(bzimage_bios_start_from_bda(0x4000, 512), 0x80000);
+        assert!(has_bzimage_low_trampoline_ram(
+            &[(0x0, 0x9f000), (0x0010_0000, 0x0400_0000)],
+            0x9f000
+        ));
+        assert!(!has_bzimage_low_trampoline_ram(
+            &[(0x0010_0000, 0x0400_0000)],
+            0x9f000
+        ));
+        assert!(!has_bzimage_low_trampoline_ram(
+            &[(0x0, 0x6000), (0x0010_0000, 0x0400_0000)],
+            0x9f000
+        ));
+        assert!(!has_bzimage_low_trampoline_ram(
+            &[(0x70000, 0x9f000), (0x0010_0000, 0x0400_0000)],
+            0x60000
         ));
         // Interior NUL or oversized cmdline rejected with EINVAL; exact `cmdline_size`
         // bytes (excluding NUL) is accepted per Linux boot protocol.
