@@ -120,6 +120,13 @@ struct RmapShard {
     slots: [RmapSlot; RMAP_SLOTS_PER_SHARD],
 }
 
+#[derive(Clone, Copy)]
+struct ShardInsertOutcome {
+    inserted_new: bool,
+    had_anon_before: bool,
+    has_anon_after: bool,
+}
+
 impl RmapShard {
     const fn new() -> Self {
         Self {
@@ -158,18 +165,43 @@ impl RmapShard {
         ((h ^ (h >> 27)) as usize) & (RMAP_BUCKETS_PER_SHARD - 1)
     }
 
-    fn insert(&mut self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> Result<bool, ()> {
+    fn insert(
+        &mut self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        flags: u8,
+    ) -> Result<ShardInsertOutcome, ()> {
         self.ensure_init();
         let b = Self::bucket_idx(phys_addr);
-        // Check for existing `(phys_addr, as_id, va)` entry (idempotent update).
+        // Scan the bucket chain for an existing `(phys_addr, as_id, va)` entry
+        // while tracking whether any mapping for `phys_addr` already holds
+        // `RMAP_FLAG_ANON` so callers can keep `GLOBAL_LRU` deduplicated per
+        // physical frame outside the shard lock.
+        let mut matched_idx = NONE_SLOT;
+        let mut had_anon_before = false;
+        let mut other_anon = false;
         let mut cur = self.buckets[b];
         while cur != NONE_SLOT {
-            let slot = &mut self.slots[cur as usize];
-            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
-                slot.flags = flags;
-                return Ok(false);
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == phys_addr {
+                let is_anon = (slot.flags & RMAP_FLAG_ANON) != 0;
+                had_anon_before |= is_anon;
+                if slot.as_id == as_id && slot.va == va {
+                    matched_idx = cur;
+                } else {
+                    other_anon |= is_anon;
+                }
             }
             cur = slot.hash_next;
+        }
+        if matched_idx != NONE_SLOT {
+            self.slots[matched_idx as usize].flags = flags;
+            return Ok(ShardInsertOutcome {
+                inserted_new: false,
+                had_anon_before,
+                has_anon_after: other_anon || (flags & RMAP_FLAG_ANON) != 0,
+            });
         }
 
         let idx = self.free_head;
@@ -188,12 +220,16 @@ impl RmapShard {
         slot.hash_next = self.buckets[b];
         self.buckets[b] = idx;
         self.count += 1;
-        Ok(true)
+        Ok(ShardInsertOutcome {
+            inserted_new: true,
+            had_anon_before,
+            has_anon_after: had_anon_before || (flags & RMAP_FLAG_ANON) != 0,
+        })
     }
 
-    fn remove(&mut self, phys_addr: u64, as_id: u64, va: usize) -> bool {
+    fn remove(&mut self, phys_addr: u64, as_id: u64, va: usize) -> Option<(u8, bool)> {
         if !self.initialized || self.count == 0 {
-            return false;
+            return None;
         }
         let b = Self::bucket_idx(phys_addr);
         let mut prev = NONE_SLOT;
@@ -202,6 +238,7 @@ impl RmapShard {
             let next = self.slots[cur as usize].hash_next;
             let slot = &self.slots[cur as usize];
             if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                let removed_flags = slot.flags;
                 if prev == NONE_SLOT {
                     self.buckets[b] = next;
                 } else {
@@ -213,25 +250,40 @@ impl RmapShard {
                 slot_mut.free_next = self.free_head;
                 self.free_head = cur;
                 self.count -= 1;
-                return true;
+
+                let mut has_remaining_anon = false;
+                if (removed_flags & RMAP_FLAG_ANON) != 0 {
+                    let mut scan = self.buckets[b];
+                    while scan != NONE_SLOT {
+                        let s = &self.slots[scan as usize];
+                        if s.phys_addr == phys_addr && (s.flags & RMAP_FLAG_ANON) != 0 {
+                            has_remaining_anon = true;
+                            break;
+                        }
+                        scan = s.hash_next;
+                    }
+                }
+                return Some((removed_flags, has_remaining_anon));
             }
             prev = cur;
             cur = next;
         }
-        false
+        None
     }
 
-    fn remove_all_for_frame(&mut self, phys_addr: u64) -> usize {
+    fn remove_all_for_frame(&mut self, phys_addr: u64) -> (usize, bool) {
         if !self.initialized || self.count == 0 {
-            return 0;
+            return (0, false);
         }
         let b = Self::bucket_idx(phys_addr);
         let mut removed = 0usize;
+        let mut had_anon = false;
         let mut prev = NONE_SLOT;
         let mut cur = self.buckets[b];
         while cur != NONE_SLOT {
             let next = self.slots[cur as usize].hash_next;
             if self.slots[cur as usize].phys_addr == phys_addr {
+                had_anon |= (self.slots[cur as usize].flags & RMAP_FLAG_ANON) != 0;
                 if prev == NONE_SLOT {
                     self.buckets[b] = next;
                 } else {
@@ -249,7 +301,7 @@ impl RmapShard {
             }
             cur = next;
         }
-        removed
+        (removed, had_anon)
     }
 
     fn lookup_flags(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
@@ -414,54 +466,72 @@ impl RmapTable {
         &self.shards[idx]
     }
 
-    /// Record that address space `as_id` maps physical frame `phys_addr` at `va`.
-    /// Returns `true` on insert or idempotent update, `false` on shard overflow.
-    pub fn add(&self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
+    fn add_internal(
+        &self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        flags: u8,
+    ) -> Result<ShardInsertOutcome, ()> {
         let phys_aligned = phys_addr & !0xfff;
         let va_aligned = va & !0xfff;
         let res = with_shard_lock(self.shard_for(phys_aligned), |shard| {
             shard.insert(phys_aligned, as_id, va_aligned, flags)
         });
         match res {
-            Ok(inserted_new) => {
-                if inserted_new {
+            Ok(outcome) => {
+                if outcome.inserted_new {
                     self.active_entries.fetch_add(1, Ordering::Relaxed);
                     self.inserts.fetch_add(1, Ordering::Relaxed);
                 }
-                true
+                Ok(outcome)
             }
             Err(()) => {
                 self.overflow_drops.fetch_add(1, Ordering::Relaxed);
-                false
+                Err(())
             }
         }
     }
 
-    /// Remove the reverse mapping `(phys_addr, as_id, va)`.
-    pub fn remove(&self, phys_addr: u64, as_id: u64, va: usize) -> bool {
+    fn remove_internal(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<(u8, bool)> {
         let phys_aligned = phys_addr & !0xfff;
         let va_aligned = va & !0xfff;
         let removed = with_shard_lock(self.shard_for(phys_aligned), |shard| {
             shard.remove(phys_aligned, as_id, va_aligned)
         });
-        if removed {
+        if removed.is_some() {
             self.active_entries.fetch_sub(1, Ordering::Relaxed);
             self.removals.fetch_add(1, Ordering::Relaxed);
         }
         removed
     }
 
-    /// Remove all reverse mappings referencing `phys_addr` (e.g., on final frame free).
-    pub fn remove_all_for_frame(&self, phys_addr: u64) -> usize {
+    fn remove_all_internal(&self, phys_addr: u64) -> (usize, bool) {
         let phys_aligned = phys_addr & !0xfff;
-        let removed = with_shard_lock(self.shard_for(phys_aligned), |shard| {
+        let (removed, had_anon) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
             shard.remove_all_for_frame(phys_aligned)
         });
         if removed > 0 {
             self.active_entries.fetch_sub(removed, Ordering::Relaxed);
             self.removals.fetch_add(removed as u64, Ordering::Relaxed);
         }
-        removed
+        (removed, had_anon)
+    }
+
+    /// Record that address space `as_id` maps physical frame `phys_addr` at `va`.
+    /// Returns `true` on insert or idempotent update, `false` on shard overflow.
+    pub fn add(&self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
+        self.add_internal(phys_addr, as_id, va, flags).is_ok()
+    }
+
+    /// Remove the reverse mapping `(phys_addr, as_id, va)`.
+    pub fn remove(&self, phys_addr: u64, as_id: u64, va: usize) -> bool {
+        self.remove_internal(phys_addr, as_id, va).is_some()
+    }
+
+    /// Remove all reverse mappings referencing `phys_addr` (e.g., on final frame free).
+    pub fn remove_all_for_frame(&self, phys_addr: u64) -> usize {
+        self.remove_all_internal(phys_addr).0
     }
 
     /// Look up the classification flags for a specific `(phys_addr, as_id, va)` mapping
@@ -491,30 +561,47 @@ impl RmapTable {
         None
     }
 
-    /// Atomically replace a single 2 MiB huge reverse-mapping entry with 512
-    /// equivalent 4 KiB entries under `split_state` protection: inserts the 512
-    /// subpage entries before removing the huge head entry, while tracking both
-    /// active split writers and generation transitions so concurrent checked
-    /// interior-frame lookups either retry cleanly or observe `incomplete = true`
-    /// even when multiple CPUs split huge pages simultaneously.
-    pub fn split_huge_2m(&self, base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u8) {
+    fn split_huge_2m_internal(
+        &self,
+        base_phys: u64,
+        as_id: u64,
+        va_2m: usize,
+        sub_flags: u8,
+        sync_global_lru: bool,
+    ) {
         let base_aligned = base_phys & !0x1f_ffff;
         let va_aligned = va_2m & !0x1f_ffff;
         let leaf_flags = sub_flags & !RMAP_FLAG_HUGE_2M;
 
         let _guard = SplitWriterGuard::enter(&self.split_state);
-        // Install subpages 1..512 FIRST, then replace the head entry (page 0)
-        // in place by removing the huge entry and adding the 4 KiB head entry.
+        // Install subpages 1..512 FIRST, then atomically update the head entry
+        // (page 0) in place from `HUGE_2M` to `leaf_flags` under its shard lock.
         for i in 1..512usize {
-            let _ = self.add(
-                base_aligned + (i as u64) * 4096,
-                as_id,
-                va_aligned + i * 4096,
-                leaf_flags,
-            );
+            let sub_phys = base_aligned + (i as u64) * 4096;
+            if let Ok(outcome) =
+                self.add_internal(sub_phys, as_id, va_aligned + i * 4096, leaf_flags)
+            {
+                if sync_global_lru {
+                    sync_global_lru_on_insert(sub_phys, outcome);
+                }
+            }
         }
-        let _ = self.remove(base_aligned, as_id, va_aligned);
-        let _ = self.add(base_aligned, as_id, va_aligned, leaf_flags);
+        if let Ok(outcome) = self.add_internal(base_aligned, as_id, va_aligned, leaf_flags) {
+            if sync_global_lru {
+                sync_global_lru_on_insert(base_aligned, outcome);
+            }
+        }
+    }
+
+    /// Atomically replace a single 2 MiB huge reverse-mapping entry with 512
+    /// equivalent 4 KiB entries under `split_state` protection: inserts the 512
+    /// subpage entries before clearing `RMAP_FLAG_HUGE_2M` on the head entry,
+    /// while tracking both active split writers and generation transitions so
+    /// concurrent checked interior-frame lookups either retry cleanly or
+    /// observe `incomplete = true` even when multiple CPUs split huge pages
+    /// simultaneously.
+    pub fn split_huge_2m(&self, base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u8) {
+        self.split_huge_2m_internal(base_phys, as_id, va_2m, sub_flags, false);
     }
 
     /// Copy up to `out.len()` reverse mappings for `phys_addr` (including any
@@ -670,24 +757,57 @@ impl RmapTable {
 /// Global kernel physical reverse-mapping table (`.bss`, zero heap).
 static KERNEL_RMAP: RmapTable = RmapTable::new();
 
+/// Keep `GLOBAL_LRU` synchronized with anonymous physical frame residency
+/// strictly outside any `RmapShard` lock. Fork-shared or re-mapped frames
+/// promote via `lru_mark_accessed` instead of double-inserting.
+#[inline]
+fn sync_global_lru_on_insert(phys_addr: u64, outcome: ShardInsertOutcome) {
+    let phys_aligned = phys_addr & !0xfff;
+    if !outcome.had_anon_before && outcome.has_anon_after {
+        crate::reclaim::lru_track_page(phys_aligned, crate::reclaim::LruPageKind::Anon);
+    } else if outcome.had_anon_before && outcome.has_anon_after {
+        let _ = crate::reclaim::lru_mark_accessed(phys_aligned);
+    } else if outcome.had_anon_before && !outcome.has_anon_after {
+        let _ = crate::reclaim::lru_untrack_page(phys_aligned);
+    }
+}
+
 #[inline]
 pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
-    KERNEL_RMAP.add(phys_addr, as_id, va, flags)
+    match KERNEL_RMAP.add_internal(phys_addr, as_id, va, flags) {
+        Ok(outcome) => {
+            sync_global_lru_on_insert(phys_addr, outcome);
+            true
+        }
+        Err(()) => false,
+    }
 }
 
 #[inline]
 pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
-    KERNEL_RMAP.remove(phys_addr, as_id, va)
+    match KERNEL_RMAP.remove_internal(phys_addr, as_id, va) {
+        Some((removed_flags, has_remaining_anon)) => {
+            if (removed_flags & RMAP_FLAG_ANON) != 0 && !has_remaining_anon {
+                let _ = crate::reclaim::lru_untrack_page(phys_addr & !0xfff);
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[inline]
 pub fn rmap_split_huge_2m(base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u8) {
-    KERNEL_RMAP.split_huge_2m(base_phys, as_id, va_2m, sub_flags);
+    KERNEL_RMAP.split_huge_2m_internal(base_phys, as_id, va_2m, sub_flags, true);
 }
 
 #[inline]
 pub fn rmap_remove_all_for_frame(phys_addr: u64) -> usize {
-    KERNEL_RMAP.remove_all_for_frame(phys_addr)
+    let (removed, had_anon) = KERNEL_RMAP.remove_all_internal(phys_addr);
+    if had_anon {
+        let _ = crate::reclaim::lru_untrack_page(phys_addr & !0xfff);
+    }
+    removed
 }
 
 #[inline]
@@ -753,6 +873,26 @@ mod tests {
         assert_eq!(table.remove_all_for_frame(frame), 1);
         assert_eq!(table.mapping_count(frame), 0);
         assert_eq!(table.stats().active_entries, 0);
+
+        // Verify global rmap helpers synchronize anonymous residency with
+        // `GLOBAL_LRU` (once per frame across shared mappings, promoted on
+        // second access, and untracked only when the final anon mapping drops).
+        let gframe = 0x01A0_0000u64;
+        assert!(!crate::reclaim::lru_mark_accessed(gframe));
+        assert!(rmap_add(gframe, 1001, 0x6000_0000, RMAP_FLAG_ANON));
+        assert!(crate::reclaim::lru_mark_accessed(gframe));
+        assert!(rmap_add(
+            gframe,
+            1002,
+            0x6000_0000,
+            RMAP_FLAG_ANON | RMAP_FLAG_SHARED
+        ));
+        assert!(rmap_remove(gframe, 1001, 0x6000_0000));
+        // Second mapping still holds the anon frame -> stays tracked in GLOBAL_LRU.
+        assert!(crate::reclaim::lru_mark_accessed(gframe));
+        assert!(rmap_remove(gframe, 1002, 0x6000_0000));
+        // Final anon mapping removed -> untracked from GLOBAL_LRU.
+        assert!(!crate::reclaim::lru_mark_accessed(gframe));
     }
 
     #[test]

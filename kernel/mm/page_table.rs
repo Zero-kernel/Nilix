@@ -5046,6 +5046,11 @@ impl PageTableManager {
                 .ignore();
             crate::tlb_shootdown::flush_page_local(page.start_address());
         }
+        if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            if let Some(phys) = self.translate_addr(page.start_address()) {
+                let _ = crate::reclaim::lru_mark_accessed(phys.as_u64());
+            }
+        }
 
         Ok(())
     }

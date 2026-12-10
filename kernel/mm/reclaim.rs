@@ -893,7 +893,8 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
     let (aged_scanned, _) = crate::page_cache::age_active_pages(age_budget);
     let evict_budget = 64usize.saturating_sub(aged_scanned);
     let out = crate::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
-    let mut reclaimed = out.reclaimed;
+    let lru_stolen = out.reclaimed;
+    let mut reclaimed = lru_stolen;
     if reclaimed < target {
         reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches_budgeted(
             target - reclaimed,
@@ -901,7 +902,7 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
     }
     record_kswapd_scan(
         aged_scanned.saturating_add(out.scanned) as u64,
-        reclaimed as u64,
+        lru_stolen as u64,
     );
     reclaimed
 }
@@ -915,7 +916,8 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
     let scan_budget = target.saturating_mul(2).clamp(64, 256);
     let out = crate::page_cache::reclaim_pages_budgeted(target, scan_budget, true);
     let mut scanned = aged_scanned.saturating_add(out.scanned);
-    let mut reclaimed = out.reclaimed;
+    let mut lru_stolen = out.reclaimed;
+    let mut reclaimed = lru_stolen;
     if reclaimed < target {
         reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches_budgeted(
             target - reclaimed,
@@ -924,11 +926,12 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
             let rem = target.saturating_sub(reclaimed);
             let out2 = crate::page_cache::reclaim_pages_budgeted(rem, scan_budget, true);
             scanned = scanned.saturating_add(out2.scanned);
+            lru_stolen = lru_stolen.saturating_add(out2.reclaimed);
             reclaimed = reclaimed.saturating_add(out2.reclaimed);
         }
     }
     PGSCAN_DIRECT.fetch_add(scanned as u64, Ordering::Relaxed);
-    PGSTEAL_DIRECT.fetch_add(reclaimed as u64, Ordering::Relaxed);
+    PGSTEAL_DIRECT.fetch_add(lru_stolen as u64, Ordering::Relaxed);
     reclaimed
 }
 

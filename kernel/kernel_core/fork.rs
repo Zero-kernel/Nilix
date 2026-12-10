@@ -3477,6 +3477,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                     debug_assert!(restored, "failed to restore unique COW claim");
                     return CowFaultResult::Fatal(CowFaultFailure::MappingFailed);
                 }
+                let _ = mm::reclaim::lru_mark_accessed(old_frame.start_address().as_u64());
                 if !PAGE_REF_COUNT.finish_unique_claim(old_frame.start_address().as_u64() as usize)
                 {
                     // Metadata corruption: restore the read-only PTE and the
