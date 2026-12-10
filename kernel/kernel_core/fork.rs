@@ -5190,16 +5190,17 @@ unsafe fn handle_private_anon_page_fault_locked(
     // policy; THP transparently falls back to 4 KiB on exhaustion or when a
     // 4 KiB PT already occupies the PDE.
     let va_2m = page_base & !(mm::HUGE_PAGE_2M_SIZE - 1);
+    let end_2m = va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE);
     let huge_policy = mm_state.huge_policy_for_2m_span(va_2m);
-    let thp_eligible = match mm::thp::thp_enabled_mode() {
-        mm::thp::ThpEnabledMode::Always => !mm_state
-            .range_has_nohuge_or_hugetlb(va_2m, va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE)),
-        mm::thp::ThpEnabledMode::Madvise => huge_policy == crate::process::HUGE_POLICY_THP,
-        mm::thp::ThpEnabledMode::Never => false,
-    };
+    let thp_eligible = !mm_state.range_has_uffd(va_2m, end_2m)
+        && match mm::thp::thp_enabled_mode() {
+            mm::thp::ThpEnabledMode::Always => !mm_state.range_has_nohuge_or_hugetlb(va_2m, end_2m),
+            mm::thp::ThpEnabledMode::Madvise => huge_policy == crate::process::HUGE_POLICY_THP,
+            mm::thp::ThpEnabledMode::Never => false,
+        };
     if (huge_policy == crate::process::HUGE_POLICY_HUGETLB || thp_eligible)
         && region_base <= va_2m
-        && region_base.saturating_add(region_len) >= va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE)
+        && region_base.saturating_add(region_len) >= end_2m
     {
         // Pre-check current page-table state under non-blocking PT_LOCK BEFORE
         // allocating a 2 MiB physical span so PT contention or an existing

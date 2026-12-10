@@ -200,10 +200,11 @@ pub fn khugepaged_max_ptes_none() -> usize {
 }
 
 pub fn set_khugepaged_max_ptes_none(max_none: usize) -> Result<(), ()> {
-    if max_none > 511 {
+    // Resident-only collapse currently requires all 512 leaves to be PRESENT.
+    if max_none != 0 {
         return Err(());
     }
-    KHUGEPAGED_MAX_PTES_NONE.store(max_none, Ordering::Release);
+    KHUGEPAGED_MAX_PTES_NONE.store(0, Ordering::Release);
     Ok(())
 }
 
@@ -329,6 +330,8 @@ mod tests {
         assert!(set_khugepaged_alloc_sleep_ms(MAX_SLEEP_MS + 1).is_err());
         assert!(set_khugepaged_pages_to_scan(0).is_err());
         assert!(set_khugepaged_pages_to_scan(MAX_PAGES_TO_SCAN + 1).is_err());
+        assert!(set_khugepaged_max_ptes_none(0).is_ok());
+        assert!(set_khugepaged_max_ptes_none(1).is_err());
         assert!(set_khugepaged_max_ptes_none(512).is_err());
 
         let prev_wp = has_active_thp_collapse_wp();

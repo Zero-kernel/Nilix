@@ -416,19 +416,31 @@ pub fn collapse_huge_2m_page(
             return CollapseOutcome::AllocFailed;
         }
     };
-    struct HugeFrameRollbackGuard(Option<PhysFrame<Size4KiB>>);
+    struct HugeFrameRollbackGuard {
+        frame: Option<PhysFrame<Size4KiB>>,
+        dirty: bool,
+    }
     impl Drop for HugeFrameRollbackGuard {
         fn drop(&mut self) {
-            if let Some(frame) = self.0.take() {
+            if let Some(frame) = self.frame.take() {
                 // SAFETY: `frame` is an exclusively owned 2 MiB order-0 span
-                // that was never published into any page table.
+                // that was never published into any page table. If any user
+                // bytes were copied into it before rollback, return via the
+                // ordinary scrubbing path rather than the pre-zeroed pool.
                 unsafe {
-                    crate::fork::free_prezeroed_2m_huge_span(frame);
+                    if self.dirty {
+                        mm::hugetlb::free_2m_used_span(frame.start_address().as_u64());
+                    } else {
+                        crate::fork::free_prezeroed_2m_huge_span(frame);
+                    }
                 }
             }
         }
     }
-    let mut huge_guard = HugeFrameRollbackGuard(Some(huge_frame));
+    let mut huge_guard = HugeFrameRollbackGuard {
+        frame: Some(huge_frame),
+        dirty: false,
+    };
     let huge_phys = huge_frame.start_address().as_u64();
 
     // Step 1a: Serialize via `mm.swap_out_in_progress` and quiesce all 512 PTEs
@@ -579,7 +591,9 @@ pub fn collapse_huge_2m_page(
 
     // Step 1b: Copy all 512 × 4 KiB frames into `huge_frame` in bounded 32-page
     // chunks under `Process -> MmState -> AS_PT_LOCK`, verifying quiesce state
-    // for every page before copying.
+    // for every page before copying. Mark destination dirty before writing any
+    // bytes so any rollback frees via the scrubbing path.
+    huge_guard.dirty = true;
     let mut page_idx = 0usize;
     while page_idx < HUGE_PAGE_2M_PAGES {
         if kthread_should_stop() || KHUGEPAGED_STOP_REQUESTED.load(Ordering::Acquire) {
@@ -757,7 +771,7 @@ pub fn collapse_huge_2m_page(
     // Commit succeeded: disarm rollback guards (both 2 MiB frame ownership and
     // PTE_SWAP_WP are now replaced by the live 2 MiB PDE).
     wp_guard.active = false;
-    huge_guard.0 = None;
+    huge_guard.frame = None;
     drop(wp_guard);
 
     // Step 3 (OUTSIDE ALL LOCKS): Mandatory cross-CPU TLB shootdown BEFORE
@@ -797,29 +811,125 @@ pub fn collapse_huge_2m_page(
 /// Find the next 2 MiB-aligned candidate virtual address `>= min_va` inside
 /// `process` that is eligible under `mode`. Returns `Some((va_2m, mm_ptr))` or
 /// `None` if no further candidate exists in `process`.
+enum CandidateSearch {
+    Found {
+        va_2m: usize,
+        mm_ptr: usize,
+        skipped_spans: usize,
+    },
+    BudgetExhausted {
+        next_va: usize,
+        mm_ptr: usize,
+        checked_spans: usize,
+    },
+    EndOfMm,
+}
+
 fn next_candidate_2m_span(
     process: &ProcessArc,
     min_va: usize,
     mode: ThpEnabledMode,
-) -> Option<(usize, usize)> {
-    if mode == ThpEnabledMode::Never {
-        return None;
+    max_checks: usize,
+) -> CandidateSearch {
+    if mode == ThpEnabledMode::Never || max_checks == 0 {
+        return CandidateSearch::EndOfMm;
     }
-    let proc = process.try_lock()?;
+    let Some(proc) = process.try_lock() else {
+        return CandidateSearch::EndOfMm;
+    };
     if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         || proc.memory_space == 0
     {
-        return None;
+        return CandidateSearch::EndOfMm;
     }
     let mm_ptr = Arc::as_ptr(&proc.mm) as usize;
-    let mm_guard = proc.mm.try_lock()?;
+    let Some(mm_guard) = proc.mm.try_lock() else {
+        return CandidateSearch::EndOfMm;
+    };
     let align_mask = HUGE_PAGE_2M_SIZE - 1;
-    for (&base, &entry) in mm_guard.mmap_regions.iter() {
+    let mut checked_spans = 0usize;
+    let mut entries_visited = 0usize;
+    let max_entries = max_checks.saturating_mul(8).max(64);
+
+    if mode == ThpEnabledMode::Madvise {
+        if mm_guard.huge_ranges.is_empty() {
+            return CandidateSearch::EndOfMm;
+        }
+        let mut prev_iter = mm_guard
+            .huge_ranges
+            .range(..min_va)
+            .next_back()
+            .into_iter()
+            .chain(mm_guard.huge_ranges.range(min_va..));
+        for (&r_start, &(r_end, policy)) in &mut prev_iter {
+            if r_end <= min_va {
+                continue;
+            }
+            entries_visited += 1;
+            if entries_visited > max_entries {
+                return CandidateSearch::BudgetExhausted {
+                    next_va: r_start.max(min_va),
+                    mm_ptr,
+                    checked_spans: checked_spans.max(1),
+                };
+            }
+            if policy != HUGE_POLICY_THP {
+                continue;
+            }
+            let start_search = r_start.max(min_va);
+            let Some(mut va_2m) = start_search
+                .checked_add(align_mask)
+                .map(|v| v & !align_mask)
+            else {
+                continue;
+            };
+            while let Some(end_2m) = va_2m.checked_add(HUGE_PAGE_2M_SIZE) {
+                if end_2m > r_end {
+                    break;
+                }
+                if checked_spans >= max_checks {
+                    return CandidateSearch::BudgetExhausted {
+                        next_va: va_2m,
+                        mm_ptr,
+                        checked_spans,
+                    };
+                }
+                if vma_allows_thp_collapse(&mm_guard, va_2m, mode).is_some() {
+                    return CandidateSearch::Found {
+                        va_2m,
+                        mm_ptr,
+                        skipped_spans: checked_spans,
+                    };
+                }
+                checked_spans += 1;
+                va_2m = end_2m;
+            }
+        }
+        return CandidateSearch::EndOfMm;
+    }
+
+    // `Always` mode: iterate VMAs starting at the one covering `min_va` and
+    // charge skipped spans against `max_checks` so lock-hold time is bounded.
+    let vma_iter = mm_guard
+        .mmap_regions
+        .range(..min_va)
+        .next_back()
+        .into_iter()
+        .chain(mm_guard.mmap_regions.range(min_va..));
+    for (&base, &entry) in vma_iter {
         let Some(vma_end) = base.checked_add(entry.len()) else {
             continue;
         };
         if vma_end <= min_va {
             continue;
+        }
+        entries_visited += 1;
+        if entries_visited > max_entries {
+            return CandidateSearch::BudgetExhausted {
+                next_va: base.max(min_va),
+                mm_ptr,
+                checked_spans: checked_spans.max(1),
+            };
         }
         if entry.is_shared()
             || entry.is_file()
@@ -841,13 +951,25 @@ fn next_candidate_2m_span(
             if end_2m > vma_end {
                 break;
             }
-            if vma_allows_thp_collapse(&mm_guard, va_2m, mode).is_some() {
-                return Some((va_2m, mm_ptr));
+            if checked_spans >= max_checks {
+                return CandidateSearch::BudgetExhausted {
+                    next_va: va_2m,
+                    mm_ptr,
+                    checked_spans,
+                };
             }
+            if vma_allows_thp_collapse(&mm_guard, va_2m, mode).is_some() {
+                return CandidateSearch::Found {
+                    va_2m,
+                    mm_ptr,
+                    skipped_spans: checked_spans,
+                };
+            }
+            checked_spans += 1;
             va_2m = end_2m;
         }
     }
-    None
+    CandidateSearch::EndOfMm
 }
 
 /// Outcome of one bounded `khugepaged` scan pass.
@@ -911,19 +1033,37 @@ pub fn run_khugepaged_scan_pass(
         cursor.pid = Some(pid);
         procs_checked += 1;
 
-        let Some((va_2m, mm_ptr)) = next_candidate_2m_span(&process, cursor.next_va, mode) else {
-            cursor.next_va = 0;
-            match find_next_live_user_process(Some(pid)) {
-                Some((next_pid, _)) => cursor.pid = Some(next_pid),
-                None => {
-                    cursor.pid = None;
-                    completed_full_scan = true;
-                    record_khugepaged_full_scan();
+        let remaining_budget = max_pmds.saturating_sub(pmds_scanned).max(1);
+        let (va_2m, mm_ptr, skipped_spans) =
+            match next_candidate_2m_span(&process, cursor.next_va, mode, remaining_budget) {
+                CandidateSearch::Found {
+                    va_2m,
+                    mm_ptr,
+                    skipped_spans,
+                } => (va_2m, mm_ptr, skipped_spans),
+                CandidateSearch::BudgetExhausted {
+                    next_va,
+                    mm_ptr: _,
+                    checked_spans,
+                } => {
+                    cursor.next_va = next_va;
+                    pmds_scanned = pmds_scanned.saturating_add(checked_spans.max(1));
                     break;
                 }
-            }
-            continue;
-        };
+                CandidateSearch::EndOfMm => {
+                    cursor.next_va = 0;
+                    match find_next_live_user_process(Some(pid)) {
+                        Some((next_pid, _)) => cursor.pid = Some(next_pid),
+                        None => {
+                            cursor.pid = None;
+                            completed_full_scan = true;
+                            record_khugepaged_full_scan();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            };
 
         // Deduplicate shared `CLONE_VM` threads within one pass when starting a new mm.
         if cursor.next_va == 0 && visited_mms[..visited_mm_len].contains(&mm_ptr) {
@@ -944,7 +1084,7 @@ pub fn run_khugepaged_scan_pass(
         }
 
         cursor.next_va = va_2m.saturating_add(HUGE_PAGE_2M_SIZE);
-        pmds_scanned += 1;
+        pmds_scanned = pmds_scanned.saturating_add(skipped_spans.saturating_add(1));
 
         match collapse_huge_2m_page(&process, va_2m, scratch) {
             CollapseOutcome::Collapsed => {
@@ -1018,33 +1158,25 @@ fn khugepaged_thread_fn(gen: usize) -> i32 {
                 _ => crate::force_reschedule(),
             }
             alloc_backoff = false;
-            continue;
+            if KHUGEPAGED_GEN.load(Ordering::Acquire) != gen
+                || kthread_should_stop()
+                || KHUGEPAGED_STOP_REQUESTED.load(Ordering::Acquire)
+            {
+                break;
+            }
+            if thp_enabled_mode() == ThpEnabledMode::Never {
+                continue;
+            }
+            // Clear any redundant wake coalesced during sleep and fall through
+            // to execute a scan pass on both timer expiry and explicit wake.
+            KHUGEPAGED_WAKE_PENDING.store(false, Ordering::Release);
         }
 
         let outcome = run_khugepaged_scan_pass(&mut cursor, &mut scratch);
         if outcome.alloc_failed {
             alloc_backoff = true;
-        } else if outcome.pmds_scanned == 0 || outcome.completed_full_scan {
-            // Completed a pass or found nothing eligible; sleep the normal scan
-            // interval on the next iteration unless woken explicitly.
-            let idle_ns = khugepaged_scan_sleep_ms()
-                .saturating_mul(1_000_000)
-                .max(KHUGEPAGED_MIN_IDLE_SLEEP_NS);
-            let idle_epoch = waitq.wake_epoch();
-            if !KHUGEPAGED_WAKE_PENDING.load(Ordering::Acquire)
-                && !kthread_should_stop()
-                && !KHUGEPAGED_STOP_REQUESTED.load(Ordering::Acquire)
-            {
-                match crate::syscall::wait_queue_uninterruptible_since(
-                    waitq,
-                    idle_epoch,
-                    Some(idle_ns),
-                ) {
-                    net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
-                    _ => crate::force_reschedule(),
-                }
-            }
-        } else {
+        } else if outcome.pmds_scanned > 0 && !outcome.completed_full_scan {
+            // Yield between bounded chunks before the next periodic sleep/scan.
             crate::force_reschedule();
         }
     }
