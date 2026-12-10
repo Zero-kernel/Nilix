@@ -7569,7 +7569,6 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
         if flags.contains(PageTableFlags::WRITABLE)
             || flags.contains(cow_flag())
             || flags.contains(mm::page_table::PTE_UFFD_WP)
-            || flags.contains(mm::page_table::PTE_SWAP_WP)
         {
             flags.remove(PageTableFlags::WRITABLE);
             flags.remove(cow_readonly_flag());
@@ -7578,6 +7577,7 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
             flags.remove(cow_flag());
             flags.insert(cow_readonly_flag());
         }
+        flags.remove(mm::page_table::PTE_SWAP_WP);
     }
     flags
 }

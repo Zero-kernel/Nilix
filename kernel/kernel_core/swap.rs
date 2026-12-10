@@ -1294,19 +1294,18 @@ fn swap_out_user_range_inner(
                                         false,
                                     );
                                 }
-                                // Quiesce concurrent writers before snapshotting: if writable
-                                // or sole-owner CoW, remove WRITABLE, clear DIRTY, and mark
-                                // `PTE_SWAP_WP` so write faults return
-                                // `CowFaultResult::SwapOutInProgress` until Swap PTE commit or
-                                // rollback completes.
+                                // Quiesce concurrent writers and detect any intervening
+                                // `mprotect` permission transitions on both writable and
+                                // initially read-only candidates: clear WRITABLE and DIRTY
+                                // and mark `PTE_SWAP_WP` unconditionally so any `mprotect`
+                                // overwrites the marker and invalidates the snapshot, and
+                                // concurrent writes return `CowFaultResult::SwapOutInProgress`
+                                // until Swap PTE commit or rollback completes.
                                 let was_writable = flags.contains(PageTableFlags::WRITABLE);
-                                let needs_wp =
-                                    was_writable || flags.contains(crate::fork::cow_flag());
+                                let needs_wp = true;
                                 let mut quiesced_flags = flags & !PageTableFlags::DIRTY;
-                                if needs_wp {
-                                    quiesced_flags.remove(PageTableFlags::WRITABLE);
-                                    quiesced_flags.insert(mm::page_table::PTE_SWAP_WP);
-                                }
+                                quiesced_flags.remove(PageTableFlags::WRITABLE);
+                                quiesced_flags.insert(mm::page_table::PTE_SWAP_WP);
                                 if quiesced_flags != flags
                                     && mgr.update_flags(page, quiesced_flags).is_err()
                                 {
