@@ -629,28 +629,45 @@ fn peek_tracee_word(
     addr: u64,
 ) -> Result<u64, SyscallError> {
     validate_tracee_word_addr(addr)?;
-    let bytes = {
-        let proc = target_arc.lock();
-        if proc.tracer_pid != Some(caller_pid)
-            || proc.tracer_generation != caller_gen
-            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            || !proc.ptrace_stopped
-        {
-            return Err(SyscallError::ESRCH);
-        }
-        let root_phys = proc.memory_space as u64;
-        if root_phys == 0 {
-            return Err(SyscallError::EIO);
-        }
-        let mm_guard = proc.mm.lock();
-        let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
-            || crate::signal::user_namespace_is_strict_ancestor(caller_user_ns, &mm_guard.user_ns);
-        if !ptrace_mm_access_permits(mm_guard.dumpable, caller_has_ptrace, caller_ns_covers_mm) {
-            return Err(SyscallError::EIO);
-        }
-        let mut out = [0u8; 8];
-        let mut copied = 0usize;
-        while copied < 8 {
+    let mut out = [0u8; 8];
+    let mut copied = 0usize;
+
+    enum PeekPresent {
+        Present,
+        SwapPte(u64),
+        NotPresent,
+    }
+    enum PeekStep {
+        Advanced(usize),
+        NeedsSwapIn(usize, u64),
+        Err(SyscallError),
+    }
+
+    while copied < 8 {
+        let step = 'step: {
+            let proc = target_arc.lock();
+            if proc.tracer_pid != Some(caller_pid)
+                || proc.tracer_generation != caller_gen
+                || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || !proc.ptrace_stopped
+            {
+                break 'step PeekStep::Err(SyscallError::ESRCH);
+            }
+            let root_phys = proc.memory_space as u64;
+            if root_phys == 0 {
+                break 'step PeekStep::Err(SyscallError::EIO);
+            }
+            let mm_guard = proc.mm.lock();
+            let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(
+                    caller_user_ns,
+                    &mm_guard.user_ns,
+                );
+            if !ptrace_mm_access_permits(mm_guard.dumpable, caller_has_ptrace, caller_ns_covers_mm)
+            {
+                break 'step PeekStep::Err(SyscallError::EIO);
+            }
+
             let cur = addr + copied as u64;
             let page_base = (cur & !0xfff) as usize;
             let page = Page::containing_address(VirtAddr::new(cur));
@@ -661,10 +678,10 @@ fn peek_tracee_word(
             // SAFETY: `proc` and `proc.mm` locks pin `root_phys` alive; read-only walk.
             // Never touch direct-map-unmapped `memfd_secret(447)` regions from ptrace.
             if mm_guard.is_secret_page(page_base) {
-                return Err(SyscallError::EIO);
+                break 'step PeekStep::Err(SyscallError::EIO);
             }
             let present_res = unsafe {
-                with_user_root_manager(root_phys, |mgr| -> Result<bool, SyscallError> {
+                with_user_root_manager(root_phys, |mgr| -> Result<PeekPresent, SyscallError> {
                     match mgr.lookup_present_leaf_mut(page) {
                         Ok(leaf) => {
                             let flags = leaf.flags();
@@ -684,77 +701,111 @@ fn peek_tracee_word(
                                 direct.as_ptr::<u8>(),
                                 chunk,
                             );
-                            Ok(true)
+                            Ok(PeekPresent::Present)
                         }
-                        Err(_) => Ok(false),
+                        Err(_) => {
+                            if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur)) {
+                                if mm::page_table::is_swap_pte(raw) {
+                                    return Ok(PeekPresent::SwapPte(raw));
+                                }
+                            }
+                            Ok(PeekPresent::NotPresent)
+                        }
                     }
                 })
             };
-            let was_present = present_res.ok_or(SyscallError::EIO)??;
-            if !was_present {
-                // Step 2 (outside `AS_PT_LOCK`): resolve nonresident `MAP_SHARED | MAP_ANONYMOUS`
-                // backing pages (reading from the shared physical frame if already materialized
-                // by a parent/sibling, or zeroes if untouched) and demand-paged private anon VMAs.
-                let shared_lookup = mm_guard
-                    .shared_regions
-                    .range(..=page_base)
-                    .next_back()
-                    .and_then(|(&region_base, region)| {
-                        let index = (page_base - region_base) / 0x1000;
-                        if index >= region.page_count {
-                            return None;
-                        }
-                        let entry = mm_guard.mmap_regions.get(&region_base).copied()?;
-                        if !entry.is_shared()
-                            || entry.is_prot_none()
-                            || entry.has_transient()
-                            || entry.len() != region.page_count * 0x1000
-                        {
-                            return None;
-                        }
-                        Some((Arc::clone(region), index))
-                    });
-                if let Some((region, index)) = shared_lookup {
-                    region.with_slots(|slots| -> Result<(), SyscallError> {
-                        if let Some(shared) = slots[index] {
-                            let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
-                            let direct = mm::try_phys_to_virt(phys, chunk as u64)
-                                .ok_or(SyscallError::EIO)?;
-                            // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr` alive;
-                            // copy via raw addresses without constructing `&[u8]` over shared memory.
-                            unsafe {
-                                copy_tracee_direct_map_bytes(
-                                    out.as_mut_ptr().add(copied),
-                                    direct.as_ptr::<u8>(),
-                                    chunk,
-                                );
+            let present_state = match present_res {
+                Some(Ok(state)) => state,
+                Some(Err(e)) => break 'step PeekStep::Err(e),
+                None => break 'step PeekStep::Err(SyscallError::EIO),
+            };
+            match present_state {
+                PeekPresent::Present => PeekStep::Advanced(chunk),
+                PeekPresent::SwapPte(raw) => PeekStep::NeedsSwapIn(page_base, raw),
+                PeekPresent::NotPresent => {
+                    // Step 2 (outside `AS_PT_LOCK`): resolve nonresident `MAP_SHARED | MAP_ANONYMOUS`
+                    // backing pages (reading from the shared physical frame if already materialized
+                    // by a parent/sibling, or zeroes if untouched) and demand-paged private anon VMAs.
+                    let shared_lookup = mm_guard
+                        .shared_regions
+                        .range(..=page_base)
+                        .next_back()
+                        .and_then(|(&region_base, region)| {
+                            let index = (page_base - region_base) / 0x1000;
+                            if index >= region.page_count {
+                                return None;
                             }
-                        } else {
-                            out[copied..copied + chunk].fill(0);
+                            let entry = mm_guard.mmap_regions.get(&region_base).copied()?;
+                            if !entry.is_shared()
+                                || entry.is_prot_none()
+                                || entry.has_transient()
+                                || entry.len() != region.page_count * 0x1000
+                            {
+                                return None;
+                            }
+                            Some((Arc::clone(region), index))
+                        });
+                    if let Some((region, index)) = shared_lookup {
+                        let res = region.with_slots(|slots| -> Result<(), SyscallError> {
+                            if let Some(shared) = slots[index] {
+                                let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
+                                let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                    .ok_or(SyscallError::EIO)?;
+                                // SAFETY: `region.pages` lock + `mm_guard` pin `shared.phys_addr` alive;
+                                // copy via raw addresses without constructing `&[u8]` over shared memory.
+                                unsafe {
+                                    copy_tracee_direct_map_bytes(
+                                        out.as_mut_ptr().add(copied),
+                                        direct.as_ptr::<u8>(),
+                                        chunk,
+                                    );
+                                }
+                            } else {
+                                out[copied..copied + chunk].fill(0);
+                            }
+                            Ok(())
+                        });
+                        if let Err(e) = res {
+                            break 'step PeekStep::Err(e);
                         }
-                        Ok(())
-                    })?;
-                } else {
-                    let is_lazy_zero =
-                        mm_guard
-                            .vma_containing(page_base)
-                            .is_some_and(|(_, entry)| {
-                                let f = entry.flags();
-                                (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                                    && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                                    && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                            });
-                    if !is_lazy_zero {
-                        return Err(SyscallError::EIO);
+                    } else {
+                        let is_lazy_zero =
+                            mm_guard
+                                .vma_containing(page_base)
+                                .is_some_and(|(_, entry)| {
+                                    let f = entry.flags();
+                                    (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                                });
+                        if !is_lazy_zero {
+                            break 'step PeekStep::Err(SyscallError::EIO);
+                        }
+                        out[copied..copied + chunk].fill(0);
                     }
-                    out[copied..copied + chunk].fill(0);
+                    PeekStep::Advanced(chunk)
                 }
             }
-            copied += chunk;
+        };
+
+        match step {
+            PeekStep::Advanced(n) => copied += n,
+            PeekStep::NeedsSwapIn(page_base, raw) => {
+                match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
+                    Ok(_) => {}
+                    Err(crate::swap::SwapInError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::swap::SwapInError::Fatal) => return Err(SyscallError::EIO),
+                }
+            }
+            PeekStep::Err(e) => return Err(e),
         }
-        out
-    };
-    Ok(u64::from_le_bytes(bytes))
+    }
+    Ok(u64::from_le_bytes(out))
 }
 
 /// Compute replacement leaf PTE flags when breaking CoW during `POKETEXT`/`POKEDATA`.
@@ -803,6 +854,7 @@ fn poke_tracee_word(
 
     enum ChunkOutcome {
         Advanced(usize),
+        NeedsSwapIn(usize, u64),
         Retry,
         Err(SyscallError),
     }
@@ -836,10 +888,11 @@ fn poke_tracee_word(
             {
                 break 'step ChunkOutcome::Err(SyscallError::EIO);
             }
-            // Honor any sibling thread's active `fork_inner` reservation before
-            // mutating page tables so a child can never inherit a present PTE
-            // paired with an `UNFAULTED` VMA snapshot.
-            if mm_guard.fork_in_progress {
+            // Honor any sibling thread's active `fork_inner` reservation or
+            // in-flight `swap_out_in_progress` snapshot before mutating page
+            // tables or writing via the direct map (which bypasses user PTE
+            // `PTE_SWAP_WP` and `DIRTY`).
+            if mm_guard.fork_in_progress || mm_guard.swap_out_in_progress {
                 ChunkOutcome::Retry
             } else {
                 let cur = addr + written as u64;
@@ -850,6 +903,7 @@ fn poke_tracee_word(
 
                 enum PresentCheck {
                     Handled,
+                    SwapPte(u64),
                     NotPresent,
                     Err(SyscallError),
                 }
@@ -868,7 +922,14 @@ fn poke_tracee_word(
                             let mut frame_alloc = FrameAllocator::new();
                             let leaf = match mgr.lookup_present_leaf_mut(page) {
                                 Ok(leaf) => leaf,
-                                Err(_) => return (PresentCheck::NotPresent, false),
+                                Err(_) => {
+                                    if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur)) {
+                                        if mm::page_table::is_swap_pte(raw) {
+                                            return (PresentCheck::SwapPte(raw), false);
+                                        }
+                                    }
+                                    return (PresentCheck::NotPresent, false);
+                                }
                             };
                             let flags = leaf.flags();
                             if !flags
@@ -985,6 +1046,7 @@ fn poke_tracee_word(
 
                 match present_step {
                     Some(PresentCheck::Handled) => ChunkOutcome::Advanced(chunk),
+                    Some(PresentCheck::SwapPte(raw)) => ChunkOutcome::NeedsSwapIn(page_base, raw),
                     Some(PresentCheck::Err(e)) => ChunkOutcome::Err(e),
                     None => ChunkOutcome::Err(SyscallError::EIO),
                     Some(PresentCheck::NotPresent) => {
@@ -1282,11 +1344,23 @@ fn poke_tracee_word(
             ChunkOutcome::Advanced(n) => {
                 written += n;
             }
+            ChunkOutcome::NeedsSwapIn(page_base, raw) => {
+                match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
+                    Ok(_) => {}
+                    Err(crate::swap::SwapInError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            break Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::swap::SwapInError::Fatal) => break Err(SyscallError::EIO),
+                }
+            }
             ChunkOutcome::Retry => {
                 if wait_should_abort(caller_pid) {
                     break Err(SyscallError::EINTR);
                 }
-                crate::reschedule_if_needed();
+                crate::force_reschedule();
             }
             ChunkOutcome::Err(e) => break Err(e),
         }
@@ -4850,145 +4924,198 @@ fn read_remote_vm_chunk(
     }
     validate_remote_user_span(remote_addr, out.len())?;
 
+    enum ReadPresent {
+        Present,
+        SwapPte(u64),
+        NotPresent,
+    }
+    enum ReadStep {
+        Advanced(usize),
+        NeedsSwapIn(usize, u64),
+        Err(SyscallError),
+    }
+
     let mut copied = 0usize;
-    let proc = target_arc.lock();
-    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
-        return Err(SyscallError::ESRCH);
-    }
-    if expected_target_gen.is_some_and(|g| proc.generation != g) {
-        return Err(SyscallError::ESRCH);
-    }
-    let root_phys = proc.memory_space as u64;
-    if root_phys == 0
-        || root_phys != expected_root_phys
-        || Arc::as_ptr(&proc.mm) as usize != expected_mm_ptr
-    {
-        return Err(SyscallError::ESRCH);
-    }
-    let mm_guard = proc.mm.lock();
-    if expected_mm_exec_gen.is_some_and(|eg| mm_guard.mm_exec_gen != eg) {
-        return Err(SyscallError::ESRCH);
-    }
-    if !is_self {
-        let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
-            || crate::signal::user_namespace_is_strict_ancestor(caller_user_ns, &mm_guard.user_ns);
-        if !ptrace_mm_access_permits(mm_guard.dumpable, caller_has_ptrace, caller_ns_covers_mm) {
-            return Err(SyscallError::EPERM);
-        }
-    }
-
     while copied < out.len() {
-        let cur = remote_addr + copied;
-        let page_base = cur & !0xfff;
-        let page = Page::containing_address(VirtAddr::new(cur as u64));
-        let page_off = cur & 0xfff;
-        let chunk = (out.len() - copied).min(4096 - page_off);
-
-        // Never touch direct-map-unmapped `memfd_secret(447)` pages via process_vm_readv.
-        if mm_guard.is_secret_page(page_base) {
-            return if copied > 0 {
-                Ok(copied)
-            } else {
-                Err(SyscallError::EFAULT)
-            };
-        }
-        // SAFETY: `proc` and `mm_guard` pin `root_phys` alive; read-only walk.
-        let present_res = unsafe {
-            with_user_root_manager(root_phys, |mgr| -> Result<bool, SyscallError> {
-                match mgr.lookup_present_leaf_mut(page) {
-                    Ok(leaf) => {
-                        let flags = leaf.flags();
-                        if !flags
-                            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
-                        {
-                            return Err(SyscallError::EFAULT);
-                        }
-                        let phys = leaf.frame().start_address() + page_off as u64;
-                        let direct =
-                            mm::try_phys_to_virt(phys, chunk as u64).ok_or(SyscallError::EFAULT)?;
-                        copy_tracee_direct_map_bytes(
-                            out.as_mut_ptr().add(copied),
-                            direct.as_ptr::<u8>(),
-                            chunk,
-                        );
-                        Ok(true)
-                    }
-                    Err(_) => Ok(false),
-                }
-            })
-        };
-        let was_present = match present_res {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => return if copied > 0 { Ok(copied) } else { Err(e) },
-            None => {
-                return if copied > 0 {
-                    Ok(copied)
-                } else {
-                    Err(SyscallError::EFAULT)
+        let step = 'step: {
+            let proc = target_arc.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+                break 'step ReadStep::Err(SyscallError::ESRCH);
+            }
+            if expected_target_gen.is_some_and(|g| proc.generation != g) {
+                break 'step ReadStep::Err(SyscallError::ESRCH);
+            }
+            let root_phys = proc.memory_space as u64;
+            if root_phys == 0
+                || root_phys != expected_root_phys
+                || Arc::as_ptr(&proc.mm) as usize != expected_mm_ptr
+            {
+                break 'step ReadStep::Err(SyscallError::ESRCH);
+            }
+            let mm_guard = proc.mm.lock();
+            if expected_mm_exec_gen.is_some_and(|eg| mm_guard.mm_exec_gen != eg) {
+                break 'step ReadStep::Err(SyscallError::ESRCH);
+            }
+            if !is_self {
+                let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        caller_user_ns,
+                        &mm_guard.user_ns,
+                    );
+                if !ptrace_mm_access_permits(
+                    mm_guard.dumpable,
+                    caller_has_ptrace,
+                    caller_ns_covers_mm,
+                ) {
+                    break 'step ReadStep::Err(SyscallError::EPERM);
                 }
             }
-        };
-        if !was_present {
-            let shared_lookup = mm_guard
-                .shared_regions
-                .range(..=page_base)
-                .next_back()
-                .and_then(|(&region_base, region)| {
-                    let index = (page_base - region_base) / 0x1000;
-                    if index >= region.page_count {
-                        return None;
-                    }
-                    let entry = mm_guard.mmap_regions.get(&region_base).copied()?;
-                    if !entry.is_shared()
-                        || entry.is_prot_none()
-                        || entry.has_transient()
-                        || entry.len() != region.page_count * 0x1000
-                    {
-                        return None;
-                    }
-                    Some((Arc::clone(region), index))
-                });
-            if let Some((region, index)) = shared_lookup {
-                let res = region.with_slots(|slots| -> Result<(), SyscallError> {
-                    if let Some(shared) = slots[index] {
-                        let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
-                        let direct =
-                            mm::try_phys_to_virt(phys, chunk as u64).ok_or(SyscallError::EFAULT)?;
-                        unsafe {
+
+            let cur = remote_addr + copied;
+            let page_base = cur & !0xfff;
+            let page = Page::containing_address(VirtAddr::new(cur as u64));
+            let page_off = cur & 0xfff;
+            let chunk = (out.len() - copied).min(4096 - page_off);
+
+            // Never touch direct-map-unmapped `memfd_secret(447)` pages via process_vm_readv.
+            if mm_guard.is_secret_page(page_base) {
+                break 'step ReadStep::Err(SyscallError::EFAULT);
+            }
+            // SAFETY: `proc` and `mm_guard` pin `root_phys` alive; read-only walk.
+            let present_res = unsafe {
+                with_user_root_manager(root_phys, |mgr| -> Result<ReadPresent, SyscallError> {
+                    match mgr.lookup_present_leaf_mut(page) {
+                        Ok(leaf) => {
+                            let flags = leaf.flags();
+                            if !flags
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                return Err(SyscallError::EFAULT);
+                            }
+                            let phys = leaf.frame().start_address() + page_off as u64;
+                            let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                .ok_or(SyscallError::EFAULT)?;
                             copy_tracee_direct_map_bytes(
                                 out.as_mut_ptr().add(copied),
                                 direct.as_ptr::<u8>(),
                                 chunk,
                             );
+                            Ok(ReadPresent::Present)
+                        }
+                        Err(_) => {
+                            if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur as u64)) {
+                                if mm::page_table::is_swap_pte(raw) {
+                                    return Ok(ReadPresent::SwapPte(raw));
+                                }
+                            }
+                            Ok(ReadPresent::NotPresent)
+                        }
+                    }
+                })
+            };
+            let present_state = match present_res {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => break 'step ReadStep::Err(e),
+                None => break 'step ReadStep::Err(SyscallError::EFAULT),
+            };
+            match present_state {
+                ReadPresent::Present => ReadStep::Advanced(chunk),
+                ReadPresent::SwapPte(raw) => ReadStep::NeedsSwapIn(page_base, raw),
+                ReadPresent::NotPresent => {
+                    let shared_lookup = mm_guard
+                        .shared_regions
+                        .range(..=page_base)
+                        .next_back()
+                        .and_then(|(&region_base, region)| {
+                            let index = (page_base - region_base) / 0x1000;
+                            if index >= region.page_count {
+                                return None;
+                            }
+                            let entry = mm_guard.mmap_regions.get(&region_base).copied()?;
+                            if !entry.is_shared()
+                                || entry.is_prot_none()
+                                || entry.has_transient()
+                                || entry.len() != region.page_count * 0x1000
+                            {
+                                return None;
+                            }
+                            Some((Arc::clone(region), index))
+                        });
+                    if let Some((region, index)) = shared_lookup {
+                        let res = region.with_slots(|slots| -> Result<(), SyscallError> {
+                            if let Some(shared) = slots[index] {
+                                let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
+                                let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                    .ok_or(SyscallError::EFAULT)?;
+                                unsafe {
+                                    copy_tracee_direct_map_bytes(
+                                        out.as_mut_ptr().add(copied),
+                                        direct.as_ptr::<u8>(),
+                                        chunk,
+                                    );
+                                }
+                            } else {
+                                out[copied..copied + chunk].fill(0);
+                            }
+                            Ok(())
+                        });
+                        if let Err(e) = res {
+                            break 'step ReadStep::Err(e);
                         }
                     } else {
+                        let is_lazy_zero =
+                            mm_guard
+                                .vma_containing(page_base)
+                                .is_some_and(|(_, entry)| {
+                                    let f = entry.flags();
+                                    (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
+                                        && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
+                                });
+                        if !is_lazy_zero {
+                            break 'step ReadStep::Err(SyscallError::EFAULT);
+                        }
                         out[copied..copied + chunk].fill(0);
                     }
-                    Ok(())
-                });
-                if let Err(e) = res {
-                    return if copied > 0 { Ok(copied) } else { Err(e) };
+                    ReadStep::Advanced(chunk)
                 }
-            } else {
-                let is_lazy_zero = mm_guard
-                    .vma_containing(page_base)
-                    .is_some_and(|(_, entry)| {
-                        let f = entry.flags();
-                        (f & super::memory::MMAP_REGION_FLAG_LAZY_ANON) != 0
-                            && (f & super::memory::MMAP_REGION_FLAG_PROT_NONE) == 0
-                            && (f & super::memory::MMAP_REGION_FLAG_TRANSIENT_MASK) == 0
-                    });
-                if !is_lazy_zero {
-                    return if copied > 0 {
-                        Ok(copied)
-                    } else {
-                        Err(SyscallError::EFAULT)
-                    };
+            }
+        };
+
+        match step {
+            ReadStep::Advanced(n) => copied += n,
+            ReadStep::NeedsSwapIn(page_base, raw) => {
+                match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
+                    Ok(_) => {}
+                    Err(crate::swap::SwapInError::Retry) => {
+                        if let Some(pid) = current_pid() {
+                            if wait_should_abort(pid) {
+                                return if copied > 0 {
+                                    Ok(copied)
+                                } else {
+                                    Err(SyscallError::EINTR)
+                                };
+                            }
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::swap::SwapInError::Fatal) => {
+                        return if copied > 0 {
+                            Ok(copied)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        };
+                    }
                 }
-                out[copied..copied + chunk].fill(0);
+            }
+            ReadStep::Err(e) => {
+                return if copied > 0 && !matches!(e, SyscallError::ESRCH | SyscallError::EPERM) {
+                    Ok(copied)
+                } else {
+                    Err(e)
+                };
             }
         }
-        copied += chunk;
     }
     Ok(copied)
 }
@@ -5024,6 +5151,7 @@ fn write_remote_vm_chunk(
 
         enum StepRes {
             Advanced(usize),
+            NeedsSwapIn(usize, u64),
             Retry,
             Err(SyscallError),
         }
@@ -5063,7 +5191,7 @@ fn write_remote_vm_chunk(
                     break 'step StepRes::Err(SyscallError::EPERM);
                 }
             }
-            if mm_guard.fork_in_progress {
+            if mm_guard.fork_in_progress || mm_guard.swap_out_in_progress {
                 break 'step StepRes::Retry;
             }
 
@@ -5075,6 +5203,7 @@ fn write_remote_vm_chunk(
 
             enum PresentCheck {
                 Handled,
+                SwapPte(u64),
                 NotPresent,
                 Err(SyscallError),
             }
@@ -5092,7 +5221,15 @@ fn write_remote_vm_chunk(
                         let mut frame_alloc = FrameAllocator::new();
                         let leaf = match mgr.lookup_present_leaf_mut(page) {
                             Ok(leaf) => leaf,
-                            Err(_) => return (PresentCheck::NotPresent, false),
+                            Err(_) => {
+                                if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur as u64))
+                                {
+                                    if mm::page_table::is_swap_pte(raw) {
+                                        return (PresentCheck::SwapPte(raw), false);
+                                    }
+                                }
+                                return (PresentCheck::NotPresent, false);
+                            }
                         };
                         let flags = leaf.flags();
                         if !flags
@@ -5195,6 +5332,7 @@ fn write_remote_vm_chunk(
 
             match present_step {
                 Some(PresentCheck::Handled) => StepRes::Advanced(chunk),
+                Some(PresentCheck::SwapPte(raw)) => StepRes::NeedsSwapIn(page_base, raw),
                 Some(PresentCheck::Err(e)) => StepRes::Err(e),
                 None => StepRes::Err(SyscallError::EFAULT),
                 Some(PresentCheck::NotPresent) => {
@@ -5474,6 +5612,28 @@ fn write_remote_vm_chunk(
             StepRes::Advanced(n) => {
                 written += n;
             }
+            StepRes::NeedsSwapIn(page_base, raw) => {
+                match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
+                    Ok(_) => {}
+                    Err(crate::swap::SwapInError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            return if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(SyscallError::EINTR)
+                            };
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::swap::SwapInError::Fatal) => {
+                        return if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        };
+                    }
+                }
+            }
             StepRes::Retry => {
                 if wait_should_abort(caller_pid) {
                     return if written > 0 {
@@ -5482,7 +5642,7 @@ fn write_remote_vm_chunk(
                         Err(SyscallError::EINTR)
                     };
                 }
-                crate::reschedule_if_needed();
+                crate::force_reschedule();
             }
             StepRes::Err(e) => {
                 return if written > 0 { Ok(written) } else { Err(e) };

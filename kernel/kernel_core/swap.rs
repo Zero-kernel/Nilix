@@ -618,6 +618,16 @@ fn is_current_address_space(memory_space: usize, user_memory_space: usize) -> bo
 /// Core swap-in implementation shared by `#PF` (`handle_swap_in_fault`), `mlock`,
 /// `usercopy`, and `swapoff`.
 ///
+/// Swap in a page for a remote reader/writer (`ptrace`, `process_vm_readv/writev`,
+/// `/proc/[pid]/mem`) outside all process/mm/page-table locks.
+pub(crate) fn swap_in_remote_page(
+    process: &ProcessArc,
+    page_base: usize,
+    expected_swap_pte: u64,
+) -> Result<bool, SwapInError> {
+    swap_in_page_for_process(process, page_base, expected_swap_pte, false, false)
+}
+
 /// Returns `Ok(true)` if the Swap PTE was replaced or cleared, `Ok(false)` if the
 /// slot/PTE was already resolved or the process exited, or `Err(SwapInError)`.
 fn swap_in_page_for_process(
@@ -950,7 +960,11 @@ pub fn try_swap_in_user_range_for_pid_access(
                                     saw_swap_wp = true;
                                 } else if (raw & PageTableFlags::USER_ACCESSIBLE.bits()) != 0
                                     && (raw & mm::page_table::PTE_UFFD_WP.bits()) == 0
-                                    && (!is_write || (raw & PageTableFlags::WRITABLE.bits()) != 0)
+                                    && (!is_write
+                                        || (raw
+                                            & (PageTableFlags::WRITABLE.bits()
+                                                | crate::fork::cow_flag().bits()))
+                                            != 0)
                                 {
                                     page_accessible = true;
                                 }
