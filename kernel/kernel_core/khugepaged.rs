@@ -117,22 +117,25 @@ impl ScanCursor {
             .any(|w| w.upgrade().is_some_and(|live| Arc::ptr_eq(&live, mm)))
     }
 
-    fn record_visited_mm(&mut self, mm: &Arc<OwnerCpuMutex<MmState>>) {
+    /// Record `mm` as visited for the current sweep. Returns `true` if stored in
+    /// the bounded cache, or `false` if all 64 slots are occupied by live mms.
+    fn record_visited_mm(&mut self, mm: &Arc<OwnerCpuMutex<MmState>>) -> bool {
         if self.has_visited_mm(mm) {
-            return;
+            return true;
         }
         if self.visited_mm_len < self.visited_mms.len() {
             self.visited_mms[self.visited_mm_len] = Some(Arc::downgrade(mm));
             self.visited_mm_len += 1;
-            return;
+            return true;
         }
         // Reuse any dead slot from an exited address space if full.
         for slot in &mut self.visited_mms {
             if slot.as_ref().is_none_or(|w| w.strong_count() == 0) {
                 *slot = Some(Arc::downgrade(mm));
-                return;
+                return true;
             }
         }
+        false
     }
 }
 
@@ -1083,19 +1086,31 @@ pub fn run_khugepaged_scan_pass(
         procs_checked += 1;
 
         // Deduplicate shared `CLONE_VM` threads across the entire sweep before
-        // scanning a new process's VMAs.
+        // scanning a new process's VMAs. When the 64-entry weak cache is full,
+        // fall back to scanning only the live thread-group leader for each mm.
         if cursor.next_va == 0 {
-            let mm_arc = process.try_lock().and_then(|p| {
+            let mm_info = process.try_lock().and_then(|p| {
                 if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
                     || p.memory_space == 0
                 {
                     None
                 } else {
-                    Some(Arc::clone(&p.mm))
+                    Some((Arc::clone(&p.mm), p.tgid))
                 }
             });
-            if let Some(mm_arc) = mm_arc {
-                if cursor.has_visited_mm(&mm_arc) {
+            if let Some((mm_arc, tgid)) = mm_info {
+                let mut skip_sibling = cursor.has_visited_mm(&mm_arc);
+                if !skip_sibling && !cursor.record_visited_mm(&mm_arc) && pid != tgid {
+                    // Cache full: skip non-leader thread when its leader is live on the same mm.
+                    if let Some(leader) = crate::process::get_process(tgid) {
+                        skip_sibling = leader.try_lock().is_some_and(|lp| {
+                            !matches!(lp.state, ProcessState::Zombie | ProcessState::Terminated)
+                                && lp.memory_space != 0
+                                && Arc::ptr_eq(&lp.mm, &mm_arc)
+                        });
+                    }
+                }
+                if skip_sibling {
                     match find_next_live_user_process(Some(pid)) {
                         Some((next_pid, _)) => cursor.pid = Some(next_pid),
                         None => {
@@ -1107,7 +1122,6 @@ pub fn run_khugepaged_scan_pass(
                     }
                     continue;
                 }
-                cursor.record_visited_mm(&mm_arc);
             }
         }
 

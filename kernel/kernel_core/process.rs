@@ -2790,12 +2790,15 @@ pub struct MmState {
     /// (`HUGE_POLICY_HUGETLB`, `HUGE_POLICY_THP`, or `HUGE_POLICY_NOHUGE`).
     /// Inherited across `fork()`, trimmed on `munmap`/`mremap`, cleared on `execve()`.
     pub huge_ranges: mm::AdmittedMap<usize, (usize, u8)>,
-    /// Tracks 2 MiB-aligned virtual addresses where automatic or `khugepaged`
-    /// transparent huge pages have been installed (even without a `huge_ranges`
-    /// entry), keeping huge-page checks local to affected 2 MiB spans.
-    pub thp_2m_spans: mm::AdmittedMap<usize, ()>,
-    /// Fail-closed sticky fallback if inserting into `thp_2m_spans` ever hits
-    /// heap admission exhaustion.
+    /// Inline fixed-capacity set of 2 MiB-aligned virtual addresses where
+    /// automatic or `khugepaged` transparent huge pages have been installed
+    /// (zero heap allocation in `#PF`), keeping huge-page checks local to
+    /// affected 2 MiB spans.
+    pub thp_2m_spans: [usize; 16],
+    /// Number of valid entries in `thp_2m_spans`.
+    pub thp_2m_span_len: u8,
+    /// Fail-closed sticky fallback if more than 16 distinct 2 MiB THP spans
+    /// are simultaneously tracked in this `MmState`.
     pub thp_2m_spans_overflow: bool,
 
     /// Per-range `madvise(2)` VMA behavior bitmask intervals `start -> (end, mask)`
@@ -3585,40 +3588,45 @@ impl MmState {
         false
     }
 
-    /// Record a resident 2 MiB THP span at `va_2m` (2 MiB aligned); sets
-    /// `thp_2m_spans_overflow` fail-closed if admission declines the entry.
+    /// Record a resident 2 MiB THP span at `va_2m` (2 MiB aligned) without any
+    /// heap allocation (safe in `#PF` with `IF=0`); sets `thp_2m_spans_overflow`
+    /// fail-closed if all 16 inline slots are occupied.
     #[inline]
     pub fn record_thp_2m_span(&mut self, va_2m: usize) {
         let aligned = va_2m & !(mm::HUGE_PAGE_2M_SIZE - 1);
-        if self.thp_2m_spans.try_insert(aligned, ()).is_err() {
+        let len = self.thp_2m_span_len as usize;
+        if self.thp_2m_spans[..len].contains(&aligned) {
+            return;
+        }
+        if len < self.thp_2m_spans.len() {
+            self.thp_2m_spans[len] = aligned;
+            self.thp_2m_span_len = (len + 1) as u8;
+        } else {
             self.thp_2m_spans_overflow = true;
         }
     }
 
     /// Clear tracked 2 MiB THP span metadata for any span overlapping `[start, end)`.
     pub fn clear_thp_2m_spans_in_range(&mut self, start: usize, end: usize) {
-        if self.thp_2m_spans.is_empty() || start >= end {
+        let mut len = self.thp_2m_span_len as usize;
+        if len == 0 || start >= end {
             return;
         }
         let mask = mm::HUGE_PAGE_2M_SIZE - 1;
         let first_2m = start & !mask;
         let last_2m = (end - 1) & !mask;
-        let mut cur = first_2m;
-        loop {
-            let next_key = self
-                .thp_2m_spans
-                .range(cur..=last_2m)
-                .next()
-                .map(|(&k, _)| k);
-            let Some(k) = next_key else {
-                break;
-            };
-            let _ = self.thp_2m_spans.remove(&k);
-            match k.checked_add(mm::HUGE_PAGE_2M_SIZE) {
-                Some(next) if next <= last_2m => cur = next,
-                _ => break,
+        let mut i = 0usize;
+        while i < len {
+            let va_2m = self.thp_2m_spans[i];
+            if va_2m >= first_2m && va_2m <= last_2m {
+                len -= 1;
+                self.thp_2m_spans[i] = self.thp_2m_spans[len];
+                self.thp_2m_spans[len] = 0;
+            } else {
+                i += 1;
             }
         }
+        self.thp_2m_span_len = len as u8;
     }
 
     /// Return `true` if `[start, end)` may contain a resident 2 MiB huge PDE
@@ -3629,13 +3637,16 @@ impl MmState {
         if self.thp_2m_spans_overflow || self.range_has_huge_policy(start, end) {
             return true;
         }
-        if self.thp_2m_spans.is_empty() || start >= end {
+        let len = self.thp_2m_span_len as usize;
+        if len == 0 || start >= end {
             return false;
         }
         let mask = mm::HUGE_PAGE_2M_SIZE - 1;
         let first_2m = start & !mask;
         let last_2m = (end - 1) & !mask;
-        self.thp_2m_spans.range(first_2m..=last_2m).next().is_some()
+        self.thp_2m_spans[..len]
+            .iter()
+            .any(|&va_2m| va_2m >= first_2m && va_2m <= last_2m)
     }
 
     /// Return `true` if `[start, end)` overlaps any `HUGE_POLICY_NOHUGE` or
@@ -4189,7 +4200,8 @@ impl MmState {
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
-            thp_2m_spans: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            thp_2m_spans: [0; 16],
+            thp_2m_span_len: 0,
             thp_2m_spans_overflow: false,
             madv_flags: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
