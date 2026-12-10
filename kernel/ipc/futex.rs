@@ -1846,10 +1846,15 @@ fn walk_dying_robust_list(
         processed = processed.saturating_add(step_processed);
         if outcome == RobustWalkOutcome::Fault {
             if let Some((fault_va, fault_len, is_write)) = fault_hint {
+                // Only perform blocking swap-in retry when the executing task
+                // is NOT the dying Zombie itself (self-exit already pre-resolved
+                // its robust-list pages while `Running` under `swap_out_inhibit`).
+                let caller_is_schedulable = process::current_pid() != Some(pid);
                 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                let can_swap_in = x86_64::instructions::interrupts::are_enabled();
+                let can_swap_in =
+                    caller_is_schedulable && x86_64::instructions::interrupts::are_enabled();
                 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-                let can_swap_in = true;
+                let can_swap_in = caller_is_schedulable;
                 if can_swap_in
                     && kernel_core::swap::has_active_swap()
                     && kernel_core::swap::try_swap_in_user_range_for_pid_access(

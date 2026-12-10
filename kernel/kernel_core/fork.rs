@@ -2220,6 +2220,7 @@ fn fork_prepare_child_state(
             uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             mm_exec_gen: 0,
             swap_out_in_progress: false,
+            swap_out_inhibit: 0,
             elf_segments: child_elf_segments,
             elf_demand_segments: child_elf_demand_segments,
             saved_auxv: parent_mm.saved_auxv.clone(),

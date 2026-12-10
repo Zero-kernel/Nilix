@@ -1003,9 +1003,103 @@ pub fn try_swap_in_user_range_for_pid_access(
         if crate::signal::pending_fatal_signal(pid).is_some() {
             break;
         }
-        crate::scheduler_hook::force_reschedule();
+        let caller_is_zombie = current_pid().is_some_and(|cur_pid| {
+            get_process(cur_pid).is_some_and(|p| {
+                matches!(
+                    p.lock().state,
+                    ProcessState::Zombie | ProcessState::Terminated
+                )
+            })
+        });
+        if caller_is_zombie {
+            // A Zombie task is not requeued by `Scheduler::prepare_switch`;
+            // avoid yielding away from an active exit teardown continuation.
+            core::hint::spin_loop();
+        } else {
+            crate::scheduler_hook::force_reschedule();
+        }
     }
     resolved
+}
+
+/// Pre-fault/swap-in a self-exiting task's robust-futex list head, nodes,
+/// `list_op_pending`, and referenced futex words while the task is still in
+/// `ProcessState::Running` (`IF=1`) and `mm.swap_out_inhibit > 0` prevents
+/// re-eviction. Bounded to 256 nodes; stops fail-closed on malformed pointers.
+pub(crate) fn pre_swap_in_robust_list_for_current(pid: ProcessId, head_addr: usize) {
+    use crate::usercopy::{read_user_u64_atomic, UserAddr, MMAP_MIN_ADDR, USER_SPACE_TOP};
+
+    if !has_active_swap()
+        || head_addr < MMAP_MIN_ADDR
+        || head_addr
+            .checked_add(24)
+            .is_none_or(|e| e >= USER_SPACE_TOP)
+        || (head_addr & 7) != 0
+    {
+        return;
+    }
+    let _ = try_swap_in_user_range_for_pid_access(pid, head_addr, 24, false);
+    let Ok(raw_list) = read_user_u64_atomic(UserAddr::new(head_addr)) else {
+        return;
+    };
+    let Ok(raw_offset) = read_user_u64_atomic(UserAddr::new(head_addr + 8)) else {
+        return;
+    };
+    let Ok(raw_pending) = read_user_u64_atomic(UserAddr::new(head_addr + 16)) else {
+        return;
+    };
+    let futex_offset = raw_offset as i64;
+    let compute_futex = |entry: usize| -> Option<usize> {
+        let addr = if futex_offset >= 0 {
+            entry.checked_add(futex_offset as usize)?
+        } else {
+            entry.checked_sub(futex_offset.checked_neg()? as usize)?
+        };
+        if addr >= MMAP_MIN_ADDR
+            && (addr & 3) == 0
+            && addr.checked_add(4).is_some_and(|e| e < USER_SPACE_TOP)
+        {
+            Some(addr)
+        } else {
+            None
+        }
+    };
+
+    let mut cur = (raw_list as usize) & !1;
+    let mut visited = [0usize; 256];
+    let mut visited_len = 0usize;
+    while cur != 0 && cur != head_addr && visited_len < visited.len() {
+        if cur < MMAP_MIN_ADDR
+            || (cur & 7) != 0
+            || cur.checked_add(8).is_none_or(|e| e >= USER_SPACE_TOP)
+            || visited[..visited_len].contains(&cur)
+        {
+            break;
+        }
+        visited[visited_len] = cur;
+        visited_len += 1;
+        let _ = try_swap_in_user_range_for_pid_access(pid, cur, 8, false);
+        if let Some(faddr) = compute_futex(cur) {
+            let _ = try_swap_in_user_range_for_pid_access(pid, faddr, 4, true);
+        }
+        let Ok(next_raw) = read_user_u64_atomic(UserAddr::new(cur)) else {
+            break;
+        };
+        cur = (next_raw as usize) & !1;
+    }
+
+    let pending = (raw_pending as usize) & !1;
+    if pending != 0
+        && pending != head_addr
+        && pending >= MMAP_MIN_ADDR
+        && (pending & 7) == 0
+        && pending.checked_add(8).is_some_and(|e| e < USER_SPACE_TOP)
+    {
+        let _ = try_swap_in_user_range_for_pid_access(pid, pending, 8, false);
+        if let Some(faddr) = compute_futex(pending) {
+            let _ = try_swap_in_user_range_for_pid_access(pid, faddr, 4, true);
+        }
+    }
 }
 
 /// Swap out eligible private anonymous pages in `[addr, addr + len)` for `process`
@@ -1161,7 +1255,10 @@ fn swap_out_user_range_inner(
         }
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm_guard = mm_arc.lock();
-        if mm_guard.swap_out_in_progress || mm_guard.fork_in_progress {
+        if mm_guard.swap_out_in_progress
+            || mm_guard.fork_in_progress
+            || mm_guard.swap_out_inhibit > 0
+        {
             return Ok(0);
         }
         mm_guard.swap_out_in_progress = true;

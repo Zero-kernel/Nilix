@@ -2818,6 +2818,11 @@ pub struct MmState {
     /// concurrent swap-out callers cannot clear the hardware `DIRTY` bit mid-flight.
     pub swap_out_in_progress: bool,
 
+    /// Active self-exit teardown reservations inhibiting new background swap-out
+    /// on this `MmState` while `clear_child_tid` and `robust_list` pages are
+    /// kept resident across the `Zombie` transition.
+    pub swap_out_inhibit: u32,
+
     /// Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -4096,6 +4101,7 @@ impl MmState {
             uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             mm_exec_gen: 0,
             swap_out_in_progress: false,
+            swap_out_inhibit: 0,
             elf_segments: None,
             elf_demand_segments: None,
             saved_auxv: None,
@@ -23005,6 +23011,69 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
+        // RAII guard holding `mm.swap_out_inhibit` across self-exit teardown so
+        // pre-resolved `clear_child_tid` and `robust_list` pages remain resident
+        // and free of `PTE_SWAP_WP` after we transition to `Zombie` (where
+        // yielding would lose our teardown continuation).
+        struct SwapOutInhibitGuard(Option<Arc<OwnerCpuMutex<MmState>>>);
+        impl Drop for SwapOutInhibitGuard {
+            fn drop(&mut self) {
+                if let Some(mm) = self.0.take() {
+                    let mut guard = mm.lock();
+                    guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+                }
+            }
+        }
+        let mut _swap_out_inhibit_guard = SwapOutInhibitGuard(None);
+        if current_pid() == Some(pid) && crate::swap::has_active_swap() {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            let can_sched = x86_64::instructions::interrupts::are_enabled();
+            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+            let can_sched = true;
+            if can_sched {
+                let pre_info = {
+                    let proc = process.lock();
+                    if proc.state == ProcessState::Running
+                        && proc.memory_space != 0
+                        && (proc.robust_list_head != 0 || proc.clear_child_tid != 0)
+                    {
+                        let mm_arc = Arc::clone(&proc.mm);
+                        let mut mm_guard = mm_arc.lock();
+                        mm_guard.swap_out_inhibit = mm_guard.swap_out_inhibit.saturating_add(1);
+                        let in_flight = mm_guard.swap_out_in_progress;
+                        drop(mm_guard);
+                        Some((
+                            mm_arc,
+                            in_flight,
+                            proc.clear_child_tid as usize,
+                            proc.robust_list_head as usize,
+                            proc.robust_list_len,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((mm_arc, mut in_flight, ctid_va, robust_head, robust_len)) = pre_info {
+                    _swap_out_inhibit_guard = SwapOutInhibitGuard(Some(Arc::clone(&mm_arc)));
+                    while in_flight {
+                        crate::scheduler_hook::force_reschedule();
+                        in_flight = mm_arc.lock().swap_out_in_progress;
+                    }
+                    if ctid_va != 0 {
+                        let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                            pid,
+                            ctid_va,
+                            core::mem::size_of::<u32>(),
+                            true,
+                        );
+                    }
+                    if robust_head != 0 && robust_len == 24 {
+                        crate::swap::pre_swap_in_robust_list_for_current(pid, robust_head);
+                    }
+                }
+            }
+        }
+
         let children_to_reparent: AdmittedVec<ProcessId>;
         let dropped_ptrace_reports: AdmittedVec<PtraceExitReport>;
         let parent_pid: ProcessId;
@@ -23556,7 +23625,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // registration (or is in a transient `PTE_SWAP_WP` state), bring it
             // resident from schedulable (`IF=1`) context OUTSIDE
             // `with_temporary_address_space` before performing the guarded write.
-            if crate::swap::has_active_swap() {
+            // Self-exit already pre-resolved this while `Running` (before
+            // publishing `Zombie`), so only remote teardown needs to swap in here.
+            if !self_exit && crate::swap::has_active_swap() {
                 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
                 let can_swap_in = x86_64::instructions::interrupts::are_enabled();
                 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
