@@ -1416,6 +1416,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         reboot: arch::reboot,
         power_off: arch::shutdown,
     });
+    kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {
@@ -2262,6 +2263,10 @@ fn panic(info: &PanicInfo) -> ! {
         // - Base64 encoding for serial transport
         // Only emits once per boot (atomic guard prevents duplicate dumps).
         trace::kdump::emit_encrypted_dump(crash_dump);
+
+        // If a crashkernel was pre-loaded via KEXEC_ON_CRASH / KEXEC_FILE_ON_CRASH,
+        // transfer control using its pre-prepared allocation-free relocation plan.
+        kernel_core::kexec::crash_kexec();
 
         // The reentry probe image ends QEMU here, so its gate can
         // tell this fail-stop from a hang (isa-debug-exit 0x11: status 35).

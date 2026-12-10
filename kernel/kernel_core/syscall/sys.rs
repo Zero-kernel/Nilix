@@ -1026,28 +1026,20 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             if !crate::kexec::has_loaded_image(false) {
                 return Err(SyscallError::EINVAL);
             }
-            super::invoke_vfs_shutdown_sync();
             if let Some((entry, segs, bytes)) = crate::kexec::loaded_image_summary(false) {
                 klog_always!(
-                    "kexec: executing staged kernel image (entry={:#x}, segments={}, bytes={})",
+                    "kexec: executing staged kernel image via machine_kexec (entry={:#x}, segments={}, bytes={})",
                     entry,
                     segs,
                     bytes
                 );
             }
-            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
-            {
-                super::invoke_power_reboot();
-                drivers::vga_buffer::flush_serial_for_shutdown();
-                unsafe {
-                    core::arch::asm!("cli", options(nostack, nomem));
-                    core::arch::asm!("mov al, 0xFE", "out 0x64, al", options(nostack, nomem));
-                }
-                loop {
-                    unsafe { core::arch::asm!("cli; hlt") }
-                }
-            }
-            #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+            // Finish all fallible preparation before invoking VFS/FUSE shutdown
+            // sync so an ENOMEM/EINVAL error leaves live mounts intact.
+            crate::kexec::machine_kexec_with_pre_handoff(
+                false,
+                Some(super::invoke_vfs_shutdown_sync),
+            )?;
             Ok(0)
         }
         LINUX_REBOOT_CMD_SW_SUSPEND => Err(SyscallError::EOPNOTSUPP),

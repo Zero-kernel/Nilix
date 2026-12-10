@@ -1226,14 +1226,14 @@ pub(super) fn sys_kexec_load(
         });
     }
 
-    kexec::install_image(StagedKexecImage {
+    kexec::install_image_checked(StagedKexecImage {
         entry,
         on_crash,
         preserve_context,
         segments: staged,
         cmdline: alloc::string::String::new(),
         initrd_bytes: 0,
-    });
+    })?;
     Ok(0)
 }
 
@@ -1246,8 +1246,8 @@ pub(super) fn sys_kexec_file_load(
     flags: usize,
 ) -> SyscallResult {
     use crate::kexec::{
-        self, StagedKexecImage, StagedSegment, KEXEC_FILE_NO_INITRAMFS, KEXEC_FILE_ON_CRASH,
-        KEXEC_FILE_UNLOAD, KEXEC_FILE_VALID_FLAGS, KEXEC_MAX_CMDLINE_LEN, KEXEC_MAX_IMAGE_BYTES,
+        self, StagedKexecImage, KEXEC_FILE_NO_INITRAMFS, KEXEC_FILE_ON_CRASH, KEXEC_FILE_UNLOAD,
+        KEXEC_FILE_VALID_FLAGS, KEXEC_MAX_CMDLINE_LEN, KEXEC_MAX_IMAGE_BYTES,
     };
 
     if !current_has_root_cap(CAP_SYS_BOOT)? {
@@ -1322,34 +1322,24 @@ pub(super) fn sys_kexec_file_load(
         Ok(out)
     };
 
+    // Direct identity-mapped 64-bit ELF64 handoff does not define an initrd or
+    // boot-params cmdline protocol; reject non-empty boot arguments explicitly
+    // rather than silently discarding them at load time.
+    if has_initrd || !cmdline_str.is_empty() {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+
     let kernel_bytes = read_fd_bounded(kernel_fd, KEXEC_MAX_IMAGE_BYTES)?;
-    let entry = kexec::validate_elf64_kernel_header(&kernel_bytes)?;
-    let initrd_bytes = if has_initrd {
-        let remaining = KEXEC_MAX_IMAGE_BYTES.saturating_sub(kernel_bytes.len());
-        read_fd_bounded(initrd_fd, remaining)?.len()
-    } else {
-        0
-    };
+    let (entry, staged) = kexec::parse_elf64_load_segments(&kernel_bytes)?;
 
-    let memsz = (kernel_bytes.len().saturating_add(0xfff)) & !0xfff;
-    let mut staged = Vec::new();
-    staged
-        .try_reserve_exact(1)
-        .map_err(|_| SyscallError::ENOMEM)?;
-    staged.push(StagedSegment {
-        mem: entry & !0xfff,
-        memsz: memsz.max(0x1000),
-        data: kernel_bytes,
-    });
-
-    kexec::install_image(StagedKexecImage {
+    kexec::install_image_checked(StagedKexecImage {
         entry,
         on_crash,
         preserve_context: false,
         segments: staged,
         cmdline: cmdline_str,
-        initrd_bytes,
-    });
+        initrd_bytes: 0,
+    })?;
     Ok(0)
 }
 

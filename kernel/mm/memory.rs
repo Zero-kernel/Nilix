@@ -574,6 +574,10 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
     // F9 (review D4): remember which physical ranges hold firmware tables, so
     // ACPI reads above the direct map are confined to them.
     record_firmware_ranges(boot_info);
+    // Record merged writable physical RAM spans (loader/boot-services/conventional)
+    // so kexec destination validation rejects PCI MMIO holes, firmware tables,
+    // and addresses beyond installed RAM.
+    record_usable_ram_ranges(boot_info);
     // Select heap base with UEFI memory map validation FIRST
     // This ensures the heap doesn't overlap with reserved ACPI/runtime regions
     let (heap_base, randomized, validated) =
@@ -1149,6 +1153,132 @@ fn record_firmware_ranges(boot_info: &BootInfo) {
             crate::firmware::record_firmware_range(desc.phys_start, end);
         }
     }
+}
+
+const MAX_USABLE_RAM_SPANS: usize = 128;
+
+/// Merged physical RAM spans (`[start, end)`) eligible as writable RAM targets
+/// (UEFI LoaderCode/LoaderData/BootServicesCode/BootServicesData/Conventional).
+/// Excludes Reserved, RuntimeServices, ACPI, Unusable, and MMIO ranges.
+static USABLE_RAM_SPANS: spin::Mutex<([(u64, u64); MAX_USABLE_RAM_SPANS], usize)> =
+    spin::Mutex::new(([(0, 0); MAX_USABLE_RAM_SPANS], 0));
+static USABLE_RAM_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if a UEFI memory descriptor type represents ordinary writable
+/// physical RAM suitable for OS/kexec image relocation (never MMIO, ACPI,
+/// RuntimeServices, or Reserved regions).
+#[inline]
+const fn is_uefi_usable_ram_type(typ: u32) -> bool {
+    matches!(typ, 1 | 2 | 3 | 4 | EFI_CONVENTIONAL_MEMORY)
+}
+
+/// Pure helper checking whether `[start, end)` is wholly contained within one
+/// of the merged physical RAM `spans`.
+#[inline]
+pub fn is_range_covered_by_spans(start: u64, end: u64, spans: &[(u64, u64)]) -> bool {
+    if end <= start {
+        return false;
+    }
+    spans
+        .iter()
+        .any(|&(span_start, span_end)| span_start <= start && end <= span_end)
+}
+
+/// Record merged writable physical RAM spans from the UEFI `BootInfo` memory map.
+fn record_usable_ram_ranges(boot_info: &BootInfo) {
+    let map_info = &boot_info.memory_map;
+    let Some(desc_count) = validate_memory_map(map_info) else {
+        return;
+    };
+
+    let mut spans = [(0u64, 0u64); MAX_USABLE_RAM_SPANS];
+    let mut span_count = 0usize;
+
+    for i in 0..desc_count {
+        let Some(offset) = i.checked_mul(map_info.descriptor_size) else {
+            break;
+        };
+        let Some(addr) = map_info.buffer.checked_add(offset as u64) else {
+            break;
+        };
+        // SAFETY: validate_memory_map proved every descriptor prefix fits.
+        let desc = unsafe { core::ptr::read_unaligned(addr as *const EfiMemoryDescriptor) };
+        if !is_uefi_usable_ram_type(desc.typ) || desc.page_count == 0 {
+            continue;
+        }
+        let Some(bytes) = desc.page_count.checked_mul(PAGE_SIZE) else {
+            continue;
+        };
+        let start = desc.phys_start;
+        let Some(end) = start.checked_add(bytes) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+
+        // Merge with an existing overlapping or adjacent span in place BEFORE
+        // checking capacity so contiguous descriptors still coalesce even when
+        // all `MAX_USABLE_RAM_SPANS` disjoint slots are occupied.
+        let mut merged_in_place = false;
+        for idx in 0..span_count {
+            if start <= spans[idx].1 && end >= spans[idx].0 {
+                spans[idx].0 = spans[idx].0.min(start);
+                spans[idx].1 = spans[idx].1.max(end);
+                merged_in_place = true;
+                break;
+            }
+        }
+        if !merged_in_place {
+            let mut insert_at = span_count;
+            for idx in 0..span_count {
+                if start < spans[idx].0 {
+                    insert_at = idx;
+                    break;
+                }
+            }
+            if span_count < MAX_USABLE_RAM_SPANS {
+                let mut j = span_count;
+                while j > insert_at {
+                    spans[j] = spans[j - 1];
+                    j -= 1;
+                }
+                spans[insert_at] = (start, end);
+                span_count += 1;
+            }
+        }
+
+        // Coalesce any now-adjacent/overlapping spans in-place (preserving sort).
+        let mut write = 0usize;
+        for read in 0..span_count {
+            let cur = spans[read];
+            if write > 0 && cur.0 <= spans[write - 1].1 {
+                spans[write - 1].1 = spans[write - 1].1.max(cur.1);
+            } else {
+                spans[write] = cur;
+                write += 1;
+            }
+        }
+        span_count = write;
+    }
+
+    if span_count > 0 {
+        let mut guard = USABLE_RAM_SPANS.lock();
+        *guard = (spans, span_count);
+        USABLE_RAM_INITIALIZED.store(true, Ordering::Release);
+    }
+}
+
+/// Returns `true` iff `[start, end)` is wholly backed by eligible writable
+/// physical RAM recorded from the boot memory map (excluding PCI MMIO holes,
+/// ACPI/firmware tables, runtime services, and addresses beyond installed RAM).
+pub fn is_usable_ram_range(start: u64, end: u64) -> bool {
+    if end <= start || !USABLE_RAM_INITIALIZED.load(Ordering::Acquire) {
+        return false;
+    }
+    let guard = USABLE_RAM_SPANS.lock();
+    let (ref spans, count) = *guard;
+    is_range_covered_by_spans(start, end, &spans[..count])
 }
 
 /// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
@@ -2595,5 +2725,58 @@ mod tests {
         );
         assert_eq!(regions[0], (0x0100_0000, (3 * gib - 0x0100_0000) as usize));
         assert_eq!(regions[1], (4 * gib, gib as usize));
+    }
+
+    #[test]
+    fn usable_ram_map_rejects_pci_mmio_hole_and_beyond_ram() {
+        let gib = 1024u64 * 1024 * 1024;
+        let descriptors = [
+            descriptor(1, 0x0010_0000, 0x0040_0000 / PAGE_SIZE), // EfiLoaderCode
+            descriptor(
+                EFI_CONVENTIONAL_MEMORY,
+                0x0050_0000,
+                (3 * gib - 0x0050_0000) / PAGE_SIZE,
+            ),
+            descriptor(11, 3 * gib, gib / PAGE_SIZE), // EfiMemoryMappedIO (PCI hole)
+            descriptor(EFI_CONVENTIONAL_MEMORY, 4 * gib, gib / PAGE_SIZE),
+        ];
+        let boot_info = BootInfo {
+            memory_map: MemoryMapInfo {
+                buffer: descriptors.as_ptr() as u64,
+                size: core::mem::size_of_val(&descriptors),
+                descriptor_size: core::mem::size_of::<EfiMemoryDescriptor>(),
+                descriptor_version: 1,
+            },
+            framebuffer: FramebufferInfo {
+                base: 0,
+                size: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                pixel_format: PixelFormat::Unknown,
+            },
+            kaslr_slide: 0,
+            rsdp_address: 0,
+            cmdline_len: 0,
+            cmdline: [0; 256],
+            kernel_phys_base: 0x10_0000,
+            kernel_phys_size: 0x40_0000,
+            version: BOOT_INFO_VERSION,
+            kaslr_flags: 0,
+            direct_map_base: PHYSICAL_MEMORY_OFFSET,
+            direct_map_limit: 5 * gib,
+        };
+
+        record_usable_ram_ranges(&boot_info);
+        // Merged LoaderCode + Conventional low RAM span accepted.
+        assert!(is_usable_ram_range(0x0010_0000, 0x0060_0000));
+        // High RAM above 4 GiB accepted.
+        assert!(is_usable_ram_range(4 * gib, 4 * gib + 0x2000));
+        // PCI MMIO hole [3 GiB, 4 GiB) rejected.
+        assert!(!is_usable_ram_range(3 * gib, 3 * gib + 0x1000));
+        // Range straddling low RAM into PCI hole rejected.
+        assert!(!is_usable_ram_range(3 * gib - 0x1000, 3 * gib + 0x1000));
+        // Address beyond installed 5 GiB RAM rejected.
+        assert!(!is_usable_ram_range(5 * gib, 5 * gib + 0x1000));
     }
 }

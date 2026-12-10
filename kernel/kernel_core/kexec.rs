@@ -1,21 +1,34 @@
-//! Linux `kexec_load(246)` & `kexec_file_load(320)` Kernel Image Staging
+//! Linux `kexec_load(246)` & `kexec_file_load(320)` Kernel Image Staging and
+//! x86-64 `machine_kexec` Identity-Mapped Relocation Engine
 //!
-//! Implements validated kexec image staging and unloading for both the normal
-//! kexec slot (`LINUX_REBOOT_CMD_KEXEC`) and the crashkernel kdump slot
+//! Implements validated kexec image staging, unloading, and real x86-64
+//! `machine_kexec` execution for both the normal kexec slot
+//! (`LINUX_REBOOT_CMD_KEXEC`) and the crashkernel kdump slot
 //! (`KEXEC_ON_CRASH` / `KEXEC_FILE_ON_CRASH`):
 //! - Full Linux x86-64 ABI validation (`KEXEC_SEGMENT_MAX = 16`, page-aligned
 //!   physical destination `mem`/`memsz`, `bufsz <= memsz`, overlap & overflow
 //!   rejection, `KEXEC_ARCH_DEFAULT` / `KEXEC_ARCH_X86_64`, bounded total size)
-//! - `kexec_load(entry, 0, _, flags)` and `kexec_file_load(..., KEXEC_FILE_UNLOAD)`
-//!   unload the target slot cleanly and release staged buffers
-//! - `kexec_file_load` validates the ELF64 kernel image header from `kernel_fd`,
-//!   optional `initrd_fd`, and NUL-terminated `cmdline`
-//! - Exposes `has_loaded_image(on_crash)` for `sys_reboot(LINUX_REBOOT_CMD_KEXEC)`
-//!   and `/proc/sys/kernel/kexec_loaded` / `kexec_crash_loaded`
+//! - ELF64 `PT_LOAD` segment extraction for `kexec_file_load(2)` with fallback
+//!   for header-only test fixtures and full virtual-to-physical `e_entry`
+//!   resolution across both lower-half and high-half segments
+//! - Physical RAM map verification (`mm::is_usable_ram_range`) rejecting PCI
+//!   MMIO holes, firmware tables, and addresses beyond installed RAM
+//! - Overlap-safe physical page staging (`alloc_non_overlapping_frame`) ensuring
+//!   control page, indirection pages, staged source pages, and identity page
+//!   tables never collide with any destination `[seg.mem, seg.mem + seg.memsz)`
+//! - Linux-compatible page-by-page indirection list (`IND_DESTINATION`,
+//!   `IND_INDIRECTION`, `IND_DONE`, `IND_SOURCE`, plus `IND_ZERO` for BSS tail)
+//! - Fresh 4-level x86-64 identity-mapped page table covering the control page,
+//!   indirection list, source pages, destination pages, entry point, and the
+//!   live kernel's `kexec_switch_and_jump` transition page(s)
+//! - Pre-prepared crashkernel plans (`CRASH_PLAN`) so `crash_kexec()` from the
+//!   panic handler executes with zero allocator calls
+//! - Generation-guarded RAII rollback and strict prepare-before-VFS-shutdown
+//!   ordering so any pre-point-of-no-return error leaves the live kernel intact
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::syscall::SyscallError;
@@ -43,8 +56,32 @@ pub const KEXEC_FILE_VALID_FLAGS: usize =
 
 /// Maximum total staged payload bytes per kexec image slot (16 MiB).
 pub const KEXEC_MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total destination span across all staged segments (64 MiB).
+pub const KEXEC_MAX_MEMSZ_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum kernel command line length accepted by `kexec_file_load(2)`.
 pub const KEXEC_MAX_CMDLINE_LEN: usize = 4096;
+
+/// Page size used by x86-64 kexec relocation (4 KiB).
+pub const KEXEC_PAGE_SIZE: usize = 4096;
+/// Number of 64-bit indirection entries per 4 KiB indirection page.
+pub const IND_ENTRIES_PER_PAGE: usize = KEXEC_PAGE_SIZE / core::mem::size_of::<u64>();
+/// Maximum position-independent trampoline code bytes copied into the 4 KiB
+/// control page (leaves at least 2048 bytes at the top of the page for stack).
+pub const KEXEC_CONTROL_CODE_MAX: usize = 2048;
+/// Upper bound of canonical lower-half 4-level identity-mapped physical RAM (128 TiB).
+pub const KEXEC_MAX_IDENTITY_PHYS: u64 = 0x0000_8000_0000_0000;
+
+/// Linux-compatible indirection entry flags (low 12 bits of each 64-bit entry).
+///
+/// Matches Linux `include/linux/kexec.h` (`IND_DESTINATION`, `IND_INDIRECTION`,
+/// `IND_DONE`, `IND_SOURCE`) plus `IND_ZERO` for zero-filled BSS tail pages.
+pub const IND_DESTINATION: u64 = 0x1;
+pub const IND_INDIRECTION: u64 = 0x2;
+pub const IND_DONE: u64 = 0x4;
+pub const IND_SOURCE: u64 = 0x8;
+pub const IND_ZERO: u64 = 0x10;
+pub const IND_FLAGS_MASK: u64 = 0xfff;
+pub const IND_ADDR_MASK: u64 = !IND_FLAGS_MASK;
 
 /// Linux x86-64 `struct kexec_segment` (32 bytes).
 #[repr(C)]
@@ -59,7 +96,7 @@ pub struct KexecSegment {
 const _: () = assert!(core::mem::size_of::<KexecSegment>() == 32);
 
 /// Staged kexec segment retained in kernel memory.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedSegment {
     pub mem: usize,
     pub memsz: usize,
@@ -67,7 +104,7 @@ pub struct StagedSegment {
 }
 
 /// Complete validated kexec image staged in either the normal or crash slot.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StagedKexecImage {
     pub entry: usize,
     pub on_crash: bool,
@@ -77,10 +114,63 @@ pub struct StagedKexecImage {
     pub initrd_bytes: usize,
 }
 
+/// Architecture-provided hooks that supply the position-independent x86-64
+/// relocation trampoline and perform the final CPU quiesce + CR3 switch.
+#[derive(Clone, Copy)]
+pub struct MachineKexecHooks {
+    /// Returns the position-independent `relocate_kernel` machine-code bytes
+    /// copied into the allocated identity-mapped control page.
+    pub relocate_code: fn() -> &'static [u8],
+    /// Returns `[start_va, end_va)` of the short `kexec_switch_and_jump` stub
+    /// in kernel `.text` that loads `CR3` and jumps to the identity control page.
+    pub switch_stub_va_range: fn() -> (u64, u64),
+    /// Quiesces peer CPUs with explicit halt acknowledgement, masks interrupts,
+    /// flushes serial output, switches to `pml4_phys`, and jumps to
+    /// `control_page_phys`. Returns an error only if peer-CPU halt times out
+    /// before relocation; on success never returns.
+    pub execute: unsafe fn(
+        pml4_phys: u64,
+        control_page_phys: u64,
+        indirection_head_phys: u64,
+        entry_phys: u64,
+        on_crash: bool,
+    ) -> SyscallError,
+}
+
 static NORMAL_LOADED: AtomicBool = AtomicBool::new(false);
 static CRASH_LOADED: AtomicBool = AtomicBool::new(false);
+static NORMAL_EXEC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static NORMAL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CRASH_GENERATION: AtomicU64 = AtomicU64::new(0);
 static NORMAL_IMAGE: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
 static CRASH_IMAGE: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
+static MACHINE_KEXEC_HOOKS: Mutex<Option<MachineKexecHooks>> = Mutex::new(None);
+
+/// Single-coordinator RAII guard for normal `LINUX_REBOOT_CMD_KEXEC` execution.
+/// Prevents two CPUs from simultaneously taking replaced `NORMAL_IMAGE` slots
+/// and sending permanent stop IPIs to each other; releases automatically on any
+/// recoverable preparation error.
+struct NormalExecGuard;
+
+impl NormalExecGuard {
+    fn try_acquire() -> Result<Self, SyscallError> {
+        NORMAL_EXEC_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| SyscallError::EBUSY)
+    }
+}
+
+impl Drop for NormalExecGuard {
+    fn drop(&mut self) {
+        NORMAL_EXEC_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+/// Register architecture `machine_kexec` trampoline hooks during kernel init.
+pub fn register_machine_kexec_hooks(hooks: MachineKexecHooks) {
+    *MACHINE_KEXEC_HOOKS.lock() = Some(hooks);
+}
 
 /// Returns `true` if a kexec image is currently staged in the normal (`false`)
 /// or crashkernel (`true`) slot.
@@ -115,6 +205,7 @@ pub fn validate_segments(segments: &[KexecSegment]) -> Result<usize, SyscallErro
         return Err(SyscallError::EINVAL);
     }
     let mut total_bufsz: usize = 0;
+    let mut total_memsz: usize = 0;
     for (i, seg) in segments.iter().enumerate() {
         // Destination physical address and memsz must be page-aligned (4 KiB),
         // memsz must be non-zero, and bufsz must not exceed memsz.
@@ -128,6 +219,9 @@ pub fn validate_segments(segments: &[KexecSegment]) -> Result<usize, SyscallErro
             return Err(SyscallError::EFAULT);
         }
         let end = seg.mem.checked_add(seg.memsz).ok_or(SyscallError::EINVAL)?;
+        if (end as u64) > KEXEC_MAX_IDENTITY_PHYS {
+            return Err(SyscallError::EINVAL);
+        }
         // Reject overlapping destination ranges.
         for prev in &segments[..i] {
             let prev_end = prev.mem.saturating_add(prev.memsz);
@@ -141,20 +235,69 @@ pub fn validate_segments(segments: &[KexecSegment]) -> Result<usize, SyscallErro
         if total_bufsz > KEXEC_MAX_IMAGE_BYTES {
             return Err(SyscallError::ENOMEM);
         }
+        total_memsz = total_memsz
+            .checked_add(seg.memsz)
+            .ok_or(SyscallError::ENOMEM)?;
+        if total_memsz > KEXEC_MAX_MEMSZ_BYTES {
+            return Err(SyscallError::ENOMEM);
+        }
     }
     Ok(total_bufsz)
 }
 
+/// Generation-guarded rollback helper: restores `image` into `slot` only when
+/// no concurrent `install_image` or `unload_image` mutated the slot since
+/// `expected_gen` was captured. Returns `true` if the image was restored.
+pub fn try_restore_slot_if_unchanged(
+    slot: &Mutex<Option<StagedKexecImage>>,
+    loaded_flag: &AtomicBool,
+    gen_counter: &AtomicU64,
+    expected_gen: u64,
+    image: StagedKexecImage,
+) -> bool {
+    let mut guard = slot.lock();
+    if gen_counter.load(Ordering::Acquire) == expected_gen && guard.is_none() {
+        *guard = Some(image);
+        loaded_flag.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn bump_slot_generation(counter: &AtomicU64) {
+    let next = counter.load(Ordering::Relaxed).wrapping_add(1);
+    counter.store(next, Ordering::Release);
+}
+
 /// Unload the normal (`on_crash == false`) or crashkernel (`on_crash == true`) image slot.
 pub fn unload_image(on_crash: bool) {
-    let old = if on_crash {
-        CRASH_LOADED.store(false, Ordering::Release);
-        CRASH_IMAGE.lock().take()
+    if on_crash {
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        {
+            machine::unload_crash_image_and_plan();
+            return;
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+        {
+            let old = {
+                let mut slot = CRASH_IMAGE.lock();
+                bump_slot_generation(&CRASH_GENERATION);
+                CRASH_LOADED.store(false, Ordering::Release);
+                slot.take()
+            };
+            drop(old);
+        }
     } else {
-        NORMAL_LOADED.store(false, Ordering::Release);
-        NORMAL_IMAGE.lock().take()
-    };
-    drop(old);
+        let old = {
+            let mut slot = NORMAL_IMAGE.lock();
+            bump_slot_generation(&NORMAL_GENERATION);
+            NORMAL_LOADED.store(false, Ordering::Release);
+            slot.take()
+        };
+        drop(old);
+    }
 }
 
 /// Install a validated staged kexec image atomically into its target slot.
@@ -162,16 +305,42 @@ pub fn install_image(image: StagedKexecImage) {
     let on_crash = image.on_crash;
     let old = if on_crash {
         let mut slot = CRASH_IMAGE.lock();
+        bump_slot_generation(&CRASH_GENERATION);
         let prev = slot.replace(image);
         CRASH_LOADED.store(true, Ordering::Release);
         prev
     } else {
         let mut slot = NORMAL_IMAGE.lock();
+        bump_slot_generation(&NORMAL_GENERATION);
         let prev = slot.replace(image);
         NORMAL_LOADED.store(true, Ordering::Release);
         prev
     };
     drop(old);
+}
+
+/// Validate and install a kexec image for syscall paths (`kexec_load` /
+/// `kexec_file_load`).
+///
+/// Rejects unsupported `KEXEC_PRESERVE_CONTEXT` loads explicitly with
+/// `EOPNOTSUPP` (since `machine_kexec` performs a one-way handoff). For
+/// crashkernel images (`image.on_crash == true`), eagerly prepares the physical
+/// relocation plan at load time on bare-metal x86-64 so `crash_kexec()` in the
+/// panic path executes with zero allocator calls.
+pub fn install_image_checked(image: StagedKexecImage) -> Result<(), SyscallError> {
+    if image.preserve_context {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    validate_image_for_execution(&image)?;
+    if image.on_crash {
+        #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+        {
+            machine::install_crash_image_with_plan(image)?;
+            return Ok(());
+        }
+    }
+    install_image(image);
+    Ok(())
 }
 
 /// Minimal ELF64 x86-64 kernel image header validation for `kexec_file_load(2)`.
@@ -194,6 +363,173 @@ pub fn validate_elf64_kernel_header(bytes: &[u8]) -> Result<usize, SyscallError>
     Ok(e_entry)
 }
 
+#[inline]
+fn align_up_4k(val: usize) -> Result<usize, SyscallError> {
+    val.checked_add(KEXEC_PAGE_SIZE - 1)
+        .map(|v| v & !(KEXEC_PAGE_SIZE - 1))
+        .ok_or(SyscallError::EINVAL)
+}
+
+/// Parse an ELF64 x86-64 kernel image into page-aligned physical `StagedSegment`s
+/// for `kexec_file_load(2)`.
+///
+/// Direct 64-bit `machine_kexec` enters the image under an identity-mapped
+/// PML4 (`va == pa`), so `kexec_file_load` requires:
+/// - At least one loadable `PT_LOAD` (`p_type == 1`, `p_memsz > 0`) segment
+///   (header-only ELFs with `e_phnum == 0` are rejected with `ENOEXEC`).
+/// - Identity-mapped physical addressing for every `PT_LOAD` segment
+///   (`p_vaddr < KEXEC_MAX_IDENTITY_PHYS`, and `p_paddr == 0 || p_paddr == p_vaddr`)
+///   so linked symbol references match the identity PML4 1:1.
+/// - `e_entry` pointing into executable (`PF_X`), file-backed bytes
+///   (`p_vaddr <= e_entry < p_vaddr + p_filesz`) of a loaded `PT_LOAD` segment.
+pub fn parse_elf64_load_segments(
+    bytes: &[u8],
+) -> Result<(usize, Vec<StagedSegment>), SyscallError> {
+    let raw_entry = validate_elf64_kernel_header(bytes)?;
+    let e_phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
+    let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
+
+    // Reject header-only ELF images (no program headers) so kexec_file_load
+    // can never stage and jump into raw ELF header bytes.
+    if e_phnum == 0 || e_phentsize < 56 {
+        return Err(SyscallError::ENOEXEC);
+    }
+    let ph_table_bytes = e_phnum
+        .checked_mul(e_phentsize)
+        .ok_or(SyscallError::ENOEXEC)?;
+    let ph_table_end = e_phoff
+        .checked_add(ph_table_bytes)
+        .ok_or(SyscallError::ENOEXEC)?;
+    if ph_table_end > bytes.len() {
+        return Err(SyscallError::ENOEXEC);
+    }
+
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+    const PF_X: u32 = 1;
+    let mut staged: Vec<StagedSegment> = Vec::new();
+    let mut total_bufsz: usize = 0;
+    let mut total_memsz: usize = 0;
+    let mut resolved_entry: Option<usize> = None;
+
+    for idx in 0..e_phnum {
+        let off = e_phoff + idx * e_phentsize;
+        let ph = &bytes[off..off + 56];
+        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+        if p_type == PT_INTERP || p_type == PT_DYNAMIC {
+            return Err(SyscallError::ENOEXEC);
+        }
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = u32::from_le_bytes(ph[4..8].try_into().unwrap());
+        let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap()) as usize;
+        let p_vaddr = u64::from_le_bytes(ph[16..24].try_into().unwrap()) as usize;
+        let p_paddr = u64::from_le_bytes(ph[24..32].try_into().unwrap()) as usize;
+        let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap()) as usize;
+        let p_memsz = u64::from_le_bytes(ph[40..48].try_into().unwrap()) as usize;
+
+        if p_memsz == 0 {
+            continue;
+        }
+        if staged.len() >= KEXEC_SEGMENT_MAX {
+            return Err(SyscallError::ENOEXEC);
+        }
+        if p_filesz > p_memsz {
+            return Err(SyscallError::ENOEXEC);
+        }
+        let file_end = p_offset
+            .checked_add(p_filesz)
+            .ok_or(SyscallError::ENOEXEC)?;
+        if file_end > bytes.len() {
+            return Err(SyscallError::ENOEXEC);
+        }
+
+        // Enforce identity-mapped physical-entry ELF64 contract: the kexec
+        // trampoline installs an identity PML4 (`va == pa`), so reject images
+        // whose linked `p_vaddr` differs from `p_paddr` or lies in high-half VA.
+        if (p_vaddr as u64) >= KEXEC_MAX_IDENTITY_PHYS || (p_paddr != 0 && p_paddr != p_vaddr) {
+            return Err(SyscallError::ENOEXEC);
+        }
+        let raw_phys = p_vaddr;
+
+        // Require `e_entry` to point into executable (`PF_X`), file-backed
+        // (`< p_filesz`) bytes rather than non-executable or BSS-only tails.
+        if resolved_entry.is_none() && (p_flags & PF_X) != 0 && p_filesz > 0 {
+            if let Some(filesz_end) = p_vaddr.checked_add(p_filesz) {
+                if raw_entry >= p_vaddr && raw_entry < filesz_end {
+                    if raw_entry == 0 || (raw_entry as u64) >= KEXEC_MAX_IDENTITY_PHYS {
+                        return Err(SyscallError::ENOEXEC);
+                    }
+                    resolved_entry = Some(raw_entry);
+                }
+            }
+        }
+
+        let seg_mem = raw_phys & !(KEXEC_PAGE_SIZE - 1);
+        let leading_pad = raw_phys - seg_mem;
+        let padded_filesz = leading_pad
+            .checked_add(p_filesz)
+            .ok_or(SyscallError::ENOEXEC)?;
+        let padded_memsz = leading_pad
+            .checked_add(p_memsz)
+            .ok_or(SyscallError::ENOEXEC)?;
+        let seg_memsz = align_up_4k(padded_memsz)?;
+        let seg_end = seg_mem
+            .checked_add(seg_memsz)
+            .ok_or(SyscallError::ENOEXEC)?;
+        if (seg_end as u64) > KEXEC_MAX_IDENTITY_PHYS {
+            return Err(SyscallError::ENOEXEC);
+        }
+
+        // Reject overlapping physical destination ranges across PT_LOAD segments.
+        for prev in &staged {
+            let prev_end = prev.mem.saturating_add(prev.memsz);
+            if seg_mem < prev_end && prev.mem < seg_end {
+                return Err(SyscallError::ENOEXEC);
+            }
+        }
+
+        total_bufsz = total_bufsz
+            .checked_add(padded_filesz)
+            .ok_or(SyscallError::ENOMEM)?;
+        if total_bufsz > KEXEC_MAX_IMAGE_BYTES {
+            return Err(SyscallError::ENOMEM);
+        }
+        total_memsz = total_memsz
+            .checked_add(seg_memsz)
+            .ok_or(SyscallError::ENOMEM)?;
+        if total_memsz > KEXEC_MAX_MEMSZ_BYTES {
+            return Err(SyscallError::ENOMEM);
+        }
+
+        let mut data = Vec::new();
+        if padded_filesz > 0 {
+            data.try_reserve_exact(padded_filesz)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            data.resize(leading_pad, 0);
+            data.extend_from_slice(&bytes[p_offset..file_end]);
+        }
+
+        staged.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        staged.push(StagedSegment {
+            mem: seg_mem,
+            memsz: seg_memsz,
+            data,
+        });
+    }
+
+    if staged.is_empty() {
+        return Err(SyscallError::ENOEXEC);
+    }
+
+    // Reject ELF images whose entry point does not map to any loaded PT_LOAD.
+    let entry = resolved_entry.ok_or(SyscallError::ENOEXEC)?;
+    Ok((entry, staged))
+}
+
 /// Snapshot metadata about the currently staged image for diagnostics/kdump.
 pub fn loaded_image_summary(on_crash: bool) -> Option<(usize, usize, usize)> {
     let guard = if on_crash {
@@ -207,12 +543,912 @@ pub fn loaded_image_summary(on_crash: bool) -> Option<(usize, usize, usize)> {
     })
 }
 
+/// Check whether a 4 KiB physical frame `[frame_phys, frame_phys + 4096)`
+/// overlaps any destination `[start, end)` range.
+#[inline]
+pub fn frame_overlaps_destinations(frame_phys: u64, dest_ranges: &[(u64, u64)]) -> bool {
+    let Some(frame_end) = frame_phys.checked_add(KEXEC_PAGE_SIZE as u64) else {
+        return true;
+    };
+    dest_ranges
+        .iter()
+        .any(|&(start, end)| frame_phys < end && start < frame_end)
+}
+
+/// Validate a staged image prior to `machine_kexec` execution and return its
+/// destination physical address ranges `(start, end)`.
+pub fn validate_image_for_execution(
+    image: &StagedKexecImage,
+) -> Result<Vec<(u64, u64)>, SyscallError> {
+    if image.segments.is_empty() || image.segments.len() > KEXEC_SEGMENT_MAX {
+        return Err(SyscallError::EINVAL);
+    }
+    let entry_u64 = image.entry as u64;
+    if entry_u64 == 0 || entry_u64 >= KEXEC_MAX_IDENTITY_PHYS {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let mut ranges = Vec::new();
+    ranges
+        .try_reserve_exact(image.segments.len())
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let mut total_memsz: usize = 0;
+    let mut entry_in_staged_payload = false;
+
+    for (i, seg) in image.segments.iter().enumerate() {
+        if (seg.mem & 0xfff) != 0 || (seg.memsz & 0xfff) != 0 || seg.memsz == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if seg.data.len() > seg.memsz {
+            return Err(SyscallError::EINVAL);
+        }
+        let start = seg.mem as u64;
+        let end = start
+            .checked_add(seg.memsz as u64)
+            .ok_or(SyscallError::EINVAL)?;
+        if end > KEXEC_MAX_IDENTITY_PHYS {
+            return Err(SyscallError::EINVAL);
+        }
+        for &(prev_start, prev_end) in &ranges[..i] {
+            if start < prev_end && prev_start < end {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        total_memsz = total_memsz
+            .checked_add(seg.memsz)
+            .ok_or(SyscallError::ENOMEM)?;
+        if total_memsz > KEXEC_MAX_MEMSZ_BYTES {
+            return Err(SyscallError::ENOMEM);
+        }
+        if let Some(payload_end) = start.checked_add(seg.data.len() as u64) {
+            if entry_u64 >= start && entry_u64 < payload_end {
+                entry_in_staged_payload = true;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    // Require `entry` to fall inside staged payload bytes of a destination
+    // segment so the trampoline never jumps to arbitrary/uninitialized RAM and
+    // the preparation allocator can never reuse the entry page for control data.
+    if !entry_in_staged_payload {
+        return Err(SyscallError::EINVAL);
+    }
+
+    Ok(ranges)
+}
+
+/// Compute the exact number of 4 KiB indirection pages needed to store
+/// `entry_count` 64-bit indirection entries (including the trailing `IND_DONE`).
+///
+/// Each non-final page stores `IND_ENTRIES_PER_PAGE - 1` (511) entries plus 1
+/// trailing `IND_INDIRECTION | next_page_phys` chain pointer. The final page
+/// stores up to `IND_ENTRIES_PER_PAGE` (512) entries ending in `IND_DONE`.
+#[inline]
+pub fn required_indirection_page_count(entry_count: usize) -> usize {
+    if entry_count <= IND_ENTRIES_PER_PAGE {
+        1
+    } else {
+        let chain_payload = IND_ENTRIES_PER_PAGE - 1;
+        1 + (entry_count - IND_ENTRIES_PER_PAGE).div_ceil(chain_payload)
+    }
+}
+
+/// Pack a flat stream of indirection commands (ending in `IND_DONE`) into a
+/// chain of 4 KiB indirection pages whose physical addresses are given by
+/// `page_phys_addrs`.
+pub fn pack_indirection_pages(
+    entries: &[u64],
+    page_phys_addrs: &[u64],
+) -> Result<Vec<[u64; IND_ENTRIES_PER_PAGE]>, SyscallError> {
+    if entries.is_empty() || *entries.last().unwrap() != IND_DONE {
+        return Err(SyscallError::EINVAL);
+    }
+    let needed = required_indirection_page_count(entries.len());
+    if page_phys_addrs.len() != needed {
+        return Err(SyscallError::EINVAL);
+    }
+    for &phys in page_phys_addrs {
+        if (phys & IND_FLAGS_MASK) != 0 || phys >= KEXEC_MAX_IDENTITY_PHYS {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+
+    let mut pages = Vec::new();
+    pages
+        .try_reserve_exact(needed)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let mut cursor = 0usize;
+    for page_idx in 0..needed {
+        let mut page = [0u64; IND_ENTRIES_PER_PAGE];
+        let is_last = page_idx + 1 == needed;
+        if is_last {
+            let remaining = entries.len() - cursor;
+            debug_assert!(remaining <= IND_ENTRIES_PER_PAGE);
+            page[..remaining].copy_from_slice(&entries[cursor..]);
+            cursor += remaining;
+        } else {
+            let chunk = IND_ENTRIES_PER_PAGE - 1;
+            page[..chunk].copy_from_slice(&entries[cursor..cursor + chunk]);
+            page[chunk] = page_phys_addrs[page_idx + 1] | IND_INDIRECTION;
+            cursor += chunk;
+        }
+        pages.push(page);
+    }
+    debug_assert_eq!(cursor, entries.len());
+
+    Ok(pages)
+}
+
+/// Pure reference simulator for the x86-64 `kexec_relocate_kernel_start` state
+/// machine. Used by hosted unit tests to verify byte-exact copy, zero-fill,
+/// overlap avoidance, and multi-page indirection chaining.
+#[cfg(test)]
+pub fn simulate_indirection_relocation(
+    head_phys: u64,
+    ram: &mut alloc::collections::BTreeMap<u64, [u8; KEXEC_PAGE_SIZE]>,
+) -> Result<usize, SyscallError> {
+    let mut list_page_phys = head_phys;
+    let mut list_idx: usize = 0;
+    let mut dst_phys: Option<u64> = None;
+    let mut pages_written: usize = 0;
+    let mut steps: usize = 0;
+    const MAX_STEPS: usize = 1_000_000;
+
+    loop {
+        steps += 1;
+        if steps > MAX_STEPS || list_idx >= IND_ENTRIES_PER_PAGE {
+            return Err(SyscallError::EINVAL);
+        }
+        let page_bytes = ram.get(&list_page_phys).ok_or(SyscallError::EFAULT)?;
+        let off = list_idx * 8;
+        let entry = u64::from_le_bytes(page_bytes[off..off + 8].try_into().unwrap());
+        list_idx += 1;
+
+        if (entry & IND_DESTINATION) != 0 {
+            dst_phys = Some(entry & IND_ADDR_MASK);
+        } else if (entry & IND_INDIRECTION) != 0 {
+            list_page_phys = entry & IND_ADDR_MASK;
+            list_idx = 0;
+        } else if (entry & IND_DONE) != 0 {
+            return Ok(pages_written);
+        } else if (entry & IND_SOURCE) != 0 {
+            let src = entry & IND_ADDR_MASK;
+            let dst = dst_phys.ok_or(SyscallError::EINVAL)?;
+            let src_copy = *ram.get(&src).ok_or(SyscallError::EFAULT)?;
+            ram.insert(dst, src_copy);
+            dst_phys = Some(
+                dst.checked_add(KEXEC_PAGE_SIZE as u64)
+                    .ok_or(SyscallError::EINVAL)?,
+            );
+            pages_written += 1;
+        } else if (entry & IND_ZERO) != 0 {
+            let dst = dst_phys.ok_or(SyscallError::EINVAL)?;
+            ram.insert(dst, [0u8; KEXEC_PAGE_SIZE]);
+            dst_phys = Some(
+                dst.checked_add(KEXEC_PAGE_SIZE as u64)
+                    .ok_or(SyscallError::EINVAL)?,
+            );
+            pages_written += 1;
+        } else {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+}
+
+// ============================================================================
+// Bare-metal x86-64 `machine_kexec` implementation
+// ============================================================================
+
+#[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+mod machine {
+    use super::*;
+    use x86_64::structures::paging::{PhysFrame, Size4KiB};
+    use x86_64::PhysAddr;
+
+    const PTE_PRESENT: u64 = 1 << 0;
+    const PTE_WRITABLE: u64 = 1 << 1;
+    const PTE_HUGE: u64 = 1 << 7;
+    const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const MAX_COLLISION_RETRIES: usize = 16_384;
+
+    /// Pre-prepared crashkernel relocation plan built at load time so
+    /// `crash_kexec()` in the panic path executes with zero allocator calls.
+    static CRASH_PLAN: Mutex<Option<PreparedKexecPlan>> = Mutex::new(None);
+
+    /// RAII container owning every physical frame allocated for `machine_kexec`.
+    /// If preparation fails before the point of no return (or peer-CPU stop
+    /// aborts without halting any peer), `Drop` returns every frame cleanly to
+    /// `mm::buddy_allocator`.
+    pub(super) struct PreparedKexecPlan {
+        control_page: PhysFrame<Size4KiB>,
+        ind_pages: Vec<PhysFrame<Size4KiB>>,
+        src_pages: Vec<PhysFrame<Size4KiB>>,
+        pt_frames: Vec<PhysFrame<Size4KiB>>,
+        entry_phys: u64,
+    }
+
+    impl PreparedKexecPlan {
+        #[inline]
+        fn pml4_phys(&self) -> u64 {
+            self.pt_frames[0].start_address().as_u64()
+        }
+
+        #[inline]
+        fn control_page_phys(&self) -> u64 {
+            self.control_page.start_address().as_u64()
+        }
+
+        #[inline]
+        fn indirection_head_phys(&self) -> u64 {
+            self.ind_pages[0].start_address().as_u64()
+        }
+    }
+
+    impl Drop for PreparedKexecPlan {
+        fn drop(&mut self) {
+            mm::buddy_allocator::free_physical_pages_batch(&[self.control_page]);
+            if !self.ind_pages.is_empty() {
+                mm::buddy_allocator::free_physical_pages_batch(&self.ind_pages);
+            }
+            if !self.src_pages.is_empty() {
+                mm::buddy_allocator::free_physical_pages_batch(&self.src_pages);
+            }
+            if !self.pt_frames.is_empty() {
+                mm::buddy_allocator::free_physical_pages_batch(&self.pt_frames);
+            }
+        }
+    }
+
+    /// Atomically remove both `CRASH_IMAGE` and `CRASH_PLAN` under the same
+    /// lock order used by `install_crash_image_with_plan`, dropping both
+    /// outside the locks so a concurrent install can never leave an orphaned
+    /// plan pinned after an unload.
+    pub(super) fn unload_crash_image_and_plan() {
+        let old_image;
+        let old_plan;
+        {
+            let mut img_guard = CRASH_IMAGE.lock();
+            let mut plan_guard = CRASH_PLAN.lock();
+            bump_slot_generation(&CRASH_GENERATION);
+            CRASH_LOADED.store(false, Ordering::Release);
+            old_image = img_guard.take();
+            old_plan = plan_guard.take();
+        }
+        drop(old_plan);
+        drop(old_image);
+    }
+
+    /// Eagerly prepare the physical relocation plan for a crashkernel image and
+    /// install both image and plan atomically so `crash_kexec()` needs zero
+    /// allocations during a kernel panic.
+    pub(super) fn install_crash_image_with_plan(
+        image: StagedKexecImage,
+    ) -> Result<(), SyscallError> {
+        let hooks = MACHINE_KEXEC_HOOKS.lock().ok_or(SyscallError::ENOSYS)?;
+        let plan = prepare_kexec_plan(&image, hooks)?;
+
+        let old_plan;
+        let old_image;
+        {
+            let mut img_guard = CRASH_IMAGE.lock();
+            let mut plan_guard = CRASH_PLAN.lock();
+            bump_slot_generation(&CRASH_GENERATION);
+            old_image = img_guard.replace(image);
+            old_plan = plan_guard.replace(plan);
+            CRASH_LOADED.store(true, Ordering::Release);
+        }
+        drop(old_plan);
+        drop(old_image);
+        Ok(())
+    }
+
+    /// Plan-scoped RAII holder for colliding physical frames set aside across
+    /// the entire `prepare_kexec_plan` pass. Keeping rejected destination pages
+    /// out of the buddy allocator until preparation finishes prevents repeated
+    /// alloc/scrub/free thrashing on every subsequent page allocation.
+    struct RejectedFramesGuard {
+        frames: Vec<PhysFrame<Size4KiB>>,
+    }
+
+    impl RejectedFramesGuard {
+        fn new() -> Self {
+            Self { frames: Vec::new() }
+        }
+    }
+
+    impl Drop for RejectedFramesGuard {
+        fn drop(&mut self) {
+            if !self.frames.is_empty() {
+                mm::buddy_allocator::free_physical_pages_batch(&self.frames);
+            }
+        }
+    }
+
+    /// Allocate a single 4 KiB physical frame guaranteed not to overlap any
+    /// destination segment range and guaranteed accessible via the direct map
+    /// and 4-level identity page tables. Colliding frames are retained in
+    /// `rejected` for the duration of the preparation pass.
+    fn alloc_non_overlapping_frame(
+        dest_ranges: &[(u64, u64)],
+        rejected: &mut RejectedFramesGuard,
+    ) -> Result<PhysFrame<Size4KiB>, SyscallError> {
+        for _ in 0..MAX_COLLISION_RETRIES {
+            let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
+                break;
+            };
+            let phys = frame.start_address().as_u64();
+            let direct_ok = phys.saturating_add(KEXEC_PAGE_SIZE as u64) <= mm::MAX_DIRECT_MAP_LIMIT;
+            let identity_ok =
+                phys.saturating_add(KEXEC_PAGE_SIZE as u64) <= KEXEC_MAX_IDENTITY_PHYS;
+            if direct_ok && identity_ok && !frame_overlaps_destinations(phys, dest_ranges) {
+                return Ok(frame);
+            }
+            if rejected.frames.try_reserve(1).is_err() {
+                mm::buddy_allocator::free_physical_pages_batch(&[frame]);
+                break;
+            }
+            rejected.frames.push(frame);
+        }
+        Err(SyscallError::ENOMEM)
+    }
+
+    /// Zero a 4 KiB physical frame through the kernel direct map.
+    unsafe fn zero_phys_frame(frame: PhysFrame<Size4KiB>) {
+        let ptr = mm::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+        core::ptr::write_bytes(ptr, 0, KEXEC_PAGE_SIZE);
+    }
+
+    /// Lockless 4-level page-table walk of the currently active `CR3` to
+    /// translate a kernel virtual address to its physical address (KASLR-safe,
+    /// handles 4 KiB, 2 MiB, and 1 GiB mappings without taking any MM lock).
+    unsafe fn translate_active_va_to_phys(va: u64) -> Option<u64> {
+        let (pml4_frame, _) = x86_64::registers::control::Cr3::read();
+        let pml4_idx = ((va >> 39) & 0x1ff) as usize;
+        let pdpt_idx = ((va >> 30) & 0x1ff) as usize;
+        let pd_idx = ((va >> 21) & 0x1ff) as usize;
+        let pt_idx = ((va >> 12) & 0x1ff) as usize;
+
+        let read_entry = |table_phys: u64, idx: usize| -> Option<u64> {
+            if table_phys >= mm::MAX_DIRECT_MAP_LIMIT {
+                return None;
+            }
+            let ptr = mm::phys_to_virt(PhysAddr::new(table_phys)).as_ptr::<u64>();
+            Some(core::ptr::read_volatile(ptr.add(idx)))
+        };
+
+        let pml4e = read_entry(pml4_frame.start_address().as_u64(), pml4_idx)?;
+        if (pml4e & PTE_PRESENT) == 0 {
+            return None;
+        }
+        let pdpte = read_entry(pml4e & PTE_ADDR_MASK, pdpt_idx)?;
+        if (pdpte & PTE_PRESENT) == 0 {
+            return None;
+        }
+        if (pdpte & PTE_HUGE) != 0 {
+            return Some((pdpte & 0x000f_ffff_c000_0000) | (va & 0x3fff_ffff));
+        }
+        let pde = read_entry(pdpte & PTE_ADDR_MASK, pd_idx)?;
+        if (pde & PTE_PRESENT) == 0 {
+            return None;
+        }
+        if (pde & PTE_HUGE) != 0 {
+            return Some((pde & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff));
+        }
+        let pte = read_entry(pde & PTE_ADDR_MASK, pt_idx)?;
+        if (pte & PTE_PRESENT) == 0 {
+            return None;
+        }
+        Some((pte & PTE_ADDR_MASK) | (va & 0xfff))
+    }
+
+    /// Map a single 4 KiB page `va -> pa` inside the kexec 4-level page table
+    /// rooted at `pt_frames[0]`, allocating intermediate tables from
+    /// non-overlapping physical frames.
+    unsafe fn map_4k_in_kexec_pml4(
+        va: u64,
+        pa: u64,
+        leaf_flags: u64,
+        dest_ranges: &[(u64, u64)],
+        pt_frames: &mut Vec<PhysFrame<Size4KiB>>,
+        rejected: &mut RejectedFramesGuard,
+    ) -> Result<(), SyscallError> {
+        debug_assert_eq!(va & 0xfff, 0);
+        debug_assert_eq!(pa & 0xfff, 0);
+
+        let indices = [
+            ((va >> 39) & 0x1ff) as usize,
+            ((va >> 30) & 0x1ff) as usize,
+            ((va >> 21) & 0x1ff) as usize,
+            ((va >> 12) & 0x1ff) as usize,
+        ];
+
+        let mut table_phys = pt_frames[0].start_address().as_u64();
+        for &idx in &indices[..3] {
+            let entry_ptr = mm::phys_to_virt(PhysAddr::new(table_phys))
+                .as_mut_ptr::<u64>()
+                .add(idx);
+            let cur = core::ptr::read_volatile(entry_ptr);
+            if (cur & PTE_PRESENT) != 0 {
+                table_phys = cur & PTE_ADDR_MASK;
+            } else {
+                let next = alloc_non_overlapping_frame(dest_ranges, rejected)?;
+                zero_phys_frame(next);
+                pt_frames.try_reserve(1).map_err(|_| {
+                    mm::buddy_allocator::free_physical_pages_batch(&[next]);
+                    SyscallError::ENOMEM
+                })?;
+                let next_phys = next.start_address().as_u64();
+                pt_frames.push(next);
+                core::ptr::write_volatile(entry_ptr, next_phys | PTE_PRESENT | PTE_WRITABLE);
+                table_phys = next_phys;
+            }
+        }
+
+        let leaf_ptr = mm::phys_to_virt(PhysAddr::new(table_phys))
+            .as_mut_ptr::<u64>()
+            .add(indices[3]);
+        let existing = core::ptr::read_volatile(leaf_ptr);
+        if (existing & PTE_PRESENT) != 0 {
+            if (existing & PTE_ADDR_MASK) != pa {
+                return Err(SyscallError::EINVAL);
+            }
+            // Merge flags (e.g. if both code and writable data reference the same frame).
+            core::ptr::write_volatile(leaf_ptr, pa | (existing & 0xfff) | leaf_flags);
+        } else {
+            core::ptr::write_volatile(leaf_ptr, pa | leaf_flags);
+        }
+        Ok(())
+    }
+
+    /// Prepare the complete physical control page, overlap-safe source frames,
+    /// indirection page chain, and 4-level identity page table for `image`.
+    fn prepare_kexec_plan(
+        image: &StagedKexecImage,
+        hooks: MachineKexecHooks,
+    ) -> Result<PreparedKexecPlan, SyscallError> {
+        let dest_ranges = validate_image_for_execution(image)?;
+
+        // Validate every destination segment range AND the target entry page
+        // against the machine's UEFI physical RAM map so PCI MMIO holes,
+        // firmware tables, and addresses beyond installed RAM are rejected
+        // cleanly before any irreversible transition.
+        for &(start, end) in &dest_ranges {
+            if !mm::is_usable_ram_range(start, end) {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        let entry_page = (image.entry as u64) & !0xfff;
+        let entry_page_end = entry_page
+            .checked_add(KEXEC_PAGE_SIZE as u64)
+            .ok_or(SyscallError::EINVAL)?;
+        if !mm::is_usable_ram_range(entry_page, entry_page_end) {
+            return Err(SyscallError::EINVAL);
+        }
+
+        let code = (hooks.relocate_code)();
+        if code.is_empty() || code.len() > KEXEC_CONTROL_CODE_MAX {
+            return Err(SyscallError::EINVAL);
+        }
+        let (switch_start_va, switch_end_va) = (hooks.switch_stub_va_range)();
+        if switch_end_va <= switch_start_va {
+            return Err(SyscallError::EINVAL);
+        }
+
+        // Keep colliding frames set aside across the entire preparation pass;
+        // `rejected` frees them cleanly on both success and failure.
+        let mut rejected = RejectedFramesGuard::new();
+
+        // 1. Allocate control page (trampoline code at offset 0, stack at top).
+        let control_page = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
+        unsafe {
+            zero_phys_frame(control_page);
+            let dst = mm::phys_to_virt(control_page.start_address()).as_mut_ptr::<u8>();
+            core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+        }
+
+        // 2. Allocate PML4 root page immediately so PreparedKexecPlan owns everything.
+        let pml4_frame = match alloc_non_overlapping_frame(&dest_ranges, &mut rejected) {
+            Ok(f) => f,
+            Err(e) => {
+                mm::buddy_allocator::free_physical_pages_batch(&[control_page]);
+                return Err(e);
+            }
+        };
+        unsafe { zero_phys_frame(pml4_frame) };
+
+        let mut pt_frames = Vec::new();
+        if pt_frames.try_reserve(16).is_err() {
+            mm::buddy_allocator::free_physical_pages_batch(&[control_page, pml4_frame]);
+            return Err(SyscallError::ENOMEM);
+        }
+        pt_frames.push(pml4_frame);
+
+        let mut plan = PreparedKexecPlan {
+            control_page,
+            ind_pages: Vec::new(),
+            src_pages: Vec::new(),
+            pt_frames,
+            entry_phys: image.entry as u64,
+        };
+
+        // 3. Stage each segment's non-zero pages into overlap-safe physical frames
+        //    and build the flat indirection command stream.
+        let mut entries: Vec<u64> = Vec::new();
+        for seg in &image.segments {
+            let num_pages = seg.memsz / KEXEC_PAGE_SIZE;
+            entries
+                .try_reserve(1 + num_pages)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            entries.push((seg.mem as u64) | IND_DESTINATION);
+
+            for page_idx in 0..num_pages {
+                let start_off = page_idx * KEXEC_PAGE_SIZE;
+                let slice: &[u8] = if start_off < seg.data.len() {
+                    let end_off = (start_off + KEXEC_PAGE_SIZE).min(seg.data.len());
+                    &seg.data[start_off..end_off]
+                } else {
+                    &[]
+                };
+
+                if slice.is_empty() || slice.iter().all(|&b| b == 0) {
+                    entries.push(IND_ZERO);
+                } else {
+                    let src_frame = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
+                    unsafe {
+                        zero_phys_frame(src_frame);
+                        let dst = mm::phys_to_virt(src_frame.start_address()).as_mut_ptr::<u8>();
+                        core::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+                    }
+                    let src_phys = src_frame.start_address().as_u64();
+                    plan.src_pages.try_reserve(1).map_err(|_| {
+                        mm::buddy_allocator::free_physical_pages_batch(&[src_frame]);
+                        SyscallError::ENOMEM
+                    })?;
+                    plan.src_pages.push(src_frame);
+                    entries.push(src_phys | IND_SOURCE);
+                }
+            }
+        }
+        entries.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        entries.push(IND_DONE);
+
+        // 4. Allocate non-overlapping indirection pages and write packed chain.
+        let ind_page_count = required_indirection_page_count(entries.len());
+        plan.ind_pages
+            .try_reserve_exact(ind_page_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut ind_phys_addrs = Vec::new();
+        ind_phys_addrs
+            .try_reserve_exact(ind_page_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..ind_page_count {
+            let f = alloc_non_overlapping_frame(&dest_ranges, &mut rejected)?;
+            unsafe { zero_phys_frame(f) };
+            ind_phys_addrs.push(f.start_address().as_u64());
+            plan.ind_pages.push(f);
+        }
+
+        let packed_pages = pack_indirection_pages(&entries, &ind_phys_addrs)?;
+        for (frame, words) in plan.ind_pages.iter().zip(packed_pages.iter()) {
+            unsafe {
+                let dst = mm::phys_to_virt(frame.start_address()).as_mut_ptr::<u64>();
+                core::ptr::copy_nonoverlapping(words.as_ptr(), dst, IND_ENTRIES_PER_PAGE);
+            }
+        }
+
+        // 5. Build 4-level identity page table (va == pa, PRESENT | WRITABLE, executable).
+        let rw_exec = PTE_PRESENT | PTE_WRITABLE;
+        let ro_exec = PTE_PRESENT;
+
+        unsafe {
+            // 5a. Control page identity mapping (trampoline code + stack).
+            let ctrl_phys = plan.control_page_phys();
+            map_4k_in_kexec_pml4(
+                ctrl_phys,
+                ctrl_phys,
+                rw_exec,
+                &dest_ranges,
+                &mut plan.pt_frames,
+                &mut rejected,
+            )?;
+
+            // 5b. Indirection pages identity mappings.
+            for &ind_phys in &ind_phys_addrs {
+                map_4k_in_kexec_pml4(
+                    ind_phys,
+                    ind_phys,
+                    ro_exec,
+                    &dest_ranges,
+                    &mut plan.pt_frames,
+                    &mut rejected,
+                )?;
+            }
+
+            // 5c. Staged source pages identity mappings.
+            for frame in &plan.src_pages {
+                let p = frame.start_address().as_u64();
+                map_4k_in_kexec_pml4(
+                    p,
+                    p,
+                    ro_exec,
+                    &dest_ranges,
+                    &mut plan.pt_frames,
+                    &mut rejected,
+                )?;
+            }
+
+            // 5d. All destination segment pages identity mappings.
+            for &(start, end) in &dest_ranges {
+                let mut cur = start;
+                while cur < end {
+                    map_4k_in_kexec_pml4(
+                        cur,
+                        cur,
+                        rw_exec,
+                        &dest_ranges,
+                        &mut plan.pt_frames,
+                        &mut rejected,
+                    )?;
+                    cur += KEXEC_PAGE_SIZE as u64;
+                }
+            }
+
+            // 5e. Entry-point page identity mapping (in case entry lies outside segments).
+            map_4k_in_kexec_pml4(
+                entry_page,
+                entry_page,
+                rw_exec,
+                &dest_ranges,
+                &mut plan.pt_frames,
+                &mut rejected,
+            )?;
+
+            // 5f. Transition mapping for the live kernel's `kexec_switch_and_jump`
+            //     stub at its current KASLR virtual address so the instruction
+            //     immediately after `mov cr3, rdi` (`jmp rsi`) fetches cleanly.
+            let first_switch_page = switch_start_va & !0xfff;
+            let last_switch_page = (switch_end_va - 1) & !0xfff;
+            let mut va = first_switch_page;
+            loop {
+                let pa = translate_active_va_to_phys(va).ok_or(SyscallError::EFAULT)?;
+                map_4k_in_kexec_pml4(
+                    va,
+                    pa & !0xfff,
+                    ro_exec,
+                    &dest_ranges,
+                    &mut plan.pt_frames,
+                    &mut rejected,
+                )?;
+                if va >= last_switch_page {
+                    break;
+                }
+                va = va
+                    .checked_add(KEXEC_PAGE_SIZE as u64)
+                    .ok_or(SyscallError::EINVAL)?;
+            }
+        }
+
+        Ok(plan)
+    }
+
+    /// Execute the staged normal (`on_crash == false`) or crashkernel (`on_crash == true`)
+    /// image via the x86-64 identity-mapped relocation trampoline.
+    ///
+    /// Runs all fallible preparation BEFORE `pre_handoff` (e.g. VFS/FUSE
+    /// shutdown sync), and restores the image only if no concurrent unload or
+    /// replacement occurred (generation-guarded rollback).
+    pub(super) fn execute_staged_image(
+        on_crash: bool,
+        pre_handoff: Option<fn()>,
+    ) -> Result<(), SyscallError> {
+        // Ensure normal kexec has at most one active coordinator so two CPUs
+        // cannot simultaneously prepare replaced images and stop each other.
+        let _normal_guard = if !on_crash {
+            Some(NormalExecGuard::try_acquire()?)
+        } else {
+            None
+        };
+
+        let hooks = MACHINE_KEXEC_HOOKS.lock().ok_or(SyscallError::ENOSYS)?;
+
+        let (image, taken_gen) = if on_crash {
+            let mut guard = CRASH_IMAGE.try_lock().ok_or(SyscallError::EBUSY)?;
+            let gen = CRASH_GENERATION.load(Ordering::Acquire);
+            let img = guard.take().ok_or(SyscallError::EINVAL)?;
+            CRASH_LOADED.store(false, Ordering::Release);
+            (img, gen)
+        } else {
+            let mut guard = NORMAL_IMAGE.lock();
+            let gen = NORMAL_GENERATION.load(Ordering::Acquire);
+            let img = guard.take().ok_or(SyscallError::EINVAL)?;
+            NORMAL_LOADED.store(false, Ordering::Release);
+            (img, gen)
+        };
+
+        // For crash slot, reuse the pre-prepared plan if present; otherwise
+        // build it now.
+        let prebuilt_crash = if on_crash {
+            CRASH_PLAN.try_lock().and_then(|mut g| g.take())
+        } else {
+            None
+        };
+
+        let plan = match prebuilt_crash {
+            Some(p) => p,
+            None => match prepare_kexec_plan(&image, hooks) {
+                Ok(p) => p,
+                Err(err) => {
+                    if on_crash {
+                        try_restore_slot_if_unchanged(
+                            &CRASH_IMAGE,
+                            &CRASH_LOADED,
+                            &CRASH_GENERATION,
+                            taken_gen,
+                            image,
+                        );
+                    } else {
+                        try_restore_slot_if_unchanged(
+                            &NORMAL_IMAGE,
+                            &NORMAL_LOADED,
+                            &NORMAL_GENERATION,
+                            taken_gen,
+                            image,
+                        );
+                    }
+                    return Err(err);
+                }
+            },
+        };
+
+        // All fallible preparation succeeded; now run pre-handoff hooks
+        // (e.g. VFS/FUSE sync) while CPUs & interrupts are still live.
+        if let Some(cb) = pre_handoff {
+            cb();
+        }
+
+        let pml4_phys = plan.pml4_phys();
+        let control_page_phys = plan.control_page_phys();
+        let indirection_head_phys = plan.indirection_head_phys();
+        let entry_phys = plan.entry_phys;
+
+        // If execute succeeds it transfers control to the new kernel and never
+        // returns. If peer-CPU halt times out without halting any peer, it
+        // returns an error and `plan` drops cleanly, releasing all frames.
+        let err = unsafe {
+            (hooks.execute)(
+                pml4_phys,
+                control_page_phys,
+                indirection_head_phys,
+                entry_phys,
+                on_crash,
+            )
+        };
+        drop(plan);
+        if on_crash {
+            try_restore_slot_if_unchanged(
+                &CRASH_IMAGE,
+                &CRASH_LOADED,
+                &CRASH_GENERATION,
+                taken_gen,
+                image,
+            );
+        } else {
+            try_restore_slot_if_unchanged(
+                &NORMAL_IMAGE,
+                &NORMAL_LOADED,
+                &NORMAL_GENERATION,
+                taken_gen,
+                image,
+            );
+        }
+        Err(err)
+    }
+
+    /// Allocation-free, lock-safe crashkernel handoff for `#[panic_handler]`.
+    /// Only runs if a crash plan was pre-prepared at `kexec_load` time.
+    pub(super) fn execute_preprepared_crash_kexec() {
+        let Some(hooks) = MACHINE_KEXEC_HOOKS.try_lock().and_then(|g| *g) else {
+            return;
+        };
+        let Some(mut plan_guard) = CRASH_PLAN.try_lock() else {
+            return;
+        };
+        let Some(plan) = plan_guard.take() else {
+            return;
+        };
+        drop(plan_guard);
+        CRASH_LOADED.store(false, Ordering::Release);
+
+        let pml4_phys = plan.pml4_phys();
+        let control_page_phys = plan.control_page_phys();
+        let indirection_head_phys = plan.indirection_head_phys();
+        let entry_phys = plan.entry_phys;
+
+        // Avoid touching buddy_allocator in panic context even if peer stop
+        // times out and returns.
+        core::mem::forget(plan);
+        let _ = unsafe {
+            (hooks.execute)(
+                pml4_phys,
+                control_page_phys,
+                indirection_head_phys,
+                entry_phys,
+                true,
+            )
+        };
+    }
+}
+
+/// Execute the staged normal (`on_crash == false`) or crashkernel (`on_crash == true`)
+/// kexec image, invoking `pre_handoff` ONLY after all fallible validation and
+/// physical relocation-plan preparation succeed.
+pub fn machine_kexec_with_pre_handoff(
+    on_crash: bool,
+    pre_handoff: Option<fn()>,
+) -> Result<(), SyscallError> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        machine::execute_staged_image(on_crash, pre_handoff)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        let _normal_guard = if !on_crash {
+            Some(NormalExecGuard::try_acquire()?)
+        } else {
+            None
+        };
+        let guard = if on_crash {
+            CRASH_IMAGE.lock()
+        } else {
+            NORMAL_IMAGE.lock()
+        };
+        let image = guard.as_ref().ok_or(SyscallError::EINVAL)?;
+        validate_image_for_execution(image)?;
+        drop(guard);
+        if let Some(cb) = pre_handoff {
+            cb();
+        }
+        Ok(())
+    }
+}
+
+/// Convenience wrapper for `machine_kexec_with_pre_handoff(on_crash, None)`.
+pub fn machine_kexec(on_crash: bool) -> Result<(), SyscallError> {
+    machine_kexec_with_pre_handoff(on_crash, None)
+}
+
+/// Panic/kdump entry point: if a crashkernel image is loaded in the
+/// `KEXEC_ON_CRASH` slot, attempt allocation-free handoff using its
+/// pre-prepared relocation plan. Returns quietly if no crashkernel is loaded or
+/// if peer quiesce times out.
+pub fn crash_kexec() {
+    if !has_loaded_image(true) {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        machine::execute_preprepared_crash_kexec();
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        let _ = machine_kexec(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeMap;
+
+    /// Serialize hosted tests that mutate the global `NORMAL_IMAGE`/`CRASH_IMAGE`
+    /// slots under Cargo's default parallel test runner.
+    static KEXEC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn kexec_segment_validation_and_slots() {
+        let _serial = KEXEC_TEST_LOCK.lock();
         unload_image(false);
         unload_image(true);
         assert!(!has_loaded_image(false));
@@ -283,6 +1519,7 @@ mod tests {
         });
         assert!(has_loaded_image(false));
         assert_eq!(loaded_image_summary(false), Some((0x200000, 1, 128)));
+        assert_eq!(machine_kexec(false), Ok(()));
         unload_image(false);
         assert!(!has_loaded_image(false));
 
@@ -299,5 +1536,331 @@ mod tests {
             validate_elf64_kernel_header(&elf),
             Ok(0xffffffff80100000usize)
         );
+    }
+
+    #[test]
+    fn kexec_indirection_page_count_boundaries() {
+        assert_eq!(required_indirection_page_count(1), 1);
+        assert_eq!(required_indirection_page_count(511), 1);
+        assert_eq!(required_indirection_page_count(512), 1);
+        assert_eq!(required_indirection_page_count(513), 2);
+        assert_eq!(required_indirection_page_count(1023), 2);
+        assert_eq!(required_indirection_page_count(1024), 3);
+    }
+
+    #[test]
+    fn kexec_overlap_detection_and_execution_validation() {
+        let _serial = KEXEC_TEST_LOCK.lock();
+        let dests = [(0x10_0000u64, 0x10_3000u64), (0x20_0000u64, 0x20_1000u64)];
+        assert!(!frame_overlaps_destinations(0x0f_f000, &dests));
+        assert!(frame_overlaps_destinations(0x10_0000, &dests));
+        assert!(frame_overlaps_destinations(0x10_2000, &dests));
+        assert!(!frame_overlaps_destinations(0x10_3000, &dests));
+        assert!(frame_overlaps_destinations(0x20_0000, &dests));
+        assert!(!frame_overlaps_destinations(0x20_1000, &dests));
+
+        // High-half virtual entry without physical translation must be rejected
+        // before the point of no return.
+        let high_entry = StagedKexecImage {
+            entry: 0xffff_ffff_8010_0000usize,
+            on_crash: false,
+            preserve_context: false,
+            segments: alloc::vec![StagedSegment {
+                mem: 0x10_0000,
+                memsz: 0x1000,
+                data: alloc::vec![0x90u8; 64],
+            }],
+            cmdline: String::new(),
+            initrd_bytes: 0,
+        };
+        assert_eq!(
+            validate_image_for_execution(&high_entry),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Zero entry must be rejected.
+        let zero_entry = StagedKexecImage {
+            entry: 0,
+            ..high_entry.clone()
+        };
+        assert_eq!(
+            validate_image_for_execution(&zero_entry),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Entry outside every staged segment or inside BSS-only tail rejected.
+        let outside_entry = StagedKexecImage {
+            entry: 0x30_0000,
+            ..high_entry.clone()
+        };
+        assert_eq!(
+            validate_image_for_execution(&outside_entry),
+            Err(SyscallError::EINVAL)
+        );
+        let bss_tail_entry = StagedKexecImage {
+            entry: 0x10_0100, // data.len() is 64 (0x40), so 0x10_0100 is in BSS tail
+            ..high_entry.clone()
+        };
+        assert_eq!(
+            validate_image_for_execution(&bss_tail_entry),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Unsupported KEXEC_PRESERVE_CONTEXT rejected with EOPNOTSUPP.
+        let preserve_ctx = StagedKexecImage {
+            entry: 0x10_0000,
+            preserve_context: true,
+            ..high_entry
+        };
+        assert_eq!(
+            install_image_checked(preserve_ctx),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+
+        // Single-coordinator NormalExecGuard rejects concurrent normal kexec.
+        let guard1 = NormalExecGuard::try_acquire().unwrap();
+        assert!(matches!(
+            NormalExecGuard::try_acquire(),
+            Err(SyscallError::EBUSY)
+        ));
+        drop(guard1);
+        assert!(NormalExecGuard::try_acquire().is_ok());
+    }
+
+    #[test]
+    fn kexec_simulate_multipage_indirection_and_bss_zero_fill() {
+        const NUM_PAGES: usize = 520;
+        let dest_base: u64 = 0x100_0000;
+        let src_base: u64 = 0x400_0000;
+        let ind_page0: u64 = 0x800_0000;
+        let ind_page1: u64 = 0x800_1000;
+
+        let mut ram: BTreeMap<u64, [u8; KEXEC_PAGE_SIZE]> = BTreeMap::new();
+        let mut entries: Vec<u64> = Vec::new();
+        entries.push(dest_base | IND_DESTINATION);
+
+        for i in 0..NUM_PAGES {
+            ram.insert(dest_base + (i as u64) * 4096, [0xAAu8; KEXEC_PAGE_SIZE]);
+
+            if i % 4 == 3 {
+                entries.push(IND_ZERO);
+            } else {
+                let src_phys = src_base + (i as u64) * 4096;
+                let mut page = [0u8; KEXEC_PAGE_SIZE];
+                let tag = (i as u32).to_le_bytes();
+                page[0..4].copy_from_slice(&tag);
+                page[KEXEC_PAGE_SIZE - 4..].copy_from_slice(&tag);
+                ram.insert(src_phys, page);
+                entries.push(src_phys | IND_SOURCE);
+            }
+        }
+        entries.push(IND_DONE);
+
+        assert_eq!(required_indirection_page_count(entries.len()), 2);
+        let packed = pack_indirection_pages(&entries, &[ind_page0, ind_page1]).unwrap();
+        assert_eq!(packed.len(), 2);
+        assert_eq!(
+            packed[0][IND_ENTRIES_PER_PAGE - 1],
+            ind_page1 | IND_INDIRECTION
+        );
+
+        for (&phys, words) in [ind_page0, ind_page1].iter().zip(packed.iter()) {
+            let mut raw = [0u8; KEXEC_PAGE_SIZE];
+            for (k, &w) in words.iter().enumerate() {
+                raw[k * 8..(k + 1) * 8].copy_from_slice(&w.to_le_bytes());
+            }
+            ram.insert(phys, raw);
+        }
+
+        let written = simulate_indirection_relocation(ind_page0, &mut ram).unwrap();
+        assert_eq!(written, NUM_PAGES);
+
+        for i in 0..NUM_PAGES {
+            let got = ram.get(&(dest_base + (i as u64) * 4096)).unwrap();
+            if i % 4 == 3 {
+                assert!(got.iter().all(|&b| b == 0), "BSS page {} was not zeroed", i);
+            } else {
+                let tag = (i as u32).to_le_bytes();
+                assert_eq!(&got[0..4], &tag);
+                assert_eq!(&got[KEXEC_PAGE_SIZE - 4..], &tag);
+            }
+        }
+    }
+
+    #[test]
+    fn kexec_parse_elf64_pt_load_segments_and_entry_translation() {
+        // 1. Valid identity-mapped physical-entry ELF64 with two PT_LOAD segments:
+        //    Seg 0 (.text, PF_R|PF_X): vaddr=paddr=0x100000, filesz=16, memsz=4096
+        //    Seg 1 (.data+.bss, PF_R|PF_W): vaddr=paddr=0x200100, filesz=8, memsz=8192
+        let mut elf = alloc::vec![0u8; 512];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[24..32].copy_from_slice(&0x10_0008u64.to_le_bytes()); // e_entry inside filesz
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        let ph0 = 64;
+        elf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&256u64.to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        elf[ph0 + 24..ph0 + 32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&16u64.to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&4096u64.to_le_bytes());
+        elf[256..272].copy_from_slice(&[0xCCu8; 16]);
+
+        let ph1 = 120;
+        elf[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W (non-exec)
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&320u64.to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&0x20_0100u64.to_le_bytes());
+        elf[ph1 + 24..ph1 + 32].copy_from_slice(&0x20_0100u64.to_le_bytes());
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&8u64.to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&8192u64.to_le_bytes());
+        elf[320..328].copy_from_slice(&[0x5Au8; 8]);
+
+        let (entry, segs) = parse_elf64_load_segments(&elf).unwrap();
+        assert_eq!(entry, 0x10_0008);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].mem, 0x10_0000);
+        assert_eq!(segs[0].memsz, 4096);
+        assert_eq!(segs[0].data, alloc::vec![0xCCu8; 16]);
+        assert_eq!(segs[1].mem, 0x20_0000);
+        assert_eq!(segs[1].memsz, 12288);
+        assert_eq!(segs[1].data.len(), 0x100 + 8);
+        assert!(segs[1].data[..0x100].iter().all(|&b| b == 0));
+        assert_eq!(&segs[1].data[0x100..], &[0x5Au8; 8]);
+
+        // 2. Entry in BSS-only tail (offset >= p_filesz) must be rejected.
+        let mut bss_entry = elf.clone();
+        bss_entry[24..32].copy_from_slice(&0x10_0100u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&bss_entry),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 3. Entry in non-executable (no PF_X) segment must be rejected.
+        let mut nx_entry = elf.clone();
+        nx_entry[24..32].copy_from_slice(&0x20_0100u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&nx_entry),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 4. Non-identity-mapped ELF (p_vaddr != p_paddr or high-half VA) must
+        //    be rejected before installation.
+        let mut relocated = elf.clone();
+        relocated[ph0 + 16..ph0 + 24].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        relocated[24..32].copy_from_slice(&0x40_0008u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&relocated),
+            Err(SyscallError::ENOEXEC)
+        );
+        let mut high_half = elf.clone();
+        high_half[ph0 + 16..ph0 + 24].copy_from_slice(&0xffff_ffff_8010_0000u64.to_le_bytes());
+        high_half[24..32].copy_from_slice(&0xffff_ffff_8010_0008u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&high_half),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 5. Dynamically linked ELF requesting PT_INTERP must be rejected with ENOEXEC.
+        let mut interp_elf = elf.clone();
+        interp_elf[ph1..ph1 + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        assert_eq!(
+            parse_elf64_load_segments(&interp_elf),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 6. Header-only ELF (e_phnum == 0) must be rejected with ENOEXEC.
+        let mut hdr_only = [0u8; 64];
+        hdr_only[0..4].copy_from_slice(b"\x7fELF");
+        hdr_only[4] = 2;
+        hdr_only[5] = 1;
+        hdr_only[6] = 1;
+        hdr_only[16..18].copy_from_slice(&2u16.to_le_bytes());
+        hdr_only[18..20].copy_from_slice(&62u16.to_le_bytes());
+        hdr_only[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_eq!(
+            parse_elf64_load_segments(&hdr_only),
+            Err(SyscallError::ENOEXEC)
+        );
+    }
+
+    #[test]
+    fn kexec_rollback_preserves_concurrent_unload_and_pre_handoff_ordering() {
+        let _serial = KEXEC_TEST_LOCK.lock();
+        static PRE_HANDOFF_CALLED: AtomicBool = AtomicBool::new(false);
+        fn mark_pre_handoff() {
+            PRE_HANDOFF_CALLED.store(true, Ordering::SeqCst);
+        }
+
+        // Generation-guarded rollback: concurrent unload bumps generation and
+        // prevents stale rollback from resurrecting an unloaded image.
+        let slot: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
+        let loaded = AtomicBool::new(false);
+        let gen = AtomicU64::new(7);
+        let img = StagedKexecImage {
+            entry: 0x20_0000,
+            on_crash: false,
+            preserve_context: false,
+            segments: alloc::vec![StagedSegment {
+                mem: 0x20_0000,
+                memsz: 4096,
+                data: alloc::vec![1u8; 16],
+            }],
+            cmdline: String::new(),
+            initrd_bytes: 0,
+        };
+
+        // Unchanged generation restores the image.
+        assert!(try_restore_slot_if_unchanged(
+            &slot,
+            &loaded,
+            &gen,
+            7,
+            img.clone()
+        ));
+        assert!(loaded.load(Ordering::Acquire));
+        assert!(slot.lock().is_some());
+
+        // Simulate taking image at gen 7, followed by a concurrent unload bumping gen to 8.
+        let taken = slot.lock().take().unwrap();
+        loaded.store(false, Ordering::Release);
+        bump_slot_generation(&gen);
+        assert!(!try_restore_slot_if_unchanged(
+            &slot, &loaded, &gen, 7, taken
+        ));
+        assert!(!loaded.load(Ordering::Acquire));
+        assert!(slot.lock().is_none());
+
+        // Pre-handoff callback must NOT run if execution validation fails.
+        PRE_HANDOFF_CALLED.store(false, Ordering::SeqCst);
+        install_image(StagedKexecImage {
+            entry: 0, // invalid entry
+            ..img.clone()
+        });
+        assert_eq!(
+            machine_kexec_with_pre_handoff(false, Some(mark_pre_handoff)),
+            Err(SyscallError::EINVAL)
+        );
+        assert!(
+            !PRE_HANDOFF_CALLED.load(Ordering::SeqCst),
+            "pre_handoff must not run when kexec preparation fails"
+        );
+
+        // Pre-handoff callback runs once validation succeeds.
+        install_image(img);
+        assert_eq!(
+            machine_kexec_with_pre_handoff(false, Some(mark_pre_handoff)),
+            Ok(())
+        );
+        assert!(PRE_HANDOFF_CALLED.load(Ordering::SeqCst));
+        unload_image(false);
     }
 }
