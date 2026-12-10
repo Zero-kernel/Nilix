@@ -1420,10 +1420,12 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
     let mut cur = start;
     let mut changed = false;
     let mut last_is_current_as = false;
+    let mut full_vma_validated = false;
     let mut loop_err: Option<SyscallError> = None;
 
     enum WpPassOutcome {
         Done,
+        Continue,
         NeedsSwapIn(usize, u64),
         WaitSwapOut,
         Err(SyscallError),
@@ -1456,10 +1458,18 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                 ) {
                     WpPassOutcome::Err(SyscallError::EINVAL)
                 } else {
-                    // Validate every VMA covering `[cur, end)` is private anonymous and not transient.
+                    // Validate the full `[start, end)` VMA span once up front;
+                    // after resuming from a per-page swap-in, only revalidate
+                    // the VMA covering the current page (or bounded chunk) to
+                    // keep total VMA validation O(N) instead of O(N^2).
                     let mut vma_err: Option<SyscallError> = None;
                     let mut vma_cur = cur;
-                    while vma_cur < end {
+                    let vma_limit = if full_vma_validated {
+                        cur.saturating_add(4096).min(end)
+                    } else {
+                        end
+                    };
+                    while vma_cur < vma_limit {
                         let Some((&vma_start, &entry)) =
                             mm.mmap_regions.range(..=vma_cur).next_back()
                         else {
@@ -1483,17 +1493,29 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                             vma_err = Some(SyscallError::EINVAL);
                             break;
                         }
-                        vma_cur = vma_end.min(end);
+                        vma_cur = vma_end.min(vma_limit);
                     }
                     if let Some(err) = vma_err {
                         WpPassOutcome::Err(err)
                     } else {
+                        full_vma_validated = true;
+                        let walk_end = if cur == start && vma_limit == end {
+                            end
+                        } else {
+                            // Bound the walk to the validated VMA span after
+                            // swap-in resume so every touched page is checked
+                            // against a live, valid VMA in O(1) per VMA.
+                            mm.mmap_regions
+                                .range(..=cur)
+                                .next_back()
+                                .map_or(cur, |(&b, &e)| b.saturating_add(e.len()).min(end))
+                        };
                         let cow_bit = crate::fork::cow_flag();
                         let cow_ro_bit = crate::fork::cow_readonly_flag();
                         let mut swap_needed: Option<(usize, u64)> = None;
                         unsafe {
                             let _ = with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
-                                while cur < end {
+                                while cur < walk_end {
                                     let virt = VirtAddr::new(cur as u64);
                                     let page = Page::<Size4KiB>::containing_address(virt);
                                     if let Some((_, flags)) = mgr.translate_with_flags(virt) {
@@ -1546,6 +1568,8 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                         }
                         if let Some((swap_va, raw)) = swap_needed {
                             WpPassOutcome::NeedsSwapIn(swap_va, raw)
+                        } else if cur < end {
+                            WpPassOutcome::Continue
                         } else {
                             WpPassOutcome::Done
                         }
@@ -1556,6 +1580,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
 
         match pass {
             WpPassOutcome::Done => break,
+            WpPassOutcome::Continue => {}
             WpPassOutcome::NeedsSwapIn(swap_va, raw) => {
                 match crate::swap::swap_in_remote_page(&proc_arc, swap_va, raw) {
                     Ok(_) => {

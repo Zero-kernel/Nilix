@@ -2774,18 +2774,21 @@ extern "C" fn page_fault_handler(
                 }
                 kernel_core::fork::CowFaultResult::SwapOutInProgress => {
                     // Swap-out is transiently write-protecting this page (or
-                    // just committed a Swap PTE). If we trapped from Ring-3 or
-                    // an IF=1 context, re-entering through IRETQ allows timers
-                    // and scheduling to advance swap-out and then cleanly retry
-                    // (or trap as a not-present swap-in). If we trapped from a
-                    // Ring-0 IF=0 guarded usercopy, retrying in place could spin
-                    // forever if swap-out was descheduled on THIS CPU — fall
-                    // through to the exception-table fixup so usercopy unwinds
-                    // and retries from schedulable IF=1 context.
+                    // just committed a Swap PTE).
+                    // - Ring-3 faults retry via IRETQ so timer preemption can
+                    //   schedule kswapd/swap-out to finish.
+                    // - Guarded Ring-0 usercopy faults (even with IF=1, since
+                    //   timer interrupts only preempt on return to Ring-3) MUST
+                    //   fall through to the exception-table fixup so usercopy's
+                    //   slow path yields explicitly in schedulable context.
+                    // - Non-usercopy Ring-0 faults with IF=1 (e.g. deferred
+                    //   clear-tid writes with no exception-table entry) retry
+                    //   after draining shootdowns.
                     if error_code.contains(PageFaultErrorCode::USER_MODE)
-                        || stack_frame
-                            .cpu_flags
-                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                        || (!usercopy::is_in_usercopy()
+                            && stack_frame
+                                .cpu_flags
+                                .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG))
                     {
                         mm::tlb_shootdown::drain_from_fault();
                         return;
