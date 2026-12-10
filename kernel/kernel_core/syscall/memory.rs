@@ -11722,6 +11722,9 @@ pub(super) fn sys_madvise_on_cpu(
 
         if advice == MADV_HUGEPAGE {
             mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_THP)?;
+            drop(mm);
+            drop(proc);
+            crate::khugepaged::wake_khugepaged();
             return Ok(0);
         }
         if advice == MADV_NOHUGEPAGE {
@@ -11730,8 +11733,13 @@ pub(super) fn sys_madvise_on_cpu(
             // Split resident 2 MiB huge pages FIRST so an OOM failure never leaves
             // `HUGE_POLICY_NOHUGE` recorded while a 2 MiB PDE stays resident.
             split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
-            let mut mm = mm_arc.lock();
-            mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
+            {
+                let mut mm = mm_arc.lock();
+                mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
+            }
+            // Close any narrow race where `khugepaged` committed a 2 MiB PDE
+            // between the initial split and publishing `HUGE_POLICY_NOHUGE`.
+            split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
             return Ok(0);
         }
         if matches!(

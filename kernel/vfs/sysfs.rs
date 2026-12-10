@@ -42,6 +42,9 @@ const INO_POWER: u64 = 14;
 const INO_DEVICES_SYSTEM_NODE: u64 = 15;
 const INO_KERNEL_SECURITY: u64 = 16;
 const INO_KERNEL_SECURITY_IMA: u64 = 17;
+const INO_KERNEL_MM: u64 = 18;
+const INO_KERNEL_MM_THP: u64 = 19;
+const INO_KERNEL_MM_THP_KHUGEPAGED: u64 = 20;
 
 /// Fixed-capacity stack formatter so sysfs attribute generation never triggers
 /// infallible heap allocations.
@@ -249,6 +252,22 @@ enum ImaAttr {
     AsciiRuntimeMeasurements,
 }
 
+#[derive(Clone, Copy)]
+enum ThpAttr {
+    Enabled,
+    Defrag,
+}
+
+#[derive(Clone, Copy)]
+enum KhugepagedAttr {
+    PagesCollapsed,
+    FullScans,
+    ScanSleepMillisecs,
+    AllocSleepMillisecs,
+    PagesToScan,
+    MaxPtesNone,
+}
+
 enum SysFsKind {
     Root,
     FsDir,
@@ -301,6 +320,11 @@ enum SysFsKind {
     NodeUnitDir(u16),
     NodeAttrFile(NodeAttr),
     KernelDir,
+    KernelMmDir,
+    KernelMmThpDir,
+    KernelMmThpKhugepagedDir,
+    ThpAttrFile(ThpAttr),
+    KhugepagedAttrFile(KhugepagedAttr),
     KernelTracingDir,
     KernelSecurityDir,
     KernelSecurityImaDir,
@@ -342,6 +366,8 @@ impl SysFsInode {
                 | SysFsKind::PowerAttrFile(_)
                 | SysFsKind::NodeAttrFile(_)
                 | SysFsKind::ImaAttrFile(_)
+                | SysFsKind::ThpAttrFile(_)
+                | SysFsKind::KhugepagedAttrFile(_)
         )
     }
 
@@ -358,6 +384,13 @@ impl SysFsInode {
                     ..
                 }
                 | SysFsKind::ImaAttrFile(ImaAttr::Policy | ImaAttr::Reference)
+                | SysFsKind::ThpAttrFile(ThpAttr::Enabled | ThpAttr::Defrag)
+                | SysFsKind::KhugepagedAttrFile(
+                    KhugepagedAttr::ScanSleepMillisecs
+                        | KhugepagedAttr::AllocSleepMillisecs
+                        | KhugepagedAttr::PagesToScan
+                        | KhugepagedAttr::MaxPtesNone
+                )
         )
     }
 
@@ -615,6 +648,40 @@ impl SysFsInode {
                 }
                 Ok(())
             }
+            SysFsKind::ThpAttrFile(attr) => {
+                match attr {
+                    ThpAttr::Enabled => {
+                        let _ = out.write_str(mm::thp::thp_enabled_mode().sysfs_display());
+                    }
+                    ThpAttr::Defrag => {
+                        let _ = out.write_str(mm::thp::thp_defrag_mode().sysfs_display());
+                    }
+                }
+                Ok(())
+            }
+            SysFsKind::KhugepagedAttrFile(attr) => {
+                match attr {
+                    KhugepagedAttr::PagesCollapsed => {
+                        let _ = writeln!(out, "{}", mm::thp::khugepaged_pages_collapsed());
+                    }
+                    KhugepagedAttr::FullScans => {
+                        let _ = writeln!(out, "{}", mm::thp::khugepaged_full_scans());
+                    }
+                    KhugepagedAttr::ScanSleepMillisecs => {
+                        let _ = writeln!(out, "{}", mm::thp::khugepaged_scan_sleep_ms());
+                    }
+                    KhugepagedAttr::AllocSleepMillisecs => {
+                        let _ = writeln!(out, "{}", mm::thp::khugepaged_alloc_sleep_ms());
+                    }
+                    KhugepagedAttr::PagesToScan => {
+                        let _ = writeln!(out, "{}", mm::thp::khugepaged_pages_to_scan());
+                    }
+                    KhugepagedAttr::MaxPtesNone => {
+                        let _ = writeln!(out, "{}", mm::thp::khugepaged_max_ptes_none());
+                    }
+                }
+                Ok(())
+            }
             _ => Err(FsError::IsDir),
         }
     }
@@ -779,6 +846,18 @@ impl FileSystem for SysFs {
                 )?,
                 "ima",
             ),
+            SysFsKind::KernelMmDir => (
+                alloc_sysfs_inode(self.fs_id, INO_KERNEL, SysFsKind::KernelDir)?,
+                "mm",
+            ),
+            SysFsKind::KernelMmThpDir => (
+                alloc_sysfs_inode(self.fs_id, INO_KERNEL_MM, SysFsKind::KernelMmDir)?,
+                "transparent_hugepage",
+            ),
+            SysFsKind::KernelMmThpKhugepagedDir => (
+                alloc_sysfs_inode(self.fs_id, INO_KERNEL_MM_THP, SysFsKind::KernelMmThpDir)?,
+                "khugepaged",
+            ),
             SysFsKind::BlockAttrFile { .. }
             | SysFsKind::NetAttrFile { .. }
             | SysFsKind::CpuAttrFile(_)
@@ -787,7 +866,9 @@ impl FileSystem for SysFs {
             | SysFsKind::BusDevicesFile(_)
             | SysFsKind::PowerAttrFile(_)
             | SysFsKind::NodeAttrFile(_)
-            | SysFsKind::ImaAttrFile(_) => return Err(FsError::NotDir),
+            | SysFsKind::ImaAttrFile(_)
+            | SysFsKind::ThpAttrFile(_)
+            | SysFsKind::KhugepagedAttrFile(_) => return Err(FsError::NotDir),
         };
         Ok(Some(DirectoryParent {
             inode: parent as Arc<dyn Inode>,
@@ -1191,6 +1272,8 @@ impl FileSystem for SysFs {
                         INO_KERNEL_SECURITY,
                         SysFsKind::KernelSecurityDir,
                     )?
+                } else if name == "mm" {
+                    alloc_sysfs_inode(self.fs_id, INO_KERNEL_MM, SysFsKind::KernelMmDir)?
                 } else {
                     let attr = match name {
                         "ostype" => KernelAttr::OsType,
@@ -1206,6 +1289,46 @@ impl FileSystem for SysFs {
                         SysFsKind::KernelAttrFile(attr),
                     )?
                 }
+            }
+            SysFsKind::KernelMmDir => match name {
+                "transparent_hugepage" => {
+                    alloc_sysfs_inode(self.fs_id, INO_KERNEL_MM_THP, SysFsKind::KernelMmThpDir)?
+                }
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::KernelMmThpDir => match name {
+                "khugepaged" => alloc_sysfs_inode(
+                    self.fs_id,
+                    INO_KERNEL_MM_THP_KHUGEPAGED,
+                    SysFsKind::KernelMmThpKhugepagedDir,
+                )?,
+                "enabled" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(22, "thp", name),
+                    SysFsKind::ThpAttrFile(ThpAttr::Enabled),
+                )?,
+                "defrag" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(22, "thp", name),
+                    SysFsKind::ThpAttrFile(ThpAttr::Defrag),
+                )?,
+                _ => return Err(FsError::NotFound),
+            },
+            SysFsKind::KernelMmThpKhugepagedDir => {
+                let attr = match name {
+                    "pages_collapsed" => KhugepagedAttr::PagesCollapsed,
+                    "full_scans" => KhugepagedAttr::FullScans,
+                    "scan_sleep_millisecs" => KhugepagedAttr::ScanSleepMillisecs,
+                    "alloc_sleep_millisecs" => KhugepagedAttr::AllocSleepMillisecs,
+                    "pages_to_scan" => KhugepagedAttr::PagesToScan,
+                    "max_ptes_none" => KhugepagedAttr::MaxPtesNone,
+                    _ => return Err(FsError::NotFound),
+                };
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(23, "khugepaged", name),
+                    SysFsKind::KhugepagedAttrFile(attr),
+                )?
             }
             SysFsKind::KernelSecurityDir => match name {
                 "ima" => alloc_sysfs_inode(
@@ -1239,7 +1362,9 @@ impl FileSystem for SysFs {
             | SysFsKind::BusDevicesFile(_)
             | SysFsKind::PowerAttrFile(_)
             | SysFsKind::NodeAttrFile(_)
-            | SysFsKind::ImaAttrFile(_) => return Err(FsError::NotDir),
+            | SysFsKind::ImaAttrFile(_)
+            | SysFsKind::ThpAttrFile(_)
+            | SysFsKind::KhugepagedAttrFile(_) => return Err(FsError::NotDir),
         };
         Ok(child as Arc<dyn Inode>)
     }
@@ -1295,7 +1420,13 @@ impl Inode for SysFsInode {
                 FileType::Regular
             },
             dac: DacMeta {
-                perm: if is_dir { 0o755 } else { 0o444 },
+                perm: if is_dir {
+                    0o755
+                } else if self.is_writable_attr() {
+                    0o644
+                } else {
+                    0o444
+                },
                 uid: 0,
                 gid: 0,
             },
@@ -1430,6 +1561,40 @@ impl Inode for SysFsInode {
                 }
                 lsm::register_reference_hash(lsm::hash_ima_path(path), digest)
                     .map_err(|_| FsError::NoSpace)?;
+                Ok(data.len())
+            }
+            SysFsKind::ThpAttrFile(ThpAttr::Enabled) => {
+                let mode = mm::thp::ThpEnabledMode::parse_sysfs(text).ok_or(FsError::Invalid)?;
+                mm::thp::set_thp_enabled_mode(mode);
+                if mode != mm::thp::ThpEnabledMode::Never {
+                    kernel_core::khugepaged::wake_khugepaged();
+                }
+                Ok(data.len())
+            }
+            SysFsKind::ThpAttrFile(ThpAttr::Defrag) => {
+                let mode = mm::thp::ThpDefragMode::parse_sysfs(text).ok_or(FsError::Invalid)?;
+                mm::thp::set_thp_defrag_mode(mode);
+                Ok(data.len())
+            }
+            SysFsKind::KhugepagedAttrFile(KhugepagedAttr::ScanSleepMillisecs) => {
+                let ms: u64 = text.trim().parse().map_err(|_| FsError::Invalid)?;
+                mm::thp::set_khugepaged_scan_sleep_ms(ms).map_err(|_| FsError::Invalid)?;
+                kernel_core::khugepaged::wake_khugepaged();
+                Ok(data.len())
+            }
+            SysFsKind::KhugepagedAttrFile(KhugepagedAttr::AllocSleepMillisecs) => {
+                let ms: u64 = text.trim().parse().map_err(|_| FsError::Invalid)?;
+                mm::thp::set_khugepaged_alloc_sleep_ms(ms).map_err(|_| FsError::Invalid)?;
+                Ok(data.len())
+            }
+            SysFsKind::KhugepagedAttrFile(KhugepagedAttr::PagesToScan) => {
+                let pages: usize = text.trim().parse().map_err(|_| FsError::Invalid)?;
+                mm::thp::set_khugepaged_pages_to_scan(pages).map_err(|_| FsError::Invalid)?;
+                Ok(data.len())
+            }
+            SysFsKind::KhugepagedAttrFile(KhugepagedAttr::MaxPtesNone) => {
+                let max_none: usize = text.trim().parse().map_err(|_| FsError::Invalid)?;
+                mm::thp::set_khugepaged_max_ptes_none(max_none).map_err(|_| FsError::Invalid)?;
                 Ok(data.len())
             }
             _ => Err(FsError::ReadOnly),
@@ -1740,6 +1905,7 @@ impl Inode for SysFsInode {
                 const ENTRIES: &[(&str, u64, FileType)] = &[
                     ("audit_sink", 0, FileType::Regular),
                     ("cet_status", 0, FileType::Regular),
+                    ("mm", INO_KERNEL_MM, FileType::Directory),
                     ("osrelease", 0, FileType::Regular),
                     ("ostype", 0, FileType::Regular),
                     ("security", INO_KERNEL_SECURITY, FileType::Directory),
@@ -1780,6 +1946,57 @@ impl Inode for SysFsInode {
                 Ok(Some((
                     offset + 1,
                     dir_entry(name, dynamic_ino(21, "ima", name), FileType::Regular)?,
+                )))
+            }
+            SysFsKind::KernelMmDir => {
+                if offset == 0 {
+                    Ok(Some((
+                        1,
+                        dir_entry(
+                            "transparent_hugepage",
+                            INO_KERNEL_MM_THP,
+                            FileType::Directory,
+                        )?,
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            SysFsKind::KernelMmThpDir => {
+                const ENTRIES: &[(&str, u64, FileType)] = &[
+                    ("defrag", 0, FileType::Regular),
+                    ("enabled", 0, FileType::Regular),
+                    (
+                        "khugepaged",
+                        INO_KERNEL_MM_THP_KHUGEPAGED,
+                        FileType::Directory,
+                    ),
+                ];
+                let Some(&(name, fixed_ino, ftype)) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                let ino = if fixed_ino != 0 {
+                    fixed_ino
+                } else {
+                    dynamic_ino(22, "thp", name)
+                };
+                Ok(Some((offset + 1, dir_entry(name, ino, ftype)?)))
+            }
+            SysFsKind::KernelMmThpKhugepagedDir => {
+                const ENTRIES: &[&str] = &[
+                    "alloc_sleep_millisecs",
+                    "full_scans",
+                    "max_ptes_none",
+                    "pages_collapsed",
+                    "pages_to_scan",
+                    "scan_sleep_millisecs",
+                ];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(23, "khugepaged", name), FileType::Regular)?,
                 )))
             }
             _ => Err(FsError::NotDir),
@@ -1917,5 +2134,54 @@ mod tests {
         assert_eq!(ima_policy.write_at(0, b"audit\n"), Ok(6));
         assert_eq!(read_to_string(&ima_policy), "audit\n");
         assert_eq!(ima_policy.write_at(0, b"disabled\n"), Ok(9));
+    }
+
+    #[test]
+    fn sysfs_exposes_transparent_hugepage_and_khugepaged_controls() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+        let root = fs.root_inode();
+        let kernel_dir = fs.lookup(&root, "kernel").expect("kernel");
+        let mm_dir = fs.lookup(&kernel_dir, "mm").expect("mm");
+        let thp_dir = fs.lookup(&mm_dir, "transparent_hugepage").expect("thp");
+        let khuge_dir = fs.lookup(&thp_dir, "khugepaged").expect("khugepaged");
+
+        let enabled = fs.lookup(&thp_dir, "enabled").expect("enabled");
+        let defrag = fs.lookup(&thp_dir, "defrag").expect("defrag");
+        let scan_sleep = fs
+            .lookup(&khuge_dir, "scan_sleep_millisecs")
+            .expect("scan_sleep");
+        let pages_to_scan = fs
+            .lookup(&khuge_dir, "pages_to_scan")
+            .expect("pages_to_scan");
+        let collapsed = fs
+            .lookup(&khuge_dir, "pages_collapsed")
+            .expect("pages_collapsed");
+
+        assert_eq!(read_to_string(&enabled), "always [madvise] never\n");
+        assert_eq!(enabled.write_at(0, b"always\n"), Ok(7));
+        assert_eq!(read_to_string(&enabled), "[always] madvise never\n");
+        assert_eq!(enabled.write_at(0, b"invalid\n"), Err(FsError::Invalid));
+        assert_eq!(enabled.write_at(0, b"madvise\n"), Ok(8));
+
+        assert_eq!(defrag.write_at(0, b"defer+madvise\n"), Ok(14));
+        assert_eq!(
+            read_to_string(&defrag),
+            "always defer [defer+madvise] madvise never\n"
+        );
+        assert_eq!(defrag.write_at(0, b"madvise\n"), Ok(8));
+
+        assert_eq!(scan_sleep.write_at(0, b"5000\n"), Ok(5));
+        assert_eq!(read_to_string(&scan_sleep), "5000\n");
+        assert_eq!(scan_sleep.write_at(0, b"10000\n"), Ok(6));
+
+        assert_eq!(pages_to_scan.write_at(0, b"2048\n"), Ok(5));
+        assert_eq!(read_to_string(&pages_to_scan), "2048\n");
+        assert_eq!(pages_to_scan.write_at(0, b"0\n"), Err(FsError::Invalid));
+        assert_eq!(pages_to_scan.write_at(0, b"4096\n"), Ok(5));
+
+        assert_eq!(collapsed.write_at(0, b"1\n"), Err(FsError::ReadOnly));
+        assert!(!read_to_string(&collapsed).is_empty());
     }
 }

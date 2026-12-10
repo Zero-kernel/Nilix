@@ -913,7 +913,7 @@ pub fn try_swap_in_user_range_for_pid_access(
     len: usize,
     is_write: bool,
 ) -> usize {
-    if !has_active_swap() || pid == 0 || len == 0 {
+    if (!has_active_swap() && !mm::thp::has_thp_collapse_wp_started()) || pid == 0 || len == 0 {
         return 0;
     }
     let Some(end) = base.checked_add(len) else {
@@ -951,7 +951,8 @@ pub fn try_swap_in_user_range_for_pid_access(
                     while va < page_end && batch_len < batch.len() {
                         pages_checked += 1;
                         let mut page_accessible = false;
-                        if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(va as u64)) {
+                        let virt = VirtAddr::new(va as u64);
+                        if let Some(raw) = mgr.read_raw_user_pte(virt) {
                             if is_swap_pte(raw) {
                                 batch[batch_len] = (va, raw);
                                 batch_len += 1;
@@ -968,6 +969,19 @@ pub fn try_swap_in_user_range_for_pid_access(
                                 {
                                     page_accessible = true;
                                 }
+                            }
+                        } else if let Some(mm::page_table::UserLeafEntry::Huge2M {
+                            flags, ..
+                        }) = mgr.inspect_user_leaf(virt)
+                        {
+                            if flags
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                                && !flags.contains(mm::page_table::PTE_UFFD_WP)
+                                && (!is_write
+                                    || flags.contains(PageTableFlags::WRITABLE)
+                                    || flags.contains(crate::fork::cow_flag()))
+                            {
+                                page_accessible = true;
                             }
                         }
                         if !page_accessible {

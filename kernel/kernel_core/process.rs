@@ -3466,6 +3466,18 @@ impl MmState {
         None
     }
 
+    /// Return `true` if any active `userfaultfd` registration overlaps `[start, end)`.
+    #[inline]
+    pub fn range_has_uffd(&self, start: usize, end: usize) -> bool {
+        if self.uffd_ranges.is_empty() || start >= end {
+            return false;
+        }
+        self.uffd_ranges
+            .as_slice()
+            .iter()
+            .any(|r| r.start < end && r.end > start && !r.uffd.is_closed())
+    }
+
     /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
     /// (optionally restricted to `uffd_id`), returning affected
     /// `(Arc<UserfaultfdState>, overlap_start, overlap_end)` tuples so the caller
@@ -3560,6 +3572,27 @@ impl MmState {
         }
         for (&s, &(_e, policy)) in self.huge_ranges.range(start..end) {
             if s < end && (policy == HUGE_POLICY_HUGETLB || policy == HUGE_POLICY_THP) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Return `true` if `[start, end)` overlaps any `HUGE_POLICY_NOHUGE` or
+    /// `HUGE_POLICY_HUGETLB` span (used to exclude THP promotion/collapse in
+    /// `always` mode when any sub-range opts out or is hugetlb-backed).
+    #[inline]
+    pub fn range_has_nohuge_or_hugetlb(&self, start: usize, end: usize) -> bool {
+        if self.huge_ranges.is_empty() || start >= end {
+            return false;
+        }
+        if let Some((&_s, &(prev_end, policy))) = self.huge_ranges.range(..start).next_back() {
+            if prev_end > start && (policy == HUGE_POLICY_NOHUGE || policy == HUGE_POLICY_HUGETLB) {
+                return true;
+            }
+        }
+        for (&s, &(_e, policy)) in self.huge_ranges.range(start..end) {
+            if s < end && (policy == HUGE_POLICY_NOHUGE || policy == HUGE_POLICY_HUGETLB) {
                 return true;
             }
         }
@@ -14189,7 +14222,20 @@ pub(crate) fn mm_has_clear_child_tid_on_page(
     mm: &Arc<OwnerCpuMutex<MmState>>,
     page_va: usize,
 ) -> bool {
-    let page_end = page_va.saturating_add(4096);
+    mm_has_clear_child_tid_on_range(mm, page_va, page_va.saturating_add(4096))
+}
+
+/// Return `true` if any non-Terminated task sharing `mm` has a registered
+/// `clear_child_tid` pointer overlapping `[start, end)`.
+/// Call with NO process/mm lock held (acquires `PROCESS_TABLE -> Process`).
+pub(crate) fn mm_has_clear_child_tid_on_range(
+    mm: &Arc<OwnerCpuMutex<MmState>>,
+    start: usize,
+    end: usize,
+) -> bool {
+    if start >= end {
+        return false;
+    }
     let table = PROCESS_TABLE.lock();
     for slot in table.iter().flatten() {
         let proc = slot.lock();
@@ -14197,13 +14243,36 @@ pub(crate) fn mm_has_clear_child_tid_on_page(
             let ctid = proc.clear_child_tid as usize;
             if ctid != 0 {
                 let ctid_end = ctid.saturating_add(core::mem::size_of::<u32>());
-                if ctid < page_end && ctid_end > page_va {
+                if ctid < end && ctid_end > start {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+/// Find the next live user process (`memory_space != 0`, not `Zombie`/`Terminated`)
+/// with PID strictly greater than `after_pid` (or the first live user process
+/// when `after_pid` is `None`). Uses nonblocking `try_lock()` so background
+/// scanners like `khugepaged` never stall on a contended PCB lock.
+pub(crate) fn find_next_live_user_process(
+    after_pid: Option<ProcessId>,
+) -> Option<(ProcessId, ProcessArc)> {
+    let table = PROCESS_TABLE.lock();
+    let start_idx = after_pid.map_or(1, |p| p.saturating_add(1));
+    for (idx, slot) in table.iter().enumerate().skip(start_idx) {
+        if let Some(proc_arc) = slot {
+            if let Some(proc) = proc_arc.try_lock() {
+                if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                    && proc.memory_space != 0
+                {
+                    return Some((idx, Arc::clone(proc_arc)));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// leader exec: tasks outside `group` that share `memory_space`, such as
@@ -23025,7 +23094,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
         }
         let mut _swap_out_inhibit_guard = SwapOutInhibitGuard(None);
-        if current_pid() == Some(pid) && crate::swap::has_active_swap() {
+        if current_pid() == Some(pid)
+            && (crate::swap::has_active_swap()
+                || mm::thp::thp_enabled_mode() != mm::thp::ThpEnabledMode::Never
+                || mm::thp::has_active_thp_collapse_wp())
+        {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             let can_sched = x86_64::instructions::interrupts::are_enabled();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -23059,16 +23132,18 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                         crate::scheduler_hook::force_reschedule();
                         in_flight = mm_arc.lock().swap_out_in_progress;
                     }
-                    if ctid_va != 0 {
-                        let _ = crate::swap::try_swap_in_user_range_for_pid_access(
-                            pid,
-                            ctid_va,
-                            core::mem::size_of::<u32>(),
-                            true,
-                        );
-                    }
-                    if robust_head != 0 && robust_len == 24 {
-                        crate::swap::pre_swap_in_robust_list_for_current(pid, robust_head);
+                    if crate::swap::has_active_swap() {
+                        if ctid_va != 0 {
+                            let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                                pid,
+                                ctid_va,
+                                core::mem::size_of::<u32>(),
+                                true,
+                            );
+                        }
+                        if robust_head != 0 && robust_len == 24 {
+                            crate::swap::pre_swap_in_robust_list_for_current(pid, robust_head);
+                        }
                     }
                 }
             }
@@ -23627,7 +23702,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // `with_temporary_address_space` before performing the guarded write.
             // Self-exit already pre-resolved this while `Running` (before
             // publishing `Zombie`), so only remote teardown needs to swap in here.
-            if !self_exit && crate::swap::has_active_swap() {
+            if !self_exit
+                && (crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started())
+            {
                 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
                 let can_swap_in = x86_64::instructions::interrupts::are_enabled();
                 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]

@@ -5191,8 +5191,13 @@ unsafe fn handle_private_anon_page_fault_locked(
     // 4 KiB PT already occupies the PDE.
     let va_2m = page_base & !(mm::HUGE_PAGE_2M_SIZE - 1);
     let huge_policy = mm_state.huge_policy_for_2m_span(va_2m);
-    if (huge_policy == crate::process::HUGE_POLICY_HUGETLB
-        || huge_policy == crate::process::HUGE_POLICY_THP)
+    let thp_eligible = match mm::thp::thp_enabled_mode() {
+        mm::thp::ThpEnabledMode::Always => !mm_state
+            .range_has_nohuge_or_hugetlb(va_2m, va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE)),
+        mm::thp::ThpEnabledMode::Madvise => huge_policy == crate::process::HUGE_POLICY_THP,
+        mm::thp::ThpEnabledMode::Never => false,
+    };
+    if (huge_policy == crate::process::HUGE_POLICY_HUGETLB || thp_eligible)
         && region_base <= va_2m
         && region_base.saturating_add(region_len) >= va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE)
     {
