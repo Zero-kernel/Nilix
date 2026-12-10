@@ -302,6 +302,27 @@ static POLL_SLOTS_META: Mutex<[PollSlotMeta; POLL_WAIT_POOL_SIZE]> =
     Mutex::new([PollSlotMeta::empty(); POLL_WAIT_POOL_SIZE]);
 
 static ACTIVE_POLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_IO_URING_POLLS: AtomicUsize = AtomicUsize::new(0);
+static IO_URING_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the global `io_uring` async-poll notification callback invoked by
+/// [`notify_wait_key`] whenever at least one async `IORING_OP_POLL_ADD` is armed.
+#[inline]
+pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey)) {
+    IO_URING_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline]
+pub fn inc_active_io_uring_polls() {
+    // Bounded by live armed io_uring poll requests. lint-fetch-add: allow
+    ACTIVE_IO_URING_POLLS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn dec_active_io_uring_polls() {
+    let prev = ACTIVE_IO_URING_POLLS.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(prev > 0, "ACTIVE_IO_URING_POLLS underflow");
+}
 
 /// RAII registration of one event-driven `poll`/`select` waiter.
 ///
@@ -639,34 +660,46 @@ pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
 // Unified Event Notification Entry Point
 // ============================================================================
 
-/// Lock-free hint indicating whether any `poll`/`select` waiter or `epoll`
-/// subscriber is currently active across the kernel.
+/// Lock-free hint indicating whether any `poll`/`select` waiter, `epoll`
+/// subscriber, or armed `io_uring` async poll is currently active across the kernel.
 #[inline]
 pub fn has_active_watchers() -> bool {
     ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0
         || ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0
+        || ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0
 }
 
-/// Notify all event-driven `poll`/`select` waiters and `epoll` instances
-/// watching `key` that a readiness state transition occurred.
+/// Notify all event-driven `poll`/`select` waiters, `epoll` instances, and armed
+/// `io_uring` async poll requests watching `key` that a readiness state
+/// transition occurred.
 ///
 /// MUST be called in process/softirq context (NOT from hard IRQ handlers;
 /// hard ISRs use [`bump_wait_key_epoch_irq`] + deferred drain).
 ///
-/// Acquires zero locks and performs zero shared writes when no `poll`/`select`
-/// or `epoll` waiters are active.
-/// Lock-free check for whether any `poll`/`select` waiter or `epoll` subscriber
-/// is currently registered anywhere in the kernel.
+/// Acquires zero locks and performs zero shared writes when no `poll`/`select`,
+/// `epoll`, or `io_uring` poll waiters are active.
 #[inline]
 pub fn has_active_waiters() -> bool {
     ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0
         || ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0
+        || ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0
 }
 
 pub fn notify_wait_key(key: WaitKey) {
+    notify_wait_key_inner(key, true);
+}
+
+/// Variant of [`notify_wait_key`] that skips invoking `IO_URING_WAIT_KEY_HOOK`
+/// (used by internal `io_uring` fallback wake paths to prevent hook recursion).
+pub fn notify_wait_key_direct(key: WaitKey) {
+    notify_wait_key_inner(key, false);
+}
+
+fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
     let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0;
     let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0;
-    if !poll_active && !epoll_active {
+    let uring_active = invoke_uring_hook && ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0;
+    if !poll_active && !epoll_active && !uring_active {
         return;
     }
 
@@ -677,6 +710,17 @@ pub fn notify_wait_key(key: WaitKey) {
     // 1. Wake any matching event-driven poll/select slots (outside lock!).
     if poll_active {
         wake_poll_slots_for(key);
+    }
+
+    // 1b. Dispatch async io_uring POLL_ADD readiness recheck (strictly outside
+    //     any WaitKey or file lock; hook enqueues a deduplicated work item).
+    if uring_active {
+        let raw = IO_URING_WAIT_KEY_HOOK.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: `raw` was published by `register_io_uring_wait_key_hook` from a `fn(WaitKey)`.
+            let hook: fn(WaitKey) = unsafe { core::mem::transmute(raw) };
+            hook(key);
+        }
     }
 
     // 2. Wake matching epoll instances (plus nested parent epolls up to depth 5).

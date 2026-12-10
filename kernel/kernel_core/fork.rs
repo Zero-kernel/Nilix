@@ -5623,12 +5623,34 @@ pub struct SharedAnonPages {
     /// from the kernel direct map until final teardown + zero-scrub.
     is_secret: bool,
     pages: Mutex<Vec<Option<SharedPage>>>,
+    #[cfg(feature = "host_harness")]
+    hosted_buf: Option<Mutex<Vec<u8>>>,
     _metadata_charge: mm::HeapCharge,
 }
 
 impl SharedAnonPages {
     pub fn try_new(length: usize) -> Result<Arc<Self>, ()> {
         Self::try_new_inner(length, false)
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub fn try_new_hosted_for_test(length: usize) -> Result<Arc<Self>, ()> {
+        let page_count = length.checked_div(0x1000).ok_or(())?;
+        if page_count == 0 || page_count > 1 << 16 {
+            return Err(());
+        }
+        let charge = mm::try_reserve_heap(mm::HeapClass::CoreProcess, 0)
+            .map_err(|_| ())?
+            .commit()
+            .map_err(|_| ())?;
+        Arc::try_new(Self {
+            page_count,
+            is_secret: false,
+            pages: Mutex::new(Vec::new()),
+            hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
+            _metadata_charge: charge,
+        })
+        .map_err(|_| ())
     }
 
     pub fn try_new_secret(length: usize) -> Result<Arc<Self>, ()> {
@@ -5672,6 +5694,8 @@ impl SharedAnonPages {
             page_count,
             is_secret,
             pages: Mutex::new(pages),
+            #[cfg(feature = "host_harness")]
+            hosted_buf: None,
             _metadata_charge: charge,
         })
         .map_err(|_| ())
@@ -5854,6 +5878,12 @@ impl SharedAnonPages {
         if end > total {
             return Err(());
         }
+        #[cfg(feature = "host_harness")]
+        if let Some(ref buf) = self.hosted_buf {
+            let guard = buf.lock();
+            dst.copy_from_slice(&guard[offset..end]);
+            return Ok(());
+        }
         let pages = self.pages.lock();
         let mut done = 0usize;
         while done < dst.len() {
@@ -5884,6 +5914,12 @@ impl SharedAnonPages {
         if end > total {
             return Err(());
         }
+        #[cfg(feature = "host_harness")]
+        if let Some(ref buf) = self.hosted_buf {
+            let mut guard = buf.lock();
+            guard[offset..end].copy_from_slice(src);
+            return Ok(());
+        }
         let pages = self.pages.lock();
         let mut done = 0usize;
         while done < src.len() {
@@ -5913,6 +5949,13 @@ impl SharedAnonPages {
         let total = self.page_count.checked_mul(0x1000)?;
         if offset.checked_add(4)? > total {
             return None;
+        }
+        #[cfg(feature = "host_harness")]
+        if let Some(ref buf) = self.hosted_buf {
+            let guard = buf.lock();
+            return Some(u32::from_ne_bytes(
+                guard[offset..offset + 4].try_into().ok()?,
+            ));
         }
         let pages = self.pages.lock();
         let page = pages.get(offset / 0x1000).copied().flatten()?;
@@ -5981,6 +6024,12 @@ impl SharedAnonPages {
         };
         if offset.checked_add(4).is_none_or(|e| e > total) {
             return false;
+        }
+        #[cfg(feature = "host_harness")]
+        if let Some(ref buf) = self.hosted_buf {
+            let mut guard = buf.lock();
+            guard[offset..offset + 4].copy_from_slice(&val.to_ne_bytes());
+            return true;
         }
         let pages = self.pages.lock();
         let Some(page) = pages.get(offset / 0x1000).copied().flatten() else {
