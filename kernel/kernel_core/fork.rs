@@ -8657,6 +8657,11 @@ fn try_get_shared_kpti_island_pdpt(
         return Ok(None);
     }
 
+    // Validate all `.kpti.*` leaves once before building the shared boot island.
+    if unsafe { !validate_kpti_source_pd(kernel_pd, ranges) } {
+        return Err(ForkError::PageTableCopyFailed);
+    }
+
     let island_frame =
         unsafe { build_minimal_kpti_island_pdpt(kernel_pd, ranges, &mut table_pool)? };
     let pdpt510_word = unsafe {
@@ -8716,8 +8721,8 @@ fn create_kpti_user_pml4_with_pool(
         PhysFrame::containing_address(PhysAddr::new(kernel_pml4_phys as u64));
     let kpti_ranges = security::kpti_island_ranges();
 
-    // Validate `PML4[511]`, `PDPT[510]`, and all `.kpti.*` source leaves UP FRONT
-    // before allocating any frames, so malformed roots fail closed with zero churn.
+    // Validate `PML4[511]` and `PDPT[510]` UP FRONT in O(1) before allocating
+    // any frames, so malformed roots fail closed with zero allocator churn.
     let (island_flags, src_pdpt_phys, kernel_pdpt_ref, kernel_pd_ref) = unsafe {
         let kernel_pml4 = phys_to_virt_table(kernel_pml4_frame.start_address());
         if !kernel_stack_pdpt_entry_ready(&kernel_pml4[ENTRY_ISLAND_INDEX]) {
@@ -8731,15 +8736,13 @@ fn create_kpti_user_pml4_with_pool(
             return Err(ForkError::PageTableCopyFailed);
         }
         let kernel_pd = phys_to_virt_table(kernel_pdpt[KPTI_IMAGE_PDPT_INDEX].addr());
-        if !validate_kpti_source_pd(kernel_pd, &kpti_ranges) {
-            return Err(ForkError::PageTableCopyFailed);
-        }
         (flags, pdpt_addr.as_u64(), kernel_pdpt, kernel_pd)
     };
 
     // Fast path: reuse the shared immutable minimal KPTI entry-island PDPT for
-    // live boot kernel roots (allocating only 1 frame for user_pml4). Synthetic
-    // probe roots build a private minimal entry-island hierarchy so their
+    // live boot kernel roots (O(1) on cache hits, skipping the full leaf scan
+    // already validated at first construction). Synthetic probe roots validate
+    // their source PD and build a private minimal entry-island hierarchy so
     // rollback/teardown accounting stays self-contained.
     let shared_island = try_get_shared_kpti_island_pdpt(
         src_pdpt_phys,
@@ -8751,6 +8754,9 @@ fn create_kpti_user_pml4_with_pool(
     let (entry_island_pdpt_frame, island_is_private) = if let Some(shared_frame) = shared_island {
         (shared_frame, false)
     } else {
+        if unsafe { !validate_kpti_source_pd(kernel_pd_ref, &kpti_ranges) } {
+            return Err(ForkError::PageTableCopyFailed);
+        }
         let private_frame = unsafe {
             build_minimal_kpti_island_pdpt(kernel_pd_ref, &kpti_ranges, &mut table_pool)?
         };

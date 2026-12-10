@@ -800,6 +800,7 @@ const RFLAGS_USER_MASK: u64 = crate::syscall::RFLAGS_USER_MASK;
 /// - ctx.rsp 必须是有效的用户态栈地址（规范且 bit 47 == 0）
 /// - 调用前必须设置 TSS RSP0
 #[unsafe(naked)]
+#[cfg_attr(target_os = "none", link_section = ".kpti.text.enter_usermode")]
 pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
     core::arch::naked_asm!(
         // Clear the per-CPU syscall_active + frame_ptr on EVERY user
