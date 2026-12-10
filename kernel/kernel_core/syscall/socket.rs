@@ -624,7 +624,12 @@ impl KernelSocketWaitHooks {
                 break;
             }
 
-            if reblocked {
+            if reblocked
+                || cpu_local::current_cpu()
+                    .need_resched
+                    .load(core::sync::atomic::Ordering::Acquire)
+                || crate::process::blocked_wait_work_pending()
+            {
                 crate::force_reschedule();
                 continue;
             }
@@ -632,6 +637,13 @@ impl KernelSocketWaitHooks {
             // Adaptive pre-halt poll + Dekker-ordered halt with cross-CPU IPI
             // wakeup (avoids 1 ms timer-tick stalls on cross-CPU socket wakes).
             crate::wait_kick::halt_blocked_wait(snapshot);
+            if cpu_local::current_cpu()
+                .need_resched
+                .load(core::sync::atomic::Ordering::Acquire)
+                || crate::process::blocked_wait_work_pending()
+            {
+                crate::force_reschedule();
+            }
         }
 
         if reblock_registry_full {

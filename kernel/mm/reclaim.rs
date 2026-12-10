@@ -17,7 +17,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Linux default `vm.swappiness` (0..=200; 0 disables background anon swap-out,
@@ -1207,8 +1207,56 @@ static COMPACT_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_FAIL: AtomicU64 = AtomicU64::new(0);
 static COMPACT_MIGRATE_SCANNED: AtomicU64 = AtomicU64::new(0);
 static COMPACT_FREE_SCANNED: AtomicU64 = AtomicU64::new(0);
+static COMPACT_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static COMPACT_TARGET_ORDER: AtomicU32 = AtomicU32::new(0);
 static LAST_KSWAPD_MS: AtomicU64 = AtomicU64::new(0);
 static KSWAPD_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Raise a lock-free compaction wakeup hint for `kcompactd0` after a high-order
+/// (e.g. order-9 / 2 MiB) buddy allocation failure.
+///
+/// Safe from any lock or IRQ context (pure atomic stores, zero waitqueue locks).
+#[inline]
+pub fn request_kcompactd(order: u32) {
+    let clamped = order.clamp(1, 9);
+    COMPACT_TARGET_ORDER.fetch_max(clamped, Ordering::AcqRel);
+    COMPACT_WAKE_PENDING.store(true, Ordering::Release);
+}
+
+/// Return `true` when an unconsumed high-order allocation failure has asked
+/// `kcompactd0` to run a compaction pass.
+#[inline]
+pub fn has_kcompactd_request() -> bool {
+    COMPACT_WAKE_PENDING.load(Ordering::Acquire)
+}
+
+/// Atomically consume a pending `kcompactd0` wakeup hint and return the highest
+/// requested buddy order (`1..=9`), or `None` if no wakeup was pending.
+#[inline]
+pub fn take_kcompactd_request() -> Option<u32> {
+    if COMPACT_WAKE_PENDING.swap(false, Ordering::AcqRel) {
+        let order = COMPACT_TARGET_ORDER.swap(0, Ordering::AcqRel);
+        Some(order.clamp(1, 9))
+    } else {
+        None
+    }
+}
+
+/// Record `/proc/vmstat` compaction telemetry for one `kcompactd0` pass.
+#[inline]
+pub fn record_compaction_pass(migrate_scanned: u64, free_scanned: u64, succeeded: bool) {
+    if migrate_scanned > 0 {
+        COMPACT_MIGRATE_SCANNED.fetch_add(migrate_scanned, Ordering::Relaxed);
+    }
+    if free_scanned > 0 {
+        COMPACT_FREE_SCANNED.fetch_add(free_scanned, Ordering::Relaxed);
+    }
+    if succeeded {
+        COMPACT_SUCCESS.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+    } else {
+        COMPACT_FAIL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+    }
+}
 
 /// Hook signature registered by `kernel_core::kswapd` to wake the background
 /// `kswapd0` kernel thread when free pages drop below the low watermark.

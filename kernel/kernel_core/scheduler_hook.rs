@@ -657,6 +657,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
             mem_stats.total_physical_pages,
         );
         crate::khugepaged::poll_wake_khugepaged();
+        crate::kcompactd::poll_wake_kcompactd(now_ms);
     }
 
     // Clear coalesced IRQ-resched hint BEFORE consuming this CPU's

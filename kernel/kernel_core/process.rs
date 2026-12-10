@@ -14242,6 +14242,27 @@ pub(crate) fn find_live_process_by_memory_space_and_mm(
     None
 }
 
+/// Find any live (non-Zombie, non-Terminated) process currently owning `memory_space`
+/// using non-blocking `try_lock()` per process slot so background kthreads such as
+/// `kcompactd0` never block on a contended process lock while resolving an `rmap` owner.
+/// Call with NO process/mm lock held (acquires `PROCESS_TABLE` only).
+pub(crate) fn find_live_process_by_memory_space(memory_space: usize) -> Option<ProcessArc> {
+    if memory_space == 0 {
+        return None;
+    }
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter().flatten() {
+        let matched = slot.try_lock().is_some_and(|proc| {
+            !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                && proc.memory_space == memory_space
+        });
+        if matched {
+            return Some(Arc::clone(slot));
+        }
+    }
+    None
+}
+
 /// Return `true` if any non-Terminated task sharing `mm` has a registered
 /// `clear_child_tid` pointer overlapping the 4 KiB page `[page_va, page_va + 4096)`.
 /// Call with NO process/mm lock held (acquires `PROCESS_TABLE -> Process`).
