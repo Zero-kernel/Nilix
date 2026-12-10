@@ -452,7 +452,9 @@ pub fn fq_enqueue_tcp_v4(
     pacing_rate_bps: u64,
     now_ns: u64,
 ) -> Result<u64, (FqEnqueueError, FqTxTcpSegment)> {
-    let wire_len = item.segment.len().saturating_add(54);
+    // `item.segment` already carries the serialized TCP header + payload; add
+    // Ethernet (14B) + IPv4 (20B) header overhead once for wire-length pacing.
+    let wire_len = item.segment.len().saturating_add(34);
     let mut qdisc = FQ_TX_QDISC.lock();
     let res = qdisc.enqueue(flow_hash, item, wire_len, pacing_rate_bps, now_ns);
     FQ_TX_NEXT_WAKEUP_NS.store(

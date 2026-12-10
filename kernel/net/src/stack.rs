@@ -9685,7 +9685,8 @@ pub fn transmit_udp_datagram_gso_opts(
     {
         return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
     }
-    let bypasses_eth0_gso = dst_ip.is_loopback()
+    let bypasses_eth0_gso = nft_has_active_hooks()
+        || dst_ip.is_loopback()
         || is_local_virtual_ip(net_ns_id, dst_ip)
         || tx_net_config(net_ns_id)
             .ok()
@@ -12718,9 +12719,13 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     drain_parked_ready(0, pending_now_ms);
     // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc
     // using the same monotonic nanosecond clock domain as `tcp_send`.
-    let fq_now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
-        .unwrap_or_else(|| pending_now_ms.saturating_mul(1_000_000));
-    let _ = drain_paced_tx_queue(fq_now_ns, 16);
+    if crate::qdisc::fq_tx_next_wakeup_ns().is_some() {
+        let fq_now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+            .unwrap_or_else(|| pending_now_ms.saturating_mul(1_000_000));
+        if crate::qdisc::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= fq_now_ns) {
+            let _ = drain_paced_tx_queue(fq_now_ns, 16);
+        }
+    }
     if remaining == 0 {
         RX_INGRESS_STATS
             .budget_exhausted
