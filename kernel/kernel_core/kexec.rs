@@ -544,13 +544,16 @@ pub const BOOT_PARAMS_SIZE: usize = KEXEC_PAGE_SIZE;
 pub const E820_MAX_ENTRIES_ZEROPAGE: usize = 128;
 /// Linux E820 memory type for usable RAM (`E820_RAM`).
 pub const E820_TYPE_RAM: u32 = 1;
+/// Linux E820 memory type for reserved regions (`E820_RESERVED`).
+pub const E820_TYPE_RESERVED: u32 = 2;
 /// Linux x86-64 64-bit boot protocol entry offset (`startup_64 = load_addr + 0x200`).
 pub const BZIMAGE_ENTRY_64_OFFSET: u64 = 0x200;
 /// Minimum physical load address for bzImage payloads and boot structures (1 MiB,
 /// staying strictly above legacy BIOS/IVT/EBDA low memory).
 pub const BZIMAGE_MIN_LOAD_ADDR: u64 = 0x0010_0000;
-/// Minimum Linux x86-64 boot protocol version supported (`2.06`).
-pub const BZIMAGE_MIN_PROTOCOL_VERSION: u16 = 0x0206;
+/// Minimum Linux x86-64 boot protocol version supported (`2.12`, which defines
+/// `xloadflags` / `XLF_KERNEL_64` to prove a 64-bit `startup_64` entry exists).
+pub const BZIMAGE_MIN_PROTOCOL_VERSION: u16 = 0x020c;
 
 // Linux `arch/x86/include/uapi/asm/bootparam.h` byte offsets.
 const BP_OFF_EXT_RAMDISK_IMAGE: usize = 0x0c0;
@@ -738,19 +741,14 @@ pub fn parse_bzimage_load_segments_with_ram(
         return Err(SyscallError::ENOEXEC);
     }
 
-    let xloadflags = if version >= 0x020c && hdr_end >= BP_OFF_XLOADFLAGS + 2 {
-        u16::from_le_bytes([
-            kernel_bytes[BP_OFF_XLOADFLAGS],
-            kernel_bytes[BP_OFF_XLOADFLAGS + 1],
-        ])
-    } else {
-        0
-    };
-    if version >= 0x020c && (xloadflags & BZIMAGE_XLF_KERNEL_64) == 0 {
+    let xloadflags = u16::from_le_bytes([
+        kernel_bytes[BP_OFF_XLOADFLAGS],
+        kernel_bytes[BP_OFF_XLOADFLAGS + 1],
+    ]);
+    if (xloadflags & BZIMAGE_XLF_KERNEL_64) == 0 {
         return Err(SyscallError::ENOEXEC);
     }
-    let can_load_above_4g =
-        version >= 0x020c && (xloadflags & BZIMAGE_XLF_CAN_BE_LOADED_ABOVE_4G) != 0;
+    let can_load_above_4g = (xloadflags & BZIMAGE_XLF_CAN_BE_LOADED_ABOVE_4G) != 0;
 
     let raw_cmdline_size = u32::from_le_bytes(
         kernel_bytes[BP_OFF_CMDLINE_SIZE..BP_OFF_CMDLINE_SIZE + 4]
@@ -764,7 +762,10 @@ pub fn parse_bzimage_load_segments_with_ram(
     };
     if !cmdline.is_empty() {
         let with_nul = cmdline.len().checked_add(1).ok_or(SyscallError::EINVAL)?;
-        if with_nul > max_cmdline_size || with_nul > KEXEC_MAX_CMDLINE_LEN {
+        // Per Linux Documentation/arch/x86/boot.rst, `cmdline_size` is the max
+        // byte length EXCLUDING the terminating NUL, while `KEXEC_MAX_CMDLINE_LEN`
+        // bounds the syscall buffer INCLUDING the terminating NUL.
+        if cmdline.len() > max_cmdline_size || with_nul > KEXEC_MAX_CMDLINE_LEN {
             return Err(SyscallError::EINVAL);
         }
     }
@@ -890,9 +891,13 @@ pub fn parse_bzimage_load_segments_with_ram(
     let kernel_phys = if preferred_valid {
         preferred
     } else if relocatable {
+        // Linux `startup_64` clamps its decompression base upward to
+        // `LOAD_PHYSICAL_ADDR` (`pref_address`) and places its early stack at
+        // `base + init_size`; never place a relocatable payload below `preferred`.
+        let fallback_min = BZIMAGE_MIN_LOAD_ADDR.max(preferred);
         find_free_ram_window(
             ram_spans,
-            BZIMAGE_MIN_LOAD_ADDR,
+            fallback_min,
             max_addr,
             kernel_align,
             kernel_memsz as u64,
@@ -998,20 +1003,60 @@ pub fn parse_bzimage_load_segments_with_ram(
     }
 
     let mut e820_count = 0usize;
-    for &(span_start, span_end) in ram_spans {
+    let mut write_e820 = |addr: u64, size: u64, entry_type: u32| -> bool {
         if e820_count >= E820_MAX_ENTRIES_ZEROPAGE {
-            break;
+            return false;
         }
+        if size > 0 {
+            let off = BP_OFF_E820_TABLE + e820_count * core::mem::size_of::<BootE820Entry>();
+            bp[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+            bp[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
+            bp[off + 16..off + 20].copy_from_slice(&entry_type.to_le_bytes());
+            e820_count += 1;
+        }
+        true
+    };
+
+    // Linux `append_e820_table` rejects a 1-entry E820 map (`nr_entries < 2`).
+    // When usable RAM coalesces into a single span, include an accurate
+    // non-overlapping `E820_RESERVED` region (the legacy VGA/BIOS ROM hole
+    // `[0xA0000, 0x100000)` when RAM starts at/above 1 MiB, or a trailing page
+    // guard immediately after the span otherwise) in sorted address order.
+    let valid_spans = ram_spans
+        .iter()
+        .filter(|&&(s, e)| e > s)
+        .take(E820_MAX_ENTRIES_ZEROPAGE)
+        .count();
+    let single_ram_span = if valid_spans == 1 {
+        ram_spans.iter().copied().find(|&(s, e)| e > s)
+    } else {
+        None
+    };
+    const LEGACY_BIOS_HOLE_START: u64 = 0x000a_0000;
+    const LEGACY_BIOS_HOLE_SIZE: u64 = 0x0006_0000;
+    let prepend_bios_reserved =
+        single_ram_span.is_some_and(|(s, _)| s >= LEGACY_BIOS_HOLE_START + LEGACY_BIOS_HOLE_SIZE);
+    if prepend_bios_reserved {
+        let _ = write_e820(
+            LEGACY_BIOS_HOLE_START,
+            LEGACY_BIOS_HOLE_SIZE,
+            E820_TYPE_RESERVED,
+        );
+    }
+    for &(span_start, span_end) in ram_spans {
         if span_end <= span_start {
             continue;
         }
-        let off = BP_OFF_E820_TABLE + e820_count * core::mem::size_of::<BootE820Entry>();
-        let size = span_end - span_start;
-        bp[off..off + 8].copy_from_slice(&span_start.to_le_bytes());
-        bp[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
-        bp[off + 16..off + 20].copy_from_slice(&E820_TYPE_RAM.to_le_bytes());
-        e820_count += 1;
+        if !write_e820(span_start, span_end - span_start, E820_TYPE_RAM) {
+            break;
+        }
     }
+    if let Some((_, span_end)) = single_ram_span.filter(|&(_, end)| {
+        !prepend_bios_reserved && end.checked_add(KEXEC_PAGE_SIZE as u64).is_some()
+    }) {
+        let _ = write_e820(span_end, KEXEC_PAGE_SIZE as u64, E820_TYPE_RESERVED);
+    }
+    drop(write_e820);
     bp[BP_OFF_E820_ENTRIES] = e820_count as u8;
 
     // 6. Assemble non-overlapping StagedSegments.
@@ -2627,6 +2672,28 @@ mod tests {
             ),
             (parsed_hi.cmdline_phys >> 32) as u32
         );
+        // Single-span RAM map must still emit >= 2 sorted E820 entries (reserved + RAM)
+        // so Linux's `append_e820_table` accepts it.
+        assert_eq!(bp_hi[BP_OFF_E820_ENTRIES], 2);
+        let r0_type = u32::from_le_bytes(
+            bp_hi[BP_OFF_E820_TABLE + 16..BP_OFF_E820_TABLE + 20]
+                .try_into()
+                .unwrap(),
+        );
+        let r1_type = u32::from_le_bytes(
+            bp_hi[BP_OFF_E820_TABLE + 36..BP_OFF_E820_TABLE + 40]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!((r0_type, r1_type), (E820_TYPE_RESERVED, E820_TYPE_RAM));
+
+        // Relocatable fallback must never place the kernel below `pref_address`
+        // (Linux `startup_64` clamps upward to LOAD_PHYSICAL_ADDR).
+        let below_pref_only = [(0x0010_0000u64, 0x00ff_0000u64)];
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&bz, &[], "", &below_pref_only),
+            Err(SyscallError::ENOMEM)
+        ));
 
         // 3. Reject malformed/unsupported bzImages cleanly.
         // Missing XLF_KERNEL_64 on v2.12+.
@@ -2644,10 +2711,10 @@ mod tests {
             parse_bzimage_load_segments_with_ram(&no_64, &[], "", &ram_spans),
             Err(SyscallError::ENOEXEC)
         ));
-        // Protocol too old (< 2.06).
+        // Protocol too old (< 2.12, where XLF_KERNEL_64 is undefined).
         let old_proto = make_bzimage(
             4,
-            0x0205,
+            0x020b,
             BZIMAGE_LOADFLAG_LOADED_HIGH,
             0,
             1,
@@ -2704,12 +2771,15 @@ mod tests {
             parse_bzimage_load_segments_with_ram(&non_reloc, &[], "", &ram_spans),
             Err(SyscallError::ENOMEM)
         ));
-        // Interior NUL or oversized cmdline rejected with EINVAL.
+        // Interior NUL or oversized cmdline rejected with EINVAL; exact `cmdline_size`
+        // bytes (excluding NUL) is accepted per Linux boot protocol.
         assert!(matches!(
             parse_bzimage_load_segments_with_ram(&bz, &[], "abc\0def", &ram_spans),
             Err(SyscallError::EINVAL)
         ));
-        let long_cmd = "a".repeat(2048); // 2048 + NUL > cmdline_size(2048)
+        let exact_cmd = "a".repeat(2048);
+        assert!(parse_bzimage_load_segments_with_ram(&bz, &[], &exact_cmd, &ram_spans).is_ok());
+        let long_cmd = "a".repeat(2049);
         assert!(matches!(
             parse_bzimage_load_segments_with_ram(&bz, &[], &long_cmd, &ram_spans),
             Err(SyscallError::EINVAL)
