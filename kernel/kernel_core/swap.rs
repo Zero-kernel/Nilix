@@ -755,6 +755,7 @@ fn swap_in_page_for_process(
             if outcome == Some(true) {
                 replaced_pte = true;
                 installed_frame = true;
+                let _ = mm::rmap_add(new_phys as u64, root_phys, page_base, mm::RMAP_FLAG_ANON);
                 if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
                     mm_guard.lazy_anon_resident_bytes =
                         mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
@@ -783,6 +784,7 @@ fn swap_in_page_for_process(
             if outcome == Some(true) {
                 replaced_pte = true;
                 installed_frame = true;
+                let _ = mm::rmap_add(new_phys as u64, root_phys, page_base, mm::RMAP_FLAG_ANON);
                 if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
                     mm_guard.lazy_anon_resident_bytes =
                         mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
@@ -804,6 +806,7 @@ fn swap_in_page_for_process(
         if is_current_as {
             mm::tlb_shootdown::flush_page_local(VirtAddr::new(page_base as u64));
         }
+        mm::reclaim::record_swap_in(1);
         // Release the PTE's own reference to the swap slot (`_pin_guard` releases our reader pin).
         free_swap_slot(expected_swap_pte);
     }
@@ -961,6 +964,16 @@ pub fn swap_out_user_range(
     start: usize,
     len: usize,
 ) -> Result<usize, SyscallError> {
+    swap_out_user_range_inner(process, start, len, false, None)
+}
+
+fn swap_out_user_range_inner(
+    process: &ProcessArc,
+    start: usize,
+    len: usize,
+    honor_accessed: bool,
+    shared_stage_buf: Option<&mut mm::AdmittedVec<u8>>,
+) -> Result<usize, SyscallError> {
     if !has_active_swap() || len == 0 {
         return Ok(0);
     }
@@ -1002,7 +1015,14 @@ pub fn swap_out_user_range(
     }
     let _swap_out_guard = SwapOutGuard(pinned_mm);
 
-    let mut stage_buf = alloc_zeroed_page_buf()?;
+    let mut owned_stage_buf;
+    let stage_buf: &mut mm::AdmittedVec<u8> = match shared_stage_buf {
+        Some(buf) => buf,
+        None => {
+            owned_stage_buf = alloc_zeroed_page_buf()?;
+            &mut owned_stage_buf
+        }
+    };
 
     let mut swapped_out = 0usize;
     let mut pages_visited = 0usize;
@@ -1020,12 +1040,14 @@ pub fn swap_out_user_range(
 
         let virt = VirtAddr::new(cur as u64);
 
-        // Step 1a: Validate VMA + PTE and clear hardware DIRTY bit.
-        struct Candidate {
-            phys: usize,
-            is_current_as: bool,
+        // Step 1a: Validate VMA + PTE and clear hardware DIRTY (or ACCESSED on
+        // background kswapd second-chance pass).
+        enum Step1Outcome {
+            Candidate { phys: usize, is_current_as: bool },
+            AccessedPromoted { phys: usize, is_current_as: bool },
+            Skip,
         }
-        let cand_opt: Option<Candidate> = {
+        let step1: Step1Outcome = {
             let proc = process.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
                 || proc.memory_space == 0
@@ -1044,7 +1066,7 @@ pub fn swap_out_user_range(
                 || mm_guard.is_secret_page(cur)
                 || mm_guard.is_range_sealed(cur, cur + 4096)
             {
-                None
+                Step1Outcome::Skip
             } else {
                 let vma_ok = mm_guard.mmap_regions.range(..=cur).next_back().is_some_and(
                     |(&base, &entry)| {
@@ -1062,23 +1084,37 @@ pub fn swap_out_user_range(
                         with_user_root_manager_sync(
                             root_phys,
                             user_root_phys,
-                            |mgr| -> (Option<usize>, bool) {
+                            |mgr| -> (Step1Outcome, bool) {
                                 // Skip 2 MiB huge pages; only swap 4 KiB private anonymous leaves.
                                 let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
                                     mgr.inspect_user_leaf(virt)
                                 else {
-                                    return (None, false);
+                                    return (Step1Outcome::Skip, false);
                                 };
                                 if !flags.contains(
                                     PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
                                 ) || flags.contains(mm::page_table::PTE_UFFD_WP)
                                     || crate::vdso::is_shared_frame(frame)
                                 {
-                                    return (None, false);
+                                    return (Step1Outcome::Skip, false);
                                 }
                                 let phys = frame.start_address().as_u64() as usize;
                                 if !PAGE_REF_COUNT.is_sole_owner(phys) {
-                                    return (None, false);
+                                    return (Step1Outcome::Skip, false);
+                                }
+                                // Background kswapd reclaim honors the hardware ACCESSED bit:
+                                // clear ACCESSED, promote in LRU, and give the page a second
+                                // chance instead of swapping out actively touched memory.
+                                if honor_accessed && flags.contains(PageTableFlags::ACCESSED) {
+                                    let cleared = flags & !PageTableFlags::ACCESSED;
+                                    let _ = mgr.update_flags(page, cleared);
+                                    return (
+                                        Step1Outcome::AccessedPromoted {
+                                            phys,
+                                            is_current_as,
+                                        },
+                                        false,
+                                    );
                                 }
                                 // Clear hardware DIRTY bit so any write after the TLB flush
                                 // below will set DIRTY=1 and abort the swap-out cleanly.
@@ -1086,30 +1122,54 @@ pub fn swap_out_user_range(
                                 if clean_flags != flags
                                     && mgr.update_flags(page, clean_flags).is_err()
                                 {
-                                    return (None, false);
+                                    return (Step1Outcome::Skip, false);
                                 }
-                                (Some(phys), false)
+                                (
+                                    Step1Outcome::Candidate {
+                                        phys,
+                                        is_current_as,
+                                    },
+                                    false,
+                                )
                             },
                         )
                     };
-                    pt_res.flatten().map(|phys| Candidate {
-                        phys,
-                        is_current_as,
-                    })
+                    pt_res.unwrap_or(Step1Outcome::Skip)
                 } else {
-                    None
+                    Step1Outcome::Skip
                 }
             }
         };
 
-        let Some(cand) = cand_opt else {
-            cur += 4096;
-            continue;
+        let (cand_phys, cand_is_current_as) = match step1 {
+            Step1Outcome::Candidate {
+                phys,
+                is_current_as,
+            } => (phys, is_current_as),
+            Step1Outcome::AccessedPromoted {
+                phys,
+                is_current_as,
+            } => {
+                if is_current_as {
+                    mm::tlb_shootdown::flush_current_as_page(virt);
+                } else {
+                    mm::tlb_shootdown::flush_all_address_spaces();
+                }
+                let _ = mm::reclaim::lru_mark_accessed(phys as u64);
+                cur += 4096;
+                continue;
+            }
+            Step1Outcome::Skip => {
+                cur += 4096;
+                continue;
+            }
         };
+        let cand_phys_u64 = cand_phys as u64;
+        let _ = cand_phys_u64;
 
         // Flush TLB after clearing DIRTY so any CPU with a cached dirty TLB entry
         // must re-walk and set DIRTY=1 on any subsequent write.
-        if cand.is_current_as {
+        if cand_is_current_as {
             mm::tlb_shootdown::flush_current_as_page(virt);
         } else {
             mm::tlb_shootdown::flush_all_address_spaces();
@@ -1141,9 +1201,9 @@ pub fn swap_out_user_range(
                                 else {
                                     return (false, false);
                                 };
-                                if frame.start_address().as_u64() as usize != cand.phys
+                                if frame.start_address().as_u64() as usize != cand_phys
                                     || flags.contains(PageTableFlags::DIRTY)
-                                    || !PAGE_REF_COUNT.is_sole_owner(cand.phys)
+                                    || !PAGE_REF_COUNT.is_sole_owner(cand_phys)
                                 {
                                     return (false, false);
                                 }
@@ -1239,13 +1299,13 @@ pub fn swap_out_user_range(
                                 else {
                                     return (None, false);
                                 };
-                                if frame.start_address().as_u64() as usize != cand.phys
+                                if frame.start_address().as_u64() as usize != cand_phys
                                     || !flags.contains(
                                         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
                                     )
                                     || flags.contains(PageTableFlags::DIRTY)
                                     || flags.contains(mm::page_table::PTE_UFFD_WP)
-                                    || !PAGE_REF_COUNT.is_sole_owner(cand.phys)
+                                    || !PAGE_REF_COUNT.is_sole_owner(cand_phys)
                                 {
                                     return (None, false);
                                 }
@@ -1277,6 +1337,7 @@ pub fn swap_out_user_range(
                     }
                     .flatten();
                     if let Some(frame) = committed {
+                        let _ = mm::rmap_remove(cand_phys as u64, root_phys, cur);
                         if entry.is_lazy_anon() {
                             mm_guard.lazy_anon_resident_bytes =
                                 mm_guard.lazy_anon_resident_bytes.saturating_sub(0x1000);
@@ -1298,9 +1359,10 @@ pub fn swap_out_user_range(
             } else {
                 mm::tlb_shootdown::flush_all_address_spaces();
             }
-            if PAGE_REF_COUNT.release(cand.phys).should_free_unmapped() {
+            if PAGE_REF_COUNT.release(cand_phys).should_free_unmapped() {
                 FrameAllocator::new().deallocate_frame(frame);
             }
+            mm::reclaim::record_swap_out(1);
             swapped_out += 1;
         } else {
             free_swap_slot(slot_token);
@@ -1310,6 +1372,95 @@ pub fn swap_out_user_range(
     }
 
     Ok(swapped_out)
+}
+
+/// Find a live process whose kernel `memory_space` matches `as_id` using
+/// nonblocking `try_lock()` so `kswapd0` never blocks on a contended process
+/// lock while scanning PIDs.
+fn find_live_process_by_as_id(as_id: u64, pids: &[ProcessId]) -> Option<ProcessArc> {
+    if as_id == 0 {
+        return None;
+    }
+    for &pid in pids {
+        let Some(proc_arc) = get_process(pid) else {
+            continue;
+        };
+        let matched = proc_arc.try_lock().is_some_and(|guard| {
+            !matches!(guard.state, ProcessState::Zombie | ProcessState::Terminated)
+                && guard.memory_space as u64 == as_id
+        });
+        if matched {
+            return Some(proc_arc);
+        }
+    }
+    None
+}
+
+/// Background `kswapd0` anonymous page swap-out pass over cold `InactiveAnon`
+/// physical frame candidates returned by `mm::reclaim::lru_scan_inactive_anon_candidates`.
+///
+/// For each candidate frame:
+/// 1. Queries `mm::rmap_collect_for_frame_checked` for a sole-owner private
+///    4 KiB anonymous mapping (`RMAP_FLAG_ANON`, not `SHARED` or `HUGE_2M`).
+/// 2. Resolves the owning live process by `as_id` without nesting locks.
+/// 3. Invokes `swap_out_user_range_inner` with `honor_accessed = true` (giving
+///    recently touched pages a hardware second-chance promotion instead of
+///    swapping them out) and a single pre-allocated 4 KiB staging buffer.
+///
+/// Returns `(attempted, swapped_out)`.
+pub fn swap_out_inactive_anon_candidates(
+    candidates: &[u64],
+    target_pages: usize,
+) -> (usize, usize) {
+    if !has_active_swap() || candidates.is_empty() || target_pages == 0 {
+        return (0, 0);
+    }
+    if swap_callbacks().is_err() {
+        return (0, 0);
+    }
+    let Ok(pids) = snapshot_live_pids() else {
+        return (0, 0);
+    };
+    let Ok(mut stage_buf) = alloc_zeroed_page_buf() else {
+        return (0, 0);
+    };
+
+    let mut attempted = 0usize;
+    let mut swapped = 0usize;
+
+    for &phys in candidates {
+        if swapped >= target_pages || !has_active_swap() {
+            break;
+        }
+        let mut rmap_entries = [mm::RmapEntry {
+            phys_addr: 0,
+            as_id: 0,
+            va: 0,
+            flags: 0,
+        }; 2];
+        let rmap = mm::rmap_collect_for_frame_checked(phys, &mut rmap_entries);
+        if rmap.incomplete || rmap.total_matching != 1 || rmap.entries != 1 {
+            // Skip stale/unmapped frames and multi-mapped CoW/shared frames.
+            continue;
+        }
+        let mapping = rmap_entries[0];
+        if (mapping.flags & mm::RMAP_FLAG_ANON) == 0
+            || (mapping.flags & (mm::RMAP_FLAG_SHARED | mm::RMAP_FLAG_HUGE_2M)) != 0
+        {
+            continue;
+        }
+        let Some(proc_arc) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
+            continue;
+        };
+        attempted += 1;
+        if let Ok(n) =
+            swap_out_user_range_inner(&proc_arc, mapping.va, 4096, true, Some(&mut stage_buf))
+        {
+            swapped = swapped.saturating_add(n);
+        }
+    }
+
+    (attempted, swapped)
 }
 
 /// Snapshot all currently live PIDs into an admitted vector outside `Process` locks.
@@ -1516,5 +1667,17 @@ mod tests {
             validate_swap_header(&bad_ver, 256 * 4096),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn kswapd_inactive_anon_swap_candidates_noop_without_active_swap() {
+        // Without an active swap area, candidate scanning must short-circuit
+        // cleanly without touching rmap or allocating buffers.
+        assert_eq!(
+            swap_out_inactive_anon_candidates(&[0x10_0000, 0x10_1000], 4),
+            (0, 0)
+        );
+        assert_eq!(swap_out_inactive_anon_candidates(&[], 4), (0, 0));
+        assert_eq!(swap_out_inactive_anon_candidates(&[0x10_0000], 0), (0, 0));
     }
 }

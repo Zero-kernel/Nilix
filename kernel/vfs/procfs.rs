@@ -7408,6 +7408,8 @@ impl Inode for ProcVmstatInode {
              pgsteal_kswapd {}\n\
              pgscan_direct {}\n\
              pgsteal_direct {}\n\
+             pswpin {}\n\
+             pswpout {}\n\
              compact_success {}\n\
              compact_fail {}\n\
              compact_migrate_scanned {}\n\
@@ -7420,6 +7422,8 @@ impl Inode for ProcVmstatInode {
             vm.pgsteal_kswapd,
             vm.pgscan_direct,
             vm.pgsteal_direct,
+            vm.pswpin,
+            vm.pswpout,
             vm.compact_success,
             vm.compact_fail,
             vm.compact_migrate_scanned,
@@ -7524,6 +7528,76 @@ impl Inode for ProcSysVmOvercommitInode {
     }
 }
 
+/// `/proc/sys/vm/swappiness` (ino 71) — live-wired to `mm::reclaim::swappiness` (`0..=200`).
+struct ProcSysVmSwappinessInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysVmSwappinessInode {
+    fn ino(&self) -> u64 {
+        71
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 71,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = try_format_content(format_args!("{}\n", mm::reclaim::swappiness()))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let is_priv = kernel_core::current_is_host_root()
+            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        if !is_priv {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: u32 = text.parse().map_err(|_| FsError::Invalid)?;
+        mm::reclaim::set_swappiness(val).map_err(|()| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/proc/sys/vm` directory inode (inode 27).
 struct ProcSysVmDirInode {
     fs_id: u64,
@@ -7551,6 +7625,10 @@ impl ProcSysVmDirInode {
                 fs_id: self.fs_id,
                 ino: 46,
                 content: "65536\n",
+                _heap_charge: Some(charge),
+            })?),
+            "swappiness" => Ok(try_new_procfs_arc(|charge| ProcSysVmSwappinessInode {
+                fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -7632,6 +7710,14 @@ impl Inode for ProcSysVmDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("max_map_count")?,
                     ino: 46,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            4 => Ok(Some((
+                5,
+                DirEntry {
+                    name: crate::types::try_dirent_name("swappiness")?,
+                    ino: 71,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -11055,6 +11141,24 @@ mod thread_listing_tests {
             ),
             "65536\n"
         );
+        let swappiness = proc_fs.lookup(&vm_dir, "swappiness").expect("swappiness");
+        let orig_swap = read_all(&swappiness);
+        assert_eq!(orig_swap, "60\n");
+        swappiness
+            .write_at(0, b"120\n")
+            .expect("set swappiness 120");
+        assert_eq!(read_all(&swappiness), "120\n");
+        assert!(matches!(
+            swappiness.write_at(0, b"201\n"),
+            Err(FsError::Invalid)
+        ));
+        swappiness
+            .write_at(0, orig_swap.as_bytes())
+            .expect("restore swappiness");
+        let vmstat_inode = proc_fs.lookup(&root, "vmstat").expect("vmstat");
+        let vmstat_text = read_all(&vmstat_inode);
+        assert!(vmstat_text.contains("pswpin "));
+        assert!(vmstat_text.contains("pswpout "));
         let fs_dir = proc_fs.lookup(&sys_dir, "fs").expect("sys/fs");
         let inotify_dir = proc_fs.lookup(&fs_dir, "inotify").expect("sys/fs/inotify");
         assert_eq!(
