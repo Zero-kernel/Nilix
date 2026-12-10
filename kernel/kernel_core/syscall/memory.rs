@@ -11728,18 +11728,33 @@ pub(super) fn sys_madvise_on_cpu(
             return Ok(0);
         }
         if advice == MADV_NOHUGEPAGE {
+            // Inhibit concurrent `khugepaged` collapse and demand-fault THP
+            // promotion across the split and policy publication so an OOM on
+            // split never leaves `HUGE_POLICY_NOHUGE` recorded over a resident
+            // 2 MiB PDE.
+            struct NohugeInhibitGuard(
+                Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+            );
+            impl Drop for NohugeInhibitGuard {
+                fn drop(&mut self) {
+                    let mut guard = self.0.lock();
+                    guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+                }
+            }
+            mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
+            let mut in_flight = mm.swap_out_in_progress;
+            let _inhibit_guard = NohugeInhibitGuard(Arc::clone(&mm_arc));
             drop(mm);
             drop(proc);
-            // Split resident 2 MiB huge pages FIRST so an OOM failure never leaves
-            // `HUGE_POLICY_NOHUGE` recorded while a 2 MiB PDE stays resident.
+            while in_flight {
+                crate::scheduler_hook::force_reschedule();
+                in_flight = mm_arc.lock().swap_out_in_progress;
+            }
             split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
             {
                 let mut mm = mm_arc.lock();
                 mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
             }
-            // Close any narrow race where `khugepaged` committed a 2 MiB PDE
-            // between the initial split and publishing `HUGE_POLICY_NOHUGE`.
-            split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
             return Ok(0);
         }
         if matches!(

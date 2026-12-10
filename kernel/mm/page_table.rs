@@ -3831,6 +3831,43 @@ impl PageTableManager {
         Some(PhysFrame::containing_address(PhysAddr::new(pt_phys)))
     }
 
+    /// Return `true` if the user PDE covering the 2 MiB-aligned `virt_2m`
+    /// already points to a present non-huge 4 KiB page table.
+    pub fn user_pde_has_table(&self, virt_2m: VirtAddr) -> bool {
+        let addr_u = virt_2m.as_u64();
+        let Some(end_u) = addr_u.checked_add(crate::HUGE_PAGE_2M_SIZE as u64) else {
+            return false;
+        };
+        if (addr_u & ((crate::HUGE_PAGE_2M_SIZE as u64) - 1)) != 0 || end_u > USER_HALF_END {
+            return false;
+        }
+        let phys_offset_u = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table();
+        let pml4e = &pml4[usize::from(virt_2m.p4_index())];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return false;
+        }
+        let pdpt =
+            unsafe { &*(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *const PageTable) };
+        let pdpte = &pdpt[usize::from(virt_2m.p3_index())];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return false;
+        }
+        let pd =
+            unsafe { &*(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *const PageTable) };
+        let pde = &pd[usize::from(virt_2m.p2_index())];
+        let f2 = pde.flags();
+        f2.contains(PageTableFlags::PRESENT) && !f2.contains(PageTableFlags::HUGE_PAGE)
+    }
+
     /// Atomically collapse 512 resident 4 KiB user PTEs in `expected_pt_frame`
     /// covering the 2 MiB-aligned address `virt_2m` into a single 2 MiB
     /// `HUGE_PAGE` PDE backed by `phys_2m`, without flushing the TLB.

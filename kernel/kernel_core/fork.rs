@@ -5192,7 +5192,8 @@ unsafe fn handle_private_anon_page_fault_locked(
     let va_2m = page_base & !(mm::HUGE_PAGE_2M_SIZE - 1);
     let end_2m = va_2m.saturating_add(mm::HUGE_PAGE_2M_SIZE);
     let huge_policy = mm_state.huge_policy_for_2m_span(va_2m);
-    let thp_eligible = !mm_state.range_has_uffd(va_2m, end_2m)
+    let thp_eligible = mm_state.swap_out_inhibit == 0
+        && !mm_state.range_has_uffd(va_2m, end_2m)
         && match mm::thp::thp_enabled_mode() {
             mm::thp::ThpEnabledMode::Always => !mm_state.range_has_nohuge_or_hugetlb(va_2m, end_2m),
             mm::thp::ThpEnabledMode::Madvise => huge_policy == crate::process::HUGE_POLICY_THP,
@@ -5206,9 +5207,12 @@ unsafe fn handle_private_anon_page_fault_locked(
         // allocating a 2 MiB physical span so PT contention or an existing
         // sibling mapping / 4 KiB PT never allocates and frees 512 frames.
         let precheck = try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
-            (manager.inspect_user_leaf(virt), false)
+            let leaf = manager.inspect_user_leaf(virt);
+            let pde_has_pt =
+                leaf.is_none() && manager.user_pde_has_table(VirtAddr::new(va_2m as u64));
+            ((leaf, pde_has_pt), false)
         });
-        let Some(existing_leaf) = precheck else {
+        let Some((existing_leaf, pde_has_pt)) = precheck else {
             return SharedFaultResult::Busy;
         };
         if let Some(leaf) = existing_leaf {
@@ -5224,127 +5228,139 @@ unsafe fn handle_private_anon_page_fault_locked(
             }
             return SharedFaultResult::NotShared;
         }
-        // Acquire deferred cgroup PT charge BEFORE allocating huge/table frames
-        // so contended cgroup locks retry cleanly and INVARIANT I' always holds.
-        let maybe_charge = match FaultMemoryCharge::try_new_soft_deferred(proc.cgroup_id) {
-            Ok(c) => Some(c),
-            Err(FaultChargeError::Contended) => return SharedFaultResult::Busy,
-            Err(_) => {
-                if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
-                    return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
-                }
-                None
-            }
-        };
-        if let Some(mut charge) = maybe_charge {
-            // Claim a deferred rollback slot BEFORE checking out a 2 MiB frame so
-            // any rollback under `#PF` (`IF=0`) completes in O(1) without ever
-            // spinning on `POOL_2M`.
-            let Some(rollback_slot) = DeferredHugeSlotGuard::try_reserve() else {
-                return SharedFaultResult::Busy;
-            };
-            let alloc_huge = if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
-                mm::hugetlb::try_alloc_2m_hugepage_nonblocking()
-            } else {
-                mm::buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking()
-            };
-            match alloc_huge {
-                Ok(huge_frame) => {
-                    if entry.is_unfaulted() {
-                        if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {
-                            slot.clear_unfaulted();
-                        }
-                    }
-                    let mut table_pool: [Option<PhysFrame<Size4KiB>>; 2] = [None; 2];
-                    for slot in table_pool.iter_mut() {
-                        if let Ok(frame) = try_alloc_zeroed_order0_nonblocking() {
-                            *slot = Some(frame);
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut used_tables: [Option<PhysFrame<Size4KiB>>; 2] = [None; 2];
-                    let mapped =
-                        try_with_current_manager_opt_sync(
-                            VirtAddr::new(0),
-                            |manager| match manager.map_user_huge_2m_no_flush(
-                                VirtAddr::new(va_2m as u64),
-                                huge_frame,
-                                flags,
-                                &mut table_pool,
-                                &mut used_tables,
-                            ) {
-                                Ok((pml4_mod, used_count)) => (Ok(used_count), pml4_mod),
-                                Err(err) => (Err(err), false),
-                            },
-                        );
-                    for slot in table_pool.iter_mut() {
-                        if let Some(unused) = slot.take() {
-                            return_unused_zeroed_4k_in_pf(unused);
-                        }
-                    }
-                    match mapped {
-                        Some(Ok(used_count)) => {
-                            drop(rollback_slot);
-                            mm_state.lazy_anon_resident_bytes = mm_state
-                                .lazy_anon_resident_bytes
-                                .saturating_add(mm::HUGE_PAGE_2M_SIZE as u64);
-                            let pt_bytes =
-                                (used_count as u64).saturating_mul(SHARED_FAULT_PAGE_SIZE);
-                            if pt_bytes > 0 && charge.try_add_soft(pt_bytes).is_ok() {
-                                let committed = charge.charged_bytes();
-                                let used3 = [used_tables[0], used_tables[1], None];
-                                mm_state.record_shared_fault_pt_charge(&used3, committed);
-                                charge.commit();
-                            }
-                            return SharedFaultResult::Handled;
-                        }
-                        None => {
-                            rollback_slot.rollback_span(huge_frame);
-                            return SharedFaultResult::Busy;
-                        }
-                        Some(Err(MapError::PageAlreadyMapped)) => {
-                            rollback_slot.rollback_span(huge_frame);
-                            // Either a sibling already populated this 2 MiB span or
-                            // a 4 KiB PT already exists in this PDE; verify leaf
-                            // permissions and otherwise fall through to the 4 KiB path.
-                            let existing =
-                                try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
-                                    (manager.inspect_user_leaf(virt), false)
-                                });
-                            if let Some(Some(leaf)) = existing {
-                                let leaf_flags = match leaf {
-                                    mm::page_table::UserLeafEntry::Leaf4K { flags, .. }
-                                    | mm::page_table::UserLeafEntry::Huge2M { flags, .. } => flags,
-                                };
-                                let write_ok =
-                                    !is_write || leaf_flags.contains(PageTableFlags::WRITABLE);
-                                let exec_ok =
-                                    !is_exec || !leaf_flags.contains(PageTableFlags::NO_EXECUTE);
-                                if write_ok && exec_ok {
-                                    mm::tlb_shootdown::flush_page_local(virt);
-                                    return SharedFaultResult::Handled;
-                                }
-                                return SharedFaultResult::NotShared;
-                            }
-                        }
-                        Some(Err(_)) => {
-                            rollback_slot.rollback_span(huge_frame);
-                            if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
-                                return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
-                            }
-                        }
-                    }
-                }
-                Err(AllocError::Busy) => return SharedFaultResult::Busy,
-                Err(AllocError::Exhausted) => {
+        // If the PDE already holds a 4 KiB page table (e.g., partial 4 KiB
+        // residency before THP was enabled), skip 2 MiB allocation and go
+        // straight to the 4 KiB demand-fault path below.
+        if !pde_has_pt {
+            // Acquire deferred cgroup PT charge BEFORE allocating huge/table frames
+            // so contended cgroup locks retry cleanly and INVARIANT I' always holds.
+            let maybe_charge = match FaultMemoryCharge::try_new_soft_deferred(proc.cgroup_id) {
+                Ok(c) => Some(c),
+                Err(FaultChargeError::Contended) => return SharedFaultResult::Busy,
+                Err(_) => {
                     if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
                         return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
                     }
-                    // THP gracefully falls back to 4 KiB allocation below.
+                    None
                 }
-                Err(_) => {
-                    return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+            };
+            if let Some(mut charge) = maybe_charge {
+                // Claim a deferred rollback slot BEFORE checking out a 2 MiB frame so
+                // any rollback under `#PF` (`IF=0`) completes in O(1) without ever
+                // spinning on `POOL_2M`.
+                let Some(rollback_slot) = DeferredHugeSlotGuard::try_reserve() else {
+                    return SharedFaultResult::Busy;
+                };
+                let alloc_huge = if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
+                    mm::hugetlb::try_alloc_2m_hugepage_nonblocking()
+                } else {
+                    mm::buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking()
+                };
+                match alloc_huge {
+                    Ok(huge_frame) => {
+                        if entry.is_unfaulted() {
+                            if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {
+                                slot.clear_unfaulted();
+                            }
+                        }
+                        let mut table_pool: [Option<PhysFrame<Size4KiB>>; 2] = [None; 2];
+                        for slot in table_pool.iter_mut() {
+                            if let Ok(frame) = try_alloc_zeroed_order0_nonblocking() {
+                                *slot = Some(frame);
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut used_tables: [Option<PhysFrame<Size4KiB>>; 2] = [None; 2];
+                        let mapped =
+                            try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+                                match manager.map_user_huge_2m_no_flush(
+                                    VirtAddr::new(va_2m as u64),
+                                    huge_frame,
+                                    flags,
+                                    &mut table_pool,
+                                    &mut used_tables,
+                                ) {
+                                    Ok((pml4_mod, used_count)) => (Ok(used_count), pml4_mod),
+                                    Err(err) => (Err(err), false),
+                                }
+                            });
+                        for slot in table_pool.iter_mut() {
+                            if let Some(unused) = slot.take() {
+                                return_unused_zeroed_4k_in_pf(unused);
+                            }
+                        }
+                        match mapped {
+                            Some(Ok(used_count)) => {
+                                drop(rollback_slot);
+                                mm_state.lazy_anon_resident_bytes = mm_state
+                                    .lazy_anon_resident_bytes
+                                    .saturating_add(mm::HUGE_PAGE_2M_SIZE as u64);
+                                let pt_bytes =
+                                    (used_count as u64).saturating_mul(SHARED_FAULT_PAGE_SIZE);
+                                if pt_bytes > 0 && charge.try_add_soft(pt_bytes).is_ok() {
+                                    let committed = charge.charged_bytes();
+                                    let used3 = [used_tables[0], used_tables[1], None];
+                                    mm_state.record_shared_fault_pt_charge(&used3, committed);
+                                    charge.commit();
+                                }
+                                return SharedFaultResult::Handled;
+                            }
+                            None => {
+                                rollback_slot.rollback_span(huge_frame);
+                                return SharedFaultResult::Busy;
+                            }
+                            Some(Err(MapError::PageAlreadyMapped)) => {
+                                rollback_slot.rollback_span(huge_frame);
+                                // Either a sibling already populated this 2 MiB span or
+                                // a 4 KiB PT already exists in this PDE; verify leaf
+                                // permissions and otherwise fall through to the 4 KiB path.
+                                let existing = try_with_current_manager_opt_sync(
+                                    VirtAddr::new(0),
+                                    |manager| (manager.inspect_user_leaf(virt), false),
+                                );
+                                if let Some(Some(leaf)) = existing {
+                                    let leaf_flags = match leaf {
+                                        mm::page_table::UserLeafEntry::Leaf4K { flags, .. }
+                                        | mm::page_table::UserLeafEntry::Huge2M { flags, .. } => {
+                                            flags
+                                        }
+                                    };
+                                    let write_ok =
+                                        !is_write || leaf_flags.contains(PageTableFlags::WRITABLE);
+                                    let exec_ok = !is_exec
+                                        || !leaf_flags.contains(PageTableFlags::NO_EXECUTE);
+                                    if write_ok && exec_ok {
+                                        mm::tlb_shootdown::flush_page_local(virt);
+                                        return SharedFaultResult::Handled;
+                                    }
+                                    return SharedFaultResult::NotShared;
+                                }
+                            }
+                            Some(Err(_)) => {
+                                rollback_slot.rollback_span(huge_frame);
+                                if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
+                                    return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
+                                }
+                            }
+                        }
+                    }
+                    Err(AllocError::Busy) => return SharedFaultResult::Busy,
+                    Err(AllocError::Exhausted) => {
+                        if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
+                            return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
+                        }
+                        // Honor `defrag` mode: mark `khugepaged` wake pending when
+                        // background collapse is requested, then fall back to 4 KiB.
+                        if mm::thp::thp_defrag_mode().should_wake_background_on_fault(
+                            huge_policy == crate::process::HUGE_POLICY_THP,
+                        ) {
+                            crate::khugepaged::mark_khugepaged_wake_pending();
+                        }
+                    }
+                    Err(_) => {
+                        return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
+                    }
                 }
             }
         }

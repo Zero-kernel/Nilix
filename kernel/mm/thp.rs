@@ -104,6 +104,28 @@ impl ThpDefragMode {
             _ => None,
         }
     }
+
+    /// Whether `khugepaged` should attempt bounded reclaim + retry when a 2 MiB
+    /// allocation fails while collapsing a span (`is_madvise_vma` = `MADV_HUGEPAGE`).
+    #[inline]
+    pub const fn should_reclaim_on_collapse(self, is_madvise_vma: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::DeferMadvise | Self::Madvise => is_madvise_vma,
+            Self::Defer | Self::Never => false,
+        }
+    }
+
+    /// Whether a demand-fault 2 MiB THP allocation failure should request an
+    /// asynchronous background `khugepaged` pass (`is_madvise_vma` = `MADV_HUGEPAGE`).
+    #[inline]
+    pub const fn should_wake_background_on_fault(self, is_madvise_vma: bool) -> bool {
+        match self {
+            Self::Always | Self::Defer | Self::DeferMadvise => true,
+            Self::Madvise => is_madvise_vma,
+            Self::Never => false,
+        }
+    }
 }
 
 /// Snapshot of THP and `khugepaged` runtime counters.
@@ -325,6 +347,15 @@ mod tests {
             Some(ThpDefragMode::DeferMadvise)
         );
         assert_eq!(ThpDefragMode::parse_sysfs("bad"), None);
+        assert!(ThpDefragMode::Always.should_reclaim_on_collapse(false));
+        assert!(!ThpDefragMode::Defer.should_reclaim_on_collapse(true));
+        assert!(ThpDefragMode::Defer.should_wake_background_on_fault(false));
+        assert!(!ThpDefragMode::DeferMadvise.should_reclaim_on_collapse(false));
+        assert!(ThpDefragMode::DeferMadvise.should_reclaim_on_collapse(true));
+        assert!(ThpDefragMode::DeferMadvise.should_wake_background_on_fault(false));
+        assert!(!ThpDefragMode::Madvise.should_wake_background_on_fault(false));
+        assert!(ThpDefragMode::Madvise.should_wake_background_on_fault(true));
+        assert!(!ThpDefragMode::Never.should_wake_background_on_fault(true));
 
         assert!(set_khugepaged_scan_sleep_ms(MAX_SLEEP_MS + 1).is_err());
         assert!(set_khugepaged_alloc_sleep_ms(MAX_SLEEP_MS + 1).is_err());

@@ -37,7 +37,7 @@ use mm::thp::{
     begin_thp_collapse_wp, end_thp_collapse_wp, khugepaged_alloc_sleep_ms,
     khugepaged_pages_to_scan, khugepaged_scan_sleep_ms, record_khugepaged_alloc_failed,
     record_khugepaged_collapsed, record_khugepaged_full_scan, record_khugepaged_scan_run,
-    thp_enabled_mode, ThpEnabledMode,
+    thp_defrag_mode, thp_enabled_mode, ThpEnabledMode,
 };
 use mm::{HUGE_PAGE_2M_PAGES, HUGE_PAGE_2M_SIZE};
 
@@ -253,20 +253,13 @@ fn rollback_collapse_wp_512(
         let user_root_phys = proc.user_memory_space as u64;
         let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
         let mm_guard = proc.mm.lock();
-        let vma_writable = mm_guard
-            .mmap_regions
-            .range(..=va_2m)
-            .next_back()
-            .is_some_and(|(&base, &entry)| {
-                va_2m.saturating_add(HUGE_PAGE_2M_SIZE) <= base.saturating_add(entry.len())
-                    && entry.prot_write()
-            });
         let cow_bit = crate::fork::cow_flag();
         let updated_any = unsafe {
             with_user_root_manager_sync(orig_root_phys, user_root_phys, |mgr| -> (bool, bool) {
                 let mut any = false;
                 for (i, &exp_p) in expected_phys.iter().enumerate() {
-                    let virt = VirtAddr::new((va_2m + i * 4096) as u64);
+                    let page_va = va_2m + i * 4096;
+                    let virt = VirtAddr::new(page_va as u64);
                     let page = Page::<Size4KiB>::containing_address(virt);
                     let Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) =
                         mgr.inspect_user_leaf(virt)
@@ -278,9 +271,19 @@ fn rollback_collapse_wp_512(
                     {
                         continue;
                     }
+                    // Look up the surviving VMA per page so a concurrent
+                    // partial `mprotect` split cannot strip WRITABLE from
+                    // unaffected pages in writable neighbor VMAs.
+                    let page_vma_writable = mm_guard
+                        .mmap_regions
+                        .range(..=page_va)
+                        .next_back()
+                        .is_some_and(|(&base, &entry)| {
+                            page_va < base.saturating_add(entry.len()) && entry.prot_write()
+                        });
                     let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
                     if was_writable
-                        && vma_writable
+                        && page_vma_writable
                         && !restored.contains(cow_bit)
                         && !restored.contains(mm::page_table::PTE_UFFD_WP)
                     {
@@ -355,7 +358,7 @@ pub fn collapse_huge_2m_page(
     let virt_2m = VirtAddr::new(va_2m as u64);
 
     // Step 0: Fast read-only eligibility pre-check BEFORE allocating a 2 MiB frame.
-    let precheck_mm: Option<Arc<OwnerCpuMutex<MmState>>> = {
+    let precheck_mm: Option<(Arc<OwnerCpuMutex<MmState>>, bool)> = {
         let proc = process.lock();
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
             || proc.memory_space == 0
@@ -394,14 +397,15 @@ pub fn collapse_huge_2m_page(
             })
         }
         .unwrap_or(false);
+        let is_madvise_vma = mm_guard.huge_policy_for_2m_span(va_2m) == HUGE_POLICY_THP;
         drop(mm_guard);
         if eligible {
-            Some(mm_arc)
+            Some((mm_arc, is_madvise_vma))
         } else {
             None
         }
     };
-    let Some(precheck_mm) = precheck_mm else {
+    let Some((precheck_mm, is_madvise_vma)) = precheck_mm else {
         return CollapseOutcome::NotEligible;
     };
     if mm_has_clear_child_tid_on_range(&precheck_mm, va_2m, end_2m) {
@@ -409,11 +413,24 @@ pub fn collapse_huge_2m_page(
     }
 
     // Allocate the 2 MiB destination frame as 512 order-0 pages OUTSIDE ALL LOCKS.
+    // Honor `/sys/kernel/mm/transparent_hugepage/defrag` on allocation failure.
     let huge_frame = match mm::buddy_allocator::alloc_2m_huge_frame_as_order0() {
         Ok(frame) => frame,
         Err(_) => {
-            record_khugepaged_alloc_failed();
-            return CollapseOutcome::AllocFailed;
+            if thp_defrag_mode().should_reclaim_on_collapse(is_madvise_vma) {
+                crate::kswapd::wakeup_kswapd();
+                let _ = mm::reclaim::direct_reclaim(HUGE_PAGE_2M_PAGES);
+                match mm::buddy_allocator::alloc_2m_huge_frame_as_order0() {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        record_khugepaged_alloc_failed();
+                        return CollapseOutcome::AllocFailed;
+                    }
+                }
+            } else {
+                record_khugepaged_alloc_failed();
+                return CollapseOutcome::AllocFailed;
+            }
         }
     };
     struct HugeFrameRollbackGuard {
@@ -1199,6 +1216,14 @@ pub fn init_khugepaged() -> Result<ProcessId, KthreadError> {
     let pid = handle.pid();
     *slot = Some(handle);
     Ok(pid)
+}
+
+/// Lock-free hint used from `#PF` (`IF=0`) when a demand THP 2 MiB allocation
+/// falls back to 4 KiB under a `defrag` mode that delegates assembly to
+/// `khugepaged`.
+#[inline]
+pub fn mark_khugepaged_wake_pending() {
+    KHUGEPAGED_WAKE_PENDING.store(true, Ordering::Release);
 }
 
 /// Wake `khugepaged` asynchronously (e.g. after `madvise(MADV_HUGEPAGE)` or a
