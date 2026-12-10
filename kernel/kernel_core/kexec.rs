@@ -139,11 +139,33 @@ pub struct MachineKexecHooks {
 
 static NORMAL_LOADED: AtomicBool = AtomicBool::new(false);
 static CRASH_LOADED: AtomicBool = AtomicBool::new(false);
+static NORMAL_EXEC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static NORMAL_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CRASH_GENERATION: AtomicU64 = AtomicU64::new(0);
 static NORMAL_IMAGE: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
 static CRASH_IMAGE: Mutex<Option<StagedKexecImage>> = Mutex::new(None);
 static MACHINE_KEXEC_HOOKS: Mutex<Option<MachineKexecHooks>> = Mutex::new(None);
+
+/// Single-coordinator RAII guard for normal `LINUX_REBOOT_CMD_KEXEC` execution.
+/// Prevents two CPUs from simultaneously taking replaced `NORMAL_IMAGE` slots
+/// and sending permanent stop IPIs to each other; releases automatically on any
+/// recoverable preparation error.
+struct NormalExecGuard;
+
+impl NormalExecGuard {
+    fn try_acquire() -> Result<Self, SyscallError> {
+        NORMAL_EXEC_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| SyscallError::EBUSY)
+    }
+}
+
+impl Drop for NormalExecGuard {
+    fn drop(&mut self) {
+        NORMAL_EXEC_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 /// Register architecture `machine_kexec` trampoline hooks during kernel init.
 pub fn register_machine_kexec_hooks(hooks: MachineKexecHooks) {
@@ -300,12 +322,17 @@ pub fn install_image(image: StagedKexecImage) {
 /// Validate and install a kexec image for syscall paths (`kexec_load` /
 /// `kexec_file_load`).
 ///
-/// For crashkernel images (`image.on_crash == true`), eagerly prepares the
-/// physical relocation plan at load time on bare-metal x86-64 so `crash_kexec()`
-/// in the panic path executes with zero allocator calls.
+/// Rejects unsupported `KEXEC_PRESERVE_CONTEXT` loads explicitly with
+/// `EOPNOTSUPP` (since `machine_kexec` performs a one-way handoff). For
+/// crashkernel images (`image.on_crash == true`), eagerly prepares the physical
+/// relocation plan at load time on bare-metal x86-64 so `crash_kexec()` in the
+/// panic path executes with zero allocator calls.
 pub fn install_image_checked(image: StagedKexecImage) -> Result<(), SyscallError> {
+    if image.preserve_context {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    validate_image_for_execution(&image)?;
     if image.on_crash {
-        validate_image_for_execution(&image)?;
         #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
         {
             machine::install_crash_image_with_plan(image)?;
@@ -541,6 +568,7 @@ pub fn validate_image_for_execution(
         .try_reserve_exact(image.segments.len())
         .map_err(|_| SyscallError::ENOMEM)?;
     let mut total_memsz: usize = 0;
+    let mut entry_in_staged_payload = false;
 
     for (i, seg) in image.segments.iter().enumerate() {
         if (seg.mem & 0xfff) != 0 || (seg.memsz & 0xfff) != 0 || seg.memsz == 0 {
@@ -567,7 +595,19 @@ pub fn validate_image_for_execution(
         if total_memsz > KEXEC_MAX_MEMSZ_BYTES {
             return Err(SyscallError::ENOMEM);
         }
+        if let Some(payload_end) = start.checked_add(seg.data.len() as u64) {
+            if entry_u64 >= start && entry_u64 < payload_end {
+                entry_in_staged_payload = true;
+            }
+        }
         ranges.push((start, end));
+    }
+
+    // Require `entry` to fall inside staged payload bytes of a destination
+    // segment so the trampoline never jumps to arbitrary/uninitialized RAM and
+    // the preparation allocator can never reuse the entry page for control data.
+    if !entry_in_staged_payload {
+        return Err(SyscallError::EINVAL);
     }
 
     Ok(ranges)
@@ -1198,6 +1238,14 @@ mod machine {
         on_crash: bool,
         pre_handoff: Option<fn()>,
     ) -> Result<(), SyscallError> {
+        // Ensure normal kexec has at most one active coordinator so two CPUs
+        // cannot simultaneously prepare replaced images and stop each other.
+        let _normal_guard = if !on_crash {
+            Some(NormalExecGuard::try_acquire()?)
+        } else {
+            None
+        };
+
         let hooks = MACHINE_KEXEC_HOOKS.lock().ok_or(SyscallError::ENOSYS)?;
 
         let (image, taken_gen) = if on_crash {
@@ -1341,6 +1389,11 @@ pub fn machine_kexec_with_pre_handoff(
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     {
+        let _normal_guard = if !on_crash {
+            Some(NormalExecGuard::try_acquire()?)
+        } else {
+            None
+        };
         let guard = if on_crash {
             CRASH_IMAGE.lock()
         } else {
@@ -1492,6 +1545,7 @@ mod tests {
 
     #[test]
     fn kexec_overlap_detection_and_execution_validation() {
+        let _serial = KEXEC_TEST_LOCK.lock();
         let dests = [(0x10_0000u64, 0x10_3000u64), (0x20_0000u64, 0x20_1000u64)];
         assert!(!frame_overlaps_destinations(0x0f_f000, &dests));
         assert!(frame_overlaps_destinations(0x10_0000, &dests));
@@ -1522,12 +1576,50 @@ mod tests {
         // Zero entry must be rejected.
         let zero_entry = StagedKexecImage {
             entry: 0,
-            ..high_entry
+            ..high_entry.clone()
         };
         assert_eq!(
             validate_image_for_execution(&zero_entry),
             Err(SyscallError::EINVAL)
         );
+
+        // Entry outside every staged segment or inside BSS-only tail rejected.
+        let outside_entry = StagedKexecImage {
+            entry: 0x30_0000,
+            ..high_entry.clone()
+        };
+        assert_eq!(
+            validate_image_for_execution(&outside_entry),
+            Err(SyscallError::EINVAL)
+        );
+        let bss_tail_entry = StagedKexecImage {
+            entry: 0x10_0100, // data.len() is 64 (0x40), so 0x10_0100 is in BSS tail
+            ..high_entry.clone()
+        };
+        assert_eq!(
+            validate_image_for_execution(&bss_tail_entry),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Unsupported KEXEC_PRESERVE_CONTEXT rejected with EOPNOTSUPP.
+        let preserve_ctx = StagedKexecImage {
+            entry: 0x10_0000,
+            preserve_context: true,
+            ..high_entry
+        };
+        assert_eq!(
+            install_image_checked(preserve_ctx),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+
+        // Single-coordinator NormalExecGuard rejects concurrent normal kexec.
+        let guard1 = NormalExecGuard::try_acquire().unwrap();
+        assert!(matches!(
+            NormalExecGuard::try_acquire(),
+            Err(SyscallError::EBUSY)
+        ));
+        drop(guard1);
+        assert!(NormalExecGuard::try_acquire().is_ok());
     }
 
     #[test]

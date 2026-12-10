@@ -254,9 +254,104 @@ fn stop_other_cpus_and_wait() -> Result<(), ()> {
     Err(())
 }
 
-/// Stop peer CPUs with explicit halt acknowledgement, disarm local timers and
-/// interrupt controllers, switch to the kexec identity PML4, and jump to the
-/// relocation trampoline on the control page.
+/// Read a 32-bit PCI Configuration Space Mechanism #1 register (`0xCF8`/`0xCFC`).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+unsafe fn pci_cfg_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    let addr: u32 = 0x8000_0000
+        | ((bus as u32) << 16)
+        | (((dev as u32) & 0x1f) << 11)
+        | (((func as u32) & 0x07) << 8)
+        | ((offset as u32) & 0xfc);
+    let val: u32;
+    core::arch::asm!(
+        "out dx, eax",
+        in("dx") 0x0cf8u16,
+        in("eax") addr,
+        options(nomem, nostack, preserves_flags)
+    );
+    core::arch::asm!(
+        "in eax, dx",
+        in("dx") 0x0cfcu16,
+        out("eax") val,
+        options(nomem, nostack, preserves_flags)
+    );
+    val
+}
+
+/// Write a 32-bit PCI Configuration Space Mechanism #1 register (`0xCF8`/`0xCFC`).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+unsafe fn pci_cfg_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    let addr: u32 = 0x8000_0000
+        | ((bus as u32) << 16)
+        | (((dev as u32) & 0x1f) << 11)
+        | (((func as u32) & 0x07) << 8)
+        | ((offset as u32) & 0xfc);
+    core::arch::asm!(
+        "out dx, eax",
+        in("dx") 0x0cf8u16,
+        in("eax") addr,
+        options(nomem, nostack, preserves_flags)
+    );
+    core::arch::asm!(
+        "out dx, eax",
+        in("dx") 0x0cfcu16,
+        in("eax") val,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+/// Clear `PCI_COMMAND_BUS_MASTER` (bit 2) and fence with a config read-back on
+/// every present non-host-bridge PCI function so no active DMA engine (e.g.
+/// e1000 RX rings, virtio/NVMe queues) can write into physical RAM while the
+/// relocation trampoline overwrites memory.
+///
+/// Called with interrupts disabled and all peer CPUs already halted so no
+/// driver or peer CPU can concurrently touch `0xCF8`/`0xCFC` or re-enable DMA.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+unsafe fn quiesce_pci_bus_masters() {
+    const PCI_COMMAND_BUS_MASTER: u32 = 1 << 2;
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            let id0 = pci_cfg_read32(bus, dev, 0, 0x00);
+            if (id0 & 0xffff) == 0xffff {
+                continue;
+            }
+            let hdr0 = pci_cfg_read32(bus, dev, 0, 0x0c);
+            let max_func = if ((hdr0 >> 16) & 0x80) != 0 { 8 } else { 1 };
+            for func in 0..max_func {
+                if func != 0 {
+                    let id = pci_cfg_read32(bus, dev, func, 0x00);
+                    if (id & 0xffff) == 0xffff {
+                        continue;
+                    }
+                }
+                let class_reg = pci_cfg_read32(bus, dev, func, 0x08);
+                let base_class = (class_reg >> 24) & 0xff;
+                let sub_class = (class_reg >> 16) & 0xff;
+                // Leave Host Bridges (06:00) untouched so CPU-to-PCI config
+                // space remains accessible while quiescing all DMA endpoints.
+                if base_class == 0x06 && sub_class == 0x00 {
+                    continue;
+                }
+                let cmd_status = pci_cfg_read32(bus, dev, func, 0x04);
+                if (cmd_status & PCI_COMMAND_BUS_MASTER) != 0 {
+                    // Preserve low 16-bit Command without Bus Master; write 0
+                    // to high 16-bit Status (RW1C) so status bits stay intact.
+                    let new_cmd = (cmd_status & 0xffff) & !PCI_COMMAND_BUS_MASTER;
+                    pci_cfg_write32(bus, dev, func, 0x04, new_cmd);
+                    // Read-back fence guarantees the device sees Bus Master=0.
+                    let _ = pci_cfg_read32(bus, dev, func, 0x04);
+                }
+            }
+        }
+    }
+}
+
+/// Stop peer CPUs with explicit halt acknowledgement, quiesce PCI DMA bus
+/// masters, disarm local timers and interrupt controllers, switch to the kexec
+/// identity PML4, and jump to the relocation trampoline on the control page.
 ///
 /// Sending permanent Panic/NMI stops (after `pre_handoff` VFS shutdown) is a
 /// point of no return: on timeout during normal kexec, this function fail-stops
@@ -299,7 +394,11 @@ pub unsafe fn execute_machine_kexec(
             }
         }
 
-        // 4. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
+        // 4. Quiesce all PCI DMA bus-mastering endpoints so active RX/TX rings
+        //    (e.g. e1000, virtio, NVMe) cannot corrupt RAM during relocation.
+        quiesce_pci_bus_masters();
+
+        // 5. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
         if crate::apic::lapic_initialized() {
             crate::apic::stop_lapic_timer();
         }
@@ -311,7 +410,7 @@ pub unsafe fn execute_machine_kexec(
             options(nomem, nostack, preserves_flags)
         );
 
-        // 5. Invoke the transition stub (mapped in both the active kernel CR3
+        // 6. Invoke the transition stub (mapped in both the active kernel CR3
         //    and `pml4_phys`) to switch CR3 and jump to `control_page_phys`.
         let switch_fn: extern "C" fn(u64, u64, u64, u64, u64) -> ! =
             core::mem::transmute(&raw const kexec_switch_and_jump);
