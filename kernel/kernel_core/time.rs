@@ -647,7 +647,8 @@ pub fn on_timer_tick_delta(delta: u64) {
     // All TCP timer work (retransmit, FIN, keepalive, SYN sweep, cleanup) is
     // deferred to process context via drain_deferred_tcp_timers() which is called
     // from reschedule_if_needed() at every syscall return.
-    if run_rto || run_tw || had_deferred {
+    let fq_due = net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= monotonic_ns());
+    if run_rto || run_tw || had_deferred || fq_due {
         // Store timestamp and TW flag before setting the DEFERRED flag (Release)
         // so drain_deferred_tcp_timers() sees consistent values when it loads
         // DEFERRED with Acquire.
@@ -752,11 +753,12 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
         }
     }
 
-    // Check global POSIX / `ITIMER_REAL` and `timerfd` deadlines (serviced on BSP).
+    // Check global POSIX / `ITIMER_REAL`, `timerfd`, and `sch_fq` paced TX deadlines (serviced on BSP).
     if cpu == 0 {
         let next_proc = NEXT_TIMER_EXPIRY_NS.load(Ordering::Acquire);
         let next_tfd = crate::event_fd::next_timerfd_expiry_ns();
-        let earliest_ns = next_proc.min(next_tfd);
+        let next_fq = net::fq_tx_next_wakeup_ns().unwrap_or(u64::MAX);
+        let earliest_ns = next_proc.min(next_tfd).min(next_fq);
         if earliest_ns != u64::MAX {
             if earliest_ns <= now_ns {
                 return MIN_IDLE_NS;
@@ -844,6 +846,9 @@ pub fn tsc_since_boot() -> u64 {
 /// This provides a safety net: even if IRQ-time timer processing is repeatedly
 /// blocked, the work will eventually complete when a process makes a syscall.
 pub fn drain_deferred_tcp_timers() {
+    if net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= monotonic_ns()) {
+        let _ = net::drain_paced_tx_queue(monotonic_ns(), 32);
+    }
     // Fast path: nothing deferred
     if !TCP_TIMER_DEFERRED.load(Ordering::Acquire) {
         return;

@@ -439,6 +439,11 @@ pub fn fq_flow_hash_v4(
     h
 }
 
+/// Lock-free mirror of the earliest pending EDT timestamp in `FQ_TX_QDISC`
+/// (`u64::MAX` when empty), safe to inspect from IRQ context and `NO_HZ_IDLE`.
+static FQ_TX_NEXT_WAKEUP_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Enqueue a TCPv4 segment into the global FQ pacing qdisc using `pacing_rate_bps`
 /// computed from BBR or CUBIC.
 pub fn fq_enqueue_tcp_v4(
@@ -448,9 +453,13 @@ pub fn fq_enqueue_tcp_v4(
     now_ns: u64,
 ) -> Result<u64, (FqEnqueueError, FqTxTcpSegment)> {
     let wire_len = item.segment.len().saturating_add(54);
-    FQ_TX_QDISC
-        .lock()
-        .enqueue(flow_hash, item, wire_len, pacing_rate_bps, now_ns)
+    let mut qdisc = FQ_TX_QDISC.lock();
+    let res = qdisc.enqueue(flow_hash, item, wire_len, pacing_rate_bps, now_ns);
+    FQ_TX_NEXT_WAKEUP_NS.store(
+        qdisc.next_wakeup_ns().unwrap_or(u64::MAX),
+        core::sync::atomic::Ordering::Release,
+    );
+    res
 }
 
 /// Serializes concurrent `fq_drain_ready_tcp_v4` callers across dequeue and TX
@@ -487,7 +496,15 @@ where
     let _guard = FqDrainGuard;
     let mut sent = 0usize;
     while sent < budget {
-        let next = FQ_TX_QDISC.lock().dequeue(now_ns);
+        let next = {
+            let mut qdisc = FQ_TX_QDISC.lock();
+            let item = qdisc.dequeue(now_ns);
+            FQ_TX_NEXT_WAKEUP_NS.store(
+                qdisc.next_wakeup_ns().unwrap_or(u64::MAX),
+                core::sync::atomic::Ordering::Release,
+            );
+            item
+        };
         let Some(item) = next else {
             break;
         };
@@ -511,9 +528,12 @@ where
     })
 }
 
-/// Earliest pending EDT wakeup timestamp across the global FQ TX qdisc.
+/// Earliest pending EDT wakeup timestamp across the global FQ TX qdisc (lock-free,
+/// safe to call from IRQ context and `NO_HZ_IDLE`).
+#[inline]
 pub fn fq_tx_next_wakeup_ns() -> Option<u64> {
-    FQ_TX_QDISC.lock().next_wakeup_ns()
+    let wake = FQ_TX_NEXT_WAKEUP_NS.load(core::sync::atomic::Ordering::Acquire);
+    (wake != u64::MAX).then_some(wake)
 }
 
 /// Snapshot global FQ TX qdisc counters.

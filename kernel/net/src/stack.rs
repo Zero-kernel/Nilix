@@ -9654,7 +9654,8 @@ fn segment_and_transmit_udp_v4_datagrams(
         buf[6] = 0;
         buf[7] = 0;
         buf[crate::udp::UDP_HEADER_LEN..].copy_from_slice(&payload[offset..offset + chunk_len]);
-        let csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
+        let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
+        let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
         buf[6..8].copy_from_slice(&csum.to_be_bytes());
         transmit_udp_datagram_opts(src_ip, dst_ip, buf, net_ns_id, ttl)?;
         offset += chunk_len;
@@ -12542,14 +12543,16 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                 };
                 dev_done += 1;
-                // Only coalesce local unicast TCP frames when XDP, AF_PACKET capture,
-                // and netfilter hooks are inactive (preserving exact wire frames for
-                // taps and PRE_ROUTING/NFT_META_LEN rules), and bypass IPv4 GRO while
-                // NAT/forwarding is enabled so DNAT-forwarded TCP segments never exceed
-                // egress `DEFAULT_MTU`.
+                // Only coalesce local unicast TCP frames when XDP, AF_PACKET /
+                // AF_INET SOCK_RAW capture, netfilter hooks, cgroup-inet ingress
+                // BPF hooks, and per-socket BPF filters are all inactive (preserving
+                // exact per-wire-segment delivery and policy evaluation), and bypass
+                // IPv4 GRO while NAT/forwarding is enabled so DNAT-forwarded TCP
+                // segments never exceed egress `DEFAULT_MTU`.
                 let gro_allowed = !xdp_active
-                    && !crate::packet_sock::has_active_packet_sockets()
-                    && !nft_has_active_hooks();
+                    && !crate::packet_sock::has_active_capture_sockets()
+                    && !nft_has_active_hooks()
+                    && !crate::socket::has_active_socket_bpf_or_cgroup_hooks();
                 let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(0);
                 let data = buf.data();
                 let gro_eligible = gro_allowed

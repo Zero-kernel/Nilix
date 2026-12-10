@@ -412,6 +412,19 @@ pub fn socket_wait_hooks_get_ticks() -> Option<u64> {
     socket_wait_hooks().map(|h| h.get_ticks())
 }
 
+/// Count of sockets currently carrying a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER`
+/// filter so ingress GRO can bypass coalescing and preserve per-segment filter
+/// evaluation.
+static ACTIVE_SOCKET_BPF_FILTERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` if any cgroup-inet ingress BPF hook or per-socket BPF filter
+/// is currently active.
+#[inline]
+pub fn has_active_socket_bpf_or_cgroup_hooks() -> bool {
+    ACTIVE_SOCKET_BPF_FILTERS.load(Ordering::Acquire) != 0
+        || bpf_net_hooks().is_some_and(|h| h.has_active_cgroup_inet())
+}
+
 /// Public helper for stack.rs to get monotonic nanoseconds via hooks.
 pub fn socket_wait_hooks_monotonic_ns() -> Option<u64> {
     socket_wait_hooks().map(|h| h.monotonic_ns())
@@ -2322,6 +2335,9 @@ impl SocketState {
         let old = {
             let mut guard = self.bpf_filter.lock();
             let prev = guard.replace(filter);
+            if prev.is_none() {
+                ACTIVE_SOCKET_BPF_FILTERS.fetch_add(1, Ordering::Release);
+            }
             self.has_bpf_filter.store(true, Ordering::Release);
             prev
         };
@@ -2333,6 +2349,13 @@ impl SocketState {
         let old = {
             let mut guard = self.bpf_filter.lock();
             let prev = guard.take();
+            if prev.is_some() {
+                let _ = ACTIVE_SOCKET_BPF_FILTERS.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
             self.has_bpf_filter.store(false, Ordering::Release);
             prev
         };
@@ -3794,6 +3817,13 @@ impl SocketState {
 /// dropped with unread datagrams still in its rx_queue.
 impl Drop for SocketState {
     fn drop(&mut self) {
+        if self.bpf_filter.get_mut().take().is_some() {
+            let _ = ACTIVE_SOCKET_BPF_FILTERS.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+        }
         self.leave_all_multicast_groups();
         self.leave_all_ipv6_multicast_groups();
         let queued_bytes: usize = self
@@ -11185,11 +11215,13 @@ impl SocketTable {
         dst_port: u16,
         payload: &[u8],
     ) -> Result<Option<usize>, LoopbackUdpFastError> {
+        let gso_size = sock.udp_gso_size();
         if sock.domain != SocketDomain::Inet4
             || sock.ty != SocketType::Dgram
             || sock.proto != SocketProtocol::Udp
             || !dst_ip.is_loopback()
             || payload.len() > crate::udp::UDP_MAX_PAYLOAD
+            || (gso_size > 0 && payload.len() > usize::from(gso_size))
         {
             return Ok(None);
         }
