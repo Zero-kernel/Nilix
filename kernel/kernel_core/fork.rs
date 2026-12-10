@@ -1443,6 +1443,7 @@ fn apply_child_set_tid_plan(
 struct PreparedForkState {
     shared_ranges: InlineSharedRanges,
     mmio_ranges: InlineSharedRanges,
+    file_ranges: InlineSharedRanges,
     skip_ranges: InlineSharedRanges,
     skip_lazy_ranges: InlineSharedRanges,
     child_fd_count: u64,
@@ -1475,6 +1476,7 @@ fn fork_prepare_child_state(
     // PT transaction and is dropped only after the child view is prepared.
     let mut shared_ranges = InlineSharedRanges::new();
     let mut mmio_ranges = InlineSharedRanges::new();
+    let mut file_ranges = InlineSharedRanges::new();
     let mut skip_ranges = InlineSharedRanges::new();
     let mut skip_lazy_ranges = InlineSharedRanges::new();
     // fork-DF diagnosis: coarse stage tags (debug builds only).
@@ -1927,16 +1929,21 @@ fn fork_prepare_child_state(
                 }
                 continue;
             }
+            let is_mmio = entry.is_file()
+                && parent_mm
+                    .file_regions
+                    .get(&base)
+                    .is_some_and(|fr| fr.backing.mmio_phys_range().is_some());
+            if entry.is_file() && !is_mmio {
+                file_ranges
+                    .try_push((base, end))
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            }
             if entry.is_shared() {
                 shared_ranges
                     .try_push((base, end))
                     .map_err(|_| ForkError::MemoryAllocationFailed)?;
-                if entry.is_file()
-                    && parent_mm
-                        .file_regions
-                        .get(&base)
-                        .is_some_and(|fr| fr.backing.mmio_phys_range().is_some())
-                {
+                if is_mmio {
                     mmio_ranges
                         .try_push((base, end))
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
@@ -2466,6 +2473,7 @@ fn fork_prepare_child_state(
         PreparedForkState {
             shared_ranges,
             mmio_ranges,
+            file_ranges,
             skip_ranges,
             skip_lazy_ranges,
             child_fd_count,
@@ -2504,6 +2512,7 @@ fn fork_inner(
         PreparedForkState {
             shared_ranges,
             mmio_ranges,
+            file_ranges,
             skip_ranges,
             skip_lazy_ranges,
             child_fd_count,
@@ -2546,6 +2555,7 @@ fn fork_inner(
             child_memory_space,
             shared_ranges.as_slice(),
             mmio_ranges.as_slice(),
+            file_ranges.as_slice(),
             skip_ranges.as_slice(),
             skip_lazy_ranges.as_slice(),
             &mut table_pool,
@@ -2818,16 +2828,19 @@ pub unsafe fn copy_page_table_cow_with_shared(
         &[],
         &[],
         &[],
+        &[],
         &mut table_pool,
     )
     .map(|(user_root, _)| user_root)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn copy_page_table_cow_with_shared_and_pool(
     parent_page_table: usize,
     child_page_table: usize,
     shared_ranges: &[(usize, usize)],
     mmio_ranges: &[(usize, usize)],
+    file_ranges: &[(usize, usize)],
     skip_ranges: &[(usize, usize)],
     skip_lazy_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
@@ -2995,6 +3008,21 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
                     .original_flags
                     .contains(PageTableFlags::USER_ACCESSIBLE)
             {
+                let in_file_vma = file_ranges
+                    .iter()
+                    .any(|&(s, e)| leaf.virt_addr >= s && leaf.virt_addr < e);
+                let fallback_backing = if in_file_vma {
+                    if leaf.shared {
+                        mm::rmap::RMAP_FLAG_FILE
+                    } else if mm::rmap::rmap_frame_has_anon_mapping(leaf.phys_addr.as_u64()) {
+                        // MAP_PRIVATE file VMA whose page was CoW-privatized to an anon frame.
+                        mm::rmap::RMAP_FLAG_ANON
+                    } else {
+                        mm::rmap::RMAP_FLAG_FILE
+                    }
+                } else {
+                    mm::rmap::RMAP_FLAG_ANON
+                };
                 let mut rflags = mm::rmap::rmap_lookup_flags(
                     leaf.phys_addr.as_u64(),
                     parent_page_table as u64,
@@ -3002,7 +3030,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
                 )
                 .map(|pf| pf & (mm::rmap::RMAP_FLAG_ANON | mm::rmap::RMAP_FLAG_FILE))
                 .filter(|&b| b != 0)
-                .unwrap_or(mm::rmap::RMAP_FLAG_ANON);
+                .unwrap_or(fallback_backing);
                 if leaf.shared {
                     rflags |= mm::rmap::RMAP_FLAG_SHARED;
                 }

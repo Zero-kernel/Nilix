@@ -1330,6 +1330,18 @@ pub fn rmap_lookup_flags(phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
     KERNEL_RMAP.lookup_flags(phys_addr, as_id, va)
 }
 
+/// Return `true` if per-frame anonymous mapcount metadata records at least one
+/// live anonymous mapping (4 KiB or 2 MiB) for `phys_addr`, even when the
+/// bounded rmap table has overflowed.
+#[inline]
+pub fn rmap_frame_has_anon_mapping(phys_addr: u64) -> bool {
+    let phys_aligned = phys_addr & !0xfff;
+    if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys_aligned) {
+        return meta_has_anon_4k(slot) || meta_has_anon_2m(slot);
+    }
+    false
+}
+
 #[inline]
 pub fn rmap_collect_for_frame(phys_addr: u64, out: &mut [RmapEntry]) -> usize {
     KERNEL_RMAP.collect_for_frame(phys_addr, out)

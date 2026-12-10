@@ -251,38 +251,51 @@ fn kswapd_wait_timeout_ns(reclaim_active: bool, backoff_required: bool) -> Optio
     }
 }
 
+/// Per-round outcome from one bounded `kswapd` reclaim batch.
+#[derive(Clone, Copy, Default)]
+struct KswapdBatchOutcome {
+    /// Combined anonymous + file LRU entries examined (fed into `pgscan_kswapd`).
+    total_scanned: usize,
+    /// File-cache LRU entries examined (used to debit `remaining_sweep_budget`
+    /// so anonymous aging never truncates a full file-cache sweep).
+    file_scanned: usize,
+    /// Page-cache LRU pages actually evicted (fed into `pgsteal_kswapd`).
+    lru_stolen: usize,
+    /// Total pages freed across LRU evictions + slab cache releases.
+    total_freed: usize,
+    /// `true` when more reclaimable/ageable file work remains in this wake.
+    more_work: bool,
+}
+
+/// Aggregated outcome of one multi-round `run_kswapd_reclaim_cycle`.
+#[derive(Clone, Copy, Default)]
+struct KswapdCycleOutcome {
+    total_scanned: u64,
+    file_scanned: u64,
+    lru_stolen: u64,
+    total_freed: u64,
+    sweep_exhausted: bool,
+}
+
 /// Pure bounded reclaim-cycle driver parameterized over memory-stat and reclaim
 /// hooks so host unit tests can exercise watermark balancing and exact scan
 /// accounting deterministically.
-///
-/// `reclaim_batch(target)` returns `(actual_scanned, lru_stolen, total_freed, more_work)`
-/// where `lru_stolen` counts only LRU page-cache evictions (fed into
-/// `pgsteal_kswapd` so slab releases never inflate `pgsteal_kswapd` above
-/// `pgscan_kswapd`), `total_freed` includes both LRU evictions and slab cache
-/// releases for watermark progress, and `more_work` is `true` when the bounded
-/// scan was contended, hit its per-round budget with remaining LRU entries
-/// unexamined, or demoted Active pages into Inactive.
-///
-/// Returns `(total_scanned, total_lru_stolen, total_freed, sweep_exhausted)`.
 fn run_kswapd_reclaim_cycle<FStats, FReclaim, FYield>(
     mut read_free_total: FStats,
     mut reclaim_batch: FReclaim,
     mut yield_between_rounds: FYield,
-) -> (u64, u64, u64, bool)
+) -> KswapdCycleOutcome
 where
     FStats: FnMut() -> (usize, usize),
-    FReclaim: FnMut(usize) -> (usize, usize, usize, bool),
+    FReclaim: FnMut(usize) -> KswapdBatchOutcome,
     FYield: FnMut(),
 {
-    let mut total_scanned = 0u64;
-    let mut total_lru_stolen = 0u64;
-    let mut total_freed = 0u64;
-    let mut sweep_exhausted = false;
+    let mut out = KswapdCycleOutcome::default();
 
     for round in 0..KSWAPD_MAX_ROUNDS_PER_WAKE {
         let (free_pages, total_pages) = read_free_total();
         if total_pages == 0 {
-            sweep_exhausted = true;
+            out.sweep_exhausted = true;
             break;
         }
         let wm = mm::reclaim::ZoneWatermarks::from_total_pages(total_pages);
@@ -293,13 +306,14 @@ where
             .kswapd_target(free_pages)
             .clamp(1, KSWAPD_MAX_SCAN_PER_ROUND);
 
-        let (scanned, lru_stolen, freed, more_work) = reclaim_batch(target);
-        total_scanned = total_scanned.saturating_add(scanned as u64);
-        total_lru_stolen = total_lru_stolen.saturating_add(lru_stolen as u64);
-        total_freed = total_freed.saturating_add(freed as u64);
+        let batch = reclaim_batch(target);
+        out.total_scanned = out.total_scanned.saturating_add(batch.total_scanned as u64);
+        out.file_scanned = out.file_scanned.saturating_add(batch.file_scanned as u64);
+        out.lru_stolen = out.lru_stolen.saturating_add(batch.lru_stolen as u64);
+        out.total_freed = out.total_freed.saturating_add(batch.total_freed as u64);
 
-        if freed == 0 && !more_work {
-            sweep_exhausted = true;
+        if batch.total_freed == 0 && !batch.more_work {
+            out.sweep_exhausted = true;
             break;
         }
         if round + 1 < KSWAPD_MAX_ROUNDS_PER_WAKE {
@@ -307,12 +321,7 @@ where
         }
     }
 
-    (
-        total_scanned,
-        total_lru_stolen,
-        total_freed,
-        sweep_exhausted,
-    )
+    out
 }
 
 fn kswapd_thread_fn(gen: usize) -> i32 {
@@ -384,7 +393,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
 
         // lint-fetch-add: allow
         KSWAPD_RECLAIM_RUNS.fetch_add(1, Ordering::Relaxed);
-        let (scanned, lru_stolen, freed_total, sweep_exhausted) = run_kswapd_reclaim_cycle(
+        let cycle = run_kswapd_reclaim_cycle(
             || {
                 let s = mm::FrameAllocator::new().stats();
                 (s.free_physical_pages, s.total_physical_pages)
@@ -415,14 +424,14 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     || aged_scanned > 0
                     || out.promoted > 0
                     || flushed > 0;
-                (
-                    anon_aged_scanned
-                        .saturating_add(aged_scanned)
-                        .saturating_add(out.scanned),
+                let file_scanned = aged_scanned.saturating_add(out.scanned);
+                KswapdBatchOutcome {
+                    total_scanned: anon_aged_scanned.saturating_add(file_scanned),
+                    file_scanned,
                     lru_stolen,
-                    freed,
+                    total_freed: freed,
                     more_work,
-                )
+                }
             },
             || {
                 if !kthread_should_stop() && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire) {
@@ -430,9 +439,9 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 }
             },
         );
-        mm::reclaim::record_kswapd_scan(scanned, lru_stolen);
-        if freed_total > 0 {
-            KSWAPD_PAGES_RECLAIMED.fetch_add(freed_total, Ordering::Relaxed);
+        mm::reclaim::record_kswapd_scan(cycle.total_scanned, cycle.lru_stolen);
+        if cycle.total_freed > 0 {
+            KSWAPD_PAGES_RECLAIMED.fetch_add(cycle.total_freed, Ordering::Relaxed);
             backoff_required = false;
             remaining_sweep_budget = 0;
             KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
@@ -449,10 +458,10 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // batches so other threads are never starved.
                 crate::force_reschedule();
             }
-        } else if !sweep_exhausted && scanned == 0 {
+        } else if !cycle.sweep_exhausted && cycle.file_scanned == 0 {
             // Sustained lock contention prevented the cycle from examining any
-            // LRU entries: preserve `remaining_sweep_budget` for actual scans
-            // and wait a bounded contention retry window instead of spinning.
+            // file LRU entries: preserve `remaining_sweep_budget` for actual
+            // file scans and wait a bounded contention retry window.
             const KSWAPD_CONTENTION_BACKOFF_MS: u64 = 10;
             let now_ms = crate::time::current_timestamp_ms();
             KSWAPD_BACKOFF_UNTIL_MS.store(
@@ -460,18 +469,20 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 Ordering::Release,
             );
             backoff_required = true;
-        } else if !sweep_exhausted {
-            // Bounded scan hit its per-round budget with unexamined LRU entries
-            // still ahead (e.g. a long pinned tail ahead of clean evictable pages).
-            // Carry a full-LRU sweep budget across cooperative yields and enter
-            // the 100 ms backoff only after an entire sweep yields zero reclaims.
+        } else if !cycle.sweep_exhausted {
+            // Bounded scan hit its per-round budget with unexamined file LRU
+            // entries still ahead (e.g. a long pinned tail ahead of clean
+            // evictable pages). Carry a full file-LRU sweep budget across
+            // cooperative yields, debiting ONLY file pages examined so
+            // anonymous aging never truncates the file sweep prematurely.
             if remaining_sweep_budget == 0 {
                 let (act, inact) = mm::page_cache::active_inactive_file_counts();
                 // Allow up to 2 passes over Active (clear reference bits, then
                 // demote) plus 1 pass over Inactive before entering backoff.
                 remaining_sweep_budget = act.saturating_mul(2).saturating_add(inact);
             }
-            remaining_sweep_budget = remaining_sweep_budget.saturating_sub(scanned as usize);
+            remaining_sweep_budget =
+                remaining_sweep_budget.saturating_sub(cycle.file_scanned as usize);
             if remaining_sweep_budget > 0 {
                 if !kthread_should_stop() && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire) {
                     crate::force_reschedule();
@@ -515,26 +526,33 @@ mod tests {
         let total = 6400usize;
         let mut yields = 0usize;
 
-        let (scanned, lru_stolen, reclaimed, exhausted) = run_kswapd_reclaim_cycle(
+        let cycle = run_kswapd_reclaim_cycle(
             || (free.get(), total),
             |target| {
                 let lru = target.min(20);
                 let slab = target.min(30) - lru;
                 let step = lru + slab;
                 free.set(free.get() + step);
-                (lru + 5, lru, step, false)
+                KswapdBatchOutcome {
+                    total_scanned: lru + 9,
+                    file_scanned: lru + 5,
+                    lru_stolen: lru,
+                    total_freed: step,
+                    more_work: false,
+                }
             },
             || yields += 1,
         );
-        // Round 1: target = 60, lru=20 + slab=10 = 30 freed (scanned 25) -> free = 120.
-        // Round 2: target = 30, lru=20 + slab=10 = 30 freed (scanned 25) -> free = 150 == high -> stops!
+        // Round 1: target = 60, lru=20 + slab=10 = 30 freed (file=25, anon=4, total=29) -> free = 120.
+        // Round 2: target = 30, lru=20 + slab=10 = 30 freed (file=25, anon=4, total=29) -> free = 150 == high -> stops!
         assert_eq!(free.get(), 150);
-        assert_eq!(lru_stolen, 40);
-        assert_eq!(reclaimed, 60);
-        assert_eq!(scanned, 50);
-        assert!(lru_stolen <= scanned);
+        assert_eq!(cycle.lru_stolen, 40);
+        assert_eq!(cycle.total_freed, 60);
+        assert_eq!(cycle.file_scanned, 50);
+        assert_eq!(cycle.total_scanned, 58);
+        assert!(cycle.lru_stolen <= cycle.file_scanned);
         assert_eq!(yields, 2);
-        assert!(!exhausted);
+        assert!(!cycle.sweep_exhausted);
     }
 
     #[test]
@@ -544,51 +562,76 @@ mod tests {
         let total = 6400usize;
         let mut calls = 0usize;
 
-        let (scanned, lru_stolen, reclaimed, exhausted) = run_kswapd_reclaim_cycle(
+        let cycle = run_kswapd_reclaim_cycle(
             || (free.get(), total),
             |_target| {
                 calls += 1;
                 if calls == 1 {
                     // Transient lock contention or unfinished scan -> must continue.
-                    (0, 0, 0, true)
+                    KswapdBatchOutcome {
+                        more_work: true,
+                        ..KswapdBatchOutcome::default()
+                    }
                 } else if calls == 2 {
                     free.set(free.get() + 10);
-                    (12, 10, 10, false)
+                    KswapdBatchOutcome {
+                        total_scanned: 12,
+                        file_scanned: 12,
+                        lru_stolen: 10,
+                        total_freed: 10,
+                        more_work: false,
+                    }
                 } else {
                     // Clean exhaustion -> must stop immediately on round 3.
-                    (8, 0, 0, false)
+                    KswapdBatchOutcome {
+                        total_scanned: 8,
+                        file_scanned: 8,
+                        lru_stolen: 0,
+                        total_freed: 0,
+                        more_work: false,
+                    }
                 }
             },
             || {},
         );
         assert_eq!(calls, 3);
-        assert_eq!(lru_stolen, 10);
-        assert_eq!(reclaimed, 10);
-        assert_eq!(scanned, 20);
+        assert_eq!(cycle.lru_stolen, 10);
+        assert_eq!(cycle.total_freed, 10);
+        assert_eq!(cycle.total_scanned, 20);
+        assert_eq!(cycle.file_scanned, 20);
         assert_eq!(free.get(), 60);
-        assert!(exhausted);
+        assert!(cycle.sweep_exhausted);
 
         // Unfinished bounded scans across a long pinned tail (`more_work = true`)
-        // must continue through all rounds with `exhausted = false` so kswapd
-        // yields instead of entering the 100 ms backoff prematurely.
+        // with concurrent anon aging must keep `file_scanned` separate from
+        // `total_scanned` so the file sweep budget is not truncated early.
         let mut unfinished_calls = 0usize;
-        let (unfin_scanned, unfin_lru_stolen, unfin_reclaimed, unfin_exhausted) =
-            run_kswapd_reclaim_cycle(
-                || (50, total),
-                |_target| {
-                    unfinished_calls += 1;
-                    (KSWAPD_MAX_SCAN_PER_ROUND, 0, 0, true)
-                },
-                || {},
-            );
+        let unfin = run_kswapd_reclaim_cycle(
+            || (50, total),
+            |_target| {
+                unfinished_calls += 1;
+                KswapdBatchOutcome {
+                    total_scanned: KSWAPD_MAX_SCAN_PER_ROUND,
+                    file_scanned: KSWAPD_MAX_SCAN_PER_ROUND - 16,
+                    lru_stolen: 0,
+                    total_freed: 0,
+                    more_work: true,
+                }
+            },
+            || {},
+        );
         assert_eq!(unfinished_calls, KSWAPD_MAX_ROUNDS_PER_WAKE);
-        assert_eq!(unfin_lru_stolen, 0);
-        assert_eq!(unfin_reclaimed, 0);
+        assert_eq!(unfin.lru_stolen, 0);
+        assert_eq!(unfin.total_freed, 0);
         assert_eq!(
-            unfin_scanned,
+            unfin.total_scanned,
             (KSWAPD_MAX_SCAN_PER_ROUND * KSWAPD_MAX_ROUNDS_PER_WAKE) as u64
         );
-        assert!(!unfin_exhausted);
+        assert_eq!(
+            unfin.file_scanned,
+            ((KSWAPD_MAX_SCAN_PER_ROUND - 16) * KSWAPD_MAX_ROUNDS_PER_WAKE) as u64
+        );
+        assert!(!unfin.sweep_exhausted);
     }
 
     #[test]
