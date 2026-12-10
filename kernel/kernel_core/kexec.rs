@@ -406,6 +406,8 @@ pub fn parse_elf64_load_segments(
     }
 
     const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
     const PF_X: u32 = 1;
     let mut staged: Vec<StagedSegment> = Vec::new();
     let mut total_bufsz: usize = 0;
@@ -416,6 +418,9 @@ pub fn parse_elf64_load_segments(
         let off = e_phoff + idx * e_phentsize;
         let ph = &bytes[off..off + 56];
         let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+        if p_type == PT_INTERP || p_type == PT_DYNAMIC {
+            return Err(SyscallError::ENOEXEC);
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -1764,7 +1769,15 @@ mod tests {
             Err(SyscallError::ENOEXEC)
         );
 
-        // 5. Header-only ELF (e_phnum == 0) must be rejected with ENOEXEC.
+        // 5. Dynamically linked ELF requesting PT_INTERP must be rejected with ENOEXEC.
+        let mut interp_elf = elf.clone();
+        interp_elf[ph1..ph1 + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        assert_eq!(
+            parse_elf64_load_segments(&interp_elf),
+            Err(SyscallError::ENOEXEC)
+        );
+
+        // 6. Header-only ELF (e_phnum == 0) must be rejected with ENOEXEC.
         let mut hdr_only = [0u8; 64];
         hdr_only[0..4].copy_from_slice(b"\x7fELF");
         hdr_only[4] = 2;

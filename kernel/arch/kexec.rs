@@ -349,6 +349,15 @@ unsafe fn quiesce_pci_bus_masters() {
     }
 }
 
+/// Shared single-coordinator claim across BOTH normal kexec and panic
+/// `crash_kexec` handoffs. Once one CPU claims this flag, any concurrent CPU
+/// entering `execute_machine_kexec` (e.g. a simultaneous panic on a peer)
+/// disables interrupts, marks itself halted in `HALTED_CPU_MASK`, and enters
+/// `hlt` so the winning coordinator completes relocation cleanly.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+static KEXEC_HANDOFF_CLAIMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Stop peer CPUs with explicit halt acknowledgement, quiesce PCI DMA bus
 /// masters, disarm local timers and interrupt controllers, switch to the kexec
 /// identity PML4, and jump to the relocation trampoline on the control page.
@@ -368,17 +377,32 @@ pub unsafe fn execute_machine_kexec(
 ) -> kernel_core::syscall::SyscallError {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
+        use core::sync::atomic::Ordering;
+
         // 1. On normal kexec, drain buffered serial output BEFORE disabling
-        //    interrupts and halting peers so we never block on SERIAL_UART_OWNER
-        //    owned by an NMI-halted peer.
+        //    interrupts and claiming the irreversible handoff so we never block
+        //    on SERIAL_UART_OWNER owned by an NMI-halted peer.
         if !on_crash {
             drivers::vga_buffer::flush_serial_for_shutdown();
         }
 
-        // 2. Disable interrupts on the executing CPU before quiescing peers.
+        // 2. Disable interrupts on the executing CPU before coordinating stops.
         x86_64::instructions::interrupts::disable();
 
-        // 3. Stop all online peer CPUs and wait for explicit halt acks (with
+        // 3. Serialize the irreversible handoff across both normal and panic
+        //    paths. If another CPU already won coordination, acknowledge our
+        //    halt immediately so the winner finishes without deadlock.
+        if KEXEC_HANDOFF_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            crate::interrupts::mark_current_cpu_halted();
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
+
+        // 4. Stop all online peer CPUs and wait for explicit halt acks (with
         //    peer-scoped NMI escalation for IF=0 peers). Never acquire any
         //    blocking console/UART lock after this point.
         if stop_other_cpus_and_wait().is_err() {
@@ -394,11 +418,11 @@ pub unsafe fn execute_machine_kexec(
             }
         }
 
-        // 4. Quiesce all PCI DMA bus-mastering endpoints so active RX/TX rings
+        // 5. Quiesce all PCI DMA bus-mastering endpoints so active RX/TX rings
         //    (e.g. e1000, virtio, NVMe) cannot corrupt RAM during relocation.
         quiesce_pci_bus_masters();
 
-        // 5. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
+        // 6. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
         if crate::apic::lapic_initialized() {
             crate::apic::stop_lapic_timer();
         }
@@ -410,7 +434,7 @@ pub unsafe fn execute_machine_kexec(
             options(nomem, nostack, preserves_flags)
         );
 
-        // 6. Invoke the transition stub (mapped in both the active kernel CR3
+        // 7. Invoke the transition stub (mapped in both the active kernel CR3
         //    and `pml4_phys`) to switch CR3 and jump to `control_page_phys`.
         let switch_fn: extern "C" fn(u64, u64, u64, u64, u64) -> ! =
             core::mem::transmute(&raw const kexec_switch_and_jump);

@@ -1217,25 +1217,38 @@ fn record_usable_ram_ranges(boot_info: &BootInfo) {
             continue;
         }
 
-        // Insert sorted by start and coalesce overlapping/adjacent RAM spans.
-        let mut insert_at = span_count;
+        // Merge with an existing overlapping or adjacent span in place BEFORE
+        // checking capacity so contiguous descriptors still coalesce even when
+        // all `MAX_USABLE_RAM_SPANS` disjoint slots are occupied.
+        let mut merged_in_place = false;
         for idx in 0..span_count {
-            if start < spans[idx].0 {
-                insert_at = idx;
+            if start <= spans[idx].1 && end >= spans[idx].0 {
+                spans[idx].0 = spans[idx].0.min(start);
+                spans[idx].1 = spans[idx].1.max(end);
+                merged_in_place = true;
                 break;
             }
         }
-        if span_count < MAX_USABLE_RAM_SPANS {
-            let mut j = span_count;
-            while j > insert_at {
-                spans[j] = spans[j - 1];
-                j -= 1;
+        if !merged_in_place {
+            let mut insert_at = span_count;
+            for idx in 0..span_count {
+                if start < spans[idx].0 {
+                    insert_at = idx;
+                    break;
+                }
             }
-            spans[insert_at] = (start, end);
-            span_count += 1;
+            if span_count < MAX_USABLE_RAM_SPANS {
+                let mut j = span_count;
+                while j > insert_at {
+                    spans[j] = spans[j - 1];
+                    j -= 1;
+                }
+                spans[insert_at] = (start, end);
+                span_count += 1;
+            }
         }
 
-        // Coalesce adjacent/overlapping spans in-place.
+        // Coalesce any now-adjacent/overlapping spans in-place (preserving sort).
         let mut write = 0usize;
         for read in 0..span_count {
             let cur = spans[read];
