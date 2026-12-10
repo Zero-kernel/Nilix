@@ -310,6 +310,41 @@ const IORING_MAX_PROVIDED_GROUPS: usize = 64;
 const IO_URING_OP_SUPPORTED: u16 = 1;
 
 #[inline]
+const fn sqpoll_op_supported(op: u8) -> bool {
+    matches!(
+        op,
+        IORING_OP_NOP
+            | IORING_OP_READV
+            | IORING_OP_WRITEV
+            | IORING_OP_FSYNC
+            | IORING_OP_READ_FIXED
+            | IORING_OP_WRITE_FIXED
+            | IORING_OP_POLL_ADD
+            | IORING_OP_POLL_REMOVE
+            | IORING_OP_TIMEOUT
+            | IORING_OP_TIMEOUT_REMOVE
+            | IORING_OP_ASYNC_CANCEL
+            | IORING_OP_LINK_TIMEOUT
+            | IORING_OP_CLOSE
+            | IORING_OP_FILES_UPDATE
+            | IORING_OP_READ
+            | IORING_OP_WRITE
+            | IORING_OP_FADVISE
+            | IORING_OP_PROVIDE_BUFFERS
+            | IORING_OP_REMOVE_BUFFERS
+    )
+}
+
+#[inline]
+const fn io_uring_op_supported_for_ring(op: u8, sqpoll_enabled: bool) -> bool {
+    if sqpoll_enabled {
+        sqpoll_op_supported(op)
+    } else {
+        io_uring_op_supported(op)
+    }
+}
+
+#[inline]
 const fn io_uring_op_supported(op: u8) -> bool {
     matches!(
         op,
@@ -692,6 +727,20 @@ impl IoUringOwnerCtx {
         fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)
     }
 
+    fn close_fd(&self, fd: i32) -> Result<(), SyscallError> {
+        let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
+        let removed = {
+            let mut proc = proc_arc.lock();
+            proc.remove_fd(fd)
+        };
+        if let Some(desc) = removed {
+            drop(desc);
+            Ok(())
+        } else {
+            Err(SyscallError::EBADF)
+        }
+    }
+
     fn classify_fd(
         &self,
         fd: i32,
@@ -731,7 +780,10 @@ enum AsyncReqKind {
         fixed: bool,
         watch_mask: i16,
         multishot: bool,
-        last_shot_seq: u64,
+        /// Per-poll notification flag set only when this poll's own `wait_key`
+        /// notifies, preventing unrelated descriptors from triggering spurious
+        /// `IORING_CQE_F_MORE` shots.
+        notify_pending: bool,
         kind: Arc<super::poll::FdKind>,
         /// Pins the open file description for the duration of the armed poll.
         file: Option<FileDescriptor>,
@@ -739,7 +791,7 @@ enum AsyncReqKind {
     },
     Timeout {
         deadline_ns: u64,
-        start_cq_tail: u32,
+        start_cq_seq: u64,
         target_events: u32,
         /// When `Some(req_id)`, this entry is an `IORING_OP_LINK_TIMEOUT`
         /// guarding the async request identified by `req_id`.
@@ -803,17 +855,24 @@ fn next_async_req_id() -> Result<u64, SyscallError> {
         .map_err(|_| SyscallError::ENOMEM)
 }
 
-/// Shared global `io-wq` workqueue (lazily started on first async `io_uring`
-/// request; falls back to `system_unbound_wq` if `MAX_KTHREADS` is full).
+/// Shared global `io-wq` workqueue for blocking async I/O (lazily started on
+/// first async `io_uring` request; falls back to `system_unbound_wq` if
+/// `MAX_KTHREADS` is full).
 static IO_URING_WQ: spin::Once<Option<Arc<crate::workqueue::Workqueue>>> = spin::Once::new();
+
+/// Dedicated lightweight control workqueue for non-blocking `io_uring` timers
+/// and poll readiness rechecks so they remain runnable even when all `io-wq`
+/// workers are blocked in pipe/file I/O.
+static IO_URING_CTRL_WQ: spin::Once<Option<Arc<crate::workqueue::Workqueue>>> = spin::Once::new();
 
 /// Registry mapping live `IoUringState::id -> Weak<IoUringState>` (strict leaf lock).
 static IO_URING_RINGS: spin::Mutex<mm::AdmittedMap<u64, alloc::sync::Weak<IoUringState>>> =
     spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::CoreProcess));
 
-/// Event-driven poll subscriber index mapping watched `WaitKey -> ring_ids` (strict leaf lock).
+/// Event-driven poll subscriber index mapping watched `WaitKey -> [(ring_id, refcount)]`
+/// (strict leaf lock; reference count keeps concurrent registration/completion race-free).
 static IO_URING_POLL_SUBS: spin::Mutex<
-    mm::AdmittedMap<crate::wait_key::WaitKey, mm::AdmittedVec<u64>>,
+    mm::AdmittedMap<crate::wait_key::WaitKey, mm::AdmittedVec<(u64, u32)>>,
 > = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::CoreProcess));
 
 /// Pending `io-wq` async I/O jobs keyed by `req_id` (strict leaf lock).
@@ -848,25 +907,57 @@ fn io_uring_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
     slot.as_ref().or_else(crate::workqueue::system_unbound_wq)
 }
 
-fn register_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
+fn io_uring_ctrl_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
+    crate::wait_key::register_io_uring_wait_key_hook(io_uring_on_wait_key_notify);
+    let slot = IO_URING_CTRL_WQ.call_once(|| {
+        let cfg = crate::workqueue::WorkqueueConfig::unbound("io-ctrl", 2);
+        match crate::workqueue::Workqueue::try_new(cfg) {
+            Ok(wq) => {
+                #[cfg(not(feature = "host_harness"))]
+                {
+                    if !matches!(wq.start_workers(), Ok(n) if n > 0) {
+                        return None;
+                    }
+                }
+                Some(wq)
+            }
+            Err(_) => None,
+        }
+    });
+    slot.as_ref().or_else(crate::workqueue::system_unbound_wq)
+}
+
+fn register_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) -> bool {
     let mut subs = IO_URING_POLL_SUBS.lock();
     if let Some(vec) = subs.get_mut(&wait_key) {
-        if !vec.as_slice().contains(&ring_id) && vec.try_push(ring_id).is_ok() {
-            vec.as_mut_slice().sort_unstable();
+        if let Some((_, ref mut rc)) = vec.as_mut_slice().iter_mut().find(|(id, _)| *id == ring_id)
+        {
+            *rc = rc.saturating_add(1);
+            return true;
         }
-        return;
+        if vec.try_push((ring_id, 1)).is_ok() {
+            vec.as_mut_slice().sort_unstable_by_key(|&(id, _)| id);
+            return true;
+        }
+        return false;
     }
     let mut vec = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    if vec.try_push(ring_id).is_ok() {
-        let _ = subs.try_insert(wait_key, vec);
+    if vec.try_push((ring_id, 1)).is_ok() {
+        return subs.try_insert(wait_key, vec).is_ok();
     }
+    false
 }
 
 fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
     let mut subs = IO_URING_POLL_SUBS.lock();
     let remove_key = if let Some(vec) = subs.get_mut(&wait_key) {
-        if let Some(pos) = vec.as_slice().iter().position(|&id| id == ring_id) {
-            let _ = vec.remove(pos);
+        if let Some(pos) = vec.as_slice().iter().position(|&(id, _)| id == ring_id) {
+            let slot = &mut vec.as_mut_slice()[pos];
+            if slot.1 > 1 {
+                slot.1 -= 1;
+            } else {
+                let _ = vec.remove(pos);
+            }
         }
         vec.is_empty()
     } else {
@@ -881,7 +972,7 @@ fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
 /// file locks whenever an underlying readiness source transitions while at least
 /// one async `IORING_OP_POLL_ADD` is armed.
 fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
-    let wq = io_uring_wq();
+    let wq = io_uring_ctrl_wq();
     let mut last_rid: u64 = 0;
     loop {
         let mut ring_ids = [0u64; 16];
@@ -889,7 +980,7 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
         {
             let subs = IO_URING_POLL_SUBS.lock();
             if let Some(vec) = subs.get(&key) {
-                for &rid in vec.as_slice().iter().filter(|&&id| id > last_rid) {
+                for &(rid, _) in vec.as_slice().iter().filter(|&&(id, _)| id > last_rid) {
                     ring_ids[count] = rid;
                     count += 1;
                     if count == ring_ids.len() {
@@ -910,10 +1001,24 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
             let Some(state) = state else {
                 continue;
             };
-            // Advance poll notification epoch so multishot polls re-arm on real
-            // source transitions rather than spinning on idle SQPOLL scans.
-            // 64-bit monotonic notification counter; wrap unreachable. lint-fetch-add: allow
-            state.poll_notify_seq.fetch_add(1, Ordering::AcqRel);
+            // Mark ONLY polls watching this exact `WaitKey` as having a pending
+            // notification so unrelated descriptors on the same ring never emit
+            // spurious multishot `IORING_CQE_F_MORE` completions.
+            {
+                let mut reqs = state.async_reqs.lock();
+                for req in reqs.as_mut_slice() {
+                    if let AsyncReqKind::Poll {
+                        wait_key: Some(wk),
+                        ref mut notify_pending,
+                        ..
+                    } = req.kind
+                    {
+                        if wk == key {
+                            *notify_pending = true;
+                        }
+                    }
+                }
+            }
             if state
                 .poll_recheck_queued
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1019,7 +1124,7 @@ fn io_uring_timeout_work(req_id_arg: usize) {
         let rem = deadline_ns - now2;
         let delay_ms = rem.saturating_add(999_999) / 1_000_000;
         let mut rearmed = false;
-        if let Some(wq) = io_uring_wq() {
+        if let Some(wq) = io_uring_ctrl_wq() {
             let inserted = IO_URING_TIMEOUT_JOBS
                 .lock()
                 .try_insert(req_id, state.id)
@@ -1115,7 +1220,7 @@ pub struct IoUringState {
     owner: Option<IoUringOwnerCtx>,
     closing: AtomicBool,
     poll_recheck_queued: AtomicBool,
-    poll_notify_seq: AtomicU64,
+    cq_posted_seq: AtomicU64,
     iowq_inflight: AtomicU32,
     pending_iowq: spin::Mutex<mm::AdmittedVec<u64>>,
     async_reqs: spin::Mutex<mm::AdmittedVec<AsyncReqEntry>>,
@@ -1145,7 +1250,11 @@ impl Drop for IoUringState {
             let mut reqs = self.async_reqs.lock();
             core::mem::replace(&mut *reqs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
         };
-        let wq = IO_URING_WQ
+        let io_wq = IO_URING_WQ
+            .get()
+            .and_then(|o| o.as_ref())
+            .or_else(crate::workqueue::system_unbound_wq);
+        let ctrl_wq = IO_URING_CTRL_WQ
             .get()
             .and_then(|o| o.as_ref())
             .or_else(crate::workqueue::system_unbound_wq);
@@ -1159,7 +1268,11 @@ impl Drop for IoUringState {
             }
             let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req.req_id);
             if let Some(wid) = req.work_id {
-                if let Some(wq) = wq {
+                let target_wq = match req.kind {
+                    AsyncReqKind::Timeout { .. } => ctrl_wq,
+                    _ => io_wq,
+                };
+                if let Some(wq) = target_wq {
                     let _ = wq.cancel_work_sync(wid);
                 }
             }
@@ -1237,9 +1350,9 @@ fn publish_cqe_raw(
     res: i32,
     cqe_flags: u32,
     from_async: bool,
-) -> Option<u32> {
+) -> Option<u64> {
     let cq_mask = state.cq_entries - 1;
-    let (posted_now, new_cq_tail) = {
+    let (posted_now, new_cq_seq) = {
         let _guard = state.submit_lock.lock();
         let cq_head = state
             .ring_pages
@@ -1257,7 +1370,7 @@ fn publish_cqe_raw(
             let _ = state
                 .ring_pages
                 .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
-            (false, cq_tail)
+            (false, state.cq_posted_seq.load(Ordering::Acquire))
         } else {
             let cqe_slot = (cq_tail & cq_mask) as usize;
             let mut cqe_raw = [0u8; 16];
@@ -1271,7 +1384,9 @@ fn publish_cqe_raw(
             let _ = state
                 .ring_pages
                 .store_u32_release(RING_OFF_CQ_TAIL, next_tail);
-            (true, next_tail)
+            // 64-bit monotonic posted-CQE counter serialized by `submit_lock`. lint-fetch-add: allow
+            let next_seq = state.cq_posted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            (true, next_seq)
         }
     };
     if posted_now {
@@ -1283,7 +1398,7 @@ fn publish_cqe_raw(
                 let _ = ev.try_write_nonblock(&1u64.to_ne_bytes());
             }
         }
-        Some(new_cq_tail)
+        Some(new_cq_seq)
     } else {
         None
     }
@@ -1299,8 +1414,8 @@ fn publish_cqe(
     cqe_flags: u32,
     from_async: bool,
 ) -> bool {
-    if let Some(new_cq_tail) = publish_cqe_raw(state, user_data, res, cqe_flags, from_async) {
-        complete_count_reached_timeouts(state, new_cq_tail);
+    if publish_cqe_raw(state, user_data, res, cqe_flags, from_async).is_some() {
+        complete_count_reached_timeouts(state);
         true
     } else {
         false
@@ -1308,19 +1423,22 @@ fn publish_cqe(
 }
 
 /// Iteratively drain all armed standalone count-based `IORING_OP_TIMEOUT`
-/// entries whose `target_events` count has been satisfied, avoiding recursive
-/// stack nesting when many count timeouts complete in cascade.
-fn complete_count_reached_timeouts(state: &IoUringState, mut cur_cq_tail: u32) {
+/// entries whose `target_events` count has been satisfied against the coherent
+/// 64-bit `cq_posted_seq`, avoiding wraparound underflow and recursive nesting.
+fn complete_count_reached_timeouts(state: &IoUringState) {
     loop {
         let next_ready = {
             let mut reqs = state.async_reqs.lock();
+            let cur_seq = state.cq_posted_seq.load(Ordering::Acquire);
             let pos = reqs.as_slice().iter().position(|r| match r.kind {
                 AsyncReqKind::Timeout {
-                    start_cq_tail,
+                    start_cq_seq,
                     target_events,
                     linked_target_id: None,
                     ..
-                } if target_events > 0 => cur_cq_tail.wrapping_sub(start_cq_tail) >= target_events,
+                } if target_events > 0 => {
+                    cur_seq >= start_cq_seq.saturating_add(u64::from(target_events))
+                }
                 _ => false,
             });
             pos.and_then(|idx| reqs.remove(idx))
@@ -1328,9 +1446,7 @@ fn complete_count_reached_timeouts(state: &IoUringState, mut cur_cq_tail: u32) {
         let Some(entry) = next_ready else {
             break;
         };
-        if let Some(updated_tail) = finalize_removed_async_req_inner(state, entry, 0, 0, false) {
-            cur_cq_tail = updated_tail;
-        }
+        let _ = finalize_removed_async_req_inner(state, entry, 0, 0, false);
     }
 }
 
@@ -1382,7 +1498,7 @@ fn finalize_removed_async_req_inner(
     res: i32,
     cqe_flags: u32,
     trigger_count_timeouts: bool,
-) -> Option<u32> {
+) -> Option<u64> {
     // Release `IO_URING_WQ_JOBS` lock BEFORE dropping/pumping pending jobs
     // (Rust 2021 `if let` would keep the temporary MutexGuard live through the body).
     let removed_job = IO_URING_WQ_JOBS.lock().remove(&entry.req_id);
@@ -1399,32 +1515,30 @@ fn finalize_removed_async_req_inner(
     }
     let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&entry.req_id);
     if let Some(wid) = entry.work_id {
-        if let Some(wq) = IO_URING_WQ
-            .get()
-            .and_then(|o| o.as_ref())
-            .or_else(crate::workqueue::system_unbound_wq)
-        {
+        let target_wq = match entry.kind {
+            AsyncReqKind::Timeout { .. } => IO_URING_CTRL_WQ
+                .get()
+                .and_then(|o| o.as_ref())
+                .or_else(crate::workqueue::system_unbound_wq),
+            _ => IO_URING_WQ
+                .get()
+                .and_then(|o| o.as_ref())
+                .or_else(crate::workqueue::system_unbound_wq),
+        };
+        if let Some(wq) = target_wq {
             let _ = wq.cancel_work_sync(wid);
         }
     }
     if let AsyncReqKind::Poll { wait_key, file, .. } = entry.kind {
         crate::wait_key::dec_active_io_uring_polls();
         if let Some(wk) = wait_key {
-            let still_watched =
-                state.async_reqs.lock().as_slice().iter().any(
-                    |r| matches!(r.kind, AsyncReqKind::Poll { wait_key: Some(k), .. } if k == wk),
-                );
-            if !still_watched {
-                unregister_uring_poll_sub(wk, state.id);
-            }
+            unregister_uring_poll_sub(wk, state.id);
         }
         drop(file);
     }
-    let posted_tail = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
-    if trigger_count_timeouts {
-        if let Some(tail) = posted_tail {
-            complete_count_reached_timeouts(state, tail);
-        }
+    let posted_seq = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
+    if trigger_count_timeouts && posted_seq.is_some() {
+        complete_count_reached_timeouts(state);
     }
     if let Some(lt_id) = entry.linked_timeout_id {
         cancel_linked_timeout(state, lt_id);
@@ -1436,15 +1550,14 @@ fn finalize_removed_async_req_inner(
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
         state.wake_sqpoll();
     }
-    posted_tail
+    posted_seq
 }
 
 /// Probe all armed `IORING_OP_POLL_ADD` requests on `state` strictly outside
 /// `state.async_reqs` lock in bounded batches, completing ready oneshot polls
 /// and emitting `IORING_CQE_F_MORE` CQEs for ready multishot polls only on
-/// fresh readiness notifications.
+/// per-key readiness notifications.
 fn check_async_polls(state: &IoUringState) -> usize {
-    let cur_notify_seq = state.poll_notify_seq.load(Ordering::Acquire);
     let mut completed = 0usize;
     let mut cursor_req_id: u64 = 0;
     loop {
@@ -1452,21 +1565,26 @@ fn check_async_polls(state: &IoUringState) -> usize {
             [const { (0, 0, false, None) }; 32];
         let mut snap_len = 0usize;
         {
-            let reqs = state.async_reqs.lock();
-            for req in reqs.as_slice() {
+            let mut reqs = state.async_reqs.lock();
+            for req in reqs.as_mut_slice() {
                 if req.req_id <= cursor_req_id {
                     continue;
                 }
                 if let AsyncReqKind::Poll {
                     watch_mask,
                     multishot,
-                    last_shot_seq,
+                    ref mut notify_pending,
                     ref kind,
                     ..
                 } = req.kind
                 {
-                    if multishot && last_shot_seq == cur_notify_seq {
-                        continue;
+                    if multishot {
+                        if !*notify_pending {
+                            continue;
+                        }
+                        // Claim this notification before probing so any concurrent
+                        // notification arriving during `poll_probe` re-sets it.
+                        *notify_pending = false;
                     }
                     snap[snap_len] = (req.req_id, watch_mask, multishot, Some(Arc::clone(kind)));
                     snap_len += 1;
@@ -1511,26 +1629,12 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         completed += 1;
                     }
                 } else {
-                    // Atomically claim this notification epoch so SQPOLL scans
-                    // do not spin re-emitting CQEs for the same readiness edge.
                     let ud = {
-                        let mut reqs = state.async_reqs.lock();
-                        reqs.as_mut_slice()
-                            .iter_mut()
+                        let reqs = state.async_reqs.lock();
+                        reqs.as_slice()
+                            .iter()
                             .find(|r| r.req_id == req_id)
-                            .and_then(|r| {
-                                if let AsyncReqKind::Poll {
-                                    ref mut last_shot_seq,
-                                    ..
-                                } = r.kind
-                                {
-                                    if *last_shot_seq == cur_notify_seq {
-                                        return None;
-                                    }
-                                    *last_shot_seq = cur_notify_seq;
-                                }
-                                Some(r.user_data)
-                            })
+                            .map(|r| r.user_data)
                     };
                     if let Some(user_data) = ud {
                         if publish_cqe(
@@ -1857,10 +1961,7 @@ fn arm_async_timeout(
     } else {
         sqe.off.min(u64::from(u32::MAX)) as u32
     };
-    let start_cq_tail = state
-        .ring_pages
-        .load_u32_acquire(RING_OFF_CQ_TAIL)
-        .unwrap_or(0);
+    let start_cq_seq = state.cq_posted_seq.load(Ordering::Acquire);
 
     // Reserve inflight count before publishing into `async_reqs`.
     state
@@ -1888,7 +1989,7 @@ fn arm_async_timeout(
                 user_data: sqe.user_data,
                 kind: AsyncReqKind::Timeout {
                     deadline_ns,
-                    start_cq_tail,
+                    start_cq_seq,
                     target_events,
                     linked_target_id,
                     timer_gen: 0,
@@ -1927,7 +2028,7 @@ fn arm_async_timeout(
     }
 
     let delay_ms = deadline_ns.saturating_sub(now_ns).saturating_add(999_999) / 1_000_000;
-    let schedule_err: Option<SyscallError> = if let Some(wq) = io_uring_wq() {
+    let schedule_err: Option<SyscallError> = if let Some(wq) = io_uring_ctrl_wq() {
         let inserted = IO_URING_TIMEOUT_JOBS
             .lock()
             .try_insert(req_id, state.id)
@@ -2140,10 +2241,18 @@ fn arm_async_poll_add(
         .map_err(|_| SyscallError::EAGAIN)?;
 
     // Register wait-key subscription BEFORE re-probing (Dekker pairing with `notify_wait_key`).
-    let _ = io_uring_wq();
+    let _ = io_uring_ctrl_wq();
     crate::wait_key::inc_active_io_uring_polls();
     if let Some(wk) = wait_key {
-        register_uring_poll_sub(wk, state.id);
+        if !register_uring_poll_sub(wk, state.id) {
+            crate::wait_key::dec_active_io_uring_polls();
+            if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
+            }
+            drop(file);
+            return Err(SyscallError::ENOMEM);
+        }
     }
 
     let push_res = {
@@ -2159,7 +2268,7 @@ fn arm_async_poll_add(
                     fixed,
                     watch_mask: watch,
                     multishot,
-                    last_shot_seq: 0,
+                    notify_pending: true,
                     kind: Arc::clone(&kind_arc),
                     file: Some(file),
                     wait_key,
@@ -2182,16 +2291,11 @@ fn arm_async_poll_add(
     if let Err((err, file)) = push_res {
         crate::wait_key::dec_active_io_uring_polls();
         if let Some(wk) = wait_key {
-            let still_watched =
-                state.async_reqs.lock().as_slice().iter().any(
-                    |r| matches!(r.kind, AsyncReqKind::Poll { wait_key: Some(k), .. } if k == wk),
-                );
-            if !still_watched {
-                unregister_uring_poll_sub(wk, state.id);
-            }
+            unregister_uring_poll_sub(wk, state.id);
         }
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
         }
         drop(file);
         return Err(err);
@@ -2199,7 +2303,7 @@ fn arm_async_poll_add(
 
     // Re-probe after arming subscription to close any lost-wakeup race.
     if super::poll::poll_probe(&kind_arc) & watch != 0 {
-        if let Some(wq) = io_uring_wq() {
+        if let Some(wq) = io_uring_ctrl_wq() {
             if state
                 .poll_recheck_queued
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2325,7 +2429,12 @@ fn try_dispatch_iowq_sqe(
             | IORING_OP_WRITE
             | IORING_OP_READ_FIXED
             | IORING_OP_WRITE_FIXED
+            | IORING_OP_READV
+            | IORING_OP_WRITEV
             | IORING_OP_FSYNC
+            | IORING_OP_CLOSE
+            | IORING_OP_FILES_UPDATE
+            | IORING_OP_FADVISE
     ) {
         return Ok(None);
     }
@@ -2343,7 +2452,10 @@ fn try_dispatch_iowq_sqe(
         validate_registered_buffer(state, sqe.buf_index, sqe.addr, sqe.len)?;
     }
 
-    let file = if sqe.opcode == IORING_OP_NOP {
+    let file = if matches!(
+        sqe.opcode,
+        IORING_OP_NOP | IORING_OP_CLOSE | IORING_OP_FILES_UPDATE
+    ) {
         None
     } else if fixed {
         Some(clone_registered_file(state, sqe.fd)?)
@@ -2637,6 +2749,318 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             };
             match res {
                 Ok(n) => (n as i32, 0),
+                Err(e) => (e as i32, 0),
+            }
+        }
+        IORING_OP_READV => {
+            let Some(owner) = owner_ref else {
+                return (SyscallError::ESRCH as i32, 0);
+            };
+            let Some(ref desc) = job.file else {
+                return (SyscallError::EBADF as i32, 0);
+            };
+            let iov_cnt = sqe.len as usize;
+            if iov_cnt > 1024 {
+                return (SyscallError::EINVAL as i32, 0);
+            }
+            if iov_cnt == 0 {
+                return (0, 0);
+            }
+            let Some(direct) = desc.direct_rw_arm() else {
+                return (SyscallError::EOPNOTSUPP as i32, 0);
+            };
+            let mut total = 0usize;
+            let mut cur_off = sqe.off;
+            for idx in 0..iov_cnt {
+                let mut raw = [0u8; 16];
+                let Some(ptr) = (sqe.addr as usize).checked_add(idx * 16) else {
+                    return (SyscallError::EFAULT as i32, 0);
+                };
+                if let Err(e) = owner.copy_from_user_bytes(ptr, &mut raw) {
+                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                }
+                let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+                let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+                if len == 0 {
+                    continue;
+                }
+                if len > MAX_RW_SIZE {
+                    return (
+                        if total > 0 {
+                            total as i32
+                        } else {
+                            SyscallError::E2BIG as i32
+                        },
+                        0,
+                    );
+                }
+                let Ok(mut tmp) = IoScratchBuffer::try_zeroed(len) else {
+                    return (
+                        if total > 0 {
+                            total as i32
+                        } else {
+                            SyscallError::ENOMEM as i32
+                        },
+                        0,
+                    );
+                };
+                let step = if cur_off == u64::MAX {
+                    direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
+                        owner.copy_to_user_bytes(base, chunk)
+                    })
+                } else if (cur_off as i64) < 0 {
+                    Err(SyscallError::EINVAL)
+                } else {
+                    direct.pread(cur_off, tmp.as_mut_slice()).and_then(|n| {
+                        let n = n.min(tmp.len());
+                        if n > 0 {
+                            owner.copy_to_user_bytes(base, &tmp.as_slice()[..n])?;
+                        }
+                        Ok(n)
+                    })
+                };
+                match step {
+                    Ok(n) => {
+                        total = total.saturating_add(n);
+                        if cur_off != u64::MAX {
+                            cur_off = cur_off.saturating_add(n as u64);
+                        }
+                        if n < len {
+                            break;
+                        }
+                    }
+                    Err(_) if total > 0 => break,
+                    Err(e) => return (e as i32, 0),
+                }
+            }
+            (total as i32, 0)
+        }
+        IORING_OP_WRITEV => {
+            let Some(owner) = owner_ref else {
+                return (SyscallError::ESRCH as i32, 0);
+            };
+            let Some(ref desc) = job.file else {
+                return (SyscallError::EBADF as i32, 0);
+            };
+            let iov_cnt = sqe.len as usize;
+            if iov_cnt > 1024 {
+                return (SyscallError::EINVAL as i32, 0);
+            }
+            if iov_cnt == 0 {
+                return (0, 0);
+            }
+            let Some(direct) = desc.direct_rw_arm() else {
+                return (SyscallError::EOPNOTSUPP as i32, 0);
+            };
+            let mut total = 0usize;
+            let mut cur_off = sqe.off;
+            for idx in 0..iov_cnt {
+                let mut raw = [0u8; 16];
+                let Some(ptr) = (sqe.addr as usize).checked_add(idx * 16) else {
+                    return (SyscallError::EFAULT as i32, 0);
+                };
+                if let Err(e) = owner.copy_from_user_bytes(ptr, &mut raw) {
+                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                }
+                let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+                let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+                if len == 0 {
+                    continue;
+                }
+                if len > MAX_RW_SIZE {
+                    return (
+                        if total > 0 {
+                            total as i32
+                        } else {
+                            SyscallError::E2BIG as i32
+                        },
+                        0,
+                    );
+                }
+                let Ok(mut tmp) = IoScratchBuffer::try_zeroed(len) else {
+                    return (
+                        if total > 0 {
+                            total as i32
+                        } else {
+                            SyscallError::ENOMEM as i32
+                        },
+                        0,
+                    );
+                };
+                if let Err(e) = owner.copy_from_user_bytes(base, tmp.as_mut_slice()) {
+                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                }
+                let step = if cur_off == u64::MAX {
+                    direct.write(tmp.as_slice())
+                } else if (cur_off as i64) < 0 {
+                    Err(SyscallError::EINVAL)
+                } else {
+                    direct.pwrite(cur_off, tmp.as_slice())
+                };
+                match step {
+                    Ok(n) => {
+                        total = total.saturating_add(n);
+                        if cur_off != u64::MAX {
+                            cur_off = cur_off.saturating_add(n as u64);
+                        }
+                        if n < len {
+                            break;
+                        }
+                    }
+                    Err(_) if total > 0 => break,
+                    Err(e) => return (e as i32, 0),
+                }
+            }
+            (total as i32, 0)
+        }
+        IORING_OP_CLOSE => {
+            if (sqe.flags & IOSQE_FIXED_FILE) != 0 {
+                return (SyscallError::EINVAL as i32, 0);
+            }
+            let Some(owner) = owner_ref else {
+                return (SyscallError::ESRCH as i32, 0);
+            };
+            match owner.close_fd(sqe.fd) {
+                Ok(()) => (0, 0),
+                Err(e) => (e as i32, 0),
+            }
+        }
+        IORING_OP_FILES_UPDATE => {
+            if (sqe.flags & IOSQE_FIXED_FILE) != 0
+                || sqe.off > u64::from(u32::MAX)
+                || sqe.op_flags != 0
+            {
+                return (SyscallError::EINVAL as i32, 0);
+            }
+            let Some(owner) = owner_ref else {
+                return (SyscallError::ESRCH as i32, 0);
+            };
+            let count = sqe.len as usize;
+            let offset = sqe.off as usize;
+            let fds_ptr = sqe.addr as usize;
+            if count == 0 || count > IORING_MAX_REGISTERED_FILES {
+                return (SyscallError::EINVAL as i32, 0);
+            }
+            if fds_ptr == 0 {
+                return (SyscallError::EFAULT as i32, 0);
+            }
+            let mut raw_fds = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if raw_fds.try_reserve(count).is_err() {
+                return (SyscallError::ENOMEM as i32, 0);
+            }
+            for i in 0..count {
+                let mut raw = [0u8; 4];
+                let Some(ptr) = fds_ptr.checked_add(i * 4) else {
+                    return (SyscallError::EFAULT as i32, 0);
+                };
+                if let Err(e) = owner.copy_from_user_bytes(ptr, &mut raw) {
+                    return (e as i32, 0);
+                }
+                if raw_fds.try_push(i32::from_ne_bytes(raw)).is_err() {
+                    return (SyscallError::ENOMEM as i32, 0);
+                }
+            }
+            let Some(proc_arc) = owner.proc_weak.upgrade() else {
+                return (SyscallError::ESRCH as i32, 0);
+            };
+            let mut updates: mm::AdmittedVec<Option<FileDescriptor>> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if updates.try_reserve(count).is_err() {
+                return (SyscallError::ENOMEM as i32, 0);
+            }
+            let clone_res: Result<(), SyscallError> = {
+                let proc = proc_arc.lock();
+                let mut err = Ok(());
+                for &target_fd in raw_fds.as_slice() {
+                    if target_fd == -1 {
+                        if updates.try_push(None).is_err() {
+                            err = Err(SyscallError::ENOMEM);
+                            break;
+                        }
+                        continue;
+                    }
+                    let Some(fd_obj) = proc.get_fd(target_fd) else {
+                        err = Err(SyscallError::EBADF);
+                        break;
+                    };
+                    if fd_obj.as_any().is::<IoUringFile>()
+                        || fd_obj.as_any().is::<super::abi::UnixSocketFile>()
+                        || fd_obj.as_any().is::<super::abi::EpollFile>()
+                    {
+                        err = Err(SyscallError::EINVAL);
+                        break;
+                    }
+                    match fd_obj.try_clone_box() {
+                        Ok(cloned) => {
+                            if updates.try_push(Some(cloned)).is_err() {
+                                err = Err(SyscallError::ENOMEM);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            err = Err(SyscallError::ENOMEM);
+                            break;
+                        }
+                    }
+                }
+                err
+            };
+            if let Err(e) = clone_res {
+                return (e as i32, 0);
+            }
+            let mut old_descs: mm::AdmittedVec<Option<FileDescriptor>> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            let _ = old_descs.try_reserve(count);
+            let apply_res: Result<usize, SyscallError> = {
+                let mut files = state.registered_files.lock();
+                if offset
+                    .checked_add(count)
+                    .is_none_or(|end| end > files.len())
+                {
+                    Err(SyscallError::EINVAL)
+                } else {
+                    for (i, new_slot) in updates.into_iter().enumerate() {
+                        let prev =
+                            core::mem::replace(&mut files.as_mut_slice()[offset + i], new_slot);
+                        let _ = old_descs.try_push(prev);
+                    }
+                    Ok(count)
+                }
+            };
+            drop(old_descs);
+            match apply_res {
+                Ok(n) => (n as i32, 0),
+                Err(e) => (e as i32, 0),
+            }
+        }
+        IORING_OP_FADVISE => {
+            const S_IFMT: u32 = 0o170000;
+            const S_IFIFO: u32 = 0o010000;
+            const S_IFSOCK: u32 = 0o140000;
+            if (sqe.off as i64) < 0 || !matches!(sqe.op_flags as i32, 0..=5) {
+                return (SyscallError::EINVAL as i32, 0);
+            }
+            let Some(ref desc) = job.file else {
+                return (SyscallError::EBADF as i32, 0);
+            };
+            if desc.pipe_id().is_some()
+                || desc.as_any().is::<SocketFile>()
+                || desc.as_any().is::<UnixSocketFile>()
+                || desc.as_any().is::<NetlinkSocketFile>()
+                || desc.as_any().is::<PacketSocketFile>()
+                || desc.as_any().is::<super::vsock_sock::VsockSocketFile>()
+            {
+                return (SyscallError::ESPIPE as i32, 0);
+            }
+            match desc.stat() {
+                Ok(st) => {
+                    let ft = st.mode & S_IFMT;
+                    if ft == S_IFIFO || ft == S_IFSOCK {
+                        (SyscallError::ESPIPE as i32, 0)
+                    } else {
+                        (0, 0)
+                    }
+                }
                 Err(e) => (e as i32, 0),
             }
         }
@@ -3085,13 +3509,23 @@ fn submit_sqe_batch(
                             continue;
                         }
                         Ok(TimeoutArmOutcome::ImmediateTimeout) => {
-                            // Zero/already-elapsed linked timeout: cancel target if still live.
+                            // Zero/already-elapsed linked timeout: cancel target if still live
+                            // and NOT already committed to running I/O on `io-wq`.
                             let target_entry = {
                                 let mut reqs = state.async_reqs.lock();
                                 reqs.as_slice()
                                     .iter()
                                     .position(|r| r.req_id == target_id)
-                                    .and_then(|pos| reqs.remove(pos))
+                                    .and_then(|pos| {
+                                        if matches!(
+                                            reqs.as_slice()[pos].kind,
+                                            AsyncReqKind::IoWq { running: true, .. }
+                                        ) {
+                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                            return None;
+                                        }
+                                        reqs.remove(pos)
+                                    })
                             };
                             if let Some(t) = target_entry {
                                 finalize_removed_async_req(state, t, IORING_ERR_ECANCELED, 0);
@@ -3106,7 +3540,7 @@ fn submit_sqe_batch(
                                     link_broken = true;
                                 }
                             } else {
-                                // Target already completed before timeout could cancel it.
+                                // Target already completed or is actively executing I/O.
                                 publish_cqe(
                                     state,
                                     sqe.user_data,
@@ -3710,7 +4144,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         owner: Some(owner_ctx),
         closing: AtomicBool::new(false),
         poll_recheck_queued: AtomicBool::new(false),
-        poll_notify_seq: AtomicU64::new(1),
+        cq_posted_seq: AtomicU64::new(0),
         iowq_inflight: AtomicU32::new(0),
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -4916,7 +5350,12 @@ pub(super) fn sys_io_uring_enter(
             };
         }
         let _inflight = InflightGuard { state: &state };
-        submitted += submit_sqe_batch(&state, batch.as_slice(), false, submitter_ctx.as_ref());
+        submitted += submit_sqe_batch(
+            &state,
+            batch.as_slice(),
+            state.sqpoll_enabled,
+            submitter_ctx.as_ref(),
+        );
         drop(_inflight);
         if dequeue_err.is_some() || ring_empty {
             break;
@@ -5007,20 +5446,21 @@ pub(super) fn sys_io_uring_register_probe_fast_on_cpu(
     if arg.is_null() {
         return Some(Err(SyscallError::EFAULT));
     }
-    let valid = unsafe {
+    let sqpoll_enabled = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let Some(fd_obj) = files.get_fd_direct(fd_i32) else {
                 return Err(SyscallError::EBADF);
             };
-            if fd_obj.as_any().downcast_ref::<IoUringFile>().is_none() {
+            let Some(uring) = fd_obj.as_any().downcast_ref::<IoUringFile>() else {
                 return Err(SyscallError::EOPNOTSUPP);
-            }
-            Ok(())
+            };
+            Ok(uring.state.sqpoll_enabled)
         })
     };
-    if let Err(e) = valid {
-        return Some(Err(e));
-    }
+    let sqpoll_enabled = match sqpoll_enabled {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     let ops_len = (nr_args as usize).min(IORING_OP_LAST_KNOWN);
     let total_bytes = 16 + (nr_args as usize) * 8;
     let mut stack = [0u8; 16 + 64 * 8];
@@ -5030,7 +5470,7 @@ pub(super) fn sys_io_uring_register_probe_fast_on_cpu(
     for op in 0..ops_len {
         let off = 16 + op * 8;
         slice[off] = op as u8;
-        let flags: u16 = if io_uring_op_supported(op as u8) {
+        let flags: u16 = if io_uring_op_supported_for_ring(op as u8, sqpoll_enabled) {
             IO_URING_OP_SUPPORTED
         } else {
             0
@@ -5085,7 +5525,7 @@ pub(super) fn sys_io_uring_register(
             for op in 0..ops_len {
                 let off = 16 + op * 8;
                 slice[off] = op as u8;
-                let flags: u16 = if io_uring_op_supported(op as u8) {
+                let flags: u16 = if io_uring_op_supported_for_ring(op as u8, state.sqpoll_enabled) {
                     IO_URING_OP_SUPPORTED
                 } else {
                     0
@@ -13343,7 +13783,7 @@ mod uring_wave4_tests {
             owner: None,
             closing: AtomicBool::new(false),
             poll_recheck_queued: AtomicBool::new(false),
-            poll_notify_seq: AtomicU64::new(1),
+            cq_posted_seq: AtomicU64::new(0),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -13436,7 +13876,7 @@ mod uring_wave4_tests {
                     fixed: false,
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
-                    last_shot_seq: 0,
+                    notify_pending: true,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 999_999,
                     })
@@ -13467,10 +13907,7 @@ mod uring_wave4_tests {
         assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
 
         // 2. Arm a standalone TIMEOUT with target_events=2 and verify CQE-count completion.
-        let start_tail = state
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_TAIL)
-            .unwrap_or(0);
+        let start_seq = state.cq_posted_seq.load(Ordering::Acquire);
         let t_id = next_async_req_id().unwrap();
         // lint-fetch-add: allow
         state.inflight_sqes.fetch_add(1, Ordering::AcqRel);
@@ -13482,7 +13919,7 @@ mod uring_wave4_tests {
                 user_data: 0x2222,
                 kind: AsyncReqKind::Timeout {
                     deadline_ns: u64::MAX,
-                    start_cq_tail: start_tail,
+                    start_cq_seq: start_seq,
                     target_events: 2,
                     linked_target_id: None,
                     timer_gen: 0,
@@ -13517,7 +13954,7 @@ mod uring_wave4_tests {
                     fixed: false,
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
-                    last_shot_seq: 0,
+                    notify_pending: true,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 999_998,
                     })
@@ -13535,7 +13972,7 @@ mod uring_wave4_tests {
                 user_data: 0x3332,
                 kind: AsyncReqKind::Timeout {
                     deadline_ns: 500_000,
-                    start_cq_tail: 0,
+                    start_cq_seq: 0,
                     target_events: 0,
                     linked_target_id: Some(linked_poll_id),
                     timer_gen: 0,
@@ -13572,7 +14009,7 @@ mod uring_wave4_tests {
                         fixed: false,
                         watch_mask: crate::poll::POLLIN,
                         multishot: false,
-                        last_shot_seq: 0,
+                        notify_pending: true,
                         kind: Arc::try_new(super::poll::FdKind::EventFd {
                             eventfd_id: 999_997,
                         })
