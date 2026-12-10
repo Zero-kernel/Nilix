@@ -349,6 +349,8 @@ pub struct ShrinkOutcome {
     pub reclaimed: usize,
     /// Resident LRU entries actually examined (including promotions, dirty/pinned skips, and evictions).
     pub scanned: usize,
+    /// Referenced Inactive pages promoted to Active during this pass (ready for aging in the next round).
+    pub promoted: usize,
     /// True if a nonblocking pass bailed early due to `index` or `lru` lock contention.
     pub contended: bool,
     /// True if the pass ran out of reclaim candidates before hitting its scan budget.
@@ -665,28 +667,31 @@ impl LruList {
     /// - When `allow_active_demote` is `true` and the Inactive list is empty
     ///   (e.g., hard-cap admission or OOM direct reclaim), ages from `active_tail`
     ///   within the remaining `scan_budget`.
-    /// - Returns `(detached_candidate, extra_scanned)` where `extra_scanned`
-    ///   accounts for promotions/rotations performed before returning.
+    /// - Returns `(detached_candidate, extra_scanned, promoted)` where
+    ///   `extra_scanned` accounts for promotions/rotations performed before
+    ///   returning and `promoted` counts Inactive->Active promotions.
     fn detach_reclaim_candidate(
         &mut self,
         scan_budget: usize,
         allow_active_demote: bool,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, usize) {
         let mut scanned = 0usize;
+        let mut promoted = 0usize;
         while scanned < scan_budget {
             let idx = self.inactive_tail;
             if idx != u64::MAX {
                 if self.entries[idx as usize].referenced {
                     scanned += 1;
+                    promoted += 1;
                     self.unlink_node(idx);
                     self.entries[idx as usize].referenced = false;
                     self.link_front(idx, true);
                     continue;
                 }
-                return (self.detach(idx).map(|page| (idx, page)), scanned);
+                return (self.detach(idx).map(|page| (idx, page)), scanned, promoted);
             }
             if !allow_active_demote || self.active_tail == u64::MAX {
-                return (None, scanned);
+                return (None, scanned, promoted);
             }
             // Inactive is empty and active demotion is permitted: age one Active tail node.
             let act_idx = self.active_tail;
@@ -701,7 +706,7 @@ impl LruList {
                 self.link_front(act_idx, false);
             }
         }
-        (None, scanned)
+        (None, scanned, promoted)
     }
 
     /// Select and detach the next reclaim candidate from the Active list tail
@@ -1397,6 +1402,7 @@ impl GlobalPageCache {
 
         let start_epoch = self.oom_invalidation_epoch.load(Ordering::Acquire);
         let mut reclaimed = 0usize;
+        let mut saw_detached = false;
         let mut cursor_key: Option<(InodeId, PageIndex)> = None;
 
         for _ in 0..max_lock_holds {
@@ -1434,6 +1440,22 @@ impl GlobalPageCache {
                     }
                     cursor_key = Some(key);
                     examined += 1;
+                    // Skip nodes currently detached by an in-flight blocking
+                    // shrinker (between `detach()` and `index.write()`): such a
+                    // page still has strong_count == 2 (index + shrinker stack),
+                    // so only its owning shrinker may remove/release its slot.
+                    let lru_idx = page.lru_index.load(Ordering::Acquire);
+                    let lru_matches = lru_idx != u64::MAX
+                        && lru
+                            .entries
+                            .get(lru_idx as usize)
+                            .and_then(|entry| entry.entry.as_ref())
+                            .map(|entry| Arc::ptr_eq(entry, page))
+                            .unwrap_or(false);
+                    if !lru_matches {
+                        saw_detached = true;
+                        continue;
+                    }
                     if PageCacheEntry::can_reclaim(page) {
                         evict_keys[evict_len] = key;
                         evict_len += 1;
@@ -1446,11 +1468,8 @@ impl GlobalPageCache {
                 for &key in evict_keys.iter().take(evict_len) {
                     if let Some(indexed_arc) = cache_index.remove(&key) {
                         let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
-                        let lru_arc = if lru_idx != u64::MAX {
-                            lru.remove(lru_idx)
-                        } else {
-                            None
-                        };
+                        let lru_arc = lru.remove(lru_idx);
+                        debug_assert!(lru_arc.is_some());
                         batch[batch_len] = Some((indexed_arc, lru_arc));
                         batch_len += 1;
                     }
@@ -1475,7 +1494,8 @@ impl GlobalPageCache {
             }
             if done_all {
                 if reclaimed == 0
-                    && self.oom_invalidation_epoch.load(Ordering::Acquire) != start_epoch
+                    && (saw_detached
+                        || self.oom_invalidation_epoch.load(Ordering::Acquire) != start_epoch)
                 {
                     return (0, true);
                 }
@@ -1536,6 +1556,7 @@ impl GlobalPageCache {
         let mut contended = false;
         let mut exhausted = false;
         let mut scanned = 0usize;
+        let mut promoted = 0usize;
         let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
         let max_scan = match max_scan_budget {
             Some(budget) => budget,
@@ -1545,6 +1566,7 @@ impl GlobalPageCache {
             return ShrinkOutcome {
                 reclaimed: 0,
                 scanned: 0,
+                promoted: 0,
                 contended: false,
                 exhausted: resident == 0,
             };
@@ -1575,7 +1597,7 @@ impl GlobalPageCache {
                     contended = true;
                     break;
                 };
-                let (cand, extra_scanned, hit_exhausted) = if persist_sweep {
+                let (cand, extra_scanned, extra_promoted, hit_exhausted) = if persist_sweep {
                     self.select_persistent_candidate(&mut lru, remaining_budget)
                 } else {
                     Self::select_local_candidate(
@@ -1593,6 +1615,7 @@ impl GlobalPageCache {
                 };
                 self.sync_lru_counts(&lru);
                 scanned = scanned.saturating_add(extra_scanned);
+                promoted = promoted.saturating_add(extra_promoted);
                 if hit_exhausted {
                     exhausted = true;
                 }
@@ -1602,7 +1625,7 @@ impl GlobalPageCache {
                 drop(lru);
                 (cache_index, detached_idx, page)
             } else {
-                let (cand, extra_scanned, hit_exhausted) = {
+                let (cand, extra_scanned, extra_promoted, hit_exhausted) = {
                     let mut lru = self.lru.lock();
                     let res = Self::select_local_candidate(
                         &mut lru,
@@ -1620,6 +1643,7 @@ impl GlobalPageCache {
                     res
                 };
                 scanned = scanned.saturating_add(extra_scanned);
+                promoted = promoted.saturating_add(extra_promoted);
                 if hit_exhausted {
                     exhausted = true;
                 }
@@ -1691,6 +1715,7 @@ impl GlobalPageCache {
         ShrinkOutcome {
             reclaimed,
             scanned,
+            promoted,
             contended,
             exhausted,
         }
@@ -1713,42 +1738,46 @@ impl GlobalPageCache {
         local_owner_active_cursor: &mut Option<u64>,
         local_owner_active_cleared_ref: &mut bool,
         local_owner_active_second_pass: &mut bool,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, usize, bool) {
         let mut total_extra = 0usize;
+        let mut total_promoted = 0usize;
         loop {
             let budget = remaining_budget.saturating_sub(total_extra);
             if budget == 0 {
-                return (None, total_extra, false);
+                return (None, total_extra, total_promoted, false);
             }
             let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
             if rem_inact > 0 {
                 let step_budget = budget.min(rem_inact);
-                let (cand, extra, reached_end, cleared_ref) = if let Some(owner) = owner_cgroup_id {
-                    lru.detach_owner_reclaim_candidate(
-                        false,
-                        owner,
-                        step_budget,
-                        local_owner_inactive_cursor,
-                    )
-                } else {
-                    let (c, e) = lru.detach_reclaim_candidate(step_budget, false);
-                    (c, e, lru.inactive_tail == u64::MAX, false)
-                };
+                let (cand, extra, extra_promoted, reached_end, cleared_ref) =
+                    if let Some(owner) = owner_cgroup_id {
+                        let (c, e, end, clr) = lru.detach_owner_reclaim_candidate(
+                            false,
+                            owner,
+                            step_budget,
+                            local_owner_inactive_cursor,
+                        );
+                        (c, e, usize::from(clr), end, clr)
+                    } else {
+                        let (c, e, p) = lru.detach_reclaim_candidate(step_budget, false);
+                        (c, e, p, lru.inactive_tail == u64::MAX, false)
+                    };
                 let _ = cleared_ref;
                 total_extra = total_extra.saturating_add(extra);
+                total_promoted = total_promoted.saturating_add(extra_promoted);
                 let consumed = extra.saturating_add(usize::from(cand.is_some()));
                 let next_rem = rem_inact.saturating_sub(consumed);
                 *local_inactive_rem = Some(if reached_end { 0 } else { next_rem });
                 if cand.is_some() {
-                    return (cand, total_extra, false);
+                    return (cand, total_extra, total_promoted, false);
                 }
                 if *local_inactive_rem == Some(0) {
                     continue;
                 }
-                return (None, total_extra, false);
+                return (None, total_extra, total_promoted, false);
             }
             if !allow_active_demote {
-                return (None, total_extra, true);
+                return (None, total_extra, total_promoted, true);
             }
             let rem_act = *local_active_rem.get_or_insert(lru.active_count);
             if rem_act == 0 || lru.active_count == 0 {
@@ -1763,7 +1792,7 @@ impl GlobalPageCache {
                     *local_active_rem = Some(lru.active_count);
                     continue;
                 }
-                return (None, total_extra, true);
+                return (None, total_extra, total_promoted, true);
             }
             let (cand, extra, reached_end, cleared_ref) = if let Some(owner) = owner_cgroup_id {
                 lru.detach_owner_reclaim_candidate(
@@ -1786,7 +1815,7 @@ impl GlobalPageCache {
                 } else {
                     1
                 }));
-                return (cand, total_extra, false);
+                return (cand, total_extra, total_promoted, false);
             }
             if reached_end {
                 *local_active_rem = Some(0);
@@ -1801,7 +1830,7 @@ impl GlobalPageCache {
                     *local_active_rem = Some(lru.active_count);
                     continue;
                 }
-                return (None, total_extra, true);
+                return (None, total_extra, total_promoted, true);
             }
             if owner_cgroup_id.is_some() {
                 *local_active_rem = Some(rem_act.saturating_sub(extra));
@@ -1816,10 +1845,10 @@ impl GlobalPageCache {
                         *local_active_rem = Some(lru.active_count);
                         continue;
                     }
-                    return (None, total_extra, true);
+                    return (None, total_extra, total_promoted, true);
                 }
             }
-            return (None, total_extra, false);
+            return (None, total_extra, total_promoted, false);
         }
     }
 
@@ -1832,12 +1861,13 @@ impl GlobalPageCache {
         &self,
         lru: &mut LruList,
         remaining_budget: usize,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, usize, bool) {
         let mut total_extra = 0usize;
+        let mut total_promoted = 0usize;
         loop {
             let budget = remaining_budget.saturating_sub(total_extra);
             if budget == 0 {
-                return (None, total_extra, false);
+                return (None, total_extra, total_promoted, false);
             }
             match lru.sweep_phase {
                 SweepPhase::Idle => {
@@ -1852,7 +1882,7 @@ impl GlobalPageCache {
                     } else {
                         lru.sweep_exhausted = true;
                         lru.sweep_exhausted_epoch = epoch;
-                        return (None, total_extra, true);
+                        return (None, total_extra, total_promoted, true);
                     }
                 }
                 SweepPhase::Inactive if lru.sweep_remaining == 0 => {
@@ -1873,7 +1903,7 @@ impl GlobalPageCache {
                         lru.sweep_restarts = 0;
                         lru.sweep_exhausted = true;
                         lru.sweep_exhausted_epoch = now_epoch;
-                        return (None, total_extra, true);
+                        return (None, total_extra, total_promoted, true);
                     }
                 }
                 SweepPhase::Active if lru.sweep_remaining == 0 => {
@@ -1890,7 +1920,7 @@ impl GlobalPageCache {
                     lru.sweep_restarts = 0;
                     lru.sweep_exhausted = true;
                     lru.sweep_exhausted_epoch = now_epoch;
-                    return (None, total_extra, true);
+                    return (None, total_extra, total_promoted, true);
                 }
                 _ => {}
             }
@@ -1898,32 +1928,34 @@ impl GlobalPageCache {
             match lru.sweep_phase {
                 SweepPhase::Inactive => {
                     let step_budget = budget.min(lru.sweep_remaining);
-                    let (cand, extra) = lru.detach_reclaim_candidate(step_budget, false);
+                    let (cand, extra, extra_promoted) =
+                        lru.detach_reclaim_candidate(step_budget, false);
                     total_extra = total_extra.saturating_add(extra);
+                    total_promoted = total_promoted.saturating_add(extra_promoted);
                     lru.sweep_remaining = lru
                         .sweep_remaining
                         .saturating_sub(extra.saturating_add(usize::from(cand.is_some())));
                     if cand.is_some() {
-                        return (cand, total_extra, false);
+                        return (cand, total_extra, total_promoted, false);
                     }
                     if lru.sweep_remaining == 0 || lru.inactive_tail == u64::MAX {
                         lru.sweep_remaining = 0;
                         continue;
                     }
-                    return (None, total_extra, false);
+                    return (None, total_extra, total_promoted, false);
                 }
                 SweepPhase::Active => {
                     let (cand, extra) = lru.detach_active_reclaim_candidate(budget);
                     total_extra = total_extra.saturating_add(extra);
                     if cand.is_some() {
                         lru.sweep_remaining = lru.sweep_remaining.saturating_sub(1);
-                        return (cand, total_extra, false);
+                        return (cand, total_extra, total_promoted, false);
                     }
                     if lru.active_tail == u64::MAX {
                         lru.sweep_remaining = 0;
                         continue;
                     }
-                    return (None, total_extra, false);
+                    return (None, total_extra, total_promoted, false);
                 }
                 SweepPhase::Idle => unreachable!(),
             }

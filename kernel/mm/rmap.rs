@@ -320,6 +320,44 @@ impl RmapShard {
         None
     }
 
+    fn has_anon_huge_2m(&self, huge_head: u64) -> bool {
+        if !self.initialized || self.count == 0 {
+            return false;
+        }
+        let b = Self::bucket_idx(huge_head);
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == huge_head
+                && (slot.flags & (RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M))
+                    == (RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M)
+            {
+                return true;
+            }
+            cur = slot.hash_next;
+        }
+        false
+    }
+
+    fn has_anon_4k(&self, phys_addr: u64) -> bool {
+        if !self.initialized || self.count == 0 {
+            return false;
+        }
+        let b = Self::bucket_idx(phys_addr);
+        let mut cur = self.buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &self.slots[cur as usize];
+            if slot.phys_addr == phys_addr
+                && (slot.flags & RMAP_FLAG_ANON) != 0
+                && (slot.flags & RMAP_FLAG_HUGE_2M) == 0
+            {
+                return true;
+            }
+            cur = slot.hash_next;
+        }
+        false
+    }
+
     fn collect_matching(
         &self,
         key_phys: u64,
@@ -403,6 +441,40 @@ fn with_shard_lock<R>(shard: &AlignedRmapShard, f: impl FnOnce(&mut RmapShard) -
     }
 }
 
+/// Lock one or two shards in strictly ascending shard-index order (deadlock-free)
+/// with local interrupts disabled, passing `(shard_a, Some(shard_b))` when
+/// `idx_a != idx_b` or `(shard_a, None)` when both addresses hash to the same shard.
+#[inline]
+fn with_two_shard_locks<R>(
+    shards: &[AlignedRmapShard; RMAP_SHARDS],
+    idx_a: usize,
+    idx_b: usize,
+    f: impl FnOnce(&mut RmapShard, Option<&mut RmapShard>) -> R,
+) -> R {
+    let run = || {
+        if idx_a == idx_b {
+            let mut ga = shards[idx_a].0.lock();
+            f(&mut ga, None)
+        } else if idx_a < idx_b {
+            let mut ga = shards[idx_a].0.lock();
+            let mut gb = shards[idx_b].0.lock();
+            f(&mut ga, Some(&mut gb))
+        } else {
+            let mut gb = shards[idx_b].0.lock();
+            let mut ga = shards[idx_a].0.lock();
+            f(&mut ga, Some(&mut gb))
+        }
+    };
+    #[cfg(feature = "host_harness")]
+    {
+        run()
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(run)
+    }
+}
+
 /// Packed `split_state` layout: lower 16 bits hold the count of active
 /// concurrent `split_huge_2m` writers, upper 48 bits hold a monotonic split
 /// generation incremented on every writer entry and exit. Unlike an odd/even
@@ -460,10 +532,47 @@ impl RmapTable {
     }
 
     #[inline]
-    fn shard_for(&self, phys_addr: u64) -> &AlignedRmapShard {
+    fn shard_idx(phys_addr: u64) -> usize {
         let pfn = phys_addr >> 12;
-        let idx = ((pfn ^ (pfn >> 7)) as usize) & (RMAP_SHARDS - 1);
-        &self.shards[idx]
+        ((pfn ^ (pfn >> 7)) as usize) & (RMAP_SHARDS - 1)
+    }
+
+    #[inline]
+    fn shard_for(&self, phys_addr: u64) -> &AlignedRmapShard {
+        &self.shards[Self::shard_idx(phys_addr)]
+    }
+
+    /// Reconcile a single interior 4 KiB subpage `sub_phys` inside 2 MiB block
+    /// `huge_head` against `GLOBAL_LRU` while holding both shards in canonical
+    /// ascending shard-index order:
+    /// - If a covering 2 MiB anon mapping exists at `huge_head`, removes any
+    ///   redundant individual 4 KiB node for `sub_phys` (the huge head accounts
+    ///   for all 512 base pages).
+    /// - Otherwise, tracks `sub_phys` (1 base page, inheriting `active_hint`) if
+    ///   and only if `sub_phys` has at least one 4 KiB anon mapping.
+    fn reconcile_subpage_lru(&self, huge_head: u64, sub_phys: u64, active_hint: bool) {
+        let idx_sub = Self::shard_idx(sub_phys);
+        let idx_head = Self::shard_idx(huge_head);
+        with_two_shard_locks(&self.shards, idx_sub, idx_head, |sub_shard, head_opt| {
+            let huge_covered = match head_opt.as_deref() {
+                Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
+                None => sub_shard.has_anon_huge_2m(huge_head),
+            };
+            if huge_covered {
+                let _ = crate::reclaim::lru_untrack_page(sub_phys);
+            } else if sub_shard.has_anon_4k(sub_phys) {
+                crate::reclaim::lru_track_anon_sync(sub_phys, false, active_hint);
+            } else {
+                let _ = crate::reclaim::lru_untrack_page(sub_phys);
+            }
+        });
+    }
+
+    fn reconcile_block_subpages_lru(&self, huge_head: u64, active_hint: bool) {
+        let base_aligned = huge_head & !0x1f_ffff;
+        for i in 1..512usize {
+            self.reconcile_subpage_lru(base_aligned, base_aligned + (i as u64) * 4096, active_hint);
+        }
     }
 
     fn add_internal(
@@ -472,12 +581,67 @@ impl RmapTable {
         as_id: u64,
         va: usize,
         flags: u8,
+        sync_global_lru: bool,
     ) -> Result<ShardInsertOutcome, ()> {
         let phys_aligned = phys_addr & !0xfff;
         let va_aligned = va & !0xfff;
-        let res = with_shard_lock(self.shard_for(phys_aligned), |shard| {
-            shard.insert(phys_aligned, as_id, va_aligned, flags)
+        let huge_head = phys_aligned & !0x1f_ffff;
+        let idx_phys = Self::shard_idx(phys_aligned);
+        let idx_head = Self::shard_idx(huge_head);
+
+        let mut reconcile_after: Option<bool> = None;
+        let res = with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, head_opt| {
+            let had_huge_before = if phys_aligned == huge_head {
+                phys_shard.has_anon_huge_2m(huge_head)
+            } else {
+                false
+            };
+            let outcome = phys_shard.insert(phys_aligned, as_id, va_aligned, flags)?;
+            if sync_global_lru {
+                if phys_aligned == huge_head {
+                    let has_huge_after = phys_shard.has_anon_huge_2m(huge_head);
+                    let has_4k_after = phys_shard.has_anon_4k(huge_head);
+                    if !had_huge_before && has_huge_after {
+                        crate::reclaim::lru_track_anon_sync(huge_head, true, false);
+                        reconcile_after = Some(false);
+                    } else if had_huge_before && has_huge_after {
+                        if (flags & RMAP_FLAG_ANON) != 0 {
+                            let _ = crate::reclaim::lru_mark_accessed_sync(huge_head);
+                        }
+                    } else if had_huge_before && !has_huge_after {
+                        let was_active =
+                            crate::reclaim::lru_demote_huge_head_sync(huge_head, has_4k_after);
+                        reconcile_after = Some(was_active);
+                    } else if !outcome.had_anon_before && outcome.has_anon_after {
+                        crate::reclaim::lru_track_anon_sync(phys_aligned, false, false);
+                    } else if outcome.had_anon_before && outcome.has_anon_after {
+                        let _ = crate::reclaim::lru_mark_accessed_sync(phys_aligned);
+                    } else if outcome.had_anon_before && !outcome.has_anon_after {
+                        let _ = crate::reclaim::lru_untrack_page(phys_aligned);
+                    }
+                } else {
+                    let huge_covered = match head_opt.as_deref() {
+                        Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
+                        None => phys_shard.has_anon_huge_2m(huge_head),
+                    };
+                    if huge_covered {
+                        if (flags & RMAP_FLAG_ANON) != 0 {
+                            let _ = crate::reclaim::lru_mark_accessed_sync(huge_head);
+                        }
+                    } else if !outcome.had_anon_before && outcome.has_anon_after {
+                        crate::reclaim::lru_track_anon_sync(phys_aligned, false, false);
+                    } else if outcome.had_anon_before && outcome.has_anon_after {
+                        let _ = crate::reclaim::lru_mark_accessed_sync(phys_aligned);
+                    } else if outcome.had_anon_before && !outcome.has_anon_after {
+                        let _ = crate::reclaim::lru_untrack_page(phys_aligned);
+                    }
+                }
+            }
+            Ok(outcome)
         });
+        if let Some(active_hint) = reconcile_after {
+            self.reconcile_block_subpages_lru(huge_head, active_hint);
+        }
         match res {
             Ok(outcome) => {
                 if outcome.inserted_new {
@@ -493,12 +657,54 @@ impl RmapTable {
         }
     }
 
-    fn remove_internal(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<(u8, bool)> {
+    fn remove_internal(
+        &self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        sync_global_lru: bool,
+    ) -> Option<(u8, bool)> {
         let phys_aligned = phys_addr & !0xfff;
         let va_aligned = va & !0xfff;
-        let removed = with_shard_lock(self.shard_for(phys_aligned), |shard| {
-            shard.remove(phys_aligned, as_id, va_aligned)
-        });
+        let huge_head = phys_aligned & !0x1f_ffff;
+        let idx_phys = Self::shard_idx(phys_aligned);
+        let idx_head = Self::shard_idx(huge_head);
+
+        let mut reconcile_after: Option<bool> = None;
+        let removed =
+            with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, head_opt| {
+                let had_huge_before = if phys_aligned == huge_head {
+                    phys_shard.has_anon_huge_2m(huge_head)
+                } else {
+                    false
+                };
+                let rem = phys_shard.remove(phys_aligned, as_id, va_aligned)?;
+                if sync_global_lru {
+                    if phys_aligned == huge_head {
+                        let has_huge_after = phys_shard.has_anon_huge_2m(huge_head);
+                        let has_4k_after = phys_shard.has_anon_4k(huge_head);
+                        if had_huge_before && !has_huge_after {
+                            let was_active =
+                                crate::reclaim::lru_demote_huge_head_sync(huge_head, has_4k_after);
+                            reconcile_after = Some(was_active);
+                        } else if !has_huge_after && (rem.0 & RMAP_FLAG_ANON) != 0 && !rem.1 {
+                            let _ = crate::reclaim::lru_untrack_page(phys_aligned);
+                        }
+                    } else if (rem.0 & RMAP_FLAG_ANON) != 0 && !rem.1 {
+                        let huge_covered = match head_opt.as_deref() {
+                            Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
+                            None => phys_shard.has_anon_huge_2m(huge_head),
+                        };
+                        if !huge_covered {
+                            let _ = crate::reclaim::lru_untrack_page(phys_aligned);
+                        }
+                    }
+                }
+                Some(rem)
+            });
+        if let Some(active_hint) = reconcile_after {
+            self.reconcile_block_subpages_lru(huge_head, active_hint);
+        }
         if removed.is_some() {
             self.active_entries.fetch_sub(1, Ordering::Relaxed);
             self.removals.fetch_add(1, Ordering::Relaxed);
@@ -506,11 +712,45 @@ impl RmapTable {
         removed
     }
 
-    fn remove_all_internal(&self, phys_addr: u64) -> (usize, bool) {
+    fn remove_all_internal(&self, phys_addr: u64, sync_global_lru: bool) -> (usize, bool) {
         let phys_aligned = phys_addr & !0xfff;
-        let (removed, had_anon) = with_shard_lock(self.shard_for(phys_aligned), |shard| {
-            shard.remove_all_for_frame(phys_aligned)
-        });
+        let huge_head = phys_aligned & !0x1f_ffff;
+        let idx_phys = Self::shard_idx(phys_aligned);
+        let idx_head = Self::shard_idx(huge_head);
+
+        let mut reconcile_after: Option<bool> = None;
+        let (removed, had_anon) =
+            with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, head_opt| {
+                let had_huge_before = if phys_aligned == huge_head {
+                    phys_shard.has_anon_huge_2m(huge_head)
+                } else {
+                    false
+                };
+                let (removed, had_anon) = phys_shard.remove_all_for_frame(phys_aligned);
+                if sync_global_lru {
+                    if phys_aligned == huge_head && had_huge_before {
+                        let was_active =
+                            crate::reclaim::lru_demote_huge_head_sync(huge_head, false);
+                        reconcile_after = Some(was_active);
+                    } else if had_anon {
+                        let huge_covered = if phys_aligned == huge_head {
+                            false
+                        } else {
+                            match head_opt.as_deref() {
+                                Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
+                                None => phys_shard.has_anon_huge_2m(huge_head),
+                            }
+                        };
+                        if !huge_covered {
+                            let _ = crate::reclaim::lru_untrack_page(phys_aligned);
+                        }
+                    }
+                }
+                (removed, had_anon)
+            });
+        if let Some(active_hint) = reconcile_after {
+            self.reconcile_block_subpages_lru(huge_head, active_hint);
+        }
         if removed > 0 {
             self.active_entries.fetch_sub(removed, Ordering::Relaxed);
             self.removals.fetch_add(removed as u64, Ordering::Relaxed);
@@ -521,17 +761,18 @@ impl RmapTable {
     /// Record that address space `as_id` maps physical frame `phys_addr` at `va`.
     /// Returns `true` on insert or idempotent update, `false` on shard overflow.
     pub fn add(&self, phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
-        self.add_internal(phys_addr, as_id, va, flags).is_ok()
+        self.add_internal(phys_addr, as_id, va, flags, false)
+            .is_ok()
     }
 
     /// Remove the reverse mapping `(phys_addr, as_id, va)`.
     pub fn remove(&self, phys_addr: u64, as_id: u64, va: usize) -> bool {
-        self.remove_internal(phys_addr, as_id, va).is_some()
+        self.remove_internal(phys_addr, as_id, va, false).is_some()
     }
 
     /// Remove all reverse mappings referencing `phys_addr` (e.g., on final frame free).
     pub fn remove_all_for_frame(&self, phys_addr: u64) -> usize {
-        self.remove_all_internal(phys_addr).0
+        self.remove_all_internal(phys_addr, false).0
     }
 
     /// Look up the classification flags for a specific `(phys_addr, as_id, va)` mapping
@@ -574,23 +815,24 @@ impl RmapTable {
         let leaf_flags = sub_flags & !RMAP_FLAG_HUGE_2M;
 
         let _guard = SplitWriterGuard::enter(&self.split_state);
-        // Install subpages 1..512 FIRST, then atomically update the head entry
-        // (page 0) in place from `HUGE_2M` to `leaf_flags` under its shard lock.
+        // Install subpages 1..512 FIRST (while `base_aligned` still holds the
+        // covering 2 MiB entry, so LRU accounting remains at 512 base pages),
+        // then atomically update the head entry (page 0) in place from
+        // `HUGE_2M` to `leaf_flags`. If no other 2 MiB anon mapping covers
+        // `base_aligned`, `add_internal` shrinks page 0 from 512 -> 1 and
+        // reconciles subpages 1..512 so total active/inactive anon base pages
+        // remain invariant across the split.
         for i in 1..512usize {
             let sub_phys = base_aligned + (i as u64) * 4096;
-            if let Ok(outcome) =
-                self.add_internal(sub_phys, as_id, va_aligned + i * 4096, leaf_flags)
-            {
-                if sync_global_lru {
-                    sync_global_lru_on_insert(sub_phys, outcome);
-                }
-            }
+            let _ = self.add_internal(
+                sub_phys,
+                as_id,
+                va_aligned + i * 4096,
+                leaf_flags,
+                sync_global_lru,
+            );
         }
-        if let Ok(outcome) = self.add_internal(base_aligned, as_id, va_aligned, leaf_flags) {
-            if sync_global_lru {
-                sync_global_lru_on_insert(base_aligned, outcome);
-            }
-        }
+        let _ = self.add_internal(base_aligned, as_id, va_aligned, leaf_flags, sync_global_lru);
     }
 
     /// Atomically replace a single 2 MiB huge reverse-mapping entry with 512
@@ -757,43 +999,18 @@ impl RmapTable {
 /// Global kernel physical reverse-mapping table (`.bss`, zero heap).
 static KERNEL_RMAP: RmapTable = RmapTable::new();
 
-/// Keep `GLOBAL_LRU` synchronized with anonymous physical frame residency
-/// strictly outside any `RmapShard` lock. Fork-shared or re-mapped frames
-/// promote via `lru_mark_accessed` instead of double-inserting.
-#[inline]
-fn sync_global_lru_on_insert(phys_addr: u64, outcome: ShardInsertOutcome) {
-    let phys_aligned = phys_addr & !0xfff;
-    if !outcome.had_anon_before && outcome.has_anon_after {
-        crate::reclaim::lru_track_page(phys_aligned, crate::reclaim::LruPageKind::Anon);
-    } else if outcome.had_anon_before && outcome.has_anon_after {
-        let _ = crate::reclaim::lru_mark_accessed(phys_aligned);
-    } else if outcome.had_anon_before && !outcome.has_anon_after {
-        let _ = crate::reclaim::lru_untrack_page(phys_aligned);
-    }
-}
-
 #[inline]
 pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
-    match KERNEL_RMAP.add_internal(phys_addr, as_id, va, flags) {
-        Ok(outcome) => {
-            sync_global_lru_on_insert(phys_addr, outcome);
-            true
-        }
-        Err(()) => false,
-    }
+    KERNEL_RMAP
+        .add_internal(phys_addr, as_id, va, flags, true)
+        .is_ok()
 }
 
 #[inline]
 pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
-    match KERNEL_RMAP.remove_internal(phys_addr, as_id, va) {
-        Some((removed_flags, has_remaining_anon)) => {
-            if (removed_flags & RMAP_FLAG_ANON) != 0 && !has_remaining_anon {
-                let _ = crate::reclaim::lru_untrack_page(phys_addr & !0xfff);
-            }
-            true
-        }
-        None => false,
-    }
+    KERNEL_RMAP
+        .remove_internal(phys_addr, as_id, va, true)
+        .is_some()
 }
 
 #[inline]
@@ -803,11 +1020,7 @@ pub fn rmap_split_huge_2m(base_phys: u64, as_id: u64, va_2m: usize, sub_flags: u
 
 #[inline]
 pub fn rmap_remove_all_for_frame(phys_addr: u64) -> usize {
-    let (removed, had_anon) = KERNEL_RMAP.remove_all_internal(phys_addr);
-    if had_anon {
-        let _ = crate::reclaim::lru_untrack_page(phys_addr & !0xfff);
-    }
-    removed
+    KERNEL_RMAP.remove_all_internal(phys_addr, true).0
 }
 
 #[inline]
@@ -893,6 +1106,93 @@ mod tests {
         assert!(rmap_remove(gframe, 1002, 0x6000_0000));
         // Final anon mapping removed -> untracked from GLOBAL_LRU.
         assert!(!crate::reclaim::lru_mark_accessed(gframe));
+
+        // Verify 2 MiB anonymous huge-page LRU accounting in base-page units
+        // (512 pages) across fork alias, partial split, CoW replacement, and
+        // huge-alias unmap without jumping or leaking counts.
+        let hbase = 0x0200_0000u64;
+        let cow_frame = 0x0240_0000u64;
+        let count_range = || {
+            let (ha, hi) = crate::reclaim::lru_anon_pages_in_range(hbase, 512);
+            let (ca, ci) = crate::reclaim::lru_anon_pages_in_range(cow_frame, 1);
+            (ha + ca, hi + ci)
+        };
+        assert_eq!(count_range(), (0, 0));
+
+        // 1. Install one 2 MiB anonymous mapping -> 512 inactive base pages.
+        assert!(rmap_add(
+            hbase,
+            2001,
+            0x7000_0000,
+            RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
+        ));
+        assert_eq!(count_range(), (0, 512));
+
+        // 2. Fork alias of the same 2 MiB mapping -> still 512 (no double count).
+        assert!(rmap_add(
+            hbase,
+            2002,
+            0x7000_0000,
+            RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M | RMAP_FLAG_SHARED
+        ));
+        let (a2, i2) = count_range();
+        assert_eq!(a2 + i2, 512);
+
+        // 3. Parent splits its 2 MiB mapping while child still maps 2 MiB -> still 512.
+        rmap_split_huge_2m(hbase, 2001, 0x7000_0000, RMAP_FLAG_ANON);
+        let (a3, i3) = count_range();
+        assert_eq!(a3 + i3, 512);
+
+        // 4. Parent CoW-replaces subpage #5 with a fresh 4 KiB frame -> 513.
+        assert!(rmap_remove(hbase + 5 * 4096, 2001, 0x7000_0000 + 5 * 4096));
+        assert!(rmap_add(
+            cow_frame,
+            2001,
+            0x7000_0000 + 5 * 4096,
+            RMAP_FLAG_ANON
+        ));
+        let (a4, i4) = count_range();
+        assert_eq!(a4 + i4, 513);
+
+        // 5. Child unmaps its 2 MiB alias -> subpage #5 now unmapped, 511 original
+        //    subpages + 1 CoW frame remain -> 512 exact!
+        assert!(rmap_remove(hbase, 2002, 0x7000_0000));
+        let (a5, i5) = count_range();
+        assert_eq!(a5 + i5, 512);
+
+        // 6. Clean up all remaining parent mappings -> back to 0!
+        for i in 0..512usize {
+            if i != 5 {
+                assert!(rmap_remove(
+                    hbase + (i as u64) * 4096,
+                    2001,
+                    0x7000_0000 + i * 4096
+                ));
+            }
+        }
+        assert!(rmap_remove(cow_frame, 2001, 0x7000_0000 + 5 * 4096));
+        assert_eq!(count_range(), (0, 0));
+
+        // 7. Single-owner Active 2 MiB huge page split preserves exact 512 Active pages.
+        assert!(rmap_add(
+            hbase,
+            2003,
+            0x7200_0000,
+            RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
+        ));
+        assert!(crate::reclaim::lru_mark_accessed(hbase));
+        assert!(crate::reclaim::lru_mark_accessed(hbase));
+        assert_eq!(count_range(), (512, 0));
+        rmap_split_huge_2m(hbase, 2003, 0x7200_0000, RMAP_FLAG_ANON);
+        assert_eq!(count_range(), (512, 0));
+        for i in 0..512usize {
+            assert!(rmap_remove(
+                hbase + (i as u64) * 4096,
+                2003,
+                0x7200_0000 + i * 4096
+            ));
+        }
+        assert_eq!(count_range(), (0, 0));
     }
 
     #[test]

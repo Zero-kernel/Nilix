@@ -406,7 +406,11 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 }
                 let now_ms = crate::time::current_timestamp_ms();
                 let flushed = mm::page_cache::maybe_run_background_writeback_no_evict(now_ms);
-                let more_work = out.contended || !out.exhausted || aged_scanned > 0 || flushed > 0;
+                let more_work = out.contended
+                    || !out.exhausted
+                    || aged_scanned > 0
+                    || out.promoted > 0
+                    || flushed > 0;
                 (
                     aged_scanned.saturating_add(out.scanned),
                     lru_stolen,

@@ -90,6 +90,8 @@ const LIST_FREE: u8 = 0;
 const LIST_INACTIVE: u8 = 1;
 const LIST_ACTIVE: u8 = 2;
 
+const HUGE_2M_BASE_PAGES: usize = 512;
+
 #[derive(Clone, Copy)]
 struct LruNode {
     phys_addr: u64,
@@ -99,6 +101,10 @@ struct LruNode {
     kind: LruPageKind,
     list: u8,
     referenced: bool,
+    /// `true` when this node accounts for a resident 2 MiB huge page (512 × 4 KiB
+    /// base pages) rather than a single 4 KiB base page. Fits in struct padding
+    /// (zero extra `.bss` footprint).
+    is_huge_2m: bool,
 }
 
 impl LruNode {
@@ -114,6 +120,7 @@ impl LruNode {
             kind: LruPageKind::Anon,
             list: LIST_FREE,
             referenced: false,
+            is_huge_2m: false,
         }
     }
 
@@ -126,6 +133,16 @@ impl LruNode {
             kind: LruPageKind::File,
             list: LIST_FREE,
             referenced: false,
+            is_huge_2m: false,
+        }
+    }
+
+    #[inline]
+    const fn page_weight(&self) -> usize {
+        if self.is_huge_2m {
+            HUGE_2M_BASE_PAGES
+        } else {
+            1
         }
     }
 }
@@ -142,6 +159,8 @@ struct LruCore {
     inactive_tail: u32,
     active_head: u32,
     active_tail: u32,
+    active_nodes: usize,
+    inactive_nodes: usize,
     active_anon: usize,
     inactive_anon: usize,
     active_file: usize,
@@ -157,6 +176,8 @@ impl LruCore {
             inactive_tail: 0,
             active_head: 0,
             active_tail: 0,
+            active_nodes: 0,
+            inactive_nodes: 0,
             active_anon: 0,
             inactive_anon: 0,
             active_file: 0,
@@ -217,23 +238,33 @@ impl LruCore {
     }
 
     #[inline]
-    fn inc_counter(&mut self, list: u8, kind: LruPageKind) {
+    fn inc_counter(&mut self, list: u8, kind: LruPageKind, weight: usize) {
+        match list {
+            LIST_ACTIVE => self.active_nodes += 1,
+            LIST_INACTIVE => self.inactive_nodes += 1,
+            _ => return,
+        }
         match (list, kind) {
-            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon += 1,
-            (LIST_ACTIVE, LruPageKind::File) => self.active_file += 1,
-            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon += 1,
-            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file += 1,
+            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon += weight,
+            (LIST_ACTIVE, LruPageKind::File) => self.active_file += weight,
+            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon += weight,
+            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file += weight,
             _ => {}
         }
     }
 
     #[inline]
-    fn dec_counter(&mut self, list: u8, kind: LruPageKind) {
+    fn dec_counter(&mut self, list: u8, kind: LruPageKind, weight: usize) {
+        match list {
+            LIST_ACTIVE => self.active_nodes -= 1,
+            LIST_INACTIVE => self.inactive_nodes -= 1,
+            _ => return,
+        }
         match (list, kind) {
-            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon -= 1,
-            (LIST_ACTIVE, LruPageKind::File) => self.active_file -= 1,
-            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon -= 1,
-            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file -= 1,
+            (LIST_ACTIVE, LruPageKind::Anon) => self.active_anon -= weight,
+            (LIST_ACTIVE, LruPageKind::File) => self.active_file -= weight,
+            (LIST_INACTIVE, LruPageKind::Anon) => self.inactive_anon -= weight,
+            (LIST_INACTIVE, LruPageKind::File) => self.inactive_file -= weight,
             _ => {}
         }
     }
@@ -302,11 +333,12 @@ impl LruCore {
         nodes[idx as usize].prev = LRU_NONE;
         nodes[idx as usize].next = LRU_NONE;
         nodes[idx as usize].list = LIST_FREE;
-        self.dec_counter(node.list, node.kind);
+        self.dec_counter(node.list, node.kind, node.page_weight());
     }
 
     fn list_push_front(&mut self, nodes: &mut [LruNode], idx: u32, target_list: u8) {
         let kind = nodes[idx as usize].kind;
+        let weight = nodes[idx as usize].page_weight();
         let (head, tail) = match target_list {
             LIST_INACTIVE => (&mut self.inactive_head, &mut self.inactive_tail),
             LIST_ACTIVE => (&mut self.active_head, &mut self.active_tail),
@@ -322,7 +354,7 @@ impl LruCore {
             *tail = idx;
         }
         *head = idx;
-        self.inc_counter(target_list, kind);
+        self.inc_counter(target_list, kind, weight);
     }
 
     fn free_slot(&mut self, nodes: &mut [LruNode], buckets: &mut [u32], idx: u32) {
@@ -349,10 +381,23 @@ impl LruCore {
             self.list_unlink(nodes, existing);
             nodes[existing as usize].kind = kind;
             nodes[existing as usize].referenced = false;
+            nodes[existing as usize].is_huge_2m = false;
             self.list_push_front(nodes, existing, LIST_INACTIVE);
             return;
         }
 
+        self.insert_fresh_node(nodes, buckets, phys_aligned, kind, false, LIST_INACTIVE);
+    }
+
+    fn insert_fresh_node(
+        &mut self,
+        nodes: &mut [LruNode],
+        buckets: &mut [u32],
+        phys_aligned: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        target_list: u8,
+    ) {
         if self.free_head == LRU_NONE {
             let _ = self.evict_cold(nodes, buckets, 1, None);
             // If every single page was referenced and promoted on the first pass,
@@ -381,15 +426,112 @@ impl LruCore {
             kind,
             list: LIST_FREE,
             referenced: false,
+            is_huge_2m,
         };
         self.hash_insert(nodes, buckets, idx, phys_aligned);
-        self.list_push_front(nodes, idx, LIST_INACTIVE);
+        self.list_push_front(nodes, idx, target_list);
+    }
+
+    /// Ensure `phys_addr` is tracked with the specified `kind` and `is_huge_2m`
+    /// weight. If already tracked with identical `(kind, is_huge_2m)`, preserves
+    /// its current Active/Inactive list and reference bit untouched. If its
+    /// weight changes (e.g., 4 KiB <-> 2 MiB), updates its weight in place while
+    /// preserving its Active/Inactive list placement.
+    fn upsert_page(
+        &mut self,
+        nodes: &mut [LruNode],
+        buckets: &mut [u32],
+        phys_addr: u64,
+        kind: LruPageKind,
+        is_huge_2m: bool,
+        active_hint: bool,
+    ) {
+        self.ensure_init(nodes, buckets);
+        let phys_aligned = phys_addr & !0xfff;
+        if let Some(existing) = self.hash_find(nodes, buckets, phys_aligned) {
+            let cur = nodes[existing as usize];
+            if cur.kind == kind && cur.is_huge_2m == is_huge_2m {
+                return;
+            }
+            let prev_list = cur.list;
+            let prev_ref = cur.referenced;
+            self.list_unlink(nodes, existing);
+            nodes[existing as usize].kind = kind;
+            nodes[existing as usize].is_huge_2m = is_huge_2m;
+            nodes[existing as usize].referenced = prev_ref;
+            self.list_push_front(nodes, existing, prev_list);
+            return;
+        }
+        let target_list = if active_hint {
+            LIST_ACTIVE
+        } else {
+            LIST_INACTIVE
+        };
+        self.insert_fresh_node(nodes, buckets, phys_aligned, kind, is_huge_2m, target_list);
+    }
+
+    /// Transition a 2 MiB huge head node when its last covering 2 MiB anon
+    /// mapping is removed or split:
+    /// - If `keep_page0_4k` is `true`, shrinks its weight from 512 to 1 in place
+    ///   while preserving its Active/Inactive list placement.
+    /// - Otherwise removes the head node completely.
+    /// Returns `true` if the huge head was on `LIST_ACTIVE` prior to transition.
+    fn demote_huge_head(
+        &mut self,
+        nodes: &mut [LruNode],
+        buckets: &mut [u32],
+        base_phys: u64,
+        keep_page0_4k: bool,
+    ) -> bool {
+        let base_aligned = base_phys & !0x1f_ffff;
+        let Some(idx) = self.hash_find(nodes, buckets, base_aligned) else {
+            if keep_page0_4k {
+                self.ensure_init(nodes, buckets);
+                self.insert_fresh_node(
+                    nodes,
+                    buckets,
+                    base_aligned,
+                    LruPageKind::Anon,
+                    false,
+                    LIST_INACTIVE,
+                );
+            }
+            return false;
+        };
+        let cur = nodes[idx as usize];
+        let was_active = cur.list == LIST_ACTIVE;
+        if keep_page0_4k {
+            if cur.is_huge_2m || cur.kind != LruPageKind::Anon {
+                let prev_list = cur.list;
+                let prev_ref = cur.referenced;
+                self.list_unlink(nodes, idx);
+                nodes[idx as usize].kind = LruPageKind::Anon;
+                nodes[idx as usize].is_huge_2m = false;
+                nodes[idx as usize].referenced = prev_ref;
+                self.list_push_front(nodes, idx, prev_list);
+            }
+        } else {
+            self.free_slot(nodes, buckets, idx);
+        }
+        was_active
     }
 
     fn mark_accessed(&mut self, nodes: &mut [LruNode], buckets: &[u32], phys_addr: u64) -> bool {
         let phys_aligned = phys_addr & !0xfff;
-        let Some(idx) = self.hash_find(nodes, buckets, phys_aligned) else {
-            return false;
+        let idx = match self.hash_find(nodes, buckets, phys_aligned) {
+            Some(i) => i,
+            None => {
+                // If `phys_aligned` is an interior subpage of a tracked 2 MiB
+                // huge node, credit the access to the covering huge head.
+                let huge_head = phys_aligned & !0x1f_ffff;
+                if huge_head == phys_aligned {
+                    return false;
+                }
+                match self.hash_find(nodes, buckets, huge_head) {
+                    Some(hi) if nodes[hi as usize].is_huge_2m => hi,
+                    _ => return false,
+                }
+            }
         };
         let list = nodes[idx as usize].list;
         let was_ref = nodes[idx as usize].referenced;
@@ -428,7 +570,7 @@ impl LruCore {
             return 0;
         }
         let mut demoted = 0usize;
-        let scan = nr_to_scan.min(self.active_len());
+        let scan = nr_to_scan.min(self.active_nodes);
         for _ in 0..scan {
             let idx = self.active_tail;
             if idx == LRU_NONE {
@@ -463,15 +605,15 @@ impl LruCore {
         };
         let mut evicted = 0usize;
         let max_scan = self
-            .inactive_len()
-            .saturating_add(self.active_len())
+            .inactive_nodes
+            .saturating_add(self.active_nodes)
             .saturating_mul(2)
             .max(target);
         let mut scanned = 0usize;
         while evicted < target && scanned < max_scan {
             let idx = self.inactive_tail;
             if idx == LRU_NONE {
-                if self.active_len() == 0 || self.shrink_active_list(nodes, target.max(4)) == 0 {
+                if self.active_nodes == 0 || self.shrink_active_list(nodes, target.max(4)) == 0 {
                     break;
                 }
                 continue;
@@ -641,10 +783,66 @@ pub fn lru_track_page(phys_addr: u64, kind: LruPageKind) {
     });
 }
 
+/// Synchronously ensure an anonymous physical frame (4 KiB or 2 MiB huge page)
+/// is tracked in `GLOBAL_LRU` under the IRQ-safe leaf lock. Intended to be
+/// invoked while holding the frame's `RmapShard` lock so per-frame rmap and LRU
+/// transitions are strictly serialized.
+pub(crate) fn lru_track_anon_sync(phys_addr: u64, is_huge_2m: bool, active_hint: bool) {
+    with_global_lru(|g| {
+        g.core.upsert_page(
+            &mut g.nodes,
+            &mut g.buckets,
+            phys_addr,
+            LruPageKind::Anon,
+            is_huge_2m,
+            active_hint,
+        );
+    });
+}
+
+/// Synchronously demote or remove a 2 MiB anonymous huge head node under the
+/// IRQ-safe leaf lock when its last covering 2 MiB rmap entry disappears.
+/// Returns `true` if the huge node was on `LIST_ACTIVE` prior to transition.
+pub(crate) fn lru_demote_huge_head_sync(base_phys: u64, keep_page0_4k: bool) -> bool {
+    with_global_lru(|g| {
+        g.core
+            .demote_huge_head(&mut g.nodes, &mut g.buckets, base_phys, keep_page0_4k)
+    })
+}
+
 /// Record an access to `phys_addr` in the global 2-list LRU (second-chance promotion).
 pub fn lru_mark_accessed(phys_addr: u64) -> bool {
     try_with_global_lru(|g| g.core.mark_accessed(&mut g.nodes, &g.buckets, phys_addr))
         .unwrap_or(false)
+}
+
+/// Synchronously record an access to `phys_addr` under the IRQ-safe leaf lock
+/// (used from rmap transitions serialized under `RmapShard`).
+pub(crate) fn lru_mark_accessed_sync(phys_addr: u64) -> bool {
+    with_global_lru(|g| g.core.mark_accessed(&mut g.nodes, &g.buckets, phys_addr))
+}
+
+#[cfg(test)]
+pub(crate) fn lru_anon_pages_in_range(start_phys: u64, pages: usize) -> (usize, usize) {
+    with_global_lru(|g| {
+        let mut active = 0usize;
+        let mut inactive = 0usize;
+        let base = start_phys & !0xfff;
+        for i in 0..pages {
+            let p = base + (i as u64) * 4096;
+            if let Some(idx) = g.core.hash_find(&g.nodes, &g.buckets, p) {
+                let node = g.nodes[idx as usize];
+                if node.kind == LruPageKind::Anon {
+                    match node.list {
+                        LIST_ACTIVE => active += node.page_weight(),
+                        LIST_INACTIVE => inactive += node.page_weight(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (active, inactive)
+    })
 }
 
 /// Remove `phys_addr` from the global 2-list LRU when freed or evicted.
