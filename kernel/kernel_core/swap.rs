@@ -1201,14 +1201,6 @@ fn swap_out_user_range_inner(
 
         let virt = VirtAddr::new(cur as u64);
 
-        // Keep pages holding any thread's registered `clear_child_tid` word
-        // resident so exit teardown under `with_temporary_address_space` (IF=0)
-        // never faults on a Swap PTE and skips waking joiners.
-        if crate::process::mm_has_clear_child_tid_on_page(&pinned_mm, cur) {
-            cur += 4096;
-            continue;
-        }
-
         // Step 1a: Validate VMA + PTE (and candidate phys/as_id if provided),
         // then quiesce concurrent writers via transient write-protection
         // (`PTE_SWAP_WP`, clearing `WRITABLE` and `DIRTY`) so no CPU can store
@@ -1237,11 +1229,15 @@ fn swap_out_user_range_inner(
             let root_phys = orig_root_phys;
             let user_root_phys = proc.user_memory_space as u64;
             let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
+            let ctid = proc.clear_child_tid as usize;
+            let self_clear_tid_on_page =
+                ctid != 0 && ctid < cur.saturating_add(4096) && ctid.saturating_add(4) > cur;
             let mm_guard = proc.mm.lock();
             if mm_guard.fork_in_progress {
                 return Ok(swapped_out);
             }
-            if (mm_guard.vvar_va != 0 && cur == mm_guard.vvar_va)
+            if self_clear_tid_on_page
+                || (mm_guard.vvar_va != 0 && cur == mm_guard.vvar_va)
                 || (mm_guard.vdso_va != 0 && cur == mm_guard.vdso_va)
                 || mm_guard.is_secret_page(cur)
                 || mm_guard.is_range_sealed(cur, cur + 4096)
@@ -1400,6 +1396,15 @@ fn swap_out_user_range_inner(
             was_writable: cand_was_writable,
             active: cand_wp_installed,
         };
+
+        // Check sibling threads' `clear_child_tid` registrations ONLY once we
+        // have confirmed a real resident candidate (never on untouched lazy
+        // anonymous pages) so `MADV_PAGEOUT` over large sparse mappings stays
+        // free of per-page `PROCESS_TABLE` scans.
+        if crate::process::mm_has_clear_child_tid_on_page(&pinned_mm, cur) {
+            cur += 4096;
+            continue;
+        }
 
         // Complete TLB shootdown across all CPUs BEFORE snapshotting so NO CPU
         // retains a writable TLB entry for `virt`.
