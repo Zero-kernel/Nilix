@@ -1084,7 +1084,7 @@ def main():
     args.artifacts.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=args.artifacts.resolve()))
     result = {"status": 2, "static": "not-run", "dynamic": "not-run",
-              "full_isolation": True, "compiler_retpoline": "unsupported",
+              "full_isolation": False, "compiler_retpoline": "unsupported",
               "scope": "full KPTI dual-root isolation; no speculative-side-channel or physical-hardware qualification"}
     write_json(output / "command.json", sys.argv)
     active_stage = "static"
@@ -1130,6 +1130,7 @@ def main():
             require(bool(anchor_bytes), "retained relocation anchor has no instruction bytes")
             result["runtime"] = runtime(args, output, sites, identity["kernel_elf"]["sha256"], linked, anchor_bytes)
             result["dynamic"] = "pass"
+            result["full_isolation"] = True
         else:
             result["limitation"] = "runtime mapping and actual CR3 transitions not run; use --runtime"
     except ProofFailure as error:
@@ -1149,7 +1150,8 @@ def main():
         (output / "gate.status").write_text(str(result["status"]) + "\n")
         write_json(output / "artifacts.sha256.json", {str(path.relative_to(output)): digest(path)
                    for path in sorted(output.rglob("*")) if path.is_file()})
-        print(f"MITIGATION-PROOF status={result['status']} static={result['static']} dynamic={result['dynamic']} full_isolation=true retpoline=unsupported artifacts={output}")
+        full_iso = str(result["full_isolation"]).lower()
+        print(f"MITIGATION-PROOF status={result['status']} static={result['static']} dynamic={result['dynamic']} full_isolation={full_iso} retpoline=unsupported artifacts={output}")
         if "error" in result:
             print(result["error"])
     return result["status"]

@@ -23,6 +23,7 @@ const PRESENT: u64 = 1;
 const WRITABLE: u64 = 2;
 const USER: u64 = 4;
 const HUGE: u64 = 1 << 7;
+const NO_EXECUTE: u64 = 1 << 63;
 
 /// Caller owns both roots and their stable table hierarchy through this read.
 /// Volatile loads also tolerate hardware updates of the accessed/dirty bits.
@@ -144,6 +145,53 @@ pub(crate) unsafe fn inspect(kernel: u64, user: u64) {
         }
         if start < end {
             assert!(any_present, "KPTI island section had no present pages");
+        }
+    }
+    // Exhaustive walk of the user image PD (`PML4[511]/PDPT[510]`): reject any
+    // huge-page mapping or any present 4 KiB leaf outside `.kpti.text`,
+    // `.kpti.data`, or `.kpti.bss`, and verify exact supervisor W^X flags.
+    let user_image_pd = word(user_island, image_pdpt) & ADDRESS;
+    const IMAGE_WINDOW_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+    for pd_idx in 0..512usize {
+        let pde = word(user_image_pd, pd_idx);
+        if pde & PRESENT == 0 {
+            continue;
+        }
+        assert_eq!(pde & USER, 0, "user image PDE became user accessible");
+        assert_eq!(
+            pde & HUGE,
+            0,
+            "user image PD unexpectedly contains 2 MiB huge page"
+        );
+        let pt_phys = pde & ADDRESS;
+        let pd_base = IMAGE_WINDOW_BASE + (pd_idx as u64) * 0x20_0000;
+        for pt_idx in 0..512usize {
+            let pte = word(pt_phys, pt_idx);
+            if pte & PRESENT == 0 {
+                continue;
+            }
+            let vaddr = pd_base + (pt_idx as u64) * 4096;
+            assert_eq!(pte & USER, 0, "user image PTE became user accessible");
+            if vaddr >= kpti.text_start && vaddr < kpti.text_end {
+                assert_eq!(
+                    pte & (WRITABLE | NO_EXECUTE),
+                    0,
+                    "KPTI text leaf in user root must be R-X"
+                );
+            } else if (vaddr >= kpti.data_start && vaddr < kpti.data_end)
+                || (vaddr >= kpti.bss_start && vaddr < kpti.bss_end)
+            {
+                assert_eq!(
+                    pte & (WRITABLE | NO_EXECUTE),
+                    WRITABLE | NO_EXECUTE,
+                    "KPTI data/bss leaf in user root must be RW-NX"
+                );
+            } else {
+                panic!(
+                    "user root retains unexpected kernel page outside .kpti.* at {:#x}",
+                    vaddr
+                );
+            }
         }
     }
     let low_mapping = translate(user, 0x10_0000, |table, index| word(table, index));
