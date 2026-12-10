@@ -704,6 +704,25 @@ fn peek_tracee_word(
                             Ok(PeekPresent::Present)
                         }
                         Err(_) => {
+                            if let Some(mm::page_table::UserLeafEntry::Huge2M { frame, flags }) =
+                                mgr.inspect_user_leaf(VirtAddr::new(cur))
+                            {
+                                if !flags.contains(
+                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                ) {
+                                    return Err(SyscallError::EIO);
+                                }
+                                let huge_off = cur & ((mm::HUGE_PAGE_2M_SIZE as u64) - 1);
+                                let phys = frame.start_address() + huge_off;
+                                let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                    .ok_or(SyscallError::EIO)?;
+                                copy_tracee_direct_map_bytes(
+                                    out.as_mut_ptr().add(copied),
+                                    direct.as_ptr::<u8>(),
+                                    chunk,
+                                );
+                                return Ok(PeekPresent::Present);
+                            }
                             if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur)) {
                                 if mm::page_table::is_swap_pte(raw) {
                                     return Ok(PeekPresent::SwapPte(raw));
@@ -855,6 +874,10 @@ fn poke_tracee_word(
     enum ChunkOutcome {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsHugeSplit(
+            usize,
+            alloc::sync::Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+        ),
         Retry,
         Err(SyscallError),
     }
@@ -904,6 +927,7 @@ fn poke_tracee_word(
                 enum PresentCheck {
                     Handled,
                     SwapPte(u64),
+                    Huge2M,
                     NotPresent,
                     Err(SyscallError),
                 }
@@ -923,6 +947,19 @@ fn poke_tracee_word(
                             let leaf = match mgr.lookup_present_leaf_mut(page) {
                                 Ok(leaf) => leaf,
                                 Err(_) => {
+                                    if let Some(mm::page_table::UserLeafEntry::Huge2M {
+                                        flags,
+                                        ..
+                                    }) = mgr.inspect_user_leaf(VirtAddr::new(cur))
+                                    {
+                                        if !flags.contains(
+                                            PageTableFlags::PRESENT
+                                                | PageTableFlags::USER_ACCESSIBLE,
+                                        ) {
+                                            return (PresentCheck::Err(SyscallError::EIO), false);
+                                        }
+                                        return (PresentCheck::Huge2M, false);
+                                    }
                                     if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur)) {
                                         if mm::page_table::is_swap_pte(raw) {
                                             return (PresentCheck::SwapPte(raw), false);
@@ -1047,6 +1084,9 @@ fn poke_tracee_word(
                 match present_step {
                     Some(PresentCheck::Handled) => ChunkOutcome::Advanced(chunk),
                     Some(PresentCheck::SwapPte(raw)) => ChunkOutcome::NeedsSwapIn(page_base, raw),
+                    Some(PresentCheck::Huge2M) => {
+                        ChunkOutcome::NeedsHugeSplit(page_base, Arc::clone(&proc.mm))
+                    }
                     Some(PresentCheck::Err(e)) => ChunkOutcome::Err(e),
                     None => ChunkOutcome::Err(SyscallError::EIO),
                     Some(PresentCheck::NotPresent) => {
@@ -1354,6 +1394,20 @@ fn poke_tracee_word(
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => break Err(SyscallError::EIO),
+                }
+            }
+            ChunkOutcome::NeedsHugeSplit(page_base, mm_arc) => {
+                match super::memory::split_huge_pages_in_range(target_arc, &mm_arc, page_base, 4096)
+                {
+                    Ok(()) => {}
+                    Err(SyscallError::EAGAIN) => {
+                        if wait_should_abort(caller_pid) {
+                            break Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(SyscallError::ENOMEM) => break Err(SyscallError::ENOMEM),
+                    Err(_) => break Err(SyscallError::EIO),
                 }
             }
             ChunkOutcome::Retry => {
@@ -5003,6 +5057,25 @@ fn read_remote_vm_chunk(
                             Ok(ReadPresent::Present)
                         }
                         Err(_) => {
+                            if let Some(mm::page_table::UserLeafEntry::Huge2M { frame, flags }) =
+                                mgr.inspect_user_leaf(VirtAddr::new(cur as u64))
+                            {
+                                if !flags.contains(
+                                    PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                ) {
+                                    return Err(SyscallError::EFAULT);
+                                }
+                                let huge_off = (cur & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
+                                let phys = frame.start_address() + huge_off;
+                                let direct = mm::try_phys_to_virt(phys, chunk as u64)
+                                    .ok_or(SyscallError::EFAULT)?;
+                                copy_tracee_direct_map_bytes(
+                                    out.as_mut_ptr().add(copied),
+                                    direct.as_ptr::<u8>(),
+                                    chunk,
+                                );
+                                return Ok(ReadPresent::Present);
+                            }
                             if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur as u64)) {
                                 if mm::page_table::is_swap_pte(raw) {
                                     return Ok(ReadPresent::SwapPte(raw));
@@ -5152,6 +5225,10 @@ fn write_remote_vm_chunk(
         enum StepRes {
             Advanced(usize),
             NeedsSwapIn(usize, u64),
+            NeedsHugeSplit(
+                usize,
+                alloc::sync::Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+            ),
             Retry,
             Err(SyscallError),
         }
@@ -5204,6 +5281,7 @@ fn write_remote_vm_chunk(
             enum PresentCheck {
                 Handled,
                 SwapPte(u64),
+                Huge2M,
                 NotPresent,
                 Err(SyscallError),
             }
@@ -5222,6 +5300,17 @@ fn write_remote_vm_chunk(
                         let leaf = match mgr.lookup_present_leaf_mut(page) {
                             Ok(leaf) => leaf,
                             Err(_) => {
+                                if let Some(mm::page_table::UserLeafEntry::Huge2M {
+                                    flags, ..
+                                }) = mgr.inspect_user_leaf(VirtAddr::new(cur as u64))
+                                {
+                                    if !flags.contains(
+                                        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                                    ) {
+                                        return (PresentCheck::Err(SyscallError::EFAULT), false);
+                                    }
+                                    return (PresentCheck::Huge2M, false);
+                                }
                                 if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(cur as u64))
                                 {
                                     if mm::page_table::is_swap_pte(raw) {
@@ -5333,6 +5422,9 @@ fn write_remote_vm_chunk(
             match present_step {
                 Some(PresentCheck::Handled) => StepRes::Advanced(chunk),
                 Some(PresentCheck::SwapPte(raw)) => StepRes::NeedsSwapIn(page_base, raw),
+                Some(PresentCheck::Huge2M) => {
+                    StepRes::NeedsHugeSplit(page_base, Arc::clone(&proc.mm))
+                }
                 Some(PresentCheck::Err(e)) => StepRes::Err(e),
                 None => StepRes::Err(SyscallError::EFAULT),
                 Some(PresentCheck::NotPresent) => {
@@ -5631,6 +5723,25 @@ fn write_remote_vm_chunk(
                         } else {
                             Err(SyscallError::EFAULT)
                         };
+                    }
+                }
+            }
+            StepRes::NeedsHugeSplit(page_base, mm_arc) => {
+                match super::memory::split_huge_pages_in_range(target_arc, &mm_arc, page_base, 4096)
+                {
+                    Ok(()) => {}
+                    Err(SyscallError::EAGAIN) => {
+                        if wait_should_abort(caller_pid) {
+                            return if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(SyscallError::EINTR)
+                            };
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(err) => {
+                        return if written > 0 { Ok(written) } else { Err(err) };
                     }
                 }
             }

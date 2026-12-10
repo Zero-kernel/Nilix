@@ -761,7 +761,7 @@ pub fn collapse_huge_2m_page(
                 .flatten();
 
                 if let Some(detached_pt) = detached_pt {
-                    mm_guard.has_thp_huge_pages = true;
+                    mm_guard.record_thp_2m_span(va_2m);
                     if mm_guard.pt_ledger_authoritative {
                         let pt_freed = mm_guard.reclaim_pt_charges(core::iter::once(
                             detached_pt.start_address().as_u64(),

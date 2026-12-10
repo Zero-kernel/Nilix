@@ -2790,11 +2790,13 @@ pub struct MmState {
     /// (`HUGE_POLICY_HUGETLB`, `HUGE_POLICY_THP`, or `HUGE_POLICY_NOHUGE`).
     /// Inherited across `fork()`, trimmed on `munmap`/`mremap`, cleared on `execve()`.
     pub huge_ranges: mm::AdmittedMap<usize, (usize, u8)>,
-    /// Set once any 2 MiB transparent huge page has been installed in this
-    /// address space (including automatic `always`-mode THPs without a
-    /// `huge_ranges` entry) so split/unmap fast paths always stay aware of
-    /// resident 2 MiB PDEs.
-    pub has_thp_huge_pages: bool,
+    /// Tracks 2 MiB-aligned virtual addresses where automatic or `khugepaged`
+    /// transparent huge pages have been installed (even without a `huge_ranges`
+    /// entry), keeping huge-page checks local to affected 2 MiB spans.
+    pub thp_2m_spans: mm::AdmittedMap<usize, ()>,
+    /// Fail-closed sticky fallback if inserting into `thp_2m_spans` ever hits
+    /// heap admission exhaustion.
+    pub thp_2m_spans_overflow: bool,
 
     /// Per-range `madvise(2)` VMA behavior bitmask intervals `start -> (end, mask)`
     /// (`VMA_MADV_DONTFORK`, `VMA_MADV_WIPEONFORK`, `VMA_MADV_DONTDUMP`).
@@ -3583,12 +3585,57 @@ impl MmState {
         false
     }
 
+    /// Record a resident 2 MiB THP span at `va_2m` (2 MiB aligned); sets
+    /// `thp_2m_spans_overflow` fail-closed if admission declines the entry.
+    #[inline]
+    pub fn record_thp_2m_span(&mut self, va_2m: usize) {
+        let aligned = va_2m & !(mm::HUGE_PAGE_2M_SIZE - 1);
+        if self.thp_2m_spans.try_insert(aligned, ()).is_err() {
+            self.thp_2m_spans_overflow = true;
+        }
+    }
+
+    /// Clear tracked 2 MiB THP span metadata for any span overlapping `[start, end)`.
+    pub fn clear_thp_2m_spans_in_range(&mut self, start: usize, end: usize) {
+        if self.thp_2m_spans.is_empty() || start >= end {
+            return;
+        }
+        let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+        let first_2m = start & !mask;
+        let last_2m = (end - 1) & !mask;
+        let mut cur = first_2m;
+        loop {
+            let next_key = self
+                .thp_2m_spans
+                .range(cur..=last_2m)
+                .next()
+                .map(|(&k, _)| k);
+            let Some(k) = next_key else {
+                break;
+            };
+            let _ = self.thp_2m_spans.remove(&k);
+            match k.checked_add(mm::HUGE_PAGE_2M_SIZE) {
+                Some(next) if next <= last_2m => cur = next,
+                _ => break,
+            }
+        }
+    }
+
     /// Return `true` if `[start, end)` may contain a resident 2 MiB huge PDE
-    /// (either via explicit `huge_ranges` policy or prior automatic THP
-    /// promotion/collapse in this `MmState`).
+    /// (either via explicit `huge_ranges` policy or tracked THP spans
+    /// overlapping `[start, end)`).
     #[inline]
     pub fn may_have_huge_pages(&self, start: usize, end: usize) -> bool {
-        self.has_thp_huge_pages || self.range_has_huge_policy(start, end)
+        if self.thp_2m_spans_overflow || self.range_has_huge_policy(start, end) {
+            return true;
+        }
+        if self.thp_2m_spans.is_empty() || start >= end {
+            return false;
+        }
+        let mask = mm::HUGE_PAGE_2M_SIZE - 1;
+        let first_2m = start & !mask;
+        let last_2m = (end - 1) & !mask;
+        self.thp_2m_spans.range(first_2m..=last_2m).next().is_some()
     }
 
     /// Return `true` if `[start, end)` overlaps any `HUGE_POLICY_NOHUGE` or
@@ -3704,6 +3751,7 @@ impl MmState {
     /// heap admission exhaustion (falls back to removing overlapping entries if
     /// splitting into two pieces cannot allocate a new map node).
     pub fn clear_huge_policy_range(&mut self, start: usize, end: usize) {
+        self.clear_thp_2m_spans_in_range(start, end);
         if self.huge_ranges.is_empty() || start >= end {
             return;
         }
@@ -4141,7 +4189,8 @@ impl MmState {
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
-            has_thp_huge_pages: false,
+            thp_2m_spans: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            thp_2m_spans_overflow: false,
             madv_flags: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),

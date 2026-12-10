@@ -220,7 +220,6 @@ pub(crate) use helpers::{
     get_vfs_modern_mount_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
     WAITER_REGISTRY_MAX_ENTRIES,
 };
-pub(crate) use memory::release_contiguous_2m_huge_span;
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
 pub(crate) use memory::{
@@ -238,6 +237,7 @@ pub use memory::{
     try_demand_grow_user_stack, try_grow_user_stack, MmapEntry, MMAP_REGION_FLAG_PROT_EXEC,
     MMAP_REGION_FLAG_PROT_READ, MMAP_REGION_FLAG_PROT_WRITE,
 };
+pub(crate) use memory::{release_contiguous_2m_huge_span, split_huge_pages_in_range};
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;
