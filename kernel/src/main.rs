@@ -1172,30 +1172,6 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ✓ Kernel workqueues initialized (system_wq, highpri, unbound)");
     }
 
-    if let Err(err) = kernel_core::kswapd::init_kswapd() {
-        klog!(Warn, "      ! kswapd0 initialization failed: {:?}", err);
-    } else {
-        klog_always!("      ✓ Background page reclaim kthread started (kswapd0)");
-    }
-
-    if let Err(err) = kernel_core::khugepaged::init_khugepaged() {
-        klog!(Warn, "      ! khugepaged initialization failed: {:?}", err);
-    } else {
-        klog_always!("      ✓ Background THP collapse kthread started (khugepaged)");
-    }
-
-    if let Err(err) = kernel_core::bdi_flush::init_bdi_flush() {
-        klog!(Warn, "      ! bdi-flush initialization failed: {:?}", err);
-    } else {
-        klog_always!("      ✓ Background dirty writeback kthread started (bdi-flush)");
-    }
-
-    if let Err(err) = kernel_core::kcompactd::init_kcompactd() {
-        klog!(Warn, "      ! kcompactd0 initialization failed: {:?}", err);
-    } else {
-        klog_always!("      ✓ Background memory compaction kthread started (kcompactd0)");
-    }
-
     // Initialize cpuset subsystem after CPU enumeration
     sched::cpuset::init();
     klog_always!("      ✓ Cpuset CPU isolation initialized");
@@ -2137,6 +2113,32 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 );
             }
         }
+    }
+
+    // Start background MM kernel threads now that interrupts are enabled (`sti`),
+    // cpuset/VFS/page-cache are initialized, and boot probes have completed.
+    if let Err(err) = kernel_core::kswapd::init_kswapd() {
+        klog!(Warn, "      ! kswapd0 initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background page reclaim kthread started (kswapd0)");
+    }
+
+    if let Err(err) = kernel_core::khugepaged::init_khugepaged() {
+        klog!(Warn, "      ! khugepaged initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background THP collapse kthread started (khugepaged)");
+    }
+
+    if let Err(err) = kernel_core::bdi_flush::init_bdi_flush() {
+        klog!(Warn, "      ! bdi-flush initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background dirty writeback kthread started (bdi-flush)");
+    }
+
+    if let Err(err) = kernel_core::kcompactd::init_kcompactd() {
+        klog!(Warn, "      ! kcompactd0 initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background memory compaction kthread started (kcompactd0)");
     }
 
     // Enter interactive shell after all tests complete
