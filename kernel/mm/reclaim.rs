@@ -1065,6 +1065,13 @@ pub fn active_inactive_anon_counts() -> (usize, usize) {
     (aa, ia)
 }
 
+/// Return current `(active_nodes, inactive_nodes)` tracked in `GLOBAL_LRU`
+/// (1 node per tracked 4 KiB or 2 MiB entry, excluding untracked overflow).
+/// Used by `kswapd` to size bounded no-progress sweeps in scannable node units.
+pub fn active_inactive_tracked_node_counts() -> (usize, usize) {
+    with_global_lru(|g| (g.core.active_nodes, g.core.inactive_nodes))
+}
+
 /// Scan up to `scan_budget` nodes from the global `InactiveAnon` tail for cold
 /// 4 KiB swap-out candidates (nonblocking leaf lock; skips cleanly on transient
 /// contention).

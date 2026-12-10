@@ -920,13 +920,13 @@ pub fn try_swap_in_user_range_for_pid_access(
     let page_end = (end + 0xfff) & !0xfff;
     let mut resolved = 0usize;
     let mut waited_wp = false;
-    const MAX_WP_WAIT_ITERS: usize = 256;
 
-    for _ in 0..MAX_WP_WAIT_ITERS {
+    loop {
         let mut batch = [(0usize, 0u64); 64];
         let mut batch_len = 0usize;
         let mut saw_swap_wp = false;
-        let mut already_accessible = false;
+        let mut pages_checked = 0usize;
+        let mut all_accessible = true;
         {
             let proc = process.lock();
             if proc.state == ProcessState::Terminated || proc.memory_space == 0 {
@@ -939,6 +939,8 @@ pub fn try_swap_in_user_range_for_pid_access(
                 with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
                     let mut va = page_start;
                     while va < page_end && batch_len < batch.len() {
+                        pages_checked += 1;
+                        let mut page_accessible = false;
                         if let Some(raw) = mgr.read_raw_user_pte(VirtAddr::new(va as u64)) {
                             if is_swap_pte(raw) {
                                 batch[batch_len] = (va, raw);
@@ -950,9 +952,12 @@ pub fn try_swap_in_user_range_for_pid_access(
                                     && (raw & mm::page_table::PTE_UFFD_WP.bits()) == 0
                                     && (!is_write || (raw & PageTableFlags::WRITABLE.bits()) != 0)
                                 {
-                                    already_accessible = true;
+                                    page_accessible = true;
                                 }
                             }
+                        }
+                        if !page_accessible {
+                            all_accessible = false;
                         }
                         va += 4096;
                     }
@@ -971,9 +976,11 @@ pub fn try_swap_in_user_range_for_pid_access(
         }
 
         if !saw_swap_wp {
-            if resolved == 0 && (waited_wp || already_accessible) {
-                // Transient `PTE_SWAP_WP` cleared (or another thread resolved
-                // the page before we inspected it): let usercopy retry once.
+            if resolved == 0 && pages_checked > 0 && (waited_wp || all_accessible) {
+                // Either transient `PTE_SWAP_WP` cleared while we waited, or
+                // every page in the faulted range is already present and
+                // accessible (e.g. `PTE_SWAP_WP` rolled back before we looked):
+                // tell usercopy to retry without masking any missing ELF pages.
                 resolved = 1;
             }
             break;
