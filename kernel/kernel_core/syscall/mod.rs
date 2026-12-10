@@ -220,15 +220,14 @@ pub(crate) use helpers::{
     get_vfs_modern_mount_callbacks, get_vfs_xattr_notify_callbacks, stage_pending_tls_bases,
     WAITER_REGISTRY_MAX_ENTRIES,
 };
-pub(crate) use memory::release_contiguous_2m_huge_span;
 #[cfg(feature = "syscall_test")]
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
 pub(crate) use memory::{
     copy_to_user, debug_validate_mmap_entry, decide_mremap_placement, mmap_region_len,
     mremap_byte_delta, mremap_tail_len, mremap_uncharged_reserve, EagerPopulator, FailedPopulate,
-    MremapPlacement, RecordingFrameAllocator, MMAP_REGION_FLAG_LAZY_ANON, MMAP_REGION_FLAG_MASK,
-    MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_PROT_NONE, MMAP_REGION_FLAG_SHARED,
-    MMAP_REGION_FLAG_TRANSIENT_MASK, MMAP_REGION_FLAG_UNFAULTED,
+    MremapPlacement, RecordingFrameAllocator, MMAP_REGION_FLAG_FILE, MMAP_REGION_FLAG_LAZY_ANON,
+    MMAP_REGION_FLAG_MASK, MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_PROT_NONE,
+    MMAP_REGION_FLAG_SHARED, MMAP_REGION_FLAG_TRANSIENT_MASK, MMAP_REGION_FLAG_UNFAULTED,
 };
 pub use memory::{current_overcommit_policy, set_overcommit_policy, OvercommitPolicy};
 pub use memory::{
@@ -237,6 +236,9 @@ pub use memory::{
     run_recording_frame_allocator_split_self_test, run_stack_window_exclusion_self_test,
     try_demand_grow_user_stack, try_grow_user_stack, MmapEntry, MMAP_REGION_FLAG_PROT_EXEC,
     MMAP_REGION_FLAG_PROT_READ, MMAP_REGION_FLAG_PROT_WRITE,
+};
+pub(crate) use memory::{
+    release_contiguous_2m_huge_span, split_huge_pages_in_range, split_huge_pages_in_range_gen,
 };
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;

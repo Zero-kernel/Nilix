@@ -1975,6 +1975,27 @@ pub fn has_uprobe_on_page(tgid: ProcessId, mm_root_phys: u64, page_base: u64) ->
     false
 }
 
+/// Return `true` if any armed int3 uprobe in `(tgid, mm_root_phys)` falls inside
+/// `[start, end)`.
+pub fn has_uprobe_in_range(tgid: ProcessId, mm_root_phys: u64, start: usize, end: usize) -> bool {
+    if !has_active_int3_uprobes() || start >= end {
+        return false;
+    }
+    let start_u = start as u64;
+    let end_u = end as u64;
+    for slot in UPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
+            && slot.matches_as(tgid as u64, mm_root_phys)
+        {
+            let va = slot.user_va.load(Ordering::Acquire);
+            if va >= start_u && va < end_u {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Clean up any armed uprobes for address space `(tgid, mm_root_phys)` whose `user_va`
 /// falls inside `[start, end)` (used by `munmap`, `mmap(MAP_FIXED)`, `mremap`, and
 /// `madvise(MADV_DONTNEED)`). Matches by `mm_root_phys` when available so `CLONE_VM`

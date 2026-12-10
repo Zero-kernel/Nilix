@@ -44,6 +44,8 @@ pub mod reclaim;
 pub mod rmap;
 /// buddy-backed slab + large-page kernel heap allocator.
 pub mod slab;
+/// Transparent Huge Page (THP) policy, `khugepaged` tunables, and telemetry.
+pub mod thp;
 pub mod tlb_shootdown;
 
 pub use admitted::{
@@ -133,6 +135,16 @@ pub use rmap::{
     RMAP_FLAG_SHARED,
 };
 pub use slab::{SlabPerCpuStats, SlabStats};
+pub use thp::{
+    begin_thp_collapse_wp, end_thp_collapse_wp, has_active_thp_collapse_wp,
+    khugepaged_alloc_sleep_ms, khugepaged_full_scans, khugepaged_max_ptes_none,
+    khugepaged_pages_collapsed, khugepaged_pages_to_scan, khugepaged_scan_sleep_ms,
+    record_khugepaged_alloc_failed, record_khugepaged_collapsed, record_khugepaged_full_scan,
+    record_khugepaged_scan_run, set_khugepaged_alloc_sleep_ms, set_khugepaged_max_ptes_none,
+    set_khugepaged_pages_to_scan, set_khugepaged_scan_sleep_ms, set_thp_defrag_mode,
+    set_thp_enabled_mode, thp_defrag_mode, thp_enabled_mode, thp_stats, ThpDefragMode,
+    ThpEnabledMode, ThpStats,
+};
 pub use tlb_shootdown::{
     flush_all_address_spaces, flush_current_as_all, flush_current_as_page, flush_current_as_pages,
     flush_current_as_range, force_init_tlb_shootdown_locals, get_stats as get_tlb_stats,

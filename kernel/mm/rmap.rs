@@ -1405,9 +1405,9 @@ mod tests {
         // `GLOBAL_LRU` (once per frame across shared mappings, promoted on
         // second access, and untracked only when the final anon mapping drops).
         let gframe = 0x01A0_0000u64;
-        assert!(!crate::reclaim::lru_mark_accessed(gframe));
+        assert!(!crate::reclaim::lru_mark_accessed_sync(gframe));
         assert!(rmap_add(gframe, 1001, 0x6000_0000, RMAP_FLAG_ANON));
-        assert!(crate::reclaim::lru_mark_accessed(gframe));
+        assert!(crate::reclaim::lru_mark_accessed_sync(gframe));
         assert!(rmap_add(
             gframe,
             1002,
@@ -1416,10 +1416,10 @@ mod tests {
         ));
         assert!(rmap_remove(gframe, 1001, 0x6000_0000));
         // Second mapping still holds the anon frame -> stays tracked in GLOBAL_LRU.
-        assert!(crate::reclaim::lru_mark_accessed(gframe));
+        assert!(crate::reclaim::lru_mark_accessed_sync(gframe));
         assert!(rmap_remove(gframe, 1002, 0x6000_0000));
         // Final anon mapping removed -> untracked from GLOBAL_LRU.
-        assert!(!crate::reclaim::lru_mark_accessed(gframe));
+        assert!(!crate::reclaim::lru_mark_accessed_sync(gframe));
 
         // Verify 2 MiB anonymous huge-page LRU accounting in base-page units
         // (512 pages) across fork alias, partial split, CoW replacement, and
@@ -1494,8 +1494,8 @@ mod tests {
             0x7200_0000,
             RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
         ));
-        assert!(crate::reclaim::lru_mark_accessed(hbase));
-        assert!(crate::reclaim::lru_mark_accessed(hbase));
+        assert!(crate::reclaim::lru_mark_accessed_sync(hbase));
+        assert!(crate::reclaim::lru_mark_accessed_sync(hbase));
         assert_eq!(count_range(), (512, 0));
         rmap_split_huge_2m(hbase, 2003, 0x7200_0000, RMAP_FLAG_ANON);
         assert_eq!(count_range(), (512, 0));

@@ -5132,6 +5132,7 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
                 return Some(Err(SyscallError::EPERM));
             }
             if mm.range_has_huge_policy(addr, end)
+                || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
                 || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
             {
                 return None;
@@ -6563,7 +6564,9 @@ fn sys_munmap_impl(
             return Err(SyscallError::EINVAL);
         }
 
-        let has_huge_policy = mm.range_has_huge_policy(addr, addr.saturating_add(recorded_length));
+        let has_huge_policy = mm.range_has_huge_policy(addr, addr.saturating_add(recorded_length))
+            || (mm.thp_huge_pages_count > 0
+                && (recorded_length != 0x1000 || current_as_va_has_huge_2m(addr)));
 
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
@@ -7457,6 +7460,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     return Some(Err(SyscallError::EPERM));
                 }
                 if mm.range_has_huge_policy(addr, end)
+                    || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
                     || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
                 {
                     return None;
@@ -10648,17 +10652,174 @@ fn split_partial_boundary_huge_pages_current(start: usize, len: usize) -> Result
     Ok(())
 }
 
+/// Return `true` if `addr` in the current address space is mapped by a 2 MiB
+/// huge PDE (used by single-page 4 KiB fast paths so unrelated 4 KiB VMAs keep
+/// their fast path even when THPs are active elsewhere in the same `MmState`).
+#[inline]
+fn current_as_va_has_huge_2m(addr: usize) -> bool {
+    use mm::page_table::{with_current_manager_opt_sync, UserLeafEntry};
+    use x86_64::VirtAddr;
+
+    if addr >= USER_SPACE_TOP {
+        return false;
+    }
+    let Ok(virt) = VirtAddr::try_new(addr as u64) else {
+        return false;
+    };
+    unsafe {
+        with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+            (
+                matches!(
+                    manager.inspect_user_leaf(virt),
+                    Some(UserLeafEntry::Huge2M { .. })
+                ),
+                false,
+            )
+        })
+    }
+}
+
+/// Split one 2 MiB huge page at `va_2m` (2 MiB aligned) in `process`'s address
+/// space (`mm_arc`), supporting both current-process and remote-process callers
+/// (`ptrace`, `process_vm_writev`, cross-process `userfaultfd`). Allocates the
+/// replacement 4 KiB PT frame and flushes TLBs strictly OUTSIDE `PT_LOCK`.
+fn split_single_2m_huge_page_for_process(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    va_2m: usize,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<
+    Option<x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>>,
+    SyscallError,
+> {
+    use mm::page_table::{with_user_root_manager_sync, UserLeafEntry};
+    use x86_64::VirtAddr;
+
+    // Fast check under target process/mm/PT lock before allocating a PT frame.
+    let is_huge = {
+        let proc = process.lock();
+        if matches!(
+            proc.state,
+            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+        ) || proc.memory_space == 0
+            || !Arc::ptr_eq(&proc.mm, mm_arc)
+        {
+            return if expected_mm_exec_gen.is_some() {
+                Err(SyscallError::ESRCH)
+            } else {
+                Ok(None)
+            };
+        }
+        let root_phys = proc.memory_space as u64;
+        let user_root_phys = proc.user_memory_space as u64;
+        let mm = proc.mm.lock();
+        if expected_mm_exec_gen.is_some_and(|g| mm.mm_exec_gen != g) {
+            return Err(SyscallError::ESRCH);
+        }
+        if mm.swap_out_in_progress || mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        unsafe {
+            with_user_root_manager_sync(root_phys, user_root_phys, |manager| {
+                (
+                    matches!(
+                        manager.inspect_user_leaf(VirtAddr::new(va_2m as u64)),
+                        Some(UserLeafEntry::Huge2M { .. })
+                    ),
+                    false,
+                )
+            })
+        }
+        .unwrap_or(false)
+    };
+    if !is_huge {
+        return Ok(None);
+    }
+
+    // Allocate the 4 KiB PT frame strictly OUTSIDE all locks (`IF=1`).
+    let prealloc_frame =
+        mm::buddy_allocator::alloc_physical_pages(1).ok_or(SyscallError::ENOMEM)?;
+    let mut single = SinglePreallocFrame {
+        slot: Some(prealloc_frame),
+    };
+    let (split_res, is_current_as) = {
+        let proc = process.lock();
+        if matches!(
+            proc.state,
+            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+        ) || proc.memory_space == 0
+            || !Arc::ptr_eq(&proc.mm, mm_arc)
+        {
+            let res = if expected_mm_exec_gen.is_some() {
+                Err(SyscallError::ESRCH)
+            } else {
+                Ok(None)
+            };
+            (res, false)
+        } else {
+            let root_phys = proc.memory_space as u64;
+            let user_root_phys = proc.user_memory_space as u64;
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            let is_cur = {
+                let active = mm::tlb_shootdown::current_cpu_cr3();
+                active == root_phys || (user_root_phys != 0 && active == user_root_phys)
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+            let is_cur = false;
+            let mut mm = proc.mm.lock();
+            if expected_mm_exec_gen.is_some_and(|g| mm.mm_exec_gen != g) {
+                (Err(SyscallError::ESRCH), is_cur)
+            } else if mm.swap_out_in_progress || mm.fork_in_progress {
+                (Err(SyscallError::EAGAIN), is_cur)
+            } else {
+                let r = unsafe {
+                    with_user_root_manager_sync(root_phys, user_root_phys, |manager| {
+                        let res = manager
+                            .split_user_2m_to_4k_no_flush(VirtAddr::new(va_2m as u64), &mut single);
+                        (res, false)
+                    })
+                };
+                match r {
+                    Some(Ok(Some(pt_frame))) => {
+                        // Charge and record the replacement PT BEFORE releasing
+                        // `proc`/`mm` locks so a concurrent `munmap` cannot
+                        // prune and free the PT before it enters the ledger.
+                        // Keep `thp_huge_pages_count` conservative until `exec`
+                        // so splitting an untracked eager `MAP_HUGETLB` mapping
+                        // cannot drop the count below live automatic THPs.
+                        mm.record_pt_charge(&[pt_frame]);
+                        cgroup::charge_memory_forced(proc.cgroup_id, 0x1000);
+                        (Ok(Some(pt_frame)), is_cur)
+                    }
+                    Some(Ok(None)) => (Ok(None), is_cur),
+                    Some(Err(_)) | None => (Err(SyscallError::ENOMEM), is_cur),
+                }
+            }
+        }
+    };
+    if let Some(unused) = single.slot.take() {
+        mm::buddy_allocator::free_physical_pages_batch(&[unused]);
+    }
+    if matches!(split_res, Ok(Some(_))) {
+        if is_current_as {
+            mm::flush_current_as_range(VirtAddr::new(va_2m as u64), mm::HUGE_PAGE_2M_SIZE);
+        } else {
+            mm::flush_all_address_spaces();
+        }
+    }
+    split_res
+}
+
 /// Split any resident user 2 MiB huge pages overlapping `[start, start + len)`
-/// into 512 4 KiB PTEs, flushing each split 2 MiB range and charging all newly
-/// allocated PT frames outside `PT_LOCK`.
-fn split_huge_pages_in_range(
+/// in `process` into 512 4 KiB PTEs, optionally validating `expected_mm_exec_gen`
+/// under the target `mm` lock before every PDE mutation.
+pub(crate) fn split_huge_pages_in_range_gen(
     process: &ProcessArc,
     mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
     start: usize,
     len: usize,
+    expected_mm_exec_gen: Option<u64>,
 ) -> Result<(), SyscallError> {
-    use x86_64::structures::paging::PhysFrame;
-
     if len == 0 {
         return Ok(());
     }
@@ -10667,35 +10828,28 @@ fn split_huge_pages_in_range(
     let Some(end) = start.checked_add(len) else {
         return Err(SyscallError::ENOMEM);
     };
-    let span_count = ((end - 1) & !mask).saturating_sub(first_2m) / mm::HUGE_PAGE_2M_SIZE + 1;
-    let mut new_pts: vec::Vec<PhysFrame> = vec::Vec::new();
-    new_pts
-        .try_reserve_exact(span_count)
-        .map_err(|_| SyscallError::ENOMEM)?;
 
     let mut cur = first_2m;
     while cur < end {
-        match split_single_2m_huge_page(cur) {
-            Ok(Some(pt_frame)) => {
-                new_pts.push(pt_frame);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                if !new_pts.is_empty() {
-                    charge_process_split_pts(process, mm_arc, &new_pts);
-                }
-                return Err(e);
-            }
-        }
+        let _ = split_single_2m_huge_page_for_process(process, mm_arc, cur, expected_mm_exec_gen)?;
         cur = match cur.checked_add(mm::HUGE_PAGE_2M_SIZE) {
             Some(next) => next,
             None => break,
         };
     }
-    if !new_pts.is_empty() {
-        charge_process_split_pts(process, mm_arc, &new_pts);
-    }
     Ok(())
+}
+
+/// Split any resident user 2 MiB huge pages overlapping `[start, start + len)`
+/// in `process` into 512 4 KiB PTEs, flushing each split 2 MiB range and
+/// charging all newly allocated PT frames outside `PT_LOCK`.
+pub(crate) fn split_huge_pages_in_range(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    start: usize,
+    len: usize,
+) -> Result<(), SyscallError> {
+    split_huge_pages_in_range_gen(process, mm_arc, start, len, None)
 }
 
 /// Eagerly allocate and map 2 MiB physically-aligned huge pages over `[base, base + length_aligned)`.
@@ -11587,7 +11741,9 @@ pub(super) fn sys_madvise_on_cpu(
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
-            if mm.range_has_huge_policy(addr, end) {
+            if mm.range_has_huge_policy(addr, end)
+                || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
+            {
                 return None;
             }
             let entry = *mm.mmap_regions.get(&addr)?;
@@ -11722,16 +11878,39 @@ pub(super) fn sys_madvise_on_cpu(
 
         if advice == MADV_HUGEPAGE {
             mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_THP)?;
+            drop(mm);
+            drop(proc);
+            crate::khugepaged::wake_khugepaged();
             return Ok(0);
         }
         if advice == MADV_NOHUGEPAGE {
+            // Inhibit concurrent `khugepaged` collapse and demand-fault THP
+            // promotion across the split and policy publication so an OOM on
+            // split never leaves `HUGE_POLICY_NOHUGE` recorded over a resident
+            // 2 MiB PDE.
+            struct NohugeInhibitGuard(
+                Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+            );
+            impl Drop for NohugeInhibitGuard {
+                fn drop(&mut self) {
+                    let mut guard = self.0.lock();
+                    guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+                }
+            }
+            mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
+            let mut in_flight = mm.swap_out_in_progress;
+            let _inhibit_guard = NohugeInhibitGuard(Arc::clone(&mm_arc));
             drop(mm);
             drop(proc);
-            // Split resident 2 MiB huge pages FIRST so an OOM failure never leaves
-            // `HUGE_POLICY_NOHUGE` recorded while a 2 MiB PDE stays resident.
+            while in_flight {
+                crate::scheduler_hook::force_reschedule();
+                in_flight = mm_arc.lock().swap_out_in_progress;
+            }
             split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
-            let mut mm = mm_arc.lock();
-            mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
+            {
+                let mut mm = mm_arc.lock();
+                mm.set_huge_policy(addr, end, crate::process::HUGE_POLICY_NOHUGE)?;
+            }
             return Ok(0);
         }
         if matches!(
@@ -11773,7 +11952,7 @@ pub(super) fn sys_madvise_on_cpu(
                 end.saturating_add(mm::HUGE_PAGE_2M_SIZE - 1) & !(mm::HUGE_PAGE_2M_SIZE - 1);
             if needs_huge_split
                 && unaligned_2m
-                && mm.range_has_huge_policy(huge_probe_start, huge_probe_end)
+                && mm.may_have_huge_pages(huge_probe_start, huge_probe_end)
             {
                 drop(mm);
                 drop(proc);

@@ -1050,9 +1050,30 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 return Err(SyscallError::EINVAL);
             }
             let proc_arc = target_process_for_uffd(st)?;
-            {
-                let proc = proc_arc.lock();
-                let mut mm = proc.mm.lock();
+            let expected_mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
+            // Hold a THP promotion inhibitor across huge-page splitting AND
+            // registration publication so a split `ENOMEM` never mutates or
+            // corrupts existing `mm.uffd_ranges` registrations.
+            struct UffdRegInhibitGuard(
+                Option<Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>>,
+            );
+            impl Drop for UffdRegInhibitGuard {
+                fn drop(&mut self) {
+                    if let Some(mm) = self.0.take() {
+                        let mut guard = mm.lock();
+                        guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+                    }
+                }
+            }
+            let validate_register_mm = |proc: &crate::process::Process,
+                                        mm: &crate::process::MmState|
+             -> Result<(), SyscallError> {
+                if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || !Arc::ptr_eq(&proc.mm, &expected_mm)
+                    || mm.mm_exec_gen != st.owner_mm_gen
+                {
+                    return Err(SyscallError::ESRCH);
+                }
                 if mm.fork_in_progress {
                     return Err(SyscallError::EAGAIN);
                 }
@@ -1088,6 +1109,65 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                         return Err(SyscallError::EBUSY);
                     }
                 }
+                Ok(())
+            };
+
+            let mut _inhibit_guard = UffdRegInhibitGuard(None);
+            let pre_split = {
+                let proc = proc_arc.lock();
+                let mut mm = proc.mm.lock();
+                validate_register_mm(&proc, &mm)?;
+                if mm.may_have_huge_pages(start, end) {
+                    mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
+                    let in_flight = mm.swap_out_in_progress;
+                    Some((Arc::clone(&proc.mm), in_flight))
+                } else {
+                    None
+                }
+            };
+            if let Some((mm_arc, mut in_flight)) = pre_split {
+                _inhibit_guard.0 = Some(Arc::clone(&mm_arc));
+                while in_flight {
+                    if let Some(pid) = current_pid() {
+                        if crate::signal::pending_fatal_signal(pid).is_some() {
+                            return Err(SyscallError::EINTR);
+                        }
+                    }
+                    crate::scheduler_hook::force_reschedule();
+                    let mm_snap = mm_arc.lock();
+                    if mm_snap.mm_exec_gen != st.owner_mm_gen {
+                        return Err(SyscallError::ESRCH);
+                    }
+                    in_flight = mm_snap.swap_out_in_progress;
+                }
+                loop {
+                    if mm_arc.lock().mm_exec_gen != st.owner_mm_gen {
+                        return Err(SyscallError::ESRCH);
+                    }
+                    match crate::syscall::split_huge_pages_in_range_gen(
+                        &proc_arc,
+                        &mm_arc,
+                        start,
+                        end - start,
+                        Some(st.owner_mm_gen),
+                    ) {
+                        Ok(()) => break,
+                        Err(SyscallError::EAGAIN) => {
+                            if let Some(pid) = current_pid() {
+                                if crate::signal::pending_fatal_signal(pid).is_some() {
+                                    return Err(SyscallError::EINTR);
+                                }
+                            }
+                            crate::scheduler_hook::force_reschedule();
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            {
+                let proc = proc_arc.lock();
+                let mut mm = proc.mm.lock();
+                validate_register_mm(&proc, &mm)?;
                 // Deduplicate any overlapping range already registered on this same uffd.
                 let _ = mm.remove_uffd_range_collect(start, end, Some(st.id));
                 if mm.uffd_ranges.len() >= MAX_UFFD_RANGES {
@@ -1427,6 +1507,10 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
         Done,
         Continue,
         NeedsSwapIn(usize, u64),
+        NeedsHugeSplit(
+            usize,
+            alloc::sync::Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+        ),
         WaitSwapOut,
         Err(SyscallError),
     }
@@ -1532,51 +1616,76 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                         let cow_bit = crate::fork::cow_flag();
                         let cow_ro_bit = crate::fork::cow_readonly_flag();
                         let mut swap_needed: Option<(usize, u64)> = None;
+                        let mut huge_split_needed: Option<usize> = None;
+                        let mut update_err: Option<SyscallError> = None;
                         unsafe {
                             let _ = with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
                                 while cur < walk_end {
                                     let virt = VirtAddr::new(cur as u64);
                                     let page = Page::<Size4KiB>::containing_address(virt);
-                                    if let Some((_, flags)) = mgr.translate_with_flags(virt) {
-                                        if flags.contains(
-                                            PageTableFlags::PRESENT
-                                                | PageTableFlags::USER_ACCESSIBLE,
-                                        ) {
-                                            if enable_wp {
-                                                let new_flags = (flags & !PageTableFlags::WRITABLE)
-                                                    | PTE_UFFD_WP;
-                                                if new_flags != flags
-                                                    && mgr.update_flags(page, new_flags).is_ok()
-                                                {
-                                                    changed = true;
-                                                }
-                                            } else if flags.contains(PTE_UFFD_WP) {
-                                                let vma_writable = mm
-                                                    .mmap_regions
-                                                    .range(..=cur)
-                                                    .next_back()
-                                                    .is_some_and(|(&b, &e)| {
-                                                        cur < b.saturating_add(e.len())
-                                                            && e.prot_write()
-                                                    });
-                                                let mut new_flags = flags & !PTE_UFFD_WP;
-                                                if vma_writable
-                                                    && !flags.contains(cow_bit)
-                                                    && !flags.contains(cow_ro_bit)
-                                                    && !flags.contains(mm::page_table::PTE_SWAP_WP)
-                                                {
-                                                    new_flags |= PageTableFlags::WRITABLE;
-                                                }
-                                                if mgr.update_flags(page, new_flags).is_ok() {
-                                                    changed = true;
+                                    match mgr.inspect_user_leaf(virt) {
+                                        Some(mm::page_table::UserLeafEntry::Huge2M { .. }) => {
+                                            huge_split_needed = Some(cur);
+                                            break;
+                                        }
+                                        Some(mm::page_table::UserLeafEntry::Leaf4K {
+                                            flags,
+                                            ..
+                                        }) => {
+                                            if flags.contains(
+                                                PageTableFlags::PRESENT
+                                                    | PageTableFlags::USER_ACCESSIBLE,
+                                            ) {
+                                                if enable_wp {
+                                                    let new_flags = (flags
+                                                        & !PageTableFlags::WRITABLE)
+                                                        | PTE_UFFD_WP;
+                                                    if new_flags != flags {
+                                                        match mgr.update_flags(page, new_flags) {
+                                                            Ok(()) => changed = true,
+                                                            Err(_) => {
+                                                                update_err =
+                                                                    Some(SyscallError::EIO);
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                } else if flags.contains(PTE_UFFD_WP) {
+                                                    let vma_writable = mm
+                                                        .mmap_regions
+                                                        .range(..=cur)
+                                                        .next_back()
+                                                        .is_some_and(|(&b, &e)| {
+                                                            cur < b.saturating_add(e.len())
+                                                                && e.prot_write()
+                                                        });
+                                                    let mut new_flags = flags & !PTE_UFFD_WP;
+                                                    if vma_writable
+                                                        && !flags.contains(cow_bit)
+                                                        && !flags.contains(cow_ro_bit)
+                                                        && !flags
+                                                            .contains(mm::page_table::PTE_SWAP_WP)
+                                                    {
+                                                        new_flags |= PageTableFlags::WRITABLE;
+                                                    }
+                                                    match mgr.update_flags(page, new_flags) {
+                                                        Ok(()) => changed = true,
+                                                        Err(_) => {
+                                                            update_err = Some(SyscallError::EIO);
+                                                            break;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                    } else if enable_wp {
-                                        if let Some(raw) = mgr.read_raw_user_pte(virt) {
-                                            if mm::page_table::is_swap_pte(raw) {
-                                                swap_needed = Some((cur, raw));
-                                                break;
+                                        None => {
+                                            if enable_wp {
+                                                if let Some(raw) = mgr.read_raw_user_pte(virt) {
+                                                    if mm::page_table::is_swap_pte(raw) {
+                                                        swap_needed = Some((cur, raw));
+                                                        break;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1585,7 +1694,11 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                                 ((), false)
                             });
                         }
-                        if let Some((swap_va, raw)) = swap_needed {
+                        if let Some(err) = update_err {
+                            WpPassOutcome::Err(err)
+                        } else if let Some(split_va) = huge_split_needed {
+                            WpPassOutcome::NeedsHugeSplit(split_va, Arc::clone(&proc.mm))
+                        } else if let Some((swap_va, raw)) = swap_needed {
                             WpPassOutcome::NeedsSwapIn(swap_va, raw)
                         } else if cur < end {
                             WpPassOutcome::Continue
@@ -1617,6 +1730,33 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                     }
                     Err(crate::swap::SwapInError::Fatal) => {
                         loop_err = Some(SyscallError::ENOMEM);
+                        break;
+                    }
+                }
+            }
+            WpPassOutcome::NeedsHugeSplit(split_va, mm_arc) => {
+                match crate::syscall::split_huge_pages_in_range_gen(
+                    &proc_arc,
+                    &mm_arc,
+                    split_va,
+                    4096,
+                    Some(st.owner_mm_gen),
+                ) {
+                    Ok(()) => {
+                        cur = split_va;
+                    }
+                    Err(SyscallError::EAGAIN) => {
+                        if let Some(pid) = current_pid() {
+                            if crate::signal::pending_fatal_signal(pid).is_some() {
+                                loop_err = Some(SyscallError::EINTR);
+                                break;
+                            }
+                        }
+                        crate::scheduler_hook::force_reschedule();
+                        cur = split_va;
+                    }
+                    Err(err) => {
+                        loop_err = Some(err);
                         break;
                     }
                 }

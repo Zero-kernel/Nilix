@@ -89,6 +89,7 @@ pub mod hrtimer;
 pub mod ipc_namespace;
 pub mod ipc_sysv;
 pub mod kexec;
+pub mod khugepaged;
 pub mod kstack_flush;
 pub mod kswapd;
 pub mod kthread;

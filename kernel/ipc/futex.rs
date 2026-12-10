@@ -1856,7 +1856,8 @@ fn walk_dying_robust_list(
                 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
                 let can_swap_in = caller_is_schedulable;
                 if can_swap_in
-                    && kernel_core::swap::has_active_swap()
+                    && (kernel_core::swap::has_active_swap()
+                        || mm::thp::has_thp_collapse_wp_started())
                     && kernel_core::swap::try_swap_in_user_range_for_pid_access(
                         pid, fault_va, fault_len, is_write,
                     ) > 0

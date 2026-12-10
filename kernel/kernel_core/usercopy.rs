@@ -1677,7 +1677,10 @@ pub fn read_user_u32_atomic_nofault(src: UserAddr) -> Result<u32, ()> {
 /// scopes, with interrupts enabled).
 #[inline]
 fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
-    if pid == 0 || (!crate::swap::has_active_swap() && !crate::elf_loader::has_active_demand_elf())
+    if pid == 0
+        || (!crate::swap::has_active_swap()
+            && !mm::thp::has_thp_collapse_wp_started()
+            && !crate::elf_loader::has_active_demand_elf())
     {
         return false;
     }
@@ -1698,7 +1701,7 @@ fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
 #[inline]
 fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) -> usize {
     let mut count = 0usize;
-    if crate::swap::has_active_swap() {
+    if crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started() {
         count = count.saturating_add(crate::swap::try_swap_in_user_range_for_pid_access(
             pid, base, len, is_write,
         ));

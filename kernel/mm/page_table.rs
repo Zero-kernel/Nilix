@@ -3768,6 +3768,220 @@ impl PageTableManager {
         Ok(Split2mNonblockingOutcome::Split(pt_frame))
     }
 
+    /// Inspect the 512 4 KiB PTEs of a present user page table covering the
+    /// 2 MiB-aligned virtual address `virt_2m`.
+    ///
+    /// Returns `Some(pt_frame)` when PML4/PDPT/PD all exist with `PRESENT |
+    /// USER_ACCESSIBLE` and the PDE points to a 4 KiB page table (`!HUGE_PAGE`),
+    /// filling `out_phys` and `out_flags` with all 512 entries. Returns `None`
+    /// if the span is unmapped, already mapped as a 2 MiB/1 GiB huge page, or
+    /// not user-accessible.
+    pub fn inspect_user_pt_512(
+        &self,
+        virt_2m: VirtAddr,
+        out_phys: &mut [u64; 512],
+        out_flags: &mut [PageTableFlags; 512],
+    ) -> Option<PhysFrame<Size4KiB>> {
+        let addr_u = virt_2m.as_u64();
+        let end_u = addr_u.checked_add(crate::HUGE_PAGE_2M_SIZE as u64)?;
+        if (addr_u & ((crate::HUGE_PAGE_2M_SIZE as u64) - 1)) != 0 || end_u > USER_HALF_END {
+            return None;
+        }
+        let phys_offset_u = self.mapper.phys_offset().as_u64();
+        let p4 = usize::from(virt_2m.p4_index());
+        let p3 = usize::from(virt_2m.p3_index());
+        let p2 = usize::from(virt_2m.p2_index());
+
+        let pml4 = self.mapper.level_4_table();
+        let pml4e = &pml4[p4];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return None;
+        }
+        let pdpt =
+            unsafe { &*(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *const PageTable) };
+        let pdpte = &pdpt[p3];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return None;
+        }
+        let pd =
+            unsafe { &*(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *const PageTable) };
+        let pde = &pd[p2];
+        let f2 = pde.flags();
+        if !f2.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f2.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pde.addr().as_u64())
+        {
+            return None;
+        }
+        let pt_phys = pde.addr().as_u64() & !0xfff;
+        let pt = unsafe { &*(phys_offset_u.wrapping_add(pt_phys) as *const PageTable) };
+        for i in 0..512usize {
+            let entry = &pt[i];
+            out_phys[i] = entry.addr().as_u64() & !0xfff;
+            out_flags[i] = entry.flags();
+        }
+        Some(PhysFrame::containing_address(PhysAddr::new(pt_phys)))
+    }
+
+    /// Return `true` if the user PDE covering the 2 MiB-aligned `virt_2m`
+    /// already points to a present non-huge 4 KiB page table.
+    pub fn user_pde_has_table(&self, virt_2m: VirtAddr) -> bool {
+        let addr_u = virt_2m.as_u64();
+        let Some(end_u) = addr_u.checked_add(crate::HUGE_PAGE_2M_SIZE as u64) else {
+            return false;
+        };
+        if (addr_u & ((crate::HUGE_PAGE_2M_SIZE as u64) - 1)) != 0 || end_u > USER_HALF_END {
+            return false;
+        }
+        let phys_offset_u = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table();
+        let pml4e = &pml4[usize::from(virt_2m.p4_index())];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return false;
+        }
+        let pdpt =
+            unsafe { &*(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *const PageTable) };
+        let pdpte = &pdpt[usize::from(virt_2m.p3_index())];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return false;
+        }
+        let pd =
+            unsafe { &*(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *const PageTable) };
+        let pde = &pd[usize::from(virt_2m.p2_index())];
+        let f2 = pde.flags();
+        f2.contains(PageTableFlags::PRESENT) && !f2.contains(PageTableFlags::HUGE_PAGE)
+    }
+
+    /// Atomically collapse 512 resident 4 KiB user PTEs in `expected_pt_frame`
+    /// covering the 2 MiB-aligned address `virt_2m` into a single 2 MiB
+    /// `HUGE_PAGE` PDE backed by `phys_2m`, without flushing the TLB.
+    ///
+    /// # Safety
+    ///
+    /// - Caller MUST hold the owning address space's `AS_PT_LOCK` (via
+    ///   `with_user_root_manager_sync`) and have already quiesced all writers
+    ///   and copied the byte-exact contents of all 512 `expected_4k_phys` frames
+    ///   into `phys_2m`.
+    /// - Caller MUST issue a cross-CPU TLB shootdown covering `[virt_2m, virt_2m + 2MiB)`
+    ///   AFTER dropping `AS_PT_LOCK` and BEFORE freeing the returned old PT frame
+    ///   or any of the 512 `expected_4k_phys` data frames.
+    pub unsafe fn collapse_user_4k_to_2m_no_flush(
+        &mut self,
+        virt_2m: VirtAddr,
+        phys_2m: PhysFrame<Size4KiB>,
+        flags_2m: PageTableFlags,
+        expected_pt_frame: PhysFrame<Size4KiB>,
+        expected_4k_phys: &[u64; 512],
+    ) -> Result<PhysFrame<Size4KiB>, MapError> {
+        let addr_u = virt_2m.as_u64();
+        let phys_u = phys_2m.start_address().as_u64();
+        let align_mask = (crate::HUGE_PAGE_2M_SIZE as u64) - 1;
+        if (addr_u & align_mask) != 0 || (phys_u & align_mask) != 0 {
+            return Err(MapError::InvalidRange);
+        }
+        let end_u = addr_u
+            .checked_add(crate::HUGE_PAGE_2M_SIZE as u64)
+            .ok_or(MapError::InvalidRange)?;
+        if end_u > USER_HALF_END {
+            return Err(MapError::InvalidRange);
+        }
+        if !flags_2m.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            return Err(MapError::InvalidRange);
+        }
+        let first_page = Page::containing_address(virt_2m);
+        let last_page = Page::containing_address(VirtAddr::new(end_u - 4096));
+        self.assert_domain_allows_mutation(first_page);
+        self.assert_domain_allows_mutation(last_page);
+        if self.lower_half_kernel_owned(first_page) || self.lower_half_kernel_owned(last_page) {
+            return Err(MapError::KernelOwned);
+        }
+
+        let phys_offset_u = self.mapper.phys_offset().as_u64();
+        let p4 = usize::from(virt_2m.p4_index());
+        let p3 = usize::from(virt_2m.p3_index());
+        let p2 = usize::from(virt_2m.p2_index());
+
+        let pml4 = self.mapper.level_4_table_mut();
+        let pml4e = &pml4[p4];
+        if !pml4e
+            .flags()
+            .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || !page_table_frame_address_valid(pml4e.addr().as_u64())
+        {
+            return Err(MapError::InvalidRange);
+        }
+        let pdpt =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable) };
+        let pdpte = &pdpt[p3];
+        let f3 = pdpte.flags();
+        if !f3.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f3.contains(PageTableFlags::HUGE_PAGE)
+            || !page_table_frame_address_valid(pdpte.addr().as_u64())
+        {
+            return Err(MapError::InvalidRange);
+        }
+        let pd =
+            unsafe { &mut *(phys_offset_u.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable) };
+        let pde = &mut pd[p2];
+        let f2 = pde.flags();
+        if !f2.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            || f2.contains(PageTableFlags::HUGE_PAGE)
+            || (pde.addr().as_u64() & !0xfff) != expected_pt_frame.start_address().as_u64()
+        {
+            return Err(MapError::InvalidRange);
+        }
+
+        let pt_phys = expected_pt_frame.start_address().as_u64();
+        let pt = unsafe { &*(phys_offset_u.wrapping_add(pt_phys) as *const PageTable) };
+        for (i, &exp_phys) in expected_4k_phys.iter().enumerate() {
+            let entry = &pt[i];
+            let ef = entry.flags();
+            if !ef.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                || (entry.addr().as_u64() & !0xfff) != exp_phys
+            {
+                return Err(MapError::InvalidRange);
+            }
+        }
+
+        // Atomically replace the 4 KiB PT pointer with the 2 MiB leaf PDE in one
+        // aligned 64-bit Release store so concurrent hardware page walks never
+        // observe a non-present gap.
+        let new_pde_raw = phys_u | (flags_2m | PageTableFlags::HUGE_PAGE).bits();
+        let pde_atomic = unsafe { &*(pde as *mut PageTableEntry as *const AtomicU64) };
+        pde_atomic.store(new_pde_raw, Ordering::Release);
+
+        // Update reverse-mapping table: drop the 512 4 KiB entries and register
+        // the single 2 MiB anonymous huge-page entry.
+        let va_2m = addr_u as usize;
+        for (i, &old_phys) in expected_4k_phys.iter().enumerate() {
+            let _ = crate::rmap::rmap_remove(old_phys, self.root_phys, va_2m + i * 4096);
+        }
+        let _ = crate::rmap::rmap_add(
+            phys_u,
+            self.root_phys,
+            va_2m,
+            crate::rmap::RMAP_FLAG_ANON | crate::rmap::RMAP_FLAG_HUGE_2M,
+        );
+
+        Ok(expected_pt_frame)
+    }
+
     /// Split-aware counterpart to [`Self::unmap_user_range_no_flush`].
     ///
     /// Full 2 MiB huge pages covered by `[start, start + len)` are unmapped
@@ -8253,5 +8467,79 @@ mod tests {
         mgr.unmap_user_range_no_flush(batch_va, 2 * 4096, |_, _| {});
         assert_eq!(crate::rmap::rmap_mapping_count(0x2200_2000), 0);
         assert_eq!(crate::rmap::rmap_mapping_count(0x2200_3000), 0);
+    }
+
+    #[test]
+    fn collapse_user_4k_to_2m_replaces_pt_and_updates_rmap() {
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 16,
+        };
+
+        let va_2m = VirtAddr::new(0x00A0_0000);
+        let uflags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+
+        let mut old_phys = [0u64; 512];
+        let mut old_frames = alloc::vec::Vec::with_capacity(512);
+        for (i, slot) in old_phys.iter_mut().enumerate() {
+            let p = 0x3000_0000u64 + (i as u64) * 4096;
+            *slot = p;
+            old_frames.push(PhysFrame::containing_address(PhysAddr::new(p)));
+        }
+        mgr.map_user_pages_no_flush(
+            Page::containing_address(va_2m),
+            &old_frames,
+            uflags,
+            3,
+            &mut alloc,
+        )
+        .expect("map 512 4K pages");
+
+        let mut obs_phys = [0u64; 512];
+        let mut obs_flags = [PageTableFlags::empty(); 512];
+        let pt_frame = mgr
+            .inspect_user_pt_512(va_2m, &mut obs_phys, &mut obs_flags)
+            .expect("inspect 512-entry PT");
+        assert_eq!(obs_phys, old_phys);
+        assert!(obs_flags.iter().all(|f| f.contains(uflags)));
+
+        // Mismatch in expected frame array must fail closed without mutating PDE.
+        let mut bad_phys = old_phys;
+        bad_phys[17] ^= 0x1000;
+        let huge_phys = 0x3400_0000u64;
+        let huge_frame = PhysFrame::containing_address(PhysAddr::new(huge_phys));
+        assert!(unsafe {
+            mgr.collapse_user_4k_to_2m_no_flush(va_2m, huge_frame, uflags, pt_frame, &bad_phys)
+        }
+        .is_err());
+
+        // Valid collapse replaces the PT with a single 2 MiB PDE and updates rmap.
+        let detached_pt = unsafe {
+            mgr.collapse_user_4k_to_2m_no_flush(va_2m, huge_frame, uflags, pt_frame, &old_phys)
+        }
+        .expect("collapse 512x4K -> 2M");
+        assert_eq!(detached_pt, pt_frame);
+        assert!(mgr
+            .inspect_user_pt_512(va_2m, &mut obs_phys, &mut obs_flags)
+            .is_none());
+        match mgr.inspect_user_leaf(VirtAddr::new(0x00A0_0000 + 42 * 4096)) {
+            Some(UserLeafEntry::Huge2M { frame, flags }) => {
+                assert_eq!(frame.start_address().as_u64(), huge_phys);
+                assert!(flags.contains(uflags | PageTableFlags::HUGE_PAGE));
+            }
+            other => panic!("expected Huge2M after collapse, got {:?}", other),
+        }
+        assert_eq!(crate::rmap::rmap_mapping_count(old_phys[0]), 0);
+        assert_eq!(crate::rmap::rmap_mapping_count(old_phys[511]), 0);
+        assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 1);
+
+        // Clean up rmap entries from this test.
+        mgr.unmap_user_range_no_flush(va_2m, 2 * 1024 * 1024, |_, _| {});
+        assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 0);
     }
 }

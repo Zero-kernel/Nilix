@@ -1659,6 +1659,7 @@ pub(super) fn exec_from_bytes(
                 old_mm.mmap_regions.clear();
                 old_mm.madv_flags.clear();
                 old_mm.huge_ranges.clear();
+                old_mm.thp_huge_pages_count = 0;
                 old_mm.sealed_ranges.clear();
                 old_mm.reset_lazy_anon_cache_empty();
                 old_shared_regions = core::mem::replace(
@@ -1770,6 +1771,7 @@ pub(super) fn exec_from_bytes(
             mm.mmap_regions.clear();
             mm.madv_flags.clear();
             mm.huge_ranges.clear();
+            mm.thp_huge_pages_count = 0;
             mm.sealed_ranges.clear();
             mm.reset_lazy_anon_cache_empty();
             let new_mmap_base = security::randomized_mmap_base(crate::process::DEFAULT_MMAP_BASE);
