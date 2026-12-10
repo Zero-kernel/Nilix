@@ -6818,6 +6818,10 @@ fn sys_munmap_impl(
         inline: [core::mem::MaybeUninit<x86_64::structures::paging::PhysFrame>; UNMAP_INLINE_CAP],
         inline_len: usize,
         overflow: alloc::vec::Vec<x86_64::structures::paging::PhysFrame>,
+        /// Stack-tracked 2 MiB contiguous huge-page run (zero heap allocation,
+        /// so low-memory `munmap` never falls back to piecemeal subpage frees).
+        huge_contig_base: u64,
+        huge_contig_len: usize,
     }
 
     let mut table_frames: alloc::vec::Vec<x86_64::structures::paging::PhysFrame> =
@@ -6862,8 +6866,11 @@ fn sys_munmap_impl(
                         inline: [core::mem::MaybeUninit::uninit(); UNMAP_INLINE_CAP],
                         inline_len: 0,
                         overflow: Vec::new(),
+                        huge_contig_base: 0,
+                        huge_contig_len: 0,
                     };
-                    if pages > UNMAP_INLINE_CAP {
+                    let track_huge_contig = chunk_len == mm::HUGE_PAGE_2M_SIZE;
+                    if !track_huge_contig && pages > UNMAP_INLINE_CAP {
                         let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
                     }
 
@@ -6871,6 +6878,7 @@ fn sys_munmap_impl(
                     let mut sparse_vas = [VirtAddr::new(0); SPARSE_FLUSH_MAX];
                     let mut removed_leaf = false;
                     let mut chunk_leaf_count = 0usize;
+                    let mut huge_contig_broken = !track_huge_contig;
                     manager.unmap_user_range_no_flush(
                         VirtAddr::new(chunk_addr as u64),
                         chunk_len,
@@ -6880,6 +6888,58 @@ fn sys_munmap_impl(
                                 sparse_vas[chunk_leaf_count] = page.start_address();
                             }
                             chunk_leaf_count += 1;
+
+                            let f_phys = frame.start_address().as_u64();
+                            if !huge_contig_broken {
+                                if unmapped.huge_contig_len == 0 {
+                                    if (f_phys & ((mm::HUGE_PAGE_2M_SIZE as u64) - 1)) == 0 {
+                                        unmapped.huge_contig_base = f_phys;
+                                        unmapped.huge_contig_len = 1;
+                                        return;
+                                    }
+                                    huge_contig_broken = true;
+                                } else if f_phys
+                                    == unmapped.huge_contig_base
+                                        + (unmapped.huge_contig_len as u64) * 4096
+                                    && unmapped.huge_contig_len < mm::HUGE_PAGE_2M_PAGES
+                                {
+                                    unmapped.huge_contig_len += 1;
+                                    return;
+                                } else {
+                                    // Contiguity broke: spill the accumulated prefix into the
+                                    // normal buffer so none of those frames are lost.
+                                    huge_contig_broken = true;
+                                    let prefix_base = unmapped.huge_contig_base;
+                                    let prefix_len = unmapped.huge_contig_len;
+                                    unmapped.huge_contig_base = 0;
+                                    unmapped.huge_contig_len = 0;
+                                    let mut prefix_flushed = false;
+                                    for i in 0..prefix_len {
+                                        let pf = PhysFrame::containing_address(
+                                            x86_64::PhysAddr::new(prefix_base + (i as u64) * 4096),
+                                        );
+                                        if unmapped.inline_len < UNMAP_INLINE_CAP {
+                                            unmapped.inline[unmapped.inline_len].write(pf);
+                                            unmapped.inline_len += 1;
+                                        } else if unmapped.overflow.try_reserve(1).is_ok() {
+                                            unmapped.overflow.push(pf);
+                                        } else {
+                                            if !prefix_flushed {
+                                                mm::flush_current_as_range(
+                                                    VirtAddr::new(chunk_addr as u64),
+                                                    chunk_len,
+                                                );
+                                                prefix_flushed = true;
+                                            }
+                                            let pa = pf.start_address().as_u64() as usize;
+                                            if PAGE_REF_COUNT.release(pa).should_free_unmapped() {
+                                                frame_alloc.deallocate_frame(pf);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if unmapped.inline_len < UNMAP_INLINE_CAP {
                                 unmapped.inline[unmapped.inline_len].write(frame);
                                 unmapped.inline_len += 1;
@@ -6964,10 +7024,41 @@ fn sys_munmap_impl(
         // Release PAGE_REF_COUNT and batch-scrub/free last-reference data frames
         // OUTSIDE PT_LOCK (with interrupts enabled), strictly after the cross-CPU
         // TLB shootdown completed above.
+        if unmapped_frames.huge_contig_len == mm::HUGE_PAGE_2M_PAGES
+            && unmapped_frames.inline_len == 0
+            && unmapped_frames.overflow.is_empty()
         {
+            release_contiguous_2m_huge_span(unmapped_frames.huge_contig_base);
+        } else {
             use core::mem::MaybeUninit;
             use x86_64::structures::paging::PhysFrame;
 
+            let mut free_batch = [MaybeUninit::<PhysFrame>::uninit(); UNMAP_INLINE_CAP];
+            let mut free_len = 0usize;
+            if unmapped_frames.huge_contig_len > 0 {
+                for i in 0..unmapped_frames.huge_contig_len {
+                    let frame = PhysFrame::containing_address(x86_64::PhysAddr::new(
+                        unmapped_frames.huge_contig_base + (i as u64) * 4096,
+                    ));
+                    let phys_addr = frame.start_address().as_u64() as usize;
+                    if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                        free_batch[free_len].write(frame);
+                        free_len += 1;
+                        if free_len == UNMAP_INLINE_CAP {
+                            // SAFETY: all `UNMAP_INLINE_CAP` entries were written above.
+                            // lint-repr-c-copy: allow (internal PhysFrame slice, never exposed to userspace)
+                            let batch = unsafe {
+                                core::slice::from_raw_parts(
+                                    free_batch.as_ptr() as *const PhysFrame,
+                                    UNMAP_INLINE_CAP,
+                                )
+                            };
+                            mm::buddy_allocator::free_physical_pages_batch(batch);
+                            free_len = 0;
+                        }
+                    }
+                }
+            }
             // SAFETY: elements `0..unmapped_frames.inline_len` were initialized via `.write(frame)`.
             // lint-repr-c-copy: allow (internal PhysFrame slice, never exposed to userspace)
             let inline_slice = unsafe {
@@ -6976,8 +7067,6 @@ fn sys_munmap_impl(
                     unmapped_frames.inline_len,
                 )
             };
-            let mut free_batch = [MaybeUninit::<PhysFrame>::uninit(); UNMAP_INLINE_CAP];
-            let mut free_len = 0usize;
             for &frame in inline_slice.iter().chain(unmapped_frames.overflow.iter()) {
                 let phys_addr = frame.start_address().as_u64() as usize;
                 if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
@@ -8228,48 +8317,153 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // `PAGE_REF_COUNT.release` so a concurrent process on another PT lock
             // shard cannot observe refcount 2->1 and perform an in-place writable
             // CoW upgrade (or frame reuse) while a sibling CPU still holds a stale TLB.
-            let removed_leaf_count = unsafe {
-                use mm::memory::FrameAllocator;
+            // Process in 2 MiB-aligned chunks so an aligned 2 MiB MAP_HUGETLB
+            // span demoted to PROT_NONE is returned intact through
+            // `release_contiguous_2m_huge_span` outside PT_LOCK rather than
+            // freed frame-by-frame to buddy while still tracked in `checked_out`.
+            let mut removed_leaf_count = 0usize;
+            let mut chunk_off = 0usize;
+            while chunk_off < region_len {
+                let chunk_base = region_base + chunk_off;
+                let next_2m = (chunk_base & !(mm::HUGE_PAGE_2M_SIZE - 1))
+                    .saturating_add(mm::HUGE_PAGE_2M_SIZE);
+                let chunk_len = (region_len - chunk_off).min(next_2m - chunk_base);
+                let track_huge_contig = chunk_len == mm::HUGE_PAGE_2M_SIZE
+                    && (chunk_base & (mm::HUGE_PAGE_2M_SIZE - 1)) == 0;
 
-                with_current_manager(VirtAddr::new(0), |manager| -> usize {
+                let (unmapped_frames, huge_contig_base, huge_contig_len, chunk_removed) = unsafe {
                     use alloc::vec::Vec;
+                    use mm::memory::FrameAllocator;
                     use x86_64::structures::paging::PhysFrame;
 
-                    let mut frame_alloc = FrameAllocator::new();
-                    let mut unmapped_frames: Vec<PhysFrame> = Vec::new();
-                    let _ = unmapped_frames.try_reserve(region_len / 0x1000);
-                    let mut removed_count = 0usize;
-
-                    manager.unmap_user_range_no_flush(
-                        VirtAddr::new(region_base as u64),
-                        region_len,
-                        |page, frame| {
-                            removed_count += 1;
-                            if unmapped_frames.try_reserve(1).is_ok() {
-                                unmapped_frames.push(frame);
-                            } else {
-                                mm::flush_current_as_page(page.start_address());
-                                let phys_addr = frame.start_address().as_u64() as usize;
-                                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                                    frame_alloc.deallocate_frame(frame);
-                                }
+                    with_current_manager(
+                        VirtAddr::new(0),
+                        |manager| -> (Vec<PhysFrame>, u64, usize, usize) {
+                            let mut frame_alloc = FrameAllocator::new();
+                            let mut unmapped_frames: Vec<PhysFrame> = Vec::new();
+                            if !track_huge_contig {
+                                let _ = unmapped_frames.try_reserve(chunk_len / 0x1000);
                             }
+                            let mut huge_contig_base = 0u64;
+                            let mut huge_contig_len = 0usize;
+                            let mut huge_contig_broken = !track_huge_contig;
+                            let mut removed_count = 0usize;
+
+                            manager.unmap_user_range_no_flush(
+                                VirtAddr::new(chunk_base as u64),
+                                chunk_len,
+                                |page, frame| {
+                                    removed_count += 1;
+                                    let f_phys = frame.start_address().as_u64();
+                                    if !huge_contig_broken {
+                                        if huge_contig_len == 0 {
+                                            if (f_phys & ((mm::HUGE_PAGE_2M_SIZE as u64) - 1)) == 0
+                                            {
+                                                huge_contig_base = f_phys;
+                                                huge_contig_len = 1;
+                                                return;
+                                            }
+                                            huge_contig_broken = true;
+                                        } else if f_phys
+                                            == huge_contig_base + (huge_contig_len as u64) * 4096
+                                            && huge_contig_len < mm::HUGE_PAGE_2M_PAGES
+                                        {
+                                            huge_contig_len += 1;
+                                            return;
+                                        } else {
+                                            huge_contig_broken = true;
+                                            let prefix_base = huge_contig_base;
+                                            let prefix_len = huge_contig_len;
+                                            huge_contig_base = 0;
+                                            huge_contig_len = 0;
+                                            let mut prefix_flushed = false;
+                                            for i in 0..prefix_len {
+                                                let pf = PhysFrame::containing_address(
+                                                    x86_64::PhysAddr::new(
+                                                        prefix_base + (i as u64) * 4096,
+                                                    ),
+                                                );
+                                                if unmapped_frames.try_reserve(1).is_ok() {
+                                                    unmapped_frames.push(pf);
+                                                } else {
+                                                    if !prefix_flushed {
+                                                        mm::flush_current_as_range(
+                                                            VirtAddr::new(chunk_base as u64),
+                                                            chunk_len,
+                                                        );
+                                                        prefix_flushed = true;
+                                                    }
+                                                    let phys_addr =
+                                                        pf.start_address().as_u64() as usize;
+                                                    if PAGE_REF_COUNT
+                                                        .release(phys_addr)
+                                                        .should_free_unmapped()
+                                                    {
+                                                        frame_alloc.deallocate_frame(pf);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if unmapped_frames.try_reserve(1).is_ok() {
+                                        unmapped_frames.push(frame);
+                                    } else {
+                                        mm::flush_current_as_page(page.start_address());
+                                        let phys_addr = frame.start_address().as_u64() as usize;
+                                        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped()
+                                        {
+                                            frame_alloc.deallocate_frame(frame);
+                                        }
+                                    }
+                                },
+                            );
+
+                            // Batch TLB shootdown BEFORE releasing any refcount or freeing frames.
+                            if !unmapped_frames.is_empty() || huge_contig_len > 0 {
+                                mm::flush_current_as_range(
+                                    VirtAddr::new(chunk_base as u64),
+                                    chunk_len,
+                                );
+                            }
+                            (
+                                unmapped_frames,
+                                huge_contig_base,
+                                huge_contig_len,
+                                removed_count,
+                            )
                         },
-                    );
+                    )
+                };
 
-                    // Batch TLB shootdown BEFORE releasing any refcount or freeing frames.
-                    if !unmapped_frames.is_empty() {
-                        mm::flush_current_as_range(VirtAddr::new(region_base as u64), region_len);
-                        for frame in unmapped_frames {
-                            let phys_addr = frame.start_address().as_u64() as usize;
-                            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                                frame_alloc.deallocate_frame(frame);
-                            }
+                removed_leaf_count += chunk_removed;
+
+                // Release refcounts and return intact 2 MiB pool spans (or free
+                // individual 4 KiB frames) OUTSIDE PT_LOCK, strictly after the
+                // TLB shootdown completed above.
+                if huge_contig_len == mm::HUGE_PAGE_2M_PAGES && unmapped_frames.is_empty() {
+                    release_contiguous_2m_huge_span(huge_contig_base);
+                } else {
+                    let mut frame_alloc = mm::memory::FrameAllocator::new();
+                    for i in 0..huge_contig_len {
+                        let pf = x86_64::structures::paging::PhysFrame::containing_address(
+                            x86_64::PhysAddr::new(huge_contig_base + (i as u64) * 4096),
+                        );
+                        let phys_addr = pf.start_address().as_u64() as usize;
+                        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                            frame_alloc.deallocate_frame(pf);
                         }
                     }
-                    removed_count
-                })
-            };
+                    for frame in unmapped_frames {
+                        let phys_addr = frame.start_address().as_u64() as usize;
+                        if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                            frame_alloc.deallocate_frame(frame);
+                        }
+                    }
+                }
+
+                chunk_off += chunk_len;
+            }
 
             // Step 3: Commit real→PROT_NONE in the shared MmState, releasing the
             // PENDING_MPROTECT claim (prot_none() clears every flag but
@@ -9547,8 +9741,20 @@ pub(super) fn sys_mremap(
                                         }
                                     }
 
+                                    let src_rmap_flags = mm::rmap::rmap_lookup_flags(
+                                        frame.start_address().as_u64(),
+                                        manager.root_phys(),
+                                        tx.old_base + offset,
+                                    )
+                                    .unwrap_or(mm::RMAP_FLAG_ANON);
                                     if manager
-                                        .map_page(dst_page, frame, dst_flags, &mut tables)
+                                        .map_page_with_rmap_flags(
+                                            dst_page,
+                                            frame,
+                                            dst_flags,
+                                            src_rmap_flags,
+                                            &mut tables,
+                                        )
                                         .is_err()
                                     {
                                         mremap_rollback_install(
@@ -10530,7 +10736,7 @@ fn populate_huge_2m_pages(
 
     while mapped_bytes < length_aligned {
         let va_2m = base + mapped_bytes;
-        let huge_frame = match mm::buddy_allocator::alloc_2m_huge_frame_as_order0() {
+        let huge_frame = match mm::hugetlb::alloc_2m_hugepage() {
             Ok(f) => f,
             Err(_) => {
                 let rollback_tables = if mapped_bytes > 0 {
@@ -10591,7 +10797,11 @@ fn populate_huge_2m_pages(
                 }
             }
             Err(_) => {
-                unsafe { crate::fork::free_prezeroed_2m_huge_span(huge_frame) };
+                // SAFETY: `huge_frame` is an untouched pre-zeroed 2 MiB span
+                // owned exclusively by this failed mapping rollback.
+                if !unsafe { mm::hugetlb::try_return_prezeroed_2m_hugepage(huge_frame) } {
+                    unsafe { crate::fork::free_prezeroed_2m_huge_span(huge_frame) };
+                }
                 let rollback_tables = if mapped_bytes > 0 {
                     unmap_vma_pt_range(base, mapped_bytes, true)
                         .map(|(_, t)| t)
@@ -10615,6 +10825,72 @@ fn populate_huge_2m_pages(
 
 /// Unmap all present leaves in `[base, base + len)`, perform cross-CPU TLB
 /// shootdown BEFORE releasing `PAGE_REF_COUNT`, and batch-free last-reference
+/// Striped per-span serialization locks so two processes concurrently unmapping
+/// the same intact forked 2 MiB huge page cannot interleave their 512-subpage
+/// `PAGE_REF_COUNT.release()` loops into two bogus partial releases.
+static HUGE_SPAN_RELEASE_LOCKS: [spin::Mutex<()>; 16] = [const { spin::Mutex::new(()) }; 16];
+
+/// Release `PAGE_REF_COUNT` for an intact 2 MiB contiguous huge-page span
+/// strictly after its cross-CPU TLB shootdown has completed (zero heap
+/// allocation, shared by `sys_munmap_impl`, `unmap_vma_pt_range`, and
+/// `free_address_space`):
+/// - Serializes the 512-subpage refcount release per physical 2 MiB span so
+///   concurrent parent/child unmaps resolve cleanly as `(0, 512)` rather than
+///   split halves.
+/// - All 512 subpages reach final release -> scrub & return to `POOL_2M` when
+///   tracked/below `target_nr`, otherwise free all 512 subpages to buddy.
+/// - Zero subpages reach final release -> another intact 2 MiB mapping still
+///   owns the span; leave `POOL_2M.checked_out` untouched.
+/// - Partial release (`0 < freed < 512`) -> mark span split and free only the
+///   released subset to buddy.
+pub(crate) fn release_contiguous_2m_huge_span(base_phys: u64) {
+    use x86_64::structures::paging::PhysFrame;
+    use x86_64::PhysAddr;
+
+    let mut freed_mask = [0u64; 8];
+    let mut freed_count = 0usize;
+    {
+        let stripe = ((base_phys >> 21) as usize) & (HUGE_SPAN_RELEASE_LOCKS.len() - 1);
+        let _span_guard = HUGE_SPAN_RELEASE_LOCKS[stripe].lock();
+        for i in 0..mm::HUGE_PAGE_2M_PAGES {
+            let phys_addr = (base_phys + (i as u64) * 4096) as usize;
+            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                freed_mask[i / 64] |= 1u64 << (i % 64);
+                freed_count += 1;
+            }
+        }
+    }
+
+    if freed_count == mm::HUGE_PAGE_2M_PAGES {
+        let first_frame = PhysFrame::containing_address(PhysAddr::new(base_phys));
+        // SAFETY: all 512 subpages reached final refcount release strictly after
+        // cross-CPU TLB shootdown, granting exclusive ownership of `base_phys`.
+        if !unsafe { mm::hugetlb::try_return_used_2m_hugepage(first_frame) } {
+            unsafe { mm::hugetlb::free_2m_used_span(base_phys) };
+        }
+    } else if freed_count > 0 {
+        let _ = mm::hugetlb::notify_2m_hugepage_split(base_phys);
+        let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0));
+            crate::populate::POPULATE_CHUNK_PAGES];
+        let mut free_len = 0usize;
+        for i in 0..mm::HUGE_PAGE_2M_PAGES {
+            if (freed_mask[i / 64] & (1u64 << (i % 64))) != 0 {
+                free_batch[free_len] =
+                    PhysFrame::containing_address(PhysAddr::new(base_phys + (i as u64) * 4096));
+                free_len += 1;
+                if free_len == free_batch.len() {
+                    mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                    free_len = 0;
+                }
+            }
+        }
+        if free_len > 0 {
+            mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+        }
+    }
+}
+
+/// Unmap all user leaves in `[base, base + len)`, flush TLBs, and free
 /// data frames outside `PT_LOCK`. Optionally prunes empty intermediate PT/PD
 /// tables (caller must reconcile and free reclaimed table frames after Phase 3).
 ///
@@ -10637,6 +10913,8 @@ fn unmap_vma_pt_range(
         inline: [PhysFrame; UNMAP_INLINE_CAP],
         inline_len: usize,
         overflow: vec::Vec<PhysFrame>,
+        huge_contig_base: u64,
+        huge_contig_len: usize,
     }
 
     let mut all_table_frames: vec::Vec<PhysFrame> = vec::Vec::new();
@@ -10660,19 +10938,71 @@ fn unmap_vma_pt_range(
                         inline: [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP],
                         inline_len: 0,
                         overflow: vec::Vec::new(),
+                        huge_contig_base: 0,
+                        huge_contig_len: 0,
                     };
-                    if pages > UNMAP_INLINE_CAP {
+                    let track_huge_contig = chunk_len == mm::HUGE_PAGE_2M_SIZE;
+                    if !track_huge_contig && pages > UNMAP_INLINE_CAP {
                         let _ = unmapped.overflow.try_reserve(pages - UNMAP_INLINE_CAP);
                     }
 
                     let mut removed_leaf = false;
                     let mut removed_leaf_count = 0usize;
+                    let mut huge_contig_broken = !track_huge_contig;
                     manager.unmap_user_range_no_flush(
                         VirtAddr::new(chunk_base as u64),
                         chunk_len,
                         |page, frame| {
                             removed_leaf = true;
                             removed_leaf_count += 1;
+                            let f_phys = frame.start_address().as_u64();
+                            if !huge_contig_broken {
+                                if unmapped.huge_contig_len == 0 {
+                                    if (f_phys & ((mm::HUGE_PAGE_2M_SIZE as u64) - 1)) == 0 {
+                                        unmapped.huge_contig_base = f_phys;
+                                        unmapped.huge_contig_len = 1;
+                                        return;
+                                    }
+                                    huge_contig_broken = true;
+                                } else if f_phys
+                                    == unmapped.huge_contig_base
+                                        + (unmapped.huge_contig_len as u64) * 4096
+                                    && unmapped.huge_contig_len < mm::HUGE_PAGE_2M_PAGES
+                                {
+                                    unmapped.huge_contig_len += 1;
+                                    return;
+                                } else {
+                                    huge_contig_broken = true;
+                                    let prefix_base = unmapped.huge_contig_base;
+                                    let prefix_len = unmapped.huge_contig_len;
+                                    unmapped.huge_contig_base = 0;
+                                    unmapped.huge_contig_len = 0;
+                                    let mut prefix_flushed = false;
+                                    for i in 0..prefix_len {
+                                        let pf = PhysFrame::containing_address(
+                                            x86_64::PhysAddr::new(prefix_base + (i as u64) * 4096),
+                                        );
+                                        if unmapped.inline_len < UNMAP_INLINE_CAP {
+                                            unmapped.inline[unmapped.inline_len] = pf;
+                                            unmapped.inline_len += 1;
+                                        } else if unmapped.overflow.try_reserve(1).is_ok() {
+                                            unmapped.overflow.push(pf);
+                                        } else {
+                                            if !prefix_flushed {
+                                                mm::flush_current_as_range(
+                                                    VirtAddr::new(chunk_base as u64),
+                                                    chunk_len,
+                                                );
+                                                prefix_flushed = true;
+                                            }
+                                            let pa = pf.start_address().as_u64() as usize;
+                                            if PAGE_REF_COUNT.release(pa).should_free_unmapped() {
+                                                frame_alloc.deallocate_frame(pf);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if unmapped.inline_len < UNMAP_INLINE_CAP {
                                 unmapped.inline[unmapped.inline_len] = frame;
                                 unmapped.inline_len += 1;
@@ -10718,24 +11048,46 @@ fn unmap_vma_pt_range(
             all_table_frames.extend(chunk_tables);
         }
 
-        let mut free_batch = [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
-        let mut free_len = 0usize;
-        for &frame in unmapped.inline[..unmapped.inline_len]
-            .iter()
-            .chain(unmapped.overflow.iter())
+        if unmapped.huge_contig_len == mm::HUGE_PAGE_2M_PAGES
+            && unmapped.inline_len == 0
+            && unmapped.overflow.is_empty()
         {
-            let phys_addr = frame.start_address().as_u64() as usize;
-            if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
-                free_batch[free_len] = frame;
-                free_len += 1;
-                if free_len == UNMAP_INLINE_CAP {
-                    mm::buddy_allocator::free_physical_pages_batch(&free_batch);
-                    free_len = 0;
+            release_contiguous_2m_huge_span(unmapped.huge_contig_base);
+        } else {
+            let mut free_batch =
+                [PhysFrame::containing_address(PhysAddr::new(0)); UNMAP_INLINE_CAP];
+            let mut free_len = 0usize;
+            for i in 0..unmapped.huge_contig_len {
+                let frame = PhysFrame::containing_address(PhysAddr::new(
+                    unmapped.huge_contig_base + (i as u64) * 4096,
+                ));
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                    free_batch[free_len] = frame;
+                    free_len += 1;
+                    if free_len == UNMAP_INLINE_CAP {
+                        mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                        free_len = 0;
+                    }
                 }
             }
-        }
-        if free_len > 0 {
-            mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+            for &frame in unmapped.inline[..unmapped.inline_len]
+                .iter()
+                .chain(unmapped.overflow.iter())
+            {
+                let phys_addr = frame.start_address().as_u64() as usize;
+                if PAGE_REF_COUNT.release(phys_addr).should_free_unmapped() {
+                    free_batch[free_len] = frame;
+                    free_len += 1;
+                    if free_len == UNMAP_INLINE_CAP {
+                        mm::buddy_allocator::free_physical_pages_batch(&free_batch);
+                        free_len = 0;
+                    }
+                }
+            }
+            if free_len > 0 {
+                mm::buddy_allocator::free_physical_pages_batch(&free_batch[..free_len]);
+            }
         }
 
         chunk_off += chunk_len;
@@ -12718,7 +13070,13 @@ fn populate_file_private_pages(
                     for idx in 0..staged_len {
                         let page = Page::containing_address(VirtAddr::new(staged_vas[idx] as u64));
                         if manager
-                            .map_page(page, staged_frames[idx], page_flags, &mut recorder)
+                            .map_page_with_rmap_flags(
+                                page,
+                                staged_frames[idx],
+                                page_flags,
+                                mm::RMAP_FLAG_ANON,
+                                &mut recorder,
+                            )
                             .is_err()
                         {
                             return Err(SyscallError::ENOMEM);
@@ -12840,8 +13198,9 @@ fn populate_mmio_shared_pages(
                     let pa = PhysAddr::new(start_phys + (page_idx as u64) * 0x1000);
                     let page = Page::containing_address(va);
                     let frame = PhysFrame::containing_address(pa);
+                    // Device MMIO frames are not RAM and are excluded from rmap (rmap_flags = 0).
                     if manager
-                        .map_page(page, frame, mmio_flags, &mut recorder)
+                        .map_page_with_rmap_flags(page, frame, mmio_flags, 0, &mut recorder)
                         .is_err()
                     {
                         return Err(SyscallError::ENOMEM);
@@ -12980,7 +13339,13 @@ fn populate_file_shared_pages(
                     for idx in 0..staged_len {
                         let page = Page::containing_address(VirtAddr::new(staged_vas[idx] as u64));
                         if manager
-                            .map_page(page, staged_frames[idx], page_flags, &mut recorder)
+                            .map_page_with_rmap_flags(
+                                page,
+                                staged_frames[idx],
+                                page_flags,
+                                mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                                &mut recorder,
+                            )
                             .is_err()
                         {
                             return Err(SyscallError::ENOMEM);

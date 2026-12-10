@@ -2409,6 +2409,7 @@ impl PcpBuddyPool {
         if proactive_reclaim {
             let wm = LOW_WATERMARK_PAGES.load(Ordering::Relaxed);
             if wm > 0 && !self.has_at_least_free_pages(wm) {
+                let _ = crate::reclaim::wakeup_kswapd();
                 let _ = invoke_low_watermark_reclaim(LOW_WATERMARK_RECLAIM_BATCH);
             }
         }

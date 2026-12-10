@@ -40,6 +40,8 @@ pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
 pub mod reclaim;
+/// Sharded O(1) physical reverse-mapping (`rmap`) table.
+pub mod rmap;
 /// buddy-backed slab + large-page kernel heap allocator.
 pub mod slab;
 pub mod tlb_shootdown;
@@ -90,10 +92,10 @@ pub use memory::{
     compute_heap_scale_for_ram, cow_refcount_slot_for_phys, drain_slab_per_cpu_caches,
     emergency_heap_base, emergency_heap_free_bytes, heap_free_bytes, heap_peak_used_bytes,
     heap_scale_factor, heap_used_bytes, managed_physical_total_pages, managed_physical_zone_count,
-    reclaim_slab_caches, run_emergency_heap_self_test, runtime_heap_size_bytes,
-    runtime_normal_heap_size_bytes, slab_per_cpu_stats, slab_stats, validate_framebuffer_region,
-    BootInfo, EmergencyAllocator, FrameAllocator, MemoryMapInfo, EMERGENCY_HEAP_SIZE_BYTES,
-    MAX_HEAP_SCALE, MAX_RUNTIME_HEAP_SIZE_BYTES, NORMAL_HEAP_SIZE_BYTES,
+    reclaim_slab_caches, reclaim_slab_caches_budgeted, run_emergency_heap_self_test,
+    runtime_heap_size_bytes, runtime_normal_heap_size_bytes, slab_per_cpu_stats, slab_stats,
+    validate_framebuffer_region, BootInfo, EmergencyAllocator, FrameAllocator, MemoryMapInfo,
+    EMERGENCY_HEAP_SIZE_BYTES, MAX_HEAP_SCALE, MAX_RUNTIME_HEAP_SIZE_BYTES, NORMAL_HEAP_SIZE_BYTES,
 };
 pub use oom_killer::{
     get_stats as get_oom_stats, on_allocation_failure as oom_allocation_failed,
@@ -121,6 +123,13 @@ pub use page_table::{
     BPF_JIT_REGION_END, BPF_JIT_REGION_PAGES, DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX,
     KERNEL_VIRT_BASE, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
     MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
+};
+pub use rmap::{
+    rmap_add, rmap_collect_for_frame, rmap_collect_for_frame_checked, rmap_lookup_flags,
+    rmap_mapping_count, rmap_mapping_count_checked, rmap_remove, rmap_remove_all_for_frame,
+    rmap_remove_huge_2m, rmap_split_huge_2m, rmap_stats, RmapCollectResult, RmapCountResult,
+    RmapEntry, RmapStats, RmapTable, RMAP_FLAG_ANON, RMAP_FLAG_FILE, RMAP_FLAG_HUGE_2M,
+    RMAP_FLAG_SHARED,
 };
 pub use slab::{SlabPerCpuStats, SlabStats};
 pub use tlb_shootdown::{

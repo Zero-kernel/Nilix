@@ -668,9 +668,18 @@ pub unsafe fn switch_vdso_to_timens_in_as(
     if old_phys == new_phys {
         return false;
     }
+    let inherited_flags = mm::rmap_lookup_flags(old_phys as u64, child_pml4_phys as u64, vdso_va)
+        .unwrap_or(mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED);
     p1e.set_frame(
         timens_frame,
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+    );
+    let _ = mm::rmap_remove(old_phys as u64, child_pml4_phys as u64, vdso_va);
+    let _ = mm::rmap_add(
+        new_phys as u64,
+        child_pml4_phys as u64,
+        vdso_va,
+        inherited_flags,
     );
     let _ = PAGE_REF_COUNT.release(old_phys);
     true
@@ -728,12 +737,25 @@ pub fn map_vdso_into_current_as_ex(
     let mut frame_alloc = crate::syscall::RecordingFrameAllocator::new();
     // SAFETY: Caller holds an unpublished/newly-allocated user address space active on
     // this CPU; both VA slots lie inside `vdso_reserved_window()` and are unmapped.
+    let shared_rflags = mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED;
     let res = unsafe {
         with_current_manager(VirtAddr::new(0), |mgr| {
-            mgr.map_page(vvar_page, vvar_frame, vvar_flags, &mut frame_alloc)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            mgr.map_page_with_rmap_flags(
+                vvar_page,
+                vvar_frame,
+                vvar_flags,
+                shared_rflags,
+                &mut frame_alloc,
+            )
+            .map_err(|_| SyscallError::ENOMEM)?;
             if mgr
-                .map_page(vdso_page, vdso_frame, vdso_flags, &mut frame_alloc)
+                .map_page_with_rmap_flags(
+                    vdso_page,
+                    vdso_frame,
+                    vdso_flags,
+                    shared_rflags,
+                    &mut frame_alloc,
+                )
                 .is_err()
             {
                 let _ = mgr.unmap_page(vvar_page);

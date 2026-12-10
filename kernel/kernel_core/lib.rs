@@ -89,6 +89,7 @@ pub mod ipc_namespace;
 pub mod ipc_sysv;
 pub mod kexec;
 pub mod kstack_flush;
+pub mod kswapd;
 pub mod kthread;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;

@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::FileDescriptor;
-use mm::hugetlb::{release_hugepages, reserve_hugepages, HugePageSize};
+use mm::hugetlb::{release_hugepages, reserve_hugepages, HugePage2MBacking, HugePageSize};
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -189,10 +189,7 @@ impl FileSystem for HugeTlbFs {
                 ino,
                 page_size: self.page_size,
                 mode: FileMode::regular(mode.perm),
-                inner: Mutex::new(HugeTlbFileState {
-                    data: AdmittedVec::new(HeapClass::Vfs),
-                    reserved_hugepages: 0,
-                }),
+                inner: Mutex::new(HugeTlbFileState::new(self.page_size)),
             })
             .map_err(|_| FsError::NoMem)?
         };
@@ -308,9 +305,56 @@ impl Inode for HugeTlbDirInode {
     }
 }
 
+enum HugeTlbStorage {
+    /// Direct physical 2 MiB huge-page spans from `mm::hugetlb` (1 huge page =
+    /// 1 physical 2 MiB allocation, zero duplicate kernel-heap copy).
+    Physical2M {
+        pages: AdmittedVec<HugePage2MBacking>,
+        len: usize,
+    },
+    /// Counter-backed 1 GiB storage (above buddy `MAX_ORDER`).
+    Inline1G {
+        data: AdmittedVec<u8>,
+        reserved_hugepages: usize,
+    },
+}
+
 struct HugeTlbFileState {
-    data: AdmittedVec<u8>,
-    reserved_hugepages: usize,
+    storage: HugeTlbStorage,
+}
+
+impl HugeTlbFileState {
+    fn new(page_size: HugePageSize) -> Self {
+        let storage = match page_size {
+            HugePageSize::Size2M => HugeTlbStorage::Physical2M {
+                pages: AdmittedVec::new(HeapClass::Vfs),
+                len: 0,
+            },
+            HugePageSize::Size1G => HugeTlbStorage::Inline1G {
+                data: AdmittedVec::new(HeapClass::Vfs),
+                reserved_hugepages: 0,
+            },
+        };
+        Self { storage }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match &self.storage {
+            HugeTlbStorage::Physical2M { len, .. } => *len,
+            HugeTlbStorage::Inline1G { data, .. } => data.len(),
+        }
+    }
+
+    #[inline]
+    fn reserved_pages(&self) -> usize {
+        match &self.storage {
+            HugeTlbStorage::Physical2M { pages, .. } => pages.len(),
+            HugeTlbStorage::Inline1G {
+                reserved_hugepages, ..
+            } => *reserved_hugepages,
+        }
+    }
 }
 
 struct HugeTlbFileInode {
@@ -324,9 +368,20 @@ struct HugeTlbFileInode {
 impl Drop for HugeTlbFileInode {
     fn drop(&mut self) {
         let st = self.inner.get_mut();
-        if st.reserved_hugepages > 0 {
-            release_hugepages(self.page_size, st.reserved_hugepages);
-            st.reserved_hugepages = 0;
+        match &mut st.storage {
+            // `HugePage2MBacking::drop` automatically returns/frees each physical 2 MiB span.
+            HugeTlbStorage::Physical2M { pages, len } => {
+                while pages.pop().is_some() {}
+                *len = 0;
+            }
+            HugeTlbStorage::Inline1G {
+                reserved_hugepages, ..
+            } => {
+                if *reserved_hugepages > 0 {
+                    release_hugepages(self.page_size, *reserved_hugepages);
+                    *reserved_hugepages = 0;
+                }
+            }
         }
     }
 }
@@ -341,18 +396,76 @@ impl HugeTlbFileInode {
         }
     }
 
-    fn adjust_reservation(&self, st: &mut HugeTlbFileState, new_len: usize) -> Result<(), FsError> {
+    fn resize_file(&self, st: &mut HugeTlbFileState, new_len: usize) -> Result<(), FsError> {
         let need = self.pages_needed(new_len);
-        if need > st.reserved_hugepages {
-            let add = need - st.reserved_hugepages;
-            reserve_hugepages(self.page_size, add).map_err(|_| FsError::NoSpace)?;
-            st.reserved_hugepages = need;
-        } else if need < st.reserved_hugepages {
-            let free = st.reserved_hugepages - need;
-            release_hugepages(self.page_size, free);
-            st.reserved_hugepages = need;
+        match &mut st.storage {
+            HugeTlbStorage::Physical2M { pages, len } => {
+                let ps = HugePageSize::Size2M.bytes();
+                let old_len = *len;
+                if need > pages.len() {
+                    let add = need - pages.len();
+                    pages.try_reserve(add).map_err(|_| FsError::NoMem)?;
+                    let old_pages = pages.len();
+                    for _ in 0..add {
+                        match HugePage2MBacking::try_alloc() {
+                            Ok(backing) => {
+                                if pages.try_push(backing).is_err() {
+                                    while pages.len() > old_pages {
+                                        let _ = pages.pop();
+                                    }
+                                    return Err(FsError::NoMem);
+                                }
+                            }
+                            Err(()) => {
+                                while pages.len() > old_pages {
+                                    let _ = pages.pop();
+                                }
+                                return Err(FsError::NoSpace);
+                            }
+                        }
+                    }
+                } else if need < pages.len() {
+                    while pages.len() > need {
+                        let _ = pages.pop();
+                    }
+                }
+                if new_len < old_len && new_len > 0 {
+                    let last_idx = (new_len - 1) / ps;
+                    let tail_off = new_len % ps;
+                    if tail_off != 0 {
+                        if let Some(last_page) = pages.as_mut_slice().get_mut(last_idx) {
+                            last_page.zero_range(tail_off, ps);
+                        }
+                    }
+                }
+                *len = new_len;
+                Ok(())
+            }
+            HugeTlbStorage::Inline1G {
+                data,
+                reserved_hugepages,
+            } => {
+                let old_reserved = *reserved_hugepages;
+                if need > *reserved_hugepages {
+                    let add = need - *reserved_hugepages;
+                    reserve_hugepages(self.page_size, add).map_err(|_| FsError::NoSpace)?;
+                    *reserved_hugepages = need;
+                } else if need < *reserved_hugepages {
+                    let free = *reserved_hugepages - need;
+                    release_hugepages(self.page_size, free);
+                    *reserved_hugepages = need;
+                }
+                if let Err(err) = resize_admitted_bytes(data, new_len) {
+                    let rollback = reserved_hugepages.saturating_sub(old_reserved);
+                    if rollback > 0 {
+                        release_hugepages(self.page_size, rollback);
+                        *reserved_hugepages = old_reserved;
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -367,9 +480,9 @@ impl Inode for HugeTlbFileInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let st = self.inner.lock();
-        let size = st.data.len() as u64;
+        let size = st.byte_len() as u64;
         let blocks =
-            (st.reserved_hugepages as u64).saturating_mul((self.page_size.bytes() / 512) as u64);
+            (st.reserved_pages() as u64).saturating_mul((self.page_size.bytes() / 512) as u64);
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
@@ -399,13 +512,31 @@ impl Inode for HugeTlbFileInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let st = self.inner.lock();
         let off = offset as usize;
-        if off >= st.data.len() {
+        let file_len = st.byte_len();
+        if off >= file_len || buf.is_empty() {
             return Ok(0);
         }
-        let avail = &st.data.as_slice()[off..];
-        let n = avail.len().min(buf.len());
-        buf[..n].copy_from_slice(&avail[..n]);
-        Ok(n)
+        let total = (file_len - off).min(buf.len());
+        match &st.storage {
+            HugeTlbStorage::Physical2M { pages, .. } => {
+                let ps = HugePageSize::Size2M.bytes();
+                let mut done = 0usize;
+                while done < total {
+                    let pos = off + done;
+                    let page_idx = pos / ps;
+                    let page_off = pos % ps;
+                    let chunk = (total - done).min(ps - page_off);
+                    pages.as_slice()[page_idx]
+                        .read_at(page_off, &mut buf[done..done + chunk])
+                        .map_err(|_| FsError::Invalid)?;
+                    done += chunk;
+                }
+            }
+            HugeTlbStorage::Inline1G { data, .. } => {
+                buf[..total].copy_from_slice(&data.as_slice()[off..off + total]);
+            }
+        }
+        Ok(total)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -415,19 +546,28 @@ impl Inode for HugeTlbFileInode {
             return Err(FsError::NoSpace);
         }
         let mut st = self.inner.lock();
-        if end > st.data.len() {
-            let old_reserved = st.reserved_hugepages;
-            self.adjust_reservation(&mut st, end)?;
-            if let Err(err) = resize_admitted_bytes(&mut st.data, end) {
-                let rollback = st.reserved_hugepages.saturating_sub(old_reserved);
-                if rollback > 0 {
-                    release_hugepages(self.page_size, rollback);
-                    st.reserved_hugepages = old_reserved;
+        if end > st.byte_len() {
+            self.resize_file(&mut st, end)?;
+        }
+        match &mut st.storage {
+            HugeTlbStorage::Physical2M { pages, .. } => {
+                let ps = HugePageSize::Size2M.bytes();
+                let mut done = 0usize;
+                while done < data.len() {
+                    let pos = off + done;
+                    let page_idx = pos / ps;
+                    let page_off = pos % ps;
+                    let chunk = (data.len() - done).min(ps - page_off);
+                    pages.as_mut_slice()[page_idx]
+                        .write_at(page_off, &data[done..done + chunk])
+                        .map_err(|_| FsError::NoMem)?;
+                    done += chunk;
                 }
-                return Err(err);
+            }
+            HugeTlbStorage::Inline1G { data: buf, .. } => {
+                buf.as_mut_slice()[off..end].copy_from_slice(data);
             }
         }
-        st.data.as_mut_slice()[off..end].copy_from_slice(data);
         Ok(data.len())
     }
 
@@ -437,17 +577,7 @@ impl Inode for HugeTlbFileInode {
             return Err(FsError::NoSpace);
         }
         let mut st = self.inner.lock();
-        let old_reserved = st.reserved_hugepages;
-        self.adjust_reservation(&mut st, new_len)?;
-        if let Err(err) = resize_admitted_bytes(&mut st.data, new_len) {
-            let rollback = st.reserved_hugepages.saturating_sub(old_reserved);
-            if rollback > 0 {
-                release_hugepages(self.page_size, rollback);
-                st.reserved_hugepages = old_reserved;
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.resize_file(&mut st, new_len)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -505,17 +635,27 @@ mod tests {
         assert_eq!(st.blksize, 2 * 1024 * 1024);
         assert_eq!(st.size, 14);
         let after_write = mm::hugetlb::pool_stats(HugePageSize::Size2M);
-        assert_eq!(after_write.reserved, before.reserved + 1);
+        // Writing consumes 1 physical 2 MiB hugepage (in-use = total - free increases by 1),
+        // while `reserved` (HugePages_Rsvd) tracks only unfulfilled reservations.
+        assert_eq!(
+            after_write.total.saturating_sub(after_write.free),
+            before.total.saturating_sub(before.free) + 1
+        );
+        assert_eq!(after_write.reserved, before.reserved);
 
         let mut buf = [0u8; 32];
         assert_eq!(file.read_at(0, &mut buf), Ok(14));
         assert_eq!(&buf[..14], b"hello hugepage");
 
-        // Unlink and drop releases the hugepage pool reservation cleanly.
+        // Unlink and drop releases the hugepage back to the pool/buddy cleanly.
         fs.unlink(&root, "huge.bin", st.ino, Some(false), &ctx)
             .expect("unlink");
         drop(file);
         let after_drop = mm::hugetlb::pool_stats(HugePageSize::Size2M);
+        assert_eq!(
+            after_drop.total.saturating_sub(after_drop.free),
+            before.total.saturating_sub(before.free)
+        );
         assert_eq!(after_drop.reserved, before.reserved);
     }
 }

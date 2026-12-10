@@ -1443,6 +1443,7 @@ fn apply_child_set_tid_plan(
 struct PreparedForkState {
     shared_ranges: InlineSharedRanges,
     mmio_ranges: InlineSharedRanges,
+    file_ranges: InlineSharedRanges,
     skip_ranges: InlineSharedRanges,
     skip_lazy_ranges: InlineSharedRanges,
     child_fd_count: u64,
@@ -1475,6 +1476,7 @@ fn fork_prepare_child_state(
     // PT transaction and is dropped only after the child view is prepared.
     let mut shared_ranges = InlineSharedRanges::new();
     let mut mmio_ranges = InlineSharedRanges::new();
+    let mut file_ranges = InlineSharedRanges::new();
     let mut skip_ranges = InlineSharedRanges::new();
     let mut skip_lazy_ranges = InlineSharedRanges::new();
     // fork-DF diagnosis: coarse stage tags (debug builds only).
@@ -1927,16 +1929,21 @@ fn fork_prepare_child_state(
                 }
                 continue;
             }
+            let is_mmio = entry.is_file()
+                && parent_mm
+                    .file_regions
+                    .get(&base)
+                    .is_some_and(|fr| fr.backing.mmio_phys_range().is_some());
+            if entry.is_file() && !is_mmio {
+                file_ranges
+                    .try_push((base, end))
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            }
             if entry.is_shared() {
                 shared_ranges
                     .try_push((base, end))
                     .map_err(|_| ForkError::MemoryAllocationFailed)?;
-                if entry.is_file()
-                    && parent_mm
-                        .file_regions
-                        .get(&base)
-                        .is_some_and(|fr| fr.backing.mmio_phys_range().is_some())
-                {
+                if is_mmio {
                     mmio_ranges
                         .try_push((base, end))
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
@@ -2466,6 +2473,7 @@ fn fork_prepare_child_state(
         PreparedForkState {
             shared_ranges,
             mmio_ranges,
+            file_ranges,
             skip_ranges,
             skip_lazy_ranges,
             child_fd_count,
@@ -2504,6 +2512,7 @@ fn fork_inner(
         PreparedForkState {
             shared_ranges,
             mmio_ranges,
+            file_ranges,
             skip_ranges,
             skip_lazy_ranges,
             child_fd_count,
@@ -2546,6 +2555,7 @@ fn fork_inner(
             child_memory_space,
             shared_ranges.as_slice(),
             mmio_ranges.as_slice(),
+            file_ranges.as_slice(),
             skip_ranges.as_slice(),
             skip_lazy_ranges.as_slice(),
             &mut table_pool,
@@ -2818,16 +2828,19 @@ pub unsafe fn copy_page_table_cow_with_shared(
         &[],
         &[],
         &[],
+        &[],
         &mut table_pool,
     )
     .map(|(user_root, _)| user_root)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn copy_page_table_cow_with_shared_and_pool(
     parent_page_table: usize,
     child_page_table: usize,
     shared_ranges: &[(usize, usize)],
     mmio_ranges: &[(usize, usize)],
+    file_ranges: &[(usize, usize)],
     skip_ranges: &[(usize, usize)],
     skip_lazy_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
@@ -2985,6 +2998,52 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
         // leaves are changed from their locked plan in one bounded pass.
         unsafe {
             commit_parent_cow(&plan);
+        }
+        // Record every committed child user mapping in the global reverse-mapping
+        // table (strict leaf lock, zero heap allocation, after all rollbacks are past),
+        // preserving file/shared backing classification from the parent mapping.
+        for leaf in plan.leaf_updates.as_slice() {
+            if !leaf.mmio
+                && leaf
+                    .original_flags
+                    .contains(PageTableFlags::USER_ACCESSIBLE)
+            {
+                let in_file_vma = file_ranges
+                    .iter()
+                    .any(|&(s, e)| leaf.virt_addr >= s && leaf.virt_addr < e);
+                let fallback_backing = if in_file_vma {
+                    if leaf.shared {
+                        mm::rmap::RMAP_FLAG_FILE
+                    } else if mm::rmap::rmap_frame_has_anon_mapping(leaf.phys_addr.as_u64()) {
+                        // MAP_PRIVATE file VMA whose page was CoW-privatized to an anon frame.
+                        mm::rmap::RMAP_FLAG_ANON
+                    } else {
+                        mm::rmap::RMAP_FLAG_FILE
+                    }
+                } else {
+                    mm::rmap::RMAP_FLAG_ANON
+                };
+                let mut rflags = mm::rmap::rmap_lookup_flags(
+                    leaf.phys_addr.as_u64(),
+                    parent_page_table as u64,
+                    leaf.virt_addr,
+                )
+                .map(|pf| pf & (mm::rmap::RMAP_FLAG_ANON | mm::rmap::RMAP_FLAG_FILE))
+                .filter(|&b| b != 0)
+                .unwrap_or(fallback_backing);
+                if leaf.shared {
+                    rflags |= mm::rmap::RMAP_FLAG_SHARED;
+                }
+                if leaf.is_huge_2m {
+                    rflags |= mm::rmap::RMAP_FLAG_HUGE_2M;
+                }
+                let _ = mm::rmap::rmap_add(
+                    leaf.phys_addr.as_u64(),
+                    child_page_table as u64,
+                    leaf.virt_addr,
+                    rflags,
+                );
+            }
         }
         #[cfg(debug_assertions)]
         kprintln!("[FORKDIAG] FD8 committed");
@@ -3146,22 +3205,71 @@ static DEFERRED_HUGE_FREES: [core::sync::atomic::AtomicU64; 16] =
 static DEFERRED_4K_FREES: [core::sync::atomic::AtomicU64; 32] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 32];
 
-/// Enqueue a pre-zeroed 2 MiB span for non-blocking deferred release in process
-/// context. If the ring is full, drops back to freeing directly (rare under
-/// simultaneous >16-CPU races).
-unsafe fn defer_free_prezeroed_2m_huge_span(base_frame: PhysFrame<Size4KiB>) {
-    let phys = base_frame.start_address().as_u64();
-    if phys != 0 {
-        for slot in DEFERRED_HUGE_FREES.iter() {
+/// Sentinel stored in `DEFERRED_HUGE_FREES` while an in-flight `#PF` huge-page
+/// fault has reserved rollback capacity prior to checking out a 2 MiB frame.
+/// Distinct from `0` (empty) and any valid 2 MiB-aligned physical address (`>= 2 MiB`).
+const DEFERRED_HUGE_SLOT_RESERVED: u64 = 1;
+
+/// RAII reservation of one slot in `DEFERRED_HUGE_FREES` claimed BEFORE checking
+/// out a 2 MiB huge page inside `#PF` (`IF=0`), guaranteeing rollback never spins
+/// or blocks even if `POOL_2M` is transiently contended.
+struct DeferredHugeSlotGuard {
+    slot_idx: Option<usize>,
+}
+
+impl DeferredHugeSlotGuard {
+    #[inline]
+    fn try_reserve() -> Option<Self> {
+        for (idx, slot) in DEFERRED_HUGE_FREES.iter().enumerate() {
             if slot
-                .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(
+                    0,
+                    DEFERRED_HUGE_SLOT_RESERVED,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
                 .is_ok()
             {
-                return;
+                return Some(Self {
+                    slot_idx: Some(idx),
+                });
             }
         }
+        None
     }
-    free_prezeroed_2m_huge_span(base_frame);
+
+    /// Return an untouched pre-zeroed 2 MiB span aborted inside `#PF` without
+    /// ever spinning, blocking, or leaving a buddy-freed address in `checked_out`:
+    /// tries one nonblocking direct return to `POOL_2M`, and otherwise hands the
+    /// span into the pre-reserved `DEFERRED_HUGE_FREES` slot for process-context
+    /// drain.
+    ///
+    /// # Safety
+    ///
+    /// Caller must transfer exclusive ownership of an untouched, pre-zeroed 2 MiB
+    /// span with zero page-table mappings.
+    unsafe fn rollback_span(mut self, base_frame: PhysFrame<Size4KiB>) {
+        let idx = match self.slot_idx.take() {
+            Some(i) => i,
+            None => return,
+        };
+        if let Ok(true) = mm::hugetlb::try_return_prezeroed_2m_hugepage_nonblocking(base_frame) {
+            DEFERRED_HUGE_FREES[idx].store(0, Ordering::Release);
+            return;
+        }
+        let phys = base_frame.start_address().as_u64();
+        debug_assert!(phys >= mm::HUGE_PAGE_2M_SIZE as u64);
+        DEFERRED_HUGE_FREES[idx].store(phys, Ordering::Release);
+    }
+}
+
+impl Drop for DeferredHugeSlotGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot_idx.take() {
+            DEFERRED_HUGE_FREES[idx].store(0, Ordering::Release);
+        }
+    }
 }
 
 /// Return an unused pre-zeroed 4 KiB frame from `#PF` without ever blocking or leaking.
@@ -3189,11 +3297,17 @@ fn return_unused_zeroed_4k_in_pf(frame: PhysFrame<Size4KiB>) {
 /// context (`IF=1`, no locks held).
 pub(crate) fn drain_deferred_huge_frees() {
     for slot in DEFERRED_HUGE_FREES.iter() {
-        let phys = slot.swap(0, Ordering::AcqRel);
-        if phys != 0 {
+        let phys = slot.load(Ordering::Acquire);
+        if phys >= mm::HUGE_PAGE_2M_SIZE as u64
+            && slot
+                .compare_exchange(phys, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-            // SAFETY: only untouched pre-zeroed 2 MiB spans are enqueued.
-            unsafe { free_prezeroed_2m_huge_span(frame) };
+            // SAFETY: only exclusively owned, untouched pre-zeroed 2 MiB spans are enqueued.
+            if !unsafe { mm::hugetlb::try_return_prezeroed_2m_hugepage(frame) } {
+                unsafe { free_prezeroed_2m_huge_span(frame) };
+            }
         }
     }
     let mut batch = [PhysFrame::containing_address(PhysAddr::new(0)); 16];
@@ -3269,29 +3383,27 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
         }
     };
 
-    let mut slots = [Some(pt_frame)];
+    let mut pt_slot = Some(pt_frame);
     let mut used = [None; 3];
     let split_outcome = try_with_current_manager(VirtAddr::new(0), |manager| {
-        let mut alloc = PreallocTableSlice {
-            slots: &mut slots,
-            used: &mut used,
-            used_len: 0,
-        };
-        let res = manager.split_user_2m_to_4k_no_flush(virt, &mut alloc);
-        if let Ok(Some(_)) = res {
+        // SAFETY: `pt_frame` was freshly allocated exclusively for this split by
+        // `try_alloc_zeroed_order0_nonblocking()` and has no other references.
+        let res = manager.try_split_user_2m_to_4k_no_flush(virt, &mut pt_slot);
+        if let Ok(mm::page_table::Split2mNonblockingOutcome::Split(pt)) = res {
+            used[0] = Some(pt);
             let huge_base = VirtAddr::new(virt.as_u64() & !(mm::HUGE_PAGE_2M_SIZE as u64 - 1));
             mm::flush_current_as_range(huge_base, mm::HUGE_PAGE_2M_SIZE);
         }
         res
     });
 
-    if let Some(unused) = slots[0].take() {
+    if let Some(unused) = pt_slot.take() {
         return_unused_zeroed_4k_in_pf(unused);
     }
 
     match split_outcome {
         None => CowFaultResult::Busy,
-        Some(Ok(Some(_))) => {
+        Some(Ok(mm::page_table::Split2mNonblockingOutcome::Split(_))) => {
             if charge.try_add_soft(SHARED_FAULT_PAGE_SIZE).is_ok() {
                 let committed_pt_bytes = charge.charged_bytes();
                 mm_state.record_shared_fault_pt_charge(&used, committed_pt_bytes);
@@ -3301,7 +3413,10 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
             // 4 KiB CoW path handles the now-split leaf.
             CowFaultResult::Busy
         }
-        Some(Ok(None)) => CowFaultResult::Busy,
+        Some(Ok(
+            mm::page_table::Split2mNonblockingOutcome::NotHuge
+            | mm::page_table::Split2mNonblockingOutcome::Busy,
+        )) => CowFaultResult::Busy,
         Some(Err(_)) => CowFaultResult::Fatal(CowFaultFailure::MappingFailed),
     }
 }
@@ -3390,6 +3505,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                     debug_assert!(restored, "failed to restore unique COW claim");
                     return CowFaultResult::Fatal(CowFaultFailure::MappingFailed);
                 }
+                let _ = mm::reclaim::lru_mark_accessed(old_frame.start_address().as_u64());
                 if !PAGE_REF_COUNT.finish_unique_claim(old_frame.start_address().as_u64() as usize)
                 {
                     // Metadata corruption: restore the read-only PTE and the
@@ -4325,6 +4441,12 @@ pub fn handle_elf_demand_page_fault(
                     AlreadyMapped,
                     Failed,
                 }
+                let rmap_flags = match demand_source {
+                    DemandSource::SharedFile { .. } => mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                    // Demand-loaded ELF frames are private buddy copies (matching the
+                    // eager loader's private copy classification), not shared file pages.
+                    DemandSource::Elf => mm::RMAP_FLAG_ANON,
+                };
                 let map_res = unsafe {
                     mm::page_table::with_user_root_manager_sync(
                         root_phys,
@@ -4333,7 +4455,13 @@ pub fn handle_elf_demand_page_fault(
                             if mgr.translate_with_flags(virt).is_some() {
                                 return (MapStep::AlreadyMapped, false);
                             }
-                            match mgr.map_page(page, frame, flags, &mut pt_rec) {
+                            match mgr.map_page_with_rmap_flags(
+                                page,
+                                frame,
+                                flags,
+                                rmap_flags,
+                                &mut pt_rec,
+                            ) {
                                 Ok(()) => (MapStep::Ok, true),
                                 Err(_) => (MapStep::Failed, false),
                             }
@@ -4780,7 +4908,13 @@ unsafe fn handle_shared_page_fault_locked(
                     return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
                 }
                 if manager
-                    .map_page(Page::containing_address(virt), frame, flags, &mut allocator)
+                    .map_page_with_rmap_flags(
+                        Page::containing_address(virt),
+                        frame,
+                        flags,
+                        mm::RMAP_FLAG_ANON | mm::RMAP_FLAG_SHARED,
+                        &mut allocator,
+                    )
                     .is_err()
                 {
                     // `map_page` may have allocated and linked intermediate
@@ -5069,7 +5203,18 @@ unsafe fn handle_private_anon_page_fault_locked(
             }
         };
         if let Some(mut charge) = maybe_charge {
-            match mm::buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking() {
+            // Claim a deferred rollback slot BEFORE checking out a 2 MiB frame so
+            // any rollback under `#PF` (`IF=0`) completes in O(1) without ever
+            // spinning on `POOL_2M`.
+            let Some(rollback_slot) = DeferredHugeSlotGuard::try_reserve() else {
+                return SharedFaultResult::Busy;
+            };
+            let alloc_huge = if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
+                mm::hugetlb::try_alloc_2m_hugepage_nonblocking()
+            } else {
+                mm::buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking()
+            };
+            match alloc_huge {
                 Ok(huge_frame) => {
                     if entry.is_unfaulted() {
                         if let Some(slot) = mm_state.mmap_regions.get_mut(&region_base) {
@@ -5106,6 +5251,7 @@ unsafe fn handle_private_anon_page_fault_locked(
                     }
                     match mapped {
                         Some(Ok(used_count)) => {
+                            drop(rollback_slot);
                             mm_state.lazy_anon_resident_bytes = mm_state
                                 .lazy_anon_resident_bytes
                                 .saturating_add(mm::HUGE_PAGE_2M_SIZE as u64);
@@ -5120,11 +5266,11 @@ unsafe fn handle_private_anon_page_fault_locked(
                             return SharedFaultResult::Handled;
                         }
                         None => {
-                            defer_free_prezeroed_2m_huge_span(huge_frame);
+                            rollback_slot.rollback_span(huge_frame);
                             return SharedFaultResult::Busy;
                         }
                         Some(Err(MapError::PageAlreadyMapped)) => {
-                            defer_free_prezeroed_2m_huge_span(huge_frame);
+                            rollback_slot.rollback_span(huge_frame);
                             // Either a sibling already populated this 2 MiB span or
                             // a 4 KiB PT already exists in this PDE; verify leaf
                             // permissions and otherwise fall through to the 4 KiB path.
@@ -5149,7 +5295,7 @@ unsafe fn handle_private_anon_page_fault_locked(
                             }
                         }
                         Some(Err(_)) => {
-                            defer_free_prezeroed_2m_huge_span(huge_frame);
+                            rollback_slot.rollback_span(huge_frame);
                             if huge_policy == crate::process::HUGE_POLICY_HUGETLB {
                                 return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
                             }
@@ -6560,6 +6706,8 @@ struct LeafUpdate {
     original_flags: PageTableFlags,
     /// 物理地址
     phys_addr: PhysAddr,
+    /// 用户虚拟地址 (for reverse-mapping registration on fork commit)
+    virt_addr: usize,
     /// Exact delta already staged in PAGE_REF_COUNT. Zero until
     /// staging succeeds; used to transactionally unwind a failed prefix.
     ref_delta: u32,
@@ -6783,6 +6931,7 @@ impl CowClonePlan {
             entry_ptr: entry as *mut PageTableEntry,
             original_flags,
             phys_addr: entry.addr(),
+            virt_addr,
             ref_delta: 0,
             shared,
             mmio: false,
@@ -7080,6 +7229,7 @@ fn clone_leaf_pt(
                 entry_ptr: unsafe { parent_ptr.add(idx).cast::<PageTableEntry>() },
                 original_flags,
                 phys_addr,
+                virt_addr: entry_base,
                 ref_delta: 0,
                 shared,
                 mmio,
@@ -7549,6 +7699,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut shared_parent,
         original_flags: user_writable,
         phys_addr: PhysAddr::new(0x1000),
+        virt_addr: 0x1000_0000,
         ref_delta: 1,
         shared: true,
         mmio: false,
@@ -7624,6 +7775,7 @@ pub fn run_cow_refcount_self_test() {
                 entry_ptr: core::ptr::null_mut(),
                 original_flags: flags,
                 phys_addr: PhysAddr::new(phys as u64),
+                virt_addr: 0x2000_0000,
                 ref_delta: 0,
                 shared: false,
                 mmio: false,
@@ -7650,6 +7802,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut supervisor_parent,
         original_flags: supervisor_flags,
         phys_addr: PhysAddr::new(base as u64),
+        virt_addr: 0,
         ref_delta: 0,
         shared: false,
         mmio: false,
@@ -7671,6 +7824,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut readonly_parent,
         original_flags: user_readonly,
         phys_addr: PhysAddr::new(base as u64),
+        virt_addr: 0x3000_0000,
         ref_delta: 2,
         shared: false,
         mmio: false,
@@ -7696,6 +7850,7 @@ pub fn run_cow_refcount_self_test() {
         entry_ptr: &mut refork_parent,
         original_flags: write_cow_flags,
         phys_addr: PhysAddr::new(base as u64),
+        virt_addr: 0x4000_0000,
         ref_delta: 1,
         shared: false,
         mmio: false,
@@ -8632,6 +8787,7 @@ mod tests {
                 entry_ptr: core::ptr::null_mut(),
                 original_flags: PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
                 phys_addr: PhysAddr::new(0x10_0000 + (i as u64) * 4096),
+                virt_addr: 0x5000_0000 + i * 4096,
                 ref_delta: (i & 3) as u32,
                 shared: i % 5 == 0,
                 mmio: false,

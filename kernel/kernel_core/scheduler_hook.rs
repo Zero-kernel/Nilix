@@ -651,7 +651,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         let now_ms = crate::time::current_timestamp_ms();
         let _ = mm::page_cache::maybe_run_background_writeback(now_ms);
         let mem_stats = mm::FrameAllocator::new().stats();
-        let _ = mm::reclaim::maybe_run_kswapd(
+        let _ = crate::kswapd::poll_or_wake_kswapd(
             now_ms,
             mem_stats.free_physical_pages,
             mem_stats.total_physical_pages,
