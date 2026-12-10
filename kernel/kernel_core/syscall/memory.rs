@@ -10271,8 +10271,7 @@ fn check_mlock_limit(
         return Ok(());
     }
     let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-    let privileged =
-        creds.euid == 0 || (creds.cap_effective & (1u64 << crate::process::CAP_IPC_LOCK)) != 0;
+    let privileged = proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_IPC_LOCK);
     drop(creds);
     if privileged {
         return Ok(());

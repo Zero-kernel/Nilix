@@ -1070,9 +1070,20 @@ pub fn init_default_loop_devices() {
 }
 
 fn require_cap_sys_admin() -> Result<(), SyscallError> {
-    let is_root = kernel_core::current_host_euid() == Some(0);
+    let has_root_cap_admin = current_pid()
+        .and_then(|pid| {
+            kernel_core::process::with_process_ref(pid, |p| {
+                let proc = p.lock();
+                proc.user_ns.is_root()
+                    && proc
+                        .try_credentials_read()
+                        .map(|c| c.has_cap(kernel_core::process::CAP_SYS_ADMIN))
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
     let has_admin = kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
-    if is_root || has_admin {
+    if has_root_cap_admin || has_admin {
         Ok(())
     } else {
         Err(SyscallError::EPERM)

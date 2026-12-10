@@ -2539,15 +2539,15 @@ impl Inode for ProcPidMapsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if validate_proc_identity(&self.identity).is_none() {
-            return Err(FsError::PermDenied);
-        }
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Validate both ownership and generation
+        // Enforce PTRACE_MODE_READ_FSCREDS (dumpable, user_ns, LSM) on every read
+        // so post-open setuid exec or PR_SET_DUMPABLE(0) cannot leak ASLR maps.
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_maps(&process)?;
         read_from_content(&content, offset, buf)
@@ -2796,6 +2796,7 @@ impl Inode for ProcPidFdDirInode {
         if flags.is_writable() {
             return Err(FsError::IsDir);
         }
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))
     }
@@ -2805,7 +2806,9 @@ impl Inode for ProcPidFdDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // Defense-in-depth access check for fd listing
+        // Enforce PTRACE_MODE_READ_FSCREDS (matching /proc/[pid]/fdinfo) so
+        // non-dumpable / post-exec setuid FD tables cannot be enumerated.
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let fds = list_process_fds(&process)?;
         if offset < fds.len() {
@@ -3013,17 +3016,13 @@ fn can_write_timens_offsets(time_ns: &Arc<kernel_core::TimeNamespace>) -> Result
             .cloned()
             .ok_or(FsError::PermDenied)?
     };
-    let (caller_user_ns, caller_is_host_root, caller_has_time_cap) = {
+    let (caller_user_ns, caller_has_time_cap) = {
         let caller = caller_arc.lock();
         let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
         let user_ns = Arc::clone(&caller.user_ns);
-        let is_host_root = user_ns.map_uid_from_ns(creds.euid) == Some(0);
         let has_cap = (creds.cap_effective & CAP_SYS_TIME_BIT) != 0;
-        (user_ns, is_host_root, has_cap)
+        (user_ns, has_cap)
     };
-    if caller_is_host_root {
-        return Ok(());
-    }
     if caller_has_time_cap && is_same_or_ancestor_user_ns(&caller_user_ns, time_ns.owner_user_ns())
     {
         return Ok(());
@@ -6611,22 +6610,8 @@ impl Inode for ProcCorePatternInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if flags.is_writable() {
-            let is_root = kernel_core::process::current_pid()
-                .and_then(|pid| {
-                    kernel_core::process::with_process_ref(pid, |p| {
-                        let proc = p.lock();
-                        proc.user_ns.is_root()
-                            && proc
-                                .try_credentials_read()
-                                .map(|c| c.euid == 0)
-                                .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if !is_root {
-                return Err(FsError::PermDenied);
-            }
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
         }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
@@ -6671,7 +6656,7 @@ fn current_is_root_sysctl_writer() -> bool {
                 proc.user_ns.is_root()
                     && proc
                         .try_credentials_read()
-                        .map(|c| c.euid == 0)
+                        .map(|c| c.has_cap(kernel_core::process::CAP_SYS_ADMIN))
                         .unwrap_or(false)
             })
         })

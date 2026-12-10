@@ -3,8 +3,8 @@
 use super::*;
 
 /// Returns `true` when the calling process belongs to the initial (root) user
-/// namespace and holds host-root identity, effective POSIX `CAP_SYS_ADMIN`, or
-/// capability-table `CapRights::ADMIN`.
+/// namespace and holds effective POSIX `CAP_SYS_ADMIN` or capability-table
+/// `CapRights::ADMIN`.
 ///
 /// Uses `SharedCredentials::begin_authorization()` outside the PCB lock so
 /// concurrent sibling credential updates cannot trigger spurious `EPERM`.
@@ -15,13 +15,12 @@ pub(super) fn caller_has_root_ns_admin() -> bool {
     let Some(proc_arc) = get_process(pid) else {
         return false;
     };
-    let (user_ns, creds_arc, has_cap_admin) = {
+    let (creds_arc, has_cap_admin) = {
         let proc = proc_arc.lock();
         if !proc.user_ns.is_root() {
             return false;
         }
         (
-            Arc::clone(&proc.user_ns),
             proc.shared_credentials(),
             proc.has_cap_rights(cap::CapRights::ADMIN),
         )
@@ -31,7 +30,7 @@ pub(super) fn caller_has_root_ns_admin() -> bool {
     }
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    user_ns.map_uid_from_ns(creds.euid) == Some(0) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+    creds.has_cap(crate::process::CAP_SYS_ADMIN)
 }
 
 /// Check if `target` is a strict descendant of `ancestor` in the user namespace tree.
@@ -1300,11 +1299,10 @@ fn copy_optional_user_cstr<'a>(
 }
 
 /// Check whether the current task holds mount/umount admin authority in the
-/// initial user namespace: object capability `CapRights::ADMIN`, host root
-/// (`euid == 0` mapped into the initial user namespace), or effective Linux
-/// `CAP_SYS_ADMIN` in the initial user namespace. Uses `begin_authorization()`
-/// outside the PCB lock so concurrent sibling credential updates that preserve
-/// `CAP_SYS_ADMIN` cannot cause spurious `EPERM`.
+/// initial user namespace: object capability `CapRights::ADMIN` or effective
+/// Linux `CAP_SYS_ADMIN` in the initial user namespace. Uses
+/// `begin_authorization()` outside the PCB lock so concurrent sibling
+/// credential updates that preserve `CAP_SYS_ADMIN` cannot cause spurious `EPERM`.
 fn current_has_mount_admin() -> bool {
     caller_has_root_ns_admin()
 }

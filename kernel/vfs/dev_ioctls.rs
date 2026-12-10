@@ -11,17 +11,27 @@ use kernel_core::usercopy::{copy_from_user_safe, copy_to_user_safe};
 
 use crate::traits::FileHandle;
 
-/// Check whether the current caller holds host root (`euid == 0`) or `CAP_SYS_ADMIN`.
-/// Fails closed when `current_host_euid()` is `None` in production builds (which can
-/// occur for unmapped user-namespace UIDs or contended credential lookups); permits
-/// credential-less hosted `#[cfg(test)]` callers only.
+/// Check whether the current caller holds `CAP_SYS_ADMIN` in the root user
+/// namespace (or `CapRights::ADMIN`). Fails closed when credentials cannot be
+/// read in production builds; permits credential-less hosted `#[cfg(test)]` callers only.
 pub(crate) fn caller_is_dev_admin() -> bool {
     #[cfg(test)]
-    if kernel_core::current_host_euid().is_none() {
+    if kernel_core::current_pid().is_none() {
         return true;
     }
-    kernel_core::current_host_euid() == Some(0)
-        || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
+    let has_root_cap_admin = kernel_core::current_pid()
+        .and_then(|pid| {
+            kernel_core::process::with_process_ref(pid, |p| {
+                let proc = p.lock();
+                proc.user_ns.is_root()
+                    && proc
+                        .try_credentials_read()
+                        .map(|c| c.has_cap(kernel_core::process::CAP_SYS_ADMIN))
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    has_root_cap_admin || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
 }
 
 /// Require host root (`euid == 0`) or `CAP_SYS_ADMIN` for privileged device-control

@@ -1655,7 +1655,7 @@ impl Vfs {
 
     pub fn mount(&self, name: &str, fs: Arc<dyn FileSystem>) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        if context.uid != 0 {
+        if !context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN) {
             return Err(FsError::PermDenied);
         }
         let (covered, covered_blocking) =
@@ -1692,7 +1692,7 @@ impl Vfs {
     }
 
     fn umount_using(&self, name: &str, context: OperationContext) -> Result<(), FsError> {
-        if context.uid != 0 {
+        if !context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN) {
             return Err(FsError::PermDenied);
         }
         let (target, target_blocking) =
@@ -5339,6 +5339,22 @@ impl Vfs {
         if target.inode.is_dir() {
             return Err(FsError::NotPermitted);
         }
+        // Linux `fs.protected_hardlinks = 1`: non-owners may only link regular,
+        // non-SUID, non-SGID-executable files to which they hold both R+W DAC
+        // permission. For `euid == 0` linking another user's file, fall back to
+        // `link_at` so `CAP_FOWNER` is verified against the full credential snapshot.
+        let target_stat = target.inode.stat()?;
+        if target_stat.mode.is_dir() {
+            return Err(FsError::NotPermitted);
+        }
+        if euid != target_stat.uid {
+            if euid == 0 {
+                return Ok(None);
+            }
+            if !Self::safe_hardlink_source(&target_stat, euid, egid, &[]) {
+                return Err(FsError::NotPermitted);
+            }
+        }
         let parent_stat = new_parent.inode.stat()?;
         if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
             return Err(FsError::PermDenied);
@@ -8050,9 +8066,37 @@ impl Vfs {
         })
     }
 
+    /// Linux `fs.protected_hardlinks = 1` non-owner eligibility check:
+    /// target must be a regular file, neither SUID nor SGID-executable, and
+    /// strictly readable AND writable by the caller's DAC identity.
+    #[inline]
+    fn safe_hardlink_source(stat: &Stat, euid: u32, egid: u32, groups: &[u32]) -> bool {
+        if !stat.mode.is_file() {
+            return false;
+        }
+        if (stat.mode.perm & 0o4000) != 0 {
+            return false;
+        }
+        if (stat.mode.perm & 0o2010) == 0o2010 {
+            return false;
+        }
+        crate::manager::permission_bits_allow_strict(
+            euid,
+            egid,
+            groups,
+            stat.mode.perm,
+            stat.uid,
+            stat.gid,
+            true,
+            true,
+            false,
+        )
+    }
+
     pub fn change_directory(&self, name: &str, change_root: bool) -> Result<(), FsError> {
+        const CAP_SYS_CHROOT: u32 = 18;
         let context = OperationContext::current()?;
-        if change_root && context.uid != 0 {
+        if change_root && !context.has_root_cap(CAP_SYS_CHROOT) {
             return Err(FsError::NotPermitted);
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
@@ -8947,6 +8991,14 @@ impl Vfs {
         ino: u64,
         raw_flags: u32,
     ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        if !context.has_root_cap(CAP_DAC_READ_SEARCH) {
+            return Err(kernel_core::syscall::SyscallError::EPERM);
+        }
+
         // If caller supplied a real mount_fd (not AT_FDCWD), verify it belongs to `fs_id`.
         if mount_fd >= 0 {
             let pid =
@@ -8968,7 +9020,72 @@ impl Vfs {
         let Some((inode, mount)) = crate::manager::lookup_exported_file_handle(fs_id, ino) else {
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         };
+        if mount.is_detached() {
+            crate::manager::evict_exported_file_handle(fs_id, ino);
+            return Err(kernel_core::syscall::SyscallError::ESTALE);
+        }
+        let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
+        if stat.nlink == 0 {
+            crate::manager::evict_exported_file_handle(fs_id, ino);
+            return Err(kernel_core::syscall::SyscallError::ESTALE);
+        }
+
         let open_flags = OpenFlags::new(raw_flags);
+        let is_path = open_flags.is_path();
+        if (raw_flags & OpenFlags::O_DIRECTORY) != 0 && !stat.mode.is_dir() {
+            return Err(kernel_core::syscall::SyscallError::ENOTDIR);
+        }
+        if !is_path && stat.mode.is_symlink() {
+            return Err(kernel_core::syscall::SyscallError::ELOOP);
+        }
+        let want_write = !is_path && (open_flags.is_writable() || open_flags.is_truncate());
+        let want_read = !is_path && open_flags.is_readable();
+        if want_write {
+            if stat.mode.is_dir() {
+                return Err(kernel_core::syscall::SyscallError::EISDIR);
+            }
+            if mount.is_readonly() {
+                return Err(kernel_core::syscall::SyscallError::EROFS);
+            }
+            // `CAP_DAC_READ_SEARCH` only authorizes bypassing read/search checks —
+            // opening for write or truncate MUST pass strict DAC write permission
+            // or hold `CAP_DAC_OVERRIDE` in the root user namespace.
+            if !context.has_root_cap(CAP_DAC_OVERRIDE)
+                && !context.permits_strict(&stat, false, true, false)
+            {
+                return Err(kernel_core::syscall::SyscallError::EACCES);
+            }
+        }
+
+        if !lsm::is_permissive_noop() {
+            let perm_mask = (if want_read { 4 } else { 0 }) | (if want_write { 2 } else { 0 });
+            lsm::hook_file_open(
+                &context.subject,
+                stat.ino,
+                LsmOpenFlags(open_flags.0),
+                &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), 0),
+            )
+            .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
+            if perm_mask != 0 {
+                lsm::hook_file_permission(&context.subject, stat.ino, perm_mask)
+                    .map_err(|_| kernel_core::syscall::SyscallError::EACCES)?;
+            }
+        }
+
+        let _writer_guard = if want_write {
+            Some(
+                crate::path::MountWriterGuard::try_acquire(&mount)
+                    .map_err(crate::manager::fs_error_to_syscall)?,
+            )
+        } else {
+            None
+        };
+        if !is_path && open_flags.is_truncate() && stat.mode.is_file() {
+            inode
+                .truncate(0)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+        }
+
         let prepared = PreparedFileHandle::try_new()
             .map_err(crate::manager::fs_error_to_syscall)?
             .bind_mount_only_owned(mount);
@@ -10736,17 +10853,7 @@ impl Vfs {
     pub fn fchroot(&self, fd: i32) -> Result<(), FsError> {
         const CAP_SYS_CHROOT: u32 = 18;
         let context = OperationContext::current()?;
-        let has_cap_chroot = context
-            .with_process(|process| {
-                let proc = process.lock();
-                let creds_arc = proc.shared_credentials();
-                let Ok(creds) = creds_arc.try_read().ok_or(()) else {
-                    return false;
-                };
-                proc.user_ns.is_root() && creds.has_cap(CAP_SYS_CHROOT)
-            })
-            .unwrap_or(false);
-        if !has_cap_chroot {
+        if !context.has_root_cap(CAP_SYS_CHROOT) {
             return Err(FsError::NotPermitted);
         }
         let handle = Self::fd_file_handle(&context, fd)?;
@@ -12731,6 +12838,21 @@ impl Vfs {
             if target_stat.mode.is_dir() {
                 return Err(FsError::NotPermitted);
             }
+            // Linux `fs.protected_hardlinks = 1`: prevent non-owners without
+            // `CAP_FOWNER` from hard-linking non-regular, SUID/SGID-exec, or
+            // non-R+W files owned by other users (such as root).
+            const CAP_FOWNER: u32 = 3;
+            if context.fsuid != target_stat.uid
+                && !context.has_root_cap(CAP_FOWNER)
+                && !Self::safe_hardlink_source(
+                    &target_stat,
+                    context.uid,
+                    context.gid,
+                    &context.groups,
+                )
+            {
+                return Err(FsError::NotPermitted);
+            }
             let parent_stat = locks.with_released_if(blocking, || new_parent.inode.stat())?;
             if !context.permits(&parent_stat, false, true, true) {
                 return Err(FsError::PermDenied);
@@ -12861,7 +12983,7 @@ impl Vfs {
         new_name: &str,
         old_name: &str,
     ) -> Result<(ResolvedPath, ResolvedPath, bool), FsError> {
-        if context.uid != 0 {
+        if !context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN) {
             return Err(FsError::NotPermitted);
         }
         let root = locks.view().root_path()?;
@@ -13306,6 +13428,11 @@ mod tests {
         context.fsuid = uid;
         context.fsgid = uid;
         context.has_cap_sys_admin = uid == 0;
+        context.cap_effective = if uid == 0 {
+            kernel_core::process::CAP_VALID_MASK
+        } else {
+            0
+        };
         context.subject = LsmProcessCtx::new(100, 100, uid, uid, uid, uid);
         context
     }
@@ -17603,6 +17730,11 @@ mod tests {
             let mut ctx = vfs.trusted_context(ns).expect("trusted ctx");
             ctx.set_user_namespace(user_ns);
             ctx.has_cap_sys_admin = has_admin;
+            ctx.cap_effective = if has_admin {
+                kernel_core::process::CAP_VALID_MASK
+            } else {
+                0
+            };
             ctx.uid = 0;
             ctx.gid = 0;
             ctx.fsuid = 0;
@@ -18123,5 +18255,190 @@ mod tests {
         vfs.remove_namespace_id(userns_shared_ns.id());
         vfs.remove_namespace_id(peer_ns.id());
         vfs.remove_namespace_id(slave_ns.id());
+    }
+
+    #[test]
+    fn protected_hardlinks_blocks_non_owner_root_file_and_allows_rw_regular() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/pub", FileMode::directory(0o777))
+            .expect("mkdir /pub");
+        // Root-owned 0644 file (non-writable by uid 1000).
+        vfs.create_trusted("/pub/root_ro", FileMode::regular(0o644))
+            .expect("create /pub/root_ro");
+        // Root-owned 0666 regular non-SUID file (R+W by uid 1000).
+        vfs.create_trusted("/pub/root_rw", FileMode::regular(0o666))
+            .expect("create /pub/root_rw");
+        // Root-owned SUID 04666 file (even though R+W, SUID must block hardlinks).
+        vfs.create_trusted("/pub/root_suid", FileMode::regular(0o4666))
+            .expect("create /pub/root_suid");
+
+        // Fast-path check for non-root user (uid=1000).
+        let seq = kernel_core::process::syscall_slow_event_seq();
+        assert_eq!(
+            vfs.fast_link_abs("/pub/root_ro", "/pub/link_ro", false, 1000, 1000, seq),
+            Err(FsError::NotPermitted),
+            "protected_hardlinks fast path must reject hardlinking root 0644 file"
+        );
+        assert_eq!(
+            vfs.fast_link_abs("/pub/root_suid", "/pub/link_suid", false, 1000, 1000, seq),
+            Err(FsError::NotPermitted),
+            "protected_hardlinks fast path must reject hardlinking SUID file"
+        );
+        assert_eq!(
+            vfs.fast_link_abs("/pub/root_rw", "/pub/link_rw_fast", false, 1000, 1000, seq),
+            Ok(Some(())),
+            "protected_hardlinks fast path must allow non-SUID regular file with R+W"
+        );
+
+        // Slow-path check via `safe_hardlink_source` and `OperationContext`.
+        let unpriv = context_at(&vfs, "/", "/", 1000);
+        let ro_stat = lookup(&vfs, "/pub/root_ro", &unpriv)
+            .expect("lookup root_ro")
+            .inode
+            .stat()
+            .expect("stat root_ro");
+        assert!(!Vfs::safe_hardlink_source(
+            &ro_stat,
+            unpriv.uid,
+            unpriv.gid,
+            &unpriv.groups
+        ));
+        let suid_stat = lookup(&vfs, "/pub/root_suid", &unpriv)
+            .expect("lookup root_suid")
+            .inode
+            .stat()
+            .expect("stat root_suid");
+        assert!(!Vfs::safe_hardlink_source(
+            &suid_stat,
+            unpriv.uid,
+            unpriv.gid,
+            &unpriv.groups
+        ));
+        let rw_stat = lookup(&vfs, "/pub/root_rw", &unpriv)
+            .expect("lookup root_rw")
+            .inode
+            .stat()
+            .expect("stat root_rw");
+        assert!(Vfs::safe_hardlink_source(
+            &rw_stat,
+            unpriv.uid,
+            unpriv.gid,
+            &unpriv.groups
+        ));
+    }
+
+    #[test]
+    fn protected_symlinks_blocks_untrusted_symlink_in_sticky_world_writable_dir() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/sticky_tmp", FileMode::directory(0o1777))
+            .expect("mkdir /sticky_tmp");
+        vfs.create_trusted("/secret", FileMode::regular(0o644))
+            .expect("create /secret");
+
+        // User 1000 creates a symlink inside root-owned sticky world-writable /sticky_tmp.
+        let dir = vfs
+            .lookup_using(
+                "/sticky_tmp",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap(),
+            )
+            .expect("lookup /sticky_tmp");
+        let topology = topology::write();
+        let u1000_mut = topology.setup(1000, 1000);
+        dir.mount
+            .fs
+            .symlink(&dir.inode, "trap", "/secret", &u1000_mut)
+            .expect("create uid-1000 symlink");
+        let root_mut = topology.setup(0, 0);
+        dir.mount
+            .fs
+            .symlink(&dir.inode, "root_link", "/secret", &root_mut)
+            .expect("create uid-0 symlink");
+        drop(topology);
+
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+        let u1000_ctx = context_at(&vfs, "/", "/", 1000);
+        let u2000_ctx = context_at(&vfs, "/", "/", 2000);
+
+        // Following uid-1000's symlink in root-owned 01777 dir must fail for root and uid-2000.
+        assert_eq!(
+            lookup(&vfs, "/sticky_tmp/trap", &root_ctx).err(),
+            Some(FsError::PermDenied),
+            "protected_symlinks must block root from following uid-1000 symlink in /sticky_tmp"
+        );
+        assert_eq!(
+            lookup(&vfs, "/sticky_tmp/trap", &u2000_ctx).err(),
+            Some(FsError::PermDenied),
+            "protected_symlinks must block uid-2000 from following uid-1000 symlink in /sticky_tmp"
+        );
+        // Owner (uid-1000) can follow their own symlink.
+        assert!(lookup(&vfs, "/sticky_tmp/trap", &u1000_ctx).is_ok());
+        // Symlink owned by directory owner (uid-0) can be followed by anyone.
+        assert!(lookup(&vfs, "/sticky_tmp/root_link", &u2000_ctx).is_ok());
+    }
+
+    #[test]
+    fn chroot_and_pivot_require_explicit_capabilities_not_uid_zero() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        const CAP_SYS_CHROOT: u32 = 18;
+        let vfs = pivot_fixture();
+
+        // Root (uid=0) with CAP_SYS_CHROOT dropped lacks CAP_SYS_CHROOT.
+        let mut root_no_chroot = context_at(&vfs, "/", "/", 0);
+        root_no_chroot.cap_effective &= !(1u64 << CAP_SYS_CHROOT);
+        assert!(!root_no_chroot.has_root_cap(CAP_SYS_CHROOT));
+
+        // Non-root (uid=1000) granted CAP_SYS_CHROOT in root user_ns holds CAP_SYS_CHROOT.
+        let mut user_with_chroot = context_at(&vfs, "/", "/", 1000);
+        user_with_chroot.cap_effective |= 1u64 << CAP_SYS_CHROOT;
+        assert!(user_with_chroot.has_root_cap(CAP_SYS_CHROOT));
+
+        // Root (uid=0) with CAP_SYS_ADMIN dropped must be rejected by pivot_root / umount.
+        let mut root_no_admin = context_at(&vfs, "/", "/", 0);
+        root_no_admin.has_cap_sys_admin = false;
+        root_no_admin.cap_effective &= !(1u64 << kernel_core::process::CAP_SYS_ADMIN);
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        let view = table.view.read();
+        assert_eq!(
+            Vfs::pivot_pair(&root_no_admin, &view, "/new", "/new/put-back").err(),
+            Some(FsError::NotPermitted),
+            "pivot_root must reject uid=0 without CAP_SYS_ADMIN"
+        );
+    }
+
+    #[test]
+    fn open_by_handle_dac_strict_blocks_write_without_cap_dac_override() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+        let vfs = fixture();
+        let root_file = vfs
+            .create_trusted("/root_secret", FileMode::regular(0o400))
+            .expect("create 0400 root file");
+        let stat = root_file.stat().expect("stat");
+
+        // Process with euid=0 and ONLY CAP_DAC_READ_SEARCH (CAP_DAC_OVERRIDE dropped):
+        // strict DAC write check must deny write access to a 0400 file.
+        let mut cap_read_search_only = context_at(&vfs, "/", "/", 0);
+        cap_read_search_only.cap_effective = 1u64 << CAP_DAC_READ_SEARCH;
+        assert!(cap_read_search_only.has_root_cap(CAP_DAC_READ_SEARCH));
+        assert!(!cap_read_search_only.has_root_cap(CAP_DAC_OVERRIDE));
+        assert!(
+            !cap_read_search_only.permits_strict(&stat, false, true, false),
+            "strict DAC check must not allow euid=0 to bypass write bit on 0400 file"
+        );
+
+        // Non-root uid=1000 holding CAP_DAC_READ_SEARCH must also fail write check on 0600 root file.
+        let root_rw_file = vfs
+            .create_trusted("/root_0600", FileMode::regular(0o600))
+            .expect("create 0600 root file");
+        let stat_0600 = root_rw_file.stat().expect("stat 0600");
+        let mut unpriv_read_search = context_at(&vfs, "/", "/", 1000);
+        unpriv_read_search.cap_effective = 1u64 << CAP_DAC_READ_SEARCH;
+        assert!(!unpriv_read_search.has_root_cap(CAP_DAC_OVERRIDE));
+        assert!(!unpriv_read_search.permits_strict(&stat_0600, false, true, false));
     }
 }

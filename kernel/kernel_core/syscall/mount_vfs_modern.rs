@@ -1183,7 +1183,7 @@ pub(super) fn sys_process_madvise(
         .ok_or(SyscallError::ESRCH)??;
 
     let target_proc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
-    let (target_ctx, target_mm) = {
+    let (target_ctx, target_mm, target_user_ns, target_mm_user_ns, target_dumpable, target_ids) = {
         let tproc = target_proc.lock();
         if matches!(
             tproc.state,
@@ -1191,29 +1191,81 @@ pub(super) fn sys_process_madvise(
         ) {
             return Err(SyscallError::ESRCH);
         }
+        let tc_arc = tproc.shared_credentials();
+        let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        let uns = alloc::sync::Arc::clone(&tproc.user_ns);
+        let ids = (
+            uns.map_uid_from_ns(tc.uid),
+            uns.map_uid_from_ns(tc.euid),
+            uns.map_uid_from_ns(tc.suid),
+            uns.map_gid_from_ns(tc.gid),
+            uns.map_gid_from_ns(tc.egid),
+            uns.map_gid_from_ns(tc.sgid),
+        );
+        drop(tc);
+        let (dumpable, mm_uns) = {
+            let mm = tproc.mm.lock();
+            (mm.dumpable, alloc::sync::Arc::clone(&mm.user_ns))
+        };
         (
             lsm_process_ctx_from(&tproc)?,
             alloc::sync::Arc::clone(&tproc.mm),
+            uns,
+            mm_uns,
+            dumpable,
+            ids,
         )
     };
     let same_mm = alloc::sync::Arc::ptr_eq(&caller_mm, &target_mm);
     if !same_mm {
-        if !lsm::is_permissive_noop() {
-            lsm::hook_ptrace(&caller_ctx, &target_ctx, 1).map_err(lsm_error_to_syscall)?;
-        }
-        // Require same UID or CAP_SYS_ADMIN / CAP_SYS_PTRACE in root user_ns.
-        let permitted = crate::process::with_process_ref(caller_pid, |process| {
-            let p = process.lock();
-            let c_arc = p.shared_credentials();
-            let Ok(c) = c_arc.try_read().ok_or(()) else {
-                return false;
-            };
-            (p.user_ns.is_root() && (c.has_cap(19) || c.has_cap(CAP_SYS_ADMIN)))
-                || c.euid == target_ctx.uid
-        })
-        .unwrap_or(false);
+        // Enforce Linux `PTRACE_MODE_READ_FSCREDS` authorization:
+        // - Cross-user-namespace access requires CAP_SYS_PTRACE/CAP_SYS_ADMIN in a
+        //   same-or-ancestor user namespace of BOTH target.user_ns and target.mm.user_ns.
+        // - Same-UID access requires matching user_ns, host-mapped fsuid == target {uid,euid,suid},
+        //   host-mapped fsgid == target {gid,egid,sgid}, AND target `mm.dumpable`.
+        let permitted =
+            crate::process::with_process_ref(caller_pid, |process| -> Result<bool, SyscallError> {
+                let p = process.lock();
+                let c_arc = p.shared_credentials();
+                let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                let caller_uns = &p.user_ns;
+                let has_ptrace_or_admin = c.has_cap(19) || c.has_cap(CAP_SYS_ADMIN);
+                let ns_over_target = alloc::sync::Arc::ptr_eq(caller_uns, &target_user_ns)
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        caller_uns,
+                        &target_user_ns,
+                    );
+                let ns_over_mm = alloc::sync::Arc::ptr_eq(caller_uns, &target_mm_user_ns)
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        caller_uns,
+                        &target_mm_user_ns,
+                    );
+                if has_ptrace_or_admin && ns_over_target && ns_over_mm {
+                    return Ok(true);
+                }
+                if !target_dumpable || !alloc::sync::Arc::ptr_eq(caller_uns, &target_user_ns) {
+                    return Ok(false);
+                }
+                let cfsuid = caller_uns.map_uid_from_ns(c.fsuid);
+                let cfsgid = caller_uns.map_gid_from_ns(c.fsgid);
+                let (t_uid, t_euid, t_suid, t_gid, t_egid, t_sgid) = target_ids;
+                let ids_match = cfsuid.is_some()
+                    && cfsgid.is_some()
+                    && cfsuid == t_uid
+                    && cfsuid == t_euid
+                    && cfsuid == t_suid
+                    && cfsgid == t_gid
+                    && cfsgid == t_egid
+                    && cfsgid == t_sgid;
+                Ok(ids_match)
+            })
+            .ok_or(SyscallError::ESRCH)??;
         if !permitted {
             return Err(SyscallError::EPERM);
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
+                .map_err(lsm_error_to_syscall)?;
         }
     }
 

@@ -175,6 +175,40 @@ pub(crate) fn permission_bits_allow(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub(crate) fn permission_bits_allow_strict(
+    euid: u32,
+    egid: u32,
+    supplementary: &[u32],
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    need_read: bool,
+    need_write: bool,
+    need_exec: bool,
+) -> bool {
+    let check_bits = if euid == uid {
+        (perm >> 6) & 0o7
+    } else if egid == gid || supplementary.iter().any(|&g| g == gid) {
+        (perm >> 3) & 0o7
+    } else {
+        perm & 0o7
+    };
+
+    if need_read && (check_bits & 0o4) == 0 {
+        return false;
+    }
+    if need_write && (check_bits & 0o2) == 0 {
+        return false;
+    }
+    if need_exec && (check_bits & 0o1) == 0 {
+        return false;
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn permission_bits_allow_dac(
     euid: u32,
     egid: u32,
@@ -190,27 +224,17 @@ pub(crate) fn permission_bits_allow_dac(
     if euid == 0 {
         return true;
     }
-
-    // Determine which permission bits to check based on uid/gid (supplementary groups too).
-    let check_bits = if euid == uid {
-        (perm >> 6) & 0o7 // Owner: high bits (0o700)
-    } else if egid == gid || supplementary.iter().any(|&g| g == gid) {
-        (perm >> 3) & 0o7 // Group (primary or supplementary): middle bits (0o070)
-    } else {
-        perm & 0o7 // Others: low bits (0o007)
-    };
-
-    if need_read && (check_bits & 0o4) == 0 {
-        return false;
-    }
-    if need_write && (check_bits & 0o2) == 0 {
-        return false;
-    }
-    if need_exec && (check_bits & 0o1) == 0 {
-        return false;
-    }
-
-    true
+    permission_bits_allow_strict(
+        euid,
+        egid,
+        supplementary,
+        perm,
+        uid,
+        gid,
+        need_read,
+        need_write,
+        need_exec,
+    )
 }
 
 /// Global VFS registry; namespace identities own tables through their destruction hook.
@@ -2478,6 +2502,10 @@ pub(crate) fn lookup_exported_file_handle(
     let tbl = EXPORTED_FILE_HANDLES.lock();
     tbl.get(&(fs_id, ino))
         .map(|(inode, mount)| (Arc::clone(inode), Arc::clone(mount)))
+}
+
+pub(crate) fn evict_exported_file_handle(fs_id: u64, ino: u64) {
+    let _ = EXPORTED_FILE_HANDLES.lock().remove(&(fs_id, ino));
 }
 
 fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, SyscallError> {

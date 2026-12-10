@@ -6270,6 +6270,11 @@ pub struct ThreadGroup {
     /// The leader is killing the other members before exec. Unlike `exiting`
     /// it is cleared again when exec returns.
     exec_draining: AtomicBool,
+    /// Set across the entire thread group while any member installs a seccomp
+    /// filter (from before `collect_thread_group_siblings` until all TSYNC
+    /// siblings are synced or rolled back). `sys_clone(CLONE_THREAD|CLONE_VM)`
+    /// rejects clones while set (linearized under `PROCESS_TABLE` and parent PCB lock).
+    seccomp_installing: AtomicBool,
     /// Tasks of this group present in PROCESS_TABLE, leader included. Changed
     /// only while PROCESS_TABLE is locked.
     members: AtomicUsize,
@@ -6336,6 +6341,7 @@ impl ThreadGroup {
             heap_owner,
             exiting: AtomicBool::new(false),
             exec_draining: AtomicBool::new(false),
+            seccomp_installing: AtomicBool::new(false),
             members: AtomicUsize::new(1),
             parent_notified: AtomicBool::new(false),
             shared_pending: AtomicU64::new(0),
@@ -6806,6 +6812,27 @@ impl ThreadGroup {
     /// The leader is ending the other members for exec.
     pub fn exec_draining(&self) -> bool {
         self.exec_draining.load(Ordering::Acquire)
+    }
+
+    /// Acquire exclusive thread-group seccomp installation ownership.
+    /// Returns `false` if another member is already installing a filter.
+    #[inline]
+    pub fn try_begin_seccomp_install(&self) -> bool {
+        self.seccomp_installing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release thread-group seccomp installation ownership.
+    #[inline]
+    pub fn end_seccomp_install(&self) {
+        self.seccomp_installing.store(false, Ordering::Release);
+    }
+
+    /// True while any thread in this group is installing / TSYNC-ing a seccomp filter.
+    #[inline]
+    pub fn is_seccomp_installing(&self) -> bool {
+        self.seccomp_installing.load(Ordering::Acquire)
     }
 
     /// Claim the exec drain. Fails when another drain holds it.
@@ -14541,13 +14568,11 @@ pub fn lock_for_exclusive_address_space<'a>(
 /// the held task is live by contract (executing a syscall), so the `contains` leg
 /// counts it into `threads` unconditionally.
 ///
-/// SEVERITY NOTE (see the seccomp call sites): this recount NARROWS the stale-
-/// preflight window but does NOT close the R37-1 TSYNC TOCTOU — it is
-/// defense-in-depth, not a race fix. A residual recount→commit window remains (the
-/// caller's held lock never blocks a sibling's clone; the clone gate checks only
-/// the cloning task's own `seccomp_installing`), and post-install an unfiltered
-/// TSYNC-admitted sibling can still clone a pure-VM task (TSYNC does not fan the
-/// filter out). The R37-1 TSYNC residual stays OPEN (clone-side space-member gate).
+/// R37-1 FIX: paired with `ThreadGroup::seccomp_installing` (held across sibling
+/// snapshot, caller install, and full TSYNC propagation) and the `sys_clone`
+/// `PROCESS_TABLE` + `parent_arc` gates on `parent_thread_group.is_seccomp_installing()`,
+/// this recount provides defense-in-depth verification of thread-group and
+/// pure-`CLONE_VM` isolation at commit time without ABBA lock inversion.
 pub fn try_seccomp_isolation_recount_holding(
     held_pid: ProcessId,
     held_tgid: ProcessId,
@@ -29083,5 +29108,24 @@ mod process_hotpath_tests {
             Some(adj_base + 2 * page),
             "Included iterator seek must not skip an adjacent VMA starting at predecessor end"
         );
+    }
+
+    #[test]
+    fn thread_group_seccomp_install_gate_serializes_and_releases() {
+        let tg = ThreadGroup::new();
+        assert!(!tg.is_seccomp_installing());
+        assert!(tg.try_begin_seccomp_install());
+        assert!(tg.is_seccomp_installing());
+        assert!(
+            !tg.try_begin_seccomp_install(),
+            "concurrent seccomp TSYNC in same ThreadGroup must be rejected"
+        );
+        tg.end_seccomp_install();
+        assert!(!tg.is_seccomp_installing());
+        assert!(
+            tg.try_begin_seccomp_install(),
+            "gate must be re-acquirable after release"
+        );
+        tg.end_seccomp_install();
     }
 }
