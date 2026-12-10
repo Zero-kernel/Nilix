@@ -5131,7 +5131,7 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
             if mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
-            if mm.range_has_huge_policy(addr, end)
+            if mm.may_have_huge_pages(addr, end)
                 || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
             {
                 return None;
@@ -6563,7 +6563,7 @@ fn sys_munmap_impl(
             return Err(SyscallError::EINVAL);
         }
 
-        let has_huge_policy = mm.range_has_huge_policy(addr, addr.saturating_add(recorded_length));
+        let has_huge_policy = mm.may_have_huge_pages(addr, addr.saturating_add(recorded_length));
 
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
@@ -7456,7 +7456,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
                     return Some(Err(SyscallError::EPERM));
                 }
-                if mm.range_has_huge_policy(addr, end)
+                if mm.may_have_huge_pages(addr, end)
                     || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
                 {
                     return None;
@@ -11587,7 +11587,7 @@ pub(super) fn sys_madvise_on_cpu(
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
-            if mm.range_has_huge_policy(addr, end) {
+            if mm.may_have_huge_pages(addr, end) {
                 return None;
             }
             let entry = *mm.mmap_regions.get(&addr)?;
@@ -11796,7 +11796,7 @@ pub(super) fn sys_madvise_on_cpu(
                 end.saturating_add(mm::HUGE_PAGE_2M_SIZE - 1) & !(mm::HUGE_PAGE_2M_SIZE - 1);
             if needs_huge_split
                 && unaligned_2m
-                && mm.range_has_huge_policy(huge_probe_start, huge_probe_end)
+                && mm.may_have_huge_pages(huge_probe_start, huge_probe_end)
             {
                 drop(mm);
                 drop(proc);

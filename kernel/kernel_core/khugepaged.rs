@@ -761,6 +761,7 @@ pub fn collapse_huge_2m_page(
                 .flatten();
 
                 if let Some(detached_pt) = detached_pt {
+                    mm_guard.has_thp_huge_pages = true;
                     if mm_guard.pt_ledger_authoritative {
                         let pt_freed = mm_guard.reclaim_pt_charges(core::iter::once(
                             detached_pt.start_address().as_u64(),
@@ -839,7 +840,9 @@ enum CandidateSearch {
         mm_ptr: usize,
         checked_spans: usize,
     },
-    EndOfMm,
+    EndOfMm {
+        checked_spans: usize,
+    },
 }
 
 fn next_candidate_2m_span(
@@ -849,19 +852,19 @@ fn next_candidate_2m_span(
     max_checks: usize,
 ) -> CandidateSearch {
     if mode == ThpEnabledMode::Never || max_checks == 0 {
-        return CandidateSearch::EndOfMm;
+        return CandidateSearch::EndOfMm { checked_spans: 0 };
     }
     let Some(proc) = process.try_lock() else {
-        return CandidateSearch::EndOfMm;
+        return CandidateSearch::EndOfMm { checked_spans: 0 };
     };
     if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         || proc.memory_space == 0
     {
-        return CandidateSearch::EndOfMm;
+        return CandidateSearch::EndOfMm { checked_spans: 0 };
     }
     let mm_ptr = Arc::as_ptr(&proc.mm) as usize;
     let Some(mm_guard) = proc.mm.try_lock() else {
-        return CandidateSearch::EndOfMm;
+        return CandidateSearch::EndOfMm { checked_spans: 0 };
     };
     let align_mask = HUGE_PAGE_2M_SIZE - 1;
     let mut checked_spans = 0usize;
@@ -870,7 +873,7 @@ fn next_candidate_2m_span(
 
     if mode == ThpEnabledMode::Madvise {
         if mm_guard.huge_ranges.is_empty() {
-            return CandidateSearch::EndOfMm;
+            return CandidateSearch::EndOfMm { checked_spans: 0 };
         }
         let mut prev_iter = mm_guard
             .huge_ranges
@@ -922,7 +925,7 @@ fn next_candidate_2m_span(
                 va_2m = end_2m;
             }
         }
-        return CandidateSearch::EndOfMm;
+        return CandidateSearch::EndOfMm { checked_spans };
     }
 
     // `Always` mode: iterate VMAs starting at the one covering `min_va` and
@@ -986,7 +989,7 @@ fn next_candidate_2m_span(
             va_2m = end_2m;
         }
     }
-    CandidateSearch::EndOfMm
+    CandidateSearch::EndOfMm { checked_spans }
 }
 
 /// Outcome of one bounded `khugepaged` scan pass.
@@ -1067,8 +1070,9 @@ pub fn run_khugepaged_scan_pass(
                     pmds_scanned = pmds_scanned.saturating_add(checked_spans.max(1));
                     break;
                 }
-                CandidateSearch::EndOfMm => {
+                CandidateSearch::EndOfMm { checked_spans } => {
                     cursor.next_va = 0;
+                    pmds_scanned = pmds_scanned.saturating_add(checked_spans);
                     match find_next_live_user_process(Some(pid)) {
                         Some((next_pid, _)) => cursor.pid = Some(next_pid),
                         None => {
@@ -1224,6 +1228,17 @@ pub fn init_khugepaged() -> Result<ProcessId, KthreadError> {
 #[inline]
 pub fn mark_khugepaged_wake_pending() {
     KHUGEPAGED_WAKE_PENDING.store(true, Ordering::Release);
+}
+
+/// Deliver any deferred fault-path wakeup hint (`mark_khugepaged_wake_pending`)
+/// to a sleeping `khugepaged` thread from schedulable housekeeping context.
+#[inline]
+pub fn poll_wake_khugepaged() {
+    if KHUGEPAGED_WAKE_PENDING.load(Ordering::Acquire) {
+        if let Some(wq) = KHUGEPAGED_WAITQ.get() {
+            wq.wake_all();
+        }
+    }
 }
 
 /// Wake `khugepaged` asynchronously (e.g. after `madvise(MADV_HUGEPAGE)` or a

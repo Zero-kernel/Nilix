@@ -2213,6 +2213,7 @@ fn fork_prepare_child_state(
             file_regions: child_file_regions,
             sealed_ranges: child_sealed_ranges,
             huge_ranges: child_huge_ranges,
+            has_thp_huge_pages: parent_mm.has_thp_huge_pages,
             madv_flags: child_madv_flags,
             mbind_policies: child_mbind_policies,
             // Linux io_setup(2): AIO contexts are NOT inherited across fork().
@@ -5293,6 +5294,7 @@ unsafe fn handle_private_anon_page_fault_locked(
                         match mapped {
                             Some(Ok(used_count)) => {
                                 drop(rollback_slot);
+                                mm_state.has_thp_huge_pages = true;
                                 mm_state.lazy_anon_resident_bytes = mm_state
                                     .lazy_anon_resident_bytes
                                     .saturating_add(mm::HUGE_PAGE_2M_SIZE as u64);

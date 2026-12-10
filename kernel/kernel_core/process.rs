@@ -2790,6 +2790,11 @@ pub struct MmState {
     /// (`HUGE_POLICY_HUGETLB`, `HUGE_POLICY_THP`, or `HUGE_POLICY_NOHUGE`).
     /// Inherited across `fork()`, trimmed on `munmap`/`mremap`, cleared on `execve()`.
     pub huge_ranges: mm::AdmittedMap<usize, (usize, u8)>,
+    /// Set once any 2 MiB transparent huge page has been installed in this
+    /// address space (including automatic `always`-mode THPs without a
+    /// `huge_ranges` entry) so split/unmap fast paths always stay aware of
+    /// resident 2 MiB PDEs.
+    pub has_thp_huge_pages: bool,
 
     /// Per-range `madvise(2)` VMA behavior bitmask intervals `start -> (end, mask)`
     /// (`VMA_MADV_DONTFORK`, `VMA_MADV_WIPEONFORK`, `VMA_MADV_DONTDUMP`).
@@ -3578,6 +3583,14 @@ impl MmState {
         false
     }
 
+    /// Return `true` if `[start, end)` may contain a resident 2 MiB huge PDE
+    /// (either via explicit `huge_ranges` policy or prior automatic THP
+    /// promotion/collapse in this `MmState`).
+    #[inline]
+    pub fn may_have_huge_pages(&self, start: usize, end: usize) -> bool {
+        self.has_thp_huge_pages || self.range_has_huge_policy(start, end)
+    }
+
     /// Return `true` if `[start, end)` overlaps any `HUGE_POLICY_NOHUGE` or
     /// `HUGE_POLICY_HUGETLB` span (used to exclude THP promotion/collapse in
     /// `always` mode when any sub-range opts out or is hugetlb-backed).
@@ -4128,6 +4141,7 @@ impl MmState {
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            has_thp_huge_pages: false,
             madv_flags: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             mbind_policies: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             aio_contexts: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
