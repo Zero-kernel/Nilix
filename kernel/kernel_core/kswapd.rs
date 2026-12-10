@@ -390,14 +390,18 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 (s.free_physical_pages, s.total_physical_pages)
             },
             |target| {
-                let _ = mm::reclaim::lru_age_active(target);
                 // Share one bounded KSWAPD_MAX_SCAN_PER_ROUND budget across
-                // active aging and inactive eviction, and flush dirty pages
-                // without an unbounded synchronous shrink so newly cleaned
-                // pages stay inside budgeted, accounted kswapd rounds.
-                let age_budget = target.min(KSWAPD_MAX_SCAN_PER_ROUND / 2);
+                // anonymous active aging, file active aging, and file inactive
+                // eviction, and flush dirty pages without an unbounded
+                // synchronous shrink so newly cleaned pages stay inside
+                // budgeted, accounted kswapd rounds.
+                let anon_age_budget = target.min(KSWAPD_MAX_SCAN_PER_ROUND / 4).max(1);
+                let (anon_aged_scanned, _anon_aged_demoted) =
+                    mm::reclaim::lru_age_active_counted(anon_age_budget);
+                let rem_after_anon = KSWAPD_MAX_SCAN_PER_ROUND.saturating_sub(anon_aged_scanned);
+                let age_budget = target.min(rem_after_anon / 2);
                 let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
-                let evict_budget = KSWAPD_MAX_SCAN_PER_ROUND.saturating_sub(aged_scanned);
+                let evict_budget = rem_after_anon.saturating_sub(aged_scanned);
                 let out = mm::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
                 let lru_stolen = out.reclaimed;
                 let mut freed = lru_stolen;
@@ -412,7 +416,9 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     || out.promoted > 0
                     || flushed > 0;
                 (
-                    aged_scanned.saturating_add(out.scanned),
+                    anon_aged_scanned
+                        .saturating_add(aged_scanned)
+                        .saturating_add(out.scanned),
                     lru_stolen,
                     freed,
                     more_work,

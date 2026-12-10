@@ -163,6 +163,12 @@ struct LruCore {
     inactive_nodes: usize,
     active_anon: usize,
     inactive_anon: usize,
+    /// Exact total resident anonymous base pages tracked by `KERNEL_RMAP`,
+    /// independent of bounded tracking-node replacement in `GLOBAL_LRU`.
+    /// When tracking nodes spill out of the fixed `.bss` table while their
+    /// physical frames remain mapped, the spilled residency stays accounted in
+    /// `nr_inactive_anon` until the final unmap debits it.
+    total_resident_anon: usize,
     active_file: usize,
     inactive_file: usize,
 }
@@ -180,6 +186,7 @@ impl LruCore {
             inactive_nodes: 0,
             active_anon: 0,
             inactive_anon: 0,
+            total_resident_anon: 0,
             active_file: 0,
             inactive_file: 0,
         }
@@ -222,9 +229,11 @@ impl LruCore {
 
     #[inline]
     fn counts_by_kind(&self) -> (usize, usize, usize, usize) {
+        let tracked_anon = self.active_anon.saturating_add(self.inactive_anon);
+        let spilled_anon = self.total_resident_anon.saturating_sub(tracked_anon);
         (
             self.active_anon,
-            self.inactive_anon,
+            self.inactive_anon.saturating_add(spilled_anon),
             self.active_file,
             self.inactive_file,
         )
@@ -483,6 +492,12 @@ impl LruCore {
         base_phys: u64,
         keep_page0_4k: bool,
     ) -> bool {
+        let debit = if keep_page0_4k {
+            HUGE_2M_BASE_PAGES - 1
+        } else {
+            HUGE_2M_BASE_PAGES
+        };
+        self.total_resident_anon = self.total_resident_anon.saturating_sub(debit);
         let base_aligned = base_phys & !0x1f_ffff;
         let Some(idx) = self.hash_find(nodes, buckets, base_aligned) else {
             if keep_page0_4k {
@@ -565,10 +580,15 @@ impl LruCore {
         true
     }
 
-    fn shrink_active_list(&mut self, nodes: &mut [LruNode], nr_to_scan: usize) -> usize {
+    fn shrink_active_list_counted(
+        &mut self,
+        nodes: &mut [LruNode],
+        nr_to_scan: usize,
+    ) -> (usize, usize) {
         if !self.initialized {
-            return 0;
+            return (0, 0);
         }
+        let mut scanned = 0usize;
         let mut demoted = 0usize;
         let scan = nr_to_scan.min(self.active_nodes);
         for _ in 0..scan {
@@ -576,6 +596,7 @@ impl LruCore {
             if idx == LRU_NONE {
                 break;
             }
+            scanned += 1;
             let was_ref = nodes[idx as usize].referenced;
             self.list_unlink(nodes, idx);
             if was_ref {
@@ -586,7 +607,11 @@ impl LruCore {
                 demoted += 1;
             }
         }
-        demoted
+        (scanned, demoted)
+    }
+
+    fn shrink_active_list(&mut self, nodes: &mut [LruNode], nr_to_scan: usize) -> usize {
+        self.shrink_active_list_counted(nodes, nr_to_scan).1
     }
 
     fn evict_cold(
@@ -783,12 +808,18 @@ pub fn lru_track_page(phys_addr: u64, kind: LruPageKind) {
     });
 }
 
-/// Synchronously ensure an anonymous physical frame (4 KiB or 2 MiB huge page)
-/// is tracked in `GLOBAL_LRU` under the IRQ-safe leaf lock. Intended to be
-/// invoked while holding the frame's `RmapShard` lock so per-frame rmap and LRU
-/// transitions are strictly serialized.
-pub(crate) fn lru_track_anon_sync(phys_addr: u64, is_huge_2m: bool, active_hint: bool) {
+/// Synchronously account and track an anonymous physical frame (4 KiB or 2 MiB
+/// huge page) in `GLOBAL_LRU` under the IRQ-safe leaf lock. `credit_pages` is
+/// added to `total_resident_anon` so residency totals remain exact even if older
+/// tracking nodes spill out of the bounded `.bss` table.
+pub(crate) fn lru_anon_account_add_sync(
+    phys_addr: u64,
+    is_huge_2m: bool,
+    active_hint: bool,
+    credit_pages: usize,
+) {
     with_global_lru(|g| {
+        g.core.total_resident_anon = g.core.total_resident_anon.saturating_add(credit_pages);
         g.core.upsert_page(
             &mut g.nodes,
             &mut g.buckets,
@@ -800,8 +831,18 @@ pub(crate) fn lru_track_anon_sync(phys_addr: u64, is_huge_2m: bool, active_hint:
     });
 }
 
+/// Synchronously debit `debit_pages` from `total_resident_anon` and remove
+/// `phys_addr` from `GLOBAL_LRU` if still present in the tracking table.
+pub(crate) fn lru_anon_account_remove_sync(phys_addr: u64, debit_pages: usize) {
+    with_global_lru(|g| {
+        g.core.total_resident_anon = g.core.total_resident_anon.saturating_sub(debit_pages);
+        let _ = g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr);
+    });
+}
+
 /// Synchronously demote or remove a 2 MiB anonymous huge head node under the
 /// IRQ-safe leaf lock when its last covering 2 MiB rmap entry disappears.
+/// Debits `total_resident_anon` by 511 (if `keep_page0_4k`) or 512 (otherwise).
 /// Returns `true` if the huge node was on `LIST_ACTIVE` prior to transition.
 pub(crate) fn lru_demote_huge_head_sync(base_phys: u64, keep_page0_4k: bool) -> bool {
     with_global_lru(|g| {
@@ -851,10 +892,18 @@ pub fn lru_untrack_page(phys_addr: u64) -> bool {
     with_global_lru(|g| g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr))
 }
 
+/// Age up to `nr_to_scan` pages from the global Active list into Inactive,
+/// returning `(scanned, demoted)` so callers can include anonymous aging in
+/// per-round scan budgets and `pgscan_*` counters.
+pub fn lru_age_active_counted(nr_to_scan: usize) -> (usize, usize) {
+    try_with_global_lru(|g| g.core.shrink_active_list_counted(&mut g.nodes, nr_to_scan))
+        .unwrap_or((0, 0))
+}
+
 /// Age up to `nr_to_scan` pages from the global Active list into Inactive
 /// (invoked by `kswapd` during background reclaim cycles).
 pub fn lru_age_active(nr_to_scan: usize) -> usize {
-    try_with_global_lru(|g| g.core.shrink_active_list(&mut g.nodes, nr_to_scan)).unwrap_or(0)
+    lru_age_active_counted(nr_to_scan).1
 }
 
 /// Page compaction state for a single frame in a contiguous zone bitmap.
@@ -1086,10 +1135,12 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
         return 0;
     }
     let target = wm.kswapd_target(free_pages).clamp(1, 64);
-    let _ = lru_age_active(target);
-    let age_budget = target.min(32);
+    let anon_age_budget = target.min(16);
+    let (anon_aged_scanned, _) = lru_age_active_counted(anon_age_budget);
+    let rem_after_anon = 64usize.saturating_sub(anon_aged_scanned);
+    let age_budget = target.min(rem_after_anon / 2);
     let (aged_scanned, _) = crate::page_cache::age_active_pages(age_budget);
-    let evict_budget = 64usize.saturating_sub(aged_scanned);
+    let evict_budget = rem_after_anon.saturating_sub(aged_scanned);
     let out = crate::page_cache::reclaim_pages_budgeted(target, evict_budget, false);
     let lru_stolen = out.reclaimed;
     let mut reclaimed = lru_stolen;
@@ -1099,7 +1150,9 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
         ));
     }
     record_kswapd_scan(
-        aged_scanned.saturating_add(out.scanned) as u64,
+        anon_aged_scanned
+            .saturating_add(aged_scanned)
+            .saturating_add(out.scanned) as u64,
         lru_stolen as u64,
     );
     reclaimed
@@ -1109,11 +1162,17 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
 pub fn direct_reclaim(target_pages: usize) -> usize {
     let target = target_pages.clamp(1, 128);
     let _ = wakeup_kswapd();
-    let _ = lru_age_active(target);
-    let (aged_scanned, _) = crate::page_cache::age_active_pages(target);
     let scan_budget = target.saturating_mul(2).clamp(64, 256);
-    let out = crate::page_cache::reclaim_pages_budgeted(target, scan_budget, true);
-    let mut scanned = aged_scanned.saturating_add(out.scanned);
+    let anon_age_budget = target.min(scan_budget / 4);
+    let (anon_aged_scanned, _) = lru_age_active_counted(anon_age_budget);
+    let rem_after_anon = scan_budget.saturating_sub(anon_aged_scanned);
+    let file_age_budget = target.min(rem_after_anon / 2);
+    let (aged_scanned, _) = crate::page_cache::age_active_pages(file_age_budget);
+    let evict_budget = rem_after_anon.saturating_sub(aged_scanned);
+    let out = crate::page_cache::reclaim_pages_budgeted(target, evict_budget, true);
+    let mut scanned = anon_aged_scanned
+        .saturating_add(aged_scanned)
+        .saturating_add(out.scanned);
     let mut lru_stolen = out.reclaimed;
     let mut reclaimed = lru_stolen;
     if reclaimed < target {
@@ -1208,6 +1267,30 @@ mod tests {
             lru.add_new_page(i * 0x1000, LruPageKind::File);
         }
         assert_eq!(lru.inactive_len() + lru.active_len(), 8);
+
+        // Resident anonymous accounting via `total_resident_anon` must remain
+        // exact across tracking-table overflow and debit cleanly on final unmap.
+        let mut spilled = ActiveInactiveLru::new(8);
+        for i in 1..=20u64 {
+            spilled.core.total_resident_anon += 1;
+            spilled.core.upsert_page(
+                &mut spilled.nodes,
+                &mut spilled.buckets,
+                i * 0x1000,
+                LruPageKind::Anon,
+                false,
+                false,
+            );
+            let (aa, ia, _, _) = spilled.counts_by_kind();
+            assert_eq!(aa + ia, i as usize);
+        }
+        for i in 1..=20u64 {
+            spilled.core.total_resident_anon -= 1;
+            let _ = spilled.remove_page(i * 0x1000);
+            let (aa, ia, _, _) = spilled.counts_by_kind();
+            assert_eq!(aa + ia, (20 - i) as usize);
+        }
+        assert_eq!(spilled.counts_by_kind(), (0, 0, 0, 0));
     }
 
     #[test]
