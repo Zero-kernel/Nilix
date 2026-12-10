@@ -571,6 +571,9 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
     set_direct_map_limit(boot_info.direct_map_limit);
     let dm_limit = direct_map_limit();
 
+    // Record firmware ACPI RSDP physical address from UEFI configuration table
+    // so kexec bzImage handoff can forward `boot_params.acpi_rsdp_addr`.
+    BOOT_ACPI_RSDP_ADDR.store(boot_info.rsdp_address, Ordering::Release);
     // F9 (review D4): remember which physical ranges hold firmware tables, so
     // ACPI reads above the direct map are confined to them.
     record_firmware_ranges(boot_info);
@@ -1293,6 +1296,16 @@ pub fn copy_usable_ram_spans(out: &mut [(u64, u64)]) -> usize {
     let n = count.min(out.len());
     out[..n].copy_from_slice(&spans[..n]);
     n
+}
+
+static BOOT_ACPI_RSDP_ADDR: AtomicU64 = AtomicU64::new(0);
+
+/// Return the firmware ACPI RSDP physical address recorded from `BootInfo`
+/// (`0` if unavailable). Used by `kexec_file_load` to populate Linux
+/// `struct boot_params::acpi_rsdp_addr`.
+#[inline]
+pub fn acpi_rsdp_address() -> u64 {
+    BOOT_ACPI_RSDP_ADDR.load(Ordering::Acquire)
 }
 
 /// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`

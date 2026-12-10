@@ -91,14 +91,15 @@ pub use heap_budget::{
     TRANSIENT_PEAK_BYTES,
 };
 pub use memory::{
-    compute_heap_scale_for_ram, copy_usable_ram_spans, cow_refcount_slot_for_phys,
-    drain_slab_per_cpu_caches, emergency_heap_base, emergency_heap_free_bytes, heap_free_bytes,
-    heap_peak_used_bytes, heap_scale_factor, heap_used_bytes, is_range_covered_by_spans,
-    is_usable_ram_range, managed_physical_total_pages, managed_physical_zone_count,
-    reclaim_slab_caches, reclaim_slab_caches_budgeted, run_emergency_heap_self_test,
-    runtime_heap_size_bytes, runtime_normal_heap_size_bytes, slab_per_cpu_stats, slab_stats,
-    validate_framebuffer_region, BootInfo, EmergencyAllocator, FrameAllocator, MemoryMapInfo,
-    EMERGENCY_HEAP_SIZE_BYTES, MAX_HEAP_SCALE, MAX_RUNTIME_HEAP_SIZE_BYTES, NORMAL_HEAP_SIZE_BYTES,
+    acpi_rsdp_address, compute_heap_scale_for_ram, copy_usable_ram_spans,
+    cow_refcount_slot_for_phys, drain_slab_per_cpu_caches, emergency_heap_base,
+    emergency_heap_free_bytes, heap_free_bytes, heap_peak_used_bytes, heap_scale_factor,
+    heap_used_bytes, is_range_covered_by_spans, is_usable_ram_range, managed_physical_total_pages,
+    managed_physical_zone_count, reclaim_slab_caches, reclaim_slab_caches_budgeted,
+    run_emergency_heap_self_test, runtime_heap_size_bytes, runtime_normal_heap_size_bytes,
+    slab_per_cpu_stats, slab_stats, validate_framebuffer_region, BootInfo, EmergencyAllocator,
+    FrameAllocator, MemoryMapInfo, EMERGENCY_HEAP_SIZE_BYTES, MAX_HEAP_SCALE,
+    MAX_RUNTIME_HEAP_SIZE_BYTES, NORMAL_HEAP_SIZE_BYTES,
 };
 pub use oom_killer::{
     get_stats as get_oom_stats, on_allocation_failure as oom_allocation_failed,

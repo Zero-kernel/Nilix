@@ -556,6 +556,7 @@ pub const BZIMAGE_MIN_LOAD_ADDR: u64 = 0x0010_0000;
 pub const BZIMAGE_MIN_PROTOCOL_VERSION: u16 = 0x020c;
 
 // Linux `arch/x86/include/uapi/asm/bootparam.h` byte offsets.
+const BP_OFF_ACPI_RSDP_ADDR: usize = 0x070;
 const BP_OFF_EXT_RAMDISK_IMAGE: usize = 0x0c0;
 const BP_OFF_EXT_RAMDISK_SIZE: usize = 0x0c4;
 const BP_OFF_EXT_CMDLINE_PTR: usize = 0x0c8;
@@ -745,12 +746,25 @@ pub fn find_free_ram_window(
 /// Parse a Linux x86-64 `bzImage` image, extract its 64-bit protected/long-mode
 /// payload, place kernel, 4 KiB `struct boot_params`, optional command line,
 /// and optional initrd into non-overlapping usable RAM windows from `ram_spans`,
-/// and populate `boot_params` (`setup_header`, `e820_table`, initrd, cmdline).
+/// and populate `boot_params` (`acpi_rsdp_addr`, `setup_header`, `e820_table`,
+/// initrd, cmdline).
 pub fn parse_bzimage_load_segments_with_ram(
     kernel_bytes: &[u8],
     initrd_bytes: &[u8],
     cmdline: &str,
     ram_spans: &[(u64, u64)],
+) -> Result<ParsedBzImage, SyscallError> {
+    parse_bzimage_load_segments_with_ram_and_rsdp(kernel_bytes, initrd_bytes, cmdline, ram_spans, 0)
+}
+
+/// Parse a Linux x86-64 `bzImage` image with explicit usable RAM spans and
+/// firmware ACPI RSDP physical address (`0` if absent).
+pub fn parse_bzimage_load_segments_with_ram_and_rsdp(
+    kernel_bytes: &[u8],
+    initrd_bytes: &[u8],
+    cmdline: &str,
+    ram_spans: &[(u64, u64)],
+    acpi_rsdp_addr: u64,
 ) -> Result<ParsedBzImage, SyscallError> {
     if !is_bzimage_header(kernel_bytes) {
         return Err(SyscallError::ENOEXEC);
@@ -1028,6 +1042,8 @@ pub fn parse_bzimage_load_segments_with_ram(
     bp.try_reserve_exact(BOOT_PARAMS_SIZE)
         .map_err(|_| SyscallError::ENOMEM)?;
     bp.resize(BOOT_PARAMS_SIZE, 0);
+    bp[BP_OFF_ACPI_RSDP_ADDR..BP_OFF_ACPI_RSDP_ADDR + 8]
+        .copy_from_slice(&acpi_rsdp_addr.to_le_bytes());
     bp[BP_OFF_SETUP_SECTS..setup_hdr_copy_end]
         .copy_from_slice(&kernel_bytes[BP_OFF_SETUP_SECTS..setup_hdr_copy_end]);
 
@@ -1197,7 +1213,13 @@ pub fn parse_bzimage_load_segments(
 ) -> Result<ParsedBzImage, SyscallError> {
     let mut ram_spans = [(0u64, 0u64); E820_MAX_ENTRIES_ZEROPAGE];
     let count = mm::copy_usable_ram_spans(&mut ram_spans);
-    parse_bzimage_load_segments_with_ram(kernel_bytes, initrd_bytes, cmdline, &ram_spans[..count])
+    parse_bzimage_load_segments_with_ram_and_rsdp(
+        kernel_bytes,
+        initrd_bytes,
+        cmdline,
+        &ram_spans[..count],
+        mm::acpi_rsdp_address(),
+    )
 }
 
 /// Snapshot metadata about the currently staged image for diagnostics/kdump.
@@ -1733,13 +1755,19 @@ mod machine {
                 return Err(SyscallError::ENOMEM);
             }
             let (ebda_seg, base_mem_kib) = unsafe {
-                let ebda = core::ptr::read_volatile(
-                    mm::phys_to_virt(PhysAddr::new(BDA_OFF_EBDA_SEG)).as_ptr::<u16>(),
-                );
-                let base_kib = core::ptr::read_volatile(
-                    mm::phys_to_virt(PhysAddr::new(BDA_OFF_BASE_MEM_KIB)).as_ptr::<u16>(),
-                );
-                (ebda, base_kib)
+                let read_bda_u16 = |off: u64| -> u16 {
+                    let lo = core::ptr::read_volatile(
+                        mm::phys_to_virt(PhysAddr::new(off)).as_ptr::<u8>(),
+                    );
+                    let hi = core::ptr::read_volatile(
+                        mm::phys_to_virt(PhysAddr::new(off + 1)).as_ptr::<u8>(),
+                    );
+                    u16::from_le_bytes([lo, hi])
+                };
+                (
+                    read_bda_u16(BDA_OFF_EBDA_SEG),
+                    read_bda_u16(BDA_OFF_BASE_MEM_KIB),
+                )
             };
             let bios_start = bzimage_bios_start_from_bda(ebda_seg, base_mem_kib);
             low_ram_count = mm::copy_usable_ram_spans(&mut low_ram_spans);
@@ -2695,8 +2723,11 @@ mod tests {
         );
         let initrd = alloc::vec![0x5au8; 5000];
         let cmdline = "console=ttyS0 root=/dev/vda1 quiet";
-        let parsed =
-            parse_bzimage_load_segments_with_ram(&bz, &initrd, cmdline, &ram_spans).unwrap();
+        let test_rsdp = 0x0000_0000_7ff8_1000u64;
+        let parsed = parse_bzimage_load_segments_with_ram_and_rsdp(
+            &bz, &initrd, cmdline, &ram_spans, test_rsdp,
+        )
+        .unwrap();
         assert_eq!(parsed.kernel_phys, 0x0100_0000);
         assert_eq!(parsed.entry as u64, 0x0100_0000 + BZIMAGE_ENTRY_64_OFFSET);
         assert_eq!(parsed.segments.len(), 4);
@@ -2706,9 +2737,17 @@ mod tests {
         assert_ne!(parsed.cmdline_phys, 0);
         assert_ne!(parsed.initrd_phys, 0);
 
-        // Verify boot_params fields (type_of_loader, loadflags, initrd, cmdline, e820_table).
+        // Verify boot_params fields (acpi_rsdp_addr, type_of_loader, loadflags, initrd, cmdline, e820_table).
         let bp = &parsed.segments[1].data;
         assert_eq!(bp.len(), BOOT_PARAMS_SIZE);
+        assert_eq!(
+            u64::from_le_bytes(
+                bp[BP_OFF_ACPI_RSDP_ADDR..BP_OFF_ACPI_RSDP_ADDR + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            test_rsdp
+        );
         assert_eq!(bp[BP_OFF_TYPE_OF_LOADER], BZIMAGE_TYPE_OF_LOADER_KEXEC);
         assert_eq!(bp[BP_OFF_LOADFLAGS] & BZIMAGE_LOADFLAG_LOADED_HIGH, 1);
         assert_eq!(bp[BP_OFF_LOADFLAGS] & BZIMAGE_LOADFLAG_CAN_USE_HEAP, 0);
