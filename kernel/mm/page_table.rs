@@ -159,6 +159,11 @@ pub const fn as_pt_lock_shard(root_phys: u64) -> usize {
 /// Uses bit 52 (distinct from `BIT_9` CoW and `BIT_10` CoW-RO).
 pub const PTE_UFFD_WP: PageTableFlags = PageTableFlags::BIT_52;
 
+/// Software PTE marker indicating a writable-intent private page is temporarily
+/// write-protected while `swap_out_user_range` snapshots and commits a Swap PTE.
+/// Uses bit 53 (distinct from `BIT_9` CoW, `BIT_10` CoW-RO, and `BIT_52` UFFD-WP).
+pub const PTE_SWAP_WP: PageTableFlags = PageTableFlags::BIT_53;
+
 /// Non-present Swap PTE signature bit (bit 11, with `PRESENT=0` and `USER=0`).
 ///
 /// Layout of a 64-bit Swap PTE:

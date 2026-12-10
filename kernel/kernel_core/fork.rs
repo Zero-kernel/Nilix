@@ -181,6 +181,7 @@ impl ForkMmReservation {
         {
             let mut state = mm.lock();
             if state.fork_in_progress
+                || state.swap_out_in_progress
                 || state
                     .mmap_regions
                     .values()
@@ -2219,6 +2220,7 @@ fn fork_prepare_child_state(
             uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             mm_exec_gen: 0,
             swap_out_in_progress: false,
+            swap_out_inhibit: 0,
             elf_segments: child_elf_segments,
             elf_demand_segments: child_elf_demand_segments,
             saved_auxv: parent_mm.saved_auxv.clone(),
@@ -3142,6 +3144,13 @@ pub enum CowFaultResult {
     Handled,
     /// Page-table lock contended; re-execute the faulting instruction
     Busy,
+    /// Target page is transiently write-protected by in-flight swap-out
+    /// (`PTE_SWAP_WP`) or just transitioned to a non-present Swap PTE.
+    ///
+    /// Ring-3 / `IF=1` callers may retry through `IRETQ` so interrupts and
+    /// scheduling allow swap-out to finish; Ring-0 `IF=0` guarded usercopy must
+    /// unwind through the exception table and retry from schedulable context.
+    SwapOutInProgress,
     /// Not a COW fault (page absent, or present and not COW-marked)
     NotCow,
     /// A COW page that could not be resolved. Not recoverable for this task.
@@ -3459,6 +3468,18 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                         return CowFaultResult::Handled;
                     }
                 }
+                // If a concurrent swap-out already committed a non-present Swap
+                // PTE between the hardware write fault on `PTE_SWAP_WP` and our
+                // PT_LOCK acquisition, do not return `NotCow` (the saved fault
+                // code still carries PROTECTION_VIOLATION, which would skip the
+                // not-present swap-in path and terminate a valid writer). Retry
+                // the instruction (or unwind IF=0 usercopy) so the access traps
+                // cleanly into swap-in.
+                if let Some(raw) = manager.read_raw_user_pte(virt) {
+                    if mm::page_table::is_swap_pte(raw) {
+                        return CowFaultResult::SwapOutInProgress;
+                    }
+                }
                 // Nothing mapped here as a mutable user CoW leaf: ordinary
                 // access violation, not a COW resolution failure.
                 return CowFaultResult::NotCow;
@@ -3466,6 +3487,13 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
         };
         let old_frame = leaf.frame();
         let flags = leaf.flags();
+
+        // Transient swap-out write-protection: quiesce writers until swap-out
+        // commits the Swap PTE (which will then fault cleanly into swap-in) or
+        // rolls back and restores writability.
+        if flags.contains(mm::page_table::PTE_SWAP_WP) {
+            return CowFaultResult::SwapOutInProgress;
+        }
 
         // After acquiring the lock, re-check if the page is still COW.
         // Another thread may have resolved this COW fault while we were waiting for the lock.
@@ -7140,6 +7168,7 @@ const RAW_PTE_HUGE: u64 = 1 << 7;
 const RAW_PTE_COW: u64 = 1 << 9;
 const RAW_PTE_COW_RO: u64 = 1 << 10;
 const RAW_PTE_UFFD_WP: u64 = mm::page_table::PTE_UFFD_WP.bits();
+const RAW_PTE_SWAP_WP: u64 = mm::page_table::PTE_SWAP_WP.bits();
 const RAW_PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 /// Specialized leaf-level (PT, level 1) COW clone using 8x-u64 cache-line
@@ -7262,15 +7291,18 @@ fn clone_leaf_pt(
 
             let original_flags = PageTableFlags::from_bits_truncate(raw);
             let phys_addr = PhysAddr::new(raw & RAW_PTE_ADDR_MASK);
-            // Child does NOT inherit `uffd_ranges`, so always strip `RAW_PTE_UFFD_WP`
-            // from `child_raw`. A `PTE_UFFD_WP` page is a writable private page held
-            // read-only for WP tracking, so treat it as writable-intent COW (`RAW_PTE_COW`).
+            // Child does NOT inherit `uffd_ranges` or transient `PTE_SWAP_WP`, so
+            // always strip both from `child_raw`. Both mark writable-intent private
+            // pages held read-only transiently, so promote them to `RAW_PTE_COW`.
             let child_raw = if shared {
-                raw & !(RAW_PTE_COW | RAW_PTE_COW_RO | RAW_PTE_UFFD_WP)
-            } else if (raw & (RAW_PTE_WRITABLE | RAW_PTE_COW | RAW_PTE_UFFD_WP)) != 0 {
-                (raw & !(RAW_PTE_WRITABLE | RAW_PTE_COW_RO | RAW_PTE_UFFD_WP)) | RAW_PTE_COW
+                raw & !(RAW_PTE_COW | RAW_PTE_COW_RO | RAW_PTE_UFFD_WP | RAW_PTE_SWAP_WP)
+            } else if (raw & (RAW_PTE_WRITABLE | RAW_PTE_COW | RAW_PTE_UFFD_WP | RAW_PTE_SWAP_WP))
+                != 0
+            {
+                (raw & !(RAW_PTE_WRITABLE | RAW_PTE_COW_RO | RAW_PTE_UFFD_WP | RAW_PTE_SWAP_WP))
+                    | RAW_PTE_COW
             } else {
-                (raw & !(RAW_PTE_COW | RAW_PTE_UFFD_WP)) | RAW_PTE_COW_RO
+                (raw & !(RAW_PTE_COW | RAW_PTE_UFFD_WP | RAW_PTE_SWAP_WP)) | RAW_PTE_COW_RO
             };
 
             let leaf_idx = plan.leaf_updates.len();
@@ -7546,6 +7578,7 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
             flags.remove(cow_flag());
             flags.insert(cow_readonly_flag());
         }
+        flags.remove(mm::page_table::PTE_SWAP_WP);
     }
     flags
 }
@@ -7555,6 +7588,7 @@ fn cloned_leaf_flags(planned: &LeafUpdate) -> PageTableFlags {
 fn build_child_leaf(child_entry: &mut PageTableEntry, planned: &LeafUpdate) {
     let mut child_flags = cloned_leaf_flags(planned);
     child_flags.remove(mm::page_table::PTE_UFFD_WP);
+    child_flags.remove(mm::page_table::PTE_SWAP_WP);
     child_entry.set_addr(planned.phys_addr, child_flags);
 }
 

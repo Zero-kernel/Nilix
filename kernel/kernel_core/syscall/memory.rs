@@ -9246,7 +9246,7 @@ pub(super) fn sys_mremap(
         let mm_arc_out = Arc::clone(&mm_arc);
         let mut mm = mm_arc.lock();
 
-        if mm.fork_in_progress {
+        if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
         if let Some(old_end) = old_base.checked_add(old_len) {
@@ -12202,7 +12202,7 @@ fn madvise_populate_range(
                     }
                     match unsafe { crate::fork::handle_cow_page_fault(pid, va) } {
                         CowFaultResult::Handled => continue,
-                        CowFaultResult::Busy => {
+                        CowFaultResult::Busy | CowFaultResult::SwapOutInProgress => {
                             crate::scheduler_hook::force_reschedule();
                             continue;
                         }

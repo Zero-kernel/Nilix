@@ -2772,6 +2772,28 @@ extern "C" fn page_fault_handler(
                     // then retry the still-read-only instruction without a budget.
                     return;
                 }
+                kernel_core::fork::CowFaultResult::SwapOutInProgress => {
+                    // Swap-out is transiently write-protecting this page (or
+                    // just committed a Swap PTE).
+                    // - Ring-3 faults retry via IRETQ so timer preemption can
+                    //   schedule kswapd/swap-out to finish.
+                    // - Guarded Ring-0 usercopy faults (even with IF=1, since
+                    //   timer interrupts only preempt on return to Ring-3) MUST
+                    //   fall through to the exception-table fixup so usercopy's
+                    //   slow path yields explicitly in schedulable context.
+                    // - Non-usercopy Ring-0 faults with IF=1 (e.g. deferred
+                    //   clear-tid writes with no exception-table entry) retry
+                    //   after draining shootdowns.
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        || (!usercopy::is_in_usercopy()
+                            && stack_frame
+                                .cpu_flags
+                                .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG))
+                    {
+                        mm::tlb_shootdown::drain_from_fault();
+                        return;
+                    }
+                }
                 kernel_core::fork::CowFaultResult::NotCow => {
                     // Genuinely not a COW page - fall through to normal handling
                 }

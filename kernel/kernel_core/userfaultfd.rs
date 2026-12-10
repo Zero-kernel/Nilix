@@ -1417,96 +1417,235 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
     }
 
     let proc_arc = target_process_for_uffd(st)?;
-    let (changed, is_current_as) = {
-        let proc = proc_arc.lock();
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            || proc.memory_space == 0
-        {
-            return Err(SyscallError::ESRCH);
-        }
-        let root_phys = proc.memory_space as u64;
-        let user_root_phys = proc.user_memory_space as u64;
-        let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
-        let mm = proc.mm.lock();
-        if mm.fork_in_progress {
-            return Err(SyscallError::EAGAIN);
-        }
-        if !is_range_registered_for_uffd(&mm, st, start, end, UFFDIO_REGISTER_MODE_WP) {
-            return Err(SyscallError::EINVAL);
-        }
-        // Validate every VMA covering `[start, end)` is private anonymous and not transient.
-        let mut vma_cur = start;
-        while vma_cur < end {
-            let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=vma_cur).next_back() else {
-                return Err(SyscallError::EINVAL);
-            };
-            let vma_end = vma_start.saturating_add(entry.len());
-            if vma_end <= vma_cur {
-                return Err(SyscallError::EINVAL);
-            }
-            if entry.has_transient() {
-                return Err(SyscallError::EAGAIN);
-            }
-            if entry.is_shared()
-                || entry.is_file()
-                || entry.is_prot_none()
-                || mm.is_secret_page(vma_cur)
+    let mut cur = start;
+    let mut changed = false;
+    let mut last_is_current_as = false;
+    let mut full_vma_validated = false;
+    let mut loop_err: Option<SyscallError> = None;
+
+    enum WpPassOutcome {
+        Done,
+        Continue,
+        NeedsSwapIn(usize, u64),
+        WaitSwapOut,
+        Err(SyscallError),
+    }
+
+    while cur < end {
+        let pass = 'pass: {
+            let proc = proc_arc.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || proc.memory_space == 0
             {
-                return Err(SyscallError::EINVAL);
-            }
-            vma_cur = vma_end.min(end);
-        }
-        let mut changed = false;
-        let cow_bit = crate::fork::cow_flag();
-        let cow_ro_bit = crate::fork::cow_readonly_flag();
-        unsafe {
-            let _ = with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
-                let mut cur = start;
-                while cur < end {
-                    let virt = VirtAddr::new(cur as u64);
-                    let page = Page::<Size4KiB>::containing_address(virt);
-                    if let Some((_, flags)) = mgr.translate_with_flags(virt) {
-                        if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                WpPassOutcome::Err(SyscallError::ESRCH)
+            } else {
+                let root_phys = proc.memory_space as u64;
+                let user_root_phys = proc.user_memory_space as u64;
+                let is_current_as =
+                    is_current_address_space(proc.memory_space, proc.user_memory_space);
+                last_is_current_as = is_current_as;
+                let mm = proc.mm.lock();
+                if mm.fork_in_progress {
+                    WpPassOutcome::Err(SyscallError::EAGAIN)
+                } else if mm.swap_out_in_progress {
+                    WpPassOutcome::WaitSwapOut
+                } else {
+                    // Validate the full `[start, end)` registration and VMA span
+                    // once up front; after resuming from a per-page swap-in,
+                    // revalidate only the registration entry and VMA covering
+                    // `cur` so total work stays O(N) instead of O(N^2).
+                    let reg_end = if !full_vma_validated {
+                        if is_range_registered_for_uffd(
+                            &mm,
+                            st,
+                            start,
+                            end,
+                            UFFDIO_REGISTER_MODE_WP,
+                        ) {
+                            Some(end)
+                        } else {
+                            None
+                        }
+                    } else {
+                        mm.uffd_ranges
+                            .as_slice()
+                            .iter()
+                            .filter(|r| {
+                                Arc::ptr_eq(&r.uffd, st)
+                                    && (r.mode & UFFDIO_REGISTER_MODE_WP) != 0
+                                    && r.start <= cur
+                                    && r.end > cur
+                            })
+                            .map(|r| r.end.min(end))
+                            .max()
+                    };
+                    let Some(reg_end) = reg_end else {
+                        break 'pass WpPassOutcome::Err(SyscallError::EINVAL);
+                    };
+                    let mut vma_err: Option<SyscallError> = None;
+                    let mut vma_cur = cur;
+                    let vma_limit = if full_vma_validated {
+                        cur.saturating_add(4096).min(reg_end)
+                    } else {
+                        end
+                    };
+                    while vma_cur < vma_limit {
+                        let Some((&vma_start, &entry)) =
+                            mm.mmap_regions.range(..=vma_cur).next_back()
+                        else {
+                            vma_err = Some(SyscallError::EINVAL);
+                            break;
+                        };
+                        let vma_end = vma_start.saturating_add(entry.len());
+                        if vma_end <= vma_cur {
+                            vma_err = Some(SyscallError::EINVAL);
+                            break;
+                        }
+                        if entry.has_transient() {
+                            vma_err = Some(SyscallError::EAGAIN);
+                            break;
+                        }
+                        if entry.is_shared()
+                            || entry.is_file()
+                            || entry.is_prot_none()
+                            || mm.is_secret_page(vma_cur)
                         {
-                            if enable_wp {
-                                let new_flags = (flags & !PageTableFlags::WRITABLE) | PTE_UFFD_WP;
-                                if new_flags != flags && mgr.update_flags(page, new_flags).is_ok() {
-                                    changed = true;
+                            vma_err = Some(SyscallError::EINVAL);
+                            break;
+                        }
+                        vma_cur = vma_end.min(vma_limit);
+                    }
+                    if let Some(err) = vma_err {
+                        WpPassOutcome::Err(err)
+                    } else {
+                        full_vma_validated = true;
+                        let walk_end = if cur == start && vma_limit == end {
+                            end
+                        } else {
+                            // Bound the walk to the validated VMA and UFFD
+                            // registration span after swap-in resume.
+                            mm.mmap_regions
+                                .range(..=cur)
+                                .next_back()
+                                .map_or(cur, |(&b, &e)| b.saturating_add(e.len()).min(reg_end))
+                        };
+                        let cow_bit = crate::fork::cow_flag();
+                        let cow_ro_bit = crate::fork::cow_readonly_flag();
+                        let mut swap_needed: Option<(usize, u64)> = None;
+                        unsafe {
+                            let _ = with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                                while cur < walk_end {
+                                    let virt = VirtAddr::new(cur as u64);
+                                    let page = Page::<Size4KiB>::containing_address(virt);
+                                    if let Some((_, flags)) = mgr.translate_with_flags(virt) {
+                                        if flags.contains(
+                                            PageTableFlags::PRESENT
+                                                | PageTableFlags::USER_ACCESSIBLE,
+                                        ) {
+                                            if enable_wp {
+                                                let new_flags = (flags & !PageTableFlags::WRITABLE)
+                                                    | PTE_UFFD_WP;
+                                                if new_flags != flags
+                                                    && mgr.update_flags(page, new_flags).is_ok()
+                                                {
+                                                    changed = true;
+                                                }
+                                            } else if flags.contains(PTE_UFFD_WP) {
+                                                let vma_writable = mm
+                                                    .mmap_regions
+                                                    .range(..=cur)
+                                                    .next_back()
+                                                    .is_some_and(|(&b, &e)| {
+                                                        cur < b.saturating_add(e.len())
+                                                            && e.prot_write()
+                                                    });
+                                                let mut new_flags = flags & !PTE_UFFD_WP;
+                                                if vma_writable
+                                                    && !flags.contains(cow_bit)
+                                                    && !flags.contains(cow_ro_bit)
+                                                    && !flags.contains(mm::page_table::PTE_SWAP_WP)
+                                                {
+                                                    new_flags |= PageTableFlags::WRITABLE;
+                                                }
+                                                if mgr.update_flags(page, new_flags).is_ok() {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    } else if enable_wp {
+                                        if let Some(raw) = mgr.read_raw_user_pte(virt) {
+                                            if mm::page_table::is_swap_pte(raw) {
+                                                swap_needed = Some((cur, raw));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    cur += 4096;
                                 }
-                            } else if flags.contains(PTE_UFFD_WP) {
-                                let vma_writable =
-                                    mm.mmap_regions.range(..=cur).next_back().is_some_and(
-                                        |(&b, &e)| {
-                                            cur < b.saturating_add(e.len()) && e.prot_write()
-                                        },
-                                    );
-                                let mut new_flags = flags & !PTE_UFFD_WP;
-                                if vma_writable
-                                    && !flags.contains(cow_bit)
-                                    && !flags.contains(cow_ro_bit)
-                                {
-                                    new_flags |= PageTableFlags::WRITABLE;
-                                }
-                                if mgr.update_flags(page, new_flags).is_ok() {
-                                    changed = true;
-                                }
-                            }
+                                ((), false)
+                            });
+                        }
+                        if let Some((swap_va, raw)) = swap_needed {
+                            WpPassOutcome::NeedsSwapIn(swap_va, raw)
+                        } else if cur < end {
+                            WpPassOutcome::Continue
+                        } else {
+                            WpPassOutcome::Done
                         }
                     }
-                    cur += 4096;
                 }
-                ((), false)
-            });
+            }
+        };
+
+        match pass {
+            WpPassOutcome::Done => break,
+            WpPassOutcome::Continue => {}
+            WpPassOutcome::NeedsSwapIn(swap_va, raw) => {
+                match crate::swap::swap_in_remote_page(&proc_arc, swap_va, raw) {
+                    Ok(_) => {
+                        cur = swap_va;
+                    }
+                    Err(crate::swap::SwapInError::Retry) => {
+                        if let Some(pid) = current_pid() {
+                            if crate::signal::pending_fatal_signal(pid).is_some() {
+                                loop_err = Some(SyscallError::EINTR);
+                                break;
+                            }
+                        }
+                        crate::scheduler_hook::force_reschedule();
+                        cur = swap_va;
+                    }
+                    Err(crate::swap::SwapInError::Fatal) => {
+                        loop_err = Some(SyscallError::ENOMEM);
+                        break;
+                    }
+                }
+            }
+            WpPassOutcome::WaitSwapOut => {
+                if let Some(pid) = current_pid() {
+                    if crate::signal::pending_fatal_signal(pid).is_some() {
+                        loop_err = Some(SyscallError::EINTR);
+                        break;
+                    }
+                }
+                crate::scheduler_hook::force_reschedule();
+            }
+            WpPassOutcome::Err(err) => {
+                loop_err = Some(err);
+                break;
+            }
         }
-        (changed, is_current_as)
-    };
+    }
 
     if changed {
-        if is_current_as {
+        if last_is_current_as {
             mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(start as u64), end - start);
         } else {
             mm::tlb_shootdown::flush_all_address_spaces();
         }
+    }
+    if let Some(err) = loop_err {
+        return Err(err);
     }
 
     if !enable_wp && !dontwake {

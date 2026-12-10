@@ -2818,6 +2818,11 @@ pub struct MmState {
     /// concurrent swap-out callers cannot clear the hardware `DIRTY` bit mid-flight.
     pub swap_out_in_progress: bool,
 
+    /// Active self-exit teardown reservations inhibiting new background swap-out
+    /// on this `MmState` while `clear_child_tid` and `robust_list` pages are
+    /// kept resident across the `Zombie` transition.
+    pub swap_out_inhibit: u32,
+
     /// Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
     /// via `Arc` across `fork()` so RELRO `mprotect` visibility requires zero
@@ -4096,6 +4101,7 @@ impl MmState {
             uffd_ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             mm_exec_gen: 0,
             swap_out_in_progress: false,
+            swap_out_inhibit: 0,
             elf_segments: None,
             elf_demand_segments: None,
             saved_auxv: None,
@@ -14151,6 +14157,55 @@ pub fn address_space_share_count(memory_space: usize) -> usize {
         .count()
 }
 
+/// Find any non-Terminated process that still owns `(memory_space, mm)`.
+///
+/// Used by swap-out rollback when the initially selected thread exited or
+/// detached via `execve` while a `CLONE_VM` sibling or `vfork` parent still
+/// shares the original address space. Call with NO lock held.
+pub(crate) fn find_live_process_by_memory_space_and_mm(
+    memory_space: usize,
+    mm: &Arc<OwnerCpuMutex<MmState>>,
+) -> Option<ProcessArc> {
+    if memory_space == 0 {
+        return None;
+    }
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter().flatten() {
+        let proc = slot.lock();
+        if proc.state != ProcessState::Terminated
+            && proc.memory_space == memory_space
+            && Arc::ptr_eq(&proc.mm, mm)
+        {
+            return Some(Arc::clone(slot));
+        }
+    }
+    None
+}
+
+/// Return `true` if any non-Terminated task sharing `mm` has a registered
+/// `clear_child_tid` pointer overlapping the 4 KiB page `[page_va, page_va + 4096)`.
+/// Call with NO process/mm lock held (acquires `PROCESS_TABLE -> Process`).
+pub(crate) fn mm_has_clear_child_tid_on_page(
+    mm: &Arc<OwnerCpuMutex<MmState>>,
+    page_va: usize,
+) -> bool {
+    let page_end = page_va.saturating_add(4096);
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter().flatten() {
+        let proc = slot.lock();
+        if proc.state != ProcessState::Terminated && Arc::ptr_eq(&proc.mm, mm) {
+            let ctid = proc.clear_child_tid as usize;
+            if ctid != 0 {
+                let ctid_end = ctid.saturating_add(core::mem::size_of::<u32>());
+                if ctid < page_end && ctid_end > page_va {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// leader exec: tasks outside `group` that share `memory_space`, such as
 /// a `CLONE_VM` child that is not a thread. Zombies count, as in
 /// `address_space_share_count`. Call with no lock held.
@@ -22956,6 +23011,69 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
+        // RAII guard holding `mm.swap_out_inhibit` across self-exit teardown so
+        // pre-resolved `clear_child_tid` and `robust_list` pages remain resident
+        // and free of `PTE_SWAP_WP` after we transition to `Zombie` (where
+        // yielding would lose our teardown continuation).
+        struct SwapOutInhibitGuard(Option<Arc<OwnerCpuMutex<MmState>>>);
+        impl Drop for SwapOutInhibitGuard {
+            fn drop(&mut self) {
+                if let Some(mm) = self.0.take() {
+                    let mut guard = mm.lock();
+                    guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+                }
+            }
+        }
+        let mut _swap_out_inhibit_guard = SwapOutInhibitGuard(None);
+        if current_pid() == Some(pid) && crate::swap::has_active_swap() {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            let can_sched = x86_64::instructions::interrupts::are_enabled();
+            #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+            let can_sched = true;
+            if can_sched {
+                let pre_info = {
+                    let proc = process.lock();
+                    if proc.state == ProcessState::Running
+                        && proc.memory_space != 0
+                        && (proc.robust_list_head != 0 || proc.clear_child_tid != 0)
+                    {
+                        let mm_arc = Arc::clone(&proc.mm);
+                        let mut mm_guard = mm_arc.lock();
+                        mm_guard.swap_out_inhibit = mm_guard.swap_out_inhibit.saturating_add(1);
+                        let in_flight = mm_guard.swap_out_in_progress;
+                        drop(mm_guard);
+                        Some((
+                            mm_arc,
+                            in_flight,
+                            proc.clear_child_tid as usize,
+                            proc.robust_list_head as usize,
+                            proc.robust_list_len,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((mm_arc, mut in_flight, ctid_va, robust_head, robust_len)) = pre_info {
+                    _swap_out_inhibit_guard = SwapOutInhibitGuard(Some(Arc::clone(&mm_arc)));
+                    while in_flight {
+                        crate::scheduler_hook::force_reschedule();
+                        in_flight = mm_arc.lock().swap_out_in_progress;
+                    }
+                    if ctid_va != 0 {
+                        let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                            pid,
+                            ctid_va,
+                            core::mem::size_of::<u32>(),
+                            true,
+                        );
+                    }
+                    if robust_head != 0 && robust_len == 24 {
+                        crate::swap::pre_swap_in_robust_list_for_current(pid, robust_head);
+                    }
+                }
+            }
+        }
+
         let children_to_reparent: AdmittedVec<ProcessId>;
         let dropped_ptrace_reports: AdmittedVec<PtraceExitReport>;
         let parent_pid: ProcessId;
@@ -23105,8 +23223,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             robust_owner_tid =
                 crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
             memory_space = proc.memory_space;
-            // 清除 clear_child_tid 避免重复处理
-            proc.clear_child_tid = 0;
+            // Keep `clear_child_tid` visible until after the exit clear+wake below
+            // when `memory_space != 0` so background swap-out never evicts the
+            // registered page mid-teardown; clear immediately if no address space.
+            if memory_space == 0 {
+                proc.clear_child_tid = 0;
+            }
             // Capture credentials from shared structure
             {
                 if let Some(creds) = proc.credentials.try_read() {
@@ -23499,6 +23621,27 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let tid_addr = clear_child_tid as usize;
             let self_exit = current_pid() == Some(pid);
 
+            // If the page holding `clear_child_tid` was swapped out before
+            // registration (or is in a transient `PTE_SWAP_WP` state), bring it
+            // resident from schedulable (`IF=1`) context OUTSIDE
+            // `with_temporary_address_space` before performing the guarded write.
+            // Self-exit already pre-resolved this while `Running` (before
+            // publishing `Zombie`), so only remote teardown needs to swap in here.
+            if !self_exit && crate::swap::has_active_swap() {
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                let can_swap_in = x86_64::instructions::interrupts::are_enabled();
+                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                let can_swap_in = true;
+                if can_swap_in {
+                    let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                        pid,
+                        tid_addr,
+                        core::mem::size_of::<u32>(),
+                        true,
+                    );
+                }
+            }
+
             // 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
             // Self-exiting threads are already executing on their own `memory_space`,
             // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
@@ -23522,6 +23665,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                         })
                     }
                 };
+            process.lock().clear_child_tid = 0;
 
             // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
             // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent

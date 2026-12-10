@@ -17,8 +17,73 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
+
+/// Linux default `vm.swappiness` (0..=200; 0 disables background anon swap-out,
+/// 60 balances file vs anon reclaim, 200 strongly prefers anon swap-out).
+pub const DEFAULT_SWAPPINESS: u32 = 60;
+/// Maximum permitted `vm.swappiness` value (matching Linux >= 5.8).
+pub const MAX_SWAPPINESS: u32 = 200;
+
+static VM_SWAPPINESS: AtomicU32 = AtomicU32::new(DEFAULT_SWAPPINESS);
+
+/// Return the current `vm.swappiness` knob (`0..=200`).
+#[inline]
+pub fn swappiness() -> u32 {
+    VM_SWAPPINESS.load(Ordering::Relaxed)
+}
+
+/// Update `vm.swappiness` (`0..=200`). Returns `Err(())` for values above `200`.
+pub fn set_swappiness(val: u32) -> Result<(), ()> {
+    if val > MAX_SWAPPINESS {
+        return Err(());
+    }
+    VM_SWAPPINESS.store(val, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Split a bounded reclaim scan budget `total_budget` into `(anon_budget, file_budget)`
+/// according to `vm.swappiness`, swap availability, inactive anonymous count, and
+/// total file-cache residency (`active_file + inactive_file`).
+///
+/// Passing `total_file = active_file + inactive_file` ensures active file pages
+/// still receive aging budget even when `inactive_file == 0` and `inactive_anon`
+/// holds unswappable/huge pages. Guarantees `anon_budget + file_budget <= total_budget`.
+pub fn split_reclaim_scan_budget(
+    total_budget: usize,
+    swappiness: u32,
+    has_swap: bool,
+    inactive_anon: usize,
+    total_file: usize,
+) -> (usize, usize) {
+    if total_budget == 0 || !has_swap || swappiness == 0 || inactive_anon == 0 {
+        return (0, total_budget);
+    }
+    let clamped = swappiness.min(MAX_SWAPPINESS) as u64;
+    if total_file == 0 {
+        let anon = total_budget.min(inactive_anon);
+        return (anon, total_budget.saturating_sub(anon));
+    }
+    let raw_anon =
+        ((total_budget as u64).saturating_mul(clamped) / (MAX_SWAPPINESS as u64)) as usize;
+    let anon = raw_anon.clamp(1, total_budget).min(inactive_anon);
+    let file = total_budget.saturating_sub(anon);
+    (anon, file)
+}
+
+/// Outcome of scanning the `InactiveAnon` tail for cold 4 KiB swap-out candidates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InactiveAnonScan {
+    /// Number of cold 4 KiB anonymous physical frame addresses written to `out`.
+    pub candidates: usize,
+    /// Total anonymous inactive nodes examined (including promoted/huge/collected).
+    pub scanned: usize,
+    /// Number of referenced inactive anonymous nodes promoted back to `ActiveAnon`.
+    pub promoted: usize,
+    /// `true` if no further unexamined inactive anonymous nodes remain in this pass.
+    pub exhausted: bool,
+}
 
 /// Zone free-page watermarks (`min < low < high`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -683,6 +748,74 @@ impl LruCore {
         }
         evicted
     }
+
+    /// Scan up to `scan_budget` nodes from `inactive_tail`, collecting up to
+    /// `out.len()` cold 4 KiB anonymous physical frame addresses for `kswapd0`
+    /// swap-out.
+    ///
+    /// Preserves `total_resident_anon` and LRU tracking intact by rotating
+    /// collected (or 2 MiB huge / non-anon) nodes to `inactive_head` instead of
+    /// removing them; actual removal happens atomically via `mm::rmap_remove`
+    /// when swap-out commits. Referenced inactive anon nodes are promoted back
+    /// to `LIST_ACTIVE` head (second-chance clock).
+    fn scan_inactive_anon_candidates(
+        &mut self,
+        nodes: &mut [LruNode],
+        scan_budget: usize,
+        out: &mut [u64],
+    ) -> InactiveAnonScan {
+        if !self.initialized || scan_budget == 0 || out.is_empty() || self.inactive_nodes == 0 {
+            return InactiveAnonScan {
+                candidates: 0,
+                scanned: 0,
+                promoted: 0,
+                exhausted: self.inactive_nodes == 0,
+            };
+        }
+
+        let max_steps = scan_budget.min(self.inactive_nodes);
+        let mut steps = 0usize;
+        let mut anon_scanned = 0usize;
+        let mut promoted = 0usize;
+        let mut collected = 0usize;
+
+        while steps < max_steps && collected < out.len() {
+            let idx = self.inactive_tail;
+            if idx == LRU_NONE {
+                break;
+            }
+            steps += 1;
+            let node = nodes[idx as usize];
+            self.list_unlink(nodes, idx);
+            if node.kind != LruPageKind::Anon {
+                self.list_push_front(nodes, idx, LIST_INACTIVE);
+                continue;
+            }
+            anon_scanned += 1;
+            if node.referenced {
+                nodes[idx as usize].referenced = false;
+                self.list_push_front(nodes, idx, LIST_ACTIVE);
+                promoted += 1;
+            } else if node.is_huge_2m {
+                // Keep 2 MiB huge pages on Inactive head; 4 KiB swap-out only
+                // targets base anonymous frames.
+                self.list_push_front(nodes, idx, LIST_INACTIVE);
+            } else {
+                // Rotate to Inactive head so unswappable/pinned pages never
+                // stall subsequent scans while residency remains accounted.
+                self.list_push_front(nodes, idx, LIST_INACTIVE);
+                out[collected] = node.phys_addr;
+                collected += 1;
+            }
+        }
+
+        InactiveAnonScan {
+            candidates: collected,
+            scanned: anon_scanned,
+            promoted,
+            exhausted: steps >= self.inactive_nodes,
+        }
+    }
 }
 
 /// O(1) Two-list Active/Inactive LRU with second-chance promotion, O(1) page
@@ -926,6 +1059,35 @@ pub fn lru_age_active(nr_to_scan: usize) -> usize {
     lru_age_active_counted(nr_to_scan).1
 }
 
+/// Return current `(active_anon, inactive_anon)` base-page counts from `GLOBAL_LRU`.
+pub fn active_inactive_anon_counts() -> (usize, usize) {
+    let (aa, ia, _, _) = with_global_lru(|g| g.core.counts_by_kind());
+    (aa, ia)
+}
+
+/// Return current `(active_nodes, inactive_nodes)` tracked in `GLOBAL_LRU`
+/// (1 node per tracked 4 KiB or 2 MiB entry, excluding untracked overflow).
+/// Used by `kswapd` to size bounded no-progress sweeps in scannable node units.
+pub fn active_inactive_tracked_node_counts() -> (usize, usize) {
+    with_global_lru(|g| (g.core.active_nodes, g.core.inactive_nodes))
+}
+
+/// Scan up to `scan_budget` nodes from the global `InactiveAnon` tail for cold
+/// 4 KiB swap-out candidates (nonblocking leaf lock; skips cleanly on transient
+/// contention).
+pub fn lru_scan_inactive_anon_candidates(scan_budget: usize, out: &mut [u64]) -> InactiveAnonScan {
+    try_with_global_lru(|g| {
+        g.core
+            .scan_inactive_anon_candidates(&mut g.nodes, scan_budget, out)
+    })
+    .unwrap_or(InactiveAnonScan {
+        candidates: 0,
+        scanned: 0,
+        promoted: 0,
+        exhausted: false,
+    })
+}
+
 /// Page compaction state for a single frame in a contiguous zone bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionFrameState {
@@ -1039,6 +1201,8 @@ static PGSCAN_KSWAPD: AtomicU64 = AtomicU64::new(0);
 static PGSTEAL_KSWAPD: AtomicU64 = AtomicU64::new(0);
 static PGSCAN_DIRECT: AtomicU64 = AtomicU64::new(0);
 static PGSTEAL_DIRECT: AtomicU64 = AtomicU64::new(0);
+static PSWPIN: AtomicU64 = AtomicU64::new(0);
+static PSWPOUT: AtomicU64 = AtomicU64::new(0);
 static COMPACT_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_FAIL: AtomicU64 = AtomicU64::new(0);
 static COMPACT_MIGRATE_SCANNED: AtomicU64 = AtomicU64::new(0);
@@ -1091,6 +1255,22 @@ pub fn record_kswapd_scan(scanned: u64, stolen: u64) {
     }
 }
 
+/// Record pages swapped in from swap storage (`/proc/vmstat` `pswpin`).
+#[inline]
+pub fn record_swap_in(pages: u64) {
+    if pages > 0 {
+        PSWPIN.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// Record pages swapped out to swap storage (`/proc/vmstat` `pswpout`).
+#[inline]
+pub fn record_swap_out(pages: u64) {
+    if pages > 0 {
+        PSWPOUT.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
 /// Snapshot of `/proc/vmstat` reclaim & compaction counters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VmStatSnapshot {
@@ -1102,6 +1282,8 @@ pub struct VmStatSnapshot {
     pub pgsteal_kswapd: u64,
     pub pgscan_direct: u64,
     pub pgsteal_direct: u64,
+    pub pswpin: u64,
+    pub pswpout: u64,
     pub compact_success: u64,
     pub compact_fail: u64,
     pub compact_migrate_scanned: u64,
@@ -1125,6 +1307,8 @@ pub fn vmstat_snapshot() -> VmStatSnapshot {
         pgsteal_kswapd: PGSTEAL_KSWAPD.load(Ordering::Relaxed),
         pgscan_direct: PGSCAN_DIRECT.load(Ordering::Relaxed),
         pgsteal_direct: PGSTEAL_DIRECT.load(Ordering::Relaxed),
+        pswpin: PSWPIN.load(Ordering::Relaxed),
+        pswpout: PSWPOUT.load(Ordering::Relaxed),
         compact_success: COMPACT_SUCCESS.load(Ordering::Relaxed),
         compact_fail: COMPACT_FAIL.load(Ordering::Relaxed),
         compact_migrate_scanned: COMPACT_MIGRATE_SCANNED.load(Ordering::Relaxed),
@@ -1327,5 +1511,74 @@ mod tests {
         assert!(res.coalesced_target_order);
         assert_eq!(res.pages_migrated, 2);
         assert!(zone[4..8].iter().all(|&s| s == Free));
+    }
+
+    #[test]
+    fn swappiness_knob_and_reclaim_budget_split() {
+        let orig = swappiness();
+        assert!(set_swappiness(0).is_ok());
+        assert_eq!(swappiness(), 0);
+        assert!(set_swappiness(200).is_ok());
+        assert_eq!(swappiness(), 200);
+        assert!(set_swappiness(201).is_err());
+        assert_eq!(swappiness(), 200);
+        assert!(set_swappiness(orig).is_ok());
+
+        // Disabled swap or swappiness == 0 gives entire budget to file reclaim.
+        assert_eq!(split_reclaim_scan_budget(100, 60, false, 50, 50), (0, 100));
+        assert_eq!(split_reclaim_scan_budget(100, 0, true, 50, 50), (0, 100));
+        assert_eq!(split_reclaim_scan_budget(100, 60, true, 0, 50), (0, 100));
+        // Balanced split at default swappiness=60 -> 30% anon, 70% file.
+        assert_eq!(split_reclaim_scan_budget(100, 60, true, 50, 50), (30, 70));
+        // Equal split at swappiness=100 -> 50% anon, 50% file.
+        assert_eq!(split_reclaim_scan_budget(100, 100, true, 80, 80), (50, 50));
+        // Excess anon budget overflows cleanly to file when inactive_anon is small.
+        assert_eq!(split_reclaim_scan_budget(100, 200, true, 10, 80), (10, 90));
+        // Active-only file cache (total_file > 0) with 512 inactive anon base pages
+        // (e.g. one 2 MiB huge page) STILL preserves 70% file aging budget at swappiness=60!
+        assert_eq!(split_reclaim_scan_budget(100, 60, true, 512, 16), (30, 70));
+        // No file pages at all -> anon uses up to inactive_anon.
+        assert_eq!(split_reclaim_scan_budget(64, 60, true, 20, 0), (20, 44));
+    }
+
+    #[test]
+    fn inactive_anon_candidate_scan_promotes_skips_huge_and_preserves_residency() {
+        let mut lru = ActiveInactiveLru::new(16);
+        // Track 4 pages: p1 (cold 4K), p2 (referenced 4K), p3 (cold 2M huge), p4 (cold 4K).
+        lru.add_new_page(0x10_0000, LruPageKind::Anon);
+        lru.add_new_page(0x10_1000, LruPageKind::Anon);
+        lru.core.upsert_page(
+            &mut lru.nodes,
+            &mut lru.buckets,
+            0x20_0000,
+            LruPageKind::Anon,
+            true,
+            false,
+        );
+        lru.add_new_page(0x10_2000, LruPageKind::Anon);
+        // Mark p2 referenced (single access sets referenced=true while keeping it on Inactive).
+        assert!(lru.mark_accessed(0x10_1000));
+        // Keep p2 near tail by adding one more cold page at head.
+        lru.add_new_page(0x10_3000, LruPageKind::Anon);
+
+        let before = lru.counts_by_kind();
+        let mut cands = [0u64; 8];
+        let scan = lru
+            .core
+            .scan_inactive_anon_candidates(&mut lru.nodes, 16, &mut cands);
+        // p1, p4, p5 collected (3 cold 4K anon); p2 promoted to Active; p3 (2M huge) skipped.
+        assert_eq!(scan.candidates, 3);
+        assert_eq!(scan.promoted, 1);
+        assert!(scan.exhausted);
+        assert!(cands[..scan.candidates].contains(&0x10_0000));
+        assert!(cands[..scan.candidates].contains(&0x10_2000));
+        assert!(cands[..scan.candidates].contains(&0x10_3000));
+        assert!(!cands[..scan.candidates].contains(&0x10_1000));
+        assert!(!cands[..scan.candidates].contains(&0x20_0000));
+
+        // Total anonymous residency (active + inactive) must remain unchanged!
+        let after = lru.counts_by_kind();
+        assert_eq!(after.0 + after.1, before.0 + before.1);
+        assert_eq!(after.0, before.0 + 1);
     }
 }

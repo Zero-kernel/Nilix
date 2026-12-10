@@ -1547,7 +1547,7 @@ impl RobustReleases {
     /// Record `uaddr` unless it is a PI futex. The walk visits at most
     /// `MAX_ROBUST_LIST_ENTRIES` nodes in all, so a slot is always free.
     fn push(&mut self, uaddr: usize, pi: bool) {
-        if pi {
+        if pi || self.addrs[..self.len].contains(&uaddr) {
             return;
         }
         if let Some(slot) = self.addrs.get_mut(self.len) {
@@ -1575,35 +1575,63 @@ fn robust_entry(raw: usize) -> (usize, bool) {
 /// malformed pointer, usercopy fault, or arithmetic overflow aborts the walk;
 /// entries already transitioned remain safely marked OWNER_DIED, matching
 /// Linux's fail-closed stop-on-fault behavior.
+#[cfg(test)]
 fn walk_robust_list(
     head_addr: usize,
     owner_tids: [u32; 2],
     releases: &mut RobustReleases,
 ) -> (RobustWalkOutcome, usize) {
+    let (outcome, processed, _) = walk_robust_list_with_fault(head_addr, owner_tids, releases);
+    (outcome, processed)
+}
+
+fn walk_robust_list_with_fault(
+    head_addr: usize,
+    owner_tids: [u32; 2],
+    releases: &mut RobustReleases,
+) -> (RobustWalkOutcome, usize, Option<(usize, usize, bool)>) {
     use kernel_core::usercopy::{read_user_u64_atomic, UserAddr};
 
     if !robust_user_range(head_addr, ROBUST_LIST_HEAD_SIZE, align_of::<usize>()) {
-        return (RobustWalkOutcome::Fault, 0);
+        return (RobustWalkOutcome::Fault, 0, None);
     }
 
     let Some(offset_addr) = head_addr.checked_add(size_of::<usize>()) else {
-        return (RobustWalkOutcome::Fault, 0);
+        return (RobustWalkOutcome::Fault, 0, None);
     };
     let Some(pending_addr) = offset_addr.checked_add(size_of::<usize>()) else {
-        return (RobustWalkOutcome::Fault, 0);
+        return (RobustWalkOutcome::Fault, 0, None);
     };
 
     let (list, list_pi) = match read_user_u64_atomic(UserAddr::new(head_addr)) {
         Ok(value) => robust_entry(value as usize),
-        Err(_) => return (RobustWalkOutcome::Fault, 0),
+        Err(_) => {
+            return (
+                RobustWalkOutcome::Fault,
+                0,
+                Some((head_addr, size_of::<u64>(), false)),
+            )
+        }
     };
     let futex_offset = match read_user_u64_atomic(UserAddr::new(offset_addr)) {
         Ok(value) => value as i64,
-        Err(_) => return (RobustWalkOutcome::Fault, 0),
+        Err(_) => {
+            return (
+                RobustWalkOutcome::Fault,
+                0,
+                Some((offset_addr, size_of::<u64>(), false)),
+            )
+        }
     };
     let (list_op_pending, pending_pi) = match read_user_u64_atomic(UserAddr::new(pending_addr)) {
         Ok(value) => robust_entry(value as usize),
-        Err(_) => return (RobustWalkOutcome::Fault, 0),
+        Err(_) => {
+            return (
+                RobustWalkOutcome::Fault,
+                0,
+                Some((pending_addr, size_of::<u64>(), false)),
+            )
+        }
     };
 
     // The per-space metadata budget is a hard upper bound even if the global
@@ -1633,7 +1661,7 @@ fn walk_robust_list(
             break;
         }
         if !robust_user_range(entry, size_of::<usize>(), align_of::<usize>()) {
-            return (RobustWalkOutcome::Fault, processed);
+            return (RobustWalkOutcome::Fault, processed, None);
         }
         if visited[..visited_len].contains(&entry) {
             // A cyclic list is bounded and already fully visited up to the
@@ -1644,10 +1672,10 @@ fn walk_robust_list(
         visited_len += 1;
 
         let Some(futex_addr) = robust_futex_address(entry, futex_offset) else {
-            return (RobustWalkOutcome::Fault, processed);
+            return (RobustWalkOutcome::Fault, processed, None);
         };
         if !robust_user_range(futex_addr, size_of::<u32>(), align_of::<u32>()) {
-            return (RobustWalkOutcome::Fault, processed);
+            return (RobustWalkOutcome::Fault, processed, None);
         }
         match mark_robust_futex(futex_addr, owner_tids) {
             Ok(true) => {
@@ -1655,14 +1683,26 @@ fn walk_robust_list(
                 processed += 1;
             }
             Ok(false) => {}
-            Err(_) => return (RobustWalkOutcome::Fault, processed),
+            Err(_) => {
+                return (
+                    RobustWalkOutcome::Fault,
+                    processed,
+                    Some((futex_addr, size_of::<u32>(), true)),
+                )
+            }
         }
 
         // Read the link only after processing this node.  A fault here stops
         // the entire walk, but does not undo already-published OWNER_DIED bits.
         (entry, entry_pi) = match read_user_u64_atomic(UserAddr::new(entry)) {
             Ok(next) => robust_entry(next as usize),
-            Err(_) => return (RobustWalkOutcome::Fault, processed),
+            Err(_) => {
+                return (
+                    RobustWalkOutcome::Fault,
+                    processed,
+                    Some((entry, size_of::<u64>(), false)),
+                )
+            }
         };
     }
 
@@ -1676,13 +1716,13 @@ fn walk_robust_list(
         hit_limit = true;
     } else if pending_needs_visit {
         if !robust_user_range(list_op_pending, size_of::<usize>(), align_of::<usize>()) {
-            return (RobustWalkOutcome::Fault, processed);
+            return (RobustWalkOutcome::Fault, processed, None);
         }
         let Some(futex_addr) = robust_futex_address(list_op_pending, futex_offset) else {
-            return (RobustWalkOutcome::Fault, processed);
+            return (RobustWalkOutcome::Fault, processed, None);
         };
         if !robust_user_range(futex_addr, size_of::<u32>(), align_of::<u32>()) {
-            return (RobustWalkOutcome::Fault, processed);
+            return (RobustWalkOutcome::Fault, processed, None);
         }
         match mark_robust_futex(futex_addr, owner_tids) {
             Ok(true) => {
@@ -1690,7 +1730,13 @@ fn walk_robust_list(
                 processed += 1;
             }
             Ok(false) => {}
-            Err(_) => return (RobustWalkOutcome::Fault, processed),
+            Err(_) => {
+                return (
+                    RobustWalkOutcome::Fault,
+                    processed,
+                    Some((futex_addr, size_of::<u32>(), true)),
+                )
+            }
         }
     }
 
@@ -1699,7 +1745,7 @@ fn walk_robust_list(
     } else {
         RobustWalkOutcome::Complete
     };
-    (outcome, processed)
+    (outcome, processed, None)
 }
 
 /// Exit-time robust-futex cleanup entry point with an explicit owner TID.  The
@@ -1778,18 +1824,49 @@ fn walk_dying_robust_list(
     // thread's namespace-local TID and spuriously mark that mutex dead.
     let owner_tids = [(owner_tid as u64 & FUTEX_TID_MASK as u64) as u32, 0];
     let mut releases = RobustReleases::new();
-    let (outcome, processed) = unsafe {
-        use x86_64::structures::paging::PhysFrame;
-        use x86_64::PhysAddr;
-
-        let Some(target_phys) = PhysAddr::try_new(memory_space as u64).ok() else {
-            return;
-        };
-        let target_frame = PhysFrame::containing_address(target_phys);
-        mm::tlb_shootdown::with_temporary_address_space(target_frame, || {
-            walk_robust_list(head_addr, owner_tids, &mut releases)
-        })
+    let Some(target_phys) = x86_64::PhysAddr::try_new(memory_space as u64).ok() else {
+        return;
     };
+    let target_frame = x86_64::structures::paging::PhysFrame::containing_address(target_phys);
+    // Bounded retry loop: `with_temporary_address_space` runs with IF=0, so any
+    // swapped-out (or transiently `PTE_SWAP_WP`) robust-list node or futex word
+    // unwinds with `Fault` + its faulting VA. Drop out of the IF=0 CR3 scope,
+    // swap the page in from schedulable context (`IF=1`), and re-run the walk
+    // (`mark_robust_futex` is idempotent on already-marked `OWNER_DIED` words).
+    const MAX_SWAP_IN_RETRIES: usize = MAX_ROBUST_LIST_ENTRIES * 2 + 4;
+    let mut outcome = RobustWalkOutcome::Complete;
+    let mut processed = 0usize;
+    for _ in 0..MAX_SWAP_IN_RETRIES {
+        let (step_outcome, step_processed, fault_hint) = unsafe {
+            mm::tlb_shootdown::with_temporary_address_space(target_frame, || {
+                walk_robust_list_with_fault(head_addr, owner_tids, &mut releases)
+            })
+        };
+        outcome = step_outcome;
+        processed = processed.saturating_add(step_processed);
+        if outcome == RobustWalkOutcome::Fault {
+            if let Some((fault_va, fault_len, is_write)) = fault_hint {
+                // Only perform blocking swap-in retry when the executing task
+                // is NOT the dying Zombie itself (self-exit already pre-resolved
+                // its robust-list pages while `Running` under `swap_out_inhibit`).
+                let caller_is_schedulable = process::current_pid() != Some(pid);
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                let can_swap_in =
+                    caller_is_schedulable && x86_64::instructions::interrupts::are_enabled();
+                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                let can_swap_in = caller_is_schedulable;
+                if can_swap_in
+                    && kernel_core::swap::has_active_swap()
+                    && kernel_core::swap::try_swap_in_user_range_for_pid_access(
+                        pid, fault_va, fault_len, is_write,
+                    ) > 0
+                {
+                    continue;
+                }
+            }
+        }
+        break;
+    }
 
     // Wake the marked non-PI futexes' waiters now that interrupts are on and
     // the caller's address space is back (no futex lock was taken inside).
