@@ -1045,6 +1045,14 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 is_tickless: arch::apic::is_cpu_in_tickless_idle,
             },
         );
+        fn hrtimer_kick_remote_cpu(target_cpu: usize) {
+            arch::ipi::send_ipi(target_cpu, arch::ipi::IpiType::Reschedule);
+        }
+        kernel_core::hrtimer::register_arch_hooks(kernel_core::hrtimer::HrTimerArchHooks {
+            program_oneshot_ns: arch::apic::program_tsc_deadline_oneshot_ns,
+            kick_remote_cpu: hrtimer_kick_remote_cpu,
+            is_highres_cpu: arch::apic::cpu_uses_tsc_deadline,
+        });
 
         // Initialize BSP's per-CPU data
         // Get kernel stack top from GDT (set during arch::interrupts::init)

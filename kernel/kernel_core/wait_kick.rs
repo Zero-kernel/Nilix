@@ -919,6 +919,7 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
                         if catchup_ms > 0 {
                             crate::time::on_timer_tick_delta(catchup_ms);
                         }
+                        let _ = crate::hrtimer::reprogram_local_cpu(0, crate::time::monotonic_ns());
                     } else {
                         entered_tickless = true;
                     }
@@ -943,6 +944,7 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
                         crate::time::on_timer_tick_delta(catchup_ms);
                     }
                 }
+                let _ = crate::hrtimer::reprogram_local_cpu(self.cpu, crate::time::monotonic_ns());
             }
             if entered_eqs {
                 crate::rcu::exit_idle_eqs(self.cpu);

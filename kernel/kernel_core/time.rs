@@ -751,6 +751,14 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
             }
             max_delta_ns = max_delta_ns.min(dl_replenish_ns.saturating_sub(tick_ns));
         }
+
+        let hr_expiry_ns = crate::hrtimer::next_expiry_ns(c);
+        if hr_expiry_ns != u64::MAX {
+            if hr_expiry_ns <= now_ns {
+                return MIN_IDLE_NS;
+            }
+            max_delta_ns = max_delta_ns.min(hr_expiry_ns.saturating_sub(now_ns));
+        }
     }
 
     // Check global POSIX / `ITIMER_REAL`, `timerfd`, and `sch_fq` paced TX deadlines (serviced on BSP).

@@ -47,6 +47,84 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             .max(1)
     };
 
+    // High-resolution sub-millisecond fast path when LAPIC TSC-deadline hrtimer
+    // mode is active: avoids rounding sub-ms sleeps up to a full 1 ms tick.
+    if total_ns < NS_PER_MS && crate::hrtimer::is_highres_active() {
+        let deadline_mono = crate::time::monotonic_ns().saturating_add(total_ns);
+        let slack_ns = (total_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
+        let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new();
+        let mut interrupted = false;
+        while crate::time::monotonic_ns() < deadline_mono {
+            hr_guard.disarm();
+            crate::scheduler_hook::reschedule_if_needed();
+            if let Some(pid) = current_pid() {
+                if wait_should_abort(pid) {
+                    interrupted = true;
+                    break;
+                }
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        interrupted = true;
+                        break;
+                    }
+                }
+                if crate::signal::has_deliverable_signal(pid) {
+                    interrupted = true;
+                    break;
+                }
+            }
+            if crate::time::monotonic_ns() >= deadline_mono {
+                break;
+            }
+            crate::scheduler_hook::force_reschedule();
+            if crate::time::monotonic_ns() >= deadline_mono {
+                break;
+            }
+            if let Some(pid) = current_pid() {
+                if wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid) {
+                    interrupted = true;
+                    break;
+                }
+            }
+            // Atomic `cli; check; arm_at; sti; hlt`: prevents task migration or
+            // an early hrtimer IRQ landing between arming and `hlt`.
+            x86_64::instructions::interrupts::disable();
+            if crate::time::monotonic_ns() < deadline_mono {
+                hr_guard.arm_at(deadline_mono, slack_ns);
+                unsafe {
+                    core::arch::asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
+                }
+            } else {
+                x86_64::instructions::interrupts::enable();
+            }
+        }
+        drop(hr_guard);
+        if !rem.is_null() {
+            let remaining_ns = if interrupted {
+                deadline_mono.saturating_sub(crate::time::monotonic_ns())
+            } else {
+                0
+            };
+            let rem_ts = timespec_from_ns(remaining_ns);
+            // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes; kernel→user)
+            let rem_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &rem_ts as *const TimeSpec as *const u8,
+                    core::mem::size_of::<TimeSpec>(),
+                )
+            };
+            crate::usercopy::copy_to_user_safe(rem as *mut u8, rem_bytes)
+                .map_err(|_| SyscallError::EFAULT)?;
+        }
+        return if interrupted {
+            Err(SyscallError::EINTR)
+        } else {
+            Ok(0)
+        };
+    }
+
     // Yield CPU during sleep to prevent busy-wait DoS (HLT to next timer tick).
     let start = crate::time::get_ticks();
     let fresh_deadline = start.saturating_add(total_ms);
@@ -634,9 +712,11 @@ pub(super) fn sys_clock_nanosleep(
         }
     }
     let sleep_guard = ClockSleepGuard { pid: current_pid() };
+    let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new();
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
         sleep_guard.disarm();
+        hr_guard.disarm();
         crate::scheduler_hook::reschedule_if_needed();
         if let Some(pid) = current_pid() {
             if wait_should_abort(pid) {
@@ -664,11 +744,22 @@ pub(super) fn sys_clock_nanosleep(
             break;
         }
         let rem_ns = deadline_mono.saturating_sub(now_mono);
-        let rem_ticks = (rem_ns / 1_000_000)
-            .saturating_add(u64::from(rem_ns % 1_000_000 != 0))
-            .max(1);
-        let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
-        sleep_guard.arm(wake_tick);
+        let highres = crate::hrtimer::is_highres_active();
+        let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
+        if highres {
+            if rem_ns >= 1_000_000 {
+                // Park on the scheduler sleep tracker only for whole milliseconds
+                // so the final sub-millisecond remainder wakes on the exact hrtimer.
+                let wake_tick = crate::time::get_ticks().saturating_add(rem_ns / 1_000_000);
+                sleep_guard.arm(wake_tick);
+            }
+        } else {
+            let rem_ticks = (rem_ns / 1_000_000)
+                .saturating_add(u64::from(rem_ns % 1_000_000 != 0))
+                .max(1);
+            let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
+            sleep_guard.arm(wake_tick);
+        }
         crate::scheduler_hook::force_reschedule();
         if crate::time::monotonic_ns() >= deadline_mono {
             break;
@@ -683,10 +774,23 @@ pub(super) fn sys_clock_nanosleep(
             x86_64::instructions::interrupts::are_enabled(),
             "clock_nanosleep loop must hlt with IRQs enabled"
         );
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        if highres {
+            x86_64::instructions::interrupts::disable();
+            if crate::time::monotonic_ns() < deadline_mono {
+                hr_guard.arm_at(deadline_mono, slack_ns);
+                unsafe {
+                    core::arch::asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
+                }
+            } else {
+                x86_64::instructions::interrupts::enable();
+            }
+        } else {
+            unsafe {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
         }
     }
+    drop(hr_guard);
     drop(sleep_guard);
 
     // POSIX: `rem` is written ONLY on relative-sleep EINTR (never for TIMER_ABSTIME).

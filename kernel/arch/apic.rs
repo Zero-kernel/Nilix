@@ -310,6 +310,27 @@ static PER_CPU_IN_TICKLESS: [AtomicBool; cpu_local::MAX_CPUS] =
 /// LAPIC TSC-deadline mode on that CPU (checked locally via CPUID on each AP).
 static PER_CPU_TSC_DEADLINE_ENABLED: [AtomicBool; cpu_local::MAX_CPUS] =
     [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+/// Per-CPU armed `IA32_TSC_DEADLINE_MSR` target (`0` when disarmed), used so
+/// nanosecond one-shot hrtimer reprogramming only shortens the hardware deadline
+/// and never delays an earlier pending 1 ms tick or earlier hrtimer.
+static PER_CPU_NEXT_DEADLINE_TSC: [AtomicU64; cpu_local::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
+
+/// Wrap-safe signed comparison returning `true` iff TSC deadline `a` is strictly
+/// earlier than `b`.
+#[inline]
+const fn tsc_target_earlier(a: u64, b: u64) -> bool {
+    (a.wrapping_sub(b) as i64) < 0
+}
+
+#[inline]
+unsafe fn write_tsc_deadline_msr(cpu: usize, target: u64) {
+    let armed = if target == 0 { 1 } else { target };
+    if cpu < cpu_local::MAX_CPUS {
+        PER_CPU_NEXT_DEADLINE_TSC[cpu].store(armed, Ordering::Release);
+    }
+    wrmsr(IA32_TSC_DEADLINE_MSR, armed);
+}
 
 /// Snapshot of LAPIC TSC-deadline and `NO_HZ_IDLE` runtime telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,10 +465,7 @@ pub fn enter_tickless_idle(cpu: usize, delta_ns: u64) -> bool {
         // fire an immediate timer interrupt so `TICK_COUNT` and RCU never stall.
         let immediate = now_tsc.wrapping_add(1);
         unsafe {
-            wrmsr(
-                IA32_TSC_DEADLINE_MSR,
-                if immediate == 0 { 1 } else { immediate },
-            );
+            write_tsc_deadline_msr(cpu, immediate);
         }
         return false;
     }
@@ -455,7 +473,7 @@ pub fn enter_tickless_idle(cpu: usize, delta_ns: u64) -> bool {
     let target = last_tick.wrapping_add(delta_cycles);
     PER_CPU_IN_TICKLESS[cpu].store(true, Ordering::SeqCst);
     unsafe {
-        wrmsr(IA32_TSC_DEADLINE_MSR, if target == 0 { 1 } else { target });
+        write_tsc_deadline_msr(cpu, target);
     }
     // lint-fetch-add: allow (monotonic telemetry counter)
     NOHZ_IDLE_ENTRIES.fetch_add(1, Ordering::Relaxed);
@@ -503,18 +521,54 @@ pub fn exit_tickless_idle(cpu: usize) -> u64 {
             // wakeups never discard fractional elapsed time.
             let target = last_tick.wrapping_add(tsc_per_ms);
             unsafe {
-                wrmsr(IA32_TSC_DEADLINE_MSR, if target == 0 { 1 } else { target });
+                write_tsc_deadline_msr(cpu, target);
             }
         }
     }
     elapsed_ms
 }
 
+/// Program the local CPU's LAPIC TSC-deadline one-shot timer to fire no later
+/// than `delta_ns` nanoseconds from now.
+///
+/// Must be called on `cpu` with local IRQs disabled. Only shortens an already
+/// armed deadline (never pushes back an earlier pending 1 ms tick or earlier
+/// hrtimer). Returns `true` if `IA32_TSC_DEADLINE_MSR` was reprogrammed.
+pub fn program_tsc_deadline_oneshot_ns(cpu: usize, delta_ns: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS || !cpu_uses_tsc_deadline(cpu) {
+        return false;
+    }
+    let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
+    if tsc_per_ms == 0 {
+        return false;
+    }
+    let now_tsc = read_tsc_serialized().max(1);
+    let delta_cycles = if delta_ns == 0 {
+        1
+    } else {
+        ns_to_tsc_cycles(delta_ns, tsc_per_ms).max(1)
+    };
+    let want_tsc = now_tsc.wrapping_add(delta_cycles);
+    let cur_armed = PER_CPU_NEXT_DEADLINE_TSC[cpu].load(Ordering::Acquire);
+    if cur_armed == 0 || tsc_target_earlier(want_tsc, cur_armed) {
+        unsafe {
+            write_tsc_deadline_msr(cpu, want_tsc);
+        }
+        return true;
+    }
+    false
+}
+
 /// Handle a LAPIC TSC-deadline timer interrupt on `cpu`: exits tickless idle if
-/// active, computes exact elapsed ticks (>= 1) from `PER_CPU_LAST_TICK_TSC[cpu]`,
-/// preserves fractional remainder, and re-arms the next 1 ms deadline.
+/// active, computes exact elapsed millisecond ticks from `PER_CPU_LAST_TICK_TSC[cpu]`
+/// (returning `0` when a sub-millisecond hrtimer fired before the next 1 ms boundary),
+/// preserves fractional remainder, and re-arms `IA32_TSC_DEADLINE_MSR` to the
+/// earlier of the next 1 ms tick and `next_hrtimer_delta_ns`.
 #[inline]
-pub fn on_tsc_deadline_timer_irq(cpu: usize) -> u64 {
+pub fn on_tsc_deadline_timer_irq_with_hrtimer(
+    cpu: usize,
+    next_hrtimer_delta_ns: Option<u64>,
+) -> u64 {
     let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
     let now_tsc = read_tsc_serialized().max(1);
     let mut delta_ticks = 1u64;
@@ -536,8 +590,11 @@ pub fn on_tsc_deadline_timer_irq(cpu: usize) -> u64 {
                     }
                     next_target = new_last.wrapping_add(tsc_per_ms);
                 } else {
-                    PER_CPU_LAST_TICK_TSC[cpu].store(now_tsc, Ordering::Release);
-                    next_target = now_tsc.wrapping_add(tsc_per_ms);
+                    // Sub-millisecond hrtimer IRQ fired before the next 1 ms tick boundary:
+                    // preserve `PER_CPU_LAST_TICK_TSC[cpu]` intact so 1000 Hz `TICK_COUNT`
+                    // stays phase-locked and do not advance jiffies prematurely.
+                    delta_ticks = 0;
+                    next_target = last_tick.wrapping_add(tsc_per_ms);
                 }
             } else {
                 PER_CPU_LAST_TICK_TSC[cpu].store(now_tsc, Ordering::Release);
@@ -546,14 +603,28 @@ pub fn on_tsc_deadline_timer_irq(cpu: usize) -> u64 {
         }
     }
     if tsc_per_ms > 0 {
+        if let Some(hr_delta_ns) = next_hrtimer_delta_ns {
+            let hr_cycles = if hr_delta_ns == 0 {
+                1
+            } else {
+                ns_to_tsc_cycles(hr_delta_ns, tsc_per_ms).max(1)
+            };
+            let hr_target = now_tsc.wrapping_add(hr_cycles);
+            if tsc_target_earlier(hr_target, next_target) {
+                next_target = hr_target;
+            }
+        }
         unsafe {
-            wrmsr(
-                IA32_TSC_DEADLINE_MSR,
-                if next_target == 0 { 1 } else { next_target },
-            );
+            write_tsc_deadline_msr(cpu, next_target);
         }
     }
     delta_ticks
+}
+
+/// Handle a LAPIC TSC-deadline timer interrupt on `cpu` without hrtimer narrowing.
+#[inline]
+pub fn on_tsc_deadline_timer_irq(cpu: usize) -> u64 {
+    on_tsc_deadline_timer_irq_with_hrtimer(cpu, None)
 }
 
 /// Establish the BSP's nominal millisecond tick independently of firmware.
@@ -1152,7 +1223,7 @@ pub unsafe fn start_lapic_timer() {
                 PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(true, Ordering::Release);
             }
             let target = now_tsc.wrapping_add(tsc_per_ms);
-            wrmsr(IA32_TSC_DEADLINE_MSR, if target == 0 { 1 } else { target });
+            write_tsc_deadline_msr(cpu, target);
             return;
         }
     }
@@ -1160,6 +1231,7 @@ pub unsafe fn start_lapic_timer() {
     if cpu < cpu_local::MAX_CPUS {
         PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
         PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
+        PER_CPU_NEXT_DEADLINE_TSC[cpu].store(0, Ordering::Release);
     }
 
     let initial_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Relaxed).max(1); // Ensure non-zero to actually start the timer
@@ -1191,6 +1263,7 @@ pub unsafe fn stop_lapic_timer() {
         if cpu < cpu_local::MAX_CPUS {
             PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
             PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
+            PER_CPU_NEXT_DEADLINE_TSC[cpu].store(0, Ordering::Release);
         }
     }
     // Mask the timer
@@ -1922,5 +1995,17 @@ mod tests {
         assert_eq!(hpet_elapsed_ticks(10, u64::MAX - 9, true), 20);
         assert_eq!(median3(300, 100, 200), 200);
         assert_eq!(median3(50, 900, 55), 55);
+    }
+
+    #[test]
+    fn tsc_deadline_target_comparison_handles_wrap_and_sub_ms() {
+        assert!(tsc_target_earlier(100, 200));
+        assert!(!tsc_target_earlier(200, 100));
+        assert!(!tsc_target_earlier(100, 100));
+        // Wrap-around across u64::MAX boundary.
+        assert!(tsc_target_earlier(u64::MAX - 10, 20));
+        assert!(!tsc_target_earlier(20, u64::MAX - 10));
+        // Sub-millisecond 50 us at 2.5 GHz = 125_000 cycles.
+        assert_eq!(ns_to_tsc_cycles(50_000, 2_500_000), 125_000);
     }
 }
