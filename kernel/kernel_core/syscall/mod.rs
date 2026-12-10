@@ -237,7 +237,9 @@ pub use memory::{
     try_demand_grow_user_stack, try_grow_user_stack, MmapEntry, MMAP_REGION_FLAG_PROT_EXEC,
     MMAP_REGION_FLAG_PROT_READ, MMAP_REGION_FLAG_PROT_WRITE,
 };
-pub(crate) use memory::{release_contiguous_2m_huge_span, split_huge_pages_in_range};
+pub(crate) use memory::{
+    release_contiguous_2m_huge_span, split_huge_pages_in_range, split_huge_pages_in_range_gen,
+};
 pub use modern::try_rseq_on_irq_return;
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;

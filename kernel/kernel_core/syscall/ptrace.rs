@@ -5727,8 +5727,13 @@ fn write_remote_vm_chunk(
                 }
             }
             StepRes::NeedsHugeSplit(page_base, mm_arc) => {
-                match super::memory::split_huge_pages_in_range(target_arc, &mm_arc, page_base, 4096)
-                {
+                match super::memory::split_huge_pages_in_range_gen(
+                    target_arc,
+                    &mm_arc,
+                    page_base,
+                    4096,
+                    expected_mm_exec_gen,
+                ) {
                     Ok(()) => {}
                     Err(SyscallError::EAGAIN) => {
                         if wait_should_abort(caller_pid) {

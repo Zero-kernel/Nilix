@@ -1144,11 +1144,12 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                     if mm_arc.lock().mm_exec_gen != st.owner_mm_gen {
                         return Err(SyscallError::ESRCH);
                     }
-                    match crate::syscall::split_huge_pages_in_range(
+                    match crate::syscall::split_huge_pages_in_range_gen(
                         &proc_arc,
                         &mm_arc,
                         start,
                         end - start,
+                        Some(st.owner_mm_gen),
                     ) {
                         Ok(()) => break,
                         Err(SyscallError::EAGAIN) => {
@@ -1734,8 +1735,13 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                 }
             }
             WpPassOutcome::NeedsHugeSplit(split_va, mm_arc) => {
-                match crate::syscall::split_huge_pages_in_range(&proc_arc, &mm_arc, split_va, 4096)
-                {
+                match crate::syscall::split_huge_pages_in_range_gen(
+                    &proc_arc,
+                    &mm_arc,
+                    split_va,
+                    4096,
+                    Some(st.owner_mm_gen),
+                ) {
                     Ok(()) => {
                         cur = split_va;
                     }

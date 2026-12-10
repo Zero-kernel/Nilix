@@ -10657,7 +10657,7 @@ fn split_partial_boundary_huge_pages_current(start: usize, len: usize) -> Result
 /// their fast path even when THPs are active elsewhere in the same `MmState`).
 #[inline]
 fn current_as_va_has_huge_2m(addr: usize) -> bool {
-    use mm::page_table::{with_current_manager, UserLeafEntry};
+    use mm::page_table::{with_current_manager_opt_sync, UserLeafEntry};
     use x86_64::VirtAddr;
 
     if addr >= USER_SPACE_TOP {
@@ -10667,10 +10667,13 @@ fn current_as_va_has_huge_2m(addr: usize) -> bool {
         return false;
     };
     unsafe {
-        with_current_manager(VirtAddr::new(0), |manager| {
-            matches!(
-                manager.inspect_user_leaf(virt),
-                Some(UserLeafEntry::Huge2M { .. })
+        with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+            (
+                matches!(
+                    manager.inspect_user_leaf(virt),
+                    Some(UserLeafEntry::Huge2M { .. })
+                ),
+                false,
             )
         })
     }
@@ -10684,6 +10687,7 @@ fn split_single_2m_huge_page_for_process(
     process: &ProcessArc,
     mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
     va_2m: usize,
+    expected_mm_exec_gen: Option<u64>,
 ) -> Result<
     Option<x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>>,
     SyscallError,
@@ -10700,11 +10704,21 @@ fn split_single_2m_huge_page_for_process(
         ) || proc.memory_space == 0
             || !Arc::ptr_eq(&proc.mm, mm_arc)
         {
-            return Ok(None);
+            return if expected_mm_exec_gen.is_some() {
+                Err(SyscallError::ESRCH)
+            } else {
+                Ok(None)
+            };
         }
         let root_phys = proc.memory_space as u64;
         let user_root_phys = proc.user_memory_space as u64;
-        let _mm = proc.mm.lock();
+        let mm = proc.mm.lock();
+        if expected_mm_exec_gen.is_some_and(|g| mm.mm_exec_gen != g) {
+            return Err(SyscallError::ESRCH);
+        }
+        if mm.swap_out_in_progress || mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
         unsafe {
             with_user_root_manager_sync(root_phys, user_root_phys, |manager| {
                 (
@@ -10736,7 +10750,12 @@ fn split_single_2m_huge_page_for_process(
         ) || proc.memory_space == 0
             || !Arc::ptr_eq(&proc.mm, mm_arc)
         {
-            (Ok(None), false)
+            let res = if expected_mm_exec_gen.is_some() {
+                Err(SyscallError::ESRCH)
+            } else {
+                Ok(None)
+            };
+            (res, false)
         } else {
             let root_phys = proc.memory_space as u64;
             let user_root_phys = proc.user_memory_space as u64;
@@ -10748,7 +10767,9 @@ fn split_single_2m_huge_page_for_process(
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             let is_cur = false;
             let mut mm = proc.mm.lock();
-            if mm.swap_out_in_progress {
+            if expected_mm_exec_gen.is_some_and(|g| mm.mm_exec_gen != g) {
+                (Err(SyscallError::ESRCH), is_cur)
+            } else if mm.swap_out_in_progress || mm.fork_in_progress {
                 (Err(SyscallError::EAGAIN), is_cur)
             } else {
                 let r = unsafe {
@@ -10790,13 +10811,14 @@ fn split_single_2m_huge_page_for_process(
 }
 
 /// Split any resident user 2 MiB huge pages overlapping `[start, start + len)`
-/// in `process` into 512 4 KiB PTEs, flushing each split 2 MiB range and
-/// charging all newly allocated PT frames outside `PT_LOCK`.
-pub(crate) fn split_huge_pages_in_range(
+/// in `process` into 512 4 KiB PTEs, optionally validating `expected_mm_exec_gen`
+/// under the target `mm` lock before every PDE mutation.
+pub(crate) fn split_huge_pages_in_range_gen(
     process: &ProcessArc,
     mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
     start: usize,
     len: usize,
+    expected_mm_exec_gen: Option<u64>,
 ) -> Result<(), SyscallError> {
     if len == 0 {
         return Ok(());
@@ -10809,13 +10831,25 @@ pub(crate) fn split_huge_pages_in_range(
 
     let mut cur = first_2m;
     while cur < end {
-        let _ = split_single_2m_huge_page_for_process(process, mm_arc, cur)?;
+        let _ = split_single_2m_huge_page_for_process(process, mm_arc, cur, expected_mm_exec_gen)?;
         cur = match cur.checked_add(mm::HUGE_PAGE_2M_SIZE) {
             Some(next) => next,
             None => break,
         };
     }
     Ok(())
+}
+
+/// Split any resident user 2 MiB huge pages overlapping `[start, start + len)`
+/// in `process` into 512 4 KiB PTEs, flushing each split 2 MiB range and
+/// charging all newly allocated PT frames outside `PT_LOCK`.
+pub(crate) fn split_huge_pages_in_range(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    start: usize,
+    len: usize,
+) -> Result<(), SyscallError> {
+    split_huge_pages_in_range_gen(process, mm_arc, start, len, None)
 }
 
 /// Eagerly allocate and map 2 MiB physically-aligned huge pages over `[base, base + length_aligned)`.
