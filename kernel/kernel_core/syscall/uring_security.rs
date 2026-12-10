@@ -804,6 +804,9 @@ enum AsyncReqKind {
 /// Linked SQE successors deferred until their asynchronous predecessor completes.
 struct DeferredLinkChain {
     sqes: mm::AdmittedVec<IoUringSqe>,
+    /// Pre-imported `(base, len)` iovecs parallel to `sqes` so deferred
+    /// `READV`/`WRITEV` requests honor `IORING_FEAT_SUBMIT_STABLE`.
+    iovecs: mm::AdmittedVec<Option<mm::AdmittedVec<(usize, usize)>>>,
     hardlink: bool,
     owner: Option<IoUringOwnerCtx>,
 }
@@ -1484,14 +1487,20 @@ fn cancel_linked_timeout(state: &IoUringState, timeout_req_id: u64) {
 }
 
 /// Complete or cancel a deferred linked SQE chain once its async predecessor finishes.
-fn finish_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_res: i32) {
+fn finish_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pred_res: i32) {
     if (pred_res < 0 && !chain.hardlink) || state.closing.load(Ordering::Acquire) {
         for sqe in chain.sqes.as_slice() {
             publish_cqe(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
         }
         return;
     }
-    let _ = submit_sqe_batch(state, chain.sqes.as_slice(), true, chain.owner.as_ref());
+    let _ = submit_sqe_batch_inner(
+        state,
+        chain.sqes.as_slice(),
+        Some(chain.iovecs.as_mut_slice()),
+        true,
+        chain.owner.as_ref(),
+    );
 }
 
 /// Finalize a removed async request entry outside `state.async_reqs`.
@@ -1736,11 +1745,10 @@ fn check_async_timeouts_at_inner(
                             AsyncReqKind::Timeout {
                                 linked_target_id: Some(tid),
                                 ..
-                            } => reqs
-                                .as_slice()
-                                .iter()
-                                .position(|r| r.req_id == tid)
-                                .and_then(|pos| {
+                            } => {
+                                if let Some(pos) =
+                                    reqs.as_slice().iter().position(|r| r.req_id == tid)
+                                {
                                     // Do not cancel an `io-wq` request that has already
                                     // committed to executing I/O; let it finish cleanly.
                                     if matches!(
@@ -1749,15 +1757,23 @@ fn check_async_timeouts_at_inner(
                                     ) {
                                         reqs.as_mut_slice()[pos].linked_timeout_id = None;
                                         timeout_res = IORING_ERR_ECANCELED;
-                                        return None;
+                                        None
+                                    } else {
+                                        if pos < idx {
+                                            idx = idx.saturating_sub(1);
+                                        }
+                                        let mut target = reqs.remove(pos);
+                                        if let Some(ref mut t) = target {
+                                            t.linked_timeout_id = None;
+                                        }
+                                        target
                                     }
-                                    if pos < idx {
-                                        idx = idx.saturating_sub(1);
-                                    }
-                                    let mut target = reqs.remove(pos)?;
-                                    target.linked_timeout_id = None;
-                                    Some(target)
-                                }),
+                                } else {
+                                    // Parent already won completion and was removed from `reqs`.
+                                    timeout_res = IORING_ERR_ECANCELED;
+                                    None
+                                }
+                            }
                             _ => None,
                         };
                         expired[expired_len] = Some((t_entry, target_entry, timeout_res));
@@ -2485,6 +2501,43 @@ fn pump_pending_iowq_jobs(state: &IoUringState) {
     }
 }
 
+/// Import a user `iovec` array at submission time so `IORING_FEAT_SUBMIT_STABLE`
+/// holds for both direct `io-wq` jobs and deferred linked successors.
+fn import_sqe_iovecs(
+    sqe: &IoUringSqe,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> Result<Option<mm::AdmittedVec<(usize, usize)>>, SyscallError> {
+    if !matches!(sqe.opcode, IORING_OP_READV | IORING_OP_WRITEV) {
+        return Ok(None);
+    }
+    let iov_cnt = sqe.len as usize;
+    if iov_cnt > 1024 {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut vecs: mm::AdmittedVec<(usize, usize)> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    if iov_cnt > 0 {
+        vecs.try_reserve(iov_cnt)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    for i in 0..iov_cnt {
+        let mut raw = [0u8; 16];
+        let ptr = (sqe.addr as usize)
+            .checked_add(i * 16)
+            .ok_or(SyscallError::EFAULT)?;
+        if let Some(ctx) = owner_ctx {
+            ctx.copy_from_user_bytes(ptr, &mut raw)?;
+        } else {
+            copy_from_user(&mut raw, ptr as *const u8)?;
+        }
+        let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+        vecs.try_push((base, len))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(Some(vecs))
+}
+
 /// Dispatch an `IOSQE_ASYNC`-eligible SQE onto the kernel `io-wq` workqueue.
 /// Returns `Ok(Some(req_id))` when queued asynchronously (either immediately or
 /// into `state.pending_iowq` if per-ring `iowq_max_workers` is saturated), or
@@ -2496,6 +2549,7 @@ fn try_dispatch_iowq_sqe(
     from_async_ctx: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
     deferred_chain: Option<DeferredLinkChain>,
+    preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
 ) -> Result<Option<u64>, SyscallError> {
     if !matches!(
         sqe.opcode,
@@ -2555,56 +2609,20 @@ fn try_dispatch_iowq_sqe(
         None
     };
 
-    // Snapshot the `iovec` array at submission time so callers relying on
-    // `IORING_FEAT_SUBMIT_STABLE` can safely reuse their iovec array right
-    // after `io_uring_enter` returns.
-    let iovecs = if matches!(sqe.opcode, IORING_OP_READV | IORING_OP_WRITEV) {
-        let iov_cnt = sqe.len as usize;
-        if iov_cnt > 1024 {
-            if let Some((bgid, buf)) = picked_buf {
-                state.provided_buffers.lock().restore_front(bgid, buf);
-            }
-            return Err(SyscallError::EINVAL);
-        }
-        let mut vecs: mm::AdmittedVec<(usize, usize)> =
-            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        if iov_cnt > 0 && vecs.try_reserve(iov_cnt).is_err() {
-            if let Some((bgid, buf)) = picked_buf {
-                state.provided_buffers.lock().restore_front(bgid, buf);
-            }
-            return Err(SyscallError::ENOMEM);
-        }
-        for i in 0..iov_cnt {
-            let mut raw = [0u8; 16];
-            let Some(ptr) = (sqe.addr as usize).checked_add(i * 16) else {
-                if let Some((bgid, buf)) = picked_buf {
-                    state.provided_buffers.lock().restore_front(bgid, buf);
-                }
-                return Err(SyscallError::EFAULT);
-            };
-            let copy_res = if let Some(ctx) = owner_ctx {
-                ctx.copy_from_user_bytes(ptr, &mut raw)
-            } else {
-                copy_from_user(&mut raw, ptr as *const u8)
-            };
-            if let Err(e) = copy_res {
+    // Use pre-imported iovecs if this SQE came from a deferred link chain, or
+    // snapshot them right now to satisfy `IORING_FEAT_SUBMIT_STABLE`.
+    let iovecs = if let Some(v) = preimported_iovecs {
+        Some(v)
+    } else {
+        match import_sqe_iovecs(sqe, owner_ctx) {
+            Ok(v) => v,
+            Err(e) => {
                 if let Some((bgid, buf)) = picked_buf {
                     state.provided_buffers.lock().restore_front(bgid, buf);
                 }
                 return Err(e);
             }
-            let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
-            let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
-            if vecs.try_push((base, len)).is_err() {
-                if let Some((bgid, buf)) = picked_buf {
-                    state.provided_buffers.lock().restore_front(bgid, buf);
-                }
-                return Err(SyscallError::ENOMEM);
-            }
         }
-        Some(vecs)
-    } else {
-        None
     };
 
     let req_id = next_async_req_id()?;
@@ -3534,6 +3552,7 @@ fn decode_sqe_bytes(sqe_raw: &[u8; 64]) -> IoUringSqe {
 
 fn build_deferred_chain(
     batch: &[IoUringSqe],
+    mut preimported: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
     start_idx: usize,
     hardlink: bool,
     owner: Option<&IoUringOwnerCtx>,
@@ -3541,14 +3560,37 @@ fn build_deferred_chain(
     if start_idx >= batch.len() {
         return Ok(None);
     }
+    let tail_len = batch.len() - start_idx;
     let mut sqes = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    sqes.try_reserve_exact(batch.len() - start_idx)
+    sqes.try_reserve_exact(tail_len)
         .map_err(|_| SyscallError::ENOMEM)?;
-    for sqe in &batch[start_idx..] {
+    let mut iovecs: mm::AdmittedVec<Option<mm::AdmittedVec<(usize, usize)>>> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    iovecs
+        .try_reserve_exact(tail_len)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for (rel, sqe) in batch[start_idx..].iter().enumerate() {
+        let imported = if let Some(prev) = preimported
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(start_idx + rel))
+            .and_then(|slot| slot.take())
+        {
+            Some(prev)
+        } else {
+            // Best-effort snapshot for deferred `READV`/`WRITEV` so userspace
+            // can safely reuse its iovec array after `io_uring_enter` returns;
+            // invalid iovec arrays are left `None` so the successor itself
+            // reports the exact error when its turn arrives.
+            import_sqe_iovecs(sqe, owner).ok().flatten()
+        };
         sqes.try_push(*sqe).map_err(|_| SyscallError::ENOMEM)?;
+        iovecs
+            .try_push(imported)
+            .map_err(|_| SyscallError::ENOMEM)?;
     }
     Ok(Some(DeferredLinkChain {
         sqes,
+        iovecs,
         hardlink,
         owner: owner.cloned(),
     }))
@@ -3561,6 +3603,16 @@ fn build_deferred_chain(
 fn submit_sqe_batch(
     state: &IoUringState,
     batch: &[IoUringSqe],
+    from_async_ctx: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> usize {
+    submit_sqe_batch_inner(state, batch, None, from_async_ctx, owner_ctx)
+}
+
+fn submit_sqe_batch_inner(
+    state: &IoUringState,
+    batch: &[IoUringSqe],
+    mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
     from_async_ctx: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> usize {
@@ -3734,20 +3786,25 @@ fn submit_sqe_batch(
 
         // Async `IORING_OP_POLL_ADD`.
         if sqe.opcode == IORING_OP_POLL_ADD {
-            let deferred =
-                match build_deferred_chain(batch, deferred_tail_start, is_hardlink, owner_ctx) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
-                        if is_link && !is_hardlink {
-                            link_broken = true;
-                        }
-                        in_link_chain = is_link || is_hardlink;
-                        last_async_req_id = None;
-                        idx += 1;
-                        continue;
+            let deferred = match build_deferred_chain(
+                batch,
+                preimported_iovecs.as_deref_mut(),
+                deferred_tail_start,
+                is_hardlink,
+                owner_ctx,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    if is_link && !is_hardlink {
+                        link_broken = true;
                     }
-                };
+                    in_link_chain = is_link || is_hardlink;
+                    last_async_req_id = None;
+                    idx += 1;
+                    continue;
+                }
+            };
             match arm_async_poll_add(
                 state,
                 sqe,
@@ -3797,20 +3854,25 @@ fn submit_sqe_batch(
 
         // Async `IORING_OP_TIMEOUT`.
         if sqe.opcode == IORING_OP_TIMEOUT {
-            let deferred =
-                match build_deferred_chain(batch, deferred_tail_start, is_hardlink, owner_ctx) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
-                        if is_link && !is_hardlink {
-                            link_broken = true;
-                        }
-                        in_link_chain = is_link || is_hardlink;
-                        last_async_req_id = None;
-                        idx += 1;
-                        continue;
+            let deferred = match build_deferred_chain(
+                batch,
+                preimported_iovecs.as_deref_mut(),
+                deferred_tail_start,
+                is_hardlink,
+                owner_ctx,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    if is_link && !is_hardlink {
+                        link_broken = true;
                     }
-                };
+                    in_link_chain = is_link || is_hardlink;
+                    last_async_req_id = None;
+                    idx += 1;
+                    continue;
+                }
+            };
             match arm_async_timeout(state, sqe, None, owner_ctx, deferred) {
                 Ok(TimeoutArmOutcome::Armed(req_id)) => {
                     if has_immediate_link_timeout {
@@ -3853,21 +3915,37 @@ fn submit_sqe_batch(
 
         // Async `io-wq` dispatch when `IOSQE_ASYNC` is set or running on `SQPOLL`/deferred worker.
         if is_async_flag || from_async_ctx {
-            let deferred =
-                match build_deferred_chain(batch, deferred_tail_start, is_hardlink, owner_ctx) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
-                        if is_link && !is_hardlink {
-                            link_broken = true;
-                        }
-                        in_link_chain = is_link || is_hardlink;
-                        last_async_req_id = None;
-                        idx += 1;
-                        continue;
+            let deferred = match build_deferred_chain(
+                batch,
+                preimported_iovecs.as_deref_mut(),
+                deferred_tail_start,
+                is_hardlink,
+                owner_ctx,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    if is_link && !is_hardlink {
+                        link_broken = true;
                     }
-                };
-            match try_dispatch_iowq_sqe(state, sqe, from_async_ctx, owner_ctx, deferred) {
+                    in_link_chain = is_link || is_hardlink;
+                    last_async_req_id = None;
+                    idx += 1;
+                    continue;
+                }
+            };
+            let preimported_cur = preimported_iovecs
+                .as_deref_mut()
+                .and_then(|s| s.get_mut(idx))
+                .and_then(|slot| slot.take());
+            match try_dispatch_iowq_sqe(
+                state,
+                sqe,
+                from_async_ctx,
+                owner_ctx,
+                deferred,
+                preimported_cur,
+            ) {
                 Ok(Some(req_id)) => {
                     if has_immediate_link_timeout {
                         last_async_req_id = Some(req_id);
@@ -5354,94 +5432,138 @@ pub(super) fn sys_io_uring_enter(
         batch.clear();
         let mut ring_empty = false;
         let mut dequeue_err: Option<SyscallError> = None;
-        // Atomically dequeue either one standalone SQE or one complete linked chain
-        // under `submit_lock` so concurrent `io_uring_enter` / `SQPOLL` consumers
-        // never split a chain or bypass `IOSQE_IO_DRAIN` ordering.
-        let mut inflight_reserved = false;
+        // Peek either one standalone SQE or one complete linked chain under
+        // `submit_lock` WITHOUT advancing `RING_OFF_SQ_HEAD` until any
+        // `IOSQE_IO_DRAIN` prerequisite (`inflight_sqes == 0`) is satisfied and
+        // `inflight_sqes` is reserved atomically. This guarantees neither
+        // `SQPOLL` nor a concurrent `io_uring_enter` can leapfrog a drain.
+        let mut drain_blocked = false;
         {
             let _guard = state.submit_lock.lock();
-            while consumed < max_submit {
-                let Some(sq_head) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD) else {
-                    dequeue_err = Some(SyscallError::EFAULT);
-                    break;
-                };
-                let Some(sq_tail) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_TAIL) else {
-                    dequeue_err = Some(SyscallError::EFAULT);
-                    break;
-                };
-                if sq_head == sq_tail {
-                    ring_empty = true;
-                    break;
-                }
-                let slot = (sq_head & sq_mask) as usize;
-                let mut idx_bytes = [0u8; 4];
-                if state
-                    .ring_pages
-                    .read_bytes(state.sq_array_off + slot * 4, &mut idx_bytes)
-                    .is_err()
-                {
-                    dequeue_err = Some(SyscallError::EFAULT);
-                    break;
-                }
-                let sqe_idx = u32::from_ne_bytes(idx_bytes);
-                if sqe_idx >= state.sq_entries {
-                    let _ = state
+            let Some(start_head) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD) else {
+                dequeue_err = Some(SyscallError::EFAULT);
+                break;
+            };
+            let Some(sq_tail) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_TAIL) else {
+                dequeue_err = Some(SyscallError::EFAULT);
+                break;
+            };
+            if start_head == sq_tail {
+                ring_empty = true;
+            } else {
+                let mut peek_head = start_head;
+                let mut peeked = 0usize;
+                let mut has_drain = false;
+                while consumed + peeked < max_submit {
+                    if peek_head == sq_tail {
+                        ring_empty = true;
+                        break;
+                    }
+                    let slot = (peek_head & sq_mask) as usize;
+                    let mut idx_bytes = [0u8; 4];
+                    if state
                         .ring_pages
-                        .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
-                    let dropped = state
-                        .ring_pages
-                        .load_u32_acquire(RING_OFF_SQ_DROPPED)
-                        .unwrap_or(0);
-                    let _ = state
-                        .ring_pages
-                        .store_u32_release(RING_OFF_SQ_DROPPED, dropped.wrapping_add(1));
-                    consumed += 1;
-                    // End any active chain cleanly so invalid entries cannot leak link state.
-                    break;
+                        .read_bytes(state.sq_array_off + slot * 4, &mut idx_bytes)
+                        .is_err()
+                    {
+                        dequeue_err = Some(SyscallError::EFAULT);
+                        break;
+                    }
+                    let sqe_idx = u32::from_ne_bytes(idx_bytes);
+                    if sqe_idx >= state.sq_entries {
+                        if batch.is_empty() {
+                            let _ = state
+                                .ring_pages
+                                .store_u32_release(RING_OFF_SQ_HEAD, peek_head.wrapping_add(1));
+                            let dropped = state
+                                .ring_pages
+                                .load_u32_acquire(RING_OFF_SQ_DROPPED)
+                                .unwrap_or(0);
+                            let _ = state
+                                .ring_pages
+                                .store_u32_release(RING_OFF_SQ_DROPPED, dropped.wrapping_add(1));
+                            consumed += 1;
+                        }
+                        break;
+                    }
+                    let mut sqe_raw = [0u8; 64];
+                    if state
+                        .sqe_pages
+                        .read_bytes((sqe_idx as usize) * 64, &mut sqe_raw)
+                        .is_err()
+                    {
+                        dequeue_err = Some(SyscallError::EFAULT);
+                        break;
+                    }
+                    let sqe = decode_sqe_bytes(&sqe_raw);
+                    if (sqe.flags & IOSQE_IO_DRAIN) != 0 {
+                        has_drain = true;
+                    }
+                    let continues_chain = (sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
+                    if batch.try_push(sqe).is_err() {
+                        dequeue_err = Some(SyscallError::ENOMEM);
+                        break;
+                    }
+                    peek_head = peek_head.wrapping_add(1);
+                    peeked += 1;
+                    if !continues_chain {
+                        break;
+                    }
                 }
-                let mut sqe_raw = [0u8; 64];
-                if state
-                    .sqe_pages
-                    .read_bytes((sqe_idx as usize) * 64, &mut sqe_raw)
-                    .is_err()
-                {
-                    dequeue_err = Some(SyscallError::EFAULT);
-                    break;
-                }
-                let sqe = decode_sqe_bytes(&sqe_raw);
-                let continues_chain = (sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
-                // Push BEFORE advancing `RING_OFF_SQ_HEAD` so OOM never silently drops an SQE.
-                if batch.try_push(sqe).is_err() {
-                    dequeue_err = Some(SyscallError::ENOMEM);
-                    break;
-                }
-                let _ = state
-                    .ring_pages
-                    .store_u32_release(RING_OFF_SQ_HEAD, sq_head.wrapping_add(1));
-                consumed += 1;
-                if !continues_chain {
-                    break;
+                if !batch.is_empty() {
+                    if has_drain && state.inflight_sqes.load(Ordering::Acquire) > 0 {
+                        // Leave `RING_OFF_SQ_HEAD` at the drain SQE until earlier work finishes.
+                        batch.clear();
+                        drain_blocked = true;
+                    } else if state
+                        .inflight_sqes
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            cur.checked_add(1)
+                        })
+                        .is_err()
+                    {
+                        batch.clear();
+                        dequeue_err = Some(SyscallError::EAGAIN);
+                    } else {
+                        let _ = state
+                            .ring_pages
+                            .store_u32_release(RING_OFF_SQ_HEAD, peek_head);
+                        consumed += peeked;
+                    }
                 }
             }
-            // For non-drain batches, reserve `inflight_sqes` BEFORE releasing
-            // `submit_lock` so a following `SQPOLL` or `io_uring_enter` drain
-            // strictly waits for this predecessor batch to complete.
-            if !batch.is_empty()
-                && !batch
-                    .as_slice()
-                    .iter()
-                    .any(|s| (s.flags & IOSQE_IO_DRAIN) != 0)
-            {
-                if state
-                    .inflight_sqes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        cur.checked_add(1)
-                    })
-                    .is_ok()
-                {
-                    inflight_reserved = true;
+        }
+
+        if drain_blocked {
+            let wait_keys = [crate::wait_key::WaitKey::IoUring(state.id)];
+            let guard = crate::wait_key::PollWaitGuard::try_acquire(&wait_keys);
+            let mut aborted = false;
+            while state.inflight_sqes.load(Ordering::Acquire) > 0 {
+                if let Some(ref g) = guard {
+                    g.prepare_scan();
+                    if state.inflight_sqes.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    if wait_should_abort(pid) {
+                        aborted = true;
+                        break;
+                    }
+                    let _ = g.wait_with_timeout(Some(5_000_000));
+                } else {
+                    if wait_should_abort(pid) {
+                        aborted = true;
+                        break;
+                    }
+                    crate::scheduler_hook::force_reschedule();
                 }
             }
+            if aborted {
+                if submitted == 0 {
+                    return Err(SyscallError::EINTR);
+                }
+                break;
+            }
+            continue;
         }
 
         if batch.is_empty() {
@@ -5458,55 +5580,16 @@ pub(super) fn sys_io_uring_enter(
             continue;
         }
 
-        // Honor `IOSQE_IO_DRAIN`: wait for all earlier in-flight SQEs on this ring to finish.
-        if !inflight_reserved
-            && batch
-                .as_slice()
-                .iter()
-                .any(|s| (s.flags & IOSQE_IO_DRAIN) != 0)
-        {
-            let wait_keys = [crate::wait_key::WaitKey::IoUring(state.id)];
-            let guard = crate::wait_key::PollWaitGuard::try_acquire(&wait_keys);
-            while state.inflight_sqes.load(Ordering::Acquire) > 0 {
-                if let Some(ref g) = guard {
-                    g.prepare_scan();
-                    if state.inflight_sqes.load(Ordering::Acquire) == 0 {
-                        break;
-                    }
-                    if wait_should_abort(pid) {
-                        break;
-                    }
-                    let _ = g.wait_with_timeout(Some(5_000_000));
-                } else {
-                    if wait_should_abort(pid) {
-                        break;
-                    }
-                    crate::scheduler_hook::force_reschedule();
-                }
-            }
-        }
-
-        if !inflight_reserved
-            && state
-                .inflight_sqes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    cur.checked_add(1)
-                })
-                .is_err()
-        {
-            return if submitted > 0 {
-                Ok(submitted)
-            } else {
-                Err(SyscallError::EAGAIN)
-            };
-        }
         let _inflight = InflightGuard { state: &state };
-        submitted += submit_sqe_batch(
-            &state,
-            batch.as_slice(),
-            state.sqpoll_enabled,
-            submitter_ctx.as_ref(),
-        );
+        // On an `SQPOLL` ring, always use `state.owner` consistently across both
+        // `SQPOLL` and `io_uring_enter` so a child inheriting the ring cannot
+        // observe scheduling-dependent fd/mm ownership.
+        let exec_ctx = if state.sqpoll_enabled {
+            state.owner.as_ref()
+        } else {
+            submitter_ctx.as_ref()
+        };
+        submitted += submit_sqe_batch(&state, batch.as_slice(), state.sqpoll_enabled, exec_ctx);
         drop(_inflight);
         if dequeue_err.is_some() || ring_empty {
             break;
