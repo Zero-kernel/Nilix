@@ -837,13 +837,17 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
 
     // Call positioned write (does not mutate fd offset)
-    match target {
+    let res = match target {
         PositionedFd::Direct(direct) => direct.pwrite(offset as u64, tmp.as_slice()),
         PositionedFd::Fallback => {
             let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
             pwrite_fn(fd, tmp.as_slice(), offset as u64)
         }
+    };
+    if res.is_ok() {
+        crate::bdi_flush::balance_dirty_pages();
     }
+    res
 }
 
 /// Reconstruct 64-bit signed file offset from Linux x86-64 `(pos_l, pos_h)` pair.
@@ -1171,10 +1175,15 @@ fn sys_pwritev_common(
         return Ok(0);
     }
 
-    if total_req <= SMALL_IO_STACK_BUF {
-        return pwritev_small_buffered(fd, &iov_array, total_req, offset as u64, target, rwf_flags);
+    let res = if total_req <= SMALL_IO_STACK_BUF {
+        pwritev_small_buffered(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
+    } else {
+        pwritev_stream_iovecs(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
+    };
+    if res.is_ok() {
+        crate::bdi_flush::balance_dirty_pages();
     }
-    pwritev_stream_iovecs(fd, &iov_array, total_req, offset as u64, target, rwf_flags)
+    res
 }
 
 /// sys_preadv(295) - vectored positioned read (does not modify fd offset).
@@ -1362,6 +1371,7 @@ fn write_direct_buffered(
 ) -> SyscallResult {
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
     let n = direct.write(tmp.as_slice())?;
+    crate::bdi_flush::balance_dirty_pages();
     Ok(n.min(count))
 }
 
@@ -1405,6 +1415,7 @@ fn write_slow_buffered(
             coverage::trace_pc(1013); // sys_write fd callback path
         }
         let bytes_written = direct.write(tmp.as_slice())?;
+        crate::bdi_flush::balance_dirty_pages();
         // Z-4 安全修复：将回调返回值 clamp 到请求的大小
         Ok(bytes_written.min(count))
     } else {
@@ -1417,6 +1428,7 @@ fn write_slow_buffered(
 
         // 在锁外执行写入
         let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)?;
+        crate::bdi_flush::balance_dirty_pages();
 
         // Z-4 安全修复：将回调返回值 clamp 到请求的大小
         Ok(bytes_written.min(count))
@@ -1743,6 +1755,7 @@ pub(super) fn sys_write(
                     let slice =
                         unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
                     let n = direct.write(slice)?;
+                    crate::bdi_flush::balance_dirty_pages();
                     return Ok(n.min(count));
                 }
                 return write_direct_buffered(&direct, buf, count);
@@ -2346,6 +2359,9 @@ fn writev_direct_stream(
         if short_write {
             break;
         }
+    }
+    if total_written > 0 {
+        crate::bdi_flush::balance_dirty_pages();
     }
     Ok(total_written)
 }
@@ -8229,6 +8245,9 @@ pub(super) fn sys_pwrite64_fast_on_cpu(
             fd_ref.try_pwrite_fast(offset as u64, bytes, false)
         })
     }?;
+    if step.is_ok() {
+        crate::bdi_flush::balance_dirty_pages();
+    }
     Some(step)
 }
 
@@ -9186,7 +9205,12 @@ fn sys_write_fast_staged(
         })
     }?;
     match step {
-        WriteFastStep::Done(res) => Some(res),
+        WriteFastStep::Done(res) => {
+            if res.is_ok() {
+                crate::bdi_flush::balance_dirty_pages();
+            }
+            Some(res)
+        }
         WriteFastStep::PipeDone(written, pipe_id) => {
             if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));

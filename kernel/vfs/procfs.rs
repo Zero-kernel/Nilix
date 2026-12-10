@@ -7399,11 +7399,15 @@ impl Inode for ProcVmstatInode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let vm = mm::reclaim::vmstat_snapshot();
+        let nr_dirty = mm::page_cache::dirty_page_count();
+        let nr_written = mm::page_cache::writeback_reclaim_stats().dirty_writeback_flushed;
         let content = try_format_content(format_args!(
             "nr_active_anon {}\n\
              nr_inactive_anon {}\n\
              nr_active_file {}\n\
              nr_inactive_file {}\n\
+             nr_dirty {}\n\
+             nr_written {}\n\
              pgscan_kswapd {}\n\
              pgsteal_kswapd {}\n\
              pgscan_direct {}\n\
@@ -7418,6 +7422,8 @@ impl Inode for ProcVmstatInode {
             vm.nr_inactive_anon,
             vm.nr_active_file,
             vm.nr_inactive_file,
+            nr_dirty,
+            nr_written,
             vm.pgscan_kswapd,
             vm.pgsteal_kswapd,
             vm.pgscan_direct,
@@ -7598,6 +7604,120 @@ impl Inode for ProcSysVmSwappinessInode {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DirtySysctlKind {
+    BackgroundRatio,
+    DirtyRatio,
+    WritebackCentisecs,
+    ExpireCentisecs,
+}
+
+impl DirtySysctlKind {
+    #[inline]
+    const fn ino(self) -> u64 {
+        match self {
+            Self::BackgroundRatio => 75,
+            Self::DirtyRatio => 76,
+            Self::WritebackCentisecs => 77,
+            Self::ExpireCentisecs => 78,
+        }
+    }
+
+    #[inline]
+    fn read_value(self) -> u64 {
+        match self {
+            Self::BackgroundRatio => mm::page_cache::dirty_background_ratio(),
+            Self::DirtyRatio => mm::page_cache::dirty_ratio(),
+            Self::WritebackCentisecs => mm::page_cache::dirty_writeback_centisecs(),
+            Self::ExpireCentisecs => mm::page_cache::dirty_expire_centisecs(),
+        }
+    }
+
+    fn write_value(self, val: u64) -> Result<(), FsError> {
+        let res = match self {
+            Self::BackgroundRatio => mm::page_cache::set_dirty_background_ratio(val),
+            Self::DirtyRatio => mm::page_cache::set_dirty_ratio(val),
+            Self::WritebackCentisecs => mm::page_cache::set_dirty_writeback_centisecs(val),
+            Self::ExpireCentisecs => mm::page_cache::set_dirty_expire_centisecs(val),
+        };
+        res.map_err(|()| FsError::Invalid)?;
+        kernel_core::bdi_flush::wakeup_bdi_flush();
+        Ok(())
+    }
+}
+
+/// `/proc/sys/vm/dirty_{background_ratio,ratio,writeback_centisecs,expire_centisecs}`
+/// (inodes 75..=78) — live-wired to `mm::page_cache` and `kernel_core::bdi_flush`.
+struct ProcSysVmDirtyInode {
+    fs_id: u64,
+    kind: DirtySysctlKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysVmDirtyInode {
+    fn ino(&self) -> u64 {
+        self.kind.ino()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.kind.ino(),
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = try_format_content(format_args!("{}\n", self.kind.read_value()))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let is_priv = kernel_core::current_is_host_root()
+            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        if !is_priv {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: u64 = text.parse().map_err(|_| FsError::Invalid)?;
+        self.kind.write_value(val)?;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/proc/sys/vm` directory inode (inode 27).
 struct ProcSysVmDirInode {
     fs_id: u64,
@@ -7629,6 +7749,26 @@ impl ProcSysVmDirInode {
             })?),
             "swappiness" => Ok(try_new_procfs_arc(|charge| ProcSysVmSwappinessInode {
                 fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "dirty_background_ratio" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirtyInode {
+                fs_id: self.fs_id,
+                kind: DirtySysctlKind::BackgroundRatio,
+                _heap_charge: Some(charge),
+            })?),
+            "dirty_ratio" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirtyInode {
+                fs_id: self.fs_id,
+                kind: DirtySysctlKind::DirtyRatio,
+                _heap_charge: Some(charge),
+            })?),
+            "dirty_writeback_centisecs" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirtyInode {
+                fs_id: self.fs_id,
+                kind: DirtySysctlKind::WritebackCentisecs,
+                _heap_charge: Some(charge),
+            })?),
+            "dirty_expire_centisecs" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirtyInode {
+                fs_id: self.fs_id,
+                kind: DirtySysctlKind::ExpireCentisecs,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -7718,6 +7858,38 @@ impl Inode for ProcSysVmDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("swappiness")?,
                     ino: 74,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            5 => Ok(Some((
+                6,
+                DirEntry {
+                    name: crate::types::try_dirent_name("dirty_background_ratio")?,
+                    ino: 75,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            6 => Ok(Some((
+                7,
+                DirEntry {
+                    name: crate::types::try_dirent_name("dirty_ratio")?,
+                    ino: 76,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            7 => Ok(Some((
+                8,
+                DirEntry {
+                    name: crate::types::try_dirent_name("dirty_writeback_centisecs")?,
+                    ino: 77,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            8 => Ok(Some((
+                9,
+                DirEntry {
+                    name: crate::types::try_dirent_name("dirty_expire_centisecs")?,
+                    ino: 78,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -11371,5 +11543,129 @@ mod thread_listing_tests {
 
         drop(_cleanup);
         drop(proc_arc);
+    }
+
+    #[test]
+    fn procfs_sys_vm_dirty_writeback_controls() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let proc_fs = ProcFs::try_new().expect("create procfs");
+        let root = proc_fs.root_inode();
+        let sys_dir = proc_fs.lookup(&root, "sys").expect("sys");
+        let vm_dir = proc_fs.lookup(&sys_dir, "vm").expect("vm");
+
+        let read_all = |inode: &Arc<dyn Inode>| {
+            let mut buf = [0u8; 256];
+            let n = inode.read_at(0, &mut buf).expect("read procfs");
+            alloc::string::String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+
+        let bg = proc_fs
+            .lookup(&vm_dir, "dirty_background_ratio")
+            .expect("dirty_background_ratio");
+        let ratio = proc_fs.lookup(&vm_dir, "dirty_ratio").expect("dirty_ratio");
+        let wb = proc_fs
+            .lookup(&vm_dir, "dirty_writeback_centisecs")
+            .expect("dirty_writeback_centisecs");
+        let exp = proc_fs
+            .lookup(&vm_dir, "dirty_expire_centisecs")
+            .expect("dirty_expire_centisecs");
+
+        // Distinct inodes 75..=78 and 0o644 writable permissions.
+        assert_eq!(bg.ino(), 75);
+        assert_eq!(ratio.ino(), 76);
+        assert_eq!(wb.ino(), 77);
+        assert_eq!(exp.ino(), 78);
+        assert_eq!(bg.stat().expect("stat bg").mode, FileMode::regular(0o644));
+        assert_eq!(
+            ratio.stat().expect("stat ratio").mode,
+            FileMode::regular(0o644)
+        );
+
+        // Without a privileged current process, writes must be rejected with PermDenied.
+        assert_eq!(bg.write_at(0, b"15\n"), Err(FsError::PermDenied));
+
+        // Install a root fixture process for privileged sysctl round-trip verification.
+        let pid = {
+            let table = PROCESS_TABLE.lock();
+            (90usize..256)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("free pid slot")
+        };
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("dirty-ctl", ""),
+            120,
+        )
+        .expect("test pcb");
+        {
+            let mut g = proc_arc.lock();
+            g.state = ProcessState::Ready;
+            g.user_ns = user_namespace::root_user_namespace();
+            g.user_ns_for_children = user_namespace::root_user_namespace();
+            g.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.suid = 0;
+                c.gid = 0;
+                c.egid = 0;
+                c.sgid = 0;
+                c.cap_effective = u64::MAX;
+                c.cap_permitted = u64::MAX;
+            });
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+        process::set_current_pid(Some(pid));
+        struct DirtyPidCleanup(usize);
+        impl Drop for DirtyPidCleanup {
+            fn drop(&mut self) {
+                process::set_current_pid(None);
+                let detached = PROCESS_TABLE.lock()[self.0].take();
+                drop(detached);
+            }
+        }
+        let _cleanup = DirtyPidCleanup(pid);
+
+        // Read defaults, write valid values, reject out-of-range writes, and restore defaults.
+        assert_eq!(read_all(&bg), "10\n");
+        assert_eq!(bg.write_at(0, b"15\n"), Ok(3));
+        assert_eq!(read_all(&bg), "15\n");
+        assert_eq!(bg.write_at(0, b"101\n"), Err(FsError::Invalid));
+        assert_eq!(bg.write_at(0, b"10\n"), Ok(3));
+
+        assert_eq!(read_all(&ratio), "20\n");
+        assert_eq!(ratio.write_at(0, b"35\n"), Ok(3));
+        assert_eq!(read_all(&ratio), "35\n");
+        assert_eq!(ratio.write_at(0, b"0\n"), Err(FsError::Invalid));
+        assert_eq!(ratio.write_at(0, b"101\n"), Err(FsError::Invalid));
+        assert_eq!(ratio.write_at(0, b"20\n"), Ok(3));
+
+        assert_eq!(read_all(&wb), "500\n");
+        assert_eq!(wb.write_at(0, b"0\n"), Ok(2));
+        assert_eq!(read_all(&wb), "0\n");
+        assert_eq!(wb.write_at(0, b"360001\n"), Err(FsError::Invalid));
+        assert_eq!(wb.write_at(0, b"500\n"), Ok(4));
+
+        assert_eq!(read_all(&exp), "3000\n");
+        assert_eq!(exp.write_at(0, b"1500\n"), Ok(5));
+        assert_eq!(read_all(&exp), "1500\n");
+        assert_eq!(exp.write_at(0, b"360001\n"), Err(FsError::Invalid));
+        assert_eq!(exp.write_at(0, b"3000\n"), Ok(5));
+
+        let vmstat = proc_fs.lookup(&root, "vmstat").expect("vmstat");
+        let vmstat_txt = read_all(&vmstat);
+        assert!(vmstat_txt.contains("nr_dirty "));
+        assert!(vmstat_txt.contains("nr_written "));
     }
 }

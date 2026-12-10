@@ -1184,6 +1184,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         klog_always!("      ✓ Background THP collapse kthread started (khugepaged)");
     }
 
+    if let Err(err) = kernel_core::bdi_flush::init_bdi_flush() {
+        klog!(Warn, "      ! bdi-flush initialization failed: {:?}", err);
+    } else {
+        klog_always!("      ✓ Background dirty writeback kthread started (bdi-flush)");
+    }
+
     // Initialize cpuset subsystem after CPU enumeration
     sched::cpuset::init();
     klog_always!("      ✓ Cpuset CPU isolation initialized");
