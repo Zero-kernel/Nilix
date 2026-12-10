@@ -85,6 +85,7 @@ pub mod fpu;
 pub mod fs_context;
 pub mod fs_notify;
 pub mod fuse_channel;
+pub mod hrtimer;
 pub mod ipc_namespace;
 pub mod ipc_sysv;
 pub mod kexec;

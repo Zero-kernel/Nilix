@@ -1701,8 +1701,12 @@ impl Scheduler {
                     }
                     continue;
                 }
-                if !probe_only && proc.sleep_until_tick.load(Ordering::Acquire) != 0 {
+                if !probe_only
+                    && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                        || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
+                {
                     proc.sleep_until_tick.store(0, Ordering::Release);
+                    proc.sleep_until_ns.store(0, Ordering::Release);
                     proc.sleep_uninterruptible.store(false, Ordering::Release);
                     if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                         proc.dl.needs_cbs_wakeup = true;
@@ -1815,8 +1819,12 @@ impl Scheduler {
                         }
                         return Err(SelectReject::Sleeping);
                     }
-                    if !probe_only && proc.sleep_until_tick.load(Ordering::Acquire) != 0 {
+                    if !probe_only
+                        && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                            || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
+                    {
                         proc.sleep_until_tick.store(0, Ordering::Release);
+                        proc.sleep_until_ns.store(0, Ordering::Release);
                         proc.sleep_uninterruptible.store(false, Ordering::Release);
                         if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                             proc.dl.needs_cbs_wakeup = true;

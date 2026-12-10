@@ -3408,52 +3408,63 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
     let is_bsp = cpu_id == 0;
 
     let uses_tsc_deadline = apic::cpu_uses_tsc_deadline(cpu_id);
+    // Expire any due per-CPU nanosecond hrtimers BEFORE re-arming the LAPIC
+    // TSC-deadline one-shot timer; compute remaining delta against a fresh
+    // `monotonic_ns()` read so time spent inside callbacks is accounted for.
+    let next_hrtimer_delta_ns =
+        kernel_core::hrtimer::hrtimer_interrupt(cpu_id, kernel_core::time::monotonic_ns())
+            .map(|next_abs_ns| next_abs_ns.saturating_sub(kernel_core::time::monotonic_ns()));
     let delta_ticks = if uses_tsc_deadline {
-        apic::on_tsc_deadline_timer_irq(cpu_id)
+        apic::on_tsc_deadline_timer_irq_with_hrtimer(cpu_id, next_hrtimer_delta_ns)
     } else {
         1
     };
 
-    // Only BSP should increment global tick count to avoid time advancing N× faster
-    // APs get their own LAPIC timer interrupts but don't maintain wall-clock time
-    let timestamp_ms = if is_bsp {
-        kernel_core::time::on_timer_tick_delta(delta_ticks);
-        drivers::vga_buffer::serial_tx_kick_if_pending();
+    // Only advance 1000 Hz jiffies, watchdogs, profiler samples, and scheduler
+    // ticks when at least 1 ms has actually elapsed (sub-millisecond hrtimer
+    // IRQs return `delta_ticks == 0` while keeping `PER_CPU_LAST_TICK_TSC` intact).
+    if delta_ticks > 0 {
+        // Only BSP should increment global tick count to avoid time advancing N× faster
+        // APs get their own LAPIC timer interrupts but don't maintain wall-clock time
+        let timestamp_ms = if is_bsp {
+            kernel_core::time::on_timer_tick_delta(delta_ticks);
+            drivers::vga_buffer::serial_tx_kick_if_pending();
 
-        // Observability: Poll watchdogs for hung-task detection.
-        // Only BSP polls to avoid duplicate detections. The poll function
-        // internally fires the hung_task tracepoint for any timed-out tasks
-        // and increments the WatchdogTrips counter.
-        let now_ms = kernel_core::time::current_timestamp_ms();
-        let _tripped = poll_watchdogs(now_ms);
-        now_ms
-    } else {
-        // APs also need a timestamp for profiling
-        kernel_core::time::current_timestamp_ms()
-    };
+            // Observability: Poll watchdogs for hung-task detection.
+            // Only BSP polls to avoid duplicate detections. The poll function
+            // internally fires the hung_task tracepoint for any timed-out tasks
+            // and increments the WatchdogTrips counter.
+            let now_ms = kernel_core::time::current_timestamp_ms();
+            let _tripped = poll_watchdogs(now_ms);
+            now_ms
+        } else {
+            // APs also need a timestamp for profiling
+            kernel_core::time::current_timestamp_ms()
+        };
 
-    // Observability: Sample RIP for PC profiler on all CPUs.
-    // This captures the instruction pointer where the timer interrupted execution.
-    // Convert timestamp from ms to ns for higher precision in analysis tools.
-    // Note: Use unwrap_or(0) for PID - current_pid() is already called from
-    // IRQ context elsewhere (page fault handler) and the per-CPU mutex is
-    // extremely short-lived, but profiler samples are best-effort anyway.
-    let timestamp_ns = timestamp_ms.saturating_mul(1_000_000);
-    let pid = current_pid().unwrap_or(0) as u64;
-    let rip = stack_frame.instruction_pointer.as_u64();
-    record_pc_sample(timestamp_ns, pid, rip);
-    kernel_core::syscall::perf_on_timer_tick_sample(
-        timestamp_ns,
-        pid,
-        rip,
-        cpu_local::current_cpu_id() as u32,
-    );
-    let _ = trace::TP_TIMER_TICK.emit(timestamp_ns, &[pid, rip]);
+        // Observability: Sample RIP for PC profiler on all CPUs.
+        // This captures the instruction pointer where the timer interrupted execution.
+        // Convert timestamp from ms to ns for higher precision in analysis tools.
+        // Note: Use unwrap_or(0) for PID - current_pid() is already called from
+        // IRQ context elsewhere (page fault handler) and the per-CPU mutex is
+        // extremely short-lived, but profiler samples are best-effort anyway.
+        let timestamp_ns = timestamp_ms.saturating_mul(1_000_000);
+        let pid = current_pid().unwrap_or(0) as u64;
+        let rip = stack_frame.instruction_pointer.as_u64();
+        record_pc_sample(timestamp_ns, pid, rip);
+        kernel_core::syscall::perf_on_timer_tick_sample(
+            timestamp_ns,
+            pid,
+            rip,
+            cpu_local::current_cpu_id() as u32,
+        );
+        let _ = trace::TP_TIMER_TICK.emit(timestamp_ns, &[pid, rip]);
 
-    // 通过钩子调用调度器的时钟 tick 处理
-    // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
-    // All CPUs need scheduler ticks for time slice management
-    on_scheduler_tick();
+        // 通过钩子调用调度器的时钟 tick 处理
+        // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
+        // All CPUs need scheduler ticks for time slice management
+        on_scheduler_tick();
+    }
 
     // EOI handling: legacy BSP PIT IRQ0 sends to both PIC and LAPIC;
     // LAPIC TSC-deadline (BSP or AP) and AP periodic timers send only LAPIC EOI.
@@ -4184,6 +4195,11 @@ extern "C" fn reschedule_ipi_handler(_stack_frame: &mut InterruptStackFrameValue
     unsafe {
         irq_save_fpu();
     }
+
+    // Reprogram local LAPIC TSC-deadline if a remote CPU armed an earlier
+    // nanosecond hrtimer targeting this CPU and kicked us via Reschedule IPI.
+    let cpu_id = this_cpu.cpu_id.load(Ordering::Relaxed);
+    let _ = kernel_core::hrtimer::reprogram_local_cpu(cpu_id, kernel_core::time::monotonic_ns());
 
     // Mark this CPU as needing a reschedule
     current_cpu().set_need_resched();

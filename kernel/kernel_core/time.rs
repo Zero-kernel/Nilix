@@ -539,6 +539,15 @@ pub fn clock_resolution_ns(coarse: bool) -> u64 {
     }
 }
 
+/// Returns `true` when `monotonic_ns()` is backed by a continuously advancing
+/// sub-millisecond hardware clocksource (HPET or HPET-calibrated invariant TSC)
+/// rather than falling back to 1000 Hz millisecond ticks.
+#[inline]
+pub fn has_subms_monotonic_clock() -> bool {
+    clock_resolution_ns(false) < 1_000_000
+        && (TSC_TIMEKEEPER.try_read_ns().is_some() || raw_hardware_monotonic_ns().is_some())
+}
+
 /// 时钟中断处理 - 递增时钟计数器
 ///
 /// 应由定时器中断处理程序调用
@@ -750,6 +759,14 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
                 return MIN_IDLE_NS;
             }
             max_delta_ns = max_delta_ns.min(dl_replenish_ns.saturating_sub(tick_ns));
+        }
+
+        let hr_expiry_ns = crate::hrtimer::next_expiry_ns(c);
+        if hr_expiry_ns != u64::MAX {
+            if hr_expiry_ns <= now_ns {
+                return MIN_IDLE_NS;
+            }
+            max_delta_ns = max_delta_ns.min(hr_expiry_ns.saturating_sub(now_ns));
         }
     }
 
