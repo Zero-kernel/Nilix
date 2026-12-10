@@ -1976,7 +1976,8 @@ pub fn copy_from_user_safe_on_cpu(
                 break;
             }
             swapped_total += swapped;
-            if copy_from_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+            let retry_cpu = current_cpu_id();
+            if copy_from_user_safe_on_cpu_once(retry_cpu, pid, dst, src).is_ok() {
                 return Ok(());
             }
         }
@@ -2117,7 +2118,8 @@ pub fn copy_from_user_uninit_on_cpu(
                 break;
             }
             swapped_total += swapped;
-            if copy_from_user_uninit_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+            let retry_cpu = current_cpu_id();
+            if copy_from_user_uninit_on_cpu_once(retry_cpu, pid, dst, src).is_ok() {
                 return Ok(());
             }
         }
@@ -2309,7 +2311,8 @@ pub fn copy_to_user_safe_on_cpu(
                 break;
             }
             swapped_total += swapped;
-            if copy_to_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+            let retry_cpu = current_cpu_id();
+            if copy_to_user_safe_on_cpu_once(retry_cpu, pid, dst, src).is_ok() {
                 return Ok(());
             }
         }
@@ -2463,21 +2466,24 @@ pub fn copy_to_user_u64x2_on_cpu(
     if !validate_user_range(dst_base, 16) {
         return Err(());
     }
-    let attempt = || -> Result<(), ()> {
-        let _scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, dst_base, 16, false).ok_or(())?;
+    let attempt = |exec_cpu: usize| -> Result<(), ()> {
+        let _scope =
+            UserCopyScope::enter_fast_on_cpu(exec_cpu, pid, dst_base, 16, false).ok_or(())?;
         if unsafe { call_put_u64x2(dst_base as *mut u64, w0, w1) } != 0 {
             return Err(());
         }
         Ok(())
     };
-    if attempt().is_ok() {
+    if attempt(cpu_id).is_ok() {
         return Ok(());
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..2 {
-        if !retry_last_usercopy_fault(cpu_id, pid, true) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
             break;
         }
-        if attempt().is_ok() {
+        cur_cpu = current_cpu_id();
+        if attempt(cur_cpu).is_ok() {
             return Ok(());
         }
     }
@@ -2508,8 +2514,9 @@ pub fn copy_to_user_u32_triple_on_cpu(
     {
         return Err(());
     }
-    let attempt = || -> Result<(), ()> {
-        let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, 4, false).ok_or(())?;
+    let attempt = |exec_cpu: usize| -> Result<(), ()> {
+        let scope =
+            UserCopyScope::enter_fast_on_cpu(exec_cpu, pid, first_addr, 4, false).ok_or(())?;
         if unsafe { call_put_u32(first_addr as *mut u32, first_val) } != 0 {
             return Err(());
         }
@@ -2523,14 +2530,16 @@ pub fn copy_to_user_u32_triple_on_cpu(
         }
         Ok(())
     };
-    if attempt().is_ok() {
+    if attempt(cpu_id).is_ok() {
         return Ok(());
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..6 {
-        if !retry_last_usercopy_fault(cpu_id, pid, true) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
             break;
         }
-        if attempt().is_ok() {
+        cur_cpu = current_cpu_id();
+        if attempt(cur_cpu).is_ok() {
             return Ok(());
         }
     }
@@ -2550,11 +2559,13 @@ pub fn copy_to_user_iov_on_cpu(
     if copy_to_user_iov_on_cpu_once(cpu_id, pid, iovs, src).is_ok() {
         return Ok(());
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cpu_id, pid, true) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
             break;
         }
-        if copy_to_user_iov_on_cpu_once(cpu_id, pid, iovs, src).is_ok() {
+        cur_cpu = current_cpu_id();
+        if copy_to_user_iov_on_cpu_once(cur_cpu, pid, iovs, src).is_ok() {
             return Ok(());
         }
     }
@@ -2685,11 +2696,13 @@ pub fn copy_from_user_iov_uninit_on_cpu(
     if let Ok(n) = copy_from_user_iov_uninit_on_cpu_once(cpu_id, pid, dst, iovs) {
         return Ok(n);
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cpu_id, pid, false) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
             break;
         }
-        if let Ok(n) = copy_from_user_iov_uninit_on_cpu_once(cpu_id, pid, dst, iovs) {
+        cur_cpu = current_cpu_id();
+        if let Ok(n) = copy_from_user_iov_uninit_on_cpu_once(cur_cpu, pid, dst, iovs) {
             return Ok(n);
         }
     }
@@ -2759,11 +2772,13 @@ pub fn copy_to_user_segs_on_cpu(
     if copy_to_user_segs_on_cpu_once(cpu_id, pid, segs).is_ok() {
         return Ok(());
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cpu_id, pid, true) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
             break;
         }
-        if copy_to_user_segs_on_cpu_once(cpu_id, pid, segs).is_ok() {
+        cur_cpu = current_cpu_id();
+        if copy_to_user_segs_on_cpu_once(cur_cpu, pid, segs).is_ok() {
             return Ok(());
         }
     }
@@ -2827,11 +2842,13 @@ pub fn copy_from_user_single_iov_uninit_on_cpu(
     if let Ok(v) = copy_from_user_single_iov_uninit_on_cpu_once(cpu_id, pid, iov_ptr, dst) {
         return Ok(v);
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cpu_id, pid, false) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
             break;
         }
-        if let Ok(v) = copy_from_user_single_iov_uninit_on_cpu_once(cpu_id, pid, iov_ptr, dst) {
+        cur_cpu = current_cpu_id();
+        if let Ok(v) = copy_from_user_single_iov_uninit_on_cpu_once(cur_cpu, pid, iov_ptr, dst) {
             return Ok(v);
         }
     }
@@ -2891,12 +2908,14 @@ pub fn copy_from_user_iov_array_uninit_on_cpu(
     if let Ok(v) = copy_from_user_iov_array_uninit_on_cpu_once(cpu_id, pid, iov_ptr, iovcnt, dst) {
         return Ok(v);
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cpu_id, pid, false) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
             break;
         }
+        cur_cpu = current_cpu_id();
         if let Ok(v) =
-            copy_from_user_iov_array_uninit_on_cpu_once(cpu_id, pid, iov_ptr, iovcnt, dst)
+            copy_from_user_iov_array_uninit_on_cpu_once(cur_cpu, pid, iov_ptr, iovcnt, dst)
         {
             return Ok(v);
         }
@@ -3014,8 +3033,9 @@ pub fn copy_to_user_u32_pair_on_cpu(
     if !validate_user_range(first_addr, 4) || !validate_user_range(second_addr, 4) {
         return Err(());
     }
-    let attempt = || -> Result<(), ()> {
-        let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, 4, false).ok_or(())?;
+    let attempt = |exec_cpu: usize| -> Result<(), ()> {
+        let scope =
+            UserCopyScope::enter_fast_on_cpu(exec_cpu, pid, first_addr, 4, false).ok_or(())?;
         if unsafe { call_put_u32(first_addr as *mut u32, first_val) } != 0 {
             return Err(());
         }
@@ -3025,14 +3045,16 @@ pub fn copy_to_user_u32_pair_on_cpu(
         }
         Ok(())
     };
-    if attempt().is_ok() {
+    if attempt(cpu_id).is_ok() {
         return Ok(());
     }
+    let mut cur_cpu = cpu_id;
     for _ in 0..4 {
-        if !retry_last_usercopy_fault(cpu_id, pid, true) {
+        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
             break;
         }
-        if attempt().is_ok() {
+        cur_cpu = current_cpu_id();
+        if attempt(cur_cpu).is_ok() {
             return Ok(());
         }
     }
@@ -3091,10 +3113,10 @@ pub fn copy_from_user_u64_opt_triple(
     if let Ok(v) = attempt() {
         return Ok(v);
     }
-    let cpu_id = current_cpu_id();
     let pid = current_pid_raw();
     for _ in 0..6 {
-        if !retry_last_usercopy_fault(cpu_id, pid, false) {
+        let cur_cpu = current_cpu_id();
+        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
             break;
         }
         if let Ok(v) = attempt() {
@@ -3147,10 +3169,10 @@ pub fn copy_to_user_u64_opt_triple(
     if attempt().is_ok() {
         return Ok(());
     }
-    let cpu_id = current_cpu_id();
     let pid = current_pid_raw();
     for _ in 0..6 {
-        if !retry_last_usercopy_fault(cpu_id, pid, true) {
+        let cur_cpu = current_cpu_id();
+        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
             break;
         }
         if attempt().is_ok() {
