@@ -831,6 +831,9 @@ struct IoWqJob {
     sqe: IoUringSqe,
     file: Option<FileDescriptor>,
     picked_buf: Option<(u16, IoUringProvidedBuf)>,
+    /// Snapshotted `(base, len)` iovecs imported at submission time to satisfy
+    /// `IORING_FEAT_SUBMIT_STABLE` for queued `READV` / `WRITEV` requests.
+    iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
     owner: Option<IoUringOwnerCtx>,
     slot_acquired: bool,
 }
@@ -885,6 +888,8 @@ static IO_URING_RING_POLL_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 fn io_uring_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
     crate::wait_key::register_io_uring_wait_key_hook(io_uring_on_wait_key_notify);
+    // Blocking `io-wq` I/O NEVER falls back to `system_unbound_wq` so blocking
+    // reads can never starve `io_uring_ctrl_wq` timers or readiness rechecks.
     let slot = IO_URING_WQ.call_once(|| {
         let cfg = crate::workqueue::WorkqueueConfig::unbound("io-wq", IORING_IOWQ_WORKERS);
         match crate::workqueue::Workqueue::try_new(cfg) {
@@ -900,7 +905,7 @@ fn io_uring_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
             Err(_) => None,
         }
     });
-    slot.as_ref().or_else(crate::workqueue::system_unbound_wq)
+    slot.as_ref()
 }
 
 fn io_uring_ctrl_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
@@ -1252,10 +1257,7 @@ impl Drop for IoUringState {
             let mut reqs = self.async_reqs.lock();
             core::mem::replace(&mut *reqs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
         };
-        let io_wq = IO_URING_WQ
-            .get()
-            .and_then(|o| o.as_ref())
-            .or_else(crate::workqueue::system_unbound_wq);
+        let io_wq = IO_URING_WQ.get().and_then(|o| o.as_ref());
         let ctrl_wq = IO_URING_CTRL_WQ
             .get()
             .and_then(|o| o.as_ref())
@@ -1343,9 +1345,65 @@ impl IoUringState {
     }
 }
 
+/// Write one CQE into `state`'s completion ring under `submit_lock` and advance
+/// `cq_posted_seq`, returning `Some(new_cq_seq)` when posted. Does NOT invoke
+/// wait-key/eventfd wakeups (call [`notify_cqe_published`] outside all locks).
+///
+/// Lock order: may be called while holding `state.async_reqs` (`async_reqs` -> `submit_lock`).
+fn write_cqe_slot(state: &IoUringState, user_data: u64, res: i32, cqe_flags: u32) -> Option<u64> {
+    let cq_mask = state.cq_entries - 1;
+    let _guard = state.submit_lock.lock();
+    let cq_head = state
+        .ring_pages
+        .load_u32_acquire(RING_OFF_CQ_HEAD)
+        .unwrap_or(0);
+    let cq_tail = state
+        .ring_pages
+        .load_u32_acquire(RING_OFF_CQ_TAIL)
+        .unwrap_or(0);
+    if cq_tail.wrapping_sub(cq_head) >= state.cq_entries {
+        let ov = state
+            .ring_pages
+            .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
+            .unwrap_or(0);
+        let _ = state
+            .ring_pages
+            .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
+        None
+    } else {
+        let cqe_slot = (cq_tail & cq_mask) as usize;
+        let mut cqe_raw = [0u8; 16];
+        cqe_raw[0..8].copy_from_slice(&user_data.to_ne_bytes());
+        cqe_raw[8..12].copy_from_slice(&res.to_ne_bytes());
+        cqe_raw[12..16].copy_from_slice(&cqe_flags.to_ne_bytes());
+        let _ = state
+            .ring_pages
+            .write_bytes(RING_OFF_CQES + cqe_slot * 16, &cqe_raw);
+        let next_tail = cq_tail.wrapping_add(1);
+        let _ = state
+            .ring_pages
+            .store_u32_release(RING_OFF_CQ_TAIL, next_tail);
+        // 64-bit monotonic posted-CQE counter serialized by `submit_lock`. lint-fetch-add: allow
+        let next_seq = state.cq_posted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Some(next_seq)
+    }
+}
+
+/// Signal wait-key and registered `eventfd` after a CQE was written by [`write_cqe_slot`].
+fn notify_cqe_published(state: &IoUringState, from_async: bool) {
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+    let async_only = state.eventfd_async.load(Ordering::Acquire);
+    if !async_only || from_async {
+        let evfd = state.registered_eventfd.lock().clone();
+        if let Some(ev) = evfd {
+            let _ = ev.try_write_nonblock(&1u64.to_ne_bytes());
+        }
+    }
+}
+
 /// Publish one CQE into `state`'s completion ring, wake `poll`/`epoll`/`GETEVENTS`
 /// waiters, and signal registered `eventfd` (honoring `eventfd_async`), returning
-/// `Some(new_cq_tail)` when posted. Does NOT trigger count-based timeout scans.
+/// `Some(new_cq_seq)` when posted. Does NOT trigger count-based timeout scans.
 fn publish_cqe_raw(
     state: &IoUringState,
     user_data: u64,
@@ -1353,57 +1411,9 @@ fn publish_cqe_raw(
     cqe_flags: u32,
     from_async: bool,
 ) -> Option<u64> {
-    let cq_mask = state.cq_entries - 1;
-    let (posted_now, new_cq_seq) = {
-        let _guard = state.submit_lock.lock();
-        let cq_head = state
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_HEAD)
-            .unwrap_or(0);
-        let cq_tail = state
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_TAIL)
-            .unwrap_or(0);
-        if cq_tail.wrapping_sub(cq_head) >= state.cq_entries {
-            let ov = state
-                .ring_pages
-                .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
-                .unwrap_or(0);
-            let _ = state
-                .ring_pages
-                .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
-            (false, state.cq_posted_seq.load(Ordering::Acquire))
-        } else {
-            let cqe_slot = (cq_tail & cq_mask) as usize;
-            let mut cqe_raw = [0u8; 16];
-            cqe_raw[0..8].copy_from_slice(&user_data.to_ne_bytes());
-            cqe_raw[8..12].copy_from_slice(&res.to_ne_bytes());
-            cqe_raw[12..16].copy_from_slice(&cqe_flags.to_ne_bytes());
-            let _ = state
-                .ring_pages
-                .write_bytes(RING_OFF_CQES + cqe_slot * 16, &cqe_raw);
-            let next_tail = cq_tail.wrapping_add(1);
-            let _ = state
-                .ring_pages
-                .store_u32_release(RING_OFF_CQ_TAIL, next_tail);
-            // 64-bit monotonic posted-CQE counter serialized by `submit_lock`. lint-fetch-add: allow
-            let next_seq = state.cq_posted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            (true, next_seq)
-        }
-    };
-    if posted_now {
-        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
-        let async_only = state.eventfd_async.load(Ordering::Acquire);
-        if !async_only || from_async {
-            let evfd = state.registered_eventfd.lock().clone();
-            if let Some(ev) = evfd {
-                let _ = ev.try_write_nonblock(&1u64.to_ne_bytes());
-            }
-        }
-        Some(new_cq_seq)
-    } else {
-        None
-    }
+    let seq = write_cqe_slot(state, user_data, res, cqe_flags)?;
+    notify_cqe_published(state, from_async);
+    Some(seq)
 }
 
 /// Publish one CQE into `state`'s completion ring and iteratively complete any
@@ -1527,10 +1537,7 @@ fn finalize_removed_async_req_inner(
                 .get()
                 .and_then(|o| o.as_ref())
                 .or_else(crate::workqueue::system_unbound_wq),
-            _ => IO_URING_WQ
-                .get()
-                .and_then(|o| o.as_ref())
-                .or_else(crate::workqueue::system_unbound_wq),
+            _ => IO_URING_WQ.get().and_then(|o| o.as_ref()),
         };
         if let Some(wq) = target_wq {
             let _ = wq.cancel_work_sync(wid);
@@ -1636,23 +1643,33 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         completed += 1;
                     }
                 } else {
-                    let ud = {
+                    // Serialize the non-terminal `IORING_CQE_F_MORE` CQE write
+                    // under `state.async_reqs` so a concurrent `POLL_REMOVE`
+                    // cannot remove the entry and write its terminal CQE before
+                    // this `MORE` CQE lands in the CQ ring.
+                    let posted = {
                         let reqs = state.async_reqs.lock();
-                        reqs.as_slice()
+                        if let Some(user_data) = reqs
+                            .as_slice()
                             .iter()
                             .find(|r| r.req_id == req_id)
                             .map(|r| r.user_data)
-                    };
-                    if let Some(user_data) = ud {
-                        if publish_cqe(
-                            state,
-                            user_data,
-                            (revents as u16) as i32,
-                            IORING_CQE_F_MORE,
-                            true,
-                        ) {
-                            completed += 1;
+                        {
+                            write_cqe_slot(
+                                state,
+                                user_data,
+                                (revents as u16) as i32,
+                                IORING_CQE_F_MORE,
+                            )
+                            .is_some()
+                        } else {
+                            false
                         }
+                    };
+                    if posted {
+                        notify_cqe_published(state, true);
+                        complete_count_reached_timeouts(state);
+                        completed += 1;
                     }
                 }
             } else {
@@ -2435,6 +2452,33 @@ fn pump_pending_iowq_jobs(state: &IoUringState) {
                 if let Some(entry) = removed {
                     finalize_removed_async_req(state, entry, SyscallError::EAGAIN as i32, 0);
                 }
+                // If no other worker remains active on this ring, drain any
+                // remaining queued jobs cleanly with `-EAGAIN` instead of stranding them.
+                if state.iowq_inflight.load(Ordering::Acquire) == 0 {
+                    loop {
+                        let next_id = {
+                            let mut q = state.pending_iowq.lock();
+                            if q.is_empty() {
+                                None
+                            } else {
+                                q.remove(0)
+                            }
+                        };
+                        let Some(pid_req) = next_id else {
+                            break;
+                        };
+                        let rem_entry = {
+                            let mut reqs = state.async_reqs.lock();
+                            reqs.as_slice()
+                                .iter()
+                                .position(|r| r.req_id == pid_req)
+                                .and_then(|pos| reqs.remove(pos))
+                        };
+                        if let Some(e) = rem_entry {
+                            finalize_removed_async_req(state, e, SyscallError::EAGAIN as i32, 0);
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -2470,7 +2514,11 @@ fn try_dispatch_iowq_sqe(
         return Ok(None);
     }
     let Some(wq) = io_uring_wq() else {
-        return Ok(None);
+        return if from_async_ctx {
+            Err(SyscallError::EAGAIN)
+        } else {
+            Ok(None)
+        };
     };
     let fixed = (sqe.flags & IOSQE_FIXED_FILE) != 0;
     let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
@@ -2507,6 +2555,58 @@ fn try_dispatch_iowq_sqe(
         None
     };
 
+    // Snapshot the `iovec` array at submission time so callers relying on
+    // `IORING_FEAT_SUBMIT_STABLE` can safely reuse their iovec array right
+    // after `io_uring_enter` returns.
+    let iovecs = if matches!(sqe.opcode, IORING_OP_READV | IORING_OP_WRITEV) {
+        let iov_cnt = sqe.len as usize;
+        if iov_cnt > 1024 {
+            if let Some((bgid, buf)) = picked_buf {
+                state.provided_buffers.lock().restore_front(bgid, buf);
+            }
+            return Err(SyscallError::EINVAL);
+        }
+        let mut vecs: mm::AdmittedVec<(usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if iov_cnt > 0 && vecs.try_reserve(iov_cnt).is_err() {
+            if let Some((bgid, buf)) = picked_buf {
+                state.provided_buffers.lock().restore_front(bgid, buf);
+            }
+            return Err(SyscallError::ENOMEM);
+        }
+        for i in 0..iov_cnt {
+            let mut raw = [0u8; 16];
+            let Some(ptr) = (sqe.addr as usize).checked_add(i * 16) else {
+                if let Some((bgid, buf)) = picked_buf {
+                    state.provided_buffers.lock().restore_front(bgid, buf);
+                }
+                return Err(SyscallError::EFAULT);
+            };
+            let copy_res = if let Some(ctx) = owner_ctx {
+                ctx.copy_from_user_bytes(ptr, &mut raw)
+            } else {
+                copy_from_user(&mut raw, ptr as *const u8)
+            };
+            if let Err(e) = copy_res {
+                if let Some((bgid, buf)) = picked_buf {
+                    state.provided_buffers.lock().restore_front(bgid, buf);
+                }
+                return Err(e);
+            }
+            let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+            let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+            if vecs.try_push((base, len)).is_err() {
+                if let Some((bgid, buf)) = picked_buf {
+                    state.provided_buffers.lock().restore_front(bgid, buf);
+                }
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+        Some(vecs)
+    } else {
+        None
+    };
+
     let req_id = next_async_req_id()?;
     if state
         .inflight_sqes
@@ -2534,6 +2634,7 @@ fn try_dispatch_iowq_sqe(
         sqe: *sqe,
         file,
         picked_buf,
+        iovecs,
         owner: owner_ctx.cloned(),
         slot_acquired,
     };
@@ -2790,11 +2891,10 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
-            let iov_cnt = sqe.len as usize;
-            if iov_cnt > 1024 {
+            let Some(ref iovecs) = job.iovecs else {
                 return (SyscallError::EINVAL as i32, 0);
-            }
-            if iov_cnt == 0 {
+            };
+            if iovecs.is_empty() {
                 return (0, 0);
             }
             let Some(direct) = desc.direct_rw_arm() else {
@@ -2802,16 +2902,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             };
             let mut total = 0usize;
             let mut cur_off = sqe.off;
-            for idx in 0..iov_cnt {
-                let mut raw = [0u8; 16];
-                let Some(ptr) = (sqe.addr as usize).checked_add(idx * 16) else {
-                    return (SyscallError::EFAULT as i32, 0);
-                };
-                if let Err(e) = owner.copy_from_user_bytes(ptr, &mut raw) {
-                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
-                }
-                let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
-                let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+            for &(base, len) in iovecs.as_slice() {
                 if len == 0 {
                     continue;
                 }
@@ -2873,11 +2964,10 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
-            let iov_cnt = sqe.len as usize;
-            if iov_cnt > 1024 {
+            let Some(ref iovecs) = job.iovecs else {
                 return (SyscallError::EINVAL as i32, 0);
-            }
-            if iov_cnt == 0 {
+            };
+            if iovecs.is_empty() {
                 return (0, 0);
             }
             let Some(direct) = desc.direct_rw_arm() else {
@@ -2885,16 +2975,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             };
             let mut total = 0usize;
             let mut cur_off = sqe.off;
-            for idx in 0..iov_cnt {
-                let mut raw = [0u8; 16];
-                let Some(ptr) = (sqe.addr as usize).checked_add(idx * 16) else {
-                    return (SyscallError::EFAULT as i32, 0);
-                };
-                if let Err(e) = owner.copy_from_user_bytes(ptr, &mut raw) {
-                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
-                }
-                let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
-                let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+            for &(base, len) in iovecs.as_slice() {
                 if len == 0 {
                     continue;
                 }
@@ -3275,7 +3356,19 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
                     // Defer drain-marked chain without advancing `RING_OFF_SQ_HEAD`.
                     batch.clear();
                     drain_blocked = true;
+                } else if state
+                    .inflight_sqes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        cur.checked_add(1)
+                    })
+                    .is_err()
+                {
+                    batch.clear();
+                    drain_blocked = true;
                 } else {
+                    // Reserve `inflight_sqes` atomically under `submit_lock` alongside
+                    // advancing `RING_OFF_SQ_HEAD` so a concurrent `io_uring_enter`
+                    // drain cannot observe zero inflight work before this batch arms.
                     let _ = state
                         .ring_pages
                         .store_u32_release(RING_OFF_SQ_HEAD, peek_head);
@@ -3294,6 +3387,10 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
             continue;
         }
         processed += submit_sqe_batch(state, batch.as_slice(), true, state.owner.as_ref());
+        if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
+        }
         if ring_empty {
             break;
         }
@@ -5258,7 +5355,9 @@ pub(super) fn sys_io_uring_enter(
         let mut ring_empty = false;
         let mut dequeue_err: Option<SyscallError> = None;
         // Atomically dequeue either one standalone SQE or one complete linked chain
-        // under `submit_lock` so concurrent `io_uring_enter` callers never split a chain.
+        // under `submit_lock` so concurrent `io_uring_enter` / `SQPOLL` consumers
+        // never split a chain or bypass `IOSQE_IO_DRAIN` ordering.
+        let mut inflight_reserved = false;
         {
             let _guard = state.submit_lock.lock();
             while consumed < max_submit {
@@ -5324,6 +5423,25 @@ pub(super) fn sys_io_uring_enter(
                     break;
                 }
             }
+            // For non-drain batches, reserve `inflight_sqes` BEFORE releasing
+            // `submit_lock` so a following `SQPOLL` or `io_uring_enter` drain
+            // strictly waits for this predecessor batch to complete.
+            if !batch.is_empty()
+                && !batch
+                    .as_slice()
+                    .iter()
+                    .any(|s| (s.flags & IOSQE_IO_DRAIN) != 0)
+            {
+                if state
+                    .inflight_sqes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        cur.checked_add(1)
+                    })
+                    .is_ok()
+                {
+                    inflight_reserved = true;
+                }
+            }
         }
 
         if batch.is_empty() {
@@ -5341,10 +5459,11 @@ pub(super) fn sys_io_uring_enter(
         }
 
         // Honor `IOSQE_IO_DRAIN`: wait for all earlier in-flight SQEs on this ring to finish.
-        if batch
-            .as_slice()
-            .iter()
-            .any(|s| (s.flags & IOSQE_IO_DRAIN) != 0)
+        if !inflight_reserved
+            && batch
+                .as_slice()
+                .iter()
+                .any(|s| (s.flags & IOSQE_IO_DRAIN) != 0)
         {
             let wait_keys = [crate::wait_key::WaitKey::IoUring(state.id)];
             let guard = crate::wait_key::PollWaitGuard::try_acquire(&wait_keys);
@@ -5367,12 +5486,13 @@ pub(super) fn sys_io_uring_enter(
             }
         }
 
-        if state
-            .inflight_sqes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(1)
-            })
-            .is_err()
+        if !inflight_reserved
+            && state
+                .inflight_sqes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    cur.checked_add(1)
+                })
+                .is_err()
         {
             return if submitted > 0 {
                 Ok(submitted)
