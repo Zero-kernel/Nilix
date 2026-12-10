@@ -3587,16 +3587,12 @@ impl MmState {
     }
 
     /// Record a resident 2 MiB THP installation without any heap allocation
-    /// (safe in `#PF` with `IF=0`).
+    /// (safe in `#PF` with `IF=0`). Retained conservatively until `exec` resets
+    /// the address space so splitting an untracked eager `MAP_HUGETLB` mapping
+    /// never clears awareness of live automatic THPs.
     #[inline]
     pub fn record_thp_2m_span(&mut self, _va_2m: usize) {
         self.thp_huge_pages_count = self.thp_huge_pages_count.saturating_add(1);
-    }
-
-    /// Decrement tracked resident 2 MiB THP count after a 2 MiB split.
-    #[inline]
-    pub fn note_thp_2m_split(&mut self) {
-        self.thp_huge_pages_count = self.thp_huge_pages_count.saturating_sub(1);
     }
 
     /// Return `true` if `[start, end)` may contain a resident 2 MiB huge PDE

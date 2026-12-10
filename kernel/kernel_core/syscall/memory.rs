@@ -10660,10 +10660,16 @@ fn current_as_va_has_huge_2m(addr: usize) -> bool {
     use mm::page_table::{with_current_manager, UserLeafEntry};
     use x86_64::VirtAddr;
 
+    if addr >= USER_SPACE_TOP {
+        return false;
+    }
+    let Ok(virt) = VirtAddr::try_new(addr as u64) else {
+        return false;
+    };
     unsafe {
         with_current_manager(VirtAddr::new(0), |manager| {
             matches!(
-                manager.inspect_user_leaf(VirtAddr::new(addr as u64)),
+                manager.inspect_user_leaf(virt),
                 Some(UserLeafEntry::Huge2M { .. })
             )
         })
@@ -10754,10 +10760,12 @@ fn split_single_2m_huge_page_for_process(
                 };
                 match r {
                     Some(Ok(Some(pt_frame))) => {
-                        mm.note_thp_2m_split();
                         // Charge and record the replacement PT BEFORE releasing
                         // `proc`/`mm` locks so a concurrent `munmap` cannot
                         // prune and free the PT before it enters the ledger.
+                        // Keep `thp_huge_pages_count` conservative until `exec`
+                        // so splitting an untracked eager `MAP_HUGETLB` mapping
+                        // cannot drop the count below live automatic THPs.
                         mm.record_pt_charge(&[pt_frame]);
                         cgroup::charge_memory_forced(proc.cgroup_id, 0x1000);
                         (Ok(Some(pt_frame)), is_cur)
