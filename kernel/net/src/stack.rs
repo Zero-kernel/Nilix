@@ -9706,6 +9706,14 @@ pub fn transmit_udp_datagram_gso_opts(
             src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
         );
     }
+    let eth0_mtu = if net_ns_id == 0 {
+        root_eth0_mtu() as usize
+    } else {
+        DEFAULT_MTU
+    };
+    if IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + usize::from(gso_size) > eth0_mtu {
+        return Err(TxError::InvalidBuffer);
+    }
     match build_frame_and_transmit_with_gso(
         Ipv4Proto::Udp,
         src_ip,
@@ -12210,9 +12218,14 @@ mod rx_auth {
     /// forged nor duplicated outside this module.
     pub(super) struct AuthorizedRxDevice {
         dev: NetDeviceHandle,
+        registry_index: usize,
     }
 
     impl AuthorizedRxDevice {
+        #[inline]
+        pub(super) fn registry_index(&self) -> usize {
+            self.registry_index
+        }
         /// Pop at most one received frame. Takes ONLY the per-device spin
         /// Mutex, released before the caller touches the frame — never call
         /// back into the stack (process_frame / transmit paths) while this
@@ -12305,9 +12318,14 @@ mod rx_auth {
         let mut resolved = 0;
         match filter {
             None => {
-                for handle in handles.into_iter().flatten() {
-                    out[resolved] = Some(AuthorizedRxDevice { dev: handle });
-                    resolved += 1;
+                for (reg_idx, slot) in handles.into_iter().enumerate() {
+                    if let Some(handle) = slot {
+                        out[resolved] = Some(AuthorizedRxDevice {
+                            dev: handle,
+                            registry_index: reg_idx,
+                        });
+                        resolved += 1;
+                    }
                 }
                 debug_assert_eq!(resolved, count);
             }
@@ -12316,11 +12334,15 @@ mod rx_auth {
                     if resolved == MAX_NET_DEVICES {
                         break;
                     }
-                    for handle in handles.iter().flatten() {
+                    for (reg_idx, slot) in handles.iter().enumerate() {
+                        let Some(handle) = slot else {
+                            continue;
+                        };
                         let matches = handle.lock().name() == *name;
                         if matches {
                             out[resolved] = Some(AuthorizedRxDevice {
                                 dev: handle.clone(),
+                                registry_index: reg_idx,
                             });
                             resolved += 1;
                             break;
@@ -12484,7 +12506,6 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     }
     let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
     let stats = &RX_INGRESS_NET_STATS;
-    let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
     let mut remaining = budget;
     let mut processed = 0usize;
 
@@ -12546,12 +12567,10 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                 };
                 dev_done += 1;
-                // Only coalesce local unicast TCP frames when XDP, AF_PACKET /
-                // AF_INET SOCK_RAW capture, netfilter hooks, cgroup-inet ingress
-                // BPF hooks, and per-socket BPF filters are all inactive (preserving
-                // exact per-wire-segment delivery and policy evaluation), and bypass
-                // IPv4 GRO while NAT/forwarding is enabled so DNAT-forwarded TCP
-                // segments never exceed egress `DEFAULT_MTU`.
+                // Re-check XDP, capture sockets, netfilter, BPF, and NAT state on
+                // every frame so a mid-poll attach/enable immediately flushes any
+                // held GRO flows and switches to exact per-wire-frame delivery.
+                let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
                 let gro_allowed = !xdp_active
                     && !crate::packet_sock::has_active_capture_sockets()
                     && !nft_has_active_hooks()
@@ -12611,6 +12630,20 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         }
                     }
                 } else {
+                    let mut flushed_replies: [Option<PreparedReply>;
+                        crate::gso_gro::GRO_MAX_FLOWS] =
+                        [const { None }; crate::gso_gro::GRO_MAX_FLOWS];
+                    let mut flushed_count = 0usize;
+                    if !gro_allowed || !ipv4_gro_allowed {
+                        gro.flush_all(|frame, seg_count| {
+                            if let Some(reply) = process_gro_frame(frame, seg_count) {
+                                if flushed_count < flushed_replies.len() {
+                                    flushed_replies[flushed_count] = Some(reply);
+                                    flushed_count += 1;
+                                }
+                            }
+                        });
+                    }
                     let result = process_frame(
                         data,
                         cfg.our_mac,
@@ -12628,6 +12661,15 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         }
                         None => drop(buf),
                     }
+                    for slot in flushed_replies.iter_mut().take(flushed_count) {
+                        if let Some(reply) = slot.take() {
+                            if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                                RX_INGRESS_STATS
+                                    .reply_tx_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     if let ProcessResult::Reply(reply) = result {
                         if transmit_prepared_reply(reply, now_ms, stats).is_err() {
                             RX_INGRESS_STATS
@@ -12643,7 +12685,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         let mut napi_rescheduled = false;
         let dev_done = if dev_quota == 0 {
             0
-        } else if let Some(napi) = crate::napi::rx_napi_scheduler().slot(index) {
+        } else if let Some(napi) = crate::napi::rx_napi_scheduler().slot(dev.registry_index()) {
             let outcome = napi.poll_with(dev_quota, drain_dev);
             napi.record_gro_merged(gro.merged_segments());
             napi_rescheduled = outcome.rescheduled;

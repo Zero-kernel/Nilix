@@ -4567,7 +4567,6 @@ pub(super) fn send_udp_payload(
         } else {
             src_ip
         };
-        let udp_gso_size = socket.udp_gso_size();
         if udp_gso_size > 0 && data.len() > usize::from(udp_gso_size) {
             for chunk in data.chunks(usize::from(udp_gso_size)) {
                 let datagram = net::socket_table()
@@ -4606,7 +4605,6 @@ pub(super) fn send_udp_payload(
         .send_to_udp(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
         .map_err(socket_error_to_syscall)?;
 
-    let udp_gso_size = socket.udp_gso_size();
     if udp_gso_size > 0 {
         net::transmit_udp_datagram_gso_opts(
             (!src_ip.is_unspecified()).then_some(src_ip),
