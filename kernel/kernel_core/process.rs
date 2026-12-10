@@ -14176,6 +14176,30 @@ pub(crate) fn find_live_process_by_memory_space_and_mm(
     None
 }
 
+/// Return `true` if any non-Terminated task sharing `mm` has a registered
+/// `clear_child_tid` pointer overlapping the 4 KiB page `[page_va, page_va + 4096)`.
+/// Call with NO process/mm lock held (acquires `PROCESS_TABLE -> Process`).
+pub(crate) fn mm_has_clear_child_tid_on_page(
+    mm: &Arc<OwnerCpuMutex<MmState>>,
+    page_va: usize,
+) -> bool {
+    let page_end = page_va.saturating_add(4096);
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter().flatten() {
+        let proc = slot.lock();
+        if proc.state != ProcessState::Terminated && Arc::ptr_eq(&proc.mm, mm) {
+            let ctid = proc.clear_child_tid as usize;
+            if ctid != 0 {
+                let ctid_end = ctid.saturating_add(core::mem::size_of::<u32>());
+                if ctid < page_end && ctid_end > page_va {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// leader exec: tasks outside `group` that share `memory_space`, such as
 /// a `CLONE_VM` child that is not a thread. Zombies count, as in
 /// `address_space_share_count`. Call with no lock held.
@@ -23130,8 +23154,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             robust_owner_tid =
                 crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
             memory_space = proc.memory_space;
-            // 清除 clear_child_tid 避免重复处理
-            proc.clear_child_tid = 0;
+            // Keep `clear_child_tid` visible until after the exit clear+wake below
+            // when `memory_space != 0` so background swap-out never evicts the
+            // registered page mid-teardown; clear immediately if no address space.
+            if memory_space == 0 {
+                proc.clear_child_tid = 0;
+            }
             // Capture credentials from shared structure
             {
                 if let Some(creds) = proc.credentials.try_read() {
@@ -23524,6 +23552,25 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let tid_addr = clear_child_tid as usize;
             let self_exit = current_pid() == Some(pid);
 
+            // If the page holding `clear_child_tid` was swapped out before
+            // registration (or is in a transient `PTE_SWAP_WP` state), bring it
+            // resident from schedulable (`IF=1`) context OUTSIDE
+            // `with_temporary_address_space` before performing the guarded write.
+            if crate::swap::has_active_swap() {
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                let can_swap_in = x86_64::instructions::interrupts::are_enabled();
+                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                let can_swap_in = true;
+                if can_swap_in {
+                    let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                        pid,
+                        tid_addr,
+                        core::mem::size_of::<u32>(),
+                        true,
+                    );
+                }
+            }
+
             // 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
             // Self-exiting threads are already executing on their own `memory_space`,
             // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
@@ -23547,6 +23594,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                         })
                     }
                 };
+            process.lock().clear_child_tid = 0;
 
             // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
             // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent

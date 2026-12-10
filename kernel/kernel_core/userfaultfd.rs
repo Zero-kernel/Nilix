@@ -1432,7 +1432,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
     }
 
     while cur < end {
-        let pass = {
+        let pass = 'pass: {
             let proc = proc_arc.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
                 || proc.memory_space == 0
@@ -1449,23 +1449,43 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                     WpPassOutcome::Err(SyscallError::EAGAIN)
                 } else if mm.swap_out_in_progress {
                     WpPassOutcome::WaitSwapOut
-                } else if !is_range_registered_for_uffd(
-                    &mm,
-                    st,
-                    start,
-                    end,
-                    UFFDIO_REGISTER_MODE_WP,
-                ) {
-                    WpPassOutcome::Err(SyscallError::EINVAL)
                 } else {
-                    // Validate the full `[start, end)` VMA span once up front;
-                    // after resuming from a per-page swap-in, only revalidate
-                    // the VMA covering the current page (or bounded chunk) to
-                    // keep total VMA validation O(N) instead of O(N^2).
+                    // Validate the full `[start, end)` registration and VMA span
+                    // once up front; after resuming from a per-page swap-in,
+                    // revalidate only the registration entry and VMA covering
+                    // `cur` so total work stays O(N) instead of O(N^2).
+                    let reg_end = if !full_vma_validated {
+                        if is_range_registered_for_uffd(
+                            &mm,
+                            st,
+                            start,
+                            end,
+                            UFFDIO_REGISTER_MODE_WP,
+                        ) {
+                            Some(end)
+                        } else {
+                            None
+                        }
+                    } else {
+                        mm.uffd_ranges
+                            .as_slice()
+                            .iter()
+                            .filter(|r| {
+                                Arc::ptr_eq(&r.uffd, st)
+                                    && (r.mode & UFFDIO_REGISTER_MODE_WP) != 0
+                                    && r.start <= cur
+                                    && r.end > cur
+                            })
+                            .map(|r| r.end.min(end))
+                            .max()
+                    };
+                    let Some(reg_end) = reg_end else {
+                        break 'pass WpPassOutcome::Err(SyscallError::EINVAL);
+                    };
                     let mut vma_err: Option<SyscallError> = None;
                     let mut vma_cur = cur;
                     let vma_limit = if full_vma_validated {
-                        cur.saturating_add(4096).min(end)
+                        cur.saturating_add(4096).min(reg_end)
                     } else {
                         end
                     };
@@ -1502,13 +1522,12 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                         let walk_end = if cur == start && vma_limit == end {
                             end
                         } else {
-                            // Bound the walk to the validated VMA span after
-                            // swap-in resume so every touched page is checked
-                            // against a live, valid VMA in O(1) per VMA.
+                            // Bound the walk to the validated VMA and UFFD
+                            // registration span after swap-in resume.
                             mm.mmap_regions
                                 .range(..=cur)
                                 .next_back()
-                                .map_or(cur, |(&b, &e)| b.saturating_add(e.len()).min(end))
+                                .map_or(cur, |(&b, &e)| b.saturating_add(e.len()).min(reg_end))
                         };
                         let cow_bit = crate::fork::cow_flag();
                         let cow_ro_bit = crate::fork::cow_readonly_flag();

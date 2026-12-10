@@ -1201,6 +1201,14 @@ fn swap_out_user_range_inner(
 
         let virt = VirtAddr::new(cur as u64);
 
+        // Keep pages holding any thread's registered `clear_child_tid` word
+        // resident so exit teardown under `with_temporary_address_space` (IF=0)
+        // never faults on a Swap PTE and skips waking joiners.
+        if crate::process::mm_has_clear_child_tid_on_page(&pinned_mm, cur) {
+            cur += 4096;
+            continue;
+        }
+
         // Step 1a: Validate VMA + PTE (and candidate phys/as_id if provided),
         // then quiesce concurrent writers via transient write-protection
         // (`PTE_SWAP_WP`, clearing `WRITABLE` and `DIRTY`) so no CPU can store
@@ -1471,7 +1479,10 @@ fn swap_out_user_range_inner(
             (cb.write_at)(&area.file, file_off, stage_buf.as_slice()),
             Ok(n) if n == 4096
         );
-        if !write_ok || area.swapoff_in_progress.load(Ordering::Acquire) {
+        if !write_ok
+            || area.swapoff_in_progress.load(Ordering::Acquire)
+            || crate::process::mm_has_clear_child_tid_on_page(&pinned_mm, cur)
+        {
             free_swap_slot(slot_token);
             cur += 4096;
             continue;
