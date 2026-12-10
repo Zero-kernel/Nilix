@@ -571,13 +571,18 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
     set_direct_map_limit(boot_info.direct_map_limit);
     let dm_limit = direct_map_limit();
 
+    // Record firmware ACPI RSDP physical address from UEFI configuration table
+    // so kexec bzImage handoff can forward `boot_params.acpi_rsdp_addr`.
+    BOOT_ACPI_RSDP_ADDR.store(boot_info.rsdp_address, Ordering::Release);
     // F9 (review D4): remember which physical ranges hold firmware tables, so
     // ACPI reads above the direct map are confined to them.
     record_firmware_ranges(boot_info);
     // Record merged writable physical RAM spans (loader/boot-services/conventional)
-    // so kexec destination validation rejects PCI MMIO holes, firmware tables,
-    // and addresses beyond installed RAM.
+    // and typed E820 spans (preserving ACPI Reclaim / ACPI NVS / Reserved)
+    // so kexec destination validation restricts placement to writable RAM while
+    // forwarding complete firmware memory regions to Linux `boot_params`.
     record_usable_ram_ranges(boot_info);
+    record_boot_e820_map(boot_info);
     // Select heap base with UEFI memory map validation FIRST
     // This ensures the heap doesn't overlap with reserved ACPI/runtime regions
     let (heap_base, randomized, validated) =
@@ -1279,6 +1284,144 @@ pub fn is_usable_ram_range(start: u64, end: u64) -> bool {
     let guard = USABLE_RAM_SPANS.lock();
     let (ref spans, count) = *guard;
     is_range_covered_by_spans(start, end, &spans[..count])
+}
+
+/// Copy up to `out.len()` merged writable physical RAM spans `(start, end)`
+/// recorded from the boot memory map (e.g. for building Linux `e820_table` in
+/// `kexec_file_load` `boot_params`). Returns the number of spans written.
+pub fn copy_usable_ram_spans(out: &mut [(u64, u64)]) -> usize {
+    if out.is_empty() || !USABLE_RAM_INITIALIZED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let guard = USABLE_RAM_SPANS.lock();
+    let (ref spans, count) = *guard;
+    let n = count.min(out.len());
+    out[..n].copy_from_slice(&spans[..n]);
+    n
+}
+
+static BOOT_E820_MAP: spin::Mutex<([(u64, u64, u32); MAX_USABLE_RAM_SPANS], usize)> =
+    spin::Mutex::new(([(0, 0, 0); MAX_USABLE_RAM_SPANS], 0));
+static BOOT_E820_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Map a UEFI memory descriptor type to the corresponding Linux E820 type:
+/// `1 = RAM`, `2 = RESERVED`, `3 = ACPI`, `4 = NVS`, `5 = UNUSABLE`.
+#[inline]
+const fn uefi_type_to_e820(typ: u32) -> u32 {
+    match typ {
+        1 | 2 | 3 | 4 | EFI_CONVENTIONAL_MEMORY => 1, // E820_TYPE_RAM
+        9 => 3,                                       // E820_TYPE_ACPI (EfiACPIReclaimMemory)
+        10 => 4,                                      // E820_TYPE_NVS (EfiACPIMemoryNVS)
+        8 => 5,                                       // E820_TYPE_UNUSABLE (EfiUnusableMemory)
+        _ => 2,                                       // E820_TYPE_RESERVED (Runtime/MMIO/Reserved)
+    }
+}
+
+/// Record sorted, same-type-coalesced `(start, end, e820_type)` regions from
+/// the UEFI `BootInfo` memory map so Linux kexec preserves ACPI NVS, ACPI
+/// Reclaim, and Reserved ranges alongside usable RAM.
+fn record_boot_e820_map(boot_info: &BootInfo) {
+    let map_info = &boot_info.memory_map;
+    let Some(desc_count) = validate_memory_map(map_info) else {
+        return;
+    };
+
+    let mut entries = [(0u64, 0u64, 0u32); MAX_USABLE_RAM_SPANS];
+    let mut count = 0usize;
+
+    for i in 0..desc_count {
+        let Some(offset) = i.checked_mul(map_info.descriptor_size) else {
+            break;
+        };
+        let Some(addr) = map_info.buffer.checked_add(offset as u64) else {
+            break;
+        };
+        // SAFETY: validate_memory_map proved every descriptor prefix fits.
+        let desc = unsafe { core::ptr::read_unaligned(addr as *const EfiMemoryDescriptor) };
+        if desc.page_count == 0 {
+            continue;
+        }
+        let Some(bytes) = desc.page_count.checked_mul(PAGE_SIZE) else {
+            continue;
+        };
+        let start = desc.phys_start;
+        let Some(end) = start.checked_add(bytes) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        let e820_type = uefi_type_to_e820(desc.typ);
+
+        let mut merged = false;
+        for idx in 0..count {
+            if entries[idx].2 == e820_type && start <= entries[idx].1 && end >= entries[idx].0 {
+                entries[idx].0 = entries[idx].0.min(start);
+                entries[idx].1 = entries[idx].1.max(end);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            let mut insert_at = count;
+            for idx in 0..count {
+                if start < entries[idx].0 {
+                    insert_at = idx;
+                    break;
+                }
+            }
+            if count < MAX_USABLE_RAM_SPANS {
+                let mut j = count;
+                while j > insert_at {
+                    entries[j] = entries[j - 1];
+                    j -= 1;
+                }
+                entries[insert_at] = (start, end, e820_type);
+                count += 1;
+            }
+        }
+
+        let mut write = 0usize;
+        for read in 0..count {
+            let cur = entries[read];
+            if write > 0 && entries[write - 1].2 == cur.2 && cur.0 <= entries[write - 1].1 {
+                entries[write - 1].1 = entries[write - 1].1.max(cur.1);
+            } else {
+                entries[write] = cur;
+                write += 1;
+            }
+        }
+        count = write;
+    }
+
+    if count > 0 {
+        let mut guard = BOOT_E820_MAP.lock();
+        *guard = (entries, count);
+        BOOT_E820_INITIALIZED.store(true, Ordering::Release);
+    }
+}
+
+/// Copy up to `out.len()` sorted typed E820 ranges `(start, end, e820_type)`
+/// recorded from the UEFI boot memory map. Returns the number of entries written.
+pub fn copy_boot_e820_map(out: &mut [(u64, u64, u32)]) -> usize {
+    if out.is_empty() || !BOOT_E820_INITIALIZED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let guard = BOOT_E820_MAP.lock();
+    let (ref entries, count) = *guard;
+    let n = count.min(out.len());
+    out[..n].copy_from_slice(&entries[..n]);
+    n
+}
+
+static BOOT_ACPI_RSDP_ADDR: AtomicU64 = AtomicU64::new(0);
+
+/// Return the firmware ACPI RSDP physical address recorded from `BootInfo`
+/// (`0` if unavailable). Used by `kexec_file_load` to populate Linux
+/// `struct boot_params::acpi_rsdp_addr`.
+#[inline]
+pub fn acpi_rsdp_address() -> u64 {
+    BOOT_ACPI_RSDP_ADDR.load(Ordering::Acquire)
 }
 
 /// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
