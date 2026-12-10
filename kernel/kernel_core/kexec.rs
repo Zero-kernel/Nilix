@@ -107,6 +107,9 @@ pub struct StagedSegment {
 #[derive(Debug, Clone)]
 pub struct StagedKexecImage {
     pub entry: usize,
+    /// Physical address of the 4 KiB Linux x86-64 `struct boot_params` zero page
+    /// delivered in `rsi` at target entry (`0` for raw ELF64 / `kexec_load` images).
+    pub boot_params_phys: u64,
     pub on_crash: bool,
     pub preserve_context: bool,
     pub segments: Vec<StagedSegment>,
@@ -133,6 +136,7 @@ pub struct MachineKexecHooks {
         control_page_phys: u64,
         indirection_head_phys: u64,
         entry_phys: u64,
+        boot_params_phys: u64,
         on_crash: bool,
     ) -> SyscallError,
 }
@@ -530,6 +534,563 @@ pub fn parse_elf64_load_segments(
     Ok((entry, staged))
 }
 
+// ============================================================================
+// Linux x86-64 bzImage parser & `struct boot_params` (zero page) builder
+// ============================================================================
+
+/// Size of Linux x86-64 `struct boot_params` (zero page).
+pub const BOOT_PARAMS_SIZE: usize = KEXEC_PAGE_SIZE;
+/// Maximum number of E820 entries stored inline in `struct boot_params::e820_table`.
+pub const E820_MAX_ENTRIES_ZEROPAGE: usize = 128;
+/// Linux E820 memory type for usable RAM (`E820_RAM`).
+pub const E820_TYPE_RAM: u32 = 1;
+/// Linux x86-64 64-bit boot protocol entry offset (`startup_64 = load_addr + 0x200`).
+pub const BZIMAGE_ENTRY_64_OFFSET: u64 = 0x200;
+/// Minimum physical load address for bzImage payloads and boot structures (1 MiB,
+/// staying strictly above legacy BIOS/IVT/EBDA low memory).
+pub const BZIMAGE_MIN_LOAD_ADDR: u64 = 0x0010_0000;
+/// Minimum Linux x86-64 boot protocol version supported (`2.06`).
+pub const BZIMAGE_MIN_PROTOCOL_VERSION: u16 = 0x0206;
+
+// Linux `arch/x86/include/uapi/asm/bootparam.h` byte offsets.
+const BP_OFF_EXT_RAMDISK_IMAGE: usize = 0x0c0;
+const BP_OFF_EXT_RAMDISK_SIZE: usize = 0x0c4;
+const BP_OFF_EXT_CMDLINE_PTR: usize = 0x0c8;
+const BP_OFF_E820_ENTRIES: usize = 0x1e8;
+const BP_OFF_SETUP_SECTS: usize = 0x1f1;
+const BP_OFF_BOOT_FLAG: usize = 0x1fe;
+const BP_OFF_JUMP: usize = 0x200;
+const BP_OFF_HDR_MAGIC: usize = 0x202;
+const BP_OFF_VERSION: usize = 0x206;
+const BP_OFF_TYPE_OF_LOADER: usize = 0x210;
+const BP_OFF_LOADFLAGS: usize = 0x211;
+const BP_OFF_CODE32_START: usize = 0x214;
+const BP_OFF_RAMDISK_IMAGE: usize = 0x218;
+const BP_OFF_RAMDISK_SIZE: usize = 0x21c;
+const BP_OFF_CMDLINE_PTR: usize = 0x228;
+const BP_OFF_INITRD_ADDR_MAX: usize = 0x22c;
+const BP_OFF_KERNEL_ALIGNMENT: usize = 0x230;
+const BP_OFF_RELOCATABLE: usize = 0x234;
+const BP_OFF_XLOADFLAGS: usize = 0x236;
+const BP_OFF_CMDLINE_SIZE: usize = 0x238;
+const BP_OFF_PREF_ADDRESS: usize = 0x258;
+const BP_OFF_INIT_SIZE: usize = 0x260;
+const BP_SETUP_HEADER_MAX_END: usize = 0x290;
+const BP_OFF_E820_TABLE: usize = 0x2d0;
+
+const BZIMAGE_BOOT_FLAG_MAGIC: u16 = 0xAA55;
+const BZIMAGE_LOADFLAG_LOADED_HIGH: u8 = 1 << 0;
+const BZIMAGE_LOADFLAG_CAN_USE_HEAP: u8 = 1 << 7;
+const BZIMAGE_XLF_KERNEL_64: u16 = 1 << 0;
+const BZIMAGE_XLF_CAN_BE_LOADED_ABOVE_4G: u16 = 1 << 1;
+const BZIMAGE_DEFAULT_INITRD_ADDR_MAX: u32 = 0x37ff_ffff;
+const BZIMAGE_DEFAULT_ALIGNMENT: u64 = 0x0020_0000; // 2 MiB
+const BZIMAGE_TYPE_OF_LOADER_KEXEC: u8 = 0xff;
+const FOUR_GIB: u64 = 0x1_0000_0000;
+
+/// Linux x86-64 `struct boot_e820_entry` (20 bytes packed).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootE820Entry {
+    pub addr: u64,
+    pub size: u64,
+    pub entry_type: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<BootE820Entry>() == 20);
+const _: () = assert!(
+    BP_OFF_E820_TABLE + E820_MAX_ENTRIES_ZEROPAGE * core::mem::size_of::<BootE820Entry>()
+        <= BOOT_PARAMS_SIZE
+);
+
+/// Result of parsing a Linux x86-64 `bzImage` with optional initrd and command line.
+#[derive(Debug, Clone)]
+pub struct ParsedBzImage {
+    /// Physical 64-bit entry point (`kernel_phys + 0x200`).
+    pub entry: usize,
+    /// Physical address of the 4 KiB `struct boot_params` zero page (delivered in `rsi`).
+    pub boot_params_phys: u64,
+    /// Physical load address of the extracted 64-bit kernel payload.
+    pub kernel_phys: u64,
+    /// Physical load address of the staged initrd (`0` if absent).
+    pub initrd_phys: u64,
+    /// Physical load address of the NUL-terminated command line (`0` if empty).
+    pub cmdline_phys: u64,
+    /// Non-overlapping, page-aligned segments ready for `machine_kexec` relocation.
+    pub segments: Vec<StagedSegment>,
+}
+
+/// Return `true` if `bytes` begins with a Linux x86-64 `bzImage` boot header
+/// (`0xAA55` boot flag at `0x1fe` and `"HdrS"` signature at `0x202`).
+#[inline]
+pub fn is_bzimage_header(bytes: &[u8]) -> bool {
+    bytes.len() >= BP_OFF_VERSION + 2
+        && u16::from_le_bytes([bytes[BP_OFF_BOOT_FLAG], bytes[BP_OFF_BOOT_FLAG + 1]])
+            == BZIMAGE_BOOT_FLAG_MAGIC
+        && &bytes[BP_OFF_HDR_MAGIC..BP_OFF_HDR_MAGIC + 4] == b"HdrS"
+}
+
+#[inline]
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    val.checked_add(mask).map(|v| v & !mask)
+}
+
+/// Find the lowest `[cand, cand + size)` window inside `ram_spans` that lies
+/// within `[min_addr, max_addr)`, is aligned to `align` (power of two), and
+/// does not overlap any range in `occupied`.
+pub fn find_free_ram_window(
+    ram_spans: &[(u64, u64)],
+    min_addr: u64,
+    max_addr: u64,
+    align: u64,
+    size: u64,
+    occupied: &[(u64, u64)],
+) -> Option<u64> {
+    if size == 0 || !align.is_power_of_two() || min_addr >= max_addr {
+        return None;
+    }
+    for &(span_start, span_end) in ram_spans {
+        let lo = span_start.max(min_addr);
+        let hi = span_end.min(max_addr);
+        if lo >= hi {
+            continue;
+        }
+        let Some(mut cand) = align_up_u64(lo, align) else {
+            continue;
+        };
+        loop {
+            let Some(cand_end) = cand.checked_add(size) else {
+                break;
+            };
+            if cand_end > hi {
+                break;
+            }
+            let mut bumped = None;
+            for &(occ_start, occ_end) in occupied {
+                if cand < occ_end && occ_start < cand_end {
+                    let next = align_up_u64(occ_end, align)?;
+                    bumped = Some(bumped.map_or(next, |cur: u64| cur.max(next)));
+                }
+            }
+            match bumped {
+                Some(next) => cand = next,
+                None => return Some(cand),
+            }
+        }
+    }
+    None
+}
+
+/// Parse a Linux x86-64 `bzImage` image, extract its 64-bit protected/long-mode
+/// payload, place kernel, 4 KiB `struct boot_params`, optional command line,
+/// and optional initrd into non-overlapping usable RAM windows from `ram_spans`,
+/// and populate `boot_params` (`setup_header`, `e820_table`, initrd, cmdline).
+pub fn parse_bzimage_load_segments_with_ram(
+    kernel_bytes: &[u8],
+    initrd_bytes: &[u8],
+    cmdline: &str,
+    ram_spans: &[(u64, u64)],
+) -> Result<ParsedBzImage, SyscallError> {
+    if !is_bzimage_header(kernel_bytes) {
+        return Err(SyscallError::ENOEXEC);
+    }
+    if cmdline.as_bytes().contains(&0) {
+        return Err(SyscallError::EINVAL);
+    }
+
+    let raw_setup_sects = kernel_bytes[BP_OFF_SETUP_SECTS];
+    let setup_sects = if raw_setup_sects == 0 {
+        4usize
+    } else {
+        raw_setup_sects as usize
+    };
+    let payload_offset = setup_sects
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(512))
+        .ok_or(SyscallError::ENOEXEC)?;
+    if payload_offset < 0x400 || payload_offset >= kernel_bytes.len() {
+        return Err(SyscallError::ENOEXEC);
+    }
+
+    // Linux boot protocol requires `0xeb <rel8>` at 0x200 bounding `setup_header`.
+    if kernel_bytes[BP_OFF_JUMP] != 0xeb {
+        return Err(SyscallError::ENOEXEC);
+    }
+    let hdr_end = 0x202usize + (kernel_bytes[BP_OFF_JUMP + 1] as usize);
+    if hdr_end < BP_OFF_CMDLINE_SIZE + 4 || hdr_end > payload_offset {
+        return Err(SyscallError::ENOEXEC);
+    }
+    let setup_hdr_copy_end = hdr_end.min(BP_SETUP_HEADER_MAX_END);
+
+    let version = u16::from_le_bytes([
+        kernel_bytes[BP_OFF_VERSION],
+        kernel_bytes[BP_OFF_VERSION + 1],
+    ]);
+    if version < BZIMAGE_MIN_PROTOCOL_VERSION {
+        return Err(SyscallError::ENOEXEC);
+    }
+
+    let loadflags = kernel_bytes[BP_OFF_LOADFLAGS];
+    if (loadflags & BZIMAGE_LOADFLAG_LOADED_HIGH) == 0 {
+        // Legacy low-loaded zImage (0x10000) is not supported in 64-bit kexec.
+        return Err(SyscallError::ENOEXEC);
+    }
+
+    let xloadflags = if version >= 0x020c && hdr_end >= BP_OFF_XLOADFLAGS + 2 {
+        u16::from_le_bytes([
+            kernel_bytes[BP_OFF_XLOADFLAGS],
+            kernel_bytes[BP_OFF_XLOADFLAGS + 1],
+        ])
+    } else {
+        0
+    };
+    if version >= 0x020c && (xloadflags & BZIMAGE_XLF_KERNEL_64) == 0 {
+        return Err(SyscallError::ENOEXEC);
+    }
+    let can_load_above_4g =
+        version >= 0x020c && (xloadflags & BZIMAGE_XLF_CAN_BE_LOADED_ABOVE_4G) != 0;
+
+    let raw_cmdline_size = u32::from_le_bytes(
+        kernel_bytes[BP_OFF_CMDLINE_SIZE..BP_OFF_CMDLINE_SIZE + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let max_cmdline_size = if raw_cmdline_size == 0 {
+        255usize
+    } else {
+        raw_cmdline_size
+    };
+    if !cmdline.is_empty() {
+        let with_nul = cmdline.len().checked_add(1).ok_or(SyscallError::EINVAL)?;
+        if with_nul > max_cmdline_size || with_nul > KEXEC_MAX_CMDLINE_LEN {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+
+    let code32_start = u32::from_le_bytes(
+        kernel_bytes[BP_OFF_CODE32_START..BP_OFF_CODE32_START + 4]
+            .try_into()
+            .unwrap(),
+    ) as u64;
+    let pref_address = if version >= 0x020a && hdr_end >= BP_OFF_PREF_ADDRESS + 8 {
+        u64::from_le_bytes(
+            kernel_bytes[BP_OFF_PREF_ADDRESS..BP_OFF_PREF_ADDRESS + 8]
+                .try_into()
+                .unwrap(),
+        )
+    } else {
+        code32_start
+    };
+    let raw_init_size = if version >= 0x020a && hdr_end >= BP_OFF_INIT_SIZE + 4 {
+        u32::from_le_bytes(
+            kernel_bytes[BP_OFF_INIT_SIZE..BP_OFF_INIT_SIZE + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize
+    } else {
+        0
+    };
+    let raw_align = u32::from_le_bytes(
+        kernel_bytes[BP_OFF_KERNEL_ALIGNMENT..BP_OFF_KERNEL_ALIGNMENT + 4]
+            .try_into()
+            .unwrap(),
+    ) as u64;
+    let kernel_align = if raw_align == 0 {
+        BZIMAGE_DEFAULT_ALIGNMENT
+    } else {
+        if raw_align < KEXEC_PAGE_SIZE as u64 || !raw_align.is_power_of_two() {
+            return Err(SyscallError::ENOEXEC);
+        }
+        raw_align
+    };
+    let relocatable = kernel_bytes[BP_OFF_RELOCATABLE] != 0;
+    let raw_initrd_max = u32::from_le_bytes(
+        kernel_bytes[BP_OFF_INITRD_ADDR_MAX..BP_OFF_INITRD_ADDR_MAX + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let initrd_max_excl = if can_load_above_4g {
+        KEXEC_MAX_IDENTITY_PHYS
+    } else {
+        let incl = if raw_initrd_max == 0 {
+            BZIMAGE_DEFAULT_INITRD_ADDR_MAX
+        } else {
+            raw_initrd_max
+        };
+        (incl as u64).saturating_add(1).min(FOUR_GIB)
+    };
+
+    let payload = &kernel_bytes[payload_offset..];
+    if (payload.len() as u64) <= BZIMAGE_ENTRY_64_OFFSET {
+        return Err(SyscallError::ENOEXEC);
+    }
+
+    let kernel_memsz = align_up_4k(payload.len().max(raw_init_size))?;
+    let cmdline_data_len = if cmdline.is_empty() {
+        0
+    } else {
+        cmdline.len() + 1
+    };
+    let cmdline_memsz = if cmdline_data_len == 0 {
+        0
+    } else {
+        align_up_4k(cmdline_data_len)?
+    };
+    let initrd_memsz = if initrd_bytes.is_empty() {
+        0
+    } else {
+        align_up_4k(initrd_bytes.len())?
+    };
+
+    let total_bufsz = payload
+        .len()
+        .checked_add(BOOT_PARAMS_SIZE)
+        .and_then(|v| v.checked_add(cmdline_data_len))
+        .and_then(|v| v.checked_add(initrd_bytes.len()))
+        .ok_or(SyscallError::ENOMEM)?;
+    if total_bufsz > KEXEC_MAX_IMAGE_BYTES {
+        return Err(SyscallError::ENOMEM);
+    }
+    let total_memsz = kernel_memsz
+        .checked_add(BOOT_PARAMS_SIZE)
+        .and_then(|v| v.checked_add(cmdline_memsz))
+        .and_then(|v| v.checked_add(initrd_memsz))
+        .ok_or(SyscallError::ENOMEM)?;
+    if total_memsz > KEXEC_MAX_MEMSZ_BYTES {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    if ram_spans.is_empty() {
+        return Err(SyscallError::ENOMEM);
+    }
+    let max_addr = if can_load_above_4g {
+        KEXEC_MAX_IDENTITY_PHYS
+    } else {
+        FOUR_GIB
+    };
+
+    // 1. Place the 64-bit kernel payload: prefer `pref_address` when it lies in
+    //    usable RAM (and is aligned); otherwise relocate if `relocatable_kernel != 0`.
+    let preferred = if pref_address != 0 {
+        pref_address
+    } else {
+        code32_start
+    };
+    let preferred_valid = preferred >= BZIMAGE_MIN_LOAD_ADDR
+        && (preferred & 0xfff) == 0
+        && (!relocatable || (preferred & (kernel_align - 1)) == 0)
+        && preferred
+            .checked_add(kernel_memsz as u64)
+            .is_some_and(|end| {
+                end <= max_addr && mm::is_range_covered_by_spans(preferred, end, ram_spans)
+            });
+
+    let kernel_phys = if preferred_valid {
+        preferred
+    } else if relocatable {
+        find_free_ram_window(
+            ram_spans,
+            BZIMAGE_MIN_LOAD_ADDR,
+            max_addr,
+            kernel_align,
+            kernel_memsz as u64,
+            &[],
+        )
+        .ok_or(SyscallError::ENOMEM)?
+    } else {
+        return Err(SyscallError::ENOMEM);
+    };
+    let mut occupied = [(0u64, 0u64); 4];
+    let mut occ_len = 0usize;
+    occupied[occ_len] = (kernel_phys, kernel_phys + kernel_memsz as u64);
+    occ_len += 1;
+
+    // 2. Place the 4 KiB `struct boot_params` zero page.
+    let boot_params_phys = find_free_ram_window(
+        ram_spans,
+        BZIMAGE_MIN_LOAD_ADDR,
+        max_addr,
+        KEXEC_PAGE_SIZE as u64,
+        BOOT_PARAMS_SIZE as u64,
+        &occupied[..occ_len],
+    )
+    .ok_or(SyscallError::ENOMEM)?;
+    occupied[occ_len] = (boot_params_phys, boot_params_phys + BOOT_PARAMS_SIZE as u64);
+    occ_len += 1;
+
+    // 3. Place optional NUL-terminated command line.
+    let cmdline_phys = if cmdline_memsz > 0 {
+        let addr = find_free_ram_window(
+            ram_spans,
+            BZIMAGE_MIN_LOAD_ADDR,
+            max_addr,
+            KEXEC_PAGE_SIZE as u64,
+            cmdline_memsz as u64,
+            &occupied[..occ_len],
+        )
+        .ok_or(SyscallError::ENOMEM)?;
+        occupied[occ_len] = (addr, addr + cmdline_memsz as u64);
+        occ_len += 1;
+        addr
+    } else {
+        0
+    };
+
+    // 4. Place optional initrd within `[BZIMAGE_MIN_LOAD_ADDR, initrd_max_excl)`.
+    let initrd_phys = if initrd_memsz > 0 {
+        let addr = find_free_ram_window(
+            ram_spans,
+            BZIMAGE_MIN_LOAD_ADDR,
+            initrd_max_excl,
+            KEXEC_PAGE_SIZE as u64,
+            initrd_memsz as u64,
+            &occupied[..occ_len],
+        )
+        .ok_or(SyscallError::ENOMEM)?;
+        addr
+    } else {
+        0
+    };
+
+    // 5. Build the 4 KiB Linux x86-64 `struct boot_params` zero page.
+    let mut bp = Vec::new();
+    bp.try_reserve_exact(BOOT_PARAMS_SIZE)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    bp.resize(BOOT_PARAMS_SIZE, 0);
+    bp[BP_OFF_SETUP_SECTS..setup_hdr_copy_end]
+        .copy_from_slice(&kernel_bytes[BP_OFF_SETUP_SECTS..setup_hdr_copy_end]);
+
+    bp[BP_OFF_TYPE_OF_LOADER] = BZIMAGE_TYPE_OF_LOADER_KEXEC;
+    bp[BP_OFF_LOADFLAGS] =
+        (loadflags | BZIMAGE_LOADFLAG_LOADED_HIGH) & !BZIMAGE_LOADFLAG_CAN_USE_HEAP;
+    if kernel_phys < FOUR_GIB {
+        bp[BP_OFF_CODE32_START..BP_OFF_CODE32_START + 4]
+            .copy_from_slice(&(kernel_phys as u32).to_le_bytes());
+    }
+
+    if initrd_memsz > 0 {
+        let len_u64 = initrd_bytes.len() as u64;
+        bp[BP_OFF_RAMDISK_IMAGE..BP_OFF_RAMDISK_IMAGE + 4]
+            .copy_from_slice(&(initrd_phys as u32).to_le_bytes());
+        bp[BP_OFF_EXT_RAMDISK_IMAGE..BP_OFF_EXT_RAMDISK_IMAGE + 4]
+            .copy_from_slice(&((initrd_phys >> 32) as u32).to_le_bytes());
+        bp[BP_OFF_RAMDISK_SIZE..BP_OFF_RAMDISK_SIZE + 4]
+            .copy_from_slice(&(len_u64 as u32).to_le_bytes());
+        bp[BP_OFF_EXT_RAMDISK_SIZE..BP_OFF_EXT_RAMDISK_SIZE + 4]
+            .copy_from_slice(&((len_u64 >> 32) as u32).to_le_bytes());
+    } else {
+        bp[BP_OFF_RAMDISK_IMAGE..BP_OFF_RAMDISK_IMAGE + 4].fill(0);
+        bp[BP_OFF_EXT_RAMDISK_IMAGE..BP_OFF_EXT_RAMDISK_IMAGE + 4].fill(0);
+        bp[BP_OFF_RAMDISK_SIZE..BP_OFF_RAMDISK_SIZE + 4].fill(0);
+        bp[BP_OFF_EXT_RAMDISK_SIZE..BP_OFF_EXT_RAMDISK_SIZE + 4].fill(0);
+    }
+
+    if cmdline_memsz > 0 {
+        bp[BP_OFF_CMDLINE_PTR..BP_OFF_CMDLINE_PTR + 4]
+            .copy_from_slice(&(cmdline_phys as u32).to_le_bytes());
+        bp[BP_OFF_EXT_CMDLINE_PTR..BP_OFF_EXT_CMDLINE_PTR + 4]
+            .copy_from_slice(&((cmdline_phys >> 32) as u32).to_le_bytes());
+    } else {
+        bp[BP_OFF_CMDLINE_PTR..BP_OFF_CMDLINE_PTR + 4].fill(0);
+        bp[BP_OFF_EXT_CMDLINE_PTR..BP_OFF_EXT_CMDLINE_PTR + 4].fill(0);
+    }
+
+    let mut e820_count = 0usize;
+    for &(span_start, span_end) in ram_spans {
+        if e820_count >= E820_MAX_ENTRIES_ZEROPAGE {
+            break;
+        }
+        if span_end <= span_start {
+            continue;
+        }
+        let off = BP_OFF_E820_TABLE + e820_count * core::mem::size_of::<BootE820Entry>();
+        let size = span_end - span_start;
+        bp[off..off + 8].copy_from_slice(&span_start.to_le_bytes());
+        bp[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
+        bp[off + 16..off + 20].copy_from_slice(&E820_TYPE_RAM.to_le_bytes());
+        e820_count += 1;
+    }
+    bp[BP_OFF_E820_ENTRIES] = e820_count as u8;
+
+    // 6. Assemble non-overlapping StagedSegments.
+    let seg_count = 2 + usize::from(cmdline_memsz > 0) + usize::from(initrd_memsz > 0);
+    let mut segments = Vec::new();
+    segments
+        .try_reserve_exact(seg_count)
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let mut kernel_data = Vec::new();
+    kernel_data
+        .try_reserve_exact(payload.len())
+        .map_err(|_| SyscallError::ENOMEM)?;
+    kernel_data.extend_from_slice(payload);
+    segments.push(StagedSegment {
+        mem: kernel_phys as usize,
+        memsz: kernel_memsz,
+        data: kernel_data,
+    });
+
+    segments.push(StagedSegment {
+        mem: boot_params_phys as usize,
+        memsz: BOOT_PARAMS_SIZE,
+        data: bp,
+    });
+
+    if cmdline_memsz > 0 {
+        let mut cmd_data = Vec::new();
+        cmd_data
+            .try_reserve_exact(cmdline_data_len)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        cmd_data.extend_from_slice(cmdline.as_bytes());
+        cmd_data.push(0);
+        segments.push(StagedSegment {
+            mem: cmdline_phys as usize,
+            memsz: cmdline_memsz,
+            data: cmd_data,
+        });
+    }
+
+    if initrd_memsz > 0 {
+        let mut rd_data = Vec::new();
+        rd_data
+            .try_reserve_exact(initrd_bytes.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        rd_data.extend_from_slice(initrd_bytes);
+        segments.push(StagedSegment {
+            mem: initrd_phys as usize,
+            memsz: initrd_memsz,
+            data: rd_data,
+        });
+    }
+
+    let entry = kernel_phys
+        .checked_add(BZIMAGE_ENTRY_64_OFFSET)
+        .ok_or(SyscallError::ENOEXEC)? as usize;
+
+    Ok(ParsedBzImage {
+        entry,
+        boot_params_phys,
+        kernel_phys,
+        initrd_phys,
+        cmdline_phys,
+        segments,
+    })
+}
+
+/// Parse a Linux x86-64 `bzImage` image using the live kernel's recorded UEFI
+/// usable physical RAM spans (`mm::copy_usable_ram_spans`).
+pub fn parse_bzimage_load_segments(
+    kernel_bytes: &[u8],
+    initrd_bytes: &[u8],
+    cmdline: &str,
+) -> Result<ParsedBzImage, SyscallError> {
+    let mut ram_spans = [(0u64, 0u64); E820_MAX_ENTRIES_ZEROPAGE];
+    let count = mm::copy_usable_ram_spans(&mut ram_spans);
+    parse_bzimage_load_segments_with_ram(kernel_bytes, initrd_bytes, cmdline, &ram_spans[..count])
+}
+
 /// Snapshot metadata about the currently staged image for diagnostics/kdump.
 pub fn loaded_image_summary(on_crash: bool) -> Option<(usize, usize, usize)> {
     let guard = if on_crash {
@@ -574,6 +1135,14 @@ pub fn validate_image_for_execution(
         .map_err(|_| SyscallError::ENOMEM)?;
     let mut total_memsz: usize = 0;
     let mut entry_in_staged_payload = false;
+    let need_boot_params = image.boot_params_phys != 0;
+    if need_boot_params
+        && ((image.boot_params_phys & 0xfff) != 0
+            || image.boot_params_phys >= KEXEC_MAX_IDENTITY_PHYS)
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut boot_params_in_staged_payload = !need_boot_params;
 
     for (i, seg) in image.segments.iter().enumerate() {
         if (seg.mem & 0xfff) != 0 || (seg.memsz & 0xfff) != 0 || seg.memsz == 0 {
@@ -604,14 +1173,21 @@ pub fn validate_image_for_execution(
             if entry_u64 >= start && entry_u64 < payload_end {
                 entry_in_staged_payload = true;
             }
+            if need_boot_params {
+                if let Some(bp_end) = image.boot_params_phys.checked_add(BOOT_PARAMS_SIZE as u64) {
+                    if image.boot_params_phys >= start && bp_end <= payload_end {
+                        boot_params_in_staged_payload = true;
+                    }
+                }
+            }
         }
         ranges.push((start, end));
     }
 
-    // Require `entry` to fall inside staged payload bytes of a destination
-    // segment so the trampoline never jumps to arbitrary/uninitialized RAM and
-    // the preparation allocator can never reuse the entry page for control data.
-    if !entry_in_staged_payload {
+    // Require `entry` (and `boot_params_phys`, when nonzero) to fall inside staged
+    // payload bytes of a destination segment so the trampoline never jumps to or
+    // passes arbitrary/uninitialized RAM in `rsi`.
+    if !entry_in_staged_payload || !boot_params_in_staged_payload {
         return Err(SyscallError::EINVAL);
     }
 
@@ -767,6 +1343,7 @@ mod machine {
         src_pages: Vec<PhysFrame<Size4KiB>>,
         pt_frames: Vec<PhysFrame<Size4KiB>>,
         entry_phys: u64,
+        boot_params_phys: u64,
     }
 
     impl PreparedKexecPlan {
@@ -1071,6 +1648,7 @@ mod machine {
             src_pages: Vec::new(),
             pt_frames,
             entry_phys: image.entry as u64,
+            boot_params_phys: image.boot_params_phys,
         };
 
         // 3. Stage each segment's non-zero pages into overlap-safe physical frames
@@ -1312,6 +1890,7 @@ mod machine {
         let control_page_phys = plan.control_page_phys();
         let indirection_head_phys = plan.indirection_head_phys();
         let entry_phys = plan.entry_phys;
+        let boot_params_phys = plan.boot_params_phys;
 
         // If execute succeeds it transfers control to the new kernel and never
         // returns. If peer-CPU halt times out without halting any peer, it
@@ -1322,6 +1901,7 @@ mod machine {
                 control_page_phys,
                 indirection_head_phys,
                 entry_phys,
+                boot_params_phys,
                 on_crash,
             )
         };
@@ -1365,6 +1945,7 @@ mod machine {
         let control_page_phys = plan.control_page_phys();
         let indirection_head_phys = plan.indirection_head_phys();
         let entry_phys = plan.entry_phys;
+        let boot_params_phys = plan.boot_params_phys;
 
         // Avoid touching buddy_allocator in panic context even if peer stop
         // times out and returns.
@@ -1375,6 +1956,7 @@ mod machine {
                 control_page_phys,
                 indirection_head_phys,
                 entry_phys,
+                boot_params_phys,
                 true,
             )
         };
@@ -1511,6 +2093,7 @@ mod tests {
         });
         install_image(StagedKexecImage {
             entry: 0x200000,
+            boot_params_phys: 0,
             on_crash: false,
             preserve_context: false,
             segments: segs,
@@ -1563,6 +2146,7 @@ mod tests {
         // before the point of no return.
         let high_entry = StagedKexecImage {
             entry: 0xffff_ffff_8010_0000usize,
+            boot_params_phys: 0,
             on_crash: false,
             preserve_context: false,
             segments: alloc::vec![StagedSegment {
@@ -1807,6 +2391,7 @@ mod tests {
         let gen = AtomicU64::new(7);
         let img = StagedKexecImage {
             entry: 0x20_0000,
+            boot_params_phys: 0,
             on_crash: false,
             preserve_context: false,
             segments: alloc::vec![StagedSegment {
@@ -1862,5 +2447,272 @@ mod tests {
         );
         assert!(PRE_HANDOFF_CALLED.load(Ordering::SeqCst));
         unload_image(false);
+    }
+
+    #[test]
+    fn kexec_bzimage_parses_payload_builds_boot_params_and_rejects_malformed() {
+        let make_bzimage = |setup_sects: u8,
+                            version: u16,
+                            loadflags: u8,
+                            xloadflags: u16,
+                            relocatable: u8,
+                            pref_addr: u64,
+                            init_size: u32,
+                            payload_len: usize|
+         -> Vec<u8> {
+            let sects = if setup_sects == 0 {
+                4usize
+            } else {
+                setup_sects as usize
+            };
+            let payload_off = (sects + 1) * 512;
+            let mut img = alloc::vec![0u8; payload_off + payload_len];
+            img[BP_OFF_SETUP_SECTS] = setup_sects;
+            img[BP_OFF_BOOT_FLAG..BP_OFF_BOOT_FLAG + 2]
+                .copy_from_slice(&BZIMAGE_BOOT_FLAG_MAGIC.to_le_bytes());
+            img[BP_OFF_JUMP] = 0xeb;
+            img[BP_OFF_JUMP + 1] = 0x66; // hdr_end = 0x268 (covers init_size at 0x260..0x264)
+            img[BP_OFF_HDR_MAGIC..BP_OFF_HDR_MAGIC + 4].copy_from_slice(b"HdrS");
+            img[BP_OFF_VERSION..BP_OFF_VERSION + 2].copy_from_slice(&version.to_le_bytes());
+            img[BP_OFF_LOADFLAGS] = loadflags;
+            img[BP_OFF_CODE32_START..BP_OFF_CODE32_START + 4]
+                .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+            img[BP_OFF_INITRD_ADDR_MAX..BP_OFF_INITRD_ADDR_MAX + 4]
+                .copy_from_slice(&0x37ff_ffffu32.to_le_bytes());
+            img[BP_OFF_KERNEL_ALIGNMENT..BP_OFF_KERNEL_ALIGNMENT + 4]
+                .copy_from_slice(&0x0020_0000u32.to_le_bytes());
+            img[BP_OFF_RELOCATABLE] = relocatable;
+            img[BP_OFF_XLOADFLAGS..BP_OFF_XLOADFLAGS + 2]
+                .copy_from_slice(&xloadflags.to_le_bytes());
+            img[BP_OFF_CMDLINE_SIZE..BP_OFF_CMDLINE_SIZE + 4]
+                .copy_from_slice(&2048u32.to_le_bytes());
+            img[BP_OFF_PREF_ADDRESS..BP_OFF_PREF_ADDRESS + 8]
+                .copy_from_slice(&pref_addr.to_le_bytes());
+            img[BP_OFF_INIT_SIZE..BP_OFF_INIT_SIZE + 4].copy_from_slice(&init_size.to_le_bytes());
+            for (i, b) in img[payload_off..].iter_mut().enumerate() {
+                *b = ((i * 7 + 3) & 0xff) as u8;
+            }
+            img
+        };
+
+        // 1. Valid relocatable 64-bit bzImage (protocol 2.12) with initrd + cmdline + E820 spans.
+        let ram_spans = [
+            (0x0010_0000u64, 0x0400_0000u64),
+            (0x1_0000_0000u64, 0x1_4000_0000u64),
+        ];
+        let bz = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH | BZIMAGE_LOADFLAG_CAN_USE_HEAP,
+            BZIMAGE_XLF_KERNEL_64,
+            1,
+            0x0100_0000,
+            0x0001_0000,
+            0x3000,
+        );
+        let initrd = alloc::vec![0x5au8; 5000];
+        let cmdline = "console=ttyS0 root=/dev/vda1 quiet";
+        let parsed =
+            parse_bzimage_load_segments_with_ram(&bz, &initrd, cmdline, &ram_spans).unwrap();
+        assert_eq!(parsed.kernel_phys, 0x0100_0000);
+        assert_eq!(parsed.entry as u64, 0x0100_0000 + BZIMAGE_ENTRY_64_OFFSET);
+        assert_eq!(parsed.segments.len(), 4);
+        assert_eq!(parsed.segments[0].memsz, 0x0001_0000);
+        assert_eq!(parsed.segments[0].data.len(), 0x3000);
+        assert_eq!(parsed.boot_params_phys & 0xfff, 0);
+        assert_ne!(parsed.cmdline_phys, 0);
+        assert_ne!(parsed.initrd_phys, 0);
+
+        // Verify boot_params fields (type_of_loader, loadflags, initrd, cmdline, e820_table).
+        let bp = &parsed.segments[1].data;
+        assert_eq!(bp.len(), BOOT_PARAMS_SIZE);
+        assert_eq!(bp[BP_OFF_TYPE_OF_LOADER], BZIMAGE_TYPE_OF_LOADER_KEXEC);
+        assert_eq!(bp[BP_OFF_LOADFLAGS] & BZIMAGE_LOADFLAG_LOADED_HIGH, 1);
+        assert_eq!(bp[BP_OFF_LOADFLAGS] & BZIMAGE_LOADFLAG_CAN_USE_HEAP, 0);
+        assert_eq!(
+            u32::from_le_bytes(
+                bp[BP_OFF_RAMDISK_IMAGE..BP_OFF_RAMDISK_IMAGE + 4]
+                    .try_into()
+                    .unwrap()
+            ) as u64,
+            parsed.initrd_phys
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                bp[BP_OFF_RAMDISK_SIZE..BP_OFF_RAMDISK_SIZE + 4]
+                    .try_into()
+                    .unwrap()
+            ) as usize,
+            initrd.len()
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                bp[BP_OFF_CMDLINE_PTR..BP_OFF_CMDLINE_PTR + 4]
+                    .try_into()
+                    .unwrap()
+            ) as u64,
+            parsed.cmdline_phys
+        );
+        assert_eq!(bp[BP_OFF_E820_ENTRIES], 2);
+        let e0_addr = u64::from_le_bytes(
+            bp[BP_OFF_E820_TABLE..BP_OFF_E820_TABLE + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let e0_size = u64::from_le_bytes(
+            bp[BP_OFF_E820_TABLE + 8..BP_OFF_E820_TABLE + 16]
+                .try_into()
+                .unwrap(),
+        );
+        let e0_type = u32::from_le_bytes(
+            bp[BP_OFF_E820_TABLE + 16..BP_OFF_E820_TABLE + 20]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            (e0_addr, e0_size, e0_type),
+            (0x0010_0000, 0x03f0_0000, E820_TYPE_RAM)
+        );
+
+        // Execution validation must accept the staged image and reject an unmapped boot_params_phys.
+        let staged_img = StagedKexecImage {
+            entry: parsed.entry,
+            boot_params_phys: parsed.boot_params_phys,
+            on_crash: false,
+            preserve_context: false,
+            segments: parsed.segments.clone(),
+            cmdline: String::from(cmdline),
+            initrd_bytes: initrd.len(),
+        };
+        assert!(validate_image_for_execution(&staged_img).is_ok());
+        assert_eq!(
+            validate_image_for_execution(&StagedKexecImage {
+                boot_params_phys: 0x0300_0000,
+                ..staged_img
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // 2. Above-4 GiB loading populates ext_ramdisk_image and ext_cmd_line_ptr.
+        let high_only_ram = [(0x1_0000_0000u64, 0x1_1000_0000u64)];
+        let bz_above_4g = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            BZIMAGE_XLF_KERNEL_64 | BZIMAGE_XLF_CAN_BE_LOADED_ABOVE_4G,
+            1,
+            0x0100_0000,
+            0x4000,
+            0x2000,
+        );
+        let parsed_hi =
+            parse_bzimage_load_segments_with_ram(&bz_above_4g, &initrd, cmdline, &high_only_ram)
+                .unwrap();
+        assert!(parsed_hi.kernel_phys >= FOUR_GIB);
+        assert!(parsed_hi.boot_params_phys >= FOUR_GIB);
+        let bp_hi = &parsed_hi.segments[1].data;
+        assert_eq!(
+            u32::from_le_bytes(
+                bp_hi[BP_OFF_EXT_RAMDISK_IMAGE..BP_OFF_EXT_RAMDISK_IMAGE + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            (parsed_hi.initrd_phys >> 32) as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                bp_hi[BP_OFF_EXT_CMDLINE_PTR..BP_OFF_EXT_CMDLINE_PTR + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            (parsed_hi.cmdline_phys >> 32) as u32
+        );
+
+        // 3. Reject malformed/unsupported bzImages cleanly.
+        // Missing XLF_KERNEL_64 on v2.12+.
+        let no_64 = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            0,
+            1,
+            0x0100_0000,
+            0x4000,
+            0x2000,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&no_64, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Protocol too old (< 2.06).
+        let old_proto = make_bzimage(
+            4,
+            0x0205,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            0,
+            1,
+            0x0100_0000,
+            0x4000,
+            0x2000,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&old_proto, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Legacy zImage (LOADED_HIGH clear).
+        let legacy_z = make_bzimage(
+            4,
+            0x020c,
+            0,
+            BZIMAGE_XLF_KERNEL_64,
+            1,
+            0x0100_0000,
+            0x4000,
+            0x2000,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&legacy_z, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Truncated payload (<= 0x200 bytes cannot contain 64-bit entry).
+        let trunc = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            BZIMAGE_XLF_KERNEL_64,
+            1,
+            0x0100_0000,
+            0x4000,
+            0x200,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&trunc, &[], "", &ram_spans),
+            Err(SyscallError::ENOEXEC)
+        ));
+        // Non-relocatable bzImage whose preferred load address is not in usable RAM.
+        let non_reloc = make_bzimage(
+            4,
+            0x020c,
+            BZIMAGE_LOADFLAG_LOADED_HIGH,
+            BZIMAGE_XLF_KERNEL_64,
+            0,
+            0x2000_0000,
+            0x4000,
+            0x2000,
+        );
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&non_reloc, &[], "", &ram_spans),
+            Err(SyscallError::ENOMEM)
+        ));
+        // Interior NUL or oversized cmdline rejected with EINVAL.
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&bz, &[], "abc\0def", &ram_spans),
+            Err(SyscallError::EINVAL)
+        ));
+        let long_cmd = "a".repeat(2048); // 2048 + NUL > cmdline_size(2048)
+        assert!(matches!(
+            parse_bzimage_load_segments_with_ram(&bz, &[], &long_cmd, &ram_spans),
+            Err(SyscallError::EINVAL)
+        ));
     }
 }

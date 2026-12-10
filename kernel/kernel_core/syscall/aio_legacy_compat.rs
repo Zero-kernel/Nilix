@@ -1228,6 +1228,7 @@ pub(super) fn sys_kexec_load(
 
     kexec::install_image_checked(StagedKexecImage {
         entry,
+        boot_params_phys: 0,
         on_crash,
         preserve_context,
         segments: staged,
@@ -1292,6 +1293,9 @@ pub(super) fn sys_kexec_file_load(
             return Err(SyscallError::EINVAL);
         }
         let trimmed = &raw[..raw.len().saturating_sub(1)];
+        if trimmed.contains(&0) {
+            return Err(SyscallError::EINVAL);
+        }
         let s = core::str::from_utf8(trimmed).map_err(|_| SyscallError::EINVAL)?;
         let mut out = alloc::string::String::new();
         out.try_reserve(s.len()).map_err(|_| SyscallError::ENOMEM)?;
@@ -1322,6 +1326,27 @@ pub(super) fn sys_kexec_file_load(
         Ok(out)
     };
 
+    let kernel_bytes = read_fd_bounded(kernel_fd, KEXEC_MAX_IMAGE_BYTES)?;
+    if kexec::is_bzimage_header(&kernel_bytes) {
+        let initrd_bytes = if has_initrd {
+            read_fd_bounded(initrd_fd, KEXEC_MAX_IMAGE_BYTES)?
+        } else {
+            Vec::new()
+        };
+        let parsed =
+            kexec::parse_bzimage_load_segments(&kernel_bytes, &initrd_bytes, &cmdline_str)?;
+        kexec::install_image_checked(StagedKexecImage {
+            entry: parsed.entry,
+            boot_params_phys: parsed.boot_params_phys,
+            on_crash,
+            preserve_context: false,
+            segments: parsed.segments,
+            cmdline: cmdline_str,
+            initrd_bytes: initrd_bytes.len(),
+        })?;
+        return Ok(0);
+    }
+
     // Direct identity-mapped 64-bit ELF64 handoff does not define an initrd or
     // boot-params cmdline protocol; reject non-empty boot arguments explicitly
     // rather than silently discarding them at load time.
@@ -1329,11 +1354,11 @@ pub(super) fn sys_kexec_file_load(
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    let kernel_bytes = read_fd_bounded(kernel_fd, KEXEC_MAX_IMAGE_BYTES)?;
     let (entry, staged) = kexec::parse_elf64_load_segments(&kernel_bytes)?;
 
     kexec::install_image_checked(StagedKexecImage {
         entry,
+        boot_params_phys: 0,
         on_crash,
         preserve_context: false,
         segments: staged,

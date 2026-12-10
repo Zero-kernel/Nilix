@@ -26,6 +26,7 @@ core::arch::global_asm!(
     //   rdx = indirection_head_phys (identity VA of first indirection page)
     //   rcx = entry_phys (identity VA of target kernel entry point)
     //   r8  = control_stack_top (control_page_phys + 4096)
+    //   r9  = boot_params_phys (0 for raw ELF64, 4 KiB zero-page PA for Linux bzImage)
     "cli",
     "mov cr3, rdi",
     "jmp rsi",
@@ -47,8 +48,11 @@ core::arch::global_asm!(
     //   rdx = indirection_head_phys
     //   rcx = entry_phys
     //   r8  = control_stack_top
+    //   r9  = boot_params_phys (delivered in rsi on target entry)
     "cli",
     "mov rsp, r8",
+    // Preserve Linux x86-64 boot_params physical pointer across relocation.
+    "mov r12, r9",
     // Clear CR4.PGE (bit 7), CR4.PCIDE (bit 17), CR4.SMEP (bit 20),
     // CR4.SMAP (bit 21), and CR4.CET (bit 23). CR3 already holds PCID 0
     // (bits 11:0 == 0), so clearing CR4.PCIDE is architecturally safe.
@@ -107,12 +111,14 @@ core::arch::global_asm!(
     "mov r10, rdi",
     "jmp 1b",
     "5:",
-    // Clean x86-64 handoff: zero all GPRs except r11 (target entry) and jump.
+    // Clean Linux x86-64 64-bit boot protocol handoff: deliver
+    // `rsi = boot_params_phys` (0 for raw ELF64 images), zero all other GPRs
+    // except `r11` (target entry point), and jump.
+    "mov rsi, r12",
     "xor eax, eax",
     "xor ebx, ebx",
     "xor ecx, ecx",
     "xor edx, edx",
-    "xor esi, esi",
     "xor edi, edi",
     "xor ebp, ebp",
     "xor r8d, r8d",
@@ -373,6 +379,7 @@ pub unsafe fn execute_machine_kexec(
     control_page_phys: u64,
     indirection_head_phys: u64,
     entry_phys: u64,
+    boot_params_phys: u64,
     on_crash: bool,
 ) -> kernel_core::syscall::SyscallError {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -436,7 +443,7 @@ pub unsafe fn execute_machine_kexec(
 
         // 7. Invoke the transition stub (mapped in both the active kernel CR3
         //    and `pml4_phys`) to switch CR3 and jump to `control_page_phys`.
-        let switch_fn: extern "C" fn(u64, u64, u64, u64, u64) -> ! =
+        let switch_fn: extern "C" fn(u64, u64, u64, u64, u64, u64) -> ! =
             core::mem::transmute(&raw const kexec_switch_and_jump);
         let control_stack_top = control_page_phys + kernel_core::kexec::KEXEC_PAGE_SIZE as u64;
         switch_fn(
@@ -445,6 +452,7 @@ pub unsafe fn execute_machine_kexec(
             indirection_head_phys,
             entry_phys,
             control_stack_top,
+            boot_params_phys,
         )
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -454,6 +462,7 @@ pub unsafe fn execute_machine_kexec(
             control_page_phys,
             indirection_head_phys,
             entry_phys,
+            boot_params_phys,
             on_crash,
         );
         kernel_core::syscall::SyscallError::ENOSYS
@@ -491,7 +500,8 @@ mod tests {
             code.windows(3).any(|w| w == [0x41, 0xff, 0xe3]),
             "relocate_kernel must end with `jmp r11` (41 ff e3)"
         );
-        // Verify `rep movsq` (`f3 48 a5`) and `rep stosq` (`f3 48 ab`) are present.
+        // Verify `rep movsq` (`f3 48 a5`), `rep stosq` (`f3 48 ab`), and Linux
+        // `boot_params` preservation (`mov r12, r9` = `4d 89 cc`, `mov rsi, r12` = `4c 89 e6`).
         assert!(
             code.windows(3).any(|w| w == [0xf3, 0x48, 0xa5]),
             "relocate_kernel must include `rep movsq` (f3 48 a5)"
@@ -499,6 +509,14 @@ mod tests {
         assert!(
             code.windows(3).any(|w| w == [0xf3, 0x48, 0xab]),
             "relocate_kernel must include `rep stosq` (f3 48 ab)"
+        );
+        assert!(
+            code.windows(3).any(|w| w == [0x4d, 0x89, 0xcc]),
+            "relocate_kernel must preserve boot_params_phys via `mov r12, r9` (4d 89 cc)"
+        );
+        assert!(
+            code.windows(3).any(|w| w == [0x4c, 0x89, 0xe6]),
+            "relocate_kernel must load `rsi = boot_params_phys` via `mov rsi, r12` (4c 89 e6)"
         );
 
         let (sw_start, sw_end) = switch_stub_va_range();

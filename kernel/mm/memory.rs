@@ -1281,6 +1281,20 @@ pub fn is_usable_ram_range(start: u64, end: u64) -> bool {
     is_range_covered_by_spans(start, end, &spans[..count])
 }
 
+/// Copy up to `out.len()` merged writable physical RAM spans `(start, end)`
+/// recorded from the boot memory map (e.g. for building Linux `e820_table` in
+/// `kexec_file_load` `boot_params`). Returns the number of spans written.
+pub fn copy_usable_ram_spans(out: &mut [(u64, u64)]) -> usize {
+    if out.is_empty() || !USABLE_RAM_INITIALIZED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let guard = USABLE_RAM_SPANS.lock();
+    let (ref spans, count) = *guard;
+    let n = count.min(out.len());
+    out[..n].copy_from_slice(&spans[..n]);
+    n
+}
+
 /// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
 /// regions inside `[MIN_SAFE_ADDRESS, map_limit)`.
 ///
