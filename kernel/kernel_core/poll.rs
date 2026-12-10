@@ -379,6 +379,13 @@ impl OwnedDirectRw {
         }
     }
 
+    /// Return `true` when this direct handle wraps an inline buffered VFS file
+    /// descriptor rather than a pipe or pseudo-descriptor (`OwnedDirectRwInner::Raw`).
+    #[inline]
+    pub fn is_buffered_file(&self) -> bool {
+        matches!(self.inner, OwnedDirectRwInner::Inline { .. })
+    }
+
     #[inline]
     pub fn read_with_commit(
         &self,

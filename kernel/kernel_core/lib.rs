@@ -77,6 +77,7 @@ pub mod exception_table;
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
 pub use mm::fallible_map;
+pub mod bdi_flush;
 pub mod epoll;
 pub mod evdev;
 pub mod event_fd;
