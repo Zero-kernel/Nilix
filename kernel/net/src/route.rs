@@ -5,6 +5,7 @@
 //! validation and interface flag constants (`IFF_*`, `RTF_*`).
 
 use alloc::vec::Vec;
+use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::Ipv6Addr;
@@ -481,6 +482,389 @@ impl RouteTable {
     }
 }
 
+// ============================================================================
+// Lockless Generation-Stamped RCU/Seqlock FIB Snapshot (`FibRcuTable`)
+// ============================================================================
+
+/// Maximum bounded seqlock retries before a reader falls back to the writer lock.
+const FIB_SEQLOCK_MAX_RETRIES: usize = 16;
+
+struct AtomicFibV4Slot {
+    /// `[0..32]` dst IPv4 (be u32), `[32..40]` prefix_len, `[40]` has_gw, `[48..64]` flags.
+    w0: AtomicU64,
+    /// `[0..32]` gateway IPv4 (be u32), `[32..64]` ifindex.
+    w1: AtomicU64,
+    /// `[0..32]` metric.
+    w2: AtomicU64,
+}
+
+impl AtomicFibV4Slot {
+    const fn zeroed() -> Self {
+        Self {
+            w0: AtomicU64::new(0),
+            w1: AtomicU64::new(0),
+            w2: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn store(&self, e: Ipv4RouteEntry) {
+        let dst_u32 = u32::from_be_bytes(e.dst.0) as u64;
+        let (has_gw, gw_u32) = match e.gateway {
+            Some(g) => (1u64, u32::from_be_bytes(g.0) as u64),
+            None => (0u64, 0u64),
+        };
+        let w0 =
+            dst_u32 | ((e.prefix_len as u64) << 32) | (has_gw << 40) | ((e.flags as u64) << 48);
+        let w1 = gw_u32 | ((e.ifindex as u64) << 32);
+        self.w0.store(w0, Ordering::Relaxed);
+        self.w1.store(w1, Ordering::Relaxed);
+        self.w2.store(e.metric as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(&self) -> Ipv4RouteEntry {
+        let w0 = self.w0.load(Ordering::Relaxed);
+        let w1 = self.w1.load(Ordering::Relaxed);
+        let w2 = self.w2.load(Ordering::Relaxed);
+        let dst = Ipv4Addr((w0 as u32).to_be_bytes());
+        let prefix_len = ((w0 >> 32) & 0xff) as u8;
+        let has_gw = ((w0 >> 40) & 1) != 0;
+        let flags = ((w0 >> 48) & 0xffff) as u16;
+        let gateway = if has_gw {
+            Some(Ipv4Addr((w1 as u32).to_be_bytes()))
+        } else {
+            None
+        };
+        let ifindex = (w1 >> 32) as u32;
+        let metric = w2 as u32;
+        Ipv4RouteEntry {
+            dst,
+            prefix_len,
+            gateway,
+            ifindex,
+            metric,
+            flags,
+        }
+    }
+}
+
+struct AtomicFibV6Slot {
+    dst_hi: AtomicU64,
+    dst_lo: AtomicU64,
+    gw_hi: AtomicU64,
+    gw_lo: AtomicU64,
+    /// `[0..8]` prefix_len, `[8]` has_gw, `[16..32]` flags, `[32..64]` ifindex.
+    meta: AtomicU64,
+    metric: AtomicU64,
+}
+
+impl AtomicFibV6Slot {
+    const fn zeroed() -> Self {
+        Self {
+            dst_hi: AtomicU64::new(0),
+            dst_lo: AtomicU64::new(0),
+            gw_hi: AtomicU64::new(0),
+            gw_lo: AtomicU64::new(0),
+            meta: AtomicU64::new(0),
+            metric: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn store(&self, e: Ipv6RouteEntry) {
+        let dst_hi = u64::from_be_bytes([
+            e.dst.0[0], e.dst.0[1], e.dst.0[2], e.dst.0[3], e.dst.0[4], e.dst.0[5], e.dst.0[6],
+            e.dst.0[7],
+        ]);
+        let dst_lo = u64::from_be_bytes([
+            e.dst.0[8],
+            e.dst.0[9],
+            e.dst.0[10],
+            e.dst.0[11],
+            e.dst.0[12],
+            e.dst.0[13],
+            e.dst.0[14],
+            e.dst.0[15],
+        ]);
+        let (has_gw, gw_hi, gw_lo) = match e.gateway {
+            Some(g) => (
+                1u64,
+                u64::from_be_bytes([
+                    g.0[0], g.0[1], g.0[2], g.0[3], g.0[4], g.0[5], g.0[6], g.0[7],
+                ]),
+                u64::from_be_bytes([
+                    g.0[8], g.0[9], g.0[10], g.0[11], g.0[12], g.0[13], g.0[14], g.0[15],
+                ]),
+            ),
+            None => (0u64, 0u64, 0u64),
+        };
+        let meta = (e.prefix_len as u64)
+            | (has_gw << 8)
+            | ((e.flags as u64) << 16)
+            | ((e.ifindex as u64) << 32);
+        self.dst_hi.store(dst_hi, Ordering::Relaxed);
+        self.dst_lo.store(dst_lo, Ordering::Relaxed);
+        self.gw_hi.store(gw_hi, Ordering::Relaxed);
+        self.gw_lo.store(gw_lo, Ordering::Relaxed);
+        self.meta.store(meta, Ordering::Relaxed);
+        self.metric.store(e.metric as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(&self) -> Ipv6RouteEntry {
+        let dst_hi = self.dst_hi.load(Ordering::Relaxed).to_be_bytes();
+        let dst_lo = self.dst_lo.load(Ordering::Relaxed).to_be_bytes();
+        let mut dst = [0u8; 16];
+        dst[..8].copy_from_slice(&dst_hi);
+        dst[8..].copy_from_slice(&dst_lo);
+
+        let meta = self.meta.load(Ordering::Relaxed);
+        let prefix_len = (meta & 0xff) as u8;
+        let has_gw = ((meta >> 8) & 1) != 0;
+        let flags = ((meta >> 16) & 0xffff) as u16;
+        let ifindex = (meta >> 32) as u32;
+        let gateway = if has_gw {
+            let gw_hi = self.gw_hi.load(Ordering::Relaxed).to_be_bytes();
+            let gw_lo = self.gw_lo.load(Ordering::Relaxed).to_be_bytes();
+            let mut gw = [0u8; 16];
+            gw[..8].copy_from_slice(&gw_hi);
+            gw[8..].copy_from_slice(&gw_lo);
+            Some(Ipv6Addr(gw))
+        } else {
+            None
+        };
+        let metric = self.metric.load(Ordering::Relaxed) as u32;
+        Ipv6RouteEntry {
+            dst: Ipv6Addr(dst),
+            prefix_len,
+            gateway,
+            ifindex,
+            metric,
+            flags,
+        }
+    }
+}
+
+/// Lockless, zero-allocation, seqlock-stamped FIB lookup table for IPv4 & IPv6.
+///
+/// Writers (serialized by the owning `Mutex<RouteTable>`) call [`Self::publish`]
+/// after mutating the routing table; entries are pre-sorted by
+/// `(prefix_len DESC, metric ASC)` with stable tie-breaking so the reader's
+/// first matching prefix is immediately the LPM winner.
+///
+/// Readers execute [`Self::try_lookup_v4`] / [`Self::try_lookup_v6`] with zero
+/// locks, zero atomic writes, zero heap allocations, and zero `unsafe`.
+pub struct FibRcuTable {
+    /// Generation sequence: `0` = unpublished, odd = writer active,
+    /// even `>= 2` = published and consistent.
+    seq: AtomicU64,
+    /// Serializes concurrent `publish(&self, ..)` writers without blocking readers.
+    publish_lock: spin::Mutex<()>,
+    v4_len: AtomicUsize,
+    v6_len: AtomicUsize,
+    v4: [AtomicFibV4Slot; MAX_ROUTES_V4],
+    v6: [AtomicFibV6Slot; MAX_ROUTES_V6],
+}
+
+impl FibRcuTable {
+    /// Create a new unpublished lockless FIB snapshot.
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            publish_lock: spin::Mutex::new(()),
+            v4_len: AtomicUsize::new(0),
+            v6_len: AtomicUsize::new(0),
+            v4: [const { AtomicFibV4Slot::zeroed() }; MAX_ROUTES_V4],
+            v6: [const { AtomicFibV6Slot::zeroed() }; MAX_ROUTES_V6],
+        }
+    }
+
+    /// Current generation counter (`0` until first [`Self::publish`]).
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Publish a fresh pre-sorted snapshot of `table`.
+    ///
+    /// Serializes concurrent writers via `publish_lock`; readers remain lockless.
+    pub fn publish(&self, table: &RouteTable) {
+        let _writer_guard = self.publish_lock.lock();
+        // Stable insertion sort by `(prefix_len DESC, metric ASC)` into tiny stack
+        // index arrays (`<= 64` bytes each) so equal `(prefix_len, metric)` ties
+        // preserve `RouteTable`'s first-inserted precedence.
+        let mut v4_order = [0u8; MAX_ROUTES_V4];
+        let v4_n = table.v4.len().min(MAX_ROUTES_V4);
+        let mut v4_out = 0usize;
+        for (i, r) in table.v4.iter().take(v4_n).enumerate() {
+            if (r.flags & RTF_UP) == 0 {
+                continue;
+            }
+            let mut pos = v4_out;
+            while pos > 0 {
+                let prev = &table.v4[v4_order[pos - 1] as usize];
+                let comes_before = r.prefix_len > prev.prefix_len
+                    || (r.prefix_len == prev.prefix_len && r.metric < prev.metric);
+                if comes_before {
+                    v4_order[pos] = v4_order[pos - 1];
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            v4_order[pos] = i as u8;
+            v4_out += 1;
+        }
+
+        let mut v6_order = [0u8; MAX_ROUTES_V6];
+        let v6_n = table.v6.len().min(MAX_ROUTES_V6);
+        let mut v6_out = 0usize;
+        for (i, r) in table.v6.iter().take(v6_n).enumerate() {
+            if (r.flags & RTF_UP) == 0 {
+                continue;
+            }
+            let mut pos = v6_out;
+            while pos > 0 {
+                let prev = &table.v6[v6_order[pos - 1] as usize];
+                let comes_before = r.prefix_len > prev.prefix_len
+                    || (r.prefix_len == prev.prefix_len && r.metric < prev.metric);
+                if comes_before {
+                    v6_order[pos] = v6_order[pos - 1];
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            v6_order[pos] = i as u8;
+            v6_out += 1;
+        }
+
+        // Begin seqlock write section (seq becomes odd).
+        let cur = self.seq.load(Ordering::Relaxed);
+        let odd = cur.wrapping_add(1) | 1;
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        for (dst_idx, &src_idx) in v4_order.iter().take(v4_out).enumerate() {
+            self.v4[dst_idx].store(table.v4[src_idx as usize]);
+        }
+        self.v4_len.store(v4_out, Ordering::Relaxed);
+
+        for (dst_idx, &src_idx) in v6_order.iter().take(v6_out).enumerate() {
+            self.v6[dst_idx].store(table.v6[src_idx as usize]);
+        }
+        self.v6_len.store(v6_out, Ordering::Relaxed);
+
+        // End seqlock write section (seq becomes even >= 2).
+        fence(Ordering::Release);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Lockless IPv4 longest-prefix-match lookup.
+    ///
+    /// Returns `Some(result)` on a consistent snapshot read, or `None` if the
+    /// table has not been published yet or a writer stayed active across
+    /// [`FIB_SEQLOCK_MAX_RETRIES`] retries (caller falls back to `Mutex<RouteTable>`).
+    pub fn try_lookup_v4(&self, dst: Ipv4Addr, our_ip: Option<Ipv4Addr>) -> Option<RouteLookupV4> {
+        if dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() {
+            return Some(RouteLookupV4::Unreachable);
+        }
+        if dst.is_loopback() || our_ip == Some(dst) {
+            return Some(RouteLookupV4::Local);
+        }
+        for _ in 0..FIB_SEQLOCK_MAX_RETRIES {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let len = self.v4_len.load(Ordering::Relaxed).min(MAX_ROUTES_V4);
+            let mut result = RouteLookupV4::Unreachable;
+            for slot in &self.v4[..len] {
+                let entry = slot.load();
+                if entry.prefix_len <= 32 && (entry.flags & RTF_UP) != 0 && entry.matches(dst) {
+                    result = if entry.ifindex == IFINDEX_LO {
+                        RouteLookupV4::Local
+                    } else if let Some(gw) = entry.gateway {
+                        RouteLookupV4::Gateway {
+                            gw,
+                            ifindex: entry.ifindex,
+                        }
+                    } else {
+                        RouteLookupV4::OnLink {
+                            ifindex: entry.ifindex,
+                        }
+                    };
+                    break;
+                }
+            }
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return Some(result);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Lockless IPv6 longest-prefix-match lookup.
+    pub fn try_lookup_v6(
+        &self,
+        dst: Ipv6Addr,
+        our_global: Option<Ipv6Addr>,
+        our_link_local: Option<Ipv6Addr>,
+    ) -> Option<RouteLookupV6> {
+        if dst.is_unspecified() {
+            return Some(RouteLookupV6::Unreachable);
+        }
+        if dst.is_loopback() || our_global == Some(dst) || our_link_local == Some(dst) {
+            return Some(RouteLookupV6::Local);
+        }
+        for _ in 0..FIB_SEQLOCK_MAX_RETRIES {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let len = self.v6_len.load(Ordering::Relaxed).min(MAX_ROUTES_V6);
+            let mut result = RouteLookupV6::Unreachable;
+            for slot in &self.v6[..len] {
+                let entry = slot.load();
+                if entry.prefix_len <= 128 && (entry.flags & RTF_UP) != 0 && entry.matches(dst) {
+                    result = if entry.ifindex == IFINDEX_LO {
+                        RouteLookupV6::Local
+                    } else if let Some(gw) = entry.gateway {
+                        RouteLookupV6::Gateway {
+                            gw,
+                            ifindex: entry.ifindex,
+                        }
+                    } else {
+                        RouteLookupV6::OnLink {
+                            ifindex: entry.ifindex,
+                        }
+                    };
+                    break;
+                }
+            }
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return Some(result);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +1025,106 @@ mod tests {
                 gw,
                 ifindex: IFINDEX_ETH0
             }
+        );
+    }
+
+    #[test]
+    fn fib_rcu_table_lockless_lookup_matches_route_table_and_updates_generation() {
+        let cfg = NetConfigSnapshot {
+            our_ip: Ipv4Addr([10, 0, 2, 15]),
+            our_mac: EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            gateway_ip: Ipv4Addr([10, 0, 2, 2]),
+            gateway_mac: EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            subnet_prefix_len: 24,
+        };
+        let mut rt = RouteTable::default_for_config(&cfg);
+        let fib = FibRcuTable::new();
+        assert_eq!(fib.generation(), 0);
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([8, 8, 8, 8]), Some(cfg.our_ip)),
+            None
+        );
+
+        // Publish initial routes and verify lockless LPM matches RouteTable.
+        fib.publish(&rt);
+        let g1 = fib.generation();
+        assert!(g1 >= 2 && (g1 & 1) == 0);
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([10, 0, 2, 55]), Some(cfg.our_ip)),
+            Some(rt.lookup_v4(Ipv4Addr([10, 0, 2, 55]), Some(cfg.our_ip)))
+        );
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([8, 8, 8, 8]), Some(cfg.our_ip)),
+            Some(RouteLookupV4::Gateway {
+                gw: Ipv4Addr([10, 0, 2, 2]),
+                ifindex: IFINDEX_ETH0,
+            })
+        );
+
+        // Add overlapping /16 routes with different metrics: lower metric wins first.
+        rt.add_v4(Ipv4RouteEntry {
+            dst: Ipv4Addr([172, 16, 0, 0]),
+            prefix_len: 16,
+            gateway: Some(Ipv4Addr([10, 0, 2, 50])),
+            ifindex: IFINDEX_ETH0,
+            metric: 80,
+            flags: RTF_UP | RTF_GATEWAY,
+        })
+        .unwrap();
+        rt.add_v4(Ipv4RouteEntry {
+            dst: Ipv4Addr([172, 16, 0, 0]),
+            prefix_len: 16,
+            gateway: Some(Ipv4Addr([10, 0, 2, 51])),
+            ifindex: IFINDEX_ETH0,
+            metric: 20,
+            flags: RTF_UP | RTF_GATEWAY,
+        })
+        .unwrap();
+        // Add an IPv6 /32 route too.
+        let v6_prefix = Ipv6Addr([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let v6_gw = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        rt.add_v6(Ipv6RouteEntry {
+            dst: v6_prefix,
+            prefix_len: 32,
+            gateway: Some(v6_gw),
+            ifindex: IFINDEX_ETH0,
+            metric: 50,
+            flags: RTF_UP | RTF_GATEWAY,
+        })
+        .unwrap();
+
+        fib.publish(&rt);
+        assert!(fib.generation() > g1 && (fib.generation() & 1) == 0);
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([172, 16, 5, 9]), Some(cfg.our_ip)),
+            Some(RouteLookupV4::Gateway {
+                gw: Ipv4Addr([10, 0, 2, 51]),
+                ifindex: IFINDEX_ETH0,
+            })
+        );
+        let v6_dst = Ipv6Addr([0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            fib.try_lookup_v6(v6_dst, None, None),
+            Some(RouteLookupV6::Gateway {
+                gw: v6_gw,
+                ifindex: IFINDEX_ETH0,
+            })
+        );
+
+        // Delete the lower-metric route and republish: falls back to metric 80.
+        rt.del_v4(
+            Ipv4Addr([172, 16, 0, 0]),
+            16,
+            Some(Ipv4Addr([10, 0, 2, 51])),
+        )
+        .unwrap();
+        fib.publish(&rt);
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([172, 16, 5, 9]), Some(cfg.our_ip)),
+            Some(RouteLookupV4::Gateway {
+                gw: Ipv4Addr([10, 0, 2, 50]),
+                ifindex: IFINDEX_ETH0,
+            })
         );
     }
 }

@@ -92,15 +92,18 @@ pub mod e1000;
 pub mod ethernet;
 pub mod firewall;
 pub mod fragment;
+pub mod gso_gro;
 pub mod icmp;
 pub mod igmp;
 pub mod ipv4;
 pub mod ipv6;
 pub mod mld;
+pub mod napi;
 pub mod nat;
 pub mod nftables;
 pub mod packet_sock;
 mod pci;
+pub mod qdisc;
 pub mod route;
 pub mod socket;
 pub mod stack;
@@ -155,6 +158,10 @@ pub use fragment::{
     cleanup_expired_fragments, fragment_cache, process_fragment, FragmentCache, FragmentDropReason,
     FragmentKey, FragmentStats, FRAG_TIMEOUT_MS, MAX_FRAGS_PER_QUEUE, MAX_PACKET_SIZE,
 };
+pub use gso_gro::{
+    segment_tcp_v4_gso, segment_tcp_v6_gso, segment_udp_v4_gso, GroTable, GRO_MAX_COALESCED_BYTES,
+    GRO_MAX_FLOWS,
+};
 pub use icmp::{
     build_dest_unreachable_limited, build_echo_reply, build_time_exceeded_limited, parse_icmp,
     IcmpError, IcmpHeader, TokenBucket, ICMP_RATE_LIMITER, ICMP_TYPE_DEST_UNREACHABLE,
@@ -194,8 +201,19 @@ pub use mld::{
     IPV6_MAX_MEMBERSHIPS, MLDV2_CHANGE_TO_EXCLUDE, MLDV2_CHANGE_TO_INCLUDE, MLDV2_MODE_IS_EXCLUDE,
     MLDV2_MODE_IS_INCLUDE,
 };
+pub use napi::{
+    napi_schedule_rx, rx_napi_scheduler, NapiPollOutcome, NapiPollScheduler, NapiRoundSummary,
+    NapiStats, NapiStruct, MAX_NAPI_DEVICES, NAPI_POLL_WEIGHT, NAPI_STATE_DISABLE,
+    NAPI_STATE_MISSED, NAPI_STATE_SCHED,
+};
+pub use qdisc::{
+    fq_drain_ready_tcp_v4, fq_enqueue_tcp_v4, fq_flow_hash_v4, fq_tx_next_wakeup_ns, fq_tx_stats,
+    FqConfig, FqDequeueItem, FqEnqueueError, FqPacingQdisc, FqPacket, FqStats, FqTxTcpSegment,
+    FQ_DEFAULT_FLOW_PLIMIT, FQ_DEFAULT_HORIZON_NS, FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT,
+    FQ_DEFAULT_QUANTUM, FQ_MAX_FLOWS,
+};
 pub use route::{
-    mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, Ipv4RouteEntry,
+    mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, FibRcuTable, Ipv4RouteEntry,
     Ipv6RouteEntry, RouteError, RouteLookupV4, RouteLookupV6, RouteTable, DEFAULT_ETH_MTU,
     DEFAULT_LO_MTU, IFF_BROADCAST, IFF_LOOPBACK, IFF_MULTICAST, IFF_RUNNING, IFF_UP, IFINDEX_ETH0,
     IFINDEX_LO, MAX_ETH_MTU, MAX_LO_MTU, MAX_ROUTES_V4, MAX_ROUTES_V6, MIN_ETH_MTU, MIN_LO_MTU,
@@ -227,7 +245,7 @@ pub use stack::{
     rx_ingress_pool_stats, select_source_ip, set_root_eth0_flags, set_root_eth0_mtu, set_root_ipv4,
     set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2, transmit_ipv6_multicast_udp,
     transmit_mld_report, transmit_mld_v1, transmit_prepared_reply, transmit_tcp_batch_opts,
-    transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_segment,
+    transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
     transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_opts,
     transmit_udp_multicast_opts, tx_net_config, DropReason, NetConfigSnapshot, NetRxSoftirqStats,
     NetStats, NextHop, PreparedReply, PreparedReplyTxError, ProcessResult, RxIngressCounters,

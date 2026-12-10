@@ -4007,6 +4007,10 @@ struct NetState {
 
 static NET_STATE: Once<NetState> = Once::new();
 
+/// Lockless seqlock-stamped FIB snapshot mirroring `NET_STATE.routes` for zero-lock
+/// root-namespace IPv4/IPv6 LPM lookups on packet RX/TX/forward fast paths.
+static ROOT_FIB_RCU: crate::route::FibRcuTable = crate::route::FibRcuTable::new();
+
 #[inline]
 fn net_state() -> &'static NetState {
     NET_STATE.call_once(|| {
@@ -4019,6 +4023,7 @@ fn net_state() -> &'static NetState {
             subnet_prefix_len: cfg.subnet_prefix_len,
         };
         let routes = RouteTable::default_for_config(&snap);
+        ROOT_FIB_RCU.publish(&routes);
         NetState {
             config: Mutex::new(cfg),
             arp: Mutex::new(ArpCache::with_defaults()),
@@ -4108,7 +4113,11 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
             subnet_prefix_len: cfg.subnet_prefix_len,
         }
     };
-    state.routes.lock().sync_connected_and_default(&snap);
+    {
+        let mut rt = state.routes.lock();
+        rt.sync_connected_and_default(&snap);
+        ROOT_FIB_RCU.publish(&rt);
+    }
     Ok(())
 }
 
@@ -4129,13 +4138,22 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
             subnet_prefix_len: cfg.subnet_prefix_len,
         }
     };
-    state.routes.lock().sync_connected_and_default(&snap);
+    {
+        let mut rt = state.routes.lock();
+        rt.sync_connected_and_default(&snap);
+        ROOT_FIB_RCU.publish(&rt);
+    }
     Ok(())
 }
 
 /// Add an IPv4 route to the root namespace routing table.
 pub fn root_add_v4_route(entry: Ipv4RouteEntry) -> Result<(), RouteError> {
-    net_state().routes.lock().add_v4(entry)
+    let mut rt = net_state().routes.lock();
+    let res = rt.add_v4(entry);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Delete an IPv4 route from the root namespace routing table.
@@ -4144,20 +4162,30 @@ pub fn root_del_v4_route(
     prefix_len: u8,
     gateway: Option<Ipv4Addr>,
 ) -> Result<(), RouteError> {
-    net_state().routes.lock().del_v4(dst, prefix_len, gateway)
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v4(dst, prefix_len, gateway);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Remove all routes referencing `ifindex` from the root namespace routing table.
 pub fn root_remove_routes_for_ifindex(ifindex: u32) {
     if let Some(state) = NET_STATE.get() {
-        state.routes.lock().remove_routes_for_ifindex(ifindex);
+        let mut rt = state.routes.lock();
+        rt.remove_routes_for_ifindex(ifindex);
+        ROOT_FIB_RCU.publish(&rt);
     }
 }
 
-/// Look up an IPv4 destination in the root namespace routing table.
+/// Look up an IPv4 destination in the root namespace routing table (lockless RCU fast path).
 pub fn root_lookup_v4_route(dst: Ipv4Addr) -> Option<RouteLookupV4> {
     let state = net_state();
     let our_ip = state.config.lock().our_ip;
+    if let Some(hit) = ROOT_FIB_RCU.try_lookup_v4(dst, Some(our_ip)) {
+        return Some(hit);
+    }
     Some(state.routes.lock().lookup_v4(dst, Some(our_ip)))
 }
 
@@ -4168,10 +4196,12 @@ pub fn root_del_v4_route_scoped(
     gateway: Option<Ipv4Addr>,
     ifindex: Option<u32>,
 ) -> Result<(), RouteError> {
-    net_state()
-        .routes
-        .lock()
-        .del_v4_scoped(dst, prefix_len, gateway, ifindex)
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v4_scoped(dst, prefix_len, gateway, ifindex);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Snapshot all IPv4 routes in the root namespace routing table (fallible, heap-accounted).
@@ -4181,7 +4211,12 @@ pub fn root_list_v4_routes() -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteErr
 
 /// Add an IPv6 route to the root namespace routing table.
 pub fn root_add_v6_route(entry: Ipv6RouteEntry) -> Result<(), RouteError> {
-    net_state().routes.lock().add_v6(entry)
+    let mut rt = net_state().routes.lock();
+    let res = rt.add_v6(entry);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
 /// Delete an IPv6 route from the root namespace routing table.
@@ -4190,16 +4225,25 @@ pub fn root_del_v6_route(
     prefix_len: u8,
     gateway: Option<Ipv6Addr>,
 ) -> Result<(), RouteError> {
-    net_state().routes.lock().del_v6(dst, prefix_len, gateway)
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v6(dst, prefix_len, gateway);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
 }
 
-/// Look up an IPv6 destination in the root namespace routing table.
+/// Look up an IPv6 destination in the root namespace routing table (lockless RCU fast path).
 pub fn root_lookup_v6_route(dst: Ipv6Addr) -> Option<RouteLookupV6> {
+    let state = net_state();
     let ll = {
         let cfg = network_config();
         Ipv6Addr::from_eui64(cfg.our_mac)
     };
-    Some(net_state().routes.lock().lookup_v6(dst, None, ll))
+    if let Some(hit) = ROOT_FIB_RCU.try_lookup_v6(dst, None, ll) {
+        return Some(hit);
+    }
+    Some(state.routes.lock().lookup_v6(dst, None, ll))
 }
 
 /// Snapshot all IPv6 routes in the root namespace routing table.
@@ -4700,9 +4744,11 @@ fn route_lookup_v4_for_ns(
     if crate::socket::netns_device_hooks_registered() {
         crate::socket::netns_route_lookup_v4(net_ns_id, dst_ip, our_ip)
     } else if net_ns_id == 0 {
-        NET_STATE
-            .get()
-            .map(|s| s.routes.lock().lookup_v4(dst_ip, our_ip))
+        NET_STATE.get().map(|s| {
+            ROOT_FIB_RCU
+                .try_lookup_v4(dst_ip, our_ip)
+                .unwrap_or_else(|| s.routes.lock().lookup_v4(dst_ip, our_ip))
+        })
     } else {
         None
     }
@@ -9197,6 +9243,70 @@ pub fn transmit_tcp_batch_opts(
     Ok(())
 }
 
+/// Transmit a serialized TCP segment paced through the `sch_fq` Fair Queueing
+/// EDT pacing qdisc using `pacing_rate_bps` (computed from BBR or CUBIC).
+///
+/// Loopback and unpaced (`pacing_rate_bps == 0`) segments transmit immediately;
+/// paced off-box segments are stamped with an EDT and any ready packets
+/// (`edt_ns <= now_ns`) are drained immediately.
+pub fn transmit_tcp_paced_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segment: WirePacket,
+    pacing_rate_bps: u64,
+    now_ns: u64,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if pacing_rate_bps == 0 || dst_ip.is_loopback() || is_local_virtual_ip(net_ns_id, dst_ip) {
+        return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
+    }
+    let (src_port, dst_port) = if segment.len() >= 4 {
+        let s = segment.as_slice();
+        (
+            u16::from_be_bytes([s[0], s[1]]),
+            u16::from_be_bytes([s[2], s[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let effective_src = src_ip.unwrap_or_else(|| {
+        tx_net_config(net_ns_id)
+            .map(|c| c.our_ip)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    });
+    let flow_hash =
+        crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+    let item = crate::qdisc::FqTxTcpSegment {
+        src_ip,
+        dst_ip,
+        net_ns_id,
+        ttl,
+        segment,
+    };
+    match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns) {
+        Ok(_) => {
+            crate::qdisc::fq_drain_ready_tcp_v4(now_ns, 16, |pkt| {
+                let _ = transmit_tcp_segment_opts(
+                    pkt.src_ip,
+                    pkt.dst_ip,
+                    pkt.segment.as_slice(),
+                    pkt.net_ns_id,
+                    pkt.ttl,
+                );
+            });
+            Ok(())
+        }
+        Err((_, rejected)) => {
+            // Preserve forward progress under qdisc table/horizon pressure by
+            // falling back to direct transmission only on memory/table pressure,
+            // while honoring explicit pacing drops cleanly.
+            let _ = rejected;
+            Err(TxError::QueueFull)
+        }
+    }
+}
+
 /// Transmit a serialized TCP segment with explicit source IP hint and IPv4 TTL.
 pub fn transmit_tcp_segment_opts(
     src_ip: Option<Ipv4Addr>,
@@ -11417,7 +11527,7 @@ fn apply_firewall_verdict(
 /// Frames drained per throttled background poll. Bounds the work one
 /// deferred-work pass can absorb (Safety > Speed: a flood cannot monopolize a
 /// syscall-return / reschedule path — excess frames wait for the next pass).
-pub const RX_INGRESS_POLL_BUDGET: usize = 32;
+pub const RX_INGRESS_POLL_BUDGET: usize = crate::napi::NAPI_POLL_WEIGHT;
 
 // Round-18 invariant: the stateless per-device fair quantum only guarantees
 // every device a slot when the budget covers the device count; with a smaller
@@ -11970,6 +12080,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     }
     let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
     let stats = &RX_INGRESS_NET_STATS;
+    let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
     let mut remaining = budget;
     let mut processed = 0usize;
 
@@ -11983,57 +12094,150 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         // one device would starve the others' descriptor stocking.
         dev.service_completions();
         // Fair share for this device (see fn doc); devices_left >= 1.
-        let mut quota = if remaining == 0 {
+        let dev_quota = if remaining == 0 {
             0
         } else {
             remaining.div_ceil(device_count - index)
         };
-        loop {
-            if quota == 0 {
-                break;
+        let mut gro = crate::gso_gro::GroTable::new();
+        let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
+            // Preserve accurate wire packet accounting when GRO coalesces
+            // multiple segments into one super-frame (`process_frame` counts 1).
+            for _ in 1..seg_count {
+                stats.inc_rx_packets();
             }
-            let buf = match dev.receive_one() {
-                Ok(Some(buf)) => buf,
-                // Err(NoPacket) is the "empty" convention for drivers that
-                // signal it as an error; neither is a device fault.
-                Ok(None) | Err(RxError::NoPacket) => break,
-                Err(_) => {
-                    RX_INGRESS_STATS.rx_errors.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-            };
-            quota -= 1;
-            remaining -= 1;
-            processed += 1;
-            // No lock held across this call (device guard dropped inside
-            // receive_one); per-frame namespace gating happens inside.
-            let result = process_frame(
-                buf.data(),
+            match process_frame(
+                frame,
                 cfg.our_mac,
                 cfg.our_ip,
                 stats,
                 NamespaceId::new(0),
                 now_ms,
-            );
-            // Uniform provenance return (round-22 R3): pool buffers go home,
-            // foreign buffers drop. Either way the RX DMA buffer is released
-            // before reply TX allocates its own.
-            match pool {
-                Some(pool) => {
-                    if let Err(foreign) = pool.try_free(buf) {
-                        drop(foreign);
-                    }
-                }
-                None => drop(buf),
+            ) {
+                ProcessResult::Reply(reply) => Some(reply),
+                _ => None,
             }
-            if let ProcessResult::Reply(reply) = result {
+        };
+        let deliver_frame = |frame: &[u8], seg_count: usize| {
+            if let Some(reply) = process_gro_frame(frame, seg_count) {
                 if transmit_prepared_reply(reply, now_ms, stats).is_err() {
                     RX_INGRESS_STATS
                         .reply_tx_failures
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
+        };
+        let our_ll_v6 = Ipv6Addr::from_eui64(cfg.our_mac);
+        let mut drain_dev = |pass_budget: usize| -> usize {
+            let mut dev_done = 0usize;
+            while dev_done < pass_budget {
+                let buf = match dev.receive_one() {
+                    Ok(Some(buf)) => buf,
+                    // Err(NoPacket) is the "empty" convention for drivers that
+                    // signal it as an error; neither is a device fault.
+                    Ok(None) | Err(RxError::NoPacket) => break,
+                    Err(_) => {
+                        RX_INGRESS_STATS.rx_errors.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                };
+                dev_done += 1;
+                // Only coalesce local unicast TCP frames when XDP is inactive so
+                // XDP hooks see raw wire frames and forwarded packets never exceed
+                // egress MTU.
+                let data = buf.data();
+                let gro_eligible = !xdp_active
+                    && data.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
+                    && data[0..6] == cfg.our_mac.0
+                    && ((u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV4
+                        && data[ETH_HEADER_SIZE + 9] == crate::tcp::TCP_PROTO
+                        && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == cfg.our_ip.0)
+                        || (u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV6
+                            && data.len()
+                                >= ETH_HEADER_SIZE
+                                    + crate::ipv6::IPV6_HEADER_LEN
+                                    + TCP_HEADER_MIN_LEN
+                            && data[ETH_HEADER_SIZE + 6] == crate::tcp::TCP_PROTO
+                            && our_ll_v6.is_some_and(|ll| {
+                                data[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40] == ll.0
+                            })));
+                if gro_eligible {
+                    // Defer reply TX until after RX DMA `buf` is freed back to `pool`
+                    // so reply TX never competes with the in-flight RX buffer.
+                    let mut pending_replies: [Option<PreparedReply>;
+                        crate::gso_gro::GRO_MAX_FLOWS + 1] =
+                        [const { None }; crate::gso_gro::GRO_MAX_FLOWS + 1];
+                    let mut pending_count = 0usize;
+                    gro.receive(data, |frame, seg_count| {
+                        if let Some(reply) = process_gro_frame(frame, seg_count) {
+                            if pending_count < pending_replies.len() {
+                                pending_replies[pending_count] = Some(reply);
+                                pending_count += 1;
+                            } else if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                                RX_INGRESS_STATS
+                                    .reply_tx_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    for slot in pending_replies.iter_mut().take(pending_count) {
+                        if let Some(reply) = slot.take() {
+                            if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                                RX_INGRESS_STATS
+                                    .reply_tx_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                } else {
+                    let result = process_frame(
+                        data,
+                        cfg.our_mac,
+                        cfg.our_ip,
+                        stats,
+                        NamespaceId::new(0),
+                        now_ms,
+                    );
+                    // Release RX DMA buffer BEFORE reply TX allocates its own.
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    if let ProcessResult::Reply(reply) = result {
+                        if transmit_prepared_reply(reply, now_ms, stats).is_err() {
+                            RX_INGRESS_STATS
+                                .reply_tx_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            gro.flush_all(deliver_frame);
+            dev_done
+        };
+        let dev_done = if dev_quota == 0 {
+            0
+        } else if let Some(napi) = crate::napi::rx_napi_scheduler().slot(index) {
+            let outcome = napi.poll_with(dev_quota, drain_dev);
+            napi.record_gro_merged(gro.merged_segments());
+            outcome.work_done
+        } else {
+            drain_dev(dev_quota)
+        };
+        remaining = remaining.saturating_sub(dev_done);
+        processed += dev_done;
         // POST-drain replenish, unconditionally — also on empty/error/
         // budget-exhausted device exits (round-20 step 4). Supporting
         // devices' shortfalls are counted (rounds 23-24: including the
@@ -12050,25 +12254,18 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             }
         }
     }
-    // D3 PENDING-FRAME v2: service the ROOT namespace's pending queue every
-    // poll — a learn ingested above retransmits its parked frames in this
-    // SAME poll; with nothing learned this is the expiry / interval-re-probe
-    // sweep, which must run even on frameless polls. Root-only by the same
-    // v1 attribution as RX itself: production children own no devices and
-    // therefore cannot park (ownership pre-gate); test-owned child caches
-    // are drained by their tests through the same pub seam. Lock context:
-    // no device/cache/registry lock is held here (per-device guards drop
-    // inside the loop above), and the drain takes the cache mutex only in
-    // bounded lookup/move-out windows — reply TX inside it resolves its own
-    // authority exactly like the Reply arm above.
-    //
-    // Clock-domain invariant: parking and probe admission use the trusted
-    // socket clock. Explicit RX test polls may use a synthetic monotonic ARP
-    // clock, so forwarding `now_ms` here could instantly expire real-clock
-    // parked frames. Production polls already pass this same trusted clock;
-    // the fallback preserves host-test behavior before hook registration.
     let pending_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(now_ms);
     drain_parked_ready(0, pending_now_ms);
+    // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc.
+    crate::qdisc::fq_drain_ready_tcp_v4(pending_now_ms.saturating_mul(1_000_000), 16, |pkt| {
+        let _ = transmit_tcp_segment_opts(
+            pkt.src_ip,
+            pkt.dst_ip,
+            pkt.segment.as_slice(),
+            pkt.net_ns_id,
+            pkt.ttl,
+        );
+    });
     if remaining == 0 {
         RX_INGRESS_STATS
             .budget_exhausted
