@@ -18436,6 +18436,16 @@ impl Ext2Inode {
     }
 
     fn publish_cached_write(&self, cursor: u64, data: &[u8], mark_dirty: bool) -> bool {
+        self.publish_cached_write_inner(cursor, data, mark_dirty, true)
+    }
+
+    fn publish_cached_write_inner(
+        &self,
+        cursor: u64,
+        data: &[u8],
+        mark_dirty: bool,
+        copy_bytes: bool,
+    ) -> bool {
         let inode_id = self.cache_id;
         let mut remaining = data.len();
         let mut cache_cursor = cursor;
@@ -18456,7 +18466,7 @@ impl Ext2Inode {
                 if page.is_uptodate() {
                     hit_uptodate = true;
                     #[cfg(not(any(test, feature = "host_harness")))]
-                    {
+                    if copy_bytes {
                         let page_virt =
                             (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
                         unsafe {
@@ -18467,6 +18477,8 @@ impl Ext2Inode {
                             );
                         }
                     }
+                    #[cfg(any(test, feature = "host_harness"))]
+                    let _ = copy_bytes;
                     // writeback alignment): volatile buffered writes
                     // mark resident cache pages dirty so LRU reclaim never evicts
                     // unpersisted bytes; durable ordered-data JBD2/flush commits
@@ -19700,7 +19712,7 @@ impl Ext2Inode {
             }
         }
 
-        for page in &pages {
+        for page in &mut pages {
             let page_offset = u64::from(page.block_index) * PAGE_SIZE as u64;
             if page_offset >= saved_logical_size {
                 break;
@@ -19718,6 +19730,18 @@ impl Ext2Inode {
                 ),
                 _ => full_page_len,
             };
+            // When writable MAP_SHARED mappings are attached, CPU stores update
+            // the resident PAGE_CACHE frame directly without modifying our
+            // private `self.dirty` copy. Refresh `page.frame` from the resident
+            // PAGE_CACHE frame before writeback and skip overwriting live
+            // mapped cache bytes on completion so newer mapped writes survive.
+            let preserve_mapped_cache = self.shared_mmap_count.load(Ordering::Acquire) > 0;
+            if preserve_mapped_cache {
+                self.overlay_resident_page_cache_locked(
+                    page_offset,
+                    &mut page.frame.as_mut_slice()[..page_len],
+                );
+            }
             match self.write_data_locked(
                 fs,
                 &mut raw_guard,
@@ -19727,6 +19751,7 @@ impl Ext2Inode {
                 page_offset,
                 &page.frame.as_slice()[..page_len],
                 Some(flush_ts),
+                preserve_mapped_cache,
             ) {
                 Ok((n, _)) => {
                     flushed_tx = true;
@@ -19976,6 +20001,7 @@ impl Ext2Inode {
             cursor,
             remaining,
             None,
+            false,
         ) {
             Ok((rest, final_off)) => Ok((written + rest, final_off)),
             Err(error) => finish_err(error),
@@ -20429,6 +20455,7 @@ impl Ext2Inode {
             offset,
             data,
             None,
+            false,
         )
     }
 
@@ -20443,6 +20470,7 @@ impl Ext2Inode {
         offset: u64,
         data: &[u8],
         timestamp_override: Option<u32>,
+        preserve_mapped_cache: bool,
     ) -> Result<(usize, u64), FsError> {
         let block_size = fs.block_size as usize;
         let mut written = 0usize;
@@ -20541,7 +20569,12 @@ impl Ext2Inode {
                         fs.io_faulted.store(true, Ordering::Release);
                         return fail(error, written);
                     }
-                    self.publish_cached_write(cursor, &data[written..written + to_copy], false);
+                    self.publish_cached_write_inner(
+                        cursor,
+                        &data[written..written + to_copy],
+                        false,
+                        !preserve_mapped_cache,
+                    );
                     written += to_copy;
                     cursor += to_copy as u64;
                     continue;
@@ -20605,7 +20638,12 @@ impl Ext2Inode {
                 *raw_guard = next_raw;
                 let logical_size = self.size.load(Ordering::Acquire).max(published_size);
                 self.size.store(logical_size, Ordering::Release);
-                self.publish_cached_write(cursor, &data[written..written + to_copy], false);
+                self.publish_cached_write_inner(
+                    cursor,
+                    &data[written..written + to_copy],
+                    false,
+                    !preserve_mapped_cache,
+                );
                 written += to_copy;
                 cursor += to_copy as u64;
                 if let Some(failure) = transaction_failure {
@@ -20716,7 +20754,12 @@ impl Ext2Inode {
             *raw_guard = plan.new_inode;
             let logical_size = self.size.load(Ordering::Acquire).max(published_size);
             self.size.store(logical_size, Ordering::Release);
-            self.publish_cached_write(cursor, &data[written..written + to_copy], false);
+            self.publish_cached_write_inner(
+                cursor,
+                &data[written..written + to_copy],
+                false,
+                !preserve_mapped_cache,
+            );
             written += to_copy;
             cursor += to_copy as u64;
 
@@ -21057,6 +21100,14 @@ impl Inode for Ext2Inode {
 
     fn append_write_direct(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
         self.append_write_direct_impl(data, sync)
+    }
+
+    fn supports_readahead(&self) -> bool {
+        self.is_file_inner()
+            && self
+                .fs
+                .upgrade()
+                .is_some_and(|fs| fs.is_cache_healthy() && fs.block_size as usize == PAGE_SIZE)
     }
 
     fn readahead_pages(

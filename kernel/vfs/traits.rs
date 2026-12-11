@@ -642,6 +642,13 @@ pub trait Inode: Send + Sync {
         self.append_write(data)
     }
 
+    /// Whether this inode supports speculative page-cache readahead via
+    /// [`Self::readahead_pages`]. Non-supporting backends opt out so adaptive
+    /// reads never enqueue no-op work onto the shared readahead workqueue.
+    fn supports_readahead(&self) -> bool {
+        false
+    }
+
     /// Speculatively prefetch up to `nr_pages` starting at `start_page` into
     /// `PAGE_CACHE`, charging admitted pages to `owner_cgroup_id` and optionally
     /// setting `PG_readahead` on `async_marker_offset`. Returns pages populated.
@@ -3198,7 +3205,7 @@ fn trigger_adaptive_readahead(
     read_start: u64,
     bytes_read: usize,
 ) {
-    if bytes_read == 0 {
+    if bytes_read == 0 || !inode.supports_readahead() {
         return;
     }
     let page_size = mm::PAGE_SIZE as u64;
