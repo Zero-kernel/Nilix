@@ -957,6 +957,26 @@ pub(super) fn sys_unix_accept(
     accept_flags: u32,
 ) -> SyscallResult {
     let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
+    sys_unix_accept_resolved(
+        cap_id,
+        entry,
+        sock,
+        listener_nonblock,
+        addr,
+        addrlen,
+        accept_flags,
+    )
+}
+
+pub(super) fn sys_unix_accept_resolved(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    sock: Arc<crate::unix_socket::UnixSocketState>,
+    listener_nonblock: bool,
+    addr: *mut u8,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> SyscallResult {
     if !sock.ty.is_connection_oriented() {
         return Err(SyscallError::EOPNOTSUPP);
     }

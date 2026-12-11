@@ -587,13 +587,24 @@ struct IoUringProvidedBuf {
     bid: u16,
 }
 
+/// Origin of a selected provided buffer so rollbacks never rewind `PBUF_RING`
+/// `head` onto another consumer's completed slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickedBufOrigin {
+    /// Popped from a legacy `IORING_OP_PROVIDE_BUFFERS` group.
+    Legacy,
+    /// Popped directly from `PBUF_RING` slot `consumed_head` at generation `ring_gen`.
+    PbufRingSlot { ring_gen: u64, consumed_head: u16 },
+    /// Re-popped from `PBUF_RING.returned` (already past `ring.head`; must never rewind `head`).
+    PbufRingReturned { ring_gen: u64 },
+}
+
 /// One selected buffer from either a legacy `PROVIDE_BUFFERS` group or a
 /// memory-mapped `IORING_REGISTER_PBUF_RING`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PickedProvidedBuf {
     buf: IoUringProvidedBuf,
-    /// `Some((ring_gen, consumed_head))` when popped from a `PBUF_RING` slot.
-    pbuf_ring_slot: Option<(u64, u16)>,
+    origin: PickedBufOrigin,
 }
 
 /// Kernel metadata for a registered user-mapped provided buffer ring (`IORING_REGISTER_PBUF_RING`).
@@ -721,7 +732,9 @@ impl IoUringProvidedBufTable {
         if let Some(buf) = ring.returned.pop_front_retaining_capacity() {
             return Ok(PickedProvidedBuf {
                 buf,
-                pbuf_ring_slot: Some((ring.ring_gen, ring.head.wrapping_sub(1))),
+                origin: PickedBufOrigin::PbufRingReturned {
+                    ring_gen: ring.ring_gen,
+                },
             });
         }
         let mut tail_raw = [0u8; 2];
@@ -750,28 +763,47 @@ impl IoUringProvidedBufTable {
                 return Err(SyscallError::EFAULT);
             }
         }
+        let _ = ring.returned.try_reserve(1);
         let old_head = ring.head;
         ring.head = old_head.wrapping_add(1);
         Ok(PickedProvidedBuf {
             buf: IoUringProvidedBuf { addr, len, bid },
-            pbuf_ring_slot: Some((ring.ring_gen, old_head)),
+            origin: PickedBufOrigin::PbufRingSlot {
+                ring_gen: ring.ring_gen,
+                consumed_head: old_head,
+            },
         })
     }
 
     fn restore_picked(&mut self, bgid: u16, picked: PickedProvidedBuf) {
-        if let Some((ring_gen, old_head)) = picked.pbuf_ring_slot {
-            if let Some(ring) = self.pbuf_rings.get_mut(&bgid) {
-                if ring.ring_gen == ring_gen {
-                    if ring.head == old_head.wrapping_add(1) && ring.returned.is_empty() {
-                        ring.head = old_head;
-                    } else {
-                        let _ = ring.returned.try_push_front(picked.buf);
+        match picked.origin {
+            PickedBufOrigin::PbufRingSlot {
+                ring_gen,
+                consumed_head,
+            } => {
+                if let Some(ring) = self.pbuf_rings.get_mut(&bgid) {
+                    if ring.ring_gen == ring_gen {
+                        if ring.head == consumed_head.wrapping_add(1) && ring.returned.is_empty() {
+                            ring.head = consumed_head;
+                        } else if let Err(buf) = ring.returned.push_front_reserved(picked.buf) {
+                            let _ = ring.returned.try_push_front(buf);
+                        }
                     }
                 }
             }
-            return;
+            PickedBufOrigin::PbufRingReturned { ring_gen } => {
+                if let Some(ring) = self.pbuf_rings.get_mut(&bgid) {
+                    if ring.ring_gen == ring_gen {
+                        if let Err(buf) = ring.returned.push_front_reserved(picked.buf) {
+                            let _ = ring.returned.try_push_front(buf);
+                        }
+                    }
+                }
+            }
+            PickedBufOrigin::Legacy => {
+                self.restore_front(bgid, picked.buf);
+            }
         }
-        self.restore_front(bgid, picked.buf);
     }
 
     fn provide(
@@ -910,10 +942,13 @@ impl IoUringProvidedBufTable {
 /// Pop one buffer from either a registered `IORING_REGISTER_PBUF_RING` or a legacy
 /// `IORING_OP_PROVIDE_BUFFERS` group without ever holding `state.provided_buffers`
 /// across user-memory reads.
+///
+/// For `PBUF_RING`, descriptor-table reads (`tail` and `IoUringBufEntry`) always
+/// use the address space of the process that registered the ring (`ring.owner`),
+/// never a different SQE submitter on a shared ring.
 fn pop_provided_or_pbuf_ring(
     state: &IoUringState,
     bgid: u16,
-    owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> Result<PickedProvidedBuf, SyscallError> {
     const MAX_PBUF_CAS_RETRIES: usize = 16;
     for _ in 0..MAX_PBUF_CAS_RETRIES {
@@ -934,7 +969,9 @@ fn pop_provided_or_pbuf_ring(
                 if let Some(buf) = ring.returned.pop_front_retaining_capacity() {
                     Snapshot::PbufReturned(PickedProvidedBuf {
                         buf,
-                        pbuf_ring_slot: Some((ring.ring_gen, ring.head.wrapping_sub(1))),
+                        origin: PickedBufOrigin::PbufRingReturned {
+                            ring_gen: ring.ring_gen,
+                        },
                     })
                 } else {
                     Snapshot::PbufRead {
@@ -953,7 +990,7 @@ fn pop_provided_or_pbuf_ring(
             Snapshot::Legacy(buf) => {
                 return Ok(PickedProvidedBuf {
                     buf,
-                    pbuf_ring_slot: None,
+                    origin: PickedBufOrigin::Legacy,
                 });
             }
             Snapshot::PbufReturned(picked) => return Ok(picked),
@@ -964,9 +1001,8 @@ fn pop_provided_or_pbuf_ring(
                 head,
                 owner,
             } => {
-                let effective_owner = owner_ctx.or(owner.as_ref());
                 let read_user = |addr: usize, out: &mut [u8]| -> Result<(), SyscallError> {
-                    if let Some(ctx) = effective_owner {
+                    if let Some(ctx) = owner.as_ref() {
                         ctx.copy_from_user_bytes(addr, out)
                     } else {
                         copy_from_user(out, addr as *const u8)
@@ -1006,10 +1042,14 @@ fn pop_provided_or_pbuf_ring(
                     return Err(SyscallError::ENOBUFS);
                 }
                 if ring.head == head {
+                    let _ = ring.returned.try_reserve(1);
                     ring.head = head.wrapping_add(1);
                     return Ok(PickedProvidedBuf {
                         buf: IoUringProvidedBuf { addr, len, bid },
-                        pbuf_ring_slot: Some((ring_gen, head)),
+                        origin: PickedBufOrigin::PbufRingSlot {
+                            ring_gen,
+                            consumed_head: head,
+                        },
                     });
                 }
             }
@@ -1110,11 +1150,11 @@ impl IoUringOwnerCtx {
         sys_close(fd, Some(&proc_arc)).map(|_| ())
     }
 
-    fn classify_fd(
+    fn classify_fd_with_cap(
         &self,
         fd: i32,
         fixed_desc: Option<FileDescriptor>,
-    ) -> Result<(super::poll::FdKind, FileDescriptor), SyscallError> {
+    ) -> Result<(super::poll::FdKind, FileDescriptor, Option<cap::CapEntry>), SyscallError> {
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
         let desc = match fixed_desc {
@@ -1129,6 +1169,18 @@ impl IoUringOwnerCtx {
         if matches!(kind, super::poll::FdKind::Nval | super::poll::FdKind::Skip) {
             return Err(SyscallError::EBADF);
         }
+        let cap_entry = desc
+            .cap_id()
+            .and_then(|cid| proc.capability_lookup(cid).ok());
+        Ok((kind, desc, cap_entry))
+    }
+
+    fn classify_fd(
+        &self,
+        fd: i32,
+        fixed_desc: Option<FileDescriptor>,
+    ) -> Result<(super::poll::FdKind, FileDescriptor), SyscallError> {
+        let (kind, desc, _) = self.classify_fd_with_cap(fd, fixed_desc)?;
         Ok((kind, desc))
     }
 }
@@ -1162,8 +1214,12 @@ enum AsyncReqKind {
         fd: i32,
         accept_flags: i32,
         notify_pending: bool,
+        shot_in_progress: bool,
+        cancel_pending: bool,
+        pending_cqe: Option<(i32, u32)>,
+        cap_entry: Option<cap::CapEntry>,
         kind: Arc<super::poll::FdKind>,
-        file: Option<FileDescriptor>,
+        file: Option<Arc<FileDescriptor>>,
         wait_key: Option<crate::wait_key::WaitKey>,
         owner: IoUringOwnerCtx,
     },
@@ -1173,8 +1229,12 @@ enum AsyncReqKind {
         bgid: u16,
         is_stream: bool,
         notify_pending: bool,
+        shot_in_progress: bool,
+        cancel_pending: bool,
+        pending_cqe: Option<(i32, u32)>,
+        cap_entry: Option<cap::CapEntry>,
         kind: Arc<super::poll::FdKind>,
-        file: Option<FileDescriptor>,
+        file: Option<Arc<FileDescriptor>>,
         wait_key: Option<crate::wait_key::WaitKey>,
         owner: IoUringOwnerCtx,
     },
@@ -1713,9 +1773,32 @@ impl Drop for IoUringState {
                 }
             }
             match req.kind {
-                AsyncReqKind::Poll { wait_key, file, .. }
-                | AsyncReqKind::MultishotAccept { wait_key, file, .. }
-                | AsyncReqKind::MultishotRecv { wait_key, file, .. } => {
+                AsyncReqKind::Poll { wait_key, file, .. } => {
+                    crate::wait_key::dec_active_io_uring_polls();
+                    if let Some(wk) = wait_key {
+                        unregister_uring_poll_sub(wk, self.id);
+                    }
+                    drop(file);
+                }
+                AsyncReqKind::MultishotAccept {
+                    wait_key,
+                    file,
+                    pending_cqe,
+                    owner,
+                    ..
+                } => {
+                    if let Some((fd, _)) = pending_cqe {
+                        if fd >= 0 {
+                            let _ = owner.close_fd(fd);
+                        }
+                    }
+                    crate::wait_key::dec_active_io_uring_polls();
+                    if let Some(wk) = wait_key {
+                        unregister_uring_poll_sub(wk, self.id);
+                    }
+                    drop(file);
+                }
+                AsyncReqKind::MultishotRecv { wait_key, file, .. } => {
                     crate::wait_key::dec_active_io_uring_polls();
                     if let Some(wk) = wait_key {
                         unregister_uring_poll_sub(wk, self.id);
@@ -2136,12 +2219,28 @@ fn finalize_removed_async_req(
     drain_ring_completions(state);
 }
 
+fn finalize_removed_async_req_already_posted(state: &IoUringState, entry: AsyncReqEntry, res: i32) {
+    let _ = finalize_removed_async_req_inner(state, entry, res, 0, true, true);
+    drain_ring_completions(state);
+}
+
 fn finalize_removed_async_req_no_drain(
     state: &IoUringState,
     entry: AsyncReqEntry,
     res: i32,
     cqe_flags: u32,
     allow_cancel_linked: bool,
+) -> Option<u64> {
+    finalize_removed_async_req_inner(state, entry, res, cqe_flags, allow_cancel_linked, false)
+}
+
+fn finalize_removed_async_req_inner(
+    state: &IoUringState,
+    entry: AsyncReqEntry,
+    res: i32,
+    cqe_flags: u32,
+    allow_cancel_linked: bool,
+    cqe_already_posted: bool,
 ) -> Option<u64> {
     // Release `IO_URING_WQ_JOBS` lock BEFORE dropping/pumping pending jobs
     // (Rust 2021 `if let` would keep the temporary MutexGuard live through the body).
@@ -2176,8 +2275,14 @@ fn finalize_removed_async_req_no_drain(
         }
     }
     match entry.kind {
-        AsyncReqKind::Poll { wait_key, file, .. }
-        | AsyncReqKind::MultishotAccept { wait_key, file, .. }
+        AsyncReqKind::Poll { wait_key, file, .. } => {
+            crate::wait_key::dec_active_io_uring_polls();
+            if let Some(wk) = wait_key {
+                unregister_uring_poll_sub(wk, state.id);
+            }
+            drop(file);
+        }
+        AsyncReqKind::MultishotAccept { wait_key, file, .. }
         | AsyncReqKind::MultishotRecv { wait_key, file, .. } => {
             crate::wait_key::dec_active_io_uring_polls();
             if let Some(wk) = wait_key {
@@ -2187,10 +2292,17 @@ fn finalize_removed_async_req_no_drain(
         }
         _ => {}
     }
-    let posted_seq = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
-    if posted_seq.is_some() {
+    let posted_seq = if cqe_already_posted {
+        notify_cqe_published(state, true);
         mark_completion_drain_needed(state);
-    }
+        None
+    } else {
+        let seq = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
+        if seq.is_some() {
+            mark_completion_drain_needed(state);
+        }
+        seq
+    };
     if allow_cancel_linked {
         if let Some(lt_id) = entry.linked_timeout_id {
             cancel_linked_timeout_no_drain(state, lt_id);
@@ -2346,101 +2458,345 @@ fn cq_has_free_slot(state: &IoUringState) -> bool {
     tail.wrapping_sub(head) < state.cq_entries
 }
 
+/// Flush any retained 1-slot `pending_cqe` on idle multishot requests (whose
+/// previous shot completed while the CQ ring filled concurrently). This touches
+/// only `state.ring_pages`, so any caller/thread can flush pending completions as
+/// soon as userspace advances `cq_head`.
+fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
+    let mut flushed = 0usize;
+    loop {
+        let mut to_finalize: [Option<(AsyncReqEntry, i32)>; 16] = [const { None }; 16];
+        let mut fin_len = 0usize;
+        let mut flushed_active = 0usize;
+        {
+            let mut reqs = state.async_reqs.lock();
+            let mut idx = 0usize;
+            while idx < reqs.len() {
+                let mut flush_action: Option<(bool, i32)> = None;
+                let user_data = reqs.as_slice()[idx].user_data;
+                match reqs.as_mut_slice()[idx].kind {
+                    AsyncReqKind::MultishotAccept {
+                        shot_in_progress,
+                        cancel_pending,
+                        ref mut pending_cqe,
+                        ref mut notify_pending,
+                        ..
+                    }
+                    | AsyncReqKind::MultishotRecv {
+                        shot_in_progress,
+                        cancel_pending,
+                        ref mut pending_cqe,
+                        ref mut notify_pending,
+                        ..
+                    } => {
+                        if !shot_in_progress {
+                            if let Some((res, flags)) = *pending_cqe {
+                                let eff_flags = if cancel_pending {
+                                    flags & !IORING_CQE_F_MORE
+                                } else {
+                                    flags
+                                };
+                                let terminal = (eff_flags & IORING_CQE_F_MORE) == 0;
+                                if terminal && fin_len == to_finalize.len() {
+                                    break;
+                                }
+                                if write_cqe_slot(state, user_data, res, eff_flags).is_some() {
+                                    *pending_cqe = None;
+                                    flush_action = Some((terminal, res));
+                                } else {
+                                    *notify_pending = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                match flush_action {
+                    Some((true, res)) => {
+                        if let Some(entry) = reqs.remove(idx) {
+                            to_finalize[fin_len] = Some((entry, res));
+                            fin_len += 1;
+                            continue;
+                        }
+                    }
+                    Some((false, _)) => {
+                        flushed_active += 1;
+                    }
+                    None => {}
+                }
+                idx += 1;
+            }
+        }
+        if flushed_active > 0 {
+            notify_cqe_published(state, true);
+            complete_count_reached_timeouts(state);
+            flushed += flushed_active;
+        }
+        for slot in to_finalize.iter_mut().take(fin_len) {
+            if let Some((entry, res)) = slot.take() {
+                finalize_removed_async_req_already_posted(state, entry, res);
+                flushed += 1;
+            }
+        }
+        if fin_len < to_finalize.len() {
+            break;
+        }
+    }
+    flushed
+}
+
+/// Helper for releasing a claimed multishot shot (`shot_in_progress = false`)
+/// when the loop exits without posting a terminal completion: honors any
+/// concurrent `cancel_pending` by finalizing with `-ECANCELED`, otherwise
+/// optionally re-arms `notify_pending`.
+fn release_claimed_multishot_shot(
+    state: &IoUringState,
+    req_id: u64,
+    rearm_notify: bool,
+) -> Option<AsyncReqEntry> {
+    let mut reqs = state.async_reqs.lock();
+    let pos = reqs.as_slice().iter().position(|r| r.req_id == req_id)?;
+    let should_cancel = match reqs.as_mut_slice()[pos].kind {
+        AsyncReqKind::MultishotAccept {
+            ref mut shot_in_progress,
+            ref mut notify_pending,
+            cancel_pending,
+            ..
+        }
+        | AsyncReqKind::MultishotRecv {
+            ref mut shot_in_progress,
+            ref mut notify_pending,
+            cancel_pending,
+            ..
+        } => {
+            *shot_in_progress = false;
+            if rearm_notify {
+                *notify_pending = true;
+            }
+            cancel_pending
+        }
+        _ => false,
+    };
+    if should_cancel {
+        reqs.remove(pos)
+    } else {
+        None
+    }
+}
+
+/// Commit a completed non-terminal multishot shot `(res, base_flags)` under
+/// `state.async_reqs.lock()`. If a concurrent cancel arrived while the shot was
+/// executing, strips `IORING_CQE_F_MORE` so this shot becomes the final CQE. If
+/// the CQ ring filled concurrently, retains the CQE in `pending_cqe` and releases
+/// `shot_in_progress` so the next pass flushes it losslessly without closing an
+/// accepted fd or discarding received bytes.
+enum MultishotCommit {
+    PostedActive,
+    PostedAndFinalized(AsyncReqEntry, i32),
+    RetainedPending,
+}
+
+fn commit_multishot_shot(
+    state: &IoUringState,
+    req_id: u64,
+    res: i32,
+    base_flags: u32,
+) -> MultishotCommit {
+    let mut reqs = state.async_reqs.lock();
+    let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) else {
+        return MultishotCommit::RetainedPending;
+    };
+    let user_data = reqs.as_slice()[pos].user_data;
+    let cancel_pending = match reqs.as_slice()[pos].kind {
+        AsyncReqKind::MultishotAccept { cancel_pending, .. }
+        | AsyncReqKind::MultishotRecv { cancel_pending, .. } => cancel_pending,
+        _ => false,
+    };
+    let eff_flags = if cancel_pending {
+        base_flags & !IORING_CQE_F_MORE
+    } else {
+        base_flags
+    };
+    let terminal = (eff_flags & IORING_CQE_F_MORE) == 0;
+    if write_cqe_slot(state, user_data, res, eff_flags).is_some() {
+        if terminal {
+            if let Some(entry) = reqs.remove(pos) {
+                return MultishotCommit::PostedAndFinalized(entry, res);
+            }
+        }
+        MultishotCommit::PostedActive
+    } else {
+        if let AsyncReqKind::MultishotAccept {
+            ref mut pending_cqe,
+            ref mut notify_pending,
+            ref mut shot_in_progress,
+            ..
+        }
+        | AsyncReqKind::MultishotRecv {
+            ref mut pending_cqe,
+            ref mut notify_pending,
+            ref mut shot_in_progress,
+            ..
+        } = reqs.as_mut_slice()[pos].kind
+        {
+            *pending_cqe = Some((res, eff_flags));
+            *notify_pending = true;
+            *shot_in_progress = false;
+        }
+        MultishotCommit::RetainedPending
+    }
+}
+
 /// Drain ready `IORING_ACCEPT_MULTISHOT` and `IORING_RECV_MULTISHOT` requests
 /// whenever executing in the owning process context. Non-owner background workers
-/// leave `notify_pending` armed and wake `WaitKey::IoUring(state.id)` so the
-/// owning process's `io_uring_enter` drains them directly with full fd/mm access.
+/// flush any already-retained `pending_cqe` and leave `notify_pending` armed
+/// while waking `WaitKey::IoUring(state.id)` so the owning process's
+/// `io_uring_enter` drains socket I/O directly against the retained file handle.
 fn check_async_multishot_ops(state: &IoUringState) -> usize {
     enum ShotSnap {
         Accept {
             req_id: u64,
-            fd: i32,
             accept_flags: i32,
-            owner: IoUringOwnerCtx,
+            file: Arc<FileDescriptor>,
+            cap_entry: Option<cap::CapEntry>,
         },
         Recv {
             req_id: u64,
-            fd: i32,
             recv_flags: i32,
             bgid: u16,
             is_stream: bool,
-            owner: IoUringOwnerCtx,
+            file: Arc<FileDescriptor>,
+            cap_entry: Option<cap::CapEntry>,
         },
     }
 
+    let mut completed = flush_idle_pending_multishot_cqes(state);
     let cur_pid = current_pid();
-    let mut completed = 0usize;
     let mut cursor_req_id: u64 = 0;
 
     loop {
         let mut snap: [Option<ShotSnap>; 16] = [const { None }; 16];
         let mut snap_len = 0usize;
+        let mut idle_canceled: [Option<AsyncReqEntry>; 16] = [const { None }; 16];
+        let mut idle_canceled_len = 0usize;
         let mut need_owner_wake = false;
         {
             let mut reqs = state.async_reqs.lock();
-            for req in reqs.as_mut_slice() {
-                if req.req_id <= cursor_req_id {
+            let mut idx = 0usize;
+            while idx < reqs.len() {
+                if reqs.as_slice()[idx].req_id <= cursor_req_id {
+                    idx += 1;
                     continue;
                 }
-                match req.kind {
+                let mut remove_for_cancel = false;
+                let mut snapped = false;
+                let req_id = reqs.as_slice()[idx].req_id;
+                match reqs.as_mut_slice()[idx].kind {
                     AsyncReqKind::MultishotAccept {
-                        fd,
                         accept_flags,
                         ref mut notify_pending,
+                        ref mut shot_in_progress,
+                        cancel_pending,
+                        pending_cqe,
+                        ref cap_entry,
+                        ref file,
                         ref owner,
                         ..
                     } => {
-                        if !*notify_pending {
+                        if *shot_in_progress || pending_cqe.is_some() {
+                            idx += 1;
                             continue;
                         }
-                        if cur_pid != Some(owner.pid) {
+                        if cancel_pending {
+                            if idle_canceled_len < idle_canceled.len() {
+                                remove_for_cancel = true;
+                            }
+                        } else if !*notify_pending {
+                            idx += 1;
+                            continue;
+                        } else if cur_pid != Some(owner.pid) {
                             need_owner_wake = true;
+                            idx += 1;
                             continue;
-                        }
-                        *notify_pending = false;
-                        snap[snap_len] = Some(ShotSnap::Accept {
-                            req_id: req.req_id,
-                            fd,
-                            accept_flags,
-                            owner: owner.clone(),
-                        });
-                        snap_len += 1;
-                        if snap_len == snap.len() {
-                            break;
+                        } else if let Some(ref f) = file {
+                            *shot_in_progress = true;
+                            *notify_pending = false;
+                            snap[snap_len] = Some(ShotSnap::Accept {
+                                req_id,
+                                accept_flags,
+                                file: Arc::clone(f),
+                                cap_entry: cap_entry.as_ref().map(|c| {
+                                    cap::CapEntry::with_flags(c.object.clone(), c.rights, c.flags)
+                                }),
+                            });
+                            snap_len += 1;
+                            snapped = true;
                         }
                     }
                     AsyncReqKind::MultishotRecv {
-                        fd,
                         recv_flags,
                         bgid,
                         is_stream,
                         ref mut notify_pending,
+                        ref mut shot_in_progress,
+                        cancel_pending,
+                        pending_cqe,
+                        ref cap_entry,
+                        ref file,
                         ref owner,
                         ..
                     } => {
-                        if !*notify_pending {
+                        if *shot_in_progress || pending_cqe.is_some() {
+                            idx += 1;
                             continue;
                         }
-                        if cur_pid != Some(owner.pid) {
+                        if cancel_pending {
+                            if idle_canceled_len < idle_canceled.len() {
+                                remove_for_cancel = true;
+                            }
+                        } else if !*notify_pending {
+                            idx += 1;
+                            continue;
+                        } else if cur_pid != Some(owner.pid) {
                             need_owner_wake = true;
+                            idx += 1;
                             continue;
-                        }
-                        *notify_pending = false;
-                        snap[snap_len] = Some(ShotSnap::Recv {
-                            req_id: req.req_id,
-                            fd,
-                            recv_flags,
-                            bgid,
-                            is_stream,
-                            owner: owner.clone(),
-                        });
-                        snap_len += 1;
-                        if snap_len == snap.len() {
-                            break;
+                        } else if let Some(ref f) = file {
+                            *shot_in_progress = true;
+                            *notify_pending = false;
+                            snap[snap_len] = Some(ShotSnap::Recv {
+                                req_id,
+                                recv_flags,
+                                bgid,
+                                is_stream,
+                                file: Arc::clone(f),
+                                cap_entry: cap_entry.as_ref().map(|c| {
+                                    cap::CapEntry::with_flags(c.object.clone(), c.rights, c.flags)
+                                }),
+                            });
+                            snap_len += 1;
+                            snapped = true;
                         }
                     }
                     _ => {}
                 }
+                if remove_for_cancel {
+                    if let Some(entry) = reqs.remove(idx) {
+                        idle_canceled[idle_canceled_len] = Some(entry);
+                        idle_canceled_len += 1;
+                        continue;
+                    }
+                }
+                idx += 1;
+                if snapped && snap_len == snap.len() {
+                    break;
+                }
+            }
+        }
+        for slot in idle_canceled.iter_mut().take(idle_canceled_len) {
+            if let Some(entry) = slot.take() {
+                finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
+                completed += 1;
             }
         }
         if need_owner_wake {
@@ -2456,186 +2812,162 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
             match shot {
                 ShotSnap::Accept {
                     req_id,
-                    fd,
                     accept_flags,
-                    owner,
+                    file,
+                    cap_entry,
                 } => {
                     cursor_req_id = req_id;
                     let mut shots_this_pass = 0usize;
+                    let mut shot_released = false;
+                    let mut rearm_notify = false;
                     while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
                         if !cq_has_free_slot(state) {
-                            let mut reqs = state.async_reqs.lock();
-                            if let Some(entry) =
-                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
-                            {
-                                if let AsyncReqKind::MultishotAccept {
-                                    ref mut notify_pending,
-                                    ..
-                                } = entry.kind
-                                {
-                                    *notify_pending = true;
-                                }
-                            }
+                            rearm_notify = true;
                             break;
                         }
-                        match sys_accept4_nonblock(fd, accept_flags) {
+                        match sys_accept4_file_nonblock(&file, cap_entry.as_ref(), accept_flags) {
                             Ok(new_fd) => {
-                                let posted = {
-                                    let reqs = state.async_reqs.lock();
-                                    if let Some(user_data) = reqs
-                                        .as_slice()
-                                        .iter()
-                                        .find(|r| r.req_id == req_id)
-                                        .map(|r| r.user_data)
-                                    {
-                                        write_cqe_slot(
-                                            state,
-                                            user_data,
-                                            new_fd as i32,
-                                            IORING_CQE_F_MORE,
-                                        )
-                                        .is_some()
-                                    } else {
-                                        false
+                                match commit_multishot_shot(
+                                    state,
+                                    req_id,
+                                    new_fd as i32,
+                                    IORING_CQE_F_MORE,
+                                ) {
+                                    MultishotCommit::PostedActive => {
+                                        notify_cqe_published(state, true);
+                                        complete_count_reached_timeouts(state);
+                                        completed += 1;
+                                        shots_this_pass += 1;
                                     }
-                                };
-                                if posted {
-                                    notify_cqe_published(state, true);
-                                    complete_count_reached_timeouts(state);
-                                    completed += 1;
-                                    shots_this_pass += 1;
-                                } else {
-                                    let _ = owner.close_fd(new_fd as i32);
-                                    break;
+                                    MultishotCommit::PostedAndFinalized(entry, res) => {
+                                        finalize_removed_async_req_already_posted(
+                                            state, entry, res,
+                                        );
+                                        completed += 1;
+                                        shot_released = true;
+                                        break;
+                                    }
+                                    MultishotCommit::RetainedPending => {
+                                        shot_released = true;
+                                        break;
+                                    }
                                 }
                             }
                             Err(SyscallError::EAGAIN) => {
                                 break;
                             }
                             Err(err) => {
-                                let removed = {
-                                    let mut reqs = state.async_reqs.lock();
-                                    reqs.as_slice()
-                                        .iter()
-                                        .position(|r| r.req_id == req_id)
-                                        .and_then(|pos| reqs.remove(pos))
-                                };
-                                if let Some(entry) = removed {
-                                    finalize_removed_async_req(state, entry, err as i32, 0);
-                                    completed += 1;
+                                match commit_multishot_shot(state, req_id, err as i32, 0) {
+                                    MultishotCommit::PostedAndFinalized(entry, res) => {
+                                        finalize_removed_async_req_already_posted(
+                                            state, entry, res,
+                                        );
+                                        completed += 1;
+                                    }
+                                    MultishotCommit::RetainedPending
+                                    | MultishotCommit::PostedActive => {}
                                 }
+                                shot_released = true;
                                 break;
                             }
                         }
                     }
-                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
-                        let mut reqs = state.async_reqs.lock();
-                        if let Some(entry) =
-                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                    if !shot_released {
+                        if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+                            rearm_notify = true;
+                        }
+                        if let Some(canceled_entry) =
+                            release_claimed_multishot_shot(state, req_id, rearm_notify)
                         {
-                            if let AsyncReqKind::MultishotAccept {
-                                ref mut notify_pending,
-                                ..
-                            } = entry.kind
-                            {
-                                *notify_pending = true;
-                            }
+                            finalize_removed_async_req(
+                                state,
+                                canceled_entry,
+                                IORING_ERR_ECANCELED,
+                                0,
+                            );
+                            completed += 1;
                         }
                     }
                 }
                 ShotSnap::Recv {
                     req_id,
-                    fd,
                     recv_flags,
                     bgid,
                     is_stream,
-                    owner,
+                    file,
+                    cap_entry,
                 } => {
                     cursor_req_id = req_id;
                     let mut shots_this_pass = 0usize;
+                    let mut shot_released = false;
+                    let mut rearm_notify = false;
                     while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
                         if !cq_has_free_slot(state) {
-                            let mut reqs = state.async_reqs.lock();
-                            if let Some(entry) =
-                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
-                            {
-                                if let AsyncReqKind::MultishotRecv {
-                                    ref mut notify_pending,
-                                    ..
-                                } = entry.kind
-                                {
-                                    *notify_pending = true;
-                                }
-                            }
+                            rearm_notify = true;
                             break;
                         }
-                        let picked = match pop_provided_or_pbuf_ring(state, bgid, Some(&owner)) {
+                        let picked = match pop_provided_or_pbuf_ring(state, bgid) {
                             Ok(b) => b,
                             Err(err) => {
-                                let removed = {
-                                    let mut reqs = state.async_reqs.lock();
-                                    reqs.as_slice()
-                                        .iter()
-                                        .position(|r| r.req_id == req_id)
-                                        .and_then(|pos| reqs.remove(pos))
-                                };
-                                if let Some(entry) = removed {
-                                    finalize_removed_async_req(state, entry, err as i32, 0);
-                                    completed += 1;
+                                match commit_multishot_shot(state, req_id, err as i32, 0) {
+                                    MultishotCommit::PostedAndFinalized(entry, res) => {
+                                        finalize_removed_async_req_already_posted(
+                                            state, entry, res,
+                                        );
+                                        completed += 1;
+                                    }
+                                    MultishotCommit::RetainedPending
+                                    | MultishotCommit::PostedActive => {}
                                 }
+                                shot_released = true;
                                 break;
                             }
                         };
-                        let nonblock_flags = recv_flags | (MSG_DONTWAIT as i32);
-                        match sys_recvfrom(
-                            fd,
+                        match sys_recvfrom_file_nonblock(
+                            &file,
+                            cap_entry.as_ref(),
                             picked.buf.addr as *mut u8,
                             picked.buf.len as usize,
-                            nonblock_flags,
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            None,
+                            recv_flags,
                         ) {
                             Ok(0) if is_stream => {
                                 restore_provided_or_pbuf_ring(state, bgid, picked);
-                                let removed = {
-                                    let mut reqs = state.async_reqs.lock();
-                                    reqs.as_slice()
-                                        .iter()
-                                        .position(|r| r.req_id == req_id)
-                                        .and_then(|pos| reqs.remove(pos))
-                                };
-                                if let Some(entry) = removed {
-                                    finalize_removed_async_req(state, entry, 0, 0);
-                                    completed += 1;
+                                match commit_multishot_shot(state, req_id, 0, 0) {
+                                    MultishotCommit::PostedAndFinalized(entry, res) => {
+                                        finalize_removed_async_req_already_posted(
+                                            state, entry, res,
+                                        );
+                                        completed += 1;
+                                    }
+                                    MultishotCommit::RetainedPending
+                                    | MultishotCommit::PostedActive => {}
                                 }
+                                shot_released = true;
                                 break;
                             }
                             Ok(n) => {
                                 let cqe_flags = IORING_CQE_F_MORE
                                     | IORING_CQE_F_BUFFER
                                     | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
-                                let posted = {
-                                    let reqs = state.async_reqs.lock();
-                                    if let Some(user_data) = reqs
-                                        .as_slice()
-                                        .iter()
-                                        .find(|r| r.req_id == req_id)
-                                        .map(|r| r.user_data)
-                                    {
-                                        write_cqe_slot(state, user_data, n as i32, cqe_flags)
-                                            .is_some()
-                                    } else {
-                                        false
+                                match commit_multishot_shot(state, req_id, n as i32, cqe_flags) {
+                                    MultishotCommit::PostedActive => {
+                                        notify_cqe_published(state, true);
+                                        complete_count_reached_timeouts(state);
+                                        completed += 1;
+                                        shots_this_pass += 1;
                                     }
-                                };
-                                if posted {
-                                    notify_cqe_published(state, true);
-                                    complete_count_reached_timeouts(state);
-                                    completed += 1;
-                                    shots_this_pass += 1;
-                                } else {
-                                    break;
+                                    MultishotCommit::PostedAndFinalized(entry, res) => {
+                                        finalize_removed_async_req_already_posted(
+                                            state, entry, res,
+                                        );
+                                        completed += 1;
+                                        shot_released = true;
+                                        break;
+                                    }
+                                    MultishotCommit::RetainedPending => {
+                                        shot_released = true;
+                                        break;
+                                    }
                                 }
                             }
                             Err(SyscallError::EAGAIN) => {
@@ -2644,33 +2976,35 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             }
                             Err(err) => {
                                 restore_provided_or_pbuf_ring(state, bgid, picked);
-                                let removed = {
-                                    let mut reqs = state.async_reqs.lock();
-                                    reqs.as_slice()
-                                        .iter()
-                                        .position(|r| r.req_id == req_id)
-                                        .and_then(|pos| reqs.remove(pos))
-                                };
-                                if let Some(entry) = removed {
-                                    finalize_removed_async_req(state, entry, err as i32, 0);
-                                    completed += 1;
+                                match commit_multishot_shot(state, req_id, err as i32, 0) {
+                                    MultishotCommit::PostedAndFinalized(entry, res) => {
+                                        finalize_removed_async_req_already_posted(
+                                            state, entry, res,
+                                        );
+                                        completed += 1;
+                                    }
+                                    MultishotCommit::RetainedPending
+                                    | MultishotCommit::PostedActive => {}
                                 }
+                                shot_released = true;
                                 break;
                             }
                         }
                     }
-                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
-                        let mut reqs = state.async_reqs.lock();
-                        if let Some(entry) =
-                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                    if !shot_released {
+                        if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+                            rearm_notify = true;
+                        }
+                        if let Some(canceled_entry) =
+                            release_claimed_multishot_shot(state, req_id, rearm_notify)
                         {
-                            if let AsyncReqKind::MultishotRecv {
-                                ref mut notify_pending,
-                                ..
-                            } = entry.kind
-                            {
-                                *notify_pending = true;
-                            }
+                            finalize_removed_async_req(
+                                state,
+                                canceled_entry,
+                                IORING_ERR_ECANCELED,
+                                0,
+                            );
+                            completed += 1;
                         }
                     }
                 }
@@ -2730,24 +3064,45 @@ fn check_async_timeouts_at_inner(
                                 if let Some(pos) =
                                     reqs.as_slice().iter().position(|r| r.req_id == tid)
                                 {
-                                    // Do not cancel an `io-wq` request that has already
-                                    // committed to executing I/O; let it finish cleanly.
-                                    if matches!(
-                                        reqs.as_slice()[pos].kind,
-                                        AsyncReqKind::IoWq { running: true, .. }
-                                    ) {
-                                        reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                        timeout_res = IORING_ERR_ECANCELED;
-                                        None
-                                    } else {
-                                        if pos < idx {
-                                            idx = idx.saturating_sub(1);
+                                    // Do not cancel an `io-wq` request or active/pending multishot
+                                    // request that has already committed to executing I/O; let its
+                                    // in-progress shot finish cleanly (stopping after this shot).
+                                    match reqs.as_mut_slice()[pos].kind {
+                                        AsyncReqKind::IoWq { running: true, .. } => {
+                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                            timeout_res = IORING_ERR_ECANCELED;
+                                            None
                                         }
-                                        let mut target = reqs.remove(pos);
-                                        if let Some(ref mut t) = target {
-                                            t.linked_timeout_id = None;
+                                        AsyncReqKind::MultishotAccept {
+                                            shot_in_progress,
+                                            pending_cqe,
+                                            ref mut cancel_pending,
+                                            ref mut notify_pending,
+                                            ..
                                         }
-                                        target
+                                        | AsyncReqKind::MultishotRecv {
+                                            shot_in_progress,
+                                            pending_cqe,
+                                            ref mut cancel_pending,
+                                            ref mut notify_pending,
+                                            ..
+                                        } if shot_in_progress || pending_cqe.is_some() => {
+                                            *cancel_pending = true;
+                                            *notify_pending = true;
+                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                            timeout_res = IORING_ERR_ECANCELED;
+                                            None
+                                        }
+                                        _ => {
+                                            if pos < idx {
+                                                idx = idx.saturating_sub(1);
+                                            }
+                                            let mut target = reqs.remove(pos);
+                                            if let Some(ref mut t) = target {
+                                                t.linked_timeout_id = None;
+                                            }
+                                            target
+                                        }
                                     }
                                 } else {
                                     // Parent already won completion and was removed from `reqs`.
@@ -2869,7 +3224,33 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
                 entry.user_data == sqe.addr
             };
             if kind_ok && target_ok {
-                if matches!(entry.kind, AsyncReqKind::IoWq { running: true, .. }) {
+                let busy_multishot = match reqs.as_mut_slice()[idx].kind {
+                    AsyncReqKind::MultishotAccept {
+                        shot_in_progress,
+                        pending_cqe,
+                        ref mut cancel_pending,
+                        ref mut notify_pending,
+                        ..
+                    }
+                    | AsyncReqKind::MultishotRecv {
+                        shot_in_progress,
+                        pending_cqe,
+                        ref mut cancel_pending,
+                        ref mut notify_pending,
+                        ..
+                    } if shot_in_progress || pending_cqe.is_some() => {
+                        *cancel_pending = true;
+                        *notify_pending = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if busy_multishot
+                    || matches!(
+                        reqs.as_slice()[idx].kind,
+                        AsyncReqKind::IoWq { running: true, .. }
+                    )
+                {
                     saw_running = true;
                     idx += 1;
                     if !cancel_all {
@@ -3418,12 +3799,21 @@ fn validate_multishot_recv_sqe(
 fn classify_socket_fd_for_multishot(
     fd: i32,
     owner_ctx: Option<&IoUringOwnerCtx>,
-) -> Result<(super::poll::FdKind, FileDescriptor, IoUringOwnerCtx, bool), SyscallError> {
+) -> Result<
+    (
+        super::poll::FdKind,
+        Arc<FileDescriptor>,
+        Option<cap::CapEntry>,
+        IoUringOwnerCtx,
+        bool,
+    ),
+    SyscallError,
+> {
     let owner = match owner_ctx {
         Some(o) => o.clone(),
         None => IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?,
     };
-    let (kind, file) = owner.classify_fd(fd, None)?;
+    let (kind, file, cap_entry) = owner.classify_fd_with_cap(fd, None)?;
     let is_stream = match &kind {
         super::poll::FdKind::Socket { socket_id, .. } => net::socket_table()
             .get(*socket_id)
@@ -3445,7 +3835,8 @@ fn classify_socket_fd_for_multishot(
             return Err(SyscallError::ENOTSOCK);
         }
     };
-    Ok((kind, file, owner, is_stream))
+    let file_arc = Arc::try_new(file).map_err(|_| SyscallError::ENOMEM)?;
+    Ok((kind, file_arc, cap_entry, owner, is_stream))
 }
 
 fn arm_async_multishot_accept(
@@ -3457,7 +3848,8 @@ fn arm_async_multishot_accept(
     deferred_chain: Option<DeferredLinkChain>,
 ) -> Result<u64, SyscallError> {
     validate_multishot_accept_sqe(sqe, fixed, buf_select)?;
-    let (kind, file, owner, is_stream) = classify_socket_fd_for_multishot(sqe.fd, owner_ctx)?;
+    let (kind, file, cap_entry, owner, is_stream) =
+        classify_socket_fd_for_multishot(sqe.fd, owner_ctx)?;
     if !is_stream {
         drop(file);
         return Err(SyscallError::EOPNOTSUPP);
@@ -3496,6 +3888,10 @@ fn arm_async_multishot_accept(
                     fd: sqe.fd,
                     accept_flags: sqe.op_flags as i32,
                     notify_pending: true,
+                    shot_in_progress: false,
+                    cancel_pending: false,
+                    pending_cqe: None,
+                    cap_entry,
                     kind: Arc::clone(&kind_arc),
                     file: Some(file),
                     wait_key,
@@ -3542,7 +3938,8 @@ fn arm_async_multishot_recv(
     deferred_chain: Option<DeferredLinkChain>,
 ) -> Result<u64, SyscallError> {
     validate_multishot_recv_sqe(sqe, fixed, buf_select)?;
-    let (kind, file, owner, is_stream) = classify_socket_fd_for_multishot(sqe.fd, owner_ctx)?;
+    let (kind, file, cap_entry, owner, is_stream) =
+        classify_socket_fd_for_multishot(sqe.fd, owner_ctx)?;
     let req_id = next_async_req_id()?;
     let wait_key = kind.wait_key();
     let kind_arc = Arc::try_new(kind).map_err(|_| SyscallError::ENOMEM)?;
@@ -3579,6 +3976,10 @@ fn arm_async_multishot_recv(
                     bgid: sqe.buf_index,
                     is_stream,
                     notify_pending: true,
+                    shot_in_progress: false,
+                    cancel_pending: false,
+                    pending_cqe: None,
+                    cap_entry,
                     kind: Arc::clone(&kind_arc),
                     file: Some(file),
                     wait_key,
@@ -3830,7 +4231,7 @@ fn try_dispatch_iowq_sqe(
     let picked_buf = if buf_select {
         Some((
             sqe.buf_index,
-            pop_provided_or_pbuf_ring(state, sqe.buf_index, owner_ctx)?,
+            pop_provided_or_pbuf_ring(state, sqe.buf_index)?,
         ))
     } else {
         None
@@ -6026,7 +6427,7 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
         return (execute_io_uring_timeout(state, sqe), 0);
     }
     if buf_select {
-        let picked = match pop_provided_or_pbuf_ring(state, sqe.buf_index, None) {
+        let picked = match pop_provided_or_pbuf_ring(state, sqe.buf_index) {
             Ok(b) => b,
             Err(e) => return (e as i32, 0),
         };
@@ -7312,11 +7713,11 @@ pub(super) fn sys_io_uring_register(
             let reg = IoUringProvidedBufTable::parse_buf_reg(&raw);
             let total_bytes = IoUringProvidedBufTable::validate_pbuf_reg(&reg)?;
             validate_user_ptr(reg.ring_addr as *const u8, total_bytes)?;
-            let owner = IoUringOwnerCtx::capture_current();
+            let owner = IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?;
             state
                 .provided_buffers
                 .lock()
-                .register_pbuf_ring(&reg, owner)?;
+                .register_pbuf_ring(&reg, Some(owner))?;
             Ok(0)
         }
         IORING_UNREGISTER_PBUF_RING => {
@@ -14590,7 +14991,9 @@ mod uring_wave4_tests {
             .expect("pop slot 0 again");
         assert_eq!(p0_again.buf.bid, 100);
 
-        // Out-of-order rollback (after slot 1 consumed) preserves p0_again in `returned`.
+        // Out-of-order rollback (after slot 1 consumed) preserves p0_again in `returned`,
+        // and re-popping then rolling back p_returned AGAIN must NOT rewind `ring.head`
+        // onto the already-completed slot 1 (`bid = 101`) or lose `bid = 100`.
         let p1 = tbl
             .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
             .expect("pop slot 1");
@@ -14600,6 +15003,13 @@ mod uring_wave4_tests {
             .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
             .expect("pop returned slot 0");
         assert_eq!(p_returned.buf.bid, 100);
+        // Roll back the re-popped buffer a second time: head must remain at 2,
+        // so the next pop returns bid 100 again and NEVER re-hands out bid 101.
+        tbl.restore_picked(9, p_returned);
+        let p_returned_again = tbl
+            .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+            .expect("pop returned slot 0 a second time");
+        assert_eq!(p_returned_again.buf.bid, 100);
         assert_eq!(
             tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o)),
             Err(SyscallError::ENOBUFS)

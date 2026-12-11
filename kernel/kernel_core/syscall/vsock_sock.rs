@@ -1332,10 +1332,24 @@ pub(super) fn resolve_vsock_from_locked_proc(
     proc: &crate::process::Process,
     vf: &VsockSocketFile,
 ) -> Result<ResolvedVsockFd, SyscallError> {
+    resolve_vsock_from_locked_proc_with_fallback(proc, vf, None)
+}
+
+fn resolve_vsock_from_locked_proc_with_fallback(
+    proc: &crate::process::Process,
+    vf: &VsockSocketFile,
+    fallback_cap: Option<&cap::CapEntry>,
+) -> Result<ResolvedVsockFd, SyscallError> {
     let cap_id = vf.cap_id_val();
-    let entry = proc
-        .capability_lookup(cap_id)
-        .map_err(cap_error_to_syscall)?;
+    let entry = match proc.capability_lookup(cap_id) {
+        Ok(entry) => entry,
+        Err(err) => match fallback_cap {
+            Some(captured) => {
+                cap::CapEntry::with_flags(captured.object.clone(), captured.rights, captured.flags)
+            }
+            None => return Err(cap_error_to_syscall(err)),
+        },
+    };
     let caller_ns_id = proc.net_ns.id();
     match &entry.object {
         cap::CapObject::Socket(ref h)
@@ -1364,6 +1378,23 @@ pub(super) fn try_vsock_from_fd(fd: i32) -> Result<Option<ResolvedVsockFd>, Sysc
         return Ok(None);
     };
     Ok(Some(resolve_vsock_from_locked_proc(&proc, vf)?))
+}
+
+pub(super) fn try_vsock_from_file(
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+) -> Result<Option<ResolvedVsockFd>, SyscallError> {
+    let Some(vf) = fd_obj.as_any().downcast_ref::<VsockSocketFile>() else {
+        return Ok(None);
+    };
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let proc = process.lock();
+    Ok(Some(resolve_vsock_from_locked_proc_with_fallback(
+        &proc,
+        vf,
+        fallback_cap,
+    )?))
 }
 
 pub(super) fn sys_vsock_socket(type_: i32, protocol: i32) -> SyscallResult {

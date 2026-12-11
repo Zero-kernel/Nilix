@@ -2099,20 +2099,69 @@ pub(super) fn sys_accept4(
     sys_accept_common_inner(fd, addr, addrlen, flags, false)
 }
 
-/// Non-blocking accept4 variant used by `io_uring` `IORING_ACCEPT_MULTISHOT` so
-/// ready connections can be drained from a blocking listener without ever sleeping.
-pub(super) fn sys_accept4_nonblock(fd: i32, flags: i32) -> SyscallResult {
+/// Non-blocking accept4 variant against a retained `FileDescriptor` used by
+/// `io_uring` `IORING_ACCEPT_MULTISHOT` so ready connections are drained strictly
+/// from the socket captured when the SQE was armed (even if the numeric fd was
+/// closed and reused) without ever sleeping.
+pub(super) fn sys_accept4_file_nonblock(
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+    flags: i32,
+) -> SyscallResult {
     let flags = flags as u32;
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    sys_accept_common_inner(
-        fd,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        flags,
-        true,
-    )
+    if let Some(mut vsock) = super::vsock_sock::try_vsock_from_file(fd_obj, fallback_cap)? {
+        vsock.nonblock = true;
+        return super::vsock_sock::sys_vsock_accept(
+            &vsock,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            flags,
+        );
+    }
+    match resolve_socket_fd_unified_inner(
+        SocketFdSource::ByFile(fd_obj),
+        fallback_cap,
+        None,
+        false,
+    )? {
+        SocketFdLookup::NotFound => Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            ..
+        }) => sys_unix_accept_resolved(
+            cap_id,
+            entry,
+            sock,
+            true,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            flags,
+        ),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            ..
+        }) => sys_tcp_accept_resolved(
+            cap_id,
+            entry,
+            socket,
+            true,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            flags,
+        ),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Netlink { .. })
+        | SocketFdLookup::Resolved(ResolvedSocketFd::Packet { .. }) => {
+            Err(SyscallError::EOPNOTSUPP)
+        }
+    }
 }
 
 pub(super) fn sys_accept_common(
@@ -2153,7 +2202,26 @@ fn sys_accept_common_inner(
     let (cap_id, socket_id, listener_nonblock) = socket_handle_from_fd(fd)?;
     let listener_nonblock = listener_nonblock || force_nonblock;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
+    sys_tcp_accept_resolved(
+        cap_id,
+        entry,
+        socket,
+        listener_nonblock,
+        addr,
+        addrlen,
+        accept_flags,
+    )
+}
 
+fn sys_tcp_accept_resolved(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    socket: net::SocketArc,
+    listener_nonblock: bool,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> SyscallResult {
     // Only TCP sockets can accept
     if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
         return Err(SyscallError::EOPNOTSUPP);
@@ -3774,8 +3842,22 @@ pub(super) fn classify_rw_fd_unified(
     }
 }
 
+enum SocketFdSource<'a> {
+    ByNum(i32),
+    ByFile(&'a FileDescriptor),
+}
+
 pub(super) fn resolve_socket_fd_unified(
     fd: i32,
+    entry_proc: Option<&ProcessArc>,
+    need_unix_cred: bool,
+) -> Result<SocketFdLookup, SyscallError> {
+    resolve_socket_fd_unified_inner(SocketFdSource::ByNum(fd), None, entry_proc, need_unix_cred)
+}
+
+fn resolve_socket_fd_unified_inner(
+    source: SocketFdSource<'_>,
+    fallback_cap: Option<&cap::CapEntry>,
     entry_proc: Option<&ProcessArc>,
     need_unix_cred: bool,
 ) -> Result<SocketFdLookup, SyscallError> {
@@ -3786,6 +3868,22 @@ pub(super) fn resolve_socket_fd_unified(
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             &owned_proc
+        }
+    };
+
+    let lookup_cap = |proc: &crate::process::Process,
+                      cap_id: cap::CapId|
+     -> Result<cap::CapEntry, SyscallError> {
+        match proc.capability_lookup(cap_id) {
+            Ok(entry) => Ok(entry),
+            Err(err) => match fallback_cap {
+                Some(captured) => Ok(cap::CapEntry::with_flags(
+                    captured.object.clone(),
+                    captured.rights,
+                    captured.flags,
+                )),
+                None => Err(cap_error_to_syscall(err)),
+            },
         }
     };
 
@@ -3828,15 +3926,21 @@ pub(super) fn resolve_socket_fd_unified(
 
     let raw = {
         let proc = process.lock();
-        let Some(fd_obj) = proc.get_fd(fd) else {
-            return Ok(SocketFdLookup::NotFound);
+        let fd_ref;
+        let fd_obj: &FileDescriptor = match source {
+            SocketFdSource::ByNum(fd) => match proc.get_fd(fd) {
+                Some(f) => {
+                    fd_ref = f;
+                    &*fd_ref
+                }
+                None => return Ok(SocketFdLookup::NotFound),
+            },
+            SocketFdSource::ByFile(f) => f,
         };
         if let Some(sock_file) = fd_obj.as_any().downcast_ref::<SocketFile>() {
             let cap_id = sock_file.cap_id_val();
             let socket_id = sock_file.socket_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -3853,9 +3957,7 @@ pub(super) fn resolve_socket_fd_unified(
         } else if let Some(unix_file) = fd_obj.as_any().downcast_ref::<UnixSocketFile>() {
             let cap_id = unix_file.cap_id_val();
             let unix_id = unix_file.unix_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -3903,9 +4005,7 @@ pub(super) fn resolve_socket_fd_unified(
         } else if let Some(nl_file) = fd_obj.as_any().downcast_ref::<NetlinkSocketFile>() {
             let cap_id = nl_file.cap_id_val();
             let netlink_id = nl_file.netlink_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -3923,9 +4023,7 @@ pub(super) fn resolve_socket_fd_unified(
         } else if let Some(pkt_file) = fd_obj.as_any().downcast_ref::<PacketSocketFile>() {
             let cap_id = pkt_file.cap_id_val();
             let packet_id = pkt_file.packet_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -4741,6 +4839,41 @@ pub(super) fn sys_recvfrom(
         SocketFdLookup::Resolved(r) => r,
     };
     sys_recvfrom_resolved(resolved, buf, len, flags, src_addr, addrlen)
+}
+
+/// Non-blocking recvfrom variant against a retained `FileDescriptor` used by
+/// `io_uring` `IORING_RECV_MULTISHOT` so readiness on the original socket never
+/// targets a replacement descriptor after close/reuse.
+pub(super) fn sys_recvfrom_file_nonblock(
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+    buf: *mut u8,
+    len: usize,
+    flags: i32,
+) -> SyscallResult {
+    let nonblock_flags = flags | (MSG_DONTWAIT as i32);
+    if let Some(mut vsock) = super::vsock_sock::try_vsock_from_file(fd_obj, fallback_cap)? {
+        vsock.nonblock = true;
+        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, nonblock_flags as u32);
+    }
+    let resolved = match resolve_socket_fd_unified_inner(
+        SocketFdSource::ByFile(fd_obj),
+        fallback_cap,
+        None,
+        false,
+    )? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    sys_recvfrom_resolved(
+        resolved,
+        buf,
+        len,
+        nonblock_flags,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    )
 }
 
 #[inline(never)]
