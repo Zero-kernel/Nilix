@@ -35,8 +35,9 @@ class SelectTests(unittest.TestCase):
                          ['tools', 'qemu', 'license'])
 
     def test_kernel_ci_and_unknown_paths_run_everything(self):
-        for path in ('kernel/kernel_core/process.rs', 'bootloader/src/main.rs', 'userspace/hello_musl.c',
-                     'Makefile', 'Cargo.lock', '.github/workflows/ci.yml', 'scripts/ci/select_jobs.py',
+        for path in ('kernel/kernel_core/process.rs', 'bootloader/src/main.rs', 'userspace',
+                     'userspace/hello_musl.c', 'Makefile', 'Cargo.lock',
+                     '.github/workflows/ci.yml', 'scripts/ci/select_jobs.py',
                      'scripts/gates/boot/boot_check.sh', 'new-top-level-file'):
             with self.subTest(path=path):
                 self.assertEqual(self.jobs('docs/README.md', path), list(ALL_JOBS))

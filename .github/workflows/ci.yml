@@ -80,6 +80,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -106,6 +108,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
       - run: make fmt-check
       - run: make clippy
@@ -144,6 +148,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
         with:
           cache-key: host-tools
@@ -163,6 +169,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
       - run: bash scripts/ci/entrypoint.sh build
       - uses: actions/upload-artifact@v7
@@ -231,6 +239,8 @@ jobs:
         group: [musl, iommu, mitigation, qemu-fuzz]
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
         with:
           qemu: 'true'

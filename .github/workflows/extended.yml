@@ -51,6 +51,8 @@ jobs:
           - {name: stress-combined-16, group: extended-stress, profile: combined, cpus: 16, timeout: 70}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
         with:
           qemu: 'true'
@@ -85,6 +87,8 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
         with:
           qemu: 'true'
@@ -126,6 +130,8 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: ./.github/actions/setup-kernel
         with:
           qemu: 'true'
