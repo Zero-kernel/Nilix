@@ -725,19 +725,22 @@ impl VmaLockTable {
             return;
         };
 
+        const VMA_LOCK_PUBLISH_WORK_BUDGET: usize = 256;
         let has_huge_map = !mm.huge_ranges.is_empty();
         let has_mbind_list = !mm.mbind_policies.is_empty();
         let has_uffd_list = !mm.uffd_ranges.is_empty();
         let mut written = 0usize;
         let mut scanned = 0usize;
+        let mut work_remaining = VMA_LOCK_PUBLISH_WORK_BUDGET;
         let mut overflow = false;
 
         for (&base, &entry) in mm.mmap_regions.iter() {
-            if scanned >= VMA_LOCK_MAX_SCAN {
+            if scanned >= VMA_LOCK_MAX_SCAN || work_remaining == 0 {
                 overflow = true;
                 break;
             }
             scanned += 1;
+            work_remaining -= 1;
             let len = entry.len();
             if len == 0
                 || !entry.is_lazy_anon()
@@ -758,18 +761,39 @@ impl VmaLockTable {
             if has_huge_map {
                 let mut saw_huge = false;
                 let mut covered_nohuge = false;
-                for (&h_start, &(h_end, h_pol)) in mm.huge_ranges.iter() {
-                    if h_start >= end {
-                        break;
+                let mut budget_hit = false;
+                if let Some((&h_start, &(h_end, h_pol))) = mm.huge_ranges.range(..=base).next_back()
+                {
+                    if work_remaining == 0 {
+                        budget_hit = true;
+                    } else {
+                        work_remaining -= 1;
+                        if h_end > base {
+                            if h_pol == HUGE_POLICY_HUGETLB || h_pol == HUGE_POLICY_THP {
+                                saw_huge = true;
+                            } else if h_pol == HUGE_POLICY_NOHUGE && h_start <= base && h_end >= end
+                            {
+                                covered_nohuge = true;
+                            }
+                        }
                     }
-                    if h_end <= base {
-                        continue;
+                }
+                if !budget_hit && !saw_huge {
+                    for (&_h_start, &(_h_end, h_pol)) in mm.huge_ranges.range(base..end) {
+                        if work_remaining == 0 {
+                            budget_hit = true;
+                            break;
+                        }
+                        work_remaining -= 1;
+                        if h_pol == HUGE_POLICY_HUGETLB || h_pol == HUGE_POLICY_THP {
+                            saw_huge = true;
+                            break;
+                        }
                     }
-                    if h_pol == HUGE_POLICY_HUGETLB || h_pol == HUGE_POLICY_THP {
-                        saw_huge = true;
-                    } else if h_pol == HUGE_POLICY_NOHUGE && h_start <= base && h_end >= end {
-                        covered_nohuge = true;
-                    }
+                }
+                if budget_hit {
+                    overflow = true;
+                    break;
                 }
                 if saw_huge {
                     pflags |= VMA_POLICY_HAS_HUGE;
@@ -779,7 +803,13 @@ impl VmaLockTable {
             }
 
             if has_mbind_list {
-                for pol in mm.mbind_policies.as_slice() {
+                let slice = mm.mbind_policies.as_slice();
+                if slice.len() > work_remaining {
+                    overflow = true;
+                    break;
+                }
+                work_remaining -= slice.len();
+                for pol in slice {
                     if pol.start < end && pol.end > base {
                         pflags |= VMA_POLICY_HAS_MBIND;
                         break;
@@ -787,8 +817,16 @@ impl VmaLockTable {
                 }
             }
 
-            if has_uffd_list && mm.range_has_uffd(base, end) {
-                pflags |= VMA_POLICY_HAS_UFFD;
+            if has_uffd_list {
+                let uffd_len = mm.uffd_ranges.len();
+                if uffd_len > work_remaining {
+                    overflow = true;
+                    break;
+                }
+                work_remaining -= uffd_len;
+                if mm.range_has_uffd(base, end) {
+                    pflags |= VMA_POLICY_HAS_UFFD;
+                }
             }
 
             storage.slots[written].write_quiesced(base, end, entry, pflags);

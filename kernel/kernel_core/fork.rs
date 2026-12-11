@@ -5197,7 +5197,8 @@ unsafe fn handle_private_anon_page_fault_vma_locked(
         || entry.is_unfaulted()
         || snap.has_huge_policy()
         || snap.has_uffd()
-        || (mm::numa::online_nodes_mask() != 1 && snap.has_mbind())
+        || (mm::numa::online_nodes_mask() != 1
+            && (snap.has_mbind() || proc.numa_mempolicy == mm::numa::MPOL_INTERLEAVE))
     {
         drop(vma_guard);
         record_vma_lock_abort();
@@ -5218,29 +5219,33 @@ unsafe fn handle_private_anon_page_fault_vma_locked(
             Ok(frame) => frame,
             Err(AllocError::Busy) => return Some(SharedFaultResult::Busy),
             Err(AllocError::Exhausted) => {
-                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory))
+                if crate::swap::has_active_swap() {
+                    drop(vma_guard);
+                    record_vma_lock_abort();
+                    return None;
+                }
+                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory));
             }
             Err(_) => return Some(SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt)),
         }
     } else {
         let local_node = mm::numa::current_cpu_numa_node();
-        let cursor = if proc.numa_mempolicy == mm::numa::MPOL_INTERLEAVE {
-            // lint-fetch-add: allow (NUMA interleave round-robin cursor)
-            proc.numa_interleave_cursor.fetch_add(1, Ordering::Relaxed)
-        } else {
-            0
-        };
         match mm::buddy_allocator::try_alloc_zeroed_order0_numa_nonblocking(
             proc.numa_mempolicy,
             proc.numa_nodemask,
             local_node,
             proc.numa_home_node,
-            cursor,
+            0,
         ) {
             Ok(frame) => frame,
             Err(AllocError::Busy) => return Some(SharedFaultResult::Busy),
             Err(AllocError::Exhausted) => {
-                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory))
+                if crate::swap::has_active_swap() {
+                    drop(vma_guard);
+                    record_vma_lock_abort();
+                    return None;
+                }
+                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory));
             }
             Err(_) => return Some(SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt)),
         }
