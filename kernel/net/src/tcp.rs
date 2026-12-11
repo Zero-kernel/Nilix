@@ -2385,6 +2385,16 @@ impl TcpControlBlock {
             .position(|seg| seg.lost && seg.retrans_count == 0)
     }
 
+    /// Find the earliest segment marked as `lost` by RACK that is not currently
+    /// in flight for retransmission. Because accepted retransmissions clear
+    /// `seg.lost = false`, a subsequent RACK loss declaration on a retransmitted
+    /// segment (`retrans_count > 0`) can be selected once per fresh loss event.
+    pub fn rack_find_lost_segment(&self) -> Option<usize> {
+        self.send_buffer
+            .iter()
+            .position(|seg| seg.lost && !seg.retransmit_in_flight)
+    }
+
     // ========================================================================
     // RFC 8985 RACK-TLP (Time-Based Loss Detection & Tail Loss Probe)
     // ========================================================================

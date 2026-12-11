@@ -7113,6 +7113,15 @@ fn kick_net_rx_softirq(cpu: usize) {
     let _ = drain_softnet_cpu(cpu, NET_RX_SOFTIRQ_BUDGET);
 }
 
+/// Return `true` if the current CPU's `SOFTNET_DATA` loopback backlog still has
+/// pending packets waiting for `NET_RX_SOFTIRQ`.
+#[inline]
+pub fn has_local_net_rx_backlog_pending() -> bool {
+    SOFTNET_DATA[current_softnet_cpu()]
+        .pending
+        .load(Ordering::Acquire)
+}
+
 /// Process-context `NET_RX_SOFTIRQ` deferred drain registered with
 /// `kernel_core::register_soft_progress_callback`. Drains the local CPU's
 /// backlog first and falls back to any other CPU with pending packets so

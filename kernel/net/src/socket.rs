@@ -17164,7 +17164,7 @@ impl SocketTable {
                 first_eligible
             }
         } else if rack_marked > 0 {
-            let idx = tcb.sack_find_lost_segment().filter(|idx| {
+            let idx = tcb.rack_find_lost_segment().filter(|idx| {
                 tcb.send_buffer
                     .get(*idx)
                     .map(|segment| !segment.retransmit_in_flight && segment.retry_due(now_ms))
@@ -17276,6 +17276,7 @@ impl SocketTable {
                 }
                 seg.retransmit_pending = false;
                 seg.retransmit_requires_rto = false;
+                seg.lost = false;
                 seg.clear_tx_rejection();
                 seg.retrans_count = seg.retrans_count.saturating_add(1);
                 seg.sent_at = now_ms;
@@ -17470,6 +17471,7 @@ impl SocketTable {
             let requires_rto = segment.retransmit_requires_rto && ack_generation_unchanged;
             segment.retransmit_pending = false;
             segment.retransmit_requires_rto = false;
+            segment.lost = false;
             segment.clear_tx_rejection();
             segment.retrans_count = segment.retrans_count.saturating_add(1);
             segment.sent_at = now_ms;
@@ -17830,7 +17832,7 @@ impl SocketTable {
                         let rack_idx = if zero_window || pending_idx.is_some() {
                             None
                         } else {
-                            tcp_state.control.sack_find_lost_segment().filter(|idx| {
+                            tcp_state.control.rack_find_lost_segment().filter(|idx| {
                                 tcp_state.control.send_buffer.get(*idx).is_some_and(|seg| {
                                     !seg.retransmit_in_flight && seg.retry_due(current_time_ms)
                                 })
@@ -18420,7 +18422,7 @@ impl SocketTable {
                             let rack_idx = if zero_window || pending_idx.is_some() {
                                 None
                             } else {
-                                tcp_state.control.sack_find_lost_segment().filter(|idx| {
+                                tcp_state.control.rack_find_lost_segment().filter(|idx| {
                                     tcp_state.control.send_buffer.get(*idx).is_some_and(|seg| {
                                         !seg.retransmit_in_flight && seg.retry_due(current_time_ms)
                                     })
@@ -20118,12 +20120,13 @@ impl SocketTable {
                 return Err(SocketError::MessageTooLarge);
             }
             let mut segs_sent = 0u64;
+            let mut bytes_sent = 0usize;
             for chunk in payload.chunks(mss) {
                 let udp_pkt =
                     crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, chunk)
                         .map_err(|_| SocketError::InvalidState)?;
                 if send_on_wire {
-                    crate::stack::transmit_ipv6_multicast_udp(
+                    if let Err(e) = crate::stack::transmit_ipv6_multicast_udp(
                         sock.net_ns_id.0,
                         out_ifindex,
                         src_ip6,
@@ -20131,15 +20134,22 @@ impl SocketTable {
                         hop_limit,
                         tclass,
                         udp_pkt.as_slice(),
-                    )
-                    .map_err(|e| match e {
-                        crate::TxError::NoBuffers | crate::TxError::QueueFull => {
-                            SocketError::WouldBlock
+                    ) {
+                        if bytes_sent > 0 {
+                            sock.tx_bytes
+                                .fetch_add(bytes_sent as u64, Ordering::Relaxed);
+                            sock.tx_datagrams.fetch_add(segs_sent, Ordering::Relaxed);
+                            return Ok(bytes_sent);
                         }
-                        crate::TxError::NoMemory => SocketError::NoMemory,
-                        crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
-                        _ => SocketError::InvalidState,
-                    })?;
+                        return Err(match e {
+                            crate::TxError::NoBuffers | crate::TxError::QueueFull => {
+                                SocketError::WouldBlock
+                            }
+                            crate::TxError::NoMemory => SocketError::NoMemory,
+                            crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                            _ => SocketError::InvalidState,
+                        });
+                    }
                     if sock.ipv6_multicast_loop() {
                         let _ = crate::stack::deliver_loopback_v6_chain_on_if(
                             sock.net_ns_id.0,
@@ -20165,11 +20175,12 @@ impl SocketTable {
                     );
                 }
                 segs_sent += 1;
+                bytes_sent += chunk.len();
             }
             sock.tx_bytes
-                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                .fetch_add(bytes_sent as u64, Ordering::Relaxed);
             sock.tx_datagrams.fetch_add(segs_sent, Ordering::Relaxed);
-            return Ok(payload.len());
+            return Ok(bytes_sent);
         }
 
         // Construct and verify a real RFC 8200 IPv6 UDP datagram.
