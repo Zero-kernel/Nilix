@@ -18722,11 +18722,15 @@ impl Ext2Inode {
         if buf.is_empty() {
             return Ok(0);
         }
-        // Flush buffered dirty writes before direct read so POSIX read-your-writes
-        // coherence holds (matching Linux `filemap_write_and_wait_range`).
-        let _ = self.flush_dirty_to_disk_with_fs(&fs)?;
-
-        let raw_guard = self.raw.read();
+        // Hold `write_lock` across both the dirty flush and acquisition of
+        // `self.raw.read()` (canonical `write_lock -> raw` order) so no
+        // concurrent buffered append can advance `self.size` with an unflushed
+        // dirty block between the flush and our direct-read snapshot.
+        let raw_guard = {
+            let _inode_guard = self.write_lock.lock();
+            let _ = self.flush_dirty_holding_write_lock(&fs)?;
+            self.raw.read()
+        };
         fs.ensure_io_healthy()?;
         let raw_inode = *raw_guard;
         let file_size = self.size.load(Ordering::Acquire);
@@ -18882,6 +18886,7 @@ impl Ext2Inode {
         start_page: u64,
         nr_pages: u32,
         async_marker_offset: Option<u32>,
+        owner_cgroup: u64,
         mut alloc_pfn: A,
     ) -> usize
     where
@@ -18979,7 +18984,6 @@ impl Ext2Inode {
             return 0;
         }
 
-        let owner_cgroup = kernel_core::process::current_cgroup_id().unwrap_or(0);
         let marker_page = async_marker_offset.map(|off| start_page.saturating_add(u64::from(off)));
         let mut populated = 0usize;
         let mut scratch = Vec::new();
@@ -21060,11 +21064,13 @@ impl Inode for Ext2Inode {
         start_page: u64,
         nr_pages: u32,
         async_marker_offset: Option<u32>,
+        owner_cgroup_id: u64,
     ) -> usize {
         self.readahead_pages_inner(
             start_page,
             nr_pages,
             async_marker_offset,
+            owner_cgroup_id,
             page_cache::alloc_page_cache_pfn,
         )
     }
@@ -23239,7 +23245,7 @@ mod ext2_fastpath_tests {
         let mut next_pfn = 0x7100u64;
         let bio_before = dev.bio_reads.load(Ordering::Acquire);
         let ra_before = page_cache::readahead_direct_io_stats().pgreadahead_pages;
-        let populated = file.readahead_pages_inner(0, 3, Some(1), || {
+        let populated = file.readahead_pages_inner(0, 3, Some(1), 0, || {
             let pfn = next_pfn;
             next_pfn += 1;
             Some(pfn)

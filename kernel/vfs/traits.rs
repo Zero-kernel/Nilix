@@ -643,13 +643,14 @@ pub trait Inode: Send + Sync {
     }
 
     /// Speculatively prefetch up to `nr_pages` starting at `start_page` into
-    /// `PAGE_CACHE`, optionally setting `PG_readahead` on `async_marker_offset`.
-    /// Returns the number of pages populated.
+    /// `PAGE_CACHE`, charging admitted pages to `owner_cgroup_id` and optionally
+    /// setting `PG_readahead` on `async_marker_offset`. Returns pages populated.
     fn readahead_pages(
         &self,
         _start_page: u64,
         _nr_pages: u32,
         _async_marker_offset: Option<u32>,
+        _owner_cgroup_id: u64,
     ) -> usize {
         0
     }
@@ -3068,6 +3069,7 @@ struct ReadaheadJob {
     start_page: u64,
     nr_pages: u32,
     async_marker_offset: Option<u32>,
+    owner_cgroup_id: u64,
 }
 
 struct ReadaheadRing {
@@ -3112,6 +3114,25 @@ static READAHEAD_QUEUE: spin::Mutex<ReadaheadRing> = spin::Mutex::new(ReadaheadR
 static READAHEAD_WORK_SCHEDULED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+fn drain_unscheduled_readahead_jobs() {
+    let mut dropped: [Option<ReadaheadJob>; READAHEAD_QUEUE_CAP] =
+        [const { None }; READAHEAD_QUEUE_CAP];
+    let mut count = 0usize;
+    {
+        let mut ring = READAHEAD_QUEUE.lock();
+        while count < READAHEAD_QUEUE_CAP {
+            let Some(job) = ring.pop() else {
+                break;
+            };
+            dropped[count] = Some(job);
+            count += 1;
+        }
+    }
+    for slot in dropped.iter_mut().take(count) {
+        drop(slot.take());
+    }
+}
+
 fn readahead_work_fn(_arg: usize) {
     const MAX_JOBS_PER_RUN: usize = 4;
     for _ in 0..MAX_JOBS_PER_RUN {
@@ -3119,9 +3140,12 @@ fn readahead_work_fn(_arg: usize) {
         let Some(job) = next else {
             break;
         };
-        let _ = job
-            .inode
-            .readahead_pages(job.start_page, job.nr_pages, job.async_marker_offset);
+        let _ = job.inode.readahead_pages(
+            job.start_page,
+            job.nr_pages,
+            job.async_marker_offset,
+            job.owner_cgroup_id,
+        );
     }
     READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
     let more = READAHEAD_QUEUE.lock().len > 0;
@@ -3132,6 +3156,7 @@ fn readahead_work_fn(_arg: usize) {
         && kernel_core::workqueue::schedule_work(readahead_work_fn, 0).is_err()
     {
         READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
+        drain_unscheduled_readahead_jobs();
     }
 }
 
@@ -3140,6 +3165,7 @@ fn enqueue_async_readahead(
     start_page: u64,
     nr_pages: u32,
     async_marker_offset: Option<u32>,
+    owner_cgroup_id: u64,
 ) -> bool {
     let workers_ready = kernel_core::workqueue::system_wq().is_some_and(|wq| wq.workers_started());
     if !workers_ready {
@@ -3150,19 +3176,20 @@ fn enqueue_async_readahead(
         start_page,
         nr_pages,
         async_marker_offset,
+        owner_cgroup_id,
     });
-    if !queued {
-        return false;
-    }
+    // Always attempt to kick a worker (even when the ring was already full) so
+    // any backlog can resume draining once `system_wq` has capacity again.
     if READAHEAD_WORK_SCHEDULED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
         && kernel_core::workqueue::schedule_work(readahead_work_fn, 0).is_err()
     {
         READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
+        drain_unscheduled_readahead_jobs();
         return false;
     }
-    true
+    queued
 }
 
 fn trigger_adaptive_readahead(
@@ -3190,11 +3217,16 @@ fn trigger_adaptive_readahead(
         .lock()
         .plan_readahead(first_page, req_pages, hit_marker);
     if let Some(plan) = plan {
-        // Dispatch speculative readahead asynchronously on `system_wq` so
-        // foreground `read()`/`pread()` returns immediately without waiting for
-        // speculative disk I/O.
-        let _ =
-            enqueue_async_readahead(inode, plan.start, plan.size, Some(plan.async_marker_offset));
+        // Capture the requesting task's cgroup BEFORE handing off to `system_wq`
+        // so speculative cache pages are charged to the reader, not the worker.
+        let owner_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let _ = enqueue_async_readahead(
+            inode,
+            plan.start,
+            plan.size,
+            Some(plan.async_marker_offset),
+            owner_cgroup_id,
+        );
     }
 }
 
@@ -3845,19 +3877,40 @@ impl FileOps for FileHandle {
                         .saturating_add(1)
                         .min(u64::from(RA_MAX_PAGES)) as u32
                 };
-                let _ = self.inode.readahead_pages(start_page, nr_pages, None);
+                let owner_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                let _ = self
+                    .inode
+                    .readahead_pages(start_page, nr_pages, None, owner_cgroup_id);
                 Ok(())
             }
             RA_ADVICE_DONTNEED => {
                 let _ = self.inode.flush_buffered();
                 let page_size = mm::PAGE_SIZE as u64;
-                let start_page = offset / page_size;
+                // Match Linux `mm/fadvise.c`: round start UP to the first fully
+                // covered page boundary, and exclude any partially covered
+                // trailing page unless the hinted range reaches EOF.
+                let Some(start_page) = offset.checked_add(page_size - 1).map(|v| v / page_size)
+                else {
+                    return Ok(());
+                };
                 let end_page = if len == 0 {
                     u64::MAX
                 } else {
-                    offset.saturating_add(len).saturating_sub(1) / page_size
+                    let end_byte = offset.saturating_add(len);
+                    let reaches_eof = self.inode.stat().is_ok_and(|st| end_byte >= st.size);
+                    if reaches_eof {
+                        end_byte.saturating_sub(1) / page_size
+                    } else {
+                        let full_end_pages = end_byte / page_size;
+                        if full_end_pages == 0 {
+                            return Ok(());
+                        }
+                        full_end_pages - 1
+                    }
                 };
-                let _ = self.inode.evict_cached_range(start_page, end_page);
+                if start_page <= end_page {
+                    let _ = self.inode.evict_cached_range(start_page, end_page);
+                }
                 Ok(())
             }
             _ => Err(SyscallError::EINVAL),
@@ -3878,7 +3931,10 @@ impl FileOps for FileHandle {
             .saturating_sub(start_page)
             .saturating_add(1)
             .min(u64::from(mm::page_cache::RA_MAX_PAGES)) as u32;
-        let _ = self.inode.readahead_pages(start_page, nr_pages, None);
+        let owner_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let _ = self
+            .inode
+            .readahead_pages(start_page, nr_pages, None, owner_cgroup_id);
         Ok(())
     }
 
