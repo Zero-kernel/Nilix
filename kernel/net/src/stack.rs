@@ -38,7 +38,9 @@
 
 use alloc::vec::Vec;
 use core::cmp;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use spin::{Mutex, Once};
 
 use crate::arp::{process_arp, ArpCache, ArpError, ArpResult, ArpStats};
@@ -6190,15 +6192,33 @@ pub fn net_rx_softirq_stats() -> &'static NetRxSoftirqStats {
 /// (wired during boot to `kernel_core::request_soft_progress_from_irq`).
 static NET_RX_SOFTIRQ_RAISE_HOOK: Once<fn()> = Once::new();
 
+/// Optional kernel callback raised when RPS steers a packet onto a remote CPU's
+/// `SOFTNET_DATA[target_cpu]` ring (wired during boot to `softirq::raise_softirq_on_cpu`).
+static NET_RX_SOFTIRQ_CPU_HOOK: Once<fn(usize)> = Once::new();
+
 /// Register the kernel soft-progress wakeup hook for `NET_RX_SOFTIRQ`.
 pub fn register_net_rx_softirq_hook(cb: fn()) {
     NET_RX_SOFTIRQ_RAISE_HOOK.call_once(|| cb);
+}
+
+/// Register the per-CPU `NET_RX_SOFTIRQ` wakeup hook used by remote RPS steering.
+pub fn register_net_rx_softirq_cpu_hook(cb: fn(usize)) {
+    NET_RX_SOFTIRQ_CPU_HOOK.call_once(|| cb);
 }
 
 #[inline]
 fn raise_net_rx_softirq() {
     if let Some(cb) = NET_RX_SOFTIRQ_RAISE_HOOK.get() {
         cb();
+    }
+}
+
+#[inline]
+fn raise_net_rx_softirq_on_cpu(target_cpu: usize) {
+    if let Some(cb) = NET_RX_SOFTIRQ_CPU_HOOK.get() {
+        cb(target_cpu);
+    } else {
+        raise_net_rx_softirq();
     }
 }
 
@@ -6342,6 +6362,303 @@ static GLOBAL_NET_RX_PENDING: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 fn current_softnet_cpu() -> usize {
     cpu_local::current_cpu_id() % cpu_local::MAX_CPUS
+}
+
+// ============================================================================
+// RPS (Receive Packet Steering) & XPS (Transmit Packet Steering)
+// ============================================================================
+
+/// Maximum logical transmit queues supported by XPS mapping tables.
+pub const MAX_TX_QUEUES: usize = 16;
+
+/// Sentinel value in `XPS_CPU_TO_QUEUE` meaning no explicit CPU→TX-queue pin.
+const XPS_UNMAPPED: u8 = u8::MAX;
+
+/// Bitmask of CPUs eligible for Receive Packet Steering (`0` = disabled, local CPU).
+static RPS_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Per-CPU transmit queue affinity table for XPS (`u8::MAX` = unmapped).
+static XPS_CPU_TO_QUEUE: [AtomicU8; cpu_local::MAX_CPUS] = {
+    const INIT: AtomicU8 = AtomicU8::new(XPS_UNMAPPED);
+    [INIT; cpu_local::MAX_CPUS]
+};
+
+static RPS_STEERED: AtomicU64 = AtomicU64::new(0);
+static RPS_REMOTE_STEERED: AtomicU64 = AtomicU64::new(0);
+static XPS_HITS: AtomicU64 = AtomicU64::new(0);
+static XPS_HASH_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Global RPS / XPS steering telemetry snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RpsXpsStats {
+    /// Packets steered by RPS using a configured `RPS_CPU_MASK`.
+    pub rps_steered: u64,
+    /// Packets steered by RPS onto a CPU other than the local ingress CPU.
+    pub rps_remote_steered: u64,
+    /// Transmits resolved via an explicit XPS CPU→TX-queue pin.
+    pub xps_hits: u64,
+    /// Transmits resolved via symmetric flow-hash TX-queue fallback.
+    pub xps_hash_fallbacks: u64,
+}
+
+/// Snapshot global RPS and XPS counters.
+pub fn rps_xps_stats() -> RpsXpsStats {
+    RpsXpsStats {
+        rps_steered: RPS_STEERED.load(Ordering::Relaxed),
+        rps_remote_steered: RPS_REMOTE_STEERED.load(Ordering::Relaxed),
+        xps_hits: XPS_HITS.load(Ordering::Relaxed),
+        xps_hash_fallbacks: XPS_HASH_FALLBACKS.load(Ordering::Relaxed),
+    }
+}
+
+/// Mix a 64-bit state with Murmur/SplitMix finalizer into a 32-bit flow hash.
+#[inline]
+fn finalize_flow_hash(mut h: u64) -> u32 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    (h as u32) ^ ((h >> 32) as u32)
+}
+
+/// Compute a symmetric 4-tuple L3/L4 flow hash for IPv4 packets.
+///
+/// Sorting `(src_ip, dst_ip)` and `(src_port, dst_port)` ensures both directions
+/// of a bidirectional TCP/UDP flow map to the same RPS CPU / XPS TX queue.
+pub fn compute_l3_flow_hash_v4(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+) -> u32 {
+    let a = u32::from_be_bytes(src_ip.0);
+    let b = u32::from_be_bytes(dst_ip.0);
+    let (ip_lo, ip_hi) = if a <= b { (a, b) } else { (b, a) };
+    let (p_lo, p_hi) = if src_port <= dst_port {
+        (src_port, dst_port)
+    } else {
+        (dst_port, src_port)
+    };
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(proto);
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ ((u64::from(ip_lo) << 32) | u64::from(ip_hi));
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ ((u64::from(p_lo) << 16) | u64::from(p_hi));
+    finalize_flow_hash(h)
+}
+
+/// Compute a symmetric 4-tuple L3/L4 flow hash for IPv6 packets.
+pub fn compute_l3_flow_hash_v6(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_hdr: u8,
+    src_port: u16,
+    dst_port: u16,
+) -> u32 {
+    let (ip_lo, ip_hi) = if src_ip.0 <= dst_ip.0 {
+        (src_ip.0, dst_ip.0)
+    } else {
+        (dst_ip.0, src_ip.0)
+    };
+    let (p_lo, p_hi) = if src_port <= dst_port {
+        (src_port, dst_port)
+    } else {
+        (dst_port, src_port)
+    };
+    let lo0 = u64::from_be_bytes([
+        ip_lo[0], ip_lo[1], ip_lo[2], ip_lo[3], ip_lo[4], ip_lo[5], ip_lo[6], ip_lo[7],
+    ]);
+    let lo1 = u64::from_be_bytes([
+        ip_lo[8], ip_lo[9], ip_lo[10], ip_lo[11], ip_lo[12], ip_lo[13], ip_lo[14], ip_lo[15],
+    ]);
+    let hi0 = u64::from_be_bytes([
+        ip_hi[0], ip_hi[1], ip_hi[2], ip_hi[3], ip_hi[4], ip_hi[5], ip_hi[6], ip_hi[7],
+    ]);
+    let hi1 = u64::from_be_bytes([
+        ip_hi[8], ip_hi[9], ip_hi[10], ip_hi[11], ip_hi[12], ip_hi[13], ip_hi[14], ip_hi[15],
+    ]);
+    let mut h = 0x517c_c1b7_2722_0a95u64 ^ u64::from(next_hdr);
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ lo0 ^ lo1.rotate_left(17);
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ hi0 ^ hi1.rotate_left(29);
+    h ^= (u64::from(p_lo) << 16) | u64::from(p_hi);
+    finalize_flow_hash(h)
+}
+
+/// Extract a symmetric L3/L4 packet flow hash from a raw Ethernet frame
+/// (handling optional single 802.1Q VLAN tags, IPv4, IPv6, TCP, and UDP).
+pub fn compute_packet_flow_hash(eth_frame: &[u8]) -> u32 {
+    if eth_frame.len() < ETH_HEADER_SIZE {
+        return 0;
+    }
+    let mut ethertype = u16::from_be_bytes([eth_frame[12], eth_frame[13]]);
+    let mut l3_off = ETH_HEADER_SIZE;
+    if ethertype == crate::ethernet::ETHERTYPE_VLAN {
+        if eth_frame.len() < ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN {
+            return 0;
+        }
+        ethertype = u16::from_be_bytes([eth_frame[16], eth_frame[17]]);
+        l3_off += crate::ethernet::ETH_VLAN_TAG_LEN;
+    }
+    let l3 = &eth_frame[l3_off..];
+    match ethertype {
+        ETHERTYPE_IPV4 => {
+            if l3.len() < IPV4_HEADER_MIN_LEN || (l3[0] >> 4) != 4 {
+                return 0;
+            }
+            let ihl = usize::from(l3[0] & 0x0f) * 4;
+            if ihl < IPV4_HEADER_MIN_LEN || l3.len() < ihl {
+                return 0;
+            }
+            let proto = l3[9];
+            let src = Ipv4Addr([l3[12], l3[13], l3[14], l3[15]]);
+            let dst = Ipv4Addr([l3[16], l3[17], l3[18], l3[19]]);
+            let frag_off = u16::from_be_bytes([l3[6], l3[7]]) & 0x1fff;
+            let (sport, dport) = if frag_off == 0
+                && (proto == crate::tcp::TCP_PROTO || proto == crate::udp::UDP_PROTO)
+                && l3.len() >= ihl + 4
+            {
+                (
+                    u16::from_be_bytes([l3[ihl], l3[ihl + 1]]),
+                    u16::from_be_bytes([l3[ihl + 2], l3[ihl + 3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            compute_l3_flow_hash_v4(src, dst, proto, sport, dport)
+        }
+        ETHERTYPE_IPV6 => {
+            if l3.len() < crate::ipv6::IPV6_HEADER_LEN || (l3[0] >> 4) != 6 {
+                return 0;
+            }
+            let next_hdr = l3[6];
+            let mut src_b = [0u8; 16];
+            let mut dst_b = [0u8; 16];
+            src_b.copy_from_slice(&l3[8..24]);
+            dst_b.copy_from_slice(&l3[24..40]);
+            let (sport, dport) = if (next_hdr == crate::ipv6::IPV6_NEXT_TCP
+                || next_hdr == crate::ipv6::IPV6_NEXT_UDP)
+                && l3.len() >= crate::ipv6::IPV6_HEADER_LEN + 4
+            {
+                let off = crate::ipv6::IPV6_HEADER_LEN;
+                (
+                    u16::from_be_bytes([l3[off], l3[off + 1]]),
+                    u16::from_be_bytes([l3[off + 2], l3[off + 3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            compute_l3_flow_hash_v6(Ipv6Addr(src_b), Ipv6Addr(dst_b), next_hdr, sport, dport)
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn valid_rps_mask(raw_mask: u64) -> u64 {
+    if cpu_local::MAX_CPUS >= 64 {
+        raw_mask
+    } else {
+        raw_mask & ((1u64 << cpu_local::MAX_CPUS) - 1)
+    }
+}
+
+/// Read the active Receive Packet Steering CPU bitmask (`0` = disabled).
+#[inline]
+pub fn rps_cpu_mask() -> u64 {
+    RPS_CPU_MASK.load(Ordering::Relaxed)
+}
+
+/// Configure the Receive Packet Steering CPU bitmask (`0` disables RPS).
+/// Bits beyond `cpu_local::MAX_CPUS` are masked off.
+#[inline]
+pub fn rps_set_cpu_mask(mask: u64) {
+    RPS_CPU_MASK.store(valid_rps_mask(mask), Ordering::Release);
+}
+
+/// Pure RPS CPU selector for a given `flow_hash`, explicit `cpu_mask`, and
+/// `fallback_cpu`. Selects the `(flow_hash % popcount)`-th set bit in `cpu_mask`.
+pub fn rps_select_cpu_with_mask(flow_hash: u32, cpu_mask: u64, fallback_cpu: usize) -> usize {
+    let mask = valid_rps_mask(cpu_mask);
+    let count = mask.count_ones() as usize;
+    if count == 0 {
+        return fallback_cpu % cpu_local::MAX_CPUS;
+    }
+    let mut target_idx = (flow_hash as usize) % count;
+    let mut bits = mask;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        if target_idx == 0 {
+            return cpu;
+        }
+        target_idx -= 1;
+        bits &= bits - 1;
+    }
+    fallback_cpu % cpu_local::MAX_CPUS
+}
+
+/// Select the target `SOFTNET_DATA` CPU for an incoming flow hash using the
+/// active global RPS CPU mask, falling back to `fallback_cpu` when RPS is off.
+pub fn rps_select_cpu(flow_hash: u32, fallback_cpu: usize) -> usize {
+    let fallback = fallback_cpu % cpu_local::MAX_CPUS;
+    let mask = rps_cpu_mask();
+    if mask == 0 {
+        return fallback;
+    }
+    let chosen = rps_select_cpu_with_mask(flow_hash, mask, fallback);
+    // lint-fetch-add: allow (monotonic RPS steering telemetry counter)
+    RPS_STEERED.fetch_add(1, Ordering::Relaxed);
+    if chosen != fallback {
+        // lint-fetch-add: allow (monotonic RPS remote-steering telemetry counter)
+        RPS_REMOTE_STEERED.fetch_add(1, Ordering::Relaxed);
+    }
+    chosen
+}
+
+/// Bind `cpu` to a preferred transmit queue (`Some(q)`) or clear its XPS pin (`None`).
+pub fn xps_set_cpu_queue(cpu: usize, queue: Option<u8>) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    match queue {
+        Some(q) if usize::from(q) < MAX_TX_QUEUES => {
+            XPS_CPU_TO_QUEUE[cpu].store(q, Ordering::Release);
+            true
+        }
+        None => {
+            XPS_CPU_TO_QUEUE[cpu].store(XPS_UNMAPPED, Ordering::Release);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Query the explicit XPS transmit queue pin for `cpu`, if any.
+#[inline]
+pub fn xps_cpu_queue(cpu: usize) -> Option<u8> {
+    if cpu >= cpu_local::MAX_CPUS {
+        return None;
+    }
+    let q = XPS_CPU_TO_QUEUE[cpu].load(Ordering::Acquire);
+    (q != XPS_UNMAPPED).then_some(q)
+}
+
+/// Select a transmit queue index in `0..num_queues` using XPS CPU affinity,
+/// falling back to a deterministic flow-hash modulo when no XPS pin matches.
+pub fn xps_select_tx_queue(cpu: usize, flow_hash: u32, num_queues: usize) -> usize {
+    if num_queues <= 1 {
+        return 0;
+    }
+    if let Some(pinned) = xps_cpu_queue(cpu % cpu_local::MAX_CPUS) {
+        let q = usize::from(pinned);
+        if q < num_queues {
+            // lint-fetch-add: allow (monotonic XPS hit telemetry counter)
+            XPS_HITS.fetch_add(1, Ordering::Relaxed);
+            return q;
+        }
+    }
+    // lint-fetch-add: allow (monotonic XPS fallback telemetry counter)
+    XPS_HASH_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    (flow_hash as usize) % num_queues
 }
 
 #[inline]
@@ -6784,10 +7101,25 @@ fn kick_net_rx_softirq(cpu: usize) {
         NET_RX_SOFTIRQ_STATS
             .nested_enqueues
             .fetch_add(1, Ordering::Relaxed);
-        raise_net_rx_softirq();
+        raise_net_rx_softirq_on_cpu(cpu);
+        return;
+    }
+    if cpu != exec_cpu {
+        // Remote RPS steering: wake the target CPU's NET_RX softirq / ksoftirqd
+        // instead of draining its backlog inline on the sending CPU.
+        raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
     let _ = drain_softnet_cpu(cpu, NET_RX_SOFTIRQ_BUDGET);
+}
+
+/// Return `true` if the current CPU's `SOFTNET_DATA` loopback backlog still has
+/// pending packets waiting for `NET_RX_SOFTIRQ`.
+#[inline]
+pub fn has_local_net_rx_backlog_pending() -> bool {
+    SOFTNET_DATA[current_softnet_cpu()]
+        .pending
+        .load(Ordering::Acquire)
 }
 
 /// Process-context `NET_RX_SOFTIRQ` deferred drain registered with
@@ -6969,7 +7301,18 @@ pub fn deliver_loopback_v6_chain_on_if(
         return Ok(());
     }
 
-    let cpu = current_softnet_cpu();
+    let (sport, dport) = if (next_header == IPV6_NEXT_TCP || next_header == IPV6_NEXT_UDP)
+        && l4_payload.len() >= 4
+    {
+        (
+            u16::from_be_bytes([l4_payload[0], l4_payload[1]]),
+            u16::from_be_bytes([l4_payload[2], l4_payload[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let flow_hash = compute_l3_flow_hash_v6(src, dst, next_header, sport, dport);
+    let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
     if !enqueue_loopback_item(
         cpu,
         LoopbackBacklogItem::Ipv6Packet {
@@ -7410,7 +7753,16 @@ fn transmit_loopback(
 
     let eff_ttl = ttl.max(1);
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    let cpu = current_softnet_cpu();
+    let (sport, dport) = if matches!(proto, Ipv4Proto::Tcp | Ipv4Proto::Udp) && payload.len() >= 4 {
+        (
+            u16::from_be_bytes([payload[0], payload[1]]),
+            u16::from_be_bytes([payload[2], payload[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let flow_hash = compute_l3_flow_hash_v4(src_ip, dst_ip, proto as u8, sport, dport);
+    let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
     let pending_item =
         prepare_loopback_direct_item(src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms)?;
     let mut slot: Option<SoftnetSlotReservation> = None;
@@ -10981,6 +11333,84 @@ pub fn transmit_ipv6_multicast_udp(
             .map_err(|_| TxError::NoMemory)?;
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
     transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms)
+}
+
+/// Transmit an IPv6 multicast UDP super-datagram segmented with `UDP_SEGMENT` (IPv6 USO)
+/// into individual datagrams of at most `gso_size` payload bytes each.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_ipv6_multicast_udp_gso(
+    net_ns_id: u64,
+    ifindex: u32,
+    src_ip6: Ipv6Addr,
+    dst_ip6: Ipv6Addr,
+    hop_limit: u8,
+    traffic_class: u8,
+    udp_pkt: &[u8],
+    gso_size: u16,
+) -> Result<(), TxError> {
+    if gso_size == 0
+        || udp_pkt.len() <= crate::udp::UDP_HEADER_LEN.saturating_add(usize::from(gso_size))
+    {
+        return transmit_ipv6_multicast_udp(
+            net_ns_id,
+            ifindex,
+            src_ip6,
+            dst_ip6,
+            hop_limit,
+            traffic_class,
+            udp_pkt,
+        );
+    }
+    if udp_pkt.len() < crate::udp::UDP_HEADER_LEN
+        || !dst_ip6.is_multicast()
+        || (dst_ip6.0[1] & 0x0f) <= 1
+        || hop_limit == 0
+        || src_ip6.is_loopback()
+    {
+        return Err(TxError::InvalidBuffer);
+    }
+    let payload = &udp_pkt[crate::udp::UDP_HEADER_LEN..];
+    let mss = usize::from(gso_size);
+    let link_mtu = if ifindex == crate::route::IFINDEX_ETH0 {
+        if net_ns_id == 0 {
+            root_eth0_mtu() as usize
+        } else {
+            DEFAULT_MTU
+        }
+    } else {
+        usize::from(u16::MAX)
+    };
+    if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS
+        || crate::udp::UDP_HEADER_LEN + mss > usize::from(u16::MAX)
+        || crate::ipv6::IPV6_HEADER_LEN + crate::udp::UDP_HEADER_LEN + mss > link_mtu
+    {
+        return Err(TxError::InvalidBuffer);
+    }
+    let src_port = u16::from_be_bytes([udp_pkt[0], udp_pkt[1]]);
+    let dst_port = u16::from_be_bytes([udp_pkt[2], udp_pkt[3]]);
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let chunk_len = (payload.len() - offset).min(mss);
+        let seg = crate::udp::build_udp_datagram_v6(
+            src_ip6,
+            dst_ip6,
+            src_port,
+            dst_port,
+            &payload[offset..offset + chunk_len],
+        )
+        .map_err(|_| TxError::InvalidBuffer)?;
+        transmit_ipv6_multicast_udp(
+            net_ns_id,
+            ifindex,
+            src_ip6,
+            dst_ip6,
+            hop_limit,
+            traffic_class,
+            seg.as_slice(),
+        )?;
+        offset += chunk_len;
+    }
+    Ok(())
 }
 
 /// Emit a single unsolicited MLDv2/MLDv1 state-change frame on `(net_ns_id, ifindex)`.
@@ -14849,5 +15279,59 @@ mod tests {
         );
 
         remove_ns(TEST_NS);
+    }
+
+    #[test]
+    fn rps_xps_symmetric_flow_hashing_and_queue_steering() {
+        // 1. Symmetric IPv4/IPv6 flow hashing produces identical hashes in both directions.
+        let ip_a = Ipv4Addr([10, 0, 2, 15]);
+        let ip_b = Ipv4Addr([10, 0, 2, 2]);
+        let h_fwd = compute_l3_flow_hash_v4(ip_a, ip_b, crate::tcp::TCP_PROTO, 50000, 443);
+        let h_rev = compute_l3_flow_hash_v4(ip_b, ip_a, crate::tcp::TCP_PROTO, 443, 50000);
+        assert_eq!(h_fwd, h_rev);
+
+        let v6_a = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let v6_b = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let h6_fwd = compute_l3_flow_hash_v6(v6_a, v6_b, IPV6_NEXT_UDP, 6000, 7000);
+        let h6_rev = compute_l3_flow_hash_v6(v6_b, v6_a, IPV6_NEXT_UDP, 7000, 6000);
+        assert_eq!(h6_fwd, h6_rev);
+
+        // 2. Ethernet + 802.1Q VLAN frame parser matches direct L3 hash.
+        let mut frame = alloc::vec![0u8; ETH_HEADER_SIZE + 4 + IPV4_HEADER_MIN_LEN + 8];
+        frame[12..14].copy_from_slice(&crate::ethernet::ETHERTYPE_VLAN.to_be_bytes());
+        frame[14..16].copy_from_slice(&100u16.to_be_bytes());
+        frame[16..18].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        let l3 = ETH_HEADER_SIZE + 4;
+        frame[l3] = 0x45;
+        frame[l3 + 9] = crate::tcp::TCP_PROTO;
+        frame[l3 + 12..l3 + 16].copy_from_slice(&ip_a.0);
+        frame[l3 + 16..l3 + 20].copy_from_slice(&ip_b.0);
+        frame[l3 + 20..l3 + 22].copy_from_slice(&50000u16.to_be_bytes());
+        frame[l3 + 22..l3 + 24].copy_from_slice(&443u16.to_be_bytes());
+        assert_eq!(compute_packet_flow_hash(&frame), h_fwd);
+
+        // 3. RPS mask selects only bits set in the mask and distributes deterministically.
+        let mask = (1u64 << 1) | (1u64 << 3);
+        let mut saw_1 = false;
+        let mut saw_3 = false;
+        for sample in 0u32..16 {
+            let cpu = rps_select_cpu_with_mask(sample, mask, 0);
+            assert!(cpu == 1 || cpu == 3);
+            if cpu == 1 {
+                saw_1 = true;
+            } else {
+                saw_3 = true;
+            }
+        }
+        assert!(saw_1 && saw_3);
+        // Empty mask falls back to local CPU.
+        assert_eq!(rps_select_cpu_with_mask(h_fwd, 0, 2), 2);
+
+        // 4. XPS pins a CPU to a specific TX queue and falls back to flow hash when unmapped.
+        assert!(xps_set_cpu_queue(2, Some(3)));
+        assert_eq!(xps_select_tx_queue(2, h_fwd, 4), 3);
+        assert_eq!(xps_select_tx_queue(2, h_fwd, 2), (h_fwd as usize) % 2);
+        assert!(xps_set_cpu_queue(2, None));
+        assert_eq!(xps_select_tx_queue(2, h_fwd, 4), (h_fwd as usize) % 4);
     }
 }

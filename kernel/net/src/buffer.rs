@@ -84,6 +84,115 @@ pub enum RxOffload {
     ChecksumVerified,
 }
 
+/// Maximum number of non-linear physical scatter-gather payload fragments
+/// attached to a single [`NetBuf`] (mirrors Linux `skb_shared_info::frags[]`).
+pub const MAX_NETBUF_FRAGS: usize = 8;
+
+/// One non-linear physical page fragment in a scatter-gather [`NetBuf`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetBufFrag {
+    /// Physical address of the page containing fragment data.
+    pub phys_addr: u64,
+    /// Byte offset inside the page (`0..4096`).
+    pub offset: u16,
+    /// Byte length of this fragment (`1..=4096`).
+    pub len: u16,
+}
+
+/// Fixed-capacity inline scatter-gather fragment table attached to a [`NetBuf`]
+/// (zero heap allocation, mirroring Linux `skb_shared_info::frags[]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetBufFragList {
+    frags: [NetBufFrag; MAX_NETBUF_FRAGS],
+    nr_frags: u8,
+    frags_len: usize,
+}
+
+impl Default for NetBufFragList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetBufFragList {
+    /// Create an empty scatter-gather fragment list.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            frags: [NetBufFrag {
+                phys_addr: 0,
+                offset: 0,
+                len: 0,
+            }; MAX_NETBUF_FRAGS],
+            nr_frags: 0,
+            frags_len: 0,
+        }
+    }
+
+    /// Append a non-linear physical fragment. Returns `false` if full, `len == 0`,
+    /// or `offset + len > DMA_PAGE_SIZE`.
+    pub fn add_frag(&mut self, phys_addr: u64, offset: u16, len: u16) -> bool {
+        let idx = usize::from(self.nr_frags);
+        if idx >= MAX_NETBUF_FRAGS || len == 0 {
+            return false;
+        }
+        let end = u32::from(offset).saturating_add(u32::from(len));
+        if end > DMA_PAGE_SIZE as u32 {
+            return false;
+        }
+        self.frags[idx] = NetBufFrag {
+            phys_addr,
+            offset,
+            len,
+        };
+        self.nr_frags += 1;
+        self.frags_len = self.frags_len.saturating_add(usize::from(len));
+        true
+    }
+
+    /// Return the slice of attached fragments.
+    #[inline]
+    pub fn frags(&self) -> &[NetBufFrag] {
+        &self.frags[..usize::from(self.nr_frags)]
+    }
+
+    /// Number of attached fragments.
+    #[inline]
+    pub fn nr_frags(&self) -> usize {
+        usize::from(self.nr_frags)
+    }
+
+    /// True if at least one fragment is attached.
+    #[inline]
+    pub fn is_nonlinear(&self) -> bool {
+        self.nr_frags > 0
+    }
+
+    /// Aggregate byte length across all fragments.
+    #[inline]
+    pub fn total_len(&self) -> usize {
+        self.frags_len
+    }
+
+    /// Detach all fragments.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.nr_frags = 0;
+        self.frags_len = 0;
+    }
+}
+
+/// Zero-copy transmit completion descriptor attached to a `MSG_ZEROCOPY` [`NetBuf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeroCopyToken {
+    /// Owning socket identifier for completion routing.
+    pub socket_id: u64,
+    /// Monotonic per-socket zero-copy notification key (`ee_info` / `ee_data`).
+    pub notify_id: u32,
+    /// `true` if the stack had to fall back to a kernel copy (`SO_EE_CODE_ZEROCOPY_COPIED`).
+    pub copied: bool,
+}
+
 #[derive(Debug)]
 pub struct NetBuf {
     /// DMA buffer backing this packet buffer (IOMMU-mapped).
@@ -96,12 +205,16 @@ pub struct NetBuf {
     reserved_tailroom: usize,
     /// Current offset where data starts.
     data_offset: usize,
-    /// Current data length.
+    /// Current linear data length.
     data_len: usize,
     /// Transmit hardware checksum/TSO offload request.
     tx_offload: TxOffload,
     /// Receive hardware checksum verification status.
     rx_offload: RxOffload,
+    /// Scatter-gather non-linear payload fragments (`frags[..nr_frags]`).
+    sg: NetBufFragList,
+    /// Optional `MSG_ZEROCOPY` completion token.
+    zc_token: Option<ZeroCopyToken>,
 }
 
 // SAFETY: NetBuf owns its memory exclusively and provides synchronized access.
@@ -152,7 +265,64 @@ impl NetBuf {
             data_len: 0,
             tx_offload: TxOffload::None,
             rx_offload: RxOffload::None,
+            sg: NetBufFragList::new(),
+            zc_token: None,
         })
+    }
+
+    /// Append a non-linear scatter-gather physical fragment to this buffer.
+    /// Returns `false` if `MAX_NETBUF_FRAGS` is reached, `len == 0`, or the
+    /// fragment crosses a 4 KiB page boundary.
+    pub fn add_frag(&mut self, phys_addr: u64, offset: u16, len: u16) -> bool {
+        self.sg.add_frag(phys_addr, offset, len)
+    }
+
+    /// Return the slice of attached non-linear scatter-gather fragments.
+    #[inline]
+    pub fn frags(&self) -> &[NetBufFrag] {
+        self.sg.frags()
+    }
+
+    /// Number of non-linear scatter-gather fragments attached.
+    #[inline]
+    pub fn nr_frags(&self) -> usize {
+        self.sg.nr_frags()
+    }
+
+    /// True if this buffer carries one or more non-linear scatter-gather fragments.
+    #[inline]
+    pub fn is_nonlinear(&self) -> bool {
+        self.sg.is_nonlinear()
+    }
+
+    /// Total logical packet length (linear head + all scatter-gather fragments).
+    #[inline]
+    pub fn total_data_len(&self) -> usize {
+        self.data_len.saturating_add(self.sg.total_len())
+    }
+
+    /// Detach all non-linear scatter-gather fragments without touching linear data.
+    #[inline]
+    pub fn clear_frags(&mut self) {
+        self.sg.clear();
+    }
+
+    /// Attach a `MSG_ZEROCOPY` completion token to this packet buffer.
+    #[inline]
+    pub fn set_zerocopy_token(&mut self, token: ZeroCopyToken) {
+        self.zc_token = Some(token);
+    }
+
+    /// Peek at any attached `MSG_ZEROCOPY` completion token.
+    #[inline]
+    pub fn zerocopy_token(&self) -> Option<ZeroCopyToken> {
+        self.zc_token
+    }
+
+    /// Consume and return any attached `MSG_ZEROCOPY` completion token.
+    #[inline]
+    pub fn take_zerocopy_token(&mut self) -> Option<ZeroCopyToken> {
+        self.zc_token.take()
     }
 
     /// Returns the transmit offload request for this packet buffer.
@@ -384,6 +554,8 @@ impl NetBuf {
         self.data_len = 0;
         self.tx_offload = TxOffload::None;
         self.rx_offload = RxOffload::None;
+        self.sg.clear();
+        self.zc_token = None;
     }
 
     /// Set the data length directly (for receive operations).
@@ -710,4 +882,47 @@ impl BufPool {
 /// IOMMU fault storms when devices perform DMA to these buffers.
 fn alloc_frame() -> Result<DmaBuffer, DmaError> {
     alloc_dma_buffer(DMA_PAGE_SIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netbuf_frag_list_validates_bounds_and_tracks_lengths() {
+        let mut list = NetBufFragList::new();
+        assert!(!list.is_nonlinear());
+        assert_eq!(list.nr_frags(), 0);
+        assert_eq!(list.total_len(), 0);
+
+        // Zero-length and cross-page fragments must be rejected.
+        assert!(!list.add_frag(0x1000_0000, 0, 0));
+        assert!(!list.add_frag(0x1000_0000, 4000, 200));
+
+        for i in 0..MAX_NETBUF_FRAGS {
+            assert!(list.add_frag(0x2000_0000 + (i as u64) * 4096, 64, 512));
+        }
+        // Capacity cap enforced.
+        assert!(!list.add_frag(0x3000_0000, 0, 64));
+        assert!(list.is_nonlinear());
+        assert_eq!(list.nr_frags(), MAX_NETBUF_FRAGS);
+        assert_eq!(list.total_len(), MAX_NETBUF_FRAGS * 512);
+        assert_eq!(list.frags()[0].phys_addr, 0x2000_0000);
+        assert_eq!(list.frags()[0].offset, 64);
+        assert_eq!(list.frags()[0].len, 512);
+
+        list.clear();
+        assert!(!list.is_nonlinear());
+        assert_eq!(list.nr_frags(), 0);
+        assert_eq!(list.total_len(), 0);
+
+        let tok = ZeroCopyToken {
+            socket_id: 42,
+            notify_id: 7,
+            copied: true,
+        };
+        assert_eq!(tok.socket_id, 42);
+        assert_eq!(tok.notify_id, 7);
+        assert!(tok.copied);
+    }
 }

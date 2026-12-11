@@ -315,8 +315,9 @@ fn softirq_net_tx_handler() {
 }
 
 fn softirq_net_rx_handler() {
+    net::drain_net_rx_softirq();
     let drained = crate::time::poll_net_rx_only();
-    if drained > 0 && net::rx_napi_resched_pending() {
+    if (drained > 0 && net::rx_napi_resched_pending()) || net::has_local_net_rx_backlog_pending() {
         raise_softirq(SoftirqVec::NetRx);
     }
 }
