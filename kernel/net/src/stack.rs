@@ -1167,6 +1167,232 @@ fn icmp_control_allowed(
 ///
 /// # Returns
 /// `ProcessResult` indicating what action to take
+/// Global telemetry counters for XDP `XDP_TX` and `XDP_REDIRECT` (`DEVMAP` / `CPUMAP`).
+pub struct XdpRedirectStats {
+    pub dev_ok: AtomicU64,
+    pub cpu_ok: AtomicU64,
+    pub tx_ok: AtomicU64,
+    pub drops: AtomicU64,
+}
+
+impl XdpRedirectStats {
+    const fn new() -> Self {
+        Self {
+            dev_ok: AtomicU64::new(0),
+            cpu_ok: AtomicU64::new(0),
+            tx_ok: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
+        }
+    }
+}
+
+static XDP_REDIRECT_STATS: XdpRedirectStats = XdpRedirectStats::new();
+
+/// Access global `XDP_REDIRECT` / `XDP_TX` telemetry counters.
+#[inline]
+pub fn xdp_redirect_stats() -> &'static XdpRedirectStats {
+    &XDP_REDIRECT_STATS
+}
+
+/// Per-CPU recursion guard capping chained `XDP_REDIRECT(DEVMAP)` hops so a
+/// misconfigured `DEVMAP` cycle can never overflow the kernel stack.
+const MAX_XDP_REDIRECT_DEPTH: usize = 4;
+static XDP_REDIRECT_DEPTH: [AtomicUsize; cpu_local::MAX_CPUS] = {
+    const ZERO: AtomicUsize = AtomicUsize::new(0);
+    [ZERO; cpu_local::MAX_CPUS]
+};
+
+#[inline]
+fn xdp_target_cpu_online(cpu: usize) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        cpu_local::is_cpu_online(cpu)
+    }
+}
+
+/// Transmit a raw Layer-2 Ethernet frame to `dst_ifindex` inside `net_ns_id`
+/// for `XDP_TX` or `XDP_REDIRECT(DEVMAP)`.
+fn xdp_transmit_eth_frame(
+    net_ns_id: u64,
+    dst_ifindex: u32,
+    frame: &[u8],
+    now_ms: u64,
+) -> Result<(), TxError> {
+    if frame.len() < ETH_HEADER_SIZE {
+        return Err(TxError::InvalidBuffer);
+    }
+    if dst_ifindex == crate::route::IFINDEX_ETH0 {
+        let dev = resolve_authorized_tx_device(net_ns_id)?;
+        let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+        let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
+        let data = buf.push_tail(frame.len()).ok_or(TxError::InvalidBuffer)?;
+        data.copy_from_slice(frame);
+        crate::packet_sock::tap_packet_frame(
+            net_ns_id,
+            crate::route::IFINDEX_ETH0,
+            crate::packet_sock::ARPHRD_ETHER,
+            crate::packet_sock::PACKET_OUTGOING,
+            buf.data(),
+        );
+        return dev.transmit(buf).map_err(|(err, _)| err);
+    }
+    if let Some(peer) = crate::veth::resolve_veth_tx_peer(net_ns_id, dst_ifindex) {
+        let (eth_hdr, vlan_tag, eth_payload) =
+            crate::ethernet::parse_ethernet_vlan(frame).map_err(|_| TxError::InvalidBuffer)?;
+        crate::veth::record_veth_transfer(dst_ifindex, peer.peer_ifindex, frame.len());
+        if eth_hdr.ethertype == ETHERTYPE_IPV4 {
+            let ip_pkt =
+                WirePacket::try_copy_from_slice(eth_payload).map_err(|_| TxError::NoMemory)?;
+            deliver_veth_chain(
+                VethHop {
+                    dst_ns_id: peer.peer_ns_id,
+                    in_ifindex: peer.peer_ifindex,
+                    src_mac: eth_hdr.src,
+                    dst_mac: eth_hdr.dst,
+                    vlan_id: vlan_tag.map(|t| t.vid),
+                    ip_pkt,
+                },
+                now_ms,
+            );
+            return Ok(());
+        }
+        // Non-IPv4 L2 frame (ARP/IPv6/etc.): tap onto peer AF_PACKET sockets.
+        let pkttype = if eth_hdr.dst.is_broadcast() {
+            crate::packet_sock::PACKET_BROADCAST
+        } else if eth_hdr.dst.is_multicast() {
+            crate::packet_sock::PACKET_MULTICAST
+        } else if eth_hdr.dst == peer.peer_mac {
+            crate::packet_sock::PACKET_HOST
+        } else {
+            crate::packet_sock::PACKET_OTHERHOST
+        };
+        crate::packet_sock::tap_packet_frame(
+            peer.peer_ns_id,
+            peer.peer_ifindex,
+            crate::packet_sock::ARPHRD_ETHER,
+            pkttype,
+            frame,
+        );
+        return Ok(());
+    }
+    Err(TxError::Unreachable)
+}
+
+/// Execute an `XDP_REDIRECT` verdict (`DEVMAP` / `bpf_redirect` or `CPUMAP`).
+fn xdp_execute_redirect(
+    target: crate::socket::XdpRedirectTarget,
+    net_ns_id: NamespaceId,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+) -> bool {
+    let cpu_slot = current_softnet_cpu();
+    // lint-fetch-add: allow (bounded per-CPU recursion guard paired with DepthGuard::drop fetch_sub)
+    let prev_depth = XDP_REDIRECT_DEPTH[cpu_slot].fetch_add(1, Ordering::AcqRel);
+    struct DepthGuard(usize);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            XDP_REDIRECT_DEPTH[self.0].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let _guard = DepthGuard(cpu_slot);
+    if prev_depth >= MAX_XDP_REDIRECT_DEPTH {
+        // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+        XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+
+    match target {
+        crate::socket::XdpRedirectTarget::Dev(dst_ifindex) => {
+            if xdp_transmit_eth_frame(net_ns_id.0, dst_ifindex, frame, now_ms).is_ok() {
+                // lint-fetch-add: allow (monotonic XDP devmap redirect telemetry counter)
+                XDP_REDIRECT_STATS.dev_ok.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+        crate::socket::XdpRedirectTarget::Cpu(target_cpu) => {
+            if !xdp_target_cpu_online(target_cpu) {
+                // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let Ok(wire_frame) = WirePacket::try_copy_from_slice(frame) else {
+                // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            let item = LoopbackBacklogItem::XdpRedirectFrame {
+                net_ns_id,
+                our_mac,
+                our_ip,
+                now_ms,
+                frame: wire_frame,
+            };
+            if enqueue_loopback_item(target_cpu, item) {
+                // lint-fetch-add: allow (monotonic XDP cpumap redirect telemetry counter)
+                XDP_REDIRECT_STATS.cpu_ok.fetch_add(1, Ordering::Relaxed);
+                kick_net_rx_softirq(target_cpu);
+                true
+            } else {
+                // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+        crate::socket::XdpRedirectTarget::None => {
+            // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+            XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Execute an Ethernet-level XDP verdict (`XDP_DROP`/`XDP_ABORTED`/`XDP_TX`/`XDP_REDIRECT`).
+/// Returns `true` if XDP consumed the frame (caller must stop local RX delivery),
+/// or `false` if `XDP_PASS` should proceed up the stack.
+fn handle_xdp_eth_verdict(
+    net_ns_id: NamespaceId,
+    rx_ifindex: u32,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+    verdict: crate::socket::XdpVerdict,
+) -> bool {
+    match verdict.action {
+        crate::socket::XDP_DROP | crate::socket::XDP_ABORTED => true,
+        crate::socket::XDP_TX => {
+            if xdp_transmit_eth_frame(net_ns_id.0, rx_ifindex, frame, now_ms).is_ok() {
+                // lint-fetch-add: allow (monotonic XDP_TX telemetry counter)
+                XDP_REDIRECT_STATS.tx_ok.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // lint-fetch-add: allow (monotonic XDP drop telemetry counter)
+                XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+        crate::socket::XDP_REDIRECT => {
+            let _ =
+                xdp_execute_redirect(verdict.redirect, net_ns_id, our_mac, our_ip, frame, now_ms);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Process a received Ethernet frame.
 ///
 /// # D3 NETNS-DATAPLANE-CONFIG: Per-namespace ARP cache
 /// Looks up the namespace's ARP cache using `net_ns_id` instead of accepting
@@ -1178,6 +1404,18 @@ pub fn process_frame(
     stats: &NetStats,
     net_ns_id: NamespaceId,
     now_ms: u64,
+) -> ProcessResult {
+    process_frame_inner(frame, our_mac, our_ip, stats, net_ns_id, now_ms, true)
+}
+
+fn process_frame_inner(
+    frame: &[u8],
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+    allow_xdp: bool,
 ) -> ProcessResult {
     stats.inc_rx_packets();
 
@@ -1204,11 +1442,15 @@ pub fn process_frame(
     };
 
     // XDP ingress hook (runs at earliest L2 RX point before MAC/AF_PACKET/IP).
-    if let Some(hooks) = crate::socket::bpf_net_hooks() {
-        if hooks.has_active_xdp() {
-            let action = hooks.run_xdp(net_ns_id.0, rx_ifindex, frame);
-            if action == crate::socket::XDP_DROP || action == crate::socket::XDP_ABORTED {
-                return ProcessResult::Handled;
+    if allow_xdp {
+        if let Some(hooks) = crate::socket::bpf_net_hooks() {
+            if hooks.has_active_xdp() {
+                let verdict = hooks.run_xdp_verdict(net_ns_id.0, rx_ifindex, frame);
+                if handle_xdp_eth_verdict(
+                    net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict,
+                ) {
+                    return ProcessResult::Handled;
+                }
             }
         }
     }
@@ -6252,6 +6494,16 @@ enum LoopbackBacklogItem {
         hop: u8,
         pkt: WirePacket,
     },
+    /// Ethernet frame redirected onto this CPU by `XDP_REDIRECT(CPUMAP)`.
+    /// Delivered via `process_frame_inner(..., allow_xdp = false)` (mirroring
+    /// Linux `cpu_map_kthread_run` -> `netif_receive_skb`) to prevent redirect loops.
+    XdpRedirectFrame {
+        net_ns_id: NamespaceId,
+        our_mac: EthAddr,
+        our_ip: Ipv4Addr,
+        now_ms: u64,
+        frame: WirePacket,
+    },
 }
 
 struct SoftnetBacklog {
@@ -7020,6 +7272,23 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 }
                 _ => {}
             }
+        }
+        LoopbackBacklogItem::XdpRedirectFrame {
+            net_ns_id,
+            our_mac,
+            our_ip,
+            now_ms,
+            frame,
+        } => {
+            let _ = process_frame_inner(
+                frame.as_slice(),
+                our_mac,
+                our_ip,
+                stats,
+                net_ns_id,
+                now_ms,
+                false,
+            );
         }
     }
 }
@@ -10711,17 +10980,30 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
         // strictly BEFORE tapping, bridge-flooding, or local IPv6 delivery.
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
-                let parent_action = hooks.run_xdp(hop.ns_id, hop.ifindex, hop.frame.as_slice());
-                if parent_action == crate::socket::XDP_DROP
-                    || parent_action == crate::socket::XDP_ABORTED
-                {
+                let parent_verdict =
+                    hooks.run_xdp_verdict(hop.ns_id, hop.ifindex, hop.frame.as_slice());
+                if handle_xdp_eth_verdict(
+                    NamespaceId(hop.ns_id),
+                    hop.ifindex,
+                    hop.rx_mac,
+                    Ipv4Addr::UNSPECIFIED,
+                    hop.frame.as_slice(),
+                    now_ms,
+                    parent_verdict,
+                ) {
                     continue;
                 }
                 if let Some(pvi) = peer_vlan_idx_opt {
-                    let vlan_action = hooks.run_xdp(hop.ns_id, pvi, hop.frame.as_slice());
-                    if vlan_action == crate::socket::XDP_DROP
-                        || vlan_action == crate::socket::XDP_ABORTED
-                    {
+                    let vlan_verdict = hooks.run_xdp_verdict(hop.ns_id, pvi, hop.frame.as_slice());
+                    if handle_xdp_eth_verdict(
+                        NamespaceId(hop.ns_id),
+                        pvi,
+                        hop.rx_mac,
+                        Ipv4Addr::UNSPECIFIED,
+                        hop.frame.as_slice(),
+                        now_ms,
+                        vlan_verdict,
+                    ) {
                         continue;
                     }
                 }
@@ -15333,5 +15615,61 @@ mod tests {
         assert_eq!(xps_select_tx_queue(2, h_fwd, 2), (h_fwd as usize) % 2);
         assert!(xps_set_cpu_queue(2, None));
         assert_eq!(xps_select_tx_queue(2, h_fwd, 4), (h_fwd as usize) % 4);
+    }
+
+    #[test]
+    fn xdp_redirect_cpumap_and_devmap_loop_guard_and_telemetry() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _softnet_guard = SOFTNET_TEST_LOCK.lock();
+        let before_cpu = xdp_redirect_stats().cpu_ok.load(Ordering::Relaxed);
+        let before_drops = xdp_redirect_stats().drops.load(Ordering::Relaxed);
+
+        // Build a minimal valid Ethernet frame (14B header + 46B payload).
+        let mut frame = [0u8; 60];
+        let mac = EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame[0..6].copy_from_slice(&mac.0);
+        frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]);
+        frame[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+
+        // 1. CPUMAP redirect enqueues onto target CPU's SOFTNET_DATA and drains with allow_xdp=false.
+        let target_cpu = 1usize % cpu_local::MAX_CPUS;
+        assert!(xdp_execute_redirect(
+            crate::socket::XdpRedirectTarget::Cpu(target_cpu),
+            NamespaceId::new(1),
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+        ));
+        assert!(xdp_redirect_stats().cpu_ok.load(Ordering::Relaxed) > before_cpu);
+        let _ = drain_softnet_cpu(target_cpu, 8);
+
+        // 2. Out-of-range CPU and empty redirect target fail closed and increment drops.
+        assert!(!xdp_execute_redirect(
+            crate::socket::XdpRedirectTarget::Cpu(cpu_local::MAX_CPUS + 1),
+            NamespaceId::new(1),
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+        ));
+        assert!(!xdp_execute_redirect(
+            crate::socket::XdpRedirectTarget::None,
+            NamespaceId::new(1),
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+        ));
+        // 3. Unknown DEVMAP ifindex fails closed and increments drops.
+        assert!(!xdp_execute_redirect(
+            crate::socket::XdpRedirectTarget::Dev(9999),
+            NamespaceId::new(1),
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+        ));
+        assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) >= before_drops + 3);
     }
 }

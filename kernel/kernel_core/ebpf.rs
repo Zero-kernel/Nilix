@@ -104,6 +104,8 @@ pub const BPF_FUNC_TAIL_CALL: i32 = 12;
 pub const BPF_FUNC_GET_CURRENT_PID_TGID: i32 = 14;
 pub const BPF_FUNC_GET_CURRENT_UID_GID: i32 = 15;
 pub const BPF_FUNC_GET_CURRENT_COMM: i32 = 16;
+pub const BPF_FUNC_REDIRECT: i32 = 23;
+pub const BPF_FUNC_REDIRECT_MAP: i32 = 51;
 pub const BPF_FUNC_GET_CURRENT_CGROUP_ID: i32 = 80;
 pub const BPF_FUNC_PROBE_READ_USER: i32 = 112;
 pub const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
@@ -123,7 +125,14 @@ pub const BPF_MAP_TYPE_PROG_ARRAY: u32 = 3;
 pub const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
 pub const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+pub const BPF_MAP_TYPE_DEVMAP: u32 = 14;
+pub const BPF_MAP_TYPE_CPUMAP: u32 = 16;
 pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+
+/// Encoded `BpfExecEnv::xdp_redirect` kinds.
+pub const BPF_XDP_REDIRECT_NONE: u32 = 0;
+pub const BPF_XDP_REDIRECT_DEV: u32 = 1;
+pub const BPF_XDP_REDIRECT_CPU: u32 = 2;
 
 // ============================================================================
 // Decoded Instruction & Map Descriptor
@@ -666,13 +675,28 @@ where
 /// Verify an eBPF program with explicit tracing helper privilege policy.
 ///
 /// `allow_probe_read` must only be `true` for tracing program types
-/// (`KPROBE`/`TRACEPOINT`/`PERF_EVENT`/`LSM`) loaded by a caller holding
+/// (`KPROBE`/`TRACEPOINT`/`PERF_EVENT`/`TRACING`/`LSM`) loaded by a caller holding
 /// `CAP_PERFMON` or `CAP_SYS_ADMIN`.
 pub fn verify_ebpf_program_with_policy<F>(
+    raw_insns: &[[u8; 8]],
+    resolve_map_fd: F,
+    log: Option<&mut mm::AdmittedVec<u8>>,
+    allow_probe_read: bool,
+) -> Result<VerifiedEbpfProgram, SyscallError>
+where
+    F: FnMut(i32) -> Result<BpfMapMeta, SyscallError>,
+{
+    verify_ebpf_program_with_options(raw_insns, resolve_map_fd, log, allow_probe_read, false)
+}
+
+/// Verify an eBPF program with explicit helper-policy controls (`allow_probe_read`
+/// for tracing programs, `allow_xdp_redirect` for `BPF_PROG_TYPE_XDP`).
+pub fn verify_ebpf_program_with_options<F>(
     raw_insns: &[[u8; 8]],
     mut resolve_map_fd: F,
     mut log: Option<&mut mm::AdmittedVec<u8>>,
     allow_probe_read: bool,
+    allow_xdp_redirect: bool,
 ) -> Result<VerifiedEbpfProgram, SyscallError>
 where
     F: FnMut(i32) -> Result<BpfMapMeta, SyscallError>,
@@ -1792,6 +1816,56 @@ where
                                 has_tail_call = true;
                                 state.cur_mut().regs[0] = RegState::scalar_unknown();
                             }
+                            BPF_FUNC_REDIRECT => {
+                                if !allow_xdp_redirect {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_redirect is only allowed for XDP programs\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                if !state.cur().regs[1].is_scalar()
+                                    || !state.cur().regs[2].is_scalar()
+                                {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_redirect R1/R2 must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                state.cur_mut().regs[0] = RegState::scalar_range(0, 4);
+                            }
+                            BPF_FUNC_REDIRECT_MAP => {
+                                if !allow_xdp_redirect {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_redirect_map is only allowed for XDP programs\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                let RegState::ConstMapPtr {
+                                    map_type: BPF_MAP_TYPE_DEVMAP | BPF_MAP_TYPE_CPUMAP,
+                                    can_read: true,
+                                    ..
+                                } = state.cur().regs[1]
+                                else {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_redirect_map R1 must be readable DEVMAP/CPUMAP\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                };
+                                if !state.cur().regs[2].is_scalar()
+                                    || !state.cur().regs[3].is_scalar()
+                                {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: bpf_redirect_map R2/R3 must be scalar\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
+                                state.cur_mut().regs[0] = RegState::scalar_range(0, 4);
+                            }
                             BPF_FUNC_KTIME_GET_NS
                             | BPF_FUNC_GET_PRANDOM_U32
                             | BPF_FUNC_GET_SMP_PROCESSOR_ID
@@ -2627,6 +2701,9 @@ pub struct BpfExecEnv<'a> {
     /// forces zero-allocation, `try_lock`-only map/ringbuf helpers and disables
     /// `bpf_tail_call` `Arc` cloning/dropping.
     irq_scratch: *mut BpfIrqScratch,
+    /// Packed `(kind: u32 << 32) | (target: u32)` populated by `bpf_redirect`
+    /// and `bpf_redirect_map` (`0` = none, `1` = dev ifindex, `2` = cpu index).
+    xdp_redirect: core::sync::atomic::AtomicU64,
 }
 
 const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
@@ -2659,7 +2736,25 @@ impl<'a> BpfExecEnv<'a> {
             pending_tail_target: None,
             pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
             irq_scratch: core::ptr::null_mut(),
+            xdp_redirect: core::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Record an `XDP_REDIRECT` target (`BPF_XDP_REDIRECT_{NONE,DEV,CPU}`).
+    #[inline]
+    pub fn set_xdp_redirect(&self, kind: u32, target: u32) {
+        let packed = (u64::from(kind) << 32) | u64::from(target);
+        self.xdp_redirect
+            .store(packed, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Read the recorded `XDP_REDIRECT` target as `(kind, target)`.
+    #[inline]
+    pub fn xdp_redirect(&self) -> (u32, u32) {
+        let packed = self
+            .xdp_redirect
+            .load(core::sync::atomic::Ordering::Acquire);
+        ((packed >> 32) as u32, packed as u32)
     }
 
     /// Attach a per-CPU static [`BpfIrqScratch`] buffer to switch this execution
@@ -3816,6 +3911,77 @@ extern "C" fn jit_helper_get_uid_gid(
     }
 }
 
+extern "C" fn jit_helper_redirect(
+    ifindex: u64,
+    flags: u64,
+    _r3: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        if flags != 0 || ifindex == 0 || ifindex > u64::from(u32::MAX) {
+            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+            return 0; // XDP_ABORTED
+        }
+        env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, ifindex as u32);
+        4 // XDP_REDIRECT
+    }
+}
+
+extern "C" fn jit_helper_redirect_map(
+    map_idx: u64,
+    key: u64,
+    flags: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        // Lower 2 bits of `flags` carry the fallback XDP action (ABORTED/DROP/PASS/TX).
+        if (flags & !3u64) != 0 {
+            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+            return 0; // XDP_ABORTED
+        }
+        let fallback = flags & 3u64;
+        let Some(map) = env.maps.get(map_idx as usize) else {
+            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+            return fallback;
+        };
+        if key > u64::from(u32::MAX) {
+            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+            return fallback;
+        }
+        let key_bytes = (key as u32).to_ne_bytes();
+        let mut val_bytes = [0u8; 4];
+        if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
+            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+            return fallback;
+        }
+        let val = u32::from_ne_bytes(val_bytes);
+        if val == 0 {
+            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+            return fallback;
+        }
+        match map.map_type() {
+            BPF_MAP_TYPE_DEVMAP => {
+                env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, val);
+                4 // XDP_REDIRECT
+            }
+            BPF_MAP_TYPE_CPUMAP => {
+                env.set_xdp_redirect(BPF_XDP_REDIRECT_CPU, key as u32);
+                4 // XDP_REDIRECT
+            }
+            _ => {
+                env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                0 // XDP_ABORTED
+            }
+        }
+    }
+}
+
 fn helper_fn_address(helper_id: i32) -> Option<u64> {
     match helper_id {
         BPF_FUNC_MAP_LOOKUP_ELEM => Some(jit_helper_map_lookup as *const () as usize as u64),
@@ -3831,6 +3997,8 @@ fn helper_fn_address(helper_id: i32) -> Option<u64> {
         BPF_FUNC_GET_CURRENT_PID_TGID => Some(jit_helper_get_pid_tgid as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_UID_GID => Some(jit_helper_get_uid_gid as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_COMM => Some(jit_helper_get_current_comm as *const () as usize as u64),
+        BPF_FUNC_REDIRECT => Some(jit_helper_redirect as *const () as usize as u64),
+        BPF_FUNC_REDIRECT_MAP => Some(jit_helper_redirect_map as *const () as usize as u64),
         BPF_FUNC_GET_CURRENT_CGROUP_ID => {
             Some(jit_helper_get_current_cgroup_id as *const () as usize as u64)
         }
@@ -4194,6 +4362,12 @@ fn interpret_ebpf_at(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
                         BPF_FUNC_GET_CURRENT_COMM => jit_helper_get_current_comm(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_REDIRECT => jit_helper_redirect(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_REDIRECT_MAP => jit_helper_redirect_map(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
                         BPF_FUNC_GET_CURRENT_CGROUP_ID => jit_helper_get_current_cgroup_id(
@@ -6624,5 +6798,166 @@ mod tests {
         // Invalid addresses fault safely (-EFAULT) and zero-fill destination stack slots -> 0.
         let mut env_bad = BpfExecEnv::new(&[], 0, 1, 0);
         assert_eq!(interpret_ebpf(&v_probe, &ctx_p, &mut env_bad), 0);
+    }
+
+    #[test]
+    fn ebpf_xdp_redirect_and_redirect_map_verifier_and_runtime() {
+        struct MockRedirectMap {
+            map_type: u32,
+            slots: [u32; 4],
+        }
+        impl BpfMapRuntime for MockRedirectMap {
+            fn map_type(&self) -> u32 {
+                self.map_type
+            }
+            fn key_size(&self) -> u32 {
+                4
+            }
+            fn value_size(&self) -> u32 {
+                4
+            }
+            fn lookup_copy(&self, key: &[u8], out: &mut [u8]) -> bool {
+                if key.len() != 4 || out.len() < 4 {
+                    return false;
+                }
+                let idx = u32::from_ne_bytes(key.try_into().unwrap()) as usize;
+                let Some(&val) = self.slots.get(idx) else {
+                    return false;
+                };
+                out[..4].copy_from_slice(&val.to_ne_bytes());
+                true
+            }
+            fn update_copy(&self, _key: &[u8], _val: &[u8], _flags: u64) -> i64 {
+                -22
+            }
+            fn delete_key(&self, _key: &[u8]) -> i64 {
+                -22
+            }
+        }
+
+        // 1. Direct bpf_redirect(ifindex=7, flags=0) rejected without XDP policy, accepted with it.
+        let direct_prog = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 7),
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_REDIRECT),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            verify_ebpf_program(&direct_prog, |_| Err(SyscallError::EBADF), None).err(),
+            Some(SyscallError::EACCES)
+        );
+        let v_direct = verify_ebpf_program_with_options(
+            &direct_prog,
+            |_| Err(SyscallError::EBADF),
+            None,
+            false,
+            true,
+        )
+        .expect("bpf_redirect verifies for XDP");
+        let _ = jit_compile_x86_64(&v_direct).expect("bpf_redirect JIT compiles");
+        let ctx = [0u8; BPF_STATIC_CTX_SIZE];
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_direct, &ctx, &mut env), 4);
+        assert_eq!(env.xdp_redirect(), (BPF_XDP_REDIRECT_DEV, 7));
+
+        // 2. bpf_redirect_map with DEVMAP and CPUMAP, plus fallback action on empty slot.
+        let map_redirect_prog = [
+            // r6 = ctx (first u32 is lookup key, second u32 is flags)
+            insn(BPF_LDX | BPF_MEM | BPF_W, 6, 1, 0, 0),
+            insn(BPF_LDX | BPF_MEM | BPF_W, 7, 1, 4, 0),
+            insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, 10),
+            insn(0, 0, 0, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 2, 6, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 3, 7, 0, 0),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_REDIRECT_MAP),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        // Reject HASH map passed to bpf_redirect_map.
+        assert_eq!(
+            verify_ebpf_program_with_options(
+                &map_redirect_prog,
+                |_| Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_HASH,
+                    key_size: 4,
+                    value_size: 4,
+                    can_read: true,
+                    can_write: true,
+                }),
+                None,
+                false,
+                true,
+            )
+            .err(),
+            Some(SyscallError::EACCES)
+        );
+        // Verify with DEVMAP.
+        let v_dev = verify_ebpf_program_with_options(
+            &map_redirect_prog,
+            |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_DEVMAP,
+                    key_size: 4,
+                    value_size: 4,
+                    can_read: true,
+                    can_write: true,
+                })
+            },
+            None,
+            false,
+            true,
+        )
+        .expect("DEVMAP redirect_map verifies");
+        let _ = jit_compile_x86_64(&v_dev).expect("DEVMAP redirect_map JIT compiles");
+        let devmap: Arc<dyn BpfMapRuntime> = Arc::new(MockRedirectMap {
+            map_type: BPF_MAP_TYPE_DEVMAP,
+            slots: [0, 42, 0, 0],
+        });
+        let maps = [devmap];
+        let mut ctx_hit = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_hit[0..4].copy_from_slice(&1u32.to_ne_bytes()); // key=1 -> ifindex=42
+        ctx_hit[4..8].copy_from_slice(&2u32.to_ne_bytes()); // fallback=XDP_PASS
+        let mut env_hit = BpfExecEnv::new(&maps, 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_dev, &ctx_hit, &mut env_hit), 4);
+        assert_eq!(env_hit.xdp_redirect(), (BPF_XDP_REDIRECT_DEV, 42));
+
+        // Empty slot returns fallback action (XDP_PASS=2) with no redirect target.
+        let mut ctx_miss = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_miss[0..4].copy_from_slice(&0u32.to_ne_bytes()); // key=0 -> empty (0)
+        ctx_miss[4..8].copy_from_slice(&2u32.to_ne_bytes()); // fallback=XDP_PASS
+        let mut env_miss = BpfExecEnv::new(&maps, 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_dev, &ctx_miss, &mut env_miss), 2);
+        assert_eq!(env_miss.xdp_redirect(), (BPF_XDP_REDIRECT_NONE, 0));
+
+        // Verify with CPUMAP (key=2, qsize=128 -> redirect to CPU 2).
+        let v_cpu = verify_ebpf_program_with_options(
+            &map_redirect_prog,
+            |_| {
+                Ok(BpfMapMeta {
+                    map_idx: 0,
+                    map_type: BPF_MAP_TYPE_CPUMAP,
+                    key_size: 4,
+                    value_size: 4,
+                    can_read: true,
+                    can_write: true,
+                })
+            },
+            None,
+            false,
+            true,
+        )
+        .expect("CPUMAP redirect_map verifies");
+        let cpumap: Arc<dyn BpfMapRuntime> = Arc::new(MockRedirectMap {
+            map_type: BPF_MAP_TYPE_CPUMAP,
+            slots: [0, 0, 128, 0],
+        });
+        let cmaps = [cpumap];
+        let mut ctx_cpu = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_cpu[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        ctx_cpu[4..8].copy_from_slice(&1u32.to_ne_bytes()); // fallback=XDP_DROP
+        let mut env_cpu = BpfExecEnv::new(&cmaps, 0, 1, 0);
+        assert_eq!(interpret_ebpf(&v_cpu, &ctx_cpu, &mut env_cpu), 4);
+        assert_eq!(env_cpu.xdp_redirect(), (BPF_XDP_REDIRECT_CPU, 2));
     }
 }
