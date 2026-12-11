@@ -559,6 +559,17 @@ pub fn phys_ranges_for_node(node: u16, out: &mut [(u64, u64); MAX_NUMA_MEM_RANGE
     NUMA_TOPOLOGY.read().phys_ranges_for_node(node, out)
 }
 
+/// Return `true` when the active multi-node NUMA topology defines explicit ACPI
+/// SRAT memory affinity ranges (in which case a node with zero ranges is truly
+/// memoryless and must never wildcard onto another node's frames).
+#[inline]
+pub fn has_mem_ranges() -> bool {
+    if online_nodes_mask() == 1 {
+        return false;
+    }
+    NUMA_TOPOLOGY.read().mem_range_count > 0
+}
+
 /// Build the SLIT-distance-ordered zonelist for a memory policy.
 pub fn build_policy_zonelist(
     policy: u32,

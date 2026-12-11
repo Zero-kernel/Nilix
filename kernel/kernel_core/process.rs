@@ -4244,18 +4244,21 @@ impl MmState {
         self.mbind_policies = updated;
     }
 
-    /// Relocate `mbind_policies` intervals covering `[old_base, old_base + old_len)` to
-    /// `[new_base, new_base + new_len)` on `mremap(2)` move, clearing any stale intervals
-    /// previously covering the destination span and extending tail policy on growth.
-    pub fn relocate_mbind_policies(
-        &mut self,
+    /// Prepare the complete replacement `mbind_policies` table for an `mremap(2)` move
+    /// from `[old_base, old_base + old_len)` to `[new_base, new_base + new_len)`.
+    ///
+    /// Merges any growth tail (`new_len > old_len`) in-place onto the moved interval
+    /// reaching `old_base + old_len` so a 64-entry table never overflows on move+grow,
+    /// and propagates capacity/admission failure cleanly before Phase-2 VMA commit.
+    pub fn prepare_relocate_mbind_policies(
+        &self,
         old_base: usize,
         old_len: usize,
         new_base: usize,
         new_len: usize,
-    ) {
+    ) -> Result<Option<mm::AdmittedVec<MbindPolicyRange>>, crate::syscall::SyscallError> {
         if self.mbind_policies.is_empty() || old_len == 0 {
-            return;
+            return Ok(None);
         }
         let old_end = old_base.saturating_add(old_len);
         let new_end = new_base.saturating_add(new_len);
@@ -4264,39 +4267,32 @@ impl MmState {
         if !self.range_has_mbind_policy(old_base, old_end)
             && !self.range_has_mbind_policy(new_base, new_end)
         {
-            return;
+            return Ok(None);
         }
 
         const MAX_MBIND_RANGES: usize = 64;
-        let tail_policy = if new_len > old_len {
-            let last_va = old_end.saturating_sub(1);
-            self.mbind_policies
-                .as_slice()
-                .iter()
-                .rev()
-                .find(|r| last_va >= r.start && last_va < r.end)
-                .copied()
-        } else {
-            None
-        };
-
         let mut moved = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         let mut kept = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
 
-        // Pass 1: collect relocated sub-ranges from `[old_base, copy_end)` and drop
-        // everything overlapping `[old_base, old_end)` or `[new_base, new_end)`.
         for &r in self.mbind_policies.as_slice() {
             if r.end > old_base && r.start < copy_end {
                 let ov_s = r.start.max(old_base);
                 let ov_e = r.end.min(copy_end);
                 let rel_s = new_base.saturating_add(ov_s - old_base);
-                let rel_e = new_base.saturating_add(ov_e - old_base);
+                // Merge growth tail in-place when this moved interval covers the tail page.
+                let rel_e = if new_len > old_len && ov_e == old_end {
+                    new_end
+                } else {
+                    new_base.saturating_add(ov_e - old_base)
+                };
                 if rel_e > rel_s {
-                    let _ = moved.try_push(MbindPolicyRange {
-                        start: rel_s,
-                        end: rel_e,
-                        ..r
-                    });
+                    moved
+                        .try_push(MbindPolicyRange {
+                            start: rel_s,
+                            end: rel_e,
+                            ..r
+                        })
+                        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
                 }
             }
             // Keep portions strictly outside both `[old_base, old_end)` and `[new_base, new_end)`.
@@ -4326,32 +4322,43 @@ impl MmState {
                 rem_cnt = next_cnt;
             }
             for &(s, e) in &rem[..rem_cnt] {
-                if kept.len() < MAX_MBIND_RANGES {
-                    let _ = kept.try_push(MbindPolicyRange {
-                        start: s,
-                        end: e,
-                        ..r
-                    });
+                if kept.len() >= MAX_MBIND_RANGES {
+                    return Err(crate::syscall::SyscallError::ENOMEM);
                 }
+                kept.try_push(MbindPolicyRange {
+                    start: s,
+                    end: e,
+                    ..r
+                })
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
             }
         }
 
         for &m in moved.as_slice() {
-            if kept.len() < MAX_MBIND_RANGES {
-                let _ = kept.try_push(m);
+            if kept.len() >= MAX_MBIND_RANGES {
+                return Err(crate::syscall::SyscallError::ENOMEM);
             }
+            kept.try_push(m)
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
         }
-        if let Some(tp) = tail_policy {
-            let grow_start = new_base.saturating_add(old_len);
-            if new_end > grow_start && kept.len() < MAX_MBIND_RANGES {
-                let _ = kept.try_push(MbindPolicyRange {
-                    start: grow_start,
-                    end: new_end,
-                    ..tp
-                });
-            }
+        Ok(Some(kept))
+    }
+
+    /// Relocate `mbind_policies` intervals covering `[old_base, old_base + old_len)` to
+    /// `[new_base, new_base + new_len)` on `mremap(2)` move.
+    pub fn relocate_mbind_policies(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if let Some(next) =
+            self.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?
+        {
+            self.mbind_policies = next;
         }
-        self.mbind_policies = kept;
+        Ok(())
     }
 
     /// Extend any policy covering the last page of `[old_base, old_base + old_len)` into

@@ -1244,17 +1244,19 @@ impl BuddyAllocator {
     }
 
     /// Allocate a single order-0 frame strictly contained inside physical range
-    /// `[phys_start, phys_end)`, splitting higher-order blocks intersecting the range
-    /// toward the target sub-range if necessary.
-    pub fn try_alloc_order0_in_phys_range(
+    /// `[phys_start, phys_end)`, splitting only free blocks of order `< max_split_order`
+    /// toward the target sub-range.
+    pub fn try_alloc_order0_in_phys_range_max_order(
         &mut self,
         phys_start: u64,
         phys_end: u64,
+        max_split_order: usize,
     ) -> Result<(PhysFrame, bool), AllocError> {
         if self.poisoned {
             return Err(AllocError::AllocatorPoisoned);
         }
-        if phys_start >= phys_end {
+        let cap_order = max_split_order.min(ORDER_COUNT);
+        if cap_order == 0 || phys_start >= phys_end {
             return Err(AllocError::Exhausted);
         }
         let zone_start = self.base_addr.as_u64();
@@ -1271,7 +1273,7 @@ impl BuddyAllocator {
             return Err(AllocError::Exhausted);
         }
         let mut source = None;
-        for current_order in 0..ORDER_COUNT {
+        for current_order in 0..cap_order {
             if self.free_map.count_for_order(current_order).unwrap_or(0) == 0 {
                 continue;
             }
@@ -1286,6 +1288,17 @@ impl BuddyAllocator {
         let source = source.ok_or(AllocError::Exhausted)?;
         let target_idx = source.block_idx.max(range_start);
         self.commit_alloc_order0_at_target(source, target_idx)
+    }
+
+    /// Allocate a single order-0 frame strictly contained inside physical range
+    /// `[phys_start, phys_end)`, splitting higher-order blocks intersecting the range
+    /// toward the target sub-range if necessary.
+    pub fn try_alloc_order0_in_phys_range(
+        &mut self,
+        phys_start: u64,
+        phys_end: u64,
+    ) -> Result<(PhysFrame, bool), AllocError> {
+        self.try_alloc_order0_in_phys_range_max_order(phys_start, phys_end, ORDER_COUNT)
     }
 
     /// Count `(usable_total_pages, free_pages)` within physical range `[phys_start, phys_end)`.
@@ -2422,6 +2435,14 @@ impl BuddyZoneSet {
         &mut self,
         ranges: &[(u64, u64)],
     ) -> Result<(PhysFrame, bool), AllocError> {
+        self.try_alloc_order0_for_ranges_max_order(ranges, ORDER_COUNT)
+    }
+
+    fn try_alloc_order0_for_ranges_max_order(
+        &mut self,
+        ranges: &[(u64, u64)],
+        max_split_order: usize,
+    ) -> Result<(PhysFrame, bool), AllocError> {
         if self.len == 0 {
             return Err(AllocError::AllocatorUnavailable);
         }
@@ -2432,7 +2453,7 @@ impl BuddyZoneSet {
                 continue;
             };
             for &(r_start, r_end) in ranges {
-                match z.try_alloc_order0_in_phys_range(r_start, r_end) {
+                match z.try_alloc_order0_in_phys_range_max_order(r_start, r_end, max_split_order) {
                     Ok(res) => return Ok(res),
                     Err(AllocError::Exhausted) => {}
                     Err(err) => {
@@ -2451,10 +2472,70 @@ impl BuddyZoneSet {
         Err(last_err)
     }
 
+    fn try_alloc_order0_excluding_range_for_node(
+        &mut self,
+        exclude_phys_start: u64,
+        exclude_phys_end: u64,
+        target_order: usize,
+        node_ranges: &[(u64, u64)],
+    ) -> Result<(PhysFrame, bool), AllocError> {
+        if self.len == 0 {
+            return Err(AllocError::AllocatorUnavailable);
+        }
+        if node_ranges.is_empty() {
+            return Err(AllocError::Exhausted);
+        }
+        let mut last_err = AllocError::Exhausted;
+        for idx in (0..self.len).rev() {
+            let Some(z) = self.zones[idx].as_mut() else {
+                continue;
+            };
+            let max_split_order = if target_order == HUGE_PAGE_2M_ORDER
+                && (z.base_addr.as_u64() & HUGE_PAGE_2M_MASK) != 0
+            {
+                HUGE_PAGE_2M_ORDER + 1
+            } else {
+                target_order
+            };
+            for &(r_start, r_end) in node_ranges {
+                // Subtract `[exclude_phys_start, exclude_phys_end)` from `[r_start, r_end)`.
+                let subs = if exclude_phys_end <= r_start || exclude_phys_start >= r_end {
+                    [(r_start, r_end), (0, 0)]
+                } else {
+                    let left = (r_start, r_end.min(exclude_phys_start));
+                    let right = (r_start.max(exclude_phys_end), r_end);
+                    [left, right]
+                };
+                for &(sub_s, sub_e) in &subs {
+                    if sub_s >= sub_e {
+                        continue;
+                    }
+                    match z.try_alloc_order0_in_phys_range_max_order(sub_s, sub_e, max_split_order)
+                    {
+                        Ok(res) => return Ok(res),
+                        Err(AllocError::Exhausted) => {}
+                        Err(err) => {
+                            last_err = err;
+                            if matches!(
+                                err,
+                                AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned
+                            ) {
+                                self.mark_all_poisoned();
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     fn try_alloc_order0_on_node(
         &mut self,
         node: u16,
         ranges: &[(u64, u64)],
+        allow_uma_wildcard: bool,
     ) -> Result<(PhysFrame, bool), AllocError> {
         if self.len == 0 {
             return Err(AllocError::AllocatorUnavailable);
@@ -2462,9 +2543,10 @@ impl BuddyZoneSet {
         if !ranges.is_empty() {
             return self.try_alloc_order0_for_ranges(ranges);
         }
-        // Fallback when SRAT did not list explicit memory ranges (single-node UMA):
-        // allow node 0 across zones tagged with `numa_node == 0`.
-        if node != 0 {
+        // Only fall back to wildcard node-0 allocation on single-node UMA topologies
+        // without SRAT memory ranges; on multi-node systems a node with zero SRAT
+        // memory ranges is memoryless and strictly exhausted.
+        if !allow_uma_wildcard || node != 0 {
             return Err(AllocError::Exhausted);
         }
         let mut last_err = AllocError::Exhausted;
@@ -2495,11 +2577,16 @@ impl BuddyZoneSet {
         Err(last_err)
     }
 
-    fn node_page_counts(&self, node: u16, ranges: &[(u64, u64)]) -> (usize, usize) {
+    fn node_page_counts(
+        &self,
+        node: u16,
+        ranges: &[(u64, u64)],
+        allow_uma_wildcard: bool,
+    ) -> (usize, usize) {
         let mut total = 0usize;
         let mut free = 0usize;
         if ranges.is_empty() {
-            if node != 0 {
+            if !allow_uma_wildcard || node != 0 {
                 return (0, 0);
             }
             for z in self.zones[..self.len].iter().flatten() {
@@ -4075,8 +4162,12 @@ impl PcpBuddyPool {
         &self,
         cpu: usize,
         node_ranges: &[(u64, u64)],
+        allow_uma_wildcard: bool,
     ) -> Result<Option<PhysFrame>, AllocError> {
         if self.zone_count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        if node_ranges.is_empty() && !allow_uma_wildcard {
             return Ok(None);
         }
         if self.pcp[cpu].cached_count.load(Ordering::Acquire) == 0 {
@@ -4093,7 +4184,7 @@ impl PcpBuddyPool {
             for idx in (0..mag.len).rev() {
                 let phys = mag.frames[idx];
                 let matches = if node_ranges.is_empty() {
-                    true
+                    allow_uma_wildcard
                 } else {
                     node_ranges.iter().any(|&(s, e)| phys >= s && phys < e)
                 };
@@ -4138,6 +4229,56 @@ impl PcpBuddyPool {
         }
     }
 
+    fn try_alloc_order0_excluding_range_on_node_with<F>(
+        &self,
+        exclude_phys_start: u64,
+        exclude_phys_end: u64,
+        target_order: usize,
+        node: u16,
+        scrub: F,
+    ) -> Result<PhysFrame, AllocError>
+    where
+        F: Fn(PhysFrame),
+    {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        let mut ranges = [(0u64, 0u64); crate::numa::MAX_NUMA_MEM_RANGES];
+        let range_cnt = crate::numa::phys_ranges_for_node(node, &mut ranges);
+        let node_ranges = &ranges[..range_cnt];
+        if node_ranges.is_empty() {
+            if crate::numa::has_mem_ranges() || node != 0 {
+                return Err(AllocError::Exhausted);
+            }
+            return self.try_alloc_order0_excluding_range_with(
+                exclude_phys_start,
+                exclude_phys_end,
+                target_order,
+                scrub,
+            );
+        }
+        let mut guard = self.buddy.lock();
+        let res = guard.try_alloc_order0_excluding_range_for_node(
+            exclude_phys_start,
+            exclude_phys_end,
+            target_order,
+            node_ranges,
+        );
+        self.sync_buddy_free_pages(&guard);
+        if matches!(
+            res,
+            Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned)
+        ) {
+            self.poisoned.store(true, Ordering::Release);
+        }
+        drop(guard);
+        let (frame, was_zeroed) = res?;
+        if !was_zeroed {
+            scrub(frame);
+        }
+        Ok(frame)
+    }
+
     fn try_alloc_zeroed_order0_on_node_with<F>(
         &self,
         cpu_id: usize,
@@ -4155,22 +4296,26 @@ impl PcpBuddyPool {
         let mut ranges = [(0u64, 0u64); crate::numa::MAX_NUMA_MEM_RANGES];
         let range_cnt = crate::numa::phys_ranges_for_node(node, &mut ranges);
         let node_ranges = &ranges[..range_cnt];
+        let allow_uma_wildcard = !crate::numa::has_mem_ranges() && node == 0;
         self.try_alloc_zeroed_order0_for_node_ranges_with(
             cpu_id,
             cpu_limit,
             node,
             node_ranges,
+            allow_uma_wildcard,
             nonblocking,
             scrub,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_alloc_zeroed_order0_for_node_ranges_with<F>(
         &self,
         cpu_id: usize,
         cpu_limit: usize,
         node: u16,
         node_ranges: &[(u64, u64)],
+        allow_uma_wildcard: bool,
         nonblocking: bool,
         scrub: F,
     ) -> Result<PhysFrame, AllocError>
@@ -4180,19 +4325,21 @@ impl PcpBuddyPool {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(AllocError::AllocatorPoisoned);
         }
+        // Fail closed immediately for a memoryless NUMA node on a multi-node topology.
+        if node_ranges.is_empty() && !allow_uma_wildcard {
+            return Err(AllocError::Exhausted);
+        }
 
         let local_cpu = cpu_id % self.pcp.len();
         let mut saw_pcp_busy = false;
 
         // Fast path: scan this CPU's pre-zeroed PCP magazine for any frame residing
         // in `node`'s physical ranges without touching the global buddy lock.
-        if !node_ranges.is_empty() || node == 0 {
-            match self.try_pop_pcp_frame_for_ranges(local_cpu, node_ranges) {
-                Ok(Some(frame)) => return Ok(frame),
-                Ok(None) => {}
-                Err(AllocError::Busy) => saw_pcp_busy = true,
-                Err(err) => return Err(err),
-            }
+        match self.try_pop_pcp_frame_for_ranges(local_cpu, node_ranges, allow_uma_wildcard) {
+            Ok(Some(frame)) => return Ok(frame),
+            Ok(None) => {}
+            Err(AllocError::Busy) => saw_pcp_busy = true,
+            Err(err) => return Err(err),
         }
 
         let attempt = || -> Result<(PhysFrame, bool), AllocError> {
@@ -4201,7 +4348,7 @@ impl PcpBuddyPool {
             } else {
                 self.buddy.lock()
             };
-            let res = guard.try_alloc_order0_on_node(node, node_ranges);
+            let res = guard.try_alloc_order0_on_node(node, node_ranges, allow_uma_wildcard);
             self.sync_buddy_free_pages(&guard);
             if matches!(
                 res,
@@ -4213,7 +4360,7 @@ impl PcpBuddyPool {
         };
 
         let mut res = attempt();
-        if matches!(res, Err(AllocError::Exhausted)) && (!node_ranges.is_empty() || node == 0) {
+        if matches!(res, Err(AllocError::Exhausted)) {
             if !nonblocking {
                 // Blocking path (e.g. cross-node migration): drain all CPUs' PCP
                 // magazines back to buddy and retry once before declaring exhaustion.
@@ -4232,7 +4379,11 @@ impl PcpBuddyPool {
                     if other_cpu == local_cpu && !saw_pcp_busy {
                         continue;
                     }
-                    match self.try_pop_pcp_frame_for_ranges(other_cpu, node_ranges) {
+                    match self.try_pop_pcp_frame_for_ranges(
+                        other_cpu,
+                        node_ranges,
+                        allow_uma_wildcard,
+                    ) {
                         Ok(Some(frame)) => return Ok(frame),
                         Ok(None) => {}
                         Err(AllocError::Busy) => saw_pcp_busy = true,
@@ -5117,8 +5268,9 @@ pub fn numa_node_page_counts(node: u16) -> (usize, usize) {
     }
     let mut ranges = [(0u64, 0u64); crate::numa::MAX_NUMA_MEM_RANGES];
     let range_cnt = crate::numa::phys_ranges_for_node(node, &mut ranges);
+    let allow_uma_wildcard = !crate::numa::has_mem_ranges() && node == 0;
     let guard = GLOBAL_BUDDY.buddy.lock();
-    guard.node_page_counts(node, &ranges[..range_cnt])
+    guard.node_page_counts(node, &ranges[..range_cnt], allow_uma_wildcard)
 }
 
 /// Allocate one pre-zeroed order-0 frame strictly on NUMA `node` (blocking; drains
@@ -5278,6 +5430,31 @@ pub fn alloc_order0_frame_excluding_range(
         exclude_phys_start,
         exclude_phys_end,
         target_order,
+        scrub_frame_phys,
+    )
+}
+
+/// Allocate a zeroed order-0 compaction destination frame strictly inside NUMA `node`
+/// and outside `[exclude_phys_start, exclude_phys_end)` so background compaction
+/// preserves NUMA placement policies.
+pub fn alloc_order0_frame_excluding_range_on_node(
+    exclude_phys_start: u64,
+    exclude_phys_end: u64,
+    target_order: usize,
+    node: u16,
+) -> Result<PhysFrame, AllocError> {
+    if crate::numa::online_nodes_mask() == 1 {
+        return alloc_order0_frame_excluding_range(
+            exclude_phys_start,
+            exclude_phys_end,
+            target_order,
+        );
+    }
+    GLOBAL_BUDDY.try_alloc_order0_excluding_range_on_node_with(
+        exclude_phys_start,
+        exclude_phys_end,
+        target_order,
+        node,
         scrub_frame_phys,
     )
 }
@@ -6690,18 +6867,42 @@ mod tests {
         let mut node1_frames = Vec::new();
         for _ in 0..8 {
             let f = pool
-                .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {})
+                .try_alloc_zeroed_order0_for_node_ranges_with(
+                    0,
+                    4,
+                    1,
+                    &node1_ranges,
+                    false,
+                    true,
+                    |_| {},
+                )
                 .expect("alloc node 1 frame");
             node1_frames.push(f);
         }
         assert!(matches!(
-            pool.try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {}),
+            pool.try_alloc_zeroed_order0_for_node_ranges_with(
+                0,
+                4,
+                1,
+                &node1_ranges,
+                false,
+                true,
+                |_| {}
+            ),
             Err(AllocError::Exhausted)
         ));
 
         // Allocate one node-0 frame to bury a node-1 frame below it on CPU 0's PCP.
         let node0_frame = pool
-            .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 0, &node0_ranges, true, |_| {})
+            .try_alloc_zeroed_order0_for_node_ranges_with(
+                0,
+                4,
+                0,
+                &node0_ranges,
+                false,
+                true,
+                |_| {},
+            )
             .expect("alloc node 0 frame");
 
         // Free one node-1 frame to CPU 0's PCP, then free a node-0 frame on top of it (buried!).
@@ -6710,9 +6911,24 @@ mod tests {
         pool.try_free_order0_with(node0_frame, 0, |_| 0, |_| {})
             .expect("free node 0 frame on top of cpu 0 pcp");
 
+        // A memoryless node 0 on a multi-node topology (empty ranges, allow_uma_wildcard=false)
+        // must fail closed with Exhausted even while PCP and buddy hold frames from other nodes.
+        assert!(matches!(
+            pool.try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 0, &[], false, true, |_| {}),
+            Err(AllocError::Exhausted)
+        ));
+
         // Non-blocking node-1 allocation on CPU 0 must find the buried node-1 frame!
         let recovered_local = pool
-            .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {})
+            .try_alloc_zeroed_order0_for_node_ranges_with(
+                0,
+                4,
+                1,
+                &node1_ranges,
+                false,
+                true,
+                |_| {},
+            )
             .expect("recover buried local PCP frame on node 1");
         assert_eq!(recovered_local, node1_frames[0]);
 
@@ -6720,13 +6936,29 @@ mod tests {
         pool.try_free_order0_with(node1_frames[1], 2, |_| 0, |_| {})
             .expect("free node 1 frame to cpu 2 pcp");
         let recovered_remote = pool
-            .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {})
+            .try_alloc_zeroed_order0_for_node_ranges_with(
+                0,
+                4,
+                1,
+                &node1_ranges,
+                false,
+                true,
+                |_| {},
+            )
             .expect("recover remote CPU 2 PCP frame on node 1");
         assert_eq!(recovered_remote, node1_frames[1]);
 
         // With all PCP node-1 frames consumed and buddy empty on node 1, Exhausted is returned.
         assert!(matches!(
-            pool.try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {}),
+            pool.try_alloc_zeroed_order0_for_node_ranges_with(
+                0,
+                4,
+                1,
+                &node1_ranges,
+                false,
+                true,
+                |_| {}
+            ),
             Err(AllocError::Exhausted)
         ));
     }

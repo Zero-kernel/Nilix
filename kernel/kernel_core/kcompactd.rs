@@ -883,10 +883,12 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
                 scan_window = 1;
                 break;
             }
-            let Ok(dst_frame) = mm::buddy_allocator::alloc_order0_frame_excluding_range(
+            let src_node = mm::numa::node_for_phys_addr(src_phys);
+            let Ok(dst_frame) = mm::buddy_allocator::alloc_order0_frame_excluding_range_on_node(
                 scan.block_phys,
                 exclude_end,
                 target_order,
+                src_node,
             ) else {
                 break;
             };

@@ -1329,7 +1329,7 @@ pub(super) fn sys_get_mempolicy(
     }
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (policy, pol_mask, pol_home, cursor, resident_node, addr_mapped) =
+    let (policy, pol_mask, pol_home, cursor, mut resident_node, addr_mapped) =
         crate::process::with_process_ref(pid, |p| {
             let proc = p.lock();
             let cursor = proc
@@ -1387,6 +1387,41 @@ pub(super) fn sys_get_mempolicy(
         .ok_or(SyscallError::ESRCH)?;
     if !addr_mapped {
         return Err(SyscallError::EFAULT);
+    }
+
+    // Per Linux `get_mempolicy(2)`: when `MPOL_F_ADDR | MPOL_F_NODE` queries a
+    // valid mapping whose page is not yet resident, perform a read-fault probe
+    // outside locks so the page is actually allocated under the effective policy
+    // and report the physical node of the installed translation.
+    if (flags & (MPOL_F_ADDR | MPOL_F_NODE)) == (MPOL_F_ADDR | MPOL_F_NODE)
+        && resident_node.is_none()
+        && addr < USER_SPACE_TOP
+    {
+        let mut probe = [0u8; 1];
+        copy_from_user(&mut probe, (addr & !0xfff) as *const u8)?;
+        resident_node = crate::process::with_process_ref(pid, |p| {
+            let proc = p.lock();
+            let root_phys = proc.memory_space as u64;
+            if root_phys == 0 {
+                return None;
+            }
+            let virt = x86_64::VirtAddr::new((addr & !0xfff) as u64);
+            unsafe {
+                mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                    mgr.inspect_user_leaf(virt).map(|leaf| {
+                        let phys = match leaf {
+                            mm::page_table::UserLeafEntry::Leaf4K { frame, .. }
+                            | mm::page_table::UserLeafEntry::Huge2M { frame, .. } => {
+                                frame.start_address().as_u64()
+                            }
+                        };
+                        mm::numa::node_for_phys_addr(phys)
+                    })
+                })
+            }
+            .flatten()
+        })
+        .flatten();
     }
 
     if !mode_ptr.is_null() {
@@ -1576,7 +1611,13 @@ pub(super) fn sys_mbind(
         // Strict-only verification (`MPOL_MF_STRICT` without `MPOL_MF_MOVE*`):
         // verify resident page placement BEFORE committing the new policy so a
         // failing check returns `EIO` without leaving a mutated range behind.
+        // Track `(mm_exec_gen, lazy_anon_resident_bytes, root_phys)` across any
+        // `cond_resched()` window and restart from `addr` if a sibling thread
+        // faulted or altered mappings while locks were released.
+        const MAX_STRICT_RESTARTS: usize = 8;
         let mut cursor_va = addr;
+        let mut restarts = 0usize;
+        let mut expected_snapshot: Option<(u64, u64, u64)> = None;
         let mut batch = [(0usize, 0u64, false); 64];
         loop {
             let mut finished_clean = false;
@@ -1585,6 +1626,17 @@ pub(super) fn sys_mbind(
                 let mut mm = proc.mm.lock();
                 check_vma_coverage(&mm)?;
                 let root_phys = proc.memory_space as u64;
+                let cur_snap = (mm.mm_exec_gen, mm.lazy_anon_resident_bytes, root_phys);
+                if let Some(prev) = expected_snapshot {
+                    if prev != cur_snap {
+                        restarts += 1;
+                        if restarts > MAX_STRICT_RESTARTS {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        cursor_va = addr;
+                    }
+                }
+                expected_snapshot = Some(cur_snap);
                 if root_phys == 0 {
                     apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
                     finished_clean = true;
@@ -3566,7 +3618,8 @@ mod numa_policy_tests {
         );
 
         // Relocate [0x4000, 0x7000) -> [0x2000_0000, 0x2000_4000) (mremap move + grow).
-        mm.relocate_mbind_policies(0x4000, 0x3000, 0x2000_0000, 0x4000);
+        mm.relocate_mbind_policies(0x4000, 0x3000, 0x2000_0000, 0x4000)
+            .expect("relocate mbind policies");
         assert!(!mm.range_has_mbind_policy(0x4000, 0x7000));
         assert_eq!(
             mm.numa_policy_for_addr(0x2000_0000, 0, 0, -1),
@@ -3575,6 +3628,31 @@ mod numa_policy_tests {
         assert_eq!(
             mm.numa_policy_for_addr(0x2000_3000, 0, 0, -1),
             (mm::numa::MPOL_BIND, 0b101, 1)
+        );
+
+        // Verify move+grow preserves all 64 slots by merging the growth tail in-place.
+        let mut full_mm = MmState::new(0x1000_0000);
+        for i in 0..64usize {
+            let base = 0x10_0000 + i * 0x2000;
+            apply_mbind_policy_range(
+                &mut full_mm.mbind_policies,
+                MbindPolicyRange {
+                    start: base,
+                    end: base + 0x1000,
+                    mode: mm::numa::MPOL_BIND,
+                    nodemask: 0b10,
+                    home_node: -1,
+                },
+            )
+            .expect("fill 64 mbind slots");
+        }
+        full_mm
+            .relocate_mbind_policies(0x10_0000, 0x1000, 0x5000_0000, 0x3000)
+            .expect("move+grow 64th slot merges tail in-place");
+        assert_eq!(full_mm.mbind_policies.len(), 64);
+        assert_eq!(
+            full_mm.numa_policy_for_addr(0x5000_2000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b10, -1)
         );
 
         // Clear [0x2000_0000, 0x2000_2000) (munmap/MAP_FIXED).

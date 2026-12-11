@@ -9397,6 +9397,9 @@ pub(super) fn sys_mremap(
             // the reservation/charge/claim below would strand all three.
             let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
             mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
+            if new_base != old_base {
+                let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?;
+            }
 
             // Refuse growing a pre-MDWE RWX VMA into fresh RWX pages once
             // `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` is latched.
@@ -10098,7 +10101,7 @@ pub(super) fn sys_mremap(
             mm.mmap_regions.remove(&tx.old_base);
             mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
             let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
-            mm.relocate_mbind_policies(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
+            let _ = mm.relocate_mbind_policies(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             mremap_uffd_removed = mm.remove_uffd_range_collect(
                 tx.old_base,
                 tx.old_base.saturating_add(tx.old_len),
