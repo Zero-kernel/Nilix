@@ -30,7 +30,8 @@ use crate::kthread::{kthread_run, kthread_should_stop, kthread_stop, KthreadErro
 use crate::owner_lock::OwnerCpuMutex;
 use crate::process::{
     find_live_process_by_memory_space_and_mm, find_next_live_user_process,
-    mm_has_clear_child_tid_on_range, MmState, ProcessArc, ProcessId, ProcessState, HUGE_POLICY_THP,
+    mm_has_clear_child_tid_on_range, MmLock, MmState, ProcessArc, ProcessId, ProcessState,
+    HUGE_POLICY_THP,
 };
 use mm::page_table::with_user_root_manager_sync;
 use mm::thp::{
@@ -248,7 +249,7 @@ fn validate_512_collapse_candidates(
 /// surviving `CLONE_VM` sibling / `vfork` parent if `process` exited or exec'd.
 fn rollback_collapse_wp_512(
     process: &ProcessArc,
-    pinned_mm: &Arc<OwnerCpuMutex<MmState>>,
+    pinned_mm: &Arc<MmLock>,
     orig_root_phys: u64,
     va_2m: usize,
     expected_phys: &[u64; HUGE_PAGE_2M_PAGES],
@@ -370,7 +371,7 @@ pub fn collapse_huge_2m_page(
     let virt_2m = VirtAddr::new(va_2m as u64);
 
     // Step 0: Fast read-only eligibility pre-check BEFORE allocating a 2 MiB frame.
-    let precheck_mm: Option<(Arc<OwnerCpuMutex<MmState>>, bool)> = {
+    let precheck_mm: Option<(Arc<MmLock>, bool)> = {
         let proc = process.lock();
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
             || proc.memory_space == 0
@@ -498,7 +499,7 @@ pub fn collapse_huge_2m_page(
         (mm_arc, proc.memory_space as u64)
     };
     begin_thp_collapse_wp();
-    struct CollapseMmGuard(Arc<OwnerCpuMutex<MmState>>);
+    struct CollapseMmGuard(Arc<MmLock>);
     impl Drop for CollapseMmGuard {
         fn drop(&mut self) {
             self.0.lock().swap_out_in_progress = false;
@@ -589,7 +590,7 @@ pub fn collapse_huge_2m_page(
     // BEFORE `swap_out_in_progress` is cleared.
     struct CollapseWpRollbackGuard<'a> {
         process: &'a ProcessArc,
-        pinned_mm: &'a Arc<OwnerCpuMutex<MmState>>,
+        pinned_mm: &'a Arc<MmLock>,
         orig_root_phys: u64,
         va_2m: usize,
         expected_phys: &'a [u64; HUGE_PAGE_2M_PAGES],
@@ -1078,7 +1079,7 @@ pub fn run_khugepaged_scan_pass(
                     || p.memory_space == 0
                 {
                     false
-                } else if let Some(mut mm_guard) = p.mm.try_lock() {
+                } else if let Some(mut mm_guard) = p.mm.try_lock_mut_for_fault() {
                     if mm_guard.khugepaged_sweep_gen == cursor.sweep_gen {
                         true
                     } else {

@@ -10,7 +10,7 @@
 //! - `UserfaultfdState::inner` is a **strict leaf spinlock**: it is NEVER held across
 //!   `Process`, `MmState`, `AS_PT_LOCK`, `copy_from_user`, frame allocation, or sleeping.
 //! - `MmState` holds `Arc<UserfaultfdState>` only while ranges are registered;
-//!   `UserfaultfdState` holds a `Weak<OwnerCpuMutex<MmState>>` to prevent reference cycles.
+//!   `UserfaultfdState` holds a `Weak<MmLock>` to prevent reference cycles.
 //! - Faulting threads drop all kernel spinlocks before returning `NeedsUserfault` from
 //!   `handle_demand_page_fault` / `handle_uffd_wp_probe`; `page_fault_handler` re-enables
 //!   interrupts (`sti`) and calls [`handle_userfault_block`], then restores `IF=0` (`cli`)
@@ -26,7 +26,7 @@ use x86_64::VirtAddr;
 
 use crate::owner_lock::OwnerCpuMutex;
 use crate::process::{
-    current_pid, get_process, FileDescriptor, MmState, ProcessArc, ProcessId, ProcessState,
+    current_pid, get_process, FileDescriptor, MmLock, MmState, ProcessArc, ProcessId, ProcessState,
 };
 use crate::syscall::{SyscallError, SyscallResult};
 use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
@@ -251,7 +251,7 @@ struct UffdInner {
 pub struct UserfaultfdState {
     pub id: u64,
     pub owner_tgid: ProcessId,
-    pub owner_mm: Weak<OwnerCpuMutex<MmState>>,
+    pub owner_mm: Weak<MmLock>,
     pub owner_mm_gen: u64,
     pub nonblock: AtomicBool,
     pub api_initialized: AtomicBool,
@@ -265,7 +265,7 @@ impl UserfaultfdState {
     pub fn try_new(
         id: u64,
         owner_tgid: ProcessId,
-        owner_mm: Weak<OwnerCpuMutex<MmState>>,
+        owner_mm: Weak<MmLock>,
         owner_mm_gen: u64,
         nonblock: bool,
     ) -> Result<Arc<Self>, SyscallError> {
@@ -1054,9 +1054,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             // Hold a THP promotion inhibitor across huge-page splitting AND
             // registration publication so a split `ENOMEM` never mutates or
             // corrupts existing `mm.uffd_ranges` registrations.
-            struct UffdRegInhibitGuard(
-                Option<Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>>,
-            );
+            struct UffdRegInhibitGuard(Option<Arc<crate::process::MmLock>>);
             impl Drop for UffdRegInhibitGuard {
                 fn drop(&mut self) {
                     if let Some(mm) = self.0.take() {
@@ -1507,10 +1505,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
         Done,
         Continue,
         NeedsSwapIn(usize, u64),
-        NeedsHugeSplit(
-            usize,
-            alloc::sync::Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
-        ),
+        NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
         WaitSwapOut,
         Err(SyscallError),
     }

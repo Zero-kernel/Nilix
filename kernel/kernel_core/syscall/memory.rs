@@ -2405,7 +2405,7 @@ pub fn mmap_flags_to_perms(flags: usize) -> [u8; 4] {
 /// exit — after every inner `mm_arc.lock()` scope has ended — so re-locking
 /// `MmState` here cannot self-deadlock.
 pub(super) struct BrkReservation {
-    pub(super) mm: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    pub(super) mm: Arc<crate::process::MmLock>,
     pub(super) armed: bool,
 }
 
@@ -2439,7 +2439,7 @@ impl Drop for BrkReservation {
 /// explicitly subtracted in the SAME arm (commit or rollback) with no early-return in
 /// between, exactly like `brk_pending_growth` — so the guard never needs to undo it.
 pub(super) struct StackGrowReservation {
-    pub(super) mm: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    pub(super) mm: Arc<crate::process::MmLock>,
     pub(super) armed: bool,
 }
 
@@ -3156,7 +3156,9 @@ pub fn try_demand_grow_user_stack(
     let cgroup_id = proc.cgroup_id;
     let rlim_cur = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
     let mm_arc = Arc::clone(&proc.mm);
-    let mut mm = mm_arc.try_lock().ok_or(SyscallError::EAGAIN)?;
+    let mut mm = mm_arc
+        .try_lock_mut_for_fault()
+        .ok_or(SyscallError::EAGAIN)?;
     let old_floor = mm.stack_floor_committed;
     if old_floor == 0 || fault_page_base >= old_floor {
         return Err(SyscallError::EINVAL);
@@ -5646,8 +5648,7 @@ pub(super) fn sys_mmap(
             Some(guard) => guard,
             None => process.lock(),
         };
-        let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
-            Arc::clone(&proc.mm);
+        let mm_arc: Arc<crate::process::MmLock> = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
         if mm.fork_in_progress {
@@ -6424,8 +6425,7 @@ fn sys_munmap_impl(
         let mut proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
-        let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
-            Arc::clone(&proc.mm);
+        let mm_arc: Arc<crate::process::MmLock> = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
         if mm.fork_in_progress {
@@ -7571,8 +7571,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // Phase 0 operates on shared MmState via mm Arc.
     let (prot_none_regions, real_regions, mm_arc) = {
         let proc = process.lock();
-        let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
-            Arc::clone(&proc.mm);
+        let mm_arc: Arc<crate::process::MmLock> = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
         if mm.fork_in_progress {
@@ -8545,7 +8544,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // new PTEs with old metadata. Claim every covered VMA before PT_LOCK and
     // retain the claim through the metadata commit.
     struct MprotectPteReservation {
-        mm: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+        mm: Arc<crate::process::MmLock>,
         start: usize,
         end: usize,
         armed: bool,
@@ -9253,8 +9252,7 @@ pub(super) fn sys_mremap(
         let mut proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
-        let mm_arc: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>> =
-            Arc::clone(&proc.mm);
+        let mm_arc: Arc<crate::process::MmLock> = Arc::clone(&proc.mm);
         // A second handle for the post-Phase-1 lock-free window: `mm` below
         // borrows `mm_arc`, so this clone is what leaves the block.
         let mm_arc_out = Arc::clone(&mm_arc);
@@ -10479,7 +10477,7 @@ fn split_mmap_boundaries(
 /// canonical `Process -> MmState -> cgroup` lock order.
 fn charge_process_split_pts(
     process: &ProcessArc,
-    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm_arc: &Arc<crate::process::MmLock>,
     pt_frames: &[x86_64::structures::paging::PhysFrame],
 ) {
     if pt_frames.is_empty() {
@@ -10577,7 +10575,7 @@ fn split_single_2m_huge_page(
 /// range are left intact). Charges any newly allocated split PT frames.
 fn split_partial_boundary_huge_pages(
     process: &ProcessArc,
-    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm_arc: &Arc<crate::process::MmLock>,
     start: usize,
     len: usize,
 ) -> Result<(), SyscallError> {
@@ -10705,7 +10703,7 @@ fn current_as_va_has_huge_2m(addr: usize) -> bool {
 /// replacement 4 KiB PT frame and flushes TLBs strictly OUTSIDE `PT_LOCK`.
 fn split_single_2m_huge_page_for_process(
     process: &ProcessArc,
-    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm_arc: &Arc<crate::process::MmLock>,
     va_2m: usize,
     expected_mm_exec_gen: Option<u64>,
 ) -> Result<
@@ -10835,7 +10833,7 @@ fn split_single_2m_huge_page_for_process(
 /// under the target `mm` lock before every PDE mutation.
 pub(crate) fn split_huge_pages_in_range_gen(
     process: &ProcessArc,
-    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm_arc: &Arc<crate::process::MmLock>,
     start: usize,
     len: usize,
     expected_mm_exec_gen: Option<u64>,
@@ -10865,7 +10863,7 @@ pub(crate) fn split_huge_pages_in_range_gen(
 /// charging all newly allocated PT frames outside `PT_LOCK`.
 pub(crate) fn split_huge_pages_in_range(
     process: &ProcessArc,
-    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm_arc: &Arc<crate::process::MmLock>,
     start: usize,
     len: usize,
 ) -> Result<(), SyscallError> {
@@ -11910,9 +11908,7 @@ pub(super) fn sys_madvise_on_cpu(
             // promotion across the split and policy publication so an OOM on
             // split never leaves `HUGE_POLICY_NOHUGE` recorded over a resident
             // 2 MiB PDE.
-            struct NohugeInhibitGuard(
-                Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
-            );
+            struct NohugeInhibitGuard(Arc<crate::process::MmLock>);
             impl Drop for NohugeInhibitGuard {
                 fn drop(&mut self) {
                     let mut guard = self.0.lock();
@@ -12339,7 +12335,7 @@ pub(super) fn sys_madvise_on_cpu(
 /// `MADV_POPULATE_WRITE`), materializing lazy anonymous, shared anonymous, swapped-out,
 /// demand-paged ELF/file, and CoW pages cleanly without holding `Process` or `MmState` locks.
 fn madvise_populate_range(
-    mm_arc: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm_arc: &Arc<crate::process::MmLock>,
     pid: ProcessId,
     addr: usize,
     end: usize,

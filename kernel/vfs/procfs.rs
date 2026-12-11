@@ -7406,6 +7406,7 @@ impl Inode for ProcVmstatInode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let vm = mm::reclaim::vmstat_snapshot();
+        let vma = kernel_core::vma_lock::vma_lock_stats();
         let nr_dirty = mm::page_cache::dirty_page_count();
         let nr_written = mm::page_cache::pages_written_count();
         let content = try_format_content(format_args!(
@@ -7424,7 +7425,11 @@ impl Inode for ProcVmstatInode {
              compact_success {}\n\
              compact_fail {}\n\
              compact_migrate_scanned {}\n\
-             compact_free_scanned {}\n",
+             compact_free_scanned {}\n\
+             vma_lock_success {}\n\
+             vma_lock_abort {}\n\
+             vma_lock_retry {}\n\
+             vma_lock_miss {}\n",
             vm.nr_active_anon,
             vm.nr_inactive_anon,
             vm.nr_active_file,
@@ -7441,6 +7446,10 @@ impl Inode for ProcVmstatInode {
             vm.compact_fail,
             vm.compact_migrate_scanned,
             vm.compact_free_scanned,
+            vma.vma_lock_success,
+            vma.vma_lock_abort,
+            vma.vma_lock_retry,
+            vma.vma_lock_miss,
         ))?;
         let bytes = content.as_bytes();
         let off = offset as usize;
@@ -11631,7 +11640,7 @@ mod thread_listing_tests {
         let vm_dir = proc_fs.lookup(&sys_dir, "vm").expect("vm");
 
         let read_all = |inode: &Arc<dyn Inode>| {
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; 1024];
             let n = inode.read_at(0, &mut buf).expect("read procfs");
             alloc::string::String::from_utf8_lossy(&buf[..n]).into_owned()
         };
@@ -11743,6 +11752,10 @@ mod thread_listing_tests {
         let vmstat_txt = read_all(&vmstat);
         assert!(vmstat_txt.contains("nr_dirty "));
         assert!(vmstat_txt.contains("nr_written "));
+        assert!(vmstat_txt.contains("vma_lock_success "));
+        assert!(vmstat_txt.contains("vma_lock_abort "));
+        assert!(vmstat_txt.contains("vma_lock_retry "));
+        assert!(vmstat_txt.contains("vma_lock_miss "));
     }
 
     #[test]

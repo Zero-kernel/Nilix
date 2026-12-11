@@ -1052,8 +1052,7 @@ pub(super) fn exec_from_bytes(
     let detaching_vfork_vm = vfork_parent_opt.is_some() && is_shared_mm;
     let prepared_detached_mm = if detaching_vfork_vm {
         let mm_bytes =
-            mm::arc_charge_bytes::<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>()
-                .map_err(|_| SyscallError::ENOMEM)?;
+            mm::arc_charge_bytes::<crate::process::MmLock>().map_err(|_| SyscallError::ENOMEM)?;
         let mm_res = mm::try_reserve_heap(mm::HeapClass::CoreProcess, mm_bytes)
             .map_err(|_| SyscallError::ENOMEM)?;
         let mut detached_mm = crate::process::MmState::new(security::randomized_mmap_base(
@@ -1061,7 +1060,7 @@ pub(super) fn exec_from_bytes(
         ));
         detached_mm.mdwe_flags =
             crate::process::inherit_mdwe_flags(process.lock().mm.lock().mdwe_flags);
-        let new_mm = Arc::try_new(crate::owner_lock::OwnerCpuMutex::new(detached_mm))
+        let new_mm = Arc::try_new(crate::process::MmLock::new(detached_mm))
             .map_err(|_| SyscallError::ENOMEM)?;
         Some((new_mm, mm_res))
     } else {

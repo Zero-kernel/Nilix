@@ -61,7 +61,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::owner_lock::OwnerCpuMutex;
-use kernel_core::process::{self, FutexKey, MmState, Priority, ProcessId};
+use kernel_core::process::{self, FutexKey, MmLock, MmState, Priority, ProcessId};
 use kernel_core::request_resched_from_irq;
 use kernel_core::syscall::FutexWakeOp;
 use mm::{
@@ -367,7 +367,7 @@ struct FutexBucket {
     /// address space itself) alive while this bucket exists, so the space id
     /// in the key cannot be reused by a new address space. `None` only for
     /// test buckets.
-    space_pin: Option<Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<Weak<MmLock>>,
     /// PI parity: the owner of the PI state (Linux `pi_state->owner`).
     /// Present only while the PI futex at this address has kernel waiters, or
     /// while a waiter the kernel handed the lock to after its owner died has
@@ -395,7 +395,7 @@ struct FutexBucket {
 }
 
 impl FutexBucket {
-    fn new(queue: FutexQueueRef, space_pin: Option<Weak<OwnerCpuMutex<MmState>>>) -> Self {
+    fn new(queue: FutexQueueRef, space_pin: Option<Weak<MmLock>>) -> Self {
         FutexBucket {
             queue,
             waiter_count: 0,
@@ -470,13 +470,13 @@ impl FutexBucket {
 #[derive(Clone)]
 pub struct FutexSpace {
     id: usize,
-    pin: Option<Weak<OwnerCpuMutex<MmState>>>,
+    pin: Option<Weak<MmLock>>,
 }
 
 impl FutexSpace {
     /// The key space of an address space. The caller holds a strong
     /// reference, so the pin taken here is never the allocation's last.
-    pub fn of_mm(mm: &Arc<OwnerCpuMutex<MmState>>) -> Self {
+    pub fn of_mm(mm: &Arc<MmLock>) -> Self {
         Self {
             id: Self::id_of_mm(mm),
             pin: Some(Arc::downgrade(mm)),
@@ -489,7 +489,7 @@ impl FutexSpace {
     }
 
     /// The space id alone, for lookups that never create a bucket.
-    pub fn id_of_mm(mm: &Arc<OwnerCpuMutex<MmState>>) -> usize {
+    pub fn id_of_mm(mm: &Arc<MmLock>) -> usize {
         Arc::as_ptr(mm) as usize
     }
 
@@ -1169,7 +1169,7 @@ fn lookup_live_bucket(key: FutexKey) -> Option<FutexBucketRef> {
 fn get_or_create_live_bucket(
     key: FutexKey,
     permit: &FutexPreparePermit,
-    space_pin: Option<&Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<&Weak<MmLock>>,
 ) -> Result<FutexBucketRef, FutexError> {
     get_live_bucket_with(|| get_or_create_bucket_with_permit(key, permit, space_pin))
 }
@@ -1178,7 +1178,7 @@ fn get_or_create_live_bucket(
 /// only when `key` is not already resident in `FUTEX_TABLE`.
 fn get_or_create_live_bucket_fast(
     key: FutexKey,
-    space_pin: Option<&Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<&Weak<MmLock>>,
 ) -> Result<FutexBucketRef, FutexError> {
     match FutexPreparePermit::acquire_unless(key.0, true, || lookup_live_bucket(key))? {
         PermitOrExisting::Existing(bucket) => Ok(bucket),
@@ -1192,7 +1192,7 @@ fn get_or_create_live_bucket_fast(
 /// racing creator unblocks all waiting siblings in parallel.
 fn get_or_create_live_bucket_after_miss(
     key: FutexKey,
-    space_pin: Option<&Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<&Weak<MmLock>>,
 ) -> Result<FutexBucketRef, FutexError> {
     match FutexPreparePermit::acquire_unless(key.0, false, || lookup_live_bucket(key))? {
         PermitOrExisting::Existing(bucket) => Ok(bucket),
@@ -1203,7 +1203,7 @@ fn get_or_create_live_bucket_after_miss(
 /// Killable counterpart of [`get_or_create_live_bucket_fast`] for PI locks.
 fn get_or_create_live_bucket_fast_killable(
     key: FutexKey,
-    space_pin: Option<&Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<&Weak<MmLock>>,
     pid: ProcessId,
     deadline: Option<u64>,
 ) -> Result<FutexBucketRef, FutexError> {
@@ -2243,7 +2243,7 @@ fn publish_plain_waiter(
 
 fn publish_plain_waiter_with(
     key: FutexKey,
-    space_pin: Option<&Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<&Weak<MmLock>>,
     record: FutexWaiterRecord,
     expected: u32,
     word: &dyn LockedWord,
@@ -4800,7 +4800,7 @@ fn publish_futex_bucket_candidate(
 fn get_or_create_bucket_with_permit(
     key: FutexKey,
     permit: &FutexPreparePermit,
-    space_pin: Option<&Weak<OwnerCpuMutex<MmState>>>,
+    space_pin: Option<&Weak<MmLock>>,
 ) -> Result<FutexBucketRef, FutexError> {
     debug_assert_eq!(permit.space, key.0);
     {
@@ -6508,11 +6508,11 @@ mod tests {
     #[test]
     fn futex_parity_key_space_follows_the_address_space() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
-        let mm = Arc::new(OwnerCpuMutex::new(MmState::new(0)));
+        let mm = Arc::new(MmLock::new(MmState::new(0)));
         // A CLONE_VM sharer (thread or not) holds the same Arc.
         let sharer = Arc::clone(&mm);
         // fork gives the child a new MmState.
-        let forked = Arc::new(OwnerCpuMutex::new(MmState::new(0)));
+        let forked = Arc::new(MmLock::new(MmState::new(0)));
 
         let space = FutexSpace::of_mm(&mm);
         assert_eq!(space.id(), FutexSpace::of_mm(&sharer).id());

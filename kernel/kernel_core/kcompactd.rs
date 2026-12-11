@@ -37,7 +37,7 @@ use crate::kthread::{kthread_run, kthread_should_stop, kthread_stop, KthreadErro
 use crate::owner_lock::OwnerCpuMutex;
 use crate::process::{
     find_live_process_by_memory_space, find_live_process_by_memory_space_and_mm,
-    mm_has_clear_child_tid_on_page, MmState, ProcessArc, ProcessId, ProcessState,
+    mm_has_clear_child_tid_on_page, MmLock, MmState, ProcessArc, ProcessId, ProcessState,
 };
 use mm::buddy_allocator::HUGE_PAGE_2M_ORDER;
 use mm::page_table::with_user_root_manager_sync;
@@ -276,7 +276,7 @@ fn validate_4k_migration_flags(
 /// if `process` exited or exec'd in the meantime.
 fn rollback_migrate_wp(
     process: &ProcessArc,
-    pinned_mm: &Arc<OwnerCpuMutex<MmState>>,
+    pinned_mm: &Arc<MmLock>,
     orig_root_phys: u64,
     va: usize,
     expected_phys: u64,
@@ -569,7 +569,7 @@ fn migrate_anon_page_inner(
         mm_arc
     };
     begin_thp_collapse_wp();
-    struct MigrateMmGuard(Arc<OwnerCpuMutex<MmState>>);
+    struct MigrateMmGuard(Arc<MmLock>);
     impl Drop for MigrateMmGuard {
         fn drop(&mut self) {
             self.0.lock().swap_out_in_progress = false;
@@ -651,7 +651,7 @@ fn migrate_anon_page_inner(
     // BEFORE `swap_out_in_progress` is cleared and `end_thp_collapse_wp()` runs.
     struct MigrateWpRollbackGuard<'a> {
         process: &'a ProcessArc,
-        pinned_mm: &'a Arc<OwnerCpuMutex<MmState>>,
+        pinned_mm: &'a Arc<MmLock>,
         orig_root_phys: u64,
         va: usize,
         expected_phys: u64,

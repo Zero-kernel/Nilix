@@ -135,6 +135,7 @@ pub mod usercopy;
 pub mod userfaultfd;
 pub mod uts_namespace;
 pub mod vdso;
+pub mod vma_lock;
 pub mod wait_key;
 pub mod wait_kick;
 pub mod workqueue;
