@@ -255,6 +255,7 @@ pub const DEFERRED_BIT_THREAD_AUTOREAP: u32 = 1 << 7;
 pub const DEFERRED_BIT_RCU_OR_KSTACK: u32 = 1 << 8;
 pub const DEFERRED_BIT_PERIODIC_TICK: u32 = 1 << 9;
 pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
+pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
@@ -392,6 +393,36 @@ fn drain_requested_soft_progress_inner(check_gs: bool) {
             callback();
         }
     });
+}
+
+/// Run the level-triggered soft-progress callbacks from inside `SoftirqVec::Hi`,
+/// where the caller already holds `SoftProgressGuard` and `ActiveSoftirqGuard`.
+pub(crate) fn drain_requested_soft_progress_within_softirq() {
+    if !process_deferred_work_ready() {
+        return;
+    }
+    drivers::framebuffer::flush_if_due();
+    if !IRQ_SOFT_PROGRESS_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = drain_level_triggered_deferred(&IRQ_SOFT_PROGRESS_PENDING, || {
+        let deferred_callbacks = SOFT_PROGRESS_CBS.lock().snapshot();
+        for callback in deferred_callbacks.iter().flatten() {
+            callback();
+        }
+    });
+}
+
+/// Rate-gated stranded ephemeral-port-charge sweep invoked by `SoftirqVec::NetTx`.
+pub(crate) fn sweep_stranded_port_charges_if_due() {
+    let prev = PORT_CHARGE_SWEEP_TICK.with(|tick| {
+        let prev = tick.load(Ordering::Relaxed);
+        tick.store(prev.wrapping_add(1), Ordering::Relaxed);
+        prev
+    });
+    if prev % PORT_CHARGE_SWEEP_INTERVAL == 0 {
+        net::socket_table().sweep_stranded_port_charges();
+    }
 }
 
 /// 注册重调度回调
@@ -568,96 +599,54 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // Claim coalesced deferred-work bits BEFORE draining so any concurrent
     // producer that publishes after this `fetch_and` re-arms its bit for the
     // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
-    // every drain unconditionally.
+    // every softirq vector synchronously inline before `post_drain()`.
     let claimed_bits = cpu_local::claim_deferred_work_bits(DEFERRED_WORK_CLEAR_MASK);
     let run_all = post_drain.is_some();
 
-    // Share the same level-triggered handoff as the CPL3 IRQ-return soft
-    // progress point. The swap happens before snapshot/invocation, so a racing
-    // producer remains armed for the next safe point.
-    if run_all || (claimed_bits & (DEFERRED_BIT_SOFT_PROGRESS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        drain_requested_soft_progress_inner(false);
-    }
-
-    // Drain deferred TCP timer work before scheduling check
-    if run_all || (claimed_bits & (DEFERRED_BIT_TCP_TIMERS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        crate::time::drain_deferred_tcp_timers();
-    }
-
-    // Deliver expired process itimers and POSIX timers in safe context.
-    if run_all || (claimed_bits & (DEFERRED_BIT_PROCESS_TIMERS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        crate::time::drain_deferred_process_timers();
-    }
-
-    // Advance expired timerfds and wake blocked poll/epoll/read waiters.
-    if run_all || (claimed_bits & (DEFERRED_BIT_TIMERFDS | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        crate::event_fd::drain_deferred_timerfds();
-    }
-
-    // RX-INGRESS: bounded bring-up RX poll beside the TCP
-    // drain (10 ms self-throttled; 1 ms periodic tick cadence is 10x finer).
-    if run_all || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0 {
-        crate::time::poll_net_rx_ingress();
-    }
-
-    // R169-L9/L10/L11: rate-gated ns-agnostic stranded-port-charge sweep.
-    if run_all || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0 {
-        let prev = PORT_CHARGE_SWEEP_TICK.with(|tick| {
-            let prev = tick.load(Ordering::Relaxed);
-            tick.store(prev.wrapping_add(1), Ordering::Relaxed);
-            prev
-        });
-        if prev % PORT_CHARGE_SWEEP_INTERVAL == 0 {
-            net::socket_table().sweep_stranded_port_charges();
+    if run_all {
+        crate::softirq::flush_remote_softirq_wakes();
+        let _ = crate::softirq::do_softirq_sync_all_for_boot_barrier();
+    } else {
+        use crate::softirq::SoftirqVec;
+        let periodic = (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0;
+        let mut softirq_mask = 0u32;
+        if periodic || (claimed_bits & DEFERRED_BIT_SOFT_PROGRESS) != 0 {
+            softirq_mask |= SoftirqVec::Hi.bit();
         }
-    }
-
-    // Drain deferred per-cgroup port uncharges in process context.
-    net::socket_table().drain_deferred_port_uncharges();
-
-    // Drain deferred stdin and evdev wakes from keyboard/serial IRQ.
-    if run_all || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        crate::syscall::drain_deferred_stdin_wakes();
-        crate::evdev::drain_deferred_evdev_wakes();
-    }
-
-    // Reap empty socket wait-queue BTreeMap nodes.
-    if run_all
-        || (claimed_bits & (DEFERRED_BIT_SOCKET_WAITER_CLEANUP | DEFERRED_BIT_PERIODIC_TICK)) != 0
-    {
-        crate::syscall::drain_socket_waiter_cleanup();
-    }
-
-    // Drain deferred IRQ terminations in process context.
-    if run_all || (claimed_bits & (DEFERRED_BIT_IRQ_TERMINATES | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        crate::process::drain_deferred_irq_terminates();
-    }
-
-    // Reap exited non-leader threads.
-    if run_all || (claimed_bits & (DEFERRED_BIT_THREAD_AUTOREAP | DEFERRED_BIT_PERIODIC_TICK)) != 0
-    {
-        crate::process::drain_thread_autoreap();
-    }
-
-    // RCU: Drain callbacks in process context.
-    if run_all || (claimed_bits & (DEFERRED_BIT_RCU_OR_KSTACK | DEFERRED_BIT_PERIODIC_TICK)) != 0 {
-        crate::rcu::poll();
-    }
-
-    // Background page-cache dirty writeback + deferred huge-page frame releases
-    // (strictly in process context with IF=1 and zero locks held).
-    if run_all || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0 {
-        crate::fork::drain_deferred_huge_frees();
-        let now_ms = crate::time::current_timestamp_ms();
-        let _ = crate::bdi_flush::poll_or_wake_bdi_flush(now_ms);
-        let mem_stats = mm::FrameAllocator::new().stats();
-        let _ = crate::kswapd::poll_or_wake_kswapd(
-            now_ms,
-            mem_stats.free_physical_pages,
-            mem_stats.total_physical_pages,
-        );
-        crate::khugepaged::poll_wake_khugepaged();
-        crate::kcompactd::poll_wake_kcompactd(now_ms);
+        if periodic
+            || (claimed_bits
+                & (DEFERRED_BIT_TCP_TIMERS | DEFERRED_BIT_PROCESS_TIMERS | DEFERRED_BIT_TIMERFDS))
+                != 0
+        {
+            softirq_mask |= SoftirqVec::Timer.bit();
+        }
+        if periodic || net::has_pending_port_uncharges_fast() {
+            softirq_mask |= SoftirqVec::NetTx.bit();
+        }
+        if periodic {
+            softirq_mask |= SoftirqVec::NetRx.bit() | SoftirqVec::Block.bit();
+            crate::softirq::arm_periodic_tick_softirq_subtasks();
+        }
+        if periodic
+            || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_SOCKET_WAITER_CLEANUP)) != 0
+        {
+            softirq_mask |= SoftirqVec::IrqPoll.bit();
+        }
+        if periodic
+            || (claimed_bits & (DEFERRED_BIT_IRQ_TERMINATES | DEFERRED_BIT_THREAD_AUTOREAP)) != 0
+        {
+            softirq_mask |= SoftirqVec::Tasklet.bit();
+        }
+        if periodic || (claimed_bits & DEFERRED_BIT_RCU_OR_KSTACK) != 0 {
+            softirq_mask |= SoftirqVec::Rcu.bit();
+        }
+        if (claimed_bits & DEFERRED_BIT_SOFTIRQ) != 0 {
+            crate::softirq::flush_remote_softirq_wakes();
+        }
+        if softirq_mask != 0 {
+            crate::softirq::raise_softirq_mask_local(softirq_mask);
+        }
+        let _ = crate::softirq::do_softirq_inline();
     }
 
     // Clear coalesced IRQ-resched hint BEFORE consuming this CPU's
@@ -829,7 +818,7 @@ fn cond_resched_slow() -> bool {
         need || lazy,
         irq_pending,
         interrupts_enabled,
-        cpu.in_irq(),
+        cpu.in_irq() || crate::softirq::in_softirq(),
         cpu.preemptible(),
         process_deferred_work_ready(),
     ) {
@@ -839,6 +828,16 @@ fn cond_resched_slow() -> bool {
     COND_RESCHED_SWITCHES.fetch_add(1, Ordering::Relaxed);
     reschedule_if_needed();
     true
+}
+
+/// Voluntary preemption + pending softirq progress safepoint for long-running
+/// Ring-0 loops (must hold zero spinlocks, `IF=1`, `!in_softirq()`).
+#[inline]
+pub fn cond_resched_softirq() -> bool {
+    if crate::softirq::local_softirq_pending() != 0 {
+        let _ = crate::softirq::do_softirq_inline();
+    }
+    cond_resched()
 }
 
 /// Total count of voluntary [`cond_resched`] preemption points taken.

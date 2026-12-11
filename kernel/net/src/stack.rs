@@ -12740,6 +12740,13 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
 /// bounded pass immediately without waiting for the 10 ms idle poll interval.
 static RX_NAPI_RESCHED_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Return `true` if a previous NAPI poll exhausted its budget and requested
+/// another bounded RX pass (`NET_RX` softirq reschedule hint).
+#[inline]
+pub fn rx_napi_resched_pending() -> bool {
+    RX_NAPI_RESCHED_PENDING.load(Ordering::Acquire)
+}
+
 /// Throttled background entry for the kernel deferred-work drain site
 /// (process context, beside the deferred TCP timer drain). Self-limiting so
 /// an unconditional call per reschedule stays bounded: a quiesce depth check

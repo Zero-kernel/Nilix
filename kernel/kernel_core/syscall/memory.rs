@@ -12829,6 +12829,9 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
         crate::usercopy::copy_to_user_safe(dst, &chunk_buf[..chunk])
             .map_err(|_| SyscallError::EFAULT)?;
         page_idx += chunk;
+        if page_idx < pages {
+            crate::scheduler_hook::cond_resched();
+        }
     }
 
     Ok(0)

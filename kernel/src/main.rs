@@ -2115,8 +2115,22 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
-    // Start background MM kernel threads now that interrupts are enabled (`sti`),
-    // cpuset/VFS/page-cache are initialized, and boot probes have completed.
+    // Start per-CPU ksoftirqd/N and background MM kernel threads now that
+    // interrupts are enabled (`sti`), cpuset/VFS/page-cache are initialized,
+    // and boot probes have completed.
+    match kernel_core::softirq::init_ksoftirqd() {
+        Ok(count) => {
+            klog_always!(
+                "      ✓ Per-CPU softirq daemon threads started (ksoftirqd/0..{}, {} CPUs)",
+                count.saturating_sub(1),
+                count
+            );
+        }
+        Err(err) => {
+            klog!(Warn, "      ! ksoftirqd initialization failed: {:?}", err);
+        }
+    }
+
     if let Err(err) = kernel_core::kswapd::init_kswapd() {
         klog!(Warn, "      ! kswapd0 initialization failed: {:?}", err);
     } else {

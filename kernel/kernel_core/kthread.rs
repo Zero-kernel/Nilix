@@ -40,7 +40,9 @@ use crate::process::{
 use crate::wait_key::{notify_wait_key, WaitKey};
 
 /// Maximum simultaneously live + unreaped kernel threads across the system.
-pub const MAX_KTHREADS: usize = 64;
+/// Sized to comfortably host per-CPU `ksoftirqd/N` threads (up to 32+ vCPUs),
+/// background MM kthreads, workqueue workers, and dynamic `io_uring` kthreads.
+pub const MAX_KTHREADS: usize = 128;
 
 /// Default scheduling priority for normal kernel threads.
 pub const KTHREAD_DEFAULT_PRIORITY: Priority = 100;
@@ -466,13 +468,17 @@ impl DetachedZombieTable {
         }
     }
 
-    /// Exclusively claim all non-in-flight entries so concurrent drainers on
-    /// different CPUs never attempt to reap the same zombie simultaneously.
-    fn claim_batch(&mut self, out: &mut [Option<DetachedZombieEntry>; MAX_KTHREADS]) -> usize {
+    /// Exclusively claim up to `out.len()` non-in-flight entries so concurrent
+    /// drainers on different CPUs never attempt to reap the same zombie simultaneously.
+    fn claim_batch(&mut self, out: &mut [Option<DetachedZombieEntry>]) -> usize {
         let mut n = 0usize;
+        let cap = out.len();
         for slot in self.entries.iter_mut() {
+            if n >= cap {
+                break;
+            }
             if let Some(entry) = slot.as_mut() {
-                if !entry.in_flight && n < MAX_KTHREADS {
+                if !entry.in_flight {
                     entry.in_flight = true;
                     out[n] = Some(*entry);
                     n += 1;
@@ -538,31 +544,39 @@ pub fn drain_detached_kthread_zombies() -> usize {
         return 0;
     }
 
-    let mut batch: [Option<DetachedZombieEntry>; MAX_KTHREADS] = [None; MAX_KTHREADS];
-    let n = DETACHED_ZOMBIES.lock().claim_batch(&mut batch);
-    if n == 0 {
-        return 0;
-    }
-
+    const REAP_BATCH: usize = 32;
     let mut reaped_count = 0usize;
     let mut still_pending = false;
-    for entry in batch.iter().take(n).flatten() {
-        cleanup_zombie_with_generation(entry.pid, entry.generation);
-        let gone = !pcb_matches_generation(entry.pid, entry.generation);
-        // Retire the detached slot BEFORE releasing the KTHREAD_REGISTRY slot
-        // so any newly admitted kthread is guaranteed a free detached slot.
-        {
-            let mut tbl = DETACHED_ZOMBIES.lock();
-            let remaining = tbl.finish_entry(entry.kthread_id, gone);
-            DETACHED_ZOMBIE_PENDING.store(remaining, Ordering::Release);
+
+    for _ in 0..MAX_KTHREADS.div_ceil(REAP_BATCH) {
+        let mut batch: [Option<DetachedZombieEntry>; REAP_BATCH] = [None; REAP_BATCH];
+        let n = DETACHED_ZOMBIES.lock().claim_batch(&mut batch);
+        if n == 0 {
+            break;
         }
-        if gone {
-            if let Some(ctrl) = KTHREAD_REGISTRY.lock().remove_by_id(entry.kthread_id) {
-                ctrl.reaped.store(true, Ordering::Release);
+
+        for entry in batch.iter().take(n).flatten() {
+            cleanup_zombie_with_generation(entry.pid, entry.generation);
+            let gone = !pcb_matches_generation(entry.pid, entry.generation);
+            // Retire the detached slot BEFORE releasing the KTHREAD_REGISTRY slot
+            // so any newly admitted kthread is guaranteed a free detached slot.
+            {
+                let mut tbl = DETACHED_ZOMBIES.lock();
+                let remaining = tbl.finish_entry(entry.kthread_id, gone);
+                DETACHED_ZOMBIE_PENDING.store(remaining, Ordering::Release);
             }
-            reaped_count += 1;
-        } else {
-            still_pending = true;
+            if gone {
+                if let Some(ctrl) = KTHREAD_REGISTRY.lock().remove_by_id(entry.kthread_id) {
+                    ctrl.reaped.store(true, Ordering::Release);
+                }
+                reaped_count += 1;
+            } else {
+                still_pending = true;
+            }
+        }
+
+        if n < REAP_BATCH {
+            break;
         }
     }
 
@@ -570,7 +584,7 @@ pub fn drain_detached_kthread_zombies() -> usize {
         crate::workqueue::notify_respawn_manager();
     }
 
-    if still_pending {
+    if still_pending || has_pending_detached_zombies() {
         crate::scheduler_hook::request_soft_progress_from_irq();
     }
     reaped_count
