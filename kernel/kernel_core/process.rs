@@ -4174,6 +4174,205 @@ impl MmState {
         (default_mode, default_mask, default_home)
     }
 
+    /// Return `true` if any `mbind(237)` / `set_mempolicy_home_node(450)` interval
+    /// overlaps `[start, end)`.
+    #[inline]
+    pub fn range_has_mbind_policy(&self, start: usize, end: usize) -> bool {
+        if self.mbind_policies.is_empty() || start >= end {
+            return false;
+        }
+        self.mbind_policies
+            .as_slice()
+            .iter()
+            .any(|r| r.end > start && r.start < end)
+    }
+
+    /// Return `true` when `[start, end)` carries a non-default NUMA placement policy
+    /// (any overlapping `mbind` interval or a restrictive process policy such as
+    /// `MPOL_BIND`, `MPOL_INTERLEAVE`, or explicit-node `MPOL_PREFERRED`) on a
+    /// multi-node system that cannot be guaranteed by global 2 MiB THP promotion.
+    #[inline]
+    pub fn range_has_restrictive_numa_policy(
+        &self,
+        start: usize,
+        end: usize,
+        proc_policy: u32,
+        proc_nodemask: u64,
+    ) -> bool {
+        if mm::numa::online_nodes_mask() == 1 {
+            return false;
+        }
+        if self.range_has_mbind_policy(start, end) {
+            return true;
+        }
+        matches!(proc_policy, mm::numa::MPOL_BIND | mm::numa::MPOL_INTERLEAVE)
+            || (proc_policy == mm::numa::MPOL_PREFERRED && proc_nodemask != 0)
+    }
+
+    /// Trim or split any `mbind_policies` intervals overlapping `[start, end)` when
+    /// VMAs are unmapped, replaced (`MAP_FIXED`), or shrunk.
+    pub fn clear_mbind_policies_range(&mut self, start: usize, end: usize) {
+        if self.mbind_policies.is_empty() || start >= end {
+            return;
+        }
+        if !self.range_has_mbind_policy(start, end) {
+            return;
+        }
+        let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for &r in self.mbind_policies.as_slice() {
+            if r.end <= start || r.start >= end {
+                if updated.try_push(r).is_err() {
+                    return;
+                }
+            } else {
+                if r.start < start
+                    && updated
+                        .try_push(MbindPolicyRange { end: start, ..r })
+                        .is_err()
+                {
+                    return;
+                }
+                if r.end > end
+                    && updated
+                        .try_push(MbindPolicyRange { start: end, ..r })
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        self.mbind_policies = updated;
+    }
+
+    /// Relocate `mbind_policies` intervals covering `[old_base, old_base + old_len)` to
+    /// `[new_base, new_base + new_len)` on `mremap(2)` move, clearing any stale intervals
+    /// previously covering the destination span and extending tail policy on growth.
+    pub fn relocate_mbind_policies(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) {
+        if self.mbind_policies.is_empty() || old_len == 0 {
+            return;
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = new_base.saturating_add(new_len);
+        let copy_len = old_len.min(new_len);
+        let copy_end = old_base.saturating_add(copy_len);
+        if !self.range_has_mbind_policy(old_base, old_end)
+            && !self.range_has_mbind_policy(new_base, new_end)
+        {
+            return;
+        }
+
+        const MAX_MBIND_RANGES: usize = 64;
+        let tail_policy = if new_len > old_len {
+            let last_va = old_end.saturating_sub(1);
+            self.mbind_policies
+                .as_slice()
+                .iter()
+                .rev()
+                .find(|r| last_va >= r.start && last_va < r.end)
+                .copied()
+        } else {
+            None
+        };
+
+        let mut moved = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut kept = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+
+        // Pass 1: collect relocated sub-ranges from `[old_base, copy_end)` and drop
+        // everything overlapping `[old_base, old_end)` or `[new_base, new_end)`.
+        for &r in self.mbind_policies.as_slice() {
+            if r.end > old_base && r.start < copy_end {
+                let ov_s = r.start.max(old_base);
+                let ov_e = r.end.min(copy_end);
+                let rel_s = new_base.saturating_add(ov_s - old_base);
+                let rel_e = new_base.saturating_add(ov_e - old_base);
+                if rel_e > rel_s {
+                    let _ = moved.try_push(MbindPolicyRange {
+                        start: rel_s,
+                        end: rel_e,
+                        ..r
+                    });
+                }
+            }
+            // Keep portions strictly outside both `[old_base, old_end)` and `[new_base, new_end)`.
+            let mut rem = [(r.start, r.end); 4];
+            let mut rem_cnt = 1usize;
+            for &(cut_s, cut_e) in &[(old_base, old_end), (new_base, new_end)] {
+                let mut next = [(0usize, 0usize); 4];
+                let mut next_cnt = 0usize;
+                for &(s, e) in &rem[..rem_cnt] {
+                    if e <= cut_s || s >= cut_e {
+                        if next_cnt < 4 {
+                            next[next_cnt] = (s, e);
+                            next_cnt += 1;
+                        }
+                    } else {
+                        if s < cut_s && next_cnt < 4 {
+                            next[next_cnt] = (s, cut_s);
+                            next_cnt += 1;
+                        }
+                        if e > cut_e && next_cnt < 4 {
+                            next[next_cnt] = (cut_e, e);
+                            next_cnt += 1;
+                        }
+                    }
+                }
+                rem = next;
+                rem_cnt = next_cnt;
+            }
+            for &(s, e) in &rem[..rem_cnt] {
+                if kept.len() < MAX_MBIND_RANGES {
+                    let _ = kept.try_push(MbindPolicyRange {
+                        start: s,
+                        end: e,
+                        ..r
+                    });
+                }
+            }
+        }
+
+        for &m in moved.as_slice() {
+            if kept.len() < MAX_MBIND_RANGES {
+                let _ = kept.try_push(m);
+            }
+        }
+        if let Some(tp) = tail_policy {
+            let grow_start = new_base.saturating_add(old_len);
+            if new_end > grow_start && kept.len() < MAX_MBIND_RANGES {
+                let _ = kept.try_push(MbindPolicyRange {
+                    start: grow_start,
+                    end: new_end,
+                    ..tp
+                });
+            }
+        }
+        self.mbind_policies = kept;
+    }
+
+    /// Extend any policy covering the last page of `[old_base, old_base + old_len)` into
+    /// `[old_base + old_len, old_base + new_len)` on in-place `mremap(2)` growth.
+    pub fn extend_mbind_policy_tail(&mut self, old_base: usize, old_len: usize, new_len: usize) {
+        if self.mbind_policies.is_empty() || old_len == 0 || new_len <= old_len {
+            return;
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = old_base.saturating_add(new_len);
+        let last_va = old_end.saturating_sub(1);
+        for r in self.mbind_policies.as_mut_slice().iter_mut().rev() {
+            if last_va >= r.start && last_va < r.end {
+                if r.end == old_end {
+                    r.end = new_end;
+                }
+                return;
+            }
+        }
+    }
+
     pub fn new(next_mmap_addr: usize) -> Self {
         Self {
             // Initialize with CoreProcess HeapClass for admission control

@@ -2312,6 +2312,7 @@ fn fork_prepare_child_state(
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
             child_mm.clear_huge_policy_range(df_start, df_end);
             child_mm.clear_madv_flags_range(df_start, df_end);
+            child_mm.clear_mbind_policies_range(df_start, df_end);
         }
         let child_vdso_va = parent_mm.vdso_va;
         child_mm
@@ -5202,6 +5203,12 @@ unsafe fn handle_private_anon_page_fault_locked(
     let huge_policy = mm_state.huge_policy_for_2m_span(va_2m);
     let thp_eligible = mm_state.swap_out_inhibit == 0
         && !mm_state.range_has_uffd(va_2m, end_2m)
+        && !mm_state.range_has_restrictive_numa_policy(
+            va_2m,
+            end_2m,
+            proc.numa_mempolicy,
+            proc.numa_nodemask,
+        )
         && match mm::thp::thp_enabled_mode() {
             mm::thp::ThpEnabledMode::Always => !mm_state.range_has_nohuge_or_hugetlb(va_2m, end_2m),
             mm::thp::ThpEnabledMode::Madvise => huge_policy == crate::process::HUGE_POLICY_THP,

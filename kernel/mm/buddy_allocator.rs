@@ -4064,6 +4064,80 @@ impl PcpBuddyPool {
         Ok(frame)
     }
 
+    /// Try to pop one pre-zeroed frame matching `node_ranges` from CPU `cpu`'s PCP
+    /// magazine without blocking. Scans from the top of the bounded magazine down so
+    /// frames for a bound node buried underneath another node's frames are still found.
+    ///
+    /// Returns `Ok(Some(frame))` on hit, `Ok(None)` when the magazine had no matching
+    /// frame, `Err(AllocError::Busy)` if `cpu`'s magazine lock was contended, or
+    /// `Err(AllocError::MetadataCorrupt)` if the frame's page-state CAS fails.
+    fn try_pop_pcp_frame_for_ranges(
+        &self,
+        cpu: usize,
+        node_ranges: &[(u64, u64)],
+    ) -> Result<Option<PhysFrame>, AllocError> {
+        if self.zone_count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        if self.pcp[cpu].cached_count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        let popped = with_irqs_disabled(|| {
+            let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
+                return Err(AllocError::Busy);
+            };
+            if mag.len == 0 {
+                return Ok(None);
+            }
+            let mut match_idx = None;
+            for idx in (0..mag.len).rev() {
+                let phys = mag.frames[idx];
+                let matches = if node_ranges.is_empty() {
+                    true
+                } else {
+                    node_ranges.iter().any(|&(s, e)| phys >= s && phys < e)
+                };
+                if matches {
+                    match_idx = Some(idx);
+                    break;
+                }
+            }
+            let Some(idx) = match_idx else {
+                return Ok(None);
+            };
+            let phys = mag.frames[idx];
+            let last = mag.len - 1;
+            mag.frames[idx] = mag.frames[last];
+            mag.len = last;
+            self.pcp[cpu].cached_count.fetch_sub(1, Ordering::AcqRel);
+            let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
+            self.pcp[cpu]
+                .hits
+                .store(prev_hits.wrapping_add(1), Ordering::Relaxed);
+            Ok(Some(phys))
+        })?;
+
+        let Some(phys) = popped else {
+            return Ok(None);
+        };
+        let Ok((slot, _)) = self.state_slot_for_phys(phys) else {
+            self.mark_poisoned();
+            return Err(AllocError::MetadataCorrupt);
+        };
+        match slot.compare_exchange(
+            PAGE_PCP_CACHED,
+            PAGE_ALLOC_ORDER0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(Some(PhysFrame::containing_address(PhysAddr::new(phys)))),
+            Err(_) => {
+                self.mark_poisoned();
+                Err(AllocError::MetadataCorrupt)
+            }
+        }
+    }
+
     fn try_alloc_zeroed_order0_on_node_with<F>(
         &self,
         cpu_id: usize,
@@ -4081,51 +4155,43 @@ impl PcpBuddyPool {
         let mut ranges = [(0u64, 0u64); crate::numa::MAX_NUMA_MEM_RANGES];
         let range_cnt = crate::numa::phys_ranges_for_node(node, &mut ranges);
         let node_ranges = &ranges[..range_cnt];
+        self.try_alloc_zeroed_order0_for_node_ranges_with(
+            cpu_id,
+            cpu_limit,
+            node,
+            node_ranges,
+            nonblocking,
+            scrub,
+        )
+    }
 
-        // Lock-free O(1) PCP fast-path: if the top frame in this CPU's pre-zeroed
-        // PCP magazine already resides in `node`'s physical ranges, pop it directly
-        // without touching the global buddy lock.
-        if self.zone_count.load(Ordering::Acquire) > 0 && (!node_ranges.is_empty() || node == 0) {
-            let cpu = cpu_id % self.pcp.len();
-            let popped = with_irqs_disabled(|| {
-                let mut mag = self.pcp[cpu].lock.try_lock()?;
-                if mag.len == 0 {
-                    return None;
-                }
-                let phys = mag.frames[mag.len - 1];
-                let matches_node = if node_ranges.is_empty() {
-                    true
-                } else {
-                    node_ranges.iter().any(|&(s, e)| phys >= s && phys < e)
-                };
-                if !matches_node {
-                    return None;
-                }
-                mag.len -= 1;
-                self.pcp[cpu].cached_count.fetch_sub(1, Ordering::AcqRel);
-                let prev_hits = self.pcp[cpu].hits.load(Ordering::Relaxed);
-                self.pcp[cpu]
-                    .hits
-                    .store(prev_hits.wrapping_add(1), Ordering::Relaxed);
-                Some(phys)
-            });
-            if let Some(phys) = popped {
-                let Ok((slot, _)) = self.state_slot_for_phys(phys) else {
-                    self.mark_poisoned();
-                    return Err(AllocError::MetadataCorrupt);
-                };
-                match slot.compare_exchange(
-                    PAGE_PCP_CACHED,
-                    PAGE_ALLOC_ORDER0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Ok(PhysFrame::containing_address(PhysAddr::new(phys))),
-                    Err(_) => {
-                        self.mark_poisoned();
-                        return Err(AllocError::MetadataCorrupt);
-                    }
-                }
+    fn try_alloc_zeroed_order0_for_node_ranges_with<F>(
+        &self,
+        cpu_id: usize,
+        cpu_limit: usize,
+        node: u16,
+        node_ranges: &[(u64, u64)],
+        nonblocking: bool,
+        scrub: F,
+    ) -> Result<PhysFrame, AllocError>
+    where
+        F: Fn(PhysFrame),
+    {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+
+        let local_cpu = cpu_id % self.pcp.len();
+        let mut saw_pcp_busy = false;
+
+        // Fast path: scan this CPU's pre-zeroed PCP magazine for any frame residing
+        // in `node`'s physical ranges without touching the global buddy lock.
+        if !node_ranges.is_empty() || node == 0 {
+            match self.try_pop_pcp_frame_for_ranges(local_cpu, node_ranges) {
+                Ok(Some(frame)) => return Ok(frame),
+                Ok(None) => {}
+                Err(AllocError::Busy) => saw_pcp_busy = true,
+                Err(err) => return Err(err),
             }
         }
 
@@ -4147,13 +4213,35 @@ impl PcpBuddyPool {
         };
 
         let mut res = attempt();
-        // On blocking paths (such as cross-node page migration), frames belonging
-        // to `node` may be sitting in remote CPUs' PCP magazines: drain PCP once
-        // and retry before declaring `node` exhausted.
-        if !nonblocking && matches!(res, Err(AllocError::Exhausted)) {
-            let drained = self.drain_all_pcp(cpu_limit);
-            if drained > 0 {
-                res = attempt();
+        if matches!(res, Err(AllocError::Exhausted)) && (!node_ranges.is_empty() || node == 0) {
+            if !nonblocking {
+                // Blocking path (e.g. cross-node migration): drain all CPUs' PCP
+                // magazines back to buddy and retry once before declaring exhaustion.
+                let drained = self.drain_all_pcp(cpu_limit);
+                if drained > 0 {
+                    res = attempt();
+                }
+            } else {
+                // Non-blocking #PF path: frames for the bound node may sit inside
+                // another CPU's PCP magazine (or our own magazine if it was busy).
+                // Scan all CPUs' magazines non-blockingly before reporting Exhausted;
+                // if any magazine was contended, return Busy so #PF retries cleanly
+                // instead of raising a false fatal OutOfMemory.
+                let limit = cpu_limit.clamp(1, self.pcp.len());
+                for other_cpu in 0..limit {
+                    if other_cpu == local_cpu && !saw_pcp_busy {
+                        continue;
+                    }
+                    match self.try_pop_pcp_frame_for_ranges(other_cpu, node_ranges) {
+                        Ok(Some(frame)) => return Ok(frame),
+                        Ok(None) => {}
+                        Err(AllocError::Busy) => saw_pcp_busy = true,
+                        Err(err) => return Err(err),
+                    }
+                }
+                if saw_pcp_busy {
+                    return Err(AllocError::Busy);
+                }
             }
         }
         let (frame, was_zeroed) = res?;
@@ -6582,5 +6670,64 @@ mod tests {
             alloc.page_counts_in_phys_range(node1_range.0, node1_range.1),
             (32, 28)
         );
+    }
+
+    #[test]
+    fn numa_nonblocking_alloc_recovers_buried_local_and_remote_pcp_frames() {
+        let base = 0x2000_0000u64;
+        let half_bytes = 8u64 * PAGE_SIZE as u64;
+        let full_bytes = 16usize * PAGE_SIZE;
+        let node0_ranges = [(base, base + half_bytes)];
+        let node1_ranges = [(base + half_bytes, base + full_bytes as u64)];
+
+        let pool = PcpBuddyPool::new();
+        pool.publish(
+            BuddyAllocator::new(PhysAddr::new(base), full_bytes)
+                .expect("create 16-page buddy allocator"),
+        );
+
+        // Drain all 8 frames of node 1 from buddy so node 1 buddy is completely empty.
+        let mut node1_frames = Vec::new();
+        for _ in 0..8 {
+            let f = pool
+                .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {})
+                .expect("alloc node 1 frame");
+            node1_frames.push(f);
+        }
+        assert!(matches!(
+            pool.try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {}),
+            Err(AllocError::Exhausted)
+        ));
+
+        // Allocate one node-0 frame to bury a node-1 frame below it on CPU 0's PCP.
+        let node0_frame = pool
+            .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 0, &node0_ranges, true, |_| {})
+            .expect("alloc node 0 frame");
+
+        // Free one node-1 frame to CPU 0's PCP, then free a node-0 frame on top of it (buried!).
+        pool.try_free_order0_with(node1_frames[0], 0, |_| 0, |_| {})
+            .expect("free node 1 frame to cpu 0 pcp");
+        pool.try_free_order0_with(node0_frame, 0, |_| 0, |_| {})
+            .expect("free node 0 frame on top of cpu 0 pcp");
+
+        // Non-blocking node-1 allocation on CPU 0 must find the buried node-1 frame!
+        let recovered_local = pool
+            .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {})
+            .expect("recover buried local PCP frame on node 1");
+        assert_eq!(recovered_local, node1_frames[0]);
+
+        // Free a node-1 frame into CPU 2's PCP magazine, then allocate non-blockingly from CPU 0.
+        pool.try_free_order0_with(node1_frames[1], 2, |_| 0, |_| {})
+            .expect("free node 1 frame to cpu 2 pcp");
+        let recovered_remote = pool
+            .try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {})
+            .expect("recover remote CPU 2 PCP frame on node 1");
+        assert_eq!(recovered_remote, node1_frames[1]);
+
+        // With all PCP node-1 frames consumed and buddy empty on node 1, Exhausted is returned.
+        assert!(matches!(
+            pool.try_alloc_zeroed_order0_for_node_ranges_with(0, 4, 1, &node1_ranges, true, |_| {}),
+            Err(AllocError::Exhausted)
+        ));
     }
 }

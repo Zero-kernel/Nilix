@@ -1114,6 +1114,10 @@ fn apply_mbind_policy_range(
     const MAX_MBIND_RANGES: usize = 64;
     let addr = new_entry.start;
     let end = new_entry.end;
+    // `MPOL_DEFAULT` removes any VMA-specific policy override over `[addr, end)` so
+    // the range reverts to inheriting the calling thread's current policy.
+    let clear_override = new_entry.mode == mm::numa::MPOL_DEFAULT
+        && new_entry.home_node == mm::numa::MPOL_HOME_NODE_UNSET;
 
     let mut exact_idx = None;
     let mut any_overlap = false;
@@ -1128,10 +1132,17 @@ fn apply_mbind_policy_range(
         }
     }
     if let Some(idx) = exact_idx {
-        policies.as_mut_slice()[idx] = new_entry;
+        if clear_override {
+            let _ = policies.remove(idx);
+        } else {
+            policies.as_mut_slice()[idx] = new_entry;
+        }
         return Ok(());
     }
     if !any_overlap {
+        if clear_override {
+            return Ok(());
+        }
         if policies.len() >= MAX_MBIND_RANGES {
             return Err(SyscallError::ENOMEM);
         }
@@ -1158,12 +1169,16 @@ fn apply_mbind_policy_range(
             }
         }
     }
-    if updated.len() >= MAX_MBIND_RANGES {
+    if !clear_override {
+        if updated.len() >= MAX_MBIND_RANGES {
+            return Err(SyscallError::ENOMEM);
+        }
+        updated
+            .try_push(new_entry)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    } else if updated.len() > MAX_MBIND_RANGES {
         return Err(SyscallError::ENOMEM);
     }
-    updated
-        .try_push(new_entry)
-        .map_err(|_| SyscallError::ENOMEM)?;
     *policies = updated;
     Ok(())
 }
@@ -1532,10 +1547,17 @@ pub(super) fn sys_mbind(
         .ok_or(SyscallError::ENOMEM)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    {
-        let proc = process.lock();
-        let mut mm = proc.mm.lock();
-        // Verify VMA coverage.
+    let do_move = (flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) != 0;
+    let is_strict = (flags & MPOL_MF_STRICT) != 0;
+    let new_entry = crate::process::MbindPolicyRange {
+        start: addr,
+        end,
+        mode: pure,
+        nodemask: eff_mask,
+        home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+    };
+
+    let check_vma_coverage = |mm: &crate::process::MmState| -> Result<(), SyscallError> {
         let mut cur = addr;
         while cur < end {
             let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
@@ -1547,22 +1569,71 @@ pub(super) fn sys_mbind(
             }
             cur = vma_end;
         }
-        apply_mbind_policy_range(
-            &mut mm.mbind_policies,
-            crate::process::MbindPolicyRange {
-                start: addr,
-                end,
-                mode: pure,
-                nodemask: eff_mask,
-                home_node: mm::numa::MPOL_HOME_NODE_UNSET,
-            },
-        )?;
+        Ok(())
+    };
+
+    if is_strict && !do_move && eff_mask != 0 && mm::numa::online_nodes_mask() != 1 {
+        // Strict-only verification (`MPOL_MF_STRICT` without `MPOL_MF_MOVE*`):
+        // verify resident page placement BEFORE committing the new policy so a
+        // failing check returns `EIO` without leaving a mutated range behind.
+        let mut cursor_va = addr;
+        let mut batch = [(0usize, 0u64, false); 64];
+        loop {
+            let mut finished_clean = false;
+            {
+                let proc = process.lock();
+                let mut mm = proc.mm.lock();
+                check_vma_coverage(&mm)?;
+                let root_phys = proc.memory_space as u64;
+                if root_phys == 0 {
+                    apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
+                    finished_clean = true;
+                } else {
+                    let mut batches_in_window = 0usize;
+                    while cursor_va < end && batches_in_window < 16 {
+                        let (count, next_va) = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                                mgr.collect_present_user_leaves_in_range(cursor_va, end, &mut batch)
+                            })
+                        }
+                        .unwrap_or((0, end));
+                        for &(_va, phys, _is_huge) in &batch[..count] {
+                            let cur_node = mm::numa::node_for_phys_addr(phys);
+                            let in_mask =
+                                (cur_node as usize) < 64 && (eff_mask & (1u64 << cur_node)) != 0;
+                            if !in_mask {
+                                return Err(SyscallError::EIO);
+                            }
+                        }
+                        batches_in_window += 1;
+                        if next_va <= cursor_va {
+                            cursor_va = end;
+                            break;
+                        }
+                        cursor_va = next_va;
+                    }
+                    if cursor_va >= end {
+                        apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
+                        finished_clean = true;
+                    }
+                }
+            }
+            if finished_clean {
+                return Ok(0);
+            }
+            crate::scheduler_hook::cond_resched();
+        }
     }
 
-    // Enforce `MPOL_MF_MOVE` / `MPOL_MF_MOVE_ALL` / `MPOL_MF_STRICT` on resident pages.
-    let do_move = (flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) != 0;
-    let is_strict = (flags & MPOL_MF_STRICT) != 0;
-    if (do_move || is_strict) && eff_mask != 0 && mm::numa::online_nodes_mask() != 1 {
+    {
+        let proc = process.lock();
+        let mut mm = proc.mm.lock();
+        check_vma_coverage(&mm)?;
+        apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
+    }
+
+    // Enforce `MPOL_MF_MOVE` / `MPOL_MF_MOVE_ALL` (and optional `MPOL_MF_STRICT`) on resident pages.
+    if do_move && eff_mask != 0 && mm::numa::online_nodes_mask() != 1 {
         let local_node = mm::numa::current_cpu_numa_node();
         let mut cursor_va = addr;
         let mut page_seq = 0u64;
@@ -1588,43 +1659,34 @@ pub(super) fn sys_mbind(
                 let cur_node = mm::numa::node_for_phys_addr(phys);
                 let in_mask = (cur_node as usize) < 64 && (eff_mask & (1u64 << cur_node)) != 0;
                 if !in_mask {
-                    if do_move {
-                        let dst_node = if pure == mm::numa::MPOL_INTERLEAVE {
-                            mm::numa::select_policy_node(
-                                mm::numa::MPOL_INTERLEAVE,
-                                eff_mask,
-                                local_node,
-                                page_seq,
-                            )
-                        } else {
-                            mm::numa::closest_node_in_mask(cur_node, eff_mask)
-                                .unwrap_or(eff_mask.trailing_zeros() as u16)
-                        };
-                        if is_huge {
-                            if is_strict {
-                                strict_failed = true;
-                            }
-                        } else {
-                            match crate::kcompactd::migrate_user_va_to_numa_node(
-                                &process, va, dst_node,
-                            ) {
-                                Ok(_) | Err(crate::kcompactd::NumaMigrateError::NotResident) => {}
-                                Err(_) => {
-                                    if is_strict {
-                                        strict_failed = true;
-                                    }
+                    let dst_node = if pure == mm::numa::MPOL_INTERLEAVE {
+                        mm::numa::select_policy_node(
+                            mm::numa::MPOL_INTERLEAVE,
+                            eff_mask,
+                            local_node,
+                            page_seq,
+                        )
+                    } else {
+                        mm::numa::closest_node_in_mask(cur_node, eff_mask)
+                            .unwrap_or(eff_mask.trailing_zeros() as u16)
+                    };
+                    if is_huge {
+                        if is_strict {
+                            strict_failed = true;
+                        }
+                    } else {
+                        match crate::kcompactd::migrate_user_va_to_numa_node(&process, va, dst_node)
+                        {
+                            Ok(_) | Err(crate::kcompactd::NumaMigrateError::NotResident) => {}
+                            Err(_) => {
+                                if is_strict {
+                                    strict_failed = true;
                                 }
                             }
                         }
-                    } else if is_strict {
-                        strict_failed = true;
-                        break;
                     }
                 }
                 page_seq = page_seq.wrapping_add(1);
-            }
-            if strict_failed && !do_move {
-                break;
             }
             if next_va <= cursor_va {
                 break;
@@ -3470,6 +3532,56 @@ mod numa_policy_tests {
         );
         assert_eq!(
             mm.numa_policy_for_addr(0x6000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b101, 1)
+        );
+
+        // MPOL_DEFAULT removes range override so covered addresses inherit thread policy (e.g. BIND node 1).
+        apply_mbind_policy_range(
+            &mut mm.mbind_policies,
+            MbindPolicyRange {
+                start: 0x2000,
+                end: 0x4000,
+                mode: mm::numa::MPOL_DEFAULT,
+                nodemask: 0,
+                home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+            },
+        )
+        .expect("clear range override with MPOL_DEFAULT");
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000, mm::numa::MPOL_BIND, 0b10, -1),
+            (mm::numa::MPOL_BIND, 0b10, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x3000, mm::numa::MPOL_BIND, 0b10, -1),
+            (mm::numa::MPOL_BIND, 0b10, -1)
+        );
+        // Outside pieces [0x1000, 0x2000) and [0x4000, 0x5000) remain intact.
+        assert_eq!(
+            mm.numa_policy_for_addr(0x1000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x4000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, 1)
+        );
+
+        // Relocate [0x4000, 0x7000) -> [0x2000_0000, 0x2000_4000) (mremap move + grow).
+        mm.relocate_mbind_policies(0x4000, 0x3000, 0x2000_0000, 0x4000);
+        assert!(!mm.range_has_mbind_policy(0x4000, 0x7000));
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000_0000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, 1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000_3000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b101, 1)
+        );
+
+        // Clear [0x2000_0000, 0x2000_2000) (munmap/MAP_FIXED).
+        mm.clear_mbind_policies_range(0x2000_0000, 0x2000_2000);
+        assert!(!mm.range_has_mbind_policy(0x2000_0000, 0x2000_2000));
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000_2000, 0, 0, -1),
             (mm::numa::MPOL_BIND, 0b101, 1)
         );
     }

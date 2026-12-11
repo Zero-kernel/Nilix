@@ -4993,6 +4993,7 @@ pub(crate) fn mmap_attach_shared_backing_slice(
         mm.next_mmap_addr = end;
     }
     mm.clear_madv_flags_range(base, end);
+    mm.clear_mbind_policies_range(base, end);
     Ok(base)
 }
 
@@ -5082,6 +5083,7 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
         }
         mm.note_lazy_anon_inserted(base, LENGTH);
         mm.clear_madv_flags_range(base, end);
+        mm.clear_mbind_policies_range(base, end);
         mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(LENGTH as u64);
         mm.next_mmap_addr = end;
         Some(Ok(base))
@@ -5134,6 +5136,7 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
             if mm.range_has_huge_policy(addr, end)
                 || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
                 || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
+                || mm.range_has_mbind_policy(addr, end)
             {
                 return None;
             }
@@ -5790,6 +5793,7 @@ pub(super) fn sys_mmap(
             }
             mm.note_lazy_anon_inserted(base, length_aligned);
             mm.clear_madv_flags_range(base, end);
+            mm.clear_mbind_policies_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
                 mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
@@ -5914,9 +5918,11 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             mm.clear_madv_flags_range(base, end);
+            mm.clear_mbind_policies_range(base, end);
         } else {
             mm.clear_huge_policy_range(base, end);
             mm.clear_madv_flags_range(base, end);
+            mm.clear_mbind_policies_range(base, end);
         }
 
         // Advance next_mmap_addr early so concurrent auto-mmaps don't collide
@@ -6113,6 +6119,7 @@ pub(super) fn sys_mmap(
                     mm.mmap_regions.remove(&base);
                     mm.clear_huge_policy_range(base, end);
                     mm.clear_madv_flags_range(base, end);
+                    mm.clear_mbind_policies_range(base, end);
                     if update_next && mm.next_mmap_addr == end {
                         mm.next_mmap_addr = old_next_mmap_addr;
                     }
@@ -6535,6 +6542,7 @@ fn sys_munmap_impl(
             let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                 mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
+                mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
                 let removed =
                     mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None);
                 mm.note_lazy_anon_removed(addr, recorded_length);
@@ -6685,6 +6693,7 @@ fn sys_munmap_impl(
                 let uffd_removed = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                     mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
+                    mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
                     mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
                 } else {
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
@@ -7148,6 +7157,7 @@ fn sys_munmap_impl(
         let uffd_removed = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
             mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
+            mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
             mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
         } else {
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
@@ -10088,6 +10098,7 @@ pub(super) fn sys_mremap(
             mm.mmap_regions.remove(&tx.old_base);
             mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
             let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
+            mm.relocate_mbind_policies(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             mremap_uffd_removed = mm.remove_uffd_range_collect(
                 tx.old_base,
                 tx.old_base.saturating_add(tx.old_len),
@@ -10113,21 +10124,28 @@ pub(super) fn sys_mremap(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
                 );
+                mm.clear_mbind_policies_range(
+                    tx.old_base.saturating_add(tx.new_len),
+                    tx.old_base.saturating_add(tx.old_len),
+                );
                 mremap_uffd_removed = mm.remove_uffd_range_collect(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
                     None,
                 );
-            } else if tx.new_len > tx.old_len && !mm.madv_flags.is_empty() {
-                let tail_mask = mm.query_madv_flags(tx.old_base.saturating_add(tx.old_len - 1));
-                if tail_mask != 0 {
-                    let _ = mm.update_madv_flags(
-                        tx.old_base.saturating_add(tx.old_len),
-                        tx.old_base.saturating_add(tx.new_len),
-                        tail_mask,
-                        0,
-                    );
+            } else if tx.new_len > tx.old_len {
+                if !mm.madv_flags.is_empty() {
+                    let tail_mask = mm.query_madv_flags(tx.old_base.saturating_add(tx.old_len - 1));
+                    if tail_mask != 0 {
+                        let _ = mm.update_madv_flags(
+                            tx.old_base.saturating_add(tx.old_len),
+                            tx.old_base.saturating_add(tx.new_len),
+                            tail_mask,
+                            0,
+                        );
+                    }
                 }
+                mm.extend_mbind_policy_tail(tx.old_base, tx.old_len, tx.new_len);
             }
         }
         if cleared_mlock_on_grow {
@@ -11392,6 +11410,7 @@ fn evict_map_fixed_overlaps(
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
                 mm.clear_madv_flags_range(rb, rb.saturating_add(rlen));
+                mm.clear_mbind_policies_range(rb, rb.saturating_add(rlen));
                 let woken = mm.remove_uffd_range_collect(rb, rb.saturating_add(rlen), None);
                 for item in woken.as_slice() {
                     let _ = fast_uffd_removed.try_push((Arc::clone(&item.0), item.1, item.2));
@@ -11482,6 +11501,7 @@ fn evict_map_fixed_overlaps(
             let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.clear_madv_flags_range(vma_base, vma_base.saturating_add(vma_len));
+                mm.clear_mbind_policies_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.remove_uffd_range_collect(vma_base, vma_base.saturating_add(vma_len), None)
             } else {
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess)

@@ -147,7 +147,7 @@ impl NumaTopology {
                 }
             }
             MPOL_PREFERRED => {
-                if allowed != 0 {
+                if nodemask != 0 && allowed != 0 {
                     allowed.trailing_zeros() as u16
                 } else if (online & local_bit) != 0 {
                     local_node
@@ -318,7 +318,7 @@ impl NumaTopology {
                 append_sorted_mask(self, origin, allowed, out, &mut len);
             }
             MPOL_PREFERRED => {
-                let primary = if allowed != 0 {
+                let primary = if nodemask != 0 && allowed != 0 {
                     allowed.trailing_zeros() as u16
                 } else {
                     origin
@@ -906,6 +906,11 @@ mod tests {
         // MPOL_PREFERRED to node 1: prefers 1, falls back by SLIT distance from 1 -> 2 (18), then 0 (25).
         let n =
             topo.build_zonelist_order(MPOL_PREFERRED, 0b010, 0, MPOL_HOME_NODE_UNSET, 0, &mut zl);
+        assert_eq!(&zl[..n], &[1, 2, 0]);
+
+        // MPOL_PREFERRED with empty nodemask (0) means local placement on calling CPU's node (node 1).
+        assert_eq!(topo.select_node(MPOL_PREFERRED, 0, 1, 0), 1);
+        let n = topo.build_zonelist_order(MPOL_PREFERRED, 0, 1, MPOL_HOME_NODE_UNSET, 0, &mut zl);
         assert_eq!(&zl[..n], &[1, 2, 0]);
 
         // MPOL_INTERLEAVE across {0, 1}: cursor 1 selects node 1, fallback to 0 (in pool), then 2 (online).

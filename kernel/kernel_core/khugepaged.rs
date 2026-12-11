@@ -525,6 +525,12 @@ pub fn collapse_huge_2m_page(
             let mm_guard = proc.mm.lock();
             if mm_guard.fork_in_progress
                 || crate::probes::has_uprobe_in_range(tgid, orig_root_phys, va_2m, end_2m)
+                || mm_guard.range_has_restrictive_numa_policy(
+                    va_2m,
+                    end_2m,
+                    proc.numa_mempolicy,
+                    proc.numa_nodemask,
+                )
             {
                 None
             } else if let Some(entry) =
@@ -725,6 +731,12 @@ pub fn collapse_huge_2m_page(
             let mut mm_guard = proc.mm.lock();
             if mm_guard.fork_in_progress
                 || crate::probes::has_uprobe_in_range(tgid, orig_root_phys, va_2m, end_2m)
+                || mm_guard.range_has_restrictive_numa_policy(
+                    va_2m,
+                    end_2m,
+                    proc.numa_mempolicy,
+                    proc.numa_nodemask,
+                )
             {
                 None
             } else if let Some(entry) =
