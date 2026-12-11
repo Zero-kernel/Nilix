@@ -1232,6 +1232,10 @@ pub fn register_syscall_callbacks() {
                 .map_err(fs_error_to_syscall)
         },
     });
+    kernel_core::swap::register_shmem_swap_callbacks(kernel_core::swap::ShmemSwapCallbacks {
+        reclaim_pages: crate::ramfs::reclaim_tmpfs_pages,
+        swapoff_recall: crate::ramfs::swapoff_recall_tmpfs_pages,
+    });
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
     kernel_core::syscall::register_vfs_stat_nofollow_callback(vfs_stat_nofollow_callback); // (lstat)

@@ -2139,6 +2139,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
+    kernel_core::cgroup::register_page_cache_protection_hooks();
     if let Err(err) = kernel_core::kswapd::init_kswapd() {
         klog!(Warn, "      ! kswapd0 initialization failed: {:?}", err);
     } else {

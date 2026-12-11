@@ -7427,6 +7427,12 @@ impl Inode for ProcVmstatInode {
              compact_fail {}\n\
              compact_migrate_scanned {}\n\
              compact_free_scanned {}\n\
+             compact_file_migrated {}\n\
+             workingset_refault_file {}\n\
+             workingset_activate_file {}\n\
+             memcg_reclaimed {}\n\
+             shmem_swapped_out {}\n\
+             shmem_swapped_in {}\n\
              vma_lock_success {}\n\
              vma_lock_abort {}\n\
              vma_lock_retry {}\n\
@@ -7451,6 +7457,12 @@ impl Inode for ProcVmstatInode {
             vm.compact_fail,
             vm.compact_migrate_scanned,
             vm.compact_free_scanned,
+            vm.compact_file_migrated,
+            vm.workingset_refault_file,
+            vm.workingset_activate_file,
+            vm.memcg_reclaimed,
+            vm.shmem_swapped_out,
+            vm.shmem_swapped_in,
             vma.vma_lock_success,
             vma.vma_lock_abort,
             vma.vma_lock_retry,
@@ -11769,6 +11781,12 @@ mod thread_listing_tests {
         assert!(vmstat_txt.contains("pgreadahead_hits "));
         assert!(vmstat_txt.contains("direct_io_reads "));
         assert!(vmstat_txt.contains("direct_io_writes "));
+        assert!(vmstat_txt.contains("compact_file_migrated "));
+        assert!(vmstat_txt.contains("workingset_refault_file "));
+        assert!(vmstat_txt.contains("workingset_activate_file "));
+        assert!(vmstat_txt.contains("memcg_reclaimed "));
+        assert!(vmstat_txt.contains("shmem_swapped_out "));
+        assert!(vmstat_txt.contains("shmem_swapped_in "));
     }
 
     #[test]

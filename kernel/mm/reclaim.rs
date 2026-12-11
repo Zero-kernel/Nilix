@@ -1207,6 +1207,12 @@ static COMPACT_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_FAIL: AtomicU64 = AtomicU64::new(0);
 static COMPACT_MIGRATE_SCANNED: AtomicU64 = AtomicU64::new(0);
 static COMPACT_FREE_SCANNED: AtomicU64 = AtomicU64::new(0);
+static COMPACT_FILE_MIGRATED: AtomicU64 = AtomicU64::new(0);
+static WORKINGSET_REFAULT_FILE: AtomicU64 = AtomicU64::new(0);
+static WORKINGSET_ACTIVATE_FILE: AtomicU64 = AtomicU64::new(0);
+static MEMCG_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static SHMEM_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
+static SHMEM_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
 static COMPACT_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static COMPACT_TARGET_ORDER: AtomicU32 = AtomicU32::new(0);
 static LAST_KSWAPD_MS: AtomicU64 = AtomicU64::new(0);
@@ -1319,6 +1325,50 @@ pub fn record_swap_out(pages: u64) {
     }
 }
 
+/// Record a file page workingset refault (`/proc/vmstat` `workingset_refault_file`).
+#[inline]
+pub fn record_workingset_refault_file() {
+    WORKINGSET_REFAULT_FILE.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+}
+
+/// Record a file page workingset refault activation (`/proc/vmstat` `workingset_activate_file`).
+#[inline]
+pub fn record_workingset_activate_file() {
+    WORKINGSET_ACTIVATE_FILE.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+}
+
+/// Record pages reclaimed via targeted per-memcg reclaim (`/proc/vmstat` `memcg_reclaimed`).
+#[inline]
+pub fn record_memcg_reclaimed(pages: u64) {
+    if pages > 0 {
+        MEMCG_RECLAIMED.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// Record clean file-cache pages migrated by `kcompactd0` (`/proc/vmstat` `compact_file_migrated`).
+#[inline]
+pub fn record_compact_file_migrated(pages: u64) {
+    if pages > 0 {
+        COMPACT_FILE_MIGRATED.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// Record tmpfs/shmem pages swapped out under memory pressure (`/proc/vmstat` `shmem_swapped_out`).
+#[inline]
+pub fn record_shmem_swap_out(pages: u64) {
+    if pages > 0 {
+        SHMEM_SWAPPED_OUT.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// Record tmpfs/shmem pages swapped back in (`/proc/vmstat` `shmem_swapped_in`).
+#[inline]
+pub fn record_shmem_swap_in(pages: u64) {
+    if pages > 0 {
+        SHMEM_SWAPPED_IN.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
 /// Snapshot of `/proc/vmstat` reclaim & compaction counters.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VmStatSnapshot {
@@ -1336,6 +1386,12 @@ pub struct VmStatSnapshot {
     pub compact_fail: u64,
     pub compact_migrate_scanned: u64,
     pub compact_free_scanned: u64,
+    pub compact_file_migrated: u64,
+    pub workingset_refault_file: u64,
+    pub workingset_activate_file: u64,
+    pub memcg_reclaimed: u64,
+    pub shmem_swapped_out: u64,
+    pub shmem_swapped_in: u64,
 }
 
 /// Return a point-in-time snapshot of VM reclaim and compaction telemetry for `/proc/vmstat`.
@@ -1361,6 +1417,12 @@ pub fn vmstat_snapshot() -> VmStatSnapshot {
         compact_fail: COMPACT_FAIL.load(Ordering::Relaxed),
         compact_migrate_scanned: COMPACT_MIGRATE_SCANNED.load(Ordering::Relaxed),
         compact_free_scanned: COMPACT_FREE_SCANNED.load(Ordering::Relaxed),
+        compact_file_migrated: COMPACT_FILE_MIGRATED.load(Ordering::Relaxed),
+        workingset_refault_file: WORKINGSET_REFAULT_FILE.load(Ordering::Relaxed),
+        workingset_activate_file: WORKINGSET_ACTIVATE_FILE.load(Ordering::Relaxed),
+        memcg_reclaimed: MEMCG_RECLAIMED.load(Ordering::Relaxed),
+        shmem_swapped_out: SHMEM_SWAPPED_OUT.load(Ordering::Relaxed),
+        shmem_swapped_in: SHMEM_SWAPPED_IN.load(Ordering::Relaxed),
     }
 }
 
