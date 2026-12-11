@@ -1501,6 +1501,28 @@ pub(super) fn sys_read(
     count: usize,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    let tramp_args = [fd as i64 as u64, buf as usize as u64, count as u64, 0, 0, 0];
+    let tramp_active = bpf_trampoline_site_active(BpfTrampolineSite::VfsRead);
+    if tramp_active {
+        bpf_trampoline_fentry(BpfTrampolineSite::VfsRead, &tramp_args);
+    }
+    let res = sys_read_inner(fd, buf, count, entry_proc);
+    if tramp_active || bpf_trampoline_site_active(BpfTrampolineSite::VfsRead) {
+        let retval = match res {
+            Ok(n) => n as u64,
+            Err(e) => (e as i64) as u64,
+        };
+        bpf_trampoline_fexit(BpfTrampolineSite::VfsRead, &tramp_args, retval);
+    }
+    res
+}
+
+fn sys_read_inner(
+    fd: i32,
+    buf: *mut u8,
+    count: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
         coverage::trace_pc(1000); // sys_read entry
@@ -1785,6 +1807,41 @@ pub(super) fn sys_read(
 /// 回调返回的 bytes_written 必须 clamp 到请求的 count，防止恶意/错误回调
 /// 返回超大值。
 pub(super) fn sys_write(
+    fd: i32,
+    buf: *const u8,
+    count: usize,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    let trace_active = super::uring_security::bpf_trampoline_site_active(
+        super::uring_security::BpfTrampolineSite::VfsWrite,
+    );
+    let trace_args = [fd as i64 as u64, buf as usize as u64, count as u64, 0, 0, 0];
+    if trace_active {
+        super::uring_security::bpf_trampoline_fentry(
+            super::uring_security::BpfTrampolineSite::VfsWrite,
+            &trace_args,
+        );
+    }
+    let res = sys_write_inner(fd, buf, count, entry_proc);
+    if trace_active
+        || super::uring_security::bpf_trampoline_site_active(
+            super::uring_security::BpfTrampolineSite::VfsWrite,
+        )
+    {
+        let ret_u64 = match res {
+            Ok(v) => v as u64,
+            Err(e) => (e as i64) as u64,
+        };
+        super::uring_security::bpf_trampoline_fexit(
+            super::uring_security::BpfTrampolineSite::VfsWrite,
+            &trace_args,
+            ret_u64,
+        );
+    }
+    res
+}
+
+fn sys_write_inner(
     fd: i32,
     buf: *const u8,
     count: usize,
@@ -4532,6 +4589,36 @@ pub(super) fn sys_statx(
 
 /// sys_openat - N2.3: full general dirfd open.
 pub(super) fn sys_openat(
+    dirfd: i32,
+    path: *const u8,
+    flags: i32,
+    mode: u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
+    let tramp_args = [
+        dirfd as i64 as u64,
+        path as usize as u64,
+        flags as i64 as u64,
+        mode as u64,
+        0,
+        0,
+    ];
+    let tramp_active = bpf_trampoline_site_active(BpfTrampolineSite::SysOpenat);
+    if tramp_active {
+        bpf_trampoline_fentry(BpfTrampolineSite::SysOpenat, &tramp_args);
+    }
+    let res = sys_openat_inner(dirfd, path, flags, mode, entry_proc);
+    if tramp_active || bpf_trampoline_site_active(BpfTrampolineSite::SysOpenat) {
+        let retval = match res {
+            Ok(n) => n as u64,
+            Err(e) => (e as i64) as u64,
+        };
+        bpf_trampoline_fexit(BpfTrampolineSite::SysOpenat, &tramp_args, retval);
+    }
+    res
+}
+
+fn sys_openat_inner(
     dirfd: i32,
     path: *const u8,
     flags: i32,

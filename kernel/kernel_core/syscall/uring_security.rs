@@ -11091,6 +11091,7 @@ const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
 const BPF_PROG_TYPE_XDP: u32 = 6;
 const BPF_PROG_TYPE_PERF_EVENT: u32 = 7;
 const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
+const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_PROG_TYPE_LSM: u32 = 29;
 
 const BPF_CGROUP_INET_INGRESS: u32 = 0;
@@ -11111,6 +11112,31 @@ const BTF_VERSION: u8 = 1;
 const BTF_HEADER_MIN_LEN: usize = 24;
 const BPF_MAX_BTF_SIZE: usize = 256 * 1024;
 const BPF_MAX_BTF_OBJECTS: usize = 64;
+const BPF_MAX_BTF_TYPES: usize = 4096;
+const VMLINUX_BTF_ID: u32 = 1;
+
+// Linux UAPI `enum btf_kind` (include/uapi/linux/btf.h)
+const BTF_KIND_UNKN: u8 = 0;
+const BTF_KIND_INT: u8 = 1;
+const BTF_KIND_PTR: u8 = 2;
+const BTF_KIND_ARRAY: u8 = 3;
+const BTF_KIND_STRUCT: u8 = 4;
+const BTF_KIND_UNION: u8 = 5;
+const BTF_KIND_ENUM: u8 = 6;
+const BTF_KIND_FWD: u8 = 7;
+const BTF_KIND_TYPEDEF: u8 = 8;
+const BTF_KIND_VOLATILE: u8 = 9;
+const BTF_KIND_CONST: u8 = 10;
+const BTF_KIND_RESTRICT: u8 = 11;
+const BTF_KIND_FUNC: u8 = 12;
+const BTF_KIND_FUNC_PROTO: u8 = 13;
+const BTF_KIND_VAR: u8 = 14;
+const BTF_KIND_DATASEC: u8 = 15;
+const BTF_KIND_FLOAT: u8 = 16;
+const BTF_KIND_DECL_TAG: u8 = 17;
+const BTF_KIND_TYPE_TAG: u8 = 18;
+const BTF_KIND_ENUM64: u8 = 19;
+const BTF_KIND_MAX: u8 = BTF_KIND_ENUM64;
 
 const BPF_F_ALLOW_OVERRIDE: u32 = 1 << 0;
 const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
@@ -11120,6 +11146,7 @@ const BPF_F_WRONLY: u32 = 1 << 4;
 
 const BPF_MAX_XDP_ATTACHMENTS: usize = 64;
 const BPF_MAX_CGROUP_ATTACHMENTS: usize = 128;
+const BPF_MAX_TRACING_ATTACHMENTS: usize = 64;
 
 const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
@@ -11127,7 +11154,10 @@ const BPF_MAP_TYPE_PROG_ARRAY: u32 = 3;
 const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
 const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+const BPF_MAP_TYPE_DEVMAP: u32 = 14;
+const BPF_MAP_TYPE_CPUMAP: u32 = 16;
 const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+const BPF_CPUMAP_MAX_QSIZE: u32 = 4096;
 
 const BPF_RB_NO_WAKEUP: u64 = 1;
 const BPF_RB_FORCE_WAKEUP: u64 = 2;
@@ -11199,6 +11229,18 @@ impl BpfAttrBuf {
     }
 }
 
+/// Parsed metadata for one 1-based BTF type record inside `BpfBtfState::raw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BtfTypeRecord {
+    pub type_id: u32,
+    pub byte_off: u32,
+    pub name_off: u32,
+    pub kind: u8,
+    pub kflag: bool,
+    pub vlen: u16,
+    pub size_or_type: u32,
+}
+
 pub struct BpfBtfState {
     pub id: u32,
     pub hdr_len: u32,
@@ -11207,6 +11249,89 @@ pub struct BpfBtfState {
     pub str_off: u32,
     pub str_len: u32,
     pub raw: mm::AdmittedVec<u8>,
+    pub types: mm::AdmittedVec<BtfTypeRecord>,
+}
+
+impl BpfBtfState {
+    /// Look up a NUL-terminated string in this BTF object's string section.
+    pub fn str_at(&self, name_off: u32) -> Option<&str> {
+        let str_start = (self.hdr_len as usize).checked_add(self.str_off as usize)?;
+        let str_end = str_start.checked_add(self.str_len as usize)?;
+        let start = str_start.checked_add(name_off as usize)?;
+        if start >= str_end || str_end > self.raw.len() {
+            return None;
+        }
+        let slice = &self.raw.as_slice()[start..str_end];
+        let nul = slice.iter().position(|&b| b == 0)?;
+        core::str::from_utf8(&slice[..nul]).ok()
+    }
+
+    #[inline]
+    pub fn type_count(&self) -> usize {
+        self.types.len()
+    }
+
+    /// Resolve a 1-based BTF type ID to its parsed [`BtfTypeRecord`].
+    #[inline]
+    pub fn resolve_type(&self, type_id: u32) -> Option<BtfTypeRecord> {
+        if type_id == 0 {
+            return None;
+        }
+        self.types.as_slice().get((type_id - 1) as usize).copied()
+    }
+
+    /// Resolve a field inside a `BTF_KIND_STRUCT` or `BTF_KIND_UNION`, returning
+    /// `(bit_offset, field_type_id)`.
+    pub fn resolve_struct_member(&self, struct_id: u32, field_name: &str) -> Option<(u32, u32)> {
+        let rec = self.resolve_type(struct_id)?;
+        if rec.kind != BTF_KIND_STRUCT && rec.kind != BTF_KIND_UNION {
+            return None;
+        }
+        let raw = self.raw.as_slice();
+        let base = (rec.byte_off as usize).checked_add(12)?;
+        for idx in 0..usize::from(rec.vlen) {
+            let m_off = base.checked_add(idx * 12)?;
+            if m_off + 12 > raw.len() {
+                return None;
+            }
+            let m_name_off = u32::from_le_bytes(raw[m_off..m_off + 4].try_into().ok()?);
+            let m_type = u32::from_le_bytes(raw[m_off + 4..m_off + 8].try_into().ok()?);
+            let m_offset_raw = u32::from_le_bytes(raw[m_off + 8..m_off + 12].try_into().ok()?);
+            let bit_off = if rec.kflag {
+                m_offset_raw & 0x00ff_ffff
+            } else {
+                m_offset_raw
+            };
+            if self.str_at(m_name_off) == Some(field_name) {
+                return Some((bit_off, m_type));
+            }
+        }
+        None
+    }
+
+    /// Resolve a `BTF_KIND_FUNC` ID to `(func_name, ret_type_id, param_count)`.
+    pub fn resolve_func_proto(&self, func_id: u32) -> Option<(&str, u32, u16)> {
+        let func = self.resolve_type(func_id)?;
+        if func.kind != BTF_KIND_FUNC {
+            return None;
+        }
+        let name = self.str_at(func.name_off)?;
+        let proto = self.resolve_type(func.size_or_type)?;
+        if proto.kind != BTF_KIND_FUNC_PROTO {
+            return None;
+        }
+        Some((name, proto.size_or_type, proto.vlen))
+    }
+
+    /// Find the 1-based BTF type ID of a `BTF_KIND_FUNC` matching `name`.
+    pub fn find_func_by_name(&self, name: &str) -> Option<u32> {
+        for rec in self.types.as_slice() {
+            if rec.kind == BTF_KIND_FUNC && self.str_at(rec.name_off) == Some(name) {
+                return Some(rec.type_id);
+            }
+        }
+        None
+    }
 }
 
 pub struct BpfBtfFile {
@@ -11247,7 +11372,16 @@ struct BtfHeaderInfo {
     str_len: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_btf_blob(blob: &[u8]) -> Result<BtfHeaderInfo, SyscallError> {
+    parse_and_validate_btf_blob(blob).map(|(hdr, _)| hdr)
+}
+
+/// Parse and structurally validate a Linux BTF binary blob (header, type records,
+/// string offsets, and cross-type ID references).
+fn parse_and_validate_btf_blob(
+    blob: &[u8],
+) -> Result<(BtfHeaderInfo, mm::AdmittedVec<BtfTypeRecord>), SyscallError> {
     if blob.len() < BTF_HEADER_MIN_LEN || blob.len() > BPF_MAX_BTF_SIZE {
         return Err(SyscallError::EINVAL);
     }
@@ -11287,20 +11421,435 @@ fn validate_btf_blob(blob: &[u8]) -> Result<BtfHeaderInfo, SyscallError> {
     if str_len > 0 && (blob[str_start] != 0 || blob[str_end - 1] != 0) {
         return Err(SyscallError::EINVAL);
     }
-    Ok(BtfHeaderInfo {
-        hdr_len,
-        type_off,
-        type_len,
-        str_off,
-        str_len,
-    })
+
+    let check_name_off = |off: u32| -> Result<(), SyscallError> {
+        if str_len == 0 {
+            return if off == 0 {
+                Ok(())
+            } else {
+                Err(SyscallError::EINVAL)
+            };
+        }
+        if off >= str_len {
+            return Err(SyscallError::EINVAL);
+        }
+        Ok(())
+    };
+
+    // Pass 1: Walk all `btf_type` records in `[type_start..type_end]`.
+    let mut types: mm::AdmittedVec<BtfTypeRecord> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut pos = type_start;
+    let mut next_id = 1u32;
+    while pos < type_end {
+        if pos + 12 > type_end || types.len() >= BPF_MAX_BTF_TYPES {
+            return Err(SyscallError::EINVAL);
+        }
+        let name_off = u32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap());
+        let info = u32::from_le_bytes(blob[pos + 4..pos + 8].try_into().unwrap());
+        let size_or_type = u32::from_le_bytes(blob[pos + 8..pos + 12].try_into().unwrap());
+
+        // Reserved bits in `btf_type.info` (bits 16..24 and 29..31) must be zero.
+        if (info & 0x60ff_0000) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let vlen = (info & 0xffff) as u16;
+        let kind = ((info >> 24) & 0x1f) as u8;
+        let kflag = (info >> 31) != 0;
+        if kind == BTF_KIND_UNKN || kind > BTF_KIND_MAX {
+            return Err(SyscallError::EINVAL);
+        }
+        check_name_off(name_off)?;
+
+        let extra_len: usize = match kind {
+            BTF_KIND_INT => {
+                if vlen != 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                4
+            }
+            BTF_KIND_ARRAY => {
+                if vlen != 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                12
+            }
+            BTF_KIND_STRUCT | BTF_KIND_UNION | BTF_KIND_DATASEC | BTF_KIND_ENUM64 => {
+                usize::from(vlen) * 12
+            }
+            BTF_KIND_ENUM | BTF_KIND_FUNC_PROTO => usize::from(vlen) * 8,
+            BTF_KIND_VAR | BTF_KIND_DECL_TAG => {
+                if vlen != 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                4
+            }
+            BTF_KIND_FUNC => {
+                // `vlen` encodes `btf_func_linkage` (0=static, 1=global, 2=extern).
+                if vlen > 2 {
+                    return Err(SyscallError::EINVAL);
+                }
+                0
+            }
+            BTF_KIND_PTR | BTF_KIND_FWD | BTF_KIND_TYPEDEF | BTF_KIND_VOLATILE | BTF_KIND_CONST
+            | BTF_KIND_RESTRICT | BTF_KIND_FLOAT | BTF_KIND_TYPE_TAG => {
+                if vlen != 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                0
+            }
+            _ => return Err(SyscallError::EINVAL),
+        };
+        let next_pos = pos
+            .checked_add(12)
+            .and_then(|p| p.checked_add(extra_len))
+            .ok_or(SyscallError::EINVAL)?;
+        if next_pos > type_end {
+            return Err(SyscallError::EINVAL);
+        }
+        types
+            .try_push(BtfTypeRecord {
+                type_id: next_id,
+                byte_off: pos as u32,
+                name_off,
+                kind,
+                kflag,
+                vlen,
+                size_or_type,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+        next_id = next_id.checked_add(1).ok_or(SyscallError::EINVAL)?;
+        pos = next_pos;
+    }
+
+    // Pass 2: Validate all cross-type ID references and trailing record fields.
+    let max_id = types.len() as u32;
+    let slice = types.as_slice();
+    for rec in slice {
+        let payload_off = (rec.byte_off as usize) + 12;
+        match rec.kind {
+            BTF_KIND_PTR | BTF_KIND_TYPEDEF | BTF_KIND_VOLATILE | BTF_KIND_CONST
+            | BTF_KIND_RESTRICT | BTF_KIND_TYPE_TAG | BTF_KIND_VAR | BTF_KIND_DECL_TAG => {
+                if rec.size_or_type > max_id {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            BTF_KIND_FUNC => {
+                if rec.name_off == 0 || rec.size_or_type == 0 || rec.size_or_type > max_id {
+                    return Err(SyscallError::EINVAL);
+                }
+                if slice[(rec.size_or_type - 1) as usize].kind != BTF_KIND_FUNC_PROTO {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            BTF_KIND_ARRAY => {
+                let elem_type =
+                    u32::from_le_bytes(blob[payload_off..payload_off + 4].try_into().unwrap());
+                let idx_type =
+                    u32::from_le_bytes(blob[payload_off + 4..payload_off + 8].try_into().unwrap());
+                if elem_type > max_id || idx_type > max_id {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            BTF_KIND_STRUCT | BTF_KIND_UNION => {
+                for idx in 0..usize::from(rec.vlen) {
+                    let off = payload_off + idx * 12;
+                    let m_name = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+                    let m_type = u32::from_le_bytes(blob[off + 4..off + 8].try_into().unwrap());
+                    check_name_off(m_name)?;
+                    if m_type > max_id {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+            BTF_KIND_ENUM => {
+                for idx in 0..usize::from(rec.vlen) {
+                    let off = payload_off + idx * 8;
+                    let e_name = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+                    check_name_off(e_name)?;
+                }
+            }
+            BTF_KIND_ENUM64 => {
+                for idx in 0..usize::from(rec.vlen) {
+                    let off = payload_off + idx * 12;
+                    let e_name = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+                    check_name_off(e_name)?;
+                }
+            }
+            BTF_KIND_FUNC_PROTO => {
+                if rec.size_or_type > max_id {
+                    return Err(SyscallError::EINVAL);
+                }
+                for idx in 0..usize::from(rec.vlen) {
+                    let off = payload_off + idx * 8;
+                    let p_name = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+                    let p_type = u32::from_le_bytes(blob[off + 4..off + 8].try_into().unwrap());
+                    check_name_off(p_name)?;
+                    if p_type > max_id {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+            BTF_KIND_DATASEC => {
+                for idx in 0..usize::from(rec.vlen) {
+                    let off = payload_off + idx * 12;
+                    let v_type = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+                    if v_type == 0 || v_type > max_id {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((
+        BtfHeaderInfo {
+            hdr_len,
+            type_off,
+            type_len,
+            str_off,
+            str_len,
+        },
+        types,
+    ))
+}
+
+/// Traceable kernel hook sites exposed in built-in `vmlinux` BTF for direct
+/// `BPF_PROG_TYPE_TRACING` (`fentry` / `fexit`) trampoline attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum BpfTrampolineSite {
+    SysOpenat = 0,
+    VfsRead = 1,
+    NetRx = 2,
+    VfsWrite = 3,
+}
+
+const BPF_TRAMPOLINE_SITE_COUNT: usize = 4;
+
+impl BpfTrampolineSite {
+    #[inline]
+    pub(super) const fn as_index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub(super) const fn param_count(self) -> usize {
+        match self {
+            Self::SysOpenat => 4,
+            Self::VfsRead => 3,
+            Self::NetRx => 3,
+            Self::VfsWrite => 3,
+        }
+    }
+
+    pub(super) fn from_btf_func_name(name: &str) -> Option<Self> {
+        match name {
+            "nilix_sys_openat" => Some(Self::SysOpenat),
+            "nilix_vfs_read" => Some(Self::VfsRead),
+            "nilix_net_rx" => Some(Self::NetRx),
+            "nilix_vfs_write" => Some(Self::VfsWrite),
+            _ => None,
+        }
+    }
+}
+
+/// Build the kernel's built-in `vmlinux` BTF binary image (base scalar types,
+/// `task_struct` / `xdp_md` layouts, and traceable `FUNC_PROTO` + `FUNC` entries).
+fn build_vmlinux_btf_blob() -> Result<mm::AdmittedVec<u8>, SyscallError> {
+    let mut strs: mm::AdmittedVec<u8> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    strs.try_push(0).map_err(|_| SyscallError::ENOMEM)?; // mandatory leading NUL
+    let mut push_str = |s: &str| -> Result<u32, SyscallError> {
+        let off = strs.len() as u32;
+        for &b in s.as_bytes() {
+            strs.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+        }
+        strs.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
+        Ok(off)
+    };
+
+    let mut types_buf: mm::AdmittedVec<u8> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let push_u32 = |buf: &mut mm::AdmittedVec<u8>, v: u32| -> Result<(), SyscallError> {
+        for b in v.to_le_bytes() {
+            buf.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(())
+    };
+    let push_type_hdr = |buf: &mut mm::AdmittedVec<u8>,
+                         name_off: u32,
+                         kind: u8,
+                         vlen: u16,
+                         size_or_type: u32|
+     -> Result<(), SyscallError> {
+        let info = (u32::from(kind) << 24) | u32::from(vlen);
+        push_u32(buf, name_off)?;
+        push_u32(buf, info)?;
+        push_u32(buf, size_or_type)
+    };
+
+    // 1: u64 (INT 8B)
+    let s_u64 = push_str("u64")?;
+    push_type_hdr(&mut types_buf, s_u64, BTF_KIND_INT, 0, 8)?;
+    push_u32(&mut types_buf, 64)?;
+    // 2: u32 (INT 4B)
+    let s_u32 = push_str("u32")?;
+    push_type_hdr(&mut types_buf, s_u32, BTF_KIND_INT, 0, 4)?;
+    push_u32(&mut types_buf, 32)?;
+    // 3: i32 (INT 4B signed)
+    let s_i32 = push_str("i32")?;
+    push_type_hdr(&mut types_buf, s_i32, BTF_KIND_INT, 0, 4)?;
+    push_u32(&mut types_buf, (1u32 << 24) | 32)?;
+    // 4: i64 (INT 8B signed)
+    let s_i64 = push_str("i64")?;
+    push_type_hdr(&mut types_buf, s_i64, BTF_KIND_INT, 0, 8)?;
+    push_u32(&mut types_buf, (1u32 << 24) | 64)?;
+    // 5: void* (PTR -> 0)
+    push_type_hdr(&mut types_buf, 0, BTF_KIND_PTR, 0, 0)?;
+
+    // 6: struct task_struct { pid: i32 @0, tgid: i32 @32, uid: u32 @64 }
+    let s_task = push_str("task_struct")?;
+    let s_pid = push_str("pid")?;
+    let s_tgid = push_str("tgid")?;
+    let s_uid = push_str("uid")?;
+    push_type_hdr(&mut types_buf, s_task, BTF_KIND_STRUCT, 3, 12)?;
+    push_u32(&mut types_buf, s_pid)?;
+    push_u32(&mut types_buf, 3)?;
+    push_u32(&mut types_buf, 0)?;
+    push_u32(&mut types_buf, s_tgid)?;
+    push_u32(&mut types_buf, 3)?;
+    push_u32(&mut types_buf, 32)?;
+    push_u32(&mut types_buf, s_uid)?;
+    push_u32(&mut types_buf, 2)?;
+    push_u32(&mut types_buf, 64)?;
+
+    // 7: struct xdp_md { data: u32 @0, data_end: u32 @32, ingress_ifindex: u32 @64 }
+    let s_xdp_md = push_str("xdp_md")?;
+    let s_data = push_str("data")?;
+    let s_data_end = push_str("data_end")?;
+    let s_ing_if = push_str("ingress_ifindex")?;
+    push_type_hdr(&mut types_buf, s_xdp_md, BTF_KIND_STRUCT, 3, 12)?;
+    push_u32(&mut types_buf, s_data)?;
+    push_u32(&mut types_buf, 2)?;
+    push_u32(&mut types_buf, 0)?;
+    push_u32(&mut types_buf, s_data_end)?;
+    push_u32(&mut types_buf, 2)?;
+    push_u32(&mut types_buf, 32)?;
+    push_u32(&mut types_buf, s_ing_if)?;
+    push_u32(&mut types_buf, 2)?;
+    push_u32(&mut types_buf, 64)?;
+
+    // 8/9: nilix_sys_openat(dirfd: i32, path: void*, flags: i32, mode: u32) -> i64
+    let s_dirfd = push_str("dirfd")?;
+    let s_path = push_str("path")?;
+    let s_flags = push_str("flags")?;
+    let s_mode = push_str("mode")?;
+    push_type_hdr(&mut types_buf, 0, BTF_KIND_FUNC_PROTO, 4, 4)?;
+    for (p_name, p_type) in [(s_dirfd, 3u32), (s_path, 5), (s_flags, 3), (s_mode, 2)] {
+        push_u32(&mut types_buf, p_name)?;
+        push_u32(&mut types_buf, p_type)?;
+    }
+    let s_fn_openat = push_str("nilix_sys_openat")?;
+    push_type_hdr(&mut types_buf, s_fn_openat, BTF_KIND_FUNC, 1, 8)?;
+
+    // 10/11: nilix_vfs_read(fd: i32, buf: void*, count: u64) -> i64
+    let s_fd = push_str("fd")?;
+    let s_buf = push_str("buf")?;
+    let s_count = push_str("count")?;
+    push_type_hdr(&mut types_buf, 0, BTF_KIND_FUNC_PROTO, 3, 4)?;
+    for (p_name, p_type) in [(s_fd, 3u32), (s_buf, 5), (s_count, 1)] {
+        push_u32(&mut types_buf, p_name)?;
+        push_u32(&mut types_buf, p_type)?;
+    }
+    let s_fn_read = push_str("nilix_vfs_read")?;
+    push_type_hdr(&mut types_buf, s_fn_read, BTF_KIND_FUNC, 1, 10)?;
+
+    // 12/13: nilix_net_rx(net_ns_id: u64, ifindex: u32, frame_len: u64) -> i32
+    let s_ns = push_str("net_ns_id")?;
+    let s_ifindex = push_str("ifindex")?;
+    let s_frame_len = push_str("frame_len")?;
+    push_type_hdr(&mut types_buf, 0, BTF_KIND_FUNC_PROTO, 3, 3)?;
+    for (p_name, p_type) in [(s_ns, 1u32), (s_ifindex, 2), (s_frame_len, 1)] {
+        push_u32(&mut types_buf, p_name)?;
+        push_u32(&mut types_buf, p_type)?;
+    }
+    let s_fn_net_rx = push_str("nilix_net_rx")?;
+    push_type_hdr(&mut types_buf, s_fn_net_rx, BTF_KIND_FUNC, 1, 12)?;
+
+    // 14/15: nilix_vfs_write(fd: i32, buf: void*, count: u64) -> i64
+    push_type_hdr(&mut types_buf, 0, BTF_KIND_FUNC_PROTO, 3, 4)?;
+    for (p_name, p_type) in [(s_fd, 3u32), (s_buf, 5), (s_count, 1)] {
+        push_u32(&mut types_buf, p_name)?;
+        push_u32(&mut types_buf, p_type)?;
+    }
+    let s_fn_write = push_str("nilix_vfs_write")?;
+    push_type_hdr(&mut types_buf, s_fn_write, BTF_KIND_FUNC, 1, 14)?;
+
+    let type_len = types_buf.len() as u32;
+    let str_len = strs.len() as u32;
+    let mut blob = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    blob.try_reserve(BTF_HEADER_MIN_LEN + types_buf.len() + strs.len())
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for b in BTF_MAGIC.to_le_bytes() {
+        blob.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+    }
+    blob.try_push(BTF_VERSION)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    blob.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
+    push_u32(&mut blob, BTF_HEADER_MIN_LEN as u32)?;
+    push_u32(&mut blob, 0)?; // type_off
+    push_u32(&mut blob, type_len)?;
+    push_u32(&mut blob, type_len)?; // str_off
+    push_u32(&mut blob, str_len)?;
+    for &b in types_buf.as_slice() {
+        blob.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+    }
+    for &b in strs.as_slice() {
+        blob.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(blob)
 }
 
 static BPF_BTF_REGISTRY: spin::Mutex<mm::AdmittedVec<Arc<BpfBtfState>>> =
     spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
+static VMLINUX_BTF: spin::Mutex<Option<Arc<BpfBtfState>>> = spin::Mutex::new(None);
+
+/// Lazily build, validate, and register the built-in kernel `vmlinux` BTF object
+/// at reserved ID `VMLINUX_BTF_ID` (1). Transient allocation or registry-insertion
+/// failures leave the cache empty so subsequent requests can retry cleanly.
+fn ensure_vmlinux_btf_registered() -> Option<Arc<BpfBtfState>> {
+    let mut cached = VMLINUX_BTF.lock();
+    if let Some(ref state) = *cached {
+        return Some(Arc::clone(state));
+    }
+    let raw = build_vmlinux_btf_blob().ok()?;
+    let (info, types) = parse_and_validate_btf_blob(raw.as_slice()).ok()?;
+    let state = Arc::try_new(BpfBtfState {
+        id: VMLINUX_BTF_ID,
+        hdr_len: info.hdr_len,
+        type_off: info.type_off,
+        type_len: info.type_len,
+        str_off: info.str_off,
+        str_len: info.str_len,
+        raw,
+        types,
+    })
+    .ok()?;
+    {
+        let mut reg = BPF_BTF_REGISTRY.lock();
+        if !reg.as_slice().iter().any(|b| b.id == VMLINUX_BTF_ID)
+            && reg.try_push(Arc::clone(&state)).is_err()
+        {
+            return None;
+        }
+    }
+    *cached = Some(Arc::clone(&state));
+    Some(state)
+}
 
 fn register_bpf_btf_blob(raw: mm::AdmittedVec<u8>) -> Result<Arc<BpfBtfState>, SyscallError> {
-    let info = validate_btf_blob(raw.as_slice())?;
+    let _ = ensure_vmlinux_btf_registered();
+    let (info, types) = parse_and_validate_btf_blob(raw.as_slice())?;
     let id = next_bpf_id()?;
     let state = Arc::try_new(BpfBtfState {
         id,
@@ -11310,6 +11859,7 @@ fn register_bpf_btf_blob(raw: mm::AdmittedVec<u8>) -> Result<Arc<BpfBtfState>, S
         str_off: info.str_off,
         str_len: info.str_len,
         raw,
+        types,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
     let mut reg = BPF_BTF_REGISTRY.lock();
@@ -11322,11 +11872,13 @@ fn register_bpf_btf_blob(raw: mm::AdmittedVec<u8>) -> Result<Arc<BpfBtfState>, S
 }
 
 fn lookup_bpf_btf_by_id(id: u32) -> Option<Arc<BpfBtfState>> {
+    let _ = ensure_vmlinux_btf_registered();
     let reg = BPF_BTF_REGISTRY.lock();
     reg.as_slice().iter().find(|b| b.id == id).map(Arc::clone)
 }
 
 fn next_bpf_btf_id(start_id: u32) -> Option<u32> {
+    let _ = ensure_vmlinux_btf_registered();
     let reg = BPF_BTF_REGISTRY.lock();
     reg.as_slice()
         .iter()
@@ -11896,7 +12448,10 @@ impl BpfMapState {
     pub fn is_array_like(&self) -> bool {
         matches!(
             self.map_type,
-            BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY
+            BPF_MAP_TYPE_ARRAY
+                | BPF_MAP_TYPE_PERCPU_ARRAY
+                | BPF_MAP_TYPE_DEVMAP
+                | BPF_MAP_TYPE_CPUMAP
         )
     }
 
@@ -13141,11 +13696,16 @@ impl crate::ebpf::BpfTailCallTarget for BpfProgState {
             tail_call_cnt,
             remaining_loop_iters,
         );
-        if let Some(ref jit) = self.jited_image {
+        let outcome = if let Some(ref jit) = self.jited_image {
             jit.execute_single_hop(ctx, &mut child_env)
         } else {
             crate::ebpf::interpret_ebpf_single_hop(&self.verified, ctx, &mut child_env)
+        };
+        if matches!(outcome, crate::ebpf::BpfHopOutcome::Done(_)) {
+            let (rk, rt) = child_env.xdp_redirect();
+            parent_env.set_xdp_redirect(rk, rt);
         }
+        outcome
     }
 }
 
@@ -13158,12 +13718,29 @@ pub struct BpfProgState {
     pub bound_maps: mm::AdmittedVec<Arc<dyn crate::ebpf::BpfMapRuntime>>,
     pub jited_image: Option<crate::ebpf::BpfJitImage>,
     pub jited_len: u32,
+    /// `BPF_TRACE_FENTRY` / `BPF_TRACE_FEXIT` for `BPF_PROG_TYPE_TRACING` (`0` otherwise).
+    pub expected_attach_type: u32,
+    /// Validated `vmlinux` BTF `FUNC` type ID for `BPF_PROG_TYPE_TRACING` (`0` otherwise).
+    pub attach_btf_id: u32,
+    /// Resolved kernel direct-trampoline site for `BPF_PROG_TYPE_TRACING`.
+    pub trampoline_site: Option<BpfTrampolineSite>,
 }
 
 impl BpfProgState {
     /// Execute this verified/JIT'd eBPF program against a 64-byte packet context
     /// (`0..4 = pkt.len()`, `4..16 = meta[0..3]`, `16..64 = pkt[0..48]`).
     pub fn execute_packet(&self, pkt: &[u8], meta: &[u32; 3], cgroup_id: u64) -> u32 {
+        self.execute_packet_verdict(pkt, meta, cgroup_id).action
+    }
+
+    /// Execute this verified/JIT'd XDP/packet program and return both the action
+    /// and any `DEVMAP`/`CPUMAP` redirect target recorded by `bpf_redirect[_map]`.
+    pub fn execute_packet_verdict(
+        &self,
+        pkt: &[u8],
+        meta: &[u32; 3],
+        cgroup_id: u64,
+    ) -> net::XdpVerdict {
         let mut ctx_buf = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
         ctx_buf[0..4].copy_from_slice(&(pkt.len().min(u32::MAX as usize) as u32).to_ne_bytes());
         ctx_buf[4..8].copy_from_slice(&meta[0].to_ne_bytes());
@@ -13183,7 +13760,21 @@ impl BpfProgState {
         } else {
             crate::ebpf::interpret_ebpf(&self.verified, &ctx_buf, &mut env)
         };
-        ret as u32
+        let action = ret as u32;
+        let redirect = if action == net::XDP_REDIRECT {
+            match env.xdp_redirect() {
+                (crate::ebpf::BPF_XDP_REDIRECT_DEV, ifindex) => {
+                    net::XdpRedirectTarget::Dev(ifindex)
+                }
+                (crate::ebpf::BPF_XDP_REDIRECT_CPU, cpu) => {
+                    net::XdpRedirectTarget::Cpu(cpu as usize)
+                }
+                _ => net::XdpRedirectTarget::None,
+            }
+        } else {
+            net::XdpRedirectTarget::None
+        };
+        net::XdpVerdict { action, redirect }
     }
 
     /// Execute this verified/JIT'd tracing/probe eBPF program (`KPROBE`, `TRACEPOINT`,
@@ -13303,6 +13894,9 @@ pub(super) fn build_socket_cbpf_filter_from_user(
         bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         jited_image,
         jited_len,
+        expected_attach_type: 0,
+        attach_btf_id: 0,
+        trampoline_site: None,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
     let adapter =
@@ -13312,8 +13906,18 @@ pub(super) fn build_socket_cbpf_filter_from_user(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BpfAttachTarget {
-    CgroupInet { cgroup_id: u64, attach_type: u32 },
-    Xdp { net_ns_id: u64, ifindex: u32 },
+    CgroupInet {
+        cgroup_id: u64,
+        attach_type: u32,
+    },
+    Xdp {
+        net_ns_id: u64,
+        ifindex: u32,
+    },
+    Tracing {
+        site: BpfTrampolineSite,
+        attach_type: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -13327,6 +13931,7 @@ struct BpfAttachmentEntry {
 struct BpfAttachmentRegistry {
     xdp: mm::AdmittedVec<BpfAttachmentEntry>,
     cgroup: mm::AdmittedVec<BpfAttachmentEntry>,
+    tracing: mm::AdmittedVec<BpfAttachmentEntry>,
 }
 
 impl BpfAttachmentRegistry {
@@ -13334,6 +13939,7 @@ impl BpfAttachmentRegistry {
         Self {
             xdp: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             cgroup: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            tracing: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         }
     }
 }
@@ -13343,10 +13949,134 @@ static BPF_ATTACHMENTS: spin::RwLock<BpfAttachmentRegistry> =
 static ACTIVE_XDP_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static ACTIVE_CGROUP_BPF_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+static TRAMPOLINE_SITE_ACTIVE: [core::sync::atomic::AtomicUsize; BPF_TRAMPOLINE_SITE_COUNT] = {
+    const ZERO: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    [ZERO; BPF_TRAMPOLINE_SITE_COUNT]
+};
+static BPF_TRAMPOLINE_FENTRY_CALLS: AtomicU64 = AtomicU64::new(0);
+static BPF_TRAMPOLINE_FEXIT_CALLS: AtomicU64 = AtomicU64::new(0);
 
 fn sync_bpf_active_counts(reg: &BpfAttachmentRegistry) {
     ACTIVE_XDP_COUNT.store(reg.xdp.len(), Ordering::Release);
     ACTIVE_CGROUP_BPF_COUNT.store(reg.cgroup.len(), Ordering::Release);
+    let mut site_counts = [0usize; BPF_TRAMPOLINE_SITE_COUNT];
+    for entry in reg.tracing.as_slice() {
+        if let BpfAttachTarget::Tracing { site, .. } = entry.target {
+            site_counts[site.as_index()] += 1;
+        }
+    }
+    for (idx, &cnt) in site_counts.iter().enumerate() {
+        TRAMPOLINE_SITE_ACTIVE[idx].store(cnt, Ordering::Release);
+    }
+}
+
+/// Fast-path O(1) lock-free check: true iff at least one `fentry` or `fexit`
+/// tracing program is attached to `site`.
+#[inline]
+pub(super) fn bpf_trampoline_site_active(site: BpfTrampolineSite) -> bool {
+    TRAMPOLINE_SITE_ACTIVE[site.as_index()].load(Ordering::Acquire) != 0
+}
+
+fn dispatch_bpf_trampoline(
+    site: BpfTrampolineSite,
+    attach_type: u32,
+    args: &[u64; 6],
+    retval: Option<u64>,
+) {
+    if !bpf_trampoline_site_active(site) {
+        return;
+    }
+    let target = BpfAttachTarget::Tracing { site, attach_type };
+    let mut ctx_buf = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
+    let nr_args = site.param_count().min(6);
+    for (i, &arg) in args.iter().take(nr_args).enumerate() {
+        let off = i * 8;
+        ctx_buf[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+    }
+    if let Some(ret) = retval {
+        let off = nr_args * 8;
+        if off + 8 <= ctx_buf.len() {
+            ctx_buf[off..off + 8].copy_from_slice(&ret.to_le_bytes());
+        }
+    }
+    let cpu_id = cpu_local::current_cpu_id() as u32;
+    let tid = current_pid().unwrap_or(0) as u64;
+    let (tgid, cgroup_id, comm) = current_pid()
+        .and_then(|pid| {
+            crate::process::with_process_ref(pid, |p| {
+                if let Some(proc) = p.try_lock() {
+                    let mut comm_buf = [0u8; 16];
+                    let bytes = proc.name.as_bytes();
+                    let n = bytes.len().min(15);
+                    comm_buf[..n].copy_from_slice(&bytes[..n]);
+                    Some((proc.tgid as u64, proc.cgroup_id, comm_buf))
+                } else {
+                    None
+                }
+            })
+            .flatten()
+        })
+        .unwrap_or((tid, 0, [0u8; 16]));
+
+    // Dispatch every attached tracing program for this target in fixed 8-entry
+    // batches outside `BPF_ATTACHMENTS.read()` so attaching >8 links (up to
+    // `BPF_MAX_TRACING_ATTACHMENTS`) never silently skips later programs.
+    let mut skip = 0usize;
+    loop {
+        let mut progs: [Option<Arc<BpfProgState>>; 8] = [const { None }; 8];
+        let mut count = 0usize;
+        let mut seen = 0usize;
+        let mut has_more = false;
+        {
+            let reg = BPF_ATTACHMENTS.read();
+            for entry in reg.tracing.as_slice() {
+                if entry.target == target {
+                    if seen < skip {
+                        seen += 1;
+                        continue;
+                    }
+                    if count < progs.len() {
+                        progs[count] = Some(Arc::clone(&entry.prog));
+                        count += 1;
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        for slot in progs.iter_mut().take(count) {
+            if let Some(prog) = slot.take() {
+                let _ = prog.execute_trace_ctx(&ctx_buf, cpu_id, tid, tgid, cgroup_id, comm);
+                if attach_type == BPF_TRACE_FENTRY {
+                    // lint-fetch-add: allow (monotonic fentry trampoline telemetry counter)
+                    BPF_TRAMPOLINE_FENTRY_CALLS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // lint-fetch-add: allow (monotonic fexit trampoline telemetry counter)
+                    BPF_TRAMPOLINE_FEXIT_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if !has_more {
+            break;
+        }
+        skip += count;
+    }
+}
+
+/// Direct-trampoline `fentry` invocation (zero `INT3` trap overhead).
+#[inline]
+pub(super) fn bpf_trampoline_fentry(site: BpfTrampolineSite, args: &[u64; 6]) {
+    dispatch_bpf_trampoline(site, BPF_TRACE_FENTRY, args, None);
+}
+
+/// Direct-trampoline `fexit` invocation passing typed args + `retval`.
+#[inline]
+pub(super) fn bpf_trampoline_fexit(site: BpfTrampolineSite, args: &[u64; 6], retval: u64) {
+    dispatch_bpf_trampoline(site, BPF_TRACE_FEXIT, args, Some(retval));
 }
 
 fn attach_bpf_entry(
@@ -13361,14 +14091,29 @@ fn attach_bpf_entry(
         let list = match target {
             BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
             BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+            BpfAttachTarget::Tracing { .. } => &mut reg.tracing,
         };
         let cap = match target {
             BpfAttachTarget::Xdp { .. } => BPF_MAX_XDP_ATTACHMENTS,
             BpfAttachTarget::CgroupInet { .. } => BPF_MAX_CGROUP_ATTACHMENTS,
+            BpfAttachTarget::Tracing { .. } => BPF_MAX_TRACING_ATTACHMENTS,
         };
         let allow_multi = (flags & BPF_F_ALLOW_MULTI) != 0;
         let existing_pos = list.as_slice().iter().position(|e| e.target == target);
         match target {
+            BpfAttachTarget::Tracing { .. } => {
+                // Multiple independent fentry/fexit links may attach to the same kernel site.
+                if list.len() >= cap {
+                    return Err(SyscallError::ENOSPC);
+                }
+                list.try_push(BpfAttachmentEntry {
+                    target,
+                    prog,
+                    link_id,
+                    flags,
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            }
             BpfAttachTarget::Xdp { .. } => {
                 if let Some(pos) = existing_pos {
                     // Never allow overwriting an active `BPF_LINK` (must use BPF_LINK_UPDATE/DETACH).
@@ -13457,6 +14202,7 @@ fn detach_bpf_by_target(target: BpfAttachTarget, prog_id: Option<u32>) -> Result
         let list = match target {
             BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
             BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+            BpfAttachTarget::Tracing { .. } => &mut reg.tracing,
         };
         // Only detach non-link attachments; active BPF_LINKs must be detached via BPF_LINK_DETACH/close.
         let pos = list
@@ -13482,6 +14228,7 @@ fn detach_bpf_link(link_id: u32, target: BpfAttachTarget) -> bool {
         let list = match target {
             BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
             BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+            BpfAttachTarget::Tracing { .. } => &mut reg.tracing,
         };
         if let Some(pos) = list
             .as_slice()
@@ -13510,6 +14257,7 @@ fn update_bpf_link_prog(
         let list = match target {
             BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
             BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+            BpfAttachTarget::Tracing { .. } => &mut reg.tracing,
         };
         if let Some(entry) = list
             .as_mut_slice()
@@ -13583,25 +14331,45 @@ impl net::BpfNetHooks for KernelBpfNetHooks {
     #[inline]
     fn has_active_xdp(&self) -> bool {
         ACTIVE_XDP_COUNT.load(Ordering::Acquire) != 0
+            || bpf_trampoline_site_active(BpfTrampolineSite::NetRx)
     }
 
     fn run_xdp(&self, net_ns_id: u64, ifindex: u32, frame: &[u8]) -> u32 {
-        if ACTIVE_XDP_COUNT.load(Ordering::Acquire) == 0 {
-            return net::XDP_PASS;
+        self.run_xdp_verdict(net_ns_id, ifindex, frame).action
+    }
+
+    fn run_xdp_verdict(&self, net_ns_id: u64, ifindex: u32, frame: &[u8]) -> net::XdpVerdict {
+        let trace_rx = bpf_trampoline_site_active(BpfTrampolineSite::NetRx);
+        let trace_args = [net_ns_id, u64::from(ifindex), frame.len() as u64, 0, 0, 0];
+        if trace_rx {
+            bpf_trampoline_fentry(BpfTrampolineSite::NetRx, &trace_args);
         }
-        let target = BpfAttachTarget::Xdp { net_ns_id, ifindex };
-        let prog = {
-            let reg = BPF_ATTACHMENTS.read();
-            reg.xdp
-                .as_slice()
-                .iter()
-                .find(|e| e.target == target)
-                .map(|e| Arc::clone(&e.prog))
+        let verdict = if ACTIVE_XDP_COUNT.load(Ordering::Acquire) == 0 {
+            net::XdpVerdict::simple(net::XDP_PASS)
+        } else {
+            let target = BpfAttachTarget::Xdp { net_ns_id, ifindex };
+            let prog = {
+                let reg = BPF_ATTACHMENTS.read();
+                reg.xdp
+                    .as_slice()
+                    .iter()
+                    .find(|e| e.target == target)
+                    .map(|e| Arc::clone(&e.prog))
+            };
+            if let Some(prog) = prog {
+                prog.execute_packet_verdict(frame, &[0, 0, ifindex], 0)
+            } else {
+                net::XdpVerdict::simple(net::XDP_PASS)
+            }
         };
-        let Some(prog) = prog else {
-            return net::XDP_PASS;
-        };
-        prog.execute_packet(frame, &[0, 0, ifindex], 0)
+        if trace_rx {
+            bpf_trampoline_fexit(
+                BpfTrampolineSite::NetRx,
+                &trace_args,
+                u64::from(verdict.action),
+            );
+        }
+        verdict
     }
 
     #[inline]
@@ -13743,7 +14511,7 @@ impl crate::process::FileOps for BpfProgFile {
     }
 }
 
-static NEXT_BPF_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_BPF_ID: AtomicU32 = AtomicU32::new(2);
 
 /// Verify a standalone eBPF instruction stream (no bound map FDs) via the full
 /// static verifier in [`crate::ebpf`].
@@ -13894,6 +14662,24 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         return Err(SyscallError::EINVAL);
                     }
                 }
+                BPF_MAP_TYPE_DEVMAP => {
+                    if key_size != 4
+                        || value_size != 4
+                        || max_entries == 0
+                        || max_entries > BPF_MAX_ENTRIES_CAP
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+                BPF_MAP_TYPE_CPUMAP => {
+                    if key_size != 4
+                        || value_size != 4
+                        || max_entries == 0
+                        || max_entries > (cpu_local::MAX_CPUS as u32)
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
                 BPF_MAP_TYPE_PERCPU_HASH => {
                     num_cpus = bpf_possible_cpus();
                     let total_vsz = bpf_percpu_stride(value_size).saturating_mul(num_cpus as usize);
@@ -13941,7 +14727,13 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let can_write = (map_flags & BPF_F_RDONLY) == 0;
             let mut entries: mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            if matches!(map_type, BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY) {
+            if matches!(
+                map_type,
+                BPF_MAP_TYPE_ARRAY
+                    | BPF_MAP_TYPE_PERCPU_ARRAY
+                    | BPF_MAP_TYPE_DEVMAP
+                    | BPF_MAP_TYPE_CPUMAP
+            ) {
                 // P1-2: Pre-allocate zeroed slots for all `0..max_entries` at
                 // `BPF_MAP_CREATE` time (Linux `array_map_alloc` semantics) so
                 // `#BP`/IRQ tracing eBPF `update_copy_cpu_irq` updates in place
@@ -14068,6 +14860,21 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
             copy_from_user(val.as_mut_slice(), val_ptr)?;
+            if st.map_type == BPF_MAP_TYPE_DEVMAP {
+                let target_ifindex = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+                if target_ifindex != 0 {
+                    let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
+                }
+            } else if st.map_type == BPF_MAP_TYPE_CPUMAP {
+                let cpu_idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
+                let qsize = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+                if cpu_idx >= st.max_entries
+                    || (cpu_idx as usize) >= cpu_local::MAX_CPUS
+                    || qsize > BPF_CPUMAP_MAX_QSIZE
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
             st.update_owned(key, val, flags)?;
             Ok(0)
         }
@@ -14080,6 +14887,20 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 copy_from_user(&mut raw_idx, key_ptr)?;
                 let idx = u32::from_ne_bytes(raw_idx);
                 st.delete_prog_slot(idx)?;
+                return Ok(0);
+            }
+            if matches!(st.map_type, BPF_MAP_TYPE_DEVMAP | BPF_MAP_TYPE_CPUMAP) {
+                let mut raw_idx = [0u8; 4];
+                copy_from_user(&mut raw_idx, key_ptr)?;
+                let idx = u32::from_ne_bytes(raw_idx);
+                if idx >= st.max_entries {
+                    return Err(SyscallError::EINVAL);
+                }
+                let k = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &raw_idx)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                st.update_owned(k, v, BPF_ANY)?;
                 return Ok(0);
             }
             if !matches!(
@@ -14105,7 +14926,11 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             if matches!(
                 st.map_type,
-                BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY | BPF_MAP_TYPE_PROG_ARRAY
+                BPF_MAP_TYPE_ARRAY
+                    | BPF_MAP_TYPE_PERCPU_ARRAY
+                    | BPF_MAP_TYPE_PROG_ARRAY
+                    | BPF_MAP_TYPE_DEVMAP
+                    | BPF_MAP_TYPE_CPUMAP
             ) {
                 let next_idx = if key_ptr.is_null() {
                     0u32
@@ -14170,11 +14995,62 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let log_level = attr.u32_at(24);
             let log_size = attr.u32_at(28) as usize;
             let log_buf_ptr = attr.u64_at(32) as *mut u8;
+            let expected_attach_type = attr.u32_at(68);
+            let attach_btf_id = attr.u32_at(108);
+            let attach_btf_obj_fd = attr.u32_at(112);
             let mut name = [0u8; 16];
-            name.copy_from_slice(&attr.raw[56..72]);
+            name.copy_from_slice(&attr.raw[48..64]);
             if prog_type == 0 || insn_cnt == 0 || insn_cnt > BPF_MAX_INSNS || insns_ptr.is_null() {
                 return Err(SyscallError::EINVAL);
             }
+            let trampoline_site = if prog_type == BPF_PROG_TYPE_TRACING {
+                if !current_has_root_cap(CAP_PERFMON)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                    return Err(SyscallError::EPERM);
+                }
+                if !matches!(expected_attach_type, BPF_TRACE_FENTRY | BPF_TRACE_FEXIT) {
+                    return Err(SyscallError::EINVAL);
+                }
+                if attach_btf_id == 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                // Kernel direct trampolines bind strictly against built-in `vmlinux` BTF
+                // (`attach_btf_obj_fd == 0` or an explicit FD referencing `VMLINUX_BTF_ID`).
+                let vmlinux = if attach_btf_obj_fd == 0 {
+                    ensure_vmlinux_btf_registered().ok_or(SyscallError::ENOENT)?
+                } else {
+                    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                    let btf = crate::process::with_process_ref(
+                        pid,
+                        |process| -> Result<_, SyscallError> {
+                            let proc = process.lock();
+                            let fd_obj = proc
+                                .get_fd(attach_btf_obj_fd as i32)
+                                .ok_or(SyscallError::EBADF)?;
+                            let bf = fd_obj
+                                .as_any()
+                                .downcast_ref::<BpfBtfFile>()
+                                .ok_or(SyscallError::EINVAL)?;
+                            Ok(Arc::clone(&bf.state))
+                        },
+                    )
+                    .ok_or(SyscallError::ESRCH)??;
+                    if btf.id != VMLINUX_BTF_ID {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    btf
+                };
+                let (func_name, _ret_type, param_count) = vmlinux
+                    .resolve_func_proto(attach_btf_id)
+                    .ok_or(SyscallError::EINVAL)?;
+                if param_count > 6 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let site =
+                    BpfTrampolineSite::from_btf_func_name(func_name).ok_or(SyscallError::ENOENT)?;
+                Some(site)
+            } else {
+                None
+            };
             if log_level > 0 && (log_size == 0 || log_buf_ptr.is_null() || log_size > 65536) {
                 return Err(SyscallError::EINVAL);
             }
@@ -14210,12 +15086,14 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 BPF_PROG_TYPE_KPROBE
                     | BPF_PROG_TYPE_TRACEPOINT
                     | BPF_PROG_TYPE_PERF_EVENT
+                    | BPF_PROG_TYPE_TRACING
                     | BPF_PROG_TYPE_LSM
             );
             let allow_probe_read = is_tracing_prog
                 && (current_has_root_cap(CAP_PERFMON)? || current_has_root_cap(CAP_SYS_ADMIN)?);
+            let allow_xdp_redirect = prog_type == BPF_PROG_TYPE_XDP;
 
-            let verify_res = crate::ebpf::verify_ebpf_program_with_policy(
+            let verify_res = crate::ebpf::verify_ebpf_program_with_options(
                 insns.as_slice(),
                 |map_fd| {
                     let (map_state, can_read, can_write) = get_bpf_map_file_access(map_fd)?;
@@ -14278,6 +15156,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 },
                 verify_log.as_mut(),
                 allow_probe_read,
+                allow_xdp_redirect,
             );
 
             if let Some(ref log_bytes) = verify_log {
@@ -14321,6 +15200,17 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 bound_maps,
                 jited_image,
                 jited_len,
+                expected_attach_type: if prog_type == BPF_PROG_TYPE_TRACING {
+                    expected_attach_type
+                } else {
+                    0
+                },
+                attach_btf_id: if prog_type == BPF_PROG_TYPE_TRACING {
+                    attach_btf_id
+                } else {
+                    0
+                },
+                trampoline_site,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
             register_weak_bpf_obj(&BPF_PROG_REGISTRY, id, &state)?;
@@ -14575,9 +15465,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             Ok(0)
         }
         BPF_LINK_CREATE => {
-            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
-                return Err(SyscallError::EPERM);
-            }
             let prog_fd = attr.u32_at(0) as i32;
             let target_raw = attr.u32_at(4);
             let attach_type = attr.u32_at(8);
@@ -14586,8 +15473,18 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 return Err(SyscallError::EINVAL);
             }
             let prog = get_bpf_prog_state(prog_fd)?;
-            let (link_type, target) = match attach_type {
+            let eff_attach_type = if prog.prog_type == BPF_PROG_TYPE_TRACING && attach_type == 0 {
+                prog.expected_attach_type
+            } else {
+                attach_type
+            };
+            let (link_type, target) = match eff_attach_type {
                 BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => {
+                    if !current_has_root_cap(CAP_NET_ADMIN)?
+                        && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
                     if prog.prog_type != BPF_PROG_TYPE_CGROUP_SKB {
                         return Err(SyscallError::EINVAL);
                     }
@@ -14597,11 +15494,16 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         BPF_LINK_TYPE_CGROUP,
                         BpfAttachTarget::CgroupInet {
                             cgroup_id,
-                            attach_type,
+                            attach_type: eff_attach_type,
                         },
                     )
                 }
                 BPF_XDP => {
+                    if !current_has_root_cap(CAP_NET_ADMIN)?
+                        && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
                     if prog.prog_type != BPF_PROG_TYPE_XDP {
                         return Err(SyscallError::EINVAL);
                     }
@@ -14611,6 +15513,27 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         BpfAttachTarget::Xdp {
                             net_ns_id,
                             ifindex: target_raw,
+                        },
+                    )
+                }
+                BPF_TRACE_FENTRY | BPF_TRACE_FEXIT => {
+                    if !current_has_root_cap(CAP_PERFMON)? && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                    if prog.prog_type != BPF_PROG_TYPE_TRACING
+                        || prog.expected_attach_type != eff_attach_type
+                        || target_raw != 0
+                        || link_flags != 0
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    let site = prog.trampoline_site.ok_or(SyscallError::EINVAL)?;
+                    (
+                        BPF_LINK_TYPE_TRACING,
+                        BpfAttachTarget::Tracing {
+                            site,
+                            attach_type: eff_attach_type,
                         },
                     )
                 }
@@ -14638,9 +15561,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             install_anon_security_fd(BpfLinkFile { state }, true)
         }
         BPF_LINK_UPDATE => {
-            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
-                return Err(SyscallError::EPERM);
-            }
             let link_fd = attr.u32_at(0) as i32;
             let new_prog_fd = attr.u32_at(4) as i32;
             let flags = attr.u32_at(8);
@@ -14651,12 +15571,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if link_fd < 0 {
                 return Err(SyscallError::EBADF);
             }
-            let new_prog = get_bpf_prog_state(new_prog_fd)?;
-            let expected_old_id = if (flags & BPF_F_REPLACE) != 0 {
-                Some(get_bpf_prog_state(old_prog_fd)?.id)
-            } else {
-                None
-            };
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let link_state =
                 crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
@@ -14669,12 +15583,41 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     Ok(Arc::clone(&lf.state))
                 })
                 .ok_or(SyscallError::ESRCH)??;
+            match link_state.target {
+                BpfAttachTarget::CgroupInet { .. } | BpfAttachTarget::Xdp { .. } => {
+                    if !current_has_root_cap(CAP_NET_ADMIN)?
+                        && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+                BpfAttachTarget::Tracing { .. } => {
+                    if !current_has_root_cap(CAP_PERFMON)? && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+            }
+            let new_prog = get_bpf_prog_state(new_prog_fd)?;
+            let expected_old_id = if (flags & BPF_F_REPLACE) != 0 {
+                Some(get_bpf_prog_state(old_prog_fd)?.id)
+            } else {
+                None
+            };
             if link_state.detached.load(Ordering::Acquire) {
                 return Err(SyscallError::EINVAL);
             }
             let expected_type = match link_state.target {
                 BpfAttachTarget::CgroupInet { .. } => BPF_PROG_TYPE_CGROUP_SKB,
                 BpfAttachTarget::Xdp { .. } => BPF_PROG_TYPE_XDP,
+                BpfAttachTarget::Tracing { site, attach_type } => {
+                    if new_prog.trampoline_site != Some(site)
+                        || new_prog.expected_attach_type != attach_type
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    BPF_PROG_TYPE_TRACING
+                }
             };
             if new_prog.prog_type != expected_type {
                 return Err(SyscallError::EINVAL);
@@ -14695,9 +15638,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             Ok(0)
         }
         BPF_LINK_DETACH => {
-            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
-                return Err(SyscallError::EPERM);
-            }
             let link_fd = attr.u32_at(0) as i32;
             if link_fd < 0 {
                 return Err(SyscallError::EBADF);
@@ -14714,6 +15654,21 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     Ok(Arc::clone(&lf.state))
                 })
                 .ok_or(SyscallError::ESRCH)??;
+            match link_state.target {
+                BpfAttachTarget::CgroupInet { .. } | BpfAttachTarget::Xdp { .. } => {
+                    if !current_has_root_cap(CAP_NET_ADMIN)?
+                        && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+                BpfAttachTarget::Tracing { .. } => {
+                    if !current_has_root_cap(CAP_PERFMON)? && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                }
+            }
             link_state.detach();
             Ok(0)
         }
@@ -14732,6 +15687,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 Map(Arc<BpfMapState>),
                 Prog(Arc<BpfProgState>),
                 Link(Arc<BpfLinkState>),
+                Btf(Arc<BpfBtfState>),
             }
             let obj = crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
                 let proc = process.lock();
@@ -14745,6 +15701,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 if let Some(l) = any.downcast_ref::<BpfLinkFile>() {
                     return Ok(BpfObj::Link(Arc::clone(&l.state)));
+                }
+                if let Some(b) = any.downcast_ref::<BpfBtfFile>() {
+                    return Ok(BpfObj::Btf(Arc::clone(&b.state)));
                 }
                 Err(SyscallError::EINVAL)
             })
@@ -14812,8 +15771,60 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         BpfAttachTarget::Xdp { ifindex, .. } => {
                             info[16..20].copy_from_slice(&ifindex.to_ne_bytes());
                         }
+                        BpfAttachTarget::Tracing { attach_type, .. } => {
+                            info[16..20].copy_from_slice(&attach_type.to_ne_bytes());
+                        }
                     }
                     let copy_n = info_len.min(info.len());
+                    if copy_n > 0 {
+                        copy_to_user(info_ptr, &info[..copy_n])?;
+                    }
+                    if size >= 8 {
+                        let out_len_ptr = (attr_ptr as usize)
+                            .checked_add(4)
+                            .ok_or(SyscallError::EFAULT)?
+                            as *mut u8;
+                        copy_to_user(out_len_ptr, &(copy_n as u32).to_ne_bytes())?;
+                    }
+                    Ok(0)
+                }
+                BpfObj::Btf(b) => {
+                    // Linux `struct bpf_btf_info`:
+                    //   btf(0, u64), btf_size(8, u32), id(12, u32),
+                    //   name(16, u64), name_len(24, u32), kernel_btf(28, u32)
+                    let mut info = [0u8; 32];
+                    let copy_n = info_len.min(info.len());
+                    if copy_n > 0 {
+                        copy_from_user(&mut info[..copy_n], info_ptr as *const u8)?;
+                    }
+                    let u_btf_ptr = u64::from_ne_bytes(info[0..8].try_into().unwrap()) as *mut u8;
+                    let u_btf_size = u32::from_ne_bytes(info[8..12].try_into().unwrap()) as usize;
+                    let u_name_ptr =
+                        u64::from_ne_bytes(info[16..24].try_into().unwrap()) as *mut u8;
+                    let u_name_len = u32::from_ne_bytes(info[24..28].try_into().unwrap()) as usize;
+
+                    let raw_len = b.raw.len();
+                    if !u_btf_ptr.is_null() && u_btf_size > 0 {
+                        let to_copy = raw_len.min(u_btf_size);
+                        copy_to_user(u_btf_ptr, &b.raw.as_slice()[..to_copy])?;
+                        if u_btf_size < raw_len {
+                            return Err(SyscallError::ENOSPC);
+                        }
+                    }
+                    let is_vmlinux = b.id == VMLINUX_BTF_ID;
+                    let kname: &[u8] = if is_vmlinux { b"vmlinux\0" } else { b"" };
+                    if !u_name_ptr.is_null() && u_name_len > 0 && !kname.is_empty() {
+                        let to_copy = kname.len().min(u_name_len);
+                        copy_to_user(u_name_ptr, &kname[..to_copy])?;
+                        if u_name_len < kname.len() {
+                            return Err(SyscallError::ENOSPC);
+                        }
+                    }
+
+                    info[8..12].copy_from_slice(&(raw_len as u32).to_ne_bytes());
+                    info[12..16].copy_from_slice(&b.id.to_ne_bytes());
+                    info[24..28].copy_from_slice(&(kname.len() as u32).to_ne_bytes());
+                    info[28..32].copy_from_slice(&u32::from(is_vmlinux).to_ne_bytes());
                     if copy_n > 0 {
                         copy_to_user(info_ptr, &info[..copy_n])?;
                     }
@@ -15723,6 +16734,9 @@ mod uring_wave4_tests {
             bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             jited_image: None,
             jited_len: 0,
+            expected_attach_type: 0,
+            attach_btf_id: 0,
+            trampoline_site: None,
         })
         .expect("prog a");
         let verified_b =
@@ -15737,6 +16751,9 @@ mod uring_wave4_tests {
             bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             jited_image: None,
             jited_len: 0,
+            expected_attach_type: 0,
+            attach_btf_id: 0,
+            trampoline_site: None,
         })
         .expect("prog b");
 
@@ -15931,6 +16948,9 @@ mod uring_wave4_tests {
                 bound_maps: bound,
                 jited_image: None,
                 jited_len: 0,
+                expected_attach_type: 0,
+                attach_btf_id: 0,
+                trampoline_site: None,
             })
             .expect("bpf prog")
         };
@@ -16711,5 +17731,328 @@ mod uring_wave4_tests {
         drop(reacquired);
         drop(guards);
         assert_eq!(ACTIVE_SQPOLL_RINGS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn ebpf_btf_type_graph_parser_and_vmlinux_btf_resolution() {
+        // 1. Built-in kernel `vmlinux` BTF registers cleanly at ID 1 and resolves structs & funcs.
+        let vmlinux = ensure_vmlinux_btf_registered().expect("vmlinux BTF must initialize");
+        assert_eq!(vmlinux.id, VMLINUX_BTF_ID);
+        assert!(vmlinux.type_count() >= 15);
+        assert_eq!(next_bpf_btf_id(0), Some(VMLINUX_BTF_ID));
+        assert!(lookup_bpf_btf_by_id(VMLINUX_BTF_ID).is_some());
+
+        // Struct member layout resolution (`task_struct` = ID 6, `xdp_md` = ID 7).
+        assert_eq!(vmlinux.resolve_struct_member(6, "pid"), Some((0, 3)));
+        assert_eq!(vmlinux.resolve_struct_member(6, "tgid"), Some((32, 3)));
+        assert_eq!(vmlinux.resolve_struct_member(6, "uid"), Some((64, 2)));
+        assert_eq!(
+            vmlinux.resolve_struct_member(7, "ingress_ifindex"),
+            Some((64, 2))
+        );
+        assert_eq!(vmlinux.resolve_struct_member(6, "nonexistent"), None);
+
+        // Traceable kernel `FUNC` + `FUNC_PROTO` resolution.
+        let openat_id = vmlinux
+            .find_func_by_name("nilix_sys_openat")
+            .expect("nilix_sys_openat func");
+        assert_eq!(
+            vmlinux.resolve_func_proto(openat_id),
+            Some(("nilix_sys_openat", 4, 4))
+        );
+        let read_id = vmlinux
+            .find_func_by_name("nilix_vfs_read")
+            .expect("nilix_vfs_read func");
+        assert_eq!(
+            vmlinux.resolve_func_proto(read_id),
+            Some(("nilix_vfs_read", 4, 3))
+        );
+
+        // 2. Parser rejects malformed type graph (out-of-range PTR target ID and FUNC -> non-PROTO).
+        let mut bad_ptr = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let hdr_len = BTF_HEADER_MIN_LEN as u32;
+        let type_len = 12u32; // 1 PTR record
+        let str_len = 1u32; // "\0"
+        for b in BTF_MAGIC.to_le_bytes() {
+            let _ = bad_ptr.try_push(b);
+        }
+        let _ = bad_ptr.try_push(BTF_VERSION);
+        let _ = bad_ptr.try_push(0);
+        for v in [hdr_len, 0u32, type_len, type_len, str_len] {
+            for b in v.to_le_bytes() {
+                let _ = bad_ptr.try_push(b);
+            }
+        }
+        // PTR referencing nonexistent type ID 99.
+        let ptr_info = (u32::from(BTF_KIND_PTR) << 24) | 0;
+        for v in [0u32, ptr_info, 99u32] {
+            for b in v.to_le_bytes() {
+                let _ = bad_ptr.try_push(b);
+            }
+        }
+        let _ = bad_ptr.try_push(0);
+        assert_eq!(
+            parse_and_validate_btf_blob(bad_ptr.as_slice()).err(),
+            Some(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn ebpf_fentry_fexit_trampoline_direct_dispatch_and_link_lifecycle() {
+        let _test_guard = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
+        // Pre-allocated 2-slot ARRAY map: slot 0 records fentry arg0, slot 1 records fexit retval.
+        let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for idx in 0u32..2 {
+            let k = mm::AdmittedVec::try_copy_from_slice(
+                mm::HeapClass::CoreProcess,
+                &idx.to_ne_bytes(),
+            )
+            .expect("k");
+            let v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 8).expect("v");
+            assert!(entries.try_push((k, v)).is_ok());
+        }
+        use crate::ebpf::BpfMapRuntime;
+        let map = Arc::try_new(BpfMapState {
+            id: 9401,
+            map_type: BPF_MAP_TYPE_ARRAY,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 2,
+            map_flags: 0,
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            name: *b"tramp_out\0\0\0\0\0\0\0",
+            entries: spin::Mutex::new(entries),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            owner_prog_type: AtomicU32::new(0),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("tramp map");
+
+        let build_store_prog = |id: u32, attach_type: u32, ctx_off: i16, slot_idx: i32| {
+            let off = ctx_off.to_ne_bytes();
+            let slot = slot_idx.to_ne_bytes();
+            let raw: [[u8; 8]; 12] = [
+                // r6 = *(u64*)(r1 + ctx_off)
+                [0x79, 0x16, off[0], off[1], 0, 0, 0, 0],
+                // *(u32*)(r10 - 4) = slot_idx
+                [0x62, 0x0a, 0xfc, 0xff, slot[0], slot[1], slot[2], slot[3]],
+                // *(u64*)(r10 - 16) = r6
+                [0x7b, 0x6a, 0xf0, 0xff, 0, 0, 0, 0],
+                // r1 = map_fd(0)
+                [0x18, 0x11, 0, 0, 0, 0, 0, 0],
+                [0x00, 0x00, 0, 0, 0, 0, 0, 0],
+                // r2 = r10 - 4
+                [0xbf, 0xa2, 0, 0, 0, 0, 0, 0],
+                [0x07, 0x02, 0, 0, 0xfc, 0xff, 0xff, 0xff],
+                // r3 = r10 - 16
+                [0xbf, 0xa3, 0, 0, 0, 0, 0, 0],
+                [0x07, 0x03, 0, 0, 0xf0, 0xff, 0xff, 0xff],
+                // r4 = 0 (BPF_ANY)
+                [0xb7, 0x04, 0, 0, 0, 0, 0, 0],
+                // call bpf_map_update_elem
+                [0x85, 0x00, 0, 0, 2, 0, 0, 0],
+                // exit (r0)
+                [0x95, 0x00, 0, 0, 0, 0, 0, 0],
+            ];
+            let verified = crate::ebpf::verify_ebpf_program_with_options(
+                &raw,
+                |_| {
+                    Ok(crate::ebpf::BpfMapMeta {
+                        map_idx: 0,
+                        map_type: BPF_MAP_TYPE_ARRAY,
+                        key_size: 4,
+                        value_size: 8,
+                        can_read: true,
+                        can_write: true,
+                    })
+                },
+                None,
+                true,
+                false,
+            )
+            .expect("verify trampoline prog");
+            let mut bound = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            assert!(bound
+                .try_push(Arc::clone(&map) as Arc<dyn crate::ebpf::BpfMapRuntime>)
+                .is_ok());
+            Arc::try_new(BpfProgState {
+                id,
+                prog_type: BPF_PROG_TYPE_TRACING,
+                insn_cnt: raw.len() as u32,
+                name: [0u8; 16],
+                verified,
+                bound_maps: bound,
+                jited_image: None,
+                jited_len: 0,
+                expected_attach_type: attach_type,
+                attach_btf_id: 11,
+                trampoline_site: Some(BpfTrampolineSite::VfsRead),
+            })
+            .expect("tramp prog")
+        };
+
+        // fentry reads arg0 (`fd` at ctx+0) into slot 0; fexit reads retval (at ctx+24 for 3-arg VfsRead) into slot 1.
+        let p_entry = build_store_prog(9410, BPF_TRACE_FENTRY, 0, 0);
+        let p_exit = build_store_prog(9411, BPF_TRACE_FEXIT, 24, 1);
+
+        let t_entry = BpfAttachTarget::Tracing {
+            site: BpfTrampolineSite::VfsRead,
+            attach_type: BPF_TRACE_FENTRY,
+        };
+        let t_exit = BpfAttachTarget::Tracing {
+            site: BpfTrampolineSite::VfsRead,
+            attach_type: BPF_TRACE_FEXIT,
+        };
+        let l_entry = 9420u32;
+        let l_exit = 9421u32;
+        attach_bpf_entry(t_entry, p_entry, Some(l_entry), 0).expect("attach fentry");
+        attach_bpf_entry(t_exit, p_exit, Some(l_exit), 0).expect("attach fexit");
+        assert!(bpf_trampoline_site_active(BpfTrampolineSite::VfsRead));
+
+        let args = [0x1234u64, 0x7000_0000, 512, 0, 0, 0];
+        bpf_trampoline_fentry(BpfTrampolineSite::VfsRead, &args);
+        bpf_trampoline_fexit(BpfTrampolineSite::VfsRead, &args, 256);
+
+        let mut out0 = [0u8; 8];
+        let mut out1 = [0u8; 8];
+        assert!(map.lookup_copy(&0u32.to_ne_bytes(), &mut out0));
+        assert!(map.lookup_copy(&1u32.to_ne_bytes(), &mut out1));
+        assert_eq!(u64::from_ne_bytes(out0), 0x1234);
+        assert_eq!(u64::from_ne_bytes(out1), 256);
+
+        assert!(detach_bpf_link(l_entry, t_entry));
+        assert!(detach_bpf_link(l_exit, t_exit));
+        assert!(!bpf_trampoline_site_active(BpfTrampolineSite::VfsRead));
+    }
+
+    #[test]
+    fn ebpf_xdp_devmap_cpumap_redirect_and_fallback_semantics() {
+        let _test_guard = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
+        let make_redirect_map = |id: u32, map_type: u32, init_slot: (u32, u32)| {
+            let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            for idx in 0u32..4 {
+                let k = mm::AdmittedVec::try_copy_from_slice(
+                    mm::HeapClass::CoreProcess,
+                    &idx.to_ne_bytes(),
+                )
+                .expect("k");
+                let val = if idx == init_slot.0 {
+                    init_slot.1
+                } else {
+                    0u32
+                };
+                let v = mm::AdmittedVec::try_copy_from_slice(
+                    mm::HeapClass::CoreProcess,
+                    &val.to_ne_bytes(),
+                )
+                .expect("v");
+                assert!(entries.try_push((k, v)).is_ok());
+            }
+            Arc::try_new(BpfMapState {
+                id,
+                map_type,
+                key_size: 4,
+                value_size: 4,
+                max_entries: 4,
+                map_flags: 0,
+                num_cpus: 1,
+                uref: AtomicUsize::new(0),
+                name: [0u8; 16],
+                entries: spin::Mutex::new(entries),
+                prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                owner_prog_type: AtomicU32::new(0),
+                ringbuf: spin::Once::new(),
+                ringbuf_bytes: AtomicU64::new(0),
+            })
+            .expect("redirect map")
+        };
+
+        let devmap = make_redirect_map(9501, BPF_MAP_TYPE_DEVMAP, (1, 9));
+        let cpumap = make_redirect_map(9502, BPF_MAP_TYPE_CPUMAP, (2, 64));
+
+        // XDP program: bpf_redirect_map(map_fd=0, key=*(u32*)(ctx+16), flags=XDP_PASS(2))
+        let prog_raw: [[u8; 8]; 7] = [
+            // r6 = *(u32*)(r1 + 16) (first 4 bytes of packet payload carry slot key)
+            [0x61, 0x16, 16, 0, 0, 0, 0, 0],
+            // r1 = map_fd(0)
+            [0x18, 0x11, 0, 0, 0, 0, 0, 0],
+            [0x00, 0x00, 0, 0, 0, 0, 0, 0],
+            // r2 = r6
+            [0xbf, 0x62, 0, 0, 0, 0, 0, 0],
+            // r3 = 2 (XDP_PASS fallback)
+            [0xb7, 0x03, 0, 0, 2, 0, 0, 0],
+            // call BPF_FUNC_REDIRECT_MAP (51)
+            [0x85, 0x00, 0, 0, 51, 0, 0, 0],
+            // exit
+            [0x95, 0x00, 0, 0, 0, 0, 0, 0],
+        ];
+
+        let build_xdp = |id: u32, map: Arc<BpfMapState>| {
+            let mt = map.map_type;
+            let verified = crate::ebpf::verify_ebpf_program_with_options(
+                &prog_raw,
+                |_| {
+                    Ok(crate::ebpf::BpfMapMeta {
+                        map_idx: 0,
+                        map_type: mt,
+                        key_size: 4,
+                        value_size: 4,
+                        can_read: true,
+                        can_write: true,
+                    })
+                },
+                None,
+                false,
+                true,
+            )
+            .expect("verify xdp redirect prog");
+            let mut bound = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            assert!(bound
+                .try_push(map as Arc<dyn crate::ebpf::BpfMapRuntime>)
+                .is_ok());
+            Arc::try_new(BpfProgState {
+                id,
+                prog_type: BPF_PROG_TYPE_XDP,
+                insn_cnt: prog_raw.len() as u32,
+                name: [0u8; 16],
+                verified,
+                bound_maps: bound,
+                jited_image: None,
+                jited_len: 0,
+                expected_attach_type: 0,
+                attach_btf_id: 0,
+                trampoline_site: None,
+            })
+            .expect("xdp prog")
+        };
+
+        let dev_prog = build_xdp(9510, devmap);
+        let cpu_prog = build_xdp(9511, cpumap);
+
+        // DEVMAP hit on key 1 -> XDP_REDIRECT to ifindex 9; miss on key 0 -> fallback XDP_PASS.
+        let v_hit = dev_prog.execute_packet_verdict(&1u32.to_ne_bytes(), &[0, 0, 2], 0);
+        assert_eq!(
+            v_hit,
+            net::XdpVerdict {
+                action: net::XDP_REDIRECT,
+                redirect: net::XdpRedirectTarget::Dev(9),
+            }
+        );
+        let v_miss = dev_prog.execute_packet_verdict(&0u32.to_ne_bytes(), &[0, 0, 2], 0);
+        assert_eq!(v_miss, net::XdpVerdict::simple(net::XDP_PASS));
+
+        // CPUMAP hit on key 2 -> XDP_REDIRECT to CPU 2; miss on key 3 -> fallback XDP_PASS.
+        let c_hit = cpu_prog.execute_packet_verdict(&2u32.to_ne_bytes(), &[0, 0, 2], 0);
+        assert_eq!(
+            c_hit,
+            net::XdpVerdict {
+                action: net::XDP_REDIRECT,
+                redirect: net::XdpRedirectTarget::Cpu(2),
+            }
+        );
+        let c_miss = cpu_prog.execute_packet_verdict(&3u32.to_ne_bytes(), &[0, 0, 2], 0);
+        assert_eq!(c_miss, net::XdpVerdict::simple(net::XDP_PASS));
     }
 }

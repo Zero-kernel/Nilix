@@ -495,6 +495,35 @@ pub const XDP_PASS: u32 = 2;
 pub const XDP_TX: u32 = 3;
 pub const XDP_REDIRECT: u32 = 4;
 
+/// Target selected by `bpf_redirect` or `bpf_redirect_map` (`DEVMAP` / `CPUMAP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XdpRedirectTarget {
+    /// No redirect target recorded.
+    None,
+    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`).
+    Dev(u32),
+    /// Redirect Ethernet frame onto `SOFTNET_DATA[cpu]` (`CPUMAP`).
+    Cpu(usize),
+}
+
+/// Complete XDP program verdict combining the Linux `xdp_action` return code
+/// with any redirect target populated by `bpf_redirect` / `bpf_redirect_map`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XdpVerdict {
+    pub action: u32,
+    pub redirect: XdpRedirectTarget,
+}
+
+impl XdpVerdict {
+    #[inline]
+    pub const fn simple(action: u32) -> Self {
+        Self {
+            action,
+            redirect: XdpRedirectTarget::None,
+        }
+    }
+}
+
 /// Registered dataplane hooks for XDP and cgroup INET eBPF programs.
 ///
 /// All methods MUST be safe to call under Level-8 net locks (never acquiring Level-5
@@ -504,6 +533,10 @@ pub trait BpfNetHooks: Send + Sync {
     fn has_active_xdp(&self) -> bool;
     /// Run XDP program attached to `(net_ns_id, ifindex)` on ingress frame.
     fn run_xdp(&self, net_ns_id: u64, ifindex: u32, frame: &[u8]) -> u32;
+    /// Run XDP program and return both the action and any `DEVMAP`/`CPUMAP` redirect target.
+    fn run_xdp_verdict(&self, net_ns_id: u64, ifindex: u32, frame: &[u8]) -> XdpVerdict {
+        XdpVerdict::simple(self.run_xdp(net_ns_id, ifindex, frame))
+    }
     /// Fast-path check: true iff at least one cgroup INET eBPF program is attached.
     fn has_active_cgroup_inet(&self) -> bool;
     /// Run cgroup INET ingress filter(s) for `cgroup_id` (and ancestors). Returns `true` to allow.

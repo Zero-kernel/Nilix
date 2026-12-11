@@ -1255,6 +1255,11 @@ fn try_dispatch_tier1_leaf(
             }
         }
         0 => {
+            if uring_security::bpf_trampoline_site_active(
+                uring_security::BpfTrampolineSite::VfsRead,
+            ) {
+                return None;
+            }
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let tg_ptr = slot.thread_group_ptr();
@@ -1276,6 +1281,11 @@ fn try_dispatch_tier1_leaf(
             }
         }
         1 => {
+            if uring_security::bpf_trampoline_site_active(
+                uring_security::BpfTrampolineSite::VfsWrite,
+            ) {
+                return None;
+            }
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             if !slot.verify_seqlock() {
@@ -2465,6 +2475,11 @@ fn try_dispatch_tier1_leaf(
             }
         }
         257 => {
+            if uring_security::bpf_trampoline_site_active(
+                uring_security::BpfTrampolineSite::SysOpenat,
+            ) {
+                return None;
+            }
             if !slot.root_abs_fast() {
                 return None;
             }
