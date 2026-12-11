@@ -352,6 +352,19 @@ fn rollback_migrate_wp(
     }
 }
 
+/// Outcome of migrating a user virtual page to a target NUMA node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumaMigrateError {
+    /// Virtual address is not mapped or not present in user page tables (`-ENOENT`).
+    NotResident,
+    /// Page is shared / multi-mapped and cannot be moved privately (`-EACCES`).
+    SharedNotAllowed,
+    /// Destination NUMA node has no free frames (`-ENOMEM`).
+    NoMem,
+    /// Page is pinned, huge, file-backed, or contended (`-EBUSY`).
+    Busy,
+}
+
 /// Migrate a single sole-owner private anonymous 4 KiB frame at `src_phys` into
 /// the freshly allocated zeroed destination frame `dst_frame`.
 ///
@@ -361,6 +374,150 @@ fn rollback_migrate_wp(
 /// page table + `rmap`, cross-CPU TLB shootdown has completed, and `src_phys`
 /// has been released and returned to buddy.
 pub fn migrate_anon_page(src_phys: u64, dst_frame: PhysFrame<Size4KiB>) -> MigrateOutcome {
+    let dst_phys = dst_frame.start_address().as_u64();
+    if src_phys == 0 || (src_phys & 0xfff) != 0 || src_phys == dst_phys {
+        mm::buddy_allocator::free_physical_pages_batch(&[dst_frame]);
+        return MigrateOutcome::NotEligible;
+    }
+
+    let Some((orig_root_phys, va)) = rmap_sole_private_anon_4k(src_phys) else {
+        mm::buddy_allocator::free_physical_pages_batch(&[dst_frame]);
+        return MigrateOutcome::NotEligible;
+    };
+    let Some(process) = find_live_process_by_memory_space(orig_root_phys as usize) else {
+        mm::buddy_allocator::free_physical_pages_batch(&[dst_frame]);
+        return MigrateOutcome::Contended;
+    };
+
+    migrate_anon_page_inner(process, orig_root_phys, va, src_phys, dst_frame)
+}
+
+/// Migrate a single user virtual page `va` in `target` onto `target_node`.
+///
+/// Returns `Ok(target_node)` immediately when the resident page is already on
+/// `target_node`, or after migrating a sole-owner private anonymous 4 KiB frame
+/// via the `PTE_SWAP_WP` quiesce + cross-CPU TLB shootdown path.
+pub fn migrate_user_va_to_numa_node(
+    target: &ProcessArc,
+    va: usize,
+    target_node: u16,
+) -> Result<u16, NumaMigrateError> {
+    const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
+    if va >= USER_SPACE_TOP {
+        return Err(NumaMigrateError::NotResident);
+    }
+    let va_page = va & !0xfff;
+    let virt = VirtAddr::new(va_page as u64);
+
+    for attempt in 0..3 {
+        // Step 0: Inspect current residency, NUMA node, and private-anon eligibility.
+        let inspected: Result<(u64, u64, u16), Result<u16, NumaMigrateError>> = {
+            let proc = target.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+                Err(Err(NumaMigrateError::NotResident))
+            } else {
+                let root_phys = proc.memory_space as u64;
+                if root_phys == 0 {
+                    Err(Err(NumaMigrateError::NotResident))
+                } else {
+                    let mm_guard = proc.mm.lock();
+                    let leaf_info = unsafe {
+                        mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                            mgr.inspect_user_leaf(virt)
+                        })
+                    }
+                    .flatten();
+                    match leaf_info {
+                        None => Err(Err(NumaMigrateError::NotResident)),
+                        Some(mm::page_table::UserLeafEntry::Huge2M { frame, flags }) => {
+                            if !flags
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                Err(Err(NumaMigrateError::NotResident))
+                            } else {
+                                let cur_node =
+                                    mm::numa::node_for_phys_addr(frame.start_address().as_u64());
+                                if cur_node == target_node {
+                                    Err(Ok(target_node))
+                                } else {
+                                    Err(Err(NumaMigrateError::Busy))
+                                }
+                            }
+                        }
+                        Some(mm::page_table::UserLeafEntry::Leaf4K { frame, flags }) => {
+                            if !flags
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                Err(Err(NumaMigrateError::NotResident))
+                            } else {
+                                let src_phys = frame.start_address().as_u64();
+                                let cur_node = mm::numa::node_for_phys_addr(src_phys);
+                                if cur_node == target_node {
+                                    Err(Ok(target_node))
+                                } else if crate::vdso::is_shared_frame(frame)
+                                    || !PAGE_REF_COUNT.is_sole_owner(src_phys as usize)
+                                {
+                                    Err(Err(NumaMigrateError::SharedNotAllowed))
+                                } else if vma_allows_anon_migration(&mm_guard, va_page).is_none()
+                                    || rmap_sole_private_anon_4k(src_phys)
+                                        != Some((root_phys, va_page))
+                                {
+                                    Err(Err(NumaMigrateError::Busy))
+                                } else {
+                                    Ok((root_phys, src_phys, cur_node))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let (orig_root_phys, src_phys, cur_node) = match inspected {
+            Ok(v) => v,
+            Err(done) => return done,
+        };
+
+        // Allocate a fresh zeroed frame strictly on `target_node` outside all MM locks.
+        let dst_frame = match mm::buddy_allocator::alloc_zeroed_order0_on_node_blocking(target_node)
+        {
+            Ok(f) => f,
+            Err(mm::buddy_allocator::AllocError::Exhausted) => {
+                return Err(NumaMigrateError::NoMem);
+            }
+            Err(_) => return Err(NumaMigrateError::Busy),
+        };
+
+        match migrate_anon_page_inner(
+            Arc::clone(target),
+            orig_root_phys,
+            va_page,
+            src_phys,
+            dst_frame,
+        ) {
+            MigrateOutcome::Migrated => {
+                mm::numa::record_numa_migration(cur_node, target_node);
+                return Ok(target_node);
+            }
+            MigrateOutcome::NotEligible => return Err(NumaMigrateError::Busy),
+            MigrateOutcome::Contended => {
+                if attempt < 2 {
+                    crate::scheduler_hook::cond_resched();
+                }
+            }
+        }
+    }
+
+    Err(NumaMigrateError::Busy)
+}
+
+fn migrate_anon_page_inner(
+    process: ProcessArc,
+    orig_root_phys: u64,
+    va: usize,
+    src_phys: u64,
+    dst_frame: PhysFrame<Size4KiB>,
+) -> MigrateOutcome {
     struct DstFrameGuard {
         frame: Option<PhysFrame<Size4KiB>>,
     }
@@ -380,18 +537,13 @@ pub fn migrate_anon_page(src_phys: u64, dst_frame: PhysFrame<Size4KiB>) -> Migra
     if src_phys == 0 || (src_phys & 0xfff) != 0 || src_phys == dst_phys {
         return MigrateOutcome::NotEligible;
     }
-
-    let Some((orig_root_phys, va)) = rmap_sole_private_anon_4k(src_phys) else {
+    if rmap_sole_private_anon_4k(src_phys) != Some((orig_root_phys, va)) {
         return MigrateOutcome::NotEligible;
-    };
+    }
     let src_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(src_phys));
     if crate::vdso::is_shared_frame(src_frame) || !PAGE_REF_COUNT.is_sole_owner(src_phys as usize) {
         return MigrateOutcome::NotEligible;
     }
-
-    let Some(process) = find_live_process_by_memory_space(orig_root_phys as usize) else {
-        return MigrateOutcome::Contended;
-    };
 
     // Step 1a: Claim `mm.swap_out_in_progress` and activate global `PTE_SWAP_WP`
     // slow-path tracking so fork, mremap, mprotect, ptrace, process_vm_writev,
@@ -731,10 +883,12 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
                 scan_window = 1;
                 break;
             }
-            let Ok(dst_frame) = mm::buddy_allocator::alloc_order0_frame_excluding_range(
+            let src_node = mm::numa::node_for_phys_addr(src_phys);
+            let Ok(dst_frame) = mm::buddy_allocator::alloc_order0_frame_excluding_range_on_node(
                 scan.block_phys,
                 exclude_end,
                 target_order,
+                src_node,
             ) else {
                 break;
             };

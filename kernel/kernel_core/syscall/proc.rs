@@ -2758,6 +2758,14 @@ fn sys_clone_with_extra(
         child.personality = parent.personality;
         child.ioprio = parent.ioprio;
         child.numa_mempolicy = parent.numa_mempolicy;
+        child.numa_nodemask = parent.numa_nodemask;
+        child.numa_home_node = parent.numa_home_node;
+        child.numa_interleave_cursor.store(
+            parent
+                .numa_interleave_cursor
+                .load(core::sync::atomic::Ordering::Relaxed),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         child.session_keyring = parent.session_keyring;
         child.spec_ctrl_flags.store(
             parent

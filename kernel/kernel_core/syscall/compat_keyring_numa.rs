@@ -1002,7 +1002,7 @@ pub(super) fn sys_epoll_wait_old() -> SyscallResult {
 }
 
 // ============================================================================
-// 2. Memory Protection Keys (329-331) & Single-Node NUMA Policy (237-239, 256, 279, 450)
+// 2. Memory Protection Keys (329-331) & Multi-Node NUMA Policy/Migration (237-239, 256, 279, 450)
 // ============================================================================
 
 /// pkey_alloc(330) - allocate a memory protection key (requires hardware PKU).
@@ -1027,33 +1027,70 @@ pub(super) fn sys_pkey_mprotect(addr: usize, len: usize, prot: i32, pkey: i32) -
     Err(SyscallError::EINVAL)
 }
 
-fn validate_single_node_mask(nodemask: *const u64, maxnode: usize) -> Result<bool, SyscallError> {
+/// Parse and validate a user NUMA nodemask against the active online node mask.
+///
+/// Follows Linux `get_nodes()` ABI (`maxnode` is `max_node_id + 1`, with compatibility
+/// for callers passing `maxnode == 1` for single-node bit 0). Any set bit outside
+/// `mm::numa::online_nodes_mask()` is rejected with `EINVAL`.
+fn parse_numa_nodemask(nodemask: *const u64, maxnode: usize) -> Result<u64, SyscallError> {
     if nodemask.is_null() || maxnode == 0 {
-        return Ok(false);
+        return Ok(0);
     }
     if maxnode > 1024 {
         return Err(SyscallError::EINVAL);
     }
-    let words = (maxnode - 1).div_ceil(64).max(1);
-    let mut has_node0 = false;
+    let valid_bits = if maxnode == 1 { 1 } else { maxnode - 1 };
+    let words = valid_bits.div_ceil(64).max(1);
+    let online_nodes = mm::numa::online_nodes_mask();
+    let mut result_mask = 0u64;
     for i in 0..words {
         let mut raw = [0u8; 8];
         let ptr = (nodemask as usize)
             .checked_add(i * 8)
             .ok_or(SyscallError::EFAULT)? as *const u8;
         copy_from_user(&mut raw, ptr)?;
-        let word = u64::from_ne_bytes(raw);
-        let online_nodes = mm::numa::online_nodes_mask();
+        let bits_before = i * 64;
+        let rem_bits = valid_bits.saturating_sub(bits_before);
+        let word_mask = if rem_bits >= 64 {
+            u64::MAX
+        } else if rem_bits == 0 {
+            0
+        } else {
+            (1u64 << rem_bits) - 1
+        };
+        let word = u64::from_ne_bytes(raw) & word_mask;
         if i == 0 {
             if (word & !online_nodes) != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            has_node0 = (word & online_nodes) != 0;
+            result_mask = word;
         } else if word != 0 {
             return Err(SyscallError::EINVAL);
         }
     }
-    Ok(has_node0)
+    Ok(result_mask)
+}
+
+/// Normalize and validate `(pure_mode, raw_nodemask)` per Linux `mbind`/`set_mempolicy` rules.
+pub(super) fn normalize_policy_nodemask(mode: u32, raw_mask: u64) -> Result<u64, SyscallError> {
+    match mode {
+        mm::numa::MPOL_DEFAULT | mm::numa::MPOL_LOCAL => Ok(0),
+        mm::numa::MPOL_PREFERRED => {
+            if raw_mask == 0 {
+                Ok(0)
+            } else {
+                Ok(1u64 << raw_mask.trailing_zeros())
+            }
+        }
+        mm::numa::MPOL_BIND | mm::numa::MPOL_INTERLEAVE => {
+            if raw_mask == 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                Ok(raw_mask)
+            }
+        }
+        _ => Err(SyscallError::EINVAL),
+    }
 }
 
 pub(super) fn validate_mpol_mode(mode: i32) -> Result<u32, SyscallError> {
@@ -1066,6 +1103,84 @@ pub(super) fn validate_mpol_mode(mode: i32) -> Result<u32, SyscallError> {
         return Err(SyscallError::EINVAL);
     }
     Ok(pure_mode as u32)
+}
+
+/// Update `mm.mbind_policies` over `[addr, end)` with `new_entry`, splitting any overlapping
+/// ranges cleanly while enforcing `MAX_MBIND_RANGES`.
+fn apply_mbind_policy_range(
+    policies: &mut mm::AdmittedVec<crate::process::MbindPolicyRange>,
+    new_entry: crate::process::MbindPolicyRange,
+) -> Result<(), SyscallError> {
+    const MAX_MBIND_RANGES: usize = 64;
+    let addr = new_entry.start;
+    let end = new_entry.end;
+    // `MPOL_DEFAULT` removes any VMA-specific policy override over `[addr, end)` so
+    // the range reverts to inheriting the calling thread's current policy.
+    let clear_override = new_entry.mode == mm::numa::MPOL_DEFAULT
+        && new_entry.home_node == mm::numa::MPOL_HOME_NODE_UNSET;
+
+    let mut exact_idx = None;
+    let mut any_overlap = false;
+    for (idx, r) in policies.as_slice().iter().enumerate() {
+        if r.start == addr && r.end == end && !any_overlap {
+            exact_idx = Some(idx);
+            any_overlap = true;
+        } else if !(r.end <= addr || r.start >= end) {
+            exact_idx = None;
+            any_overlap = true;
+            break;
+        }
+    }
+    if let Some(idx) = exact_idx {
+        if clear_override {
+            let _ = policies.remove(idx);
+        } else {
+            policies.as_mut_slice()[idx] = new_entry;
+        }
+        return Ok(());
+    }
+    if !any_overlap {
+        if clear_override {
+            return Ok(());
+        }
+        if policies.len() >= MAX_MBIND_RANGES {
+            return Err(SyscallError::ENOMEM);
+        }
+        policies
+            .try_push(new_entry)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        return Ok(());
+    }
+
+    let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    for &r in policies.as_slice() {
+        if r.end <= addr || r.start >= end {
+            updated.try_push(r).map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            if r.start < addr {
+                updated
+                    .try_push(crate::process::MbindPolicyRange { end: addr, ..r })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            if r.end > end {
+                updated
+                    .try_push(crate::process::MbindPolicyRange { start: end, ..r })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+    }
+    if !clear_override {
+        if updated.len() >= MAX_MBIND_RANGES {
+            return Err(SyscallError::ENOMEM);
+        }
+        updated
+            .try_push(new_entry)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    } else if updated.len() > MAX_MBIND_RANGES {
+        return Err(SyscallError::ENOMEM);
+    }
+    *policies = updated;
+    Ok(())
 }
 
 /// Fast-leaf `set_mempolicy(238)` without `PROCESS_TABLE` lookup.
@@ -1081,17 +1196,22 @@ pub(super) fn sys_set_mempolicy_fast_on_cpu(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let has_node0 = match validate_single_node_mask(nodemask, maxnode) {
+    let raw_mask = match parse_numa_nodemask(nodemask, maxnode) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    if (pure == 2 || pure == 3) && !has_node0 {
-        return Some(Err(SyscallError::EINVAL));
-    }
+    let eff_mask = match normalize_policy_nodemask(pure, raw_mask) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     let changed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        let prev = proc.numa_mempolicy;
+        let prev_mode = proc.numa_mempolicy;
+        let prev_mask = proc.numa_nodemask;
+        let prev_home = proc.numa_home_node;
         proc.numa_mempolicy = pure;
-        prev != pure
+        proc.numa_nodemask = eff_mask;
+        proc.numa_home_node = mm::numa::MPOL_HOME_NODE_UNSET;
+        prev_mode != pure || prev_mask != eff_mask || prev_home != mm::numa::MPOL_HOME_NODE_UNSET
     })?;
     if changed {
         crate::process::bump_syscall_slow_event_seq();
@@ -1103,22 +1223,22 @@ pub(super) fn sys_set_mempolicy_fast_on_cpu(
 #[inline(never)]
 pub(super) fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: usize) -> SyscallResult {
     let pure = validate_mpol_mode(mode)?;
-    let has_node0 = validate_single_node_mask(nodemask, maxnode)?;
-    // MPOL_BIND (2) and MPOL_INTERLEAVE (3) require at least one valid node in nodemask.
-    if (pure == 2 || pure == 3) && !has_node0 {
-        return Err(SyscallError::EINVAL);
-    }
+    let raw_mask = parse_numa_nodemask(nodemask, maxnode)?;
+    let eff_mask = normalize_policy_nodemask(pure, raw_mask)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     crate::process::with_process_ref(pid, |process| {
-        process.lock().numa_mempolicy = pure;
+        let mut proc = process.lock();
+        proc.numa_mempolicy = pure;
+        proc.numa_nodemask = eff_mask;
+        proc.numa_home_node = mm::numa::MPOL_HOME_NODE_UNSET;
     })
     .ok_or(SyscallError::ESRCH)?;
     crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
-/// Fast-leaf `get_mempolicy(239)` without `PROCESS_TABLE` lookup (and zero `Process.lock()`
-/// when `MPOL_F_ADDR` is unset, using `cached_policy` from `FastLeafSlot`).
+/// Fast-leaf `get_mempolicy(239)` without `PROCESS_TABLE` lookup (single-node fast path
+/// when querying only the cached process mode without `MPOL_F_ADDR`/`MPOL_F_NODE`/nodemask).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_get_mempolicy_fast_on_cpu(
@@ -1145,36 +1265,16 @@ pub(super) fn sys_get_mempolicy_fast_on_cpu(
     if (flags & MPOL_F_ADDR) == 0 && addr != 0 {
         return Some(Err(SyscallError::EINVAL));
     }
-    let (policy, addr_mapped) = if (flags & MPOL_F_ADDR) != 0 {
-        crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-            let mm = proc.mm.lock();
-            let found = mm
-                .mmap_regions
-                .range(..=addr)
-                .next_back()
-                .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
-            let range_mode = mm
-                .mbind_policies
-                .as_slice()
-                .iter()
-                .rev()
-                .find(|&&(s, e, _)| addr >= s && addr < e)
-                .map(|&(_, _, m)| m)
-                .unwrap_or(proc.numa_mempolicy);
-            (range_mode, found)
-        })?
-    } else {
-        (cached_policy, true)
-    };
-    if !addr_mapped {
-        return Some(Err(SyscallError::EFAULT));
+    // Multi-node topologies, explicit nodemask queries, and address/node queries run
+    // through `sys_get_mempolicy` so real physical node and nodemask state are returned.
+    if mm::numa::online_nodes_mask() != 1
+        || (flags & (MPOL_F_ADDR | MPOL_F_NODE | MPOL_F_MEMS_ALLOWED)) != 0
+        || (!nodemask_ptr.is_null() && maxnode > 0)
+    {
+        return None;
     }
     if !mode_ptr.is_null() {
-        let out_mode = if (flags & MPOL_F_NODE) != 0 {
-            0i32
-        } else {
-            policy as i32
-        };
+        let out_mode = cached_policy as i32;
         if crate::usercopy::copy_to_user_safe_on_cpu(
             cpu,
             pid,
@@ -1186,23 +1286,10 @@ pub(super) fn sys_get_mempolicy_fast_on_cpu(
             return Some(Err(SyscallError::EFAULT));
         }
     }
-    if !nodemask_ptr.is_null() && maxnode > 0 {
-        let words = (maxnode - 1).div_ceil(64).max(1).min(16);
-        let mut out_words = [0u64; 16];
-        out_words[0] = 1;
-        // lint-repr-c-copy: allow (dense [u64; N] nodemask bitset, zero padding)
-        let bytes =
-            unsafe { core::slice::from_raw_parts(out_words.as_ptr().cast::<u8>(), words * 8) };
-        if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, nodemask_ptr as *mut u8, bytes)
-            .is_err()
-        {
-            return Some(Err(SyscallError::EFAULT));
-        }
-    }
     Some(Ok(0))
 }
 
-/// get_mempolicy(239) - query NUMA memory policy on single-node (node 0) system.
+/// get_mempolicy(239) - query process, range, or resident page NUMA memory policy and node.
 #[inline(never)]
 pub(super) fn sys_get_mempolicy(
     mode_ptr: *mut i32,
@@ -1225,46 +1312,147 @@ pub(super) fn sys_get_mempolicy(
     if (flags & MPOL_F_ADDR) == 0 && addr != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (policy, addr_mapped) = crate::process::with_process_ref(pid, |p| {
-        let proc = p.lock();
-        if (flags & MPOL_F_ADDR) != 0 {
-            let mm = proc.mm.lock();
-            let found = mm
-                .mmap_regions
-                .range(..=addr)
-                .next_back()
-                .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
-            let range_mode = mm
-                .mbind_policies
-                .as_slice()
-                .iter()
-                .rev()
-                .find(|&&(s, e, _)| addr >= s && addr < e)
-                .map(|&(_, _, m)| m)
-                .unwrap_or(proc.numa_mempolicy);
-            (range_mode, found)
-        } else {
-            (proc.numa_mempolicy, true)
+
+    if (flags & MPOL_F_MEMS_ALLOWED) != 0 {
+        if !nodemask_ptr.is_null() && maxnode > 0 {
+            let words = (maxnode - 1).div_ceil(64).clamp(1, 16);
+            let online = mm::numa::online_nodes_mask();
+            for i in 0..words {
+                let val: u64 = if i == 0 { online } else { 0 };
+                let dst = (nodemask_ptr as usize)
+                    .checked_add(i * 8)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(dst, &val.to_ne_bytes())?;
+            }
         }
-    })
-    .ok_or(SyscallError::ESRCH)?;
+        return Ok(0);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (policy, pol_mask, pol_home, cursor, mut resident_node, addr_mapped) =
+        crate::process::with_process_ref(pid, |p| {
+            let proc = p.lock();
+            let cursor = proc
+                .numa_interleave_cursor
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if (flags & MPOL_F_ADDR) != 0 {
+                let mm = proc.mm.lock();
+                let found = mm
+                    .mmap_regions
+                    .range(..=addr)
+                    .next_back()
+                    .is_some_and(|(&s, &e)| s.saturating_add(mmap_region_len(e)) > addr);
+                let (rmode, rmask, rhome) = mm.numa_policy_for_addr(
+                    addr,
+                    proc.numa_mempolicy,
+                    proc.numa_nodemask,
+                    proc.numa_home_node,
+                );
+                let res_node = if found && (flags & MPOL_F_NODE) != 0 && addr < USER_SPACE_TOP {
+                    let root_phys = proc.memory_space as u64;
+                    if root_phys != 0 {
+                        let virt = x86_64::VirtAddr::new((addr & !0xfff) as u64);
+                        unsafe {
+                            mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                                mgr.inspect_user_leaf(virt).map(|leaf| {
+                                    let phys = match leaf {
+                                        mm::page_table::UserLeafEntry::Leaf4K { frame, .. }
+                                        | mm::page_table::UserLeafEntry::Huge2M { frame, .. } => {
+                                            frame.start_address().as_u64()
+                                        }
+                                    };
+                                    mm::numa::node_for_phys_addr(phys)
+                                })
+                            })
+                        }
+                        .flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (rmode, rmask, rhome, cursor, res_node, found)
+            } else {
+                (
+                    proc.numa_mempolicy,
+                    proc.numa_nodemask,
+                    proc.numa_home_node,
+                    cursor,
+                    None,
+                    true,
+                )
+            }
+        })
+        .ok_or(SyscallError::ESRCH)?;
     if !addr_mapped {
         return Err(SyscallError::EFAULT);
     }
 
+    // Per Linux `get_mempolicy(2)`: when `MPOL_F_ADDR | MPOL_F_NODE` queries a
+    // valid mapping whose page is not yet resident, perform a read-fault probe
+    // outside locks so the page is actually allocated under the effective policy
+    // and report the physical node of the installed translation.
+    if (flags & (MPOL_F_ADDR | MPOL_F_NODE)) == (MPOL_F_ADDR | MPOL_F_NODE)
+        && resident_node.is_none()
+        && addr < USER_SPACE_TOP
+    {
+        let mut probe = [0u8; 1];
+        copy_from_user(&mut probe, (addr & !0xfff) as *const u8)?;
+        resident_node = crate::process::with_process_ref(pid, |p| {
+            let proc = p.lock();
+            let root_phys = proc.memory_space as u64;
+            if root_phys == 0 {
+                return None;
+            }
+            let virt = x86_64::VirtAddr::new((addr & !0xfff) as u64);
+            unsafe {
+                mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                    mgr.inspect_user_leaf(virt).map(|leaf| {
+                        let phys = match leaf {
+                            mm::page_table::UserLeafEntry::Leaf4K { frame, .. }
+                            | mm::page_table::UserLeafEntry::Huge2M { frame, .. } => {
+                                frame.start_address().as_u64()
+                            }
+                        };
+                        mm::numa::node_for_phys_addr(phys)
+                    })
+                })
+            }
+            .flatten()
+        })
+        .flatten();
+    }
+
     if !mode_ptr.is_null() {
         let out_mode = if (flags & MPOL_F_NODE) != 0 {
-            0i32 // Node 0
+            if let Some(node) = resident_node {
+                node as i32
+            } else {
+                let local_node = mm::numa::current_cpu_numa_node();
+                if (flags & MPOL_F_ADDR) != 0 || policy == mm::numa::MPOL_INTERLEAVE {
+                    let mut zl = [0u16; mm::numa::MAX_ACPI_NUMA_NODES];
+                    let zlen = mm::numa::build_policy_zonelist(
+                        policy, pol_mask, local_node, pol_home, cursor, &mut zl,
+                    );
+                    if zlen > 0 {
+                        zl[0] as i32
+                    } else {
+                        local_node as i32
+                    }
+                } else {
+                    local_node as i32
+                }
+            }
         } else {
             policy as i32
         };
         copy_to_user(mode_ptr as *mut u8, &out_mode.to_ne_bytes())?;
     }
     if !nodemask_ptr.is_null() && maxnode > 0 {
-        let words = (maxnode - 1).div_ceil(64).max(1).min(16);
+        let words = (maxnode - 1).div_ceil(64).clamp(1, 16);
         for i in 0..words {
-            let val: u64 = if i == 0 { 1 } else { 0 };
+            let val: u64 = if i == 0 { pol_mask } else { 0 };
             let dst = (nodemask_ptr as usize)
                 .checked_add(i * 8)
                 .ok_or(SyscallError::EFAULT)? as *mut u8;
@@ -1291,7 +1479,6 @@ pub(super) fn sys_mbind_fast_on_cpu(
     const MPOL_MF_MOVE: u32 = 1 << 1;
     const MPOL_MF_MOVE_ALL: u32 = 1 << 2;
     const VALID_FLAGS: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
-    const MAX_MBIND_RANGES: usize = 64;
 
     if (flags & !VALID_FLAGS) != 0 || (addr & 0xfff) != 0 {
         return Some(Err(SyscallError::EINVAL));
@@ -1299,17 +1486,22 @@ pub(super) fn sys_mbind_fast_on_cpu(
     if (flags & MPOL_MF_MOVE_ALL) != 0 {
         return None;
     }
+    // Delegate multi-node verification/migration flags to `sys_mbind`.
+    if (flags & (MPOL_MF_STRICT | MPOL_MF_MOVE)) != 0 && mm::numa::online_nodes_mask() != 1 {
+        return None;
+    }
     let pure = match validate_mpol_mode(mode as i32) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let has_node0 = match validate_single_node_mask(nodemask, maxnode) {
+    let raw_mask = match parse_numa_nodemask(nodemask, maxnode) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    if (pure == 2 || pure == 3) && !has_node0 {
-        return Some(Err(SyscallError::EINVAL));
-    }
+    let eff_mask = match normalize_policy_nodemask(pure, raw_mask) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     if len == 0 {
         return Some(Ok(0));
     }
@@ -1341,65 +1533,22 @@ pub(super) fn sys_mbind_fast_on_cpu(
                 }
                 cur = vma_end;
             }
-            // Fast in-place path: exact existing interval match or completely non-overlapping.
-            let mut exact_idx = None;
-            let mut any_overlap = false;
-            for (idx, &(s, e, _)) in mm.mbind_policies.as_slice().iter().enumerate() {
-                if s == addr && e == end && !any_overlap {
-                    exact_idx = Some(idx);
-                    any_overlap = true;
-                } else if !(e <= addr || s >= end) {
-                    exact_idx = None;
-                    any_overlap = true;
-                    break;
-                }
-            }
-            if let Some(idx) = exact_idx {
-                mm.mbind_policies.as_mut_slice()[idx].2 = pure;
-                return Ok(());
-            }
-            if !any_overlap {
-                if mm.mbind_policies.len() >= MAX_MBIND_RANGES {
-                    return Err(SyscallError::ENOMEM);
-                }
-                mm.mbind_policies
-                    .try_push((addr, end, pure))
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                return Ok(());
-            }
-            let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            for &(s, e, m) in mm.mbind_policies.as_slice() {
-                if e <= addr || s >= end {
-                    updated
-                        .try_push((s, e, m))
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                } else {
-                    if s < addr {
-                        updated
-                            .try_push((s, addr, m))
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                    if e > end {
-                        updated
-                            .try_push((end, e, m))
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                }
-            }
-            if updated.len() >= MAX_MBIND_RANGES {
-                return Err(SyscallError::ENOMEM);
-            }
-            updated
-                .try_push((addr, end, pure))
-                .map_err(|_| SyscallError::ENOMEM)?;
-            mm.mbind_policies = updated;
-            Ok(())
+            apply_mbind_policy_range(
+                &mut mm.mbind_policies,
+                crate::process::MbindPolicyRange {
+                    start: addr,
+                    end,
+                    mode: pure,
+                    nodemask: eff_mask,
+                    home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+                },
+            )
         },
     )?;
     Some(res.map(|()| 0))
 }
 
-/// mbind(237) - set NUMA memory policy for a virtual address range on single-node system.
+/// mbind(237) - set NUMA memory policy for a virtual address range and optionally migrate pages.
 #[inline(never)]
 pub(super) fn sys_mbind(
     addr: usize,
@@ -1413,7 +1562,6 @@ pub(super) fn sys_mbind(
     const MPOL_MF_MOVE: u32 = 1 << 1;
     const MPOL_MF_MOVE_ALL: u32 = 1 << 2;
     const VALID_FLAGS: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
-    const MAX_MBIND_RANGES: usize = 64;
 
     if (flags & !VALID_FLAGS) != 0 || (addr & 0xfff) != 0 {
         return Err(SyscallError::EINVAL);
@@ -1422,10 +1570,8 @@ pub(super) fn sys_mbind(
         return Err(SyscallError::EPERM);
     }
     let pure = validate_mpol_mode(mode as i32)?;
-    let has_node0 = validate_single_node_mask(nodemask, maxnode)?;
-    if (pure == 2 || pure == 3) && !has_node0 {
-        return Err(SyscallError::EINVAL);
-    }
+    let raw_mask = parse_numa_nodemask(nodemask, maxnode)?;
+    let eff_mask = normalize_policy_nodemask(pure, raw_mask)?;
     if len == 0 {
         return Ok(0);
     }
@@ -1436,51 +1582,180 @@ pub(super) fn sys_mbind(
         .ok_or(SyscallError::ENOMEM)?;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let proc = process.lock();
-    let mut mm = proc.mm.lock();
-    // Verify VMA coverage.
-    let mut cur = addr;
-    while cur < end {
-        let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
-            return Err(SyscallError::ENOMEM);
-        };
-        let vma_end = vma_start.saturating_add(mmap_region_len(entry));
-        if vma_end <= cur {
-            return Err(SyscallError::ENOMEM);
-        }
-        cur = vma_end;
-    }
-    // Record per-range policy (replace/split overlapping intervals; cap at MAX_MBIND_RANGES).
-    let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    for &(s, e, m) in mm.mbind_policies.as_slice() {
-        if e <= addr || s >= end {
-            updated
-                .try_push((s, e, m))
-                .map_err(|_| SyscallError::ENOMEM)?;
-        } else {
-            if s < addr {
-                updated
-                    .try_push((s, addr, m))
-                    .map_err(|_| SyscallError::ENOMEM)?;
+    let do_move = (flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) != 0;
+    let is_strict = (flags & MPOL_MF_STRICT) != 0;
+    let new_entry = crate::process::MbindPolicyRange {
+        start: addr,
+        end,
+        mode: pure,
+        nodemask: eff_mask,
+        home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+    };
+
+    let check_vma_coverage = |mm: &crate::process::MmState| -> Result<(), SyscallError> {
+        let mut cur = addr;
+        while cur < end {
+            let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
+                return Err(SyscallError::ENOMEM);
+            };
+            let vma_end = vma_start.saturating_add(mmap_region_len(entry));
+            if vma_end <= cur {
+                return Err(SyscallError::ENOMEM);
             }
-            if e > end {
-                updated
-                    .try_push((end, e, m))
-                    .map_err(|_| SyscallError::ENOMEM)?;
+            cur = vma_end;
+        }
+        Ok(())
+    };
+
+    if is_strict && !do_move && eff_mask != 0 && mm::numa::online_nodes_mask() != 1 {
+        // Strict-only verification (`MPOL_MF_STRICT` without `MPOL_MF_MOVE*`):
+        // verify resident page placement BEFORE committing the new policy so a
+        // failing check returns `EIO` without leaving a mutated range behind.
+        // Track `(mm_exec_gen, lazy_anon_resident_bytes, root_phys)` across any
+        // `cond_resched()` window and restart from `addr` if a sibling thread
+        // faulted or altered mappings while locks were released.
+        const MAX_STRICT_RESTARTS: usize = 8;
+        let mut cursor_va = addr;
+        let mut restarts = 0usize;
+        let mut expected_snapshot: Option<(u64, u64, u64)> = None;
+        let mut batch = [(0usize, 0u64, false); 64];
+        loop {
+            let mut finished_clean = false;
+            {
+                let proc = process.lock();
+                let mut mm = proc.mm.lock();
+                check_vma_coverage(&mm)?;
+                let root_phys = proc.memory_space as u64;
+                let cur_snap = (mm.mm_exec_gen, mm.lazy_anon_resident_bytes, root_phys);
+                if let Some(prev) = expected_snapshot {
+                    if prev != cur_snap {
+                        restarts += 1;
+                        if restarts > MAX_STRICT_RESTARTS {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        cursor_va = addr;
+                    }
+                }
+                expected_snapshot = Some(cur_snap);
+                if root_phys == 0 {
+                    apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
+                    finished_clean = true;
+                } else {
+                    let mut batches_in_window = 0usize;
+                    while cursor_va < end && batches_in_window < 16 {
+                        let (count, next_va) = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                                mgr.collect_present_user_leaves_in_range(cursor_va, end, &mut batch)
+                            })
+                        }
+                        .unwrap_or((0, end));
+                        for &(_va, phys, _is_huge) in &batch[..count] {
+                            let cur_node = mm::numa::node_for_phys_addr(phys);
+                            let in_mask =
+                                (cur_node as usize) < 64 && (eff_mask & (1u64 << cur_node)) != 0;
+                            if !in_mask {
+                                return Err(SyscallError::EIO);
+                            }
+                        }
+                        batches_in_window += 1;
+                        if next_va <= cursor_va {
+                            cursor_va = end;
+                            break;
+                        }
+                        cursor_va = next_va;
+                    }
+                    if cursor_va >= end {
+                        apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
+                        finished_clean = true;
+                    }
+                }
             }
+            if finished_clean {
+                return Ok(0);
+            }
+            crate::scheduler_hook::cond_resched();
         }
     }
-    if updated.len() >= MAX_MBIND_RANGES {
-        return Err(SyscallError::ENOMEM);
+
+    {
+        let proc = process.lock();
+        let mut mm = proc.mm.lock();
+        check_vma_coverage(&mm)?;
+        apply_mbind_policy_range(&mut mm.mbind_policies, new_entry)?;
     }
-    updated
-        .try_push((addr, end, pure))
-        .map_err(|_| SyscallError::ENOMEM)?;
-    mm.mbind_policies = updated;
+
+    // Enforce `MPOL_MF_MOVE` / `MPOL_MF_MOVE_ALL` (and optional `MPOL_MF_STRICT`) on resident pages.
+    if do_move && eff_mask != 0 && mm::numa::online_nodes_mask() != 1 {
+        let local_node = mm::numa::current_cpu_numa_node();
+        let mut cursor_va = addr;
+        let mut page_seq = 0u64;
+        let mut strict_failed = false;
+        let mut batch = [(0usize, 0u64, false); 64];
+
+        while cursor_va < end {
+            let (count, next_va) = {
+                let proc = process.lock();
+                let root_phys = proc.memory_space as u64;
+                if root_phys == 0 {
+                    break;
+                }
+                unsafe {
+                    mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                        mgr.collect_present_user_leaves_in_range(cursor_va, end, &mut batch)
+                    })
+                }
+                .unwrap_or((0, end))
+            };
+
+            for &(va, phys, is_huge) in &batch[..count] {
+                let cur_node = mm::numa::node_for_phys_addr(phys);
+                let in_mask = (cur_node as usize) < 64 && (eff_mask & (1u64 << cur_node)) != 0;
+                if !in_mask {
+                    let dst_node = if pure == mm::numa::MPOL_INTERLEAVE {
+                        mm::numa::select_policy_node(
+                            mm::numa::MPOL_INTERLEAVE,
+                            eff_mask,
+                            local_node,
+                            page_seq,
+                        )
+                    } else {
+                        mm::numa::closest_node_in_mask(cur_node, eff_mask)
+                            .unwrap_or(eff_mask.trailing_zeros() as u16)
+                    };
+                    if is_huge {
+                        if is_strict {
+                            strict_failed = true;
+                        }
+                    } else {
+                        match crate::kcompactd::migrate_user_va_to_numa_node(&process, va, dst_node)
+                        {
+                            Ok(_) | Err(crate::kcompactd::NumaMigrateError::NotResident) => {}
+                            Err(_) => {
+                                if is_strict {
+                                    strict_failed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                page_seq = page_seq.wrapping_add(1);
+            }
+            if next_va <= cursor_va {
+                break;
+            }
+            cursor_va = next_va;
+            crate::scheduler_hook::cond_resched();
+        }
+        if strict_failed {
+            return Err(SyscallError::EIO);
+        }
+    }
+
     Ok(0)
 }
 
-/// migrate_pages(256) - move all pages of a process between NUMA nodes (single-node UMA -> 0 unmigrated).
+/// migrate_pages(256) - migrate resident private anonymous pages of a process from
+/// `old_nodes` to `new_nodes`, returning the number of pages that could not be moved.
 pub(super) fn sys_migrate_pages(
     pid: i32,
     maxnode: usize,
@@ -1496,9 +1771,65 @@ pub(super) fn sys_migrate_pages(
         lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
             .map_err(lsm_error_to_syscall)?;
     }
-    let _ = validate_single_node_mask(old_nodes, maxnode)?;
-    let _ = validate_single_node_mask(new_nodes, maxnode)?;
-    Ok(0)
+    let old_mask = parse_numa_nodemask(old_nodes, maxnode)?;
+    let new_mask = parse_numa_nodemask(new_nodes, maxnode)?;
+    let move_from = old_mask & !new_mask;
+    if move_from == 0 || new_mask == 0 || mm::numa::online_nodes_mask() == 1 {
+        return Ok(0);
+    }
+
+    let mut cursor_va = 0usize;
+    let mut unmigrated = 0usize;
+    let mut batch = [(0usize, 0u64, false); 64];
+
+    while cursor_va < USER_SPACE_TOP {
+        let (count, next_va) = {
+            let proc = target.lock();
+            if matches!(
+                proc.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            ) {
+                break;
+            }
+            let root_phys = proc.memory_space as u64;
+            if root_phys == 0 {
+                break;
+            }
+            unsafe {
+                mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                    mgr.collect_present_user_leaves_in_range(cursor_va, USER_SPACE_TOP, &mut batch)
+                })
+            }
+            .unwrap_or((0, USER_SPACE_TOP))
+        };
+
+        for &(va, phys, is_huge) in &batch[..count] {
+            let cur_node = mm::numa::node_for_phys_addr(phys);
+            let should_move = (cur_node as usize) < 64 && (move_from & (1u64 << cur_node)) != 0;
+            if !should_move {
+                continue;
+            }
+            if is_huge {
+                unmigrated = unmigrated.saturating_add(1);
+                continue;
+            }
+            let dst_node = mm::numa::closest_node_in_mask(cur_node, new_mask)
+                .unwrap_or(new_mask.trailing_zeros() as u16);
+            match crate::kcompactd::migrate_user_va_to_numa_node(&target, va, dst_node) {
+                Ok(_) | Err(crate::kcompactd::NumaMigrateError::NotResident) => {}
+                Err(_) => {
+                    unmigrated = unmigrated.saturating_add(1);
+                }
+            }
+        }
+        if next_va <= cursor_va {
+            break;
+        }
+        cursor_va = next_va;
+        crate::scheduler_hook::cond_resched();
+    }
+
+    Ok(unmigrated)
 }
 
 /// Fast-leaf `move_pages(0, count <= 16, ...)` (279) with single lock and batched usercopy.
@@ -1527,6 +1858,10 @@ pub(super) fn sys_move_pages_self_fast_on_cpu(
     }
     if pages.is_null() || status.is_null() {
         return Some(Err(SyscallError::EFAULT));
+    }
+    // Multi-node moves execute through `sys_move_pages` so real migration runs outside locks.
+    if !nodes.is_null() && mm::numa::online_nodes_mask() != 1 {
+        return None;
     }
     let mut addrs = [0usize; 16];
     // lint-repr-c-copy: allow (dense [usize; 16] user page address array, zero padding)
@@ -1558,27 +1893,26 @@ pub(super) fn sys_move_pages_self_fast_on_cpu(
             mm::page_table::with_user_root_manager(root_phys, |mgr| {
                 for i in 0..count {
                     let addr = addrs[i];
-                    let resident = if addr >= USER_SPACE_TOP {
-                        false
+                    let res_node = if addr >= USER_SPACE_TOP {
+                        None
                     } else {
-                        let page = x86_64::structures::paging::Page::containing_address(
-                            x86_64::VirtAddr::new((addr & !0xfff) as u64),
-                        );
-                        matches!(
-                            mgr.lookup_present_leaf_mut(page),
-                            Ok(leaf)
-                                if leaf.flags().contains(
-                                    x86_64::structures::paging::PageTableFlags::PRESENT
-                                        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE
-                                )
-                        )
+                        let virt = x86_64::VirtAddr::new((addr & !0xfff) as u64);
+                        mgr.inspect_user_leaf(virt).map(|leaf| {
+                            let phys = match leaf {
+                                mm::page_table::UserLeafEntry::Leaf4K { frame, .. }
+                                | mm::page_table::UserLeafEntry::Huge2M { frame, .. } => {
+                                    frame.start_address().as_u64()
+                                }
+                            };
+                            mm::numa::node_for_phys_addr(phys) as i32
+                        })
                     };
-                    out_status[i] = if !resident {
-                        SyscallError::ENOENT as i32
-                    } else if !nodes.is_null() && req_nodes[i] != 0 {
-                        SyscallError::EINVAL as i32
-                    } else {
-                        0
+                    out_status[i] = match res_node {
+                        None => SyscallError::ENOENT as i32,
+                        Some(_) if !nodes.is_null() && req_nodes[i] != 0 => {
+                            SyscallError::EINVAL as i32
+                        }
+                        Some(node) => node,
                     };
                 }
             })
@@ -1598,7 +1932,7 @@ pub(super) fn sys_move_pages_self_fast_on_cpu(
     }
 }
 
-/// move_pages(279) - query or move individual pages of a process on single-node UMA.
+/// move_pages(279) - query physical NUMA node or migrate individual pages of a process.
 #[inline(never)]
 pub(super) fn sys_move_pages(
     pid: i32,
@@ -1634,62 +1968,89 @@ pub(super) fn sys_move_pages(
     if count > 4096 {
         return Err(SyscallError::EINVAL);
     }
+    let online_nodes = mm::numa::online_nodes_mask();
+    let mut unmigrated = 0usize;
+
     for i in 0..count {
+        if i > 0 && (i & 63) == 0 {
+            crate::scheduler_hook::cond_resched();
+        }
         let mut pg_raw = [0u8; 8];
         let pg_ptr = (pages as usize)
             .checked_add(i * 8)
             .ok_or(SyscallError::EFAULT)? as *const u8;
         copy_from_user(&mut pg_raw, pg_ptr)?;
         let addr = usize::from_ne_bytes(pg_raw);
-        let resident = if addr >= USER_SPACE_TOP {
-            false
-        } else {
-            let tp = target.lock();
-            let root_phys = tp.memory_space as u64;
-            if root_phys == 0 {
-                false
+
+        let st_val: i32 = if nodes.is_null() {
+            // Query-only mode: report actual physical NUMA node (or -ENOENT if unmapped).
+            let res_node = if addr >= USER_SPACE_TOP {
+                None
             } else {
-                let va = (addr & !0xfff) as u64;
-                let page =
-                    x86_64::structures::paging::Page::containing_address(x86_64::VirtAddr::new(va));
-                unsafe {
-                    mm::page_table::with_user_root_manager(root_phys, |mgr| {
-                        matches!(
-                            mgr.lookup_present_leaf_mut(page),
-                            Ok(leaf)
-                                if leaf.flags().contains(
-                                    x86_64::structures::paging::PageTableFlags::PRESENT
-                                        | x86_64::structures::paging::PageTableFlags::USER_ACCESSIBLE
-                                )
-                        )
-                    })
+                let tp = target.lock();
+                let root_phys = tp.memory_space as u64;
+                if root_phys == 0 {
+                    None
+                } else {
+                    let virt = x86_64::VirtAddr::new((addr & !0xfff) as u64);
+                    unsafe {
+                        mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                            mgr.inspect_user_leaf(virt).map(|leaf| {
+                                let phys = match leaf {
+                                    mm::page_table::UserLeafEntry::Leaf4K { frame, .. }
+                                    | mm::page_table::UserLeafEntry::Huge2M { frame, .. } => {
+                                        frame.start_address().as_u64()
+                                    }
+                                };
+                                mm::numa::node_for_phys_addr(phys) as i32
+                            })
+                        })
+                    }
+                    .flatten()
                 }
-                .unwrap_or(false)
-            }
-        };
-        let st_val: i32 = if !resident {
-            SyscallError::ENOENT as i32
-        } else if !nodes.is_null() {
+            };
+            res_node.unwrap_or(SyscallError::ENOENT as i32)
+        } else {
             let mut n_raw = [0u8; 4];
             let n_ptr = (nodes as usize)
                 .checked_add(i * 4)
                 .ok_or(SyscallError::EFAULT)? as *const u8;
             copy_from_user(&mut n_raw, n_ptr)?;
-            let target_node = i32::from_ne_bytes(n_raw);
-            if target_node == 0 {
-                0
-            } else {
+            let req_node = i32::from_ne_bytes(n_raw);
+            let node_valid = req_node >= 0
+                && (req_node as usize) < mm::numa::MAX_ACPI_NUMA_NODES
+                && (online_nodes & (1u64 << req_node)) != 0;
+            if !node_valid {
                 SyscallError::EINVAL as i32
+            } else {
+                match crate::kcompactd::migrate_user_va_to_numa_node(&target, addr, req_node as u16)
+                {
+                    Ok(final_node) => final_node as i32,
+                    Err(crate::kcompactd::NumaMigrateError::NotResident) => {
+                        SyscallError::ENOENT as i32
+                    }
+                    Err(crate::kcompactd::NumaMigrateError::SharedNotAllowed) => {
+                        unmigrated = unmigrated.saturating_add(1);
+                        SyscallError::EACCES as i32
+                    }
+                    Err(crate::kcompactd::NumaMigrateError::NoMem) => {
+                        unmigrated = unmigrated.saturating_add(1);
+                        SyscallError::ENOMEM as i32
+                    }
+                    Err(crate::kcompactd::NumaMigrateError::Busy) => {
+                        unmigrated = unmigrated.saturating_add(1);
+                        SyscallError::EBUSY as i32
+                    }
+                }
             }
-        } else {
-            0 // Resident on node 0
         };
+
         let st_ptr = (status as usize)
             .checked_add(i * 4)
             .ok_or(SyscallError::EFAULT)? as *mut u8;
         copy_to_user(st_ptr, &st_val.to_ne_bytes())?;
     }
-    Ok(0)
+    Ok(unmigrated)
 }
 
 /// set_mempolicy_home_node(450) - set preferred home NUMA node for a mapped range.
@@ -1699,7 +2060,12 @@ pub(super) fn sys_set_mempolicy_home_node(
     home_node: usize,
     flags: usize,
 ) -> SyscallResult {
-    if flags != 0 || (start & 0xfff) != 0 || home_node != 0 {
+    let online_nodes = mm::numa::online_nodes_mask();
+    if flags != 0
+        || (start & 0xfff) != 0
+        || home_node >= mm::numa::MAX_ACPI_NUMA_NODES
+        || (online_nodes & (1u64 << home_node)) == 0
+    {
         return Err(SyscallError::EINVAL);
     }
     if len == 0 {
@@ -1713,7 +2079,7 @@ pub(super) fn sys_set_mempolicy_home_node(
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let proc = process.lock();
-    let mm = proc.mm.lock();
+    let mut mm = proc.mm.lock();
     let mut cur = start;
     while cur < end {
         let Some((&vma_start, &entry)) = mm.mmap_regions.range(..=cur).next_back() else {
@@ -1725,7 +2091,101 @@ pub(super) fn sys_set_mempolicy_home_node(
         }
         cur = vma_end;
     }
+
+    // Update `home_node` on any overlapping `mbind` ranges (splitting at `[start, end)`),
+    // and attach default-policy ranges for any uncovered sub-ranges inside `[start, end)`.
+    apply_home_node_range(
+        &mut mm.mbind_policies,
+        start,
+        end,
+        proc.numa_mempolicy,
+        proc.numa_nodemask,
+        home_node as i16,
+    )?;
     Ok(0)
+}
+
+/// Apply `home_node` across `[start, end)` in `policies`, splitting any partially overlapping
+/// ranges and filling uncovered sub-ranges with `(default_mode, default_mask, home_node)`.
+fn apply_home_node_range(
+    policies: &mut mm::AdmittedVec<crate::process::MbindPolicyRange>,
+    start: usize,
+    end: usize,
+    default_mode: u32,
+    default_mask: u64,
+    home_node: i16,
+) -> Result<(), SyscallError> {
+    const MAX_MBIND_RANGES: usize = 64;
+    let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut covered_spans = [(0usize, 0usize); MAX_MBIND_RANGES];
+    let mut covered_cnt = 0usize;
+
+    for &r in policies.as_slice() {
+        if r.end <= start || r.start >= end {
+            updated.try_push(r).map_err(|_| SyscallError::ENOMEM)?;
+        } else {
+            if r.start < start {
+                updated
+                    .try_push(crate::process::MbindPolicyRange { end: start, ..r })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            let ov_start = r.start.max(start);
+            let ov_end = r.end.min(end);
+            updated
+                .try_push(crate::process::MbindPolicyRange {
+                    start: ov_start,
+                    end: ov_end,
+                    home_node,
+                    ..r
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if covered_cnt < MAX_MBIND_RANGES {
+                covered_spans[covered_cnt] = (ov_start, ov_end);
+                covered_cnt += 1;
+            }
+            if r.end > end {
+                updated
+                    .try_push(crate::process::MbindPolicyRange { start: end, ..r })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+    }
+
+    // Sort covered spans within `[start, end)` and fill any uncovered gaps.
+    covered_spans[..covered_cnt].sort_unstable_by_key(|&(s, _)| s);
+    let mut gap_cur = start;
+    for &(cs, ce) in &covered_spans[..covered_cnt] {
+        if cs > gap_cur {
+            updated
+                .try_push(crate::process::MbindPolicyRange {
+                    start: gap_cur,
+                    end: cs,
+                    mode: default_mode,
+                    nodemask: default_mask,
+                    home_node,
+                })
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        if ce > gap_cur {
+            gap_cur = ce;
+        }
+    }
+    if gap_cur < end {
+        updated
+            .try_push(crate::process::MbindPolicyRange {
+                start: gap_cur,
+                end,
+                mode: default_mode,
+                nodemask: default_mask,
+                home_node,
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    if updated.len() > MAX_MBIND_RANGES {
+        return Err(SyscallError::ENOMEM);
+    }
+    *policies = updated;
+    Ok(())
 }
 
 // ============================================================================
@@ -3021,5 +3481,186 @@ pub(super) fn sys_keyctl(
             Ok(0)
         }
         _ => Err(SyscallError::EOPNOTSUPP),
+    }
+}
+
+#[cfg(test)]
+mod numa_policy_tests {
+    use super::*;
+    use crate::process::{MbindPolicyRange, MmState};
+
+    #[test]
+    fn numa_policy_nodemask_mbind_split_and_home_node_algebra() {
+        // Policy nodemask normalization rules.
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_DEFAULT, 0b11),
+            Ok(0)
+        );
+        assert_eq!(normalize_policy_nodemask(mm::numa::MPOL_LOCAL, 0b10), Ok(0));
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_PREFERRED, 0b110),
+            Ok(0b010)
+        );
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_PREFERRED, 0),
+            Ok(0)
+        );
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_BIND, 0),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_BIND, 0b101),
+            Ok(0b101)
+        );
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_INTERLEAVE, 0),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            normalize_policy_nodemask(mm::numa::MPOL_INTERLEAVE, 0b11),
+            Ok(0b11)
+        );
+
+        // mbind interval splitting + home_node partial overlap & gap filling.
+        let mut mm = MmState::new(0x1000_0000);
+        apply_mbind_policy_range(
+            &mut mm.mbind_policies,
+            MbindPolicyRange {
+                start: 0x1000,
+                end: 0x5000,
+                mode: mm::numa::MPOL_BIND,
+                nodemask: 0b11,
+                home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+            },
+        )
+        .expect("initial mbind");
+
+        // Split interior [0x2000, 0x3000) to MPOL_INTERLEAVE on {1, 2}.
+        apply_mbind_policy_range(
+            &mut mm.mbind_policies,
+            MbindPolicyRange {
+                start: 0x2000,
+                end: 0x3000,
+                mode: mm::numa::MPOL_INTERLEAVE,
+                nodemask: 0b110,
+                home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+            },
+        )
+        .expect("interior split");
+
+        assert_eq!(
+            mm.numa_policy_for_addr(0x1000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000, 0, 0, -1),
+            (mm::numa::MPOL_INTERLEAVE, 0b110, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x4000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, -1)
+        );
+
+        // Apply home_node = 1 over [0x4000, 0x7000) -> partially overlaps [0x3000, 0x5000)
+        // and fills uncovered gap [0x5000, 0x7000) with process default policy.
+        apply_home_node_range(
+            &mut mm.mbind_policies,
+            0x4000,
+            0x7000,
+            mm::numa::MPOL_BIND,
+            0b101,
+            1,
+        )
+        .expect("home node");
+
+        assert_eq!(
+            mm.numa_policy_for_addr(0x3000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x4000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, 1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x6000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b101, 1)
+        );
+
+        // MPOL_DEFAULT removes range override so covered addresses inherit thread policy (e.g. BIND node 1).
+        apply_mbind_policy_range(
+            &mut mm.mbind_policies,
+            MbindPolicyRange {
+                start: 0x2000,
+                end: 0x4000,
+                mode: mm::numa::MPOL_DEFAULT,
+                nodemask: 0,
+                home_node: mm::numa::MPOL_HOME_NODE_UNSET,
+            },
+        )
+        .expect("clear range override with MPOL_DEFAULT");
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000, mm::numa::MPOL_BIND, 0b10, -1),
+            (mm::numa::MPOL_BIND, 0b10, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x3000, mm::numa::MPOL_BIND, 0b10, -1),
+            (mm::numa::MPOL_BIND, 0b10, -1)
+        );
+        // Outside pieces [0x1000, 0x2000) and [0x4000, 0x5000) remain intact.
+        assert_eq!(
+            mm.numa_policy_for_addr(0x1000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, -1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x4000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, 1)
+        );
+
+        // Relocate [0x4000, 0x7000) -> [0x2000_0000, 0x2000_4000) (mremap move + grow).
+        mm.relocate_mbind_policies(0x4000, 0x3000, 0x2000_0000, 0x4000)
+            .expect("relocate mbind policies");
+        assert!(!mm.range_has_mbind_policy(0x4000, 0x7000));
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000_0000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b11, 1)
+        );
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000_3000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b101, 1)
+        );
+
+        // Verify move+grow preserves all 64 slots by merging the growth tail in-place.
+        let mut full_mm = MmState::new(0x1000_0000);
+        for i in 0..64usize {
+            let base = 0x10_0000 + i * 0x2000;
+            apply_mbind_policy_range(
+                &mut full_mm.mbind_policies,
+                MbindPolicyRange {
+                    start: base,
+                    end: base + 0x1000,
+                    mode: mm::numa::MPOL_BIND,
+                    nodemask: 0b10,
+                    home_node: -1,
+                },
+            )
+            .expect("fill 64 mbind slots");
+        }
+        full_mm
+            .relocate_mbind_policies(0x10_0000, 0x1000, 0x5000_0000, 0x3000)
+            .expect("move+grow 64th slot merges tail in-place");
+        assert_eq!(full_mm.mbind_policies.len(), 64);
+        assert_eq!(
+            full_mm.numa_policy_for_addr(0x5000_2000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b10, -1)
+        );
+
+        // Clear [0x2000_0000, 0x2000_2000) (munmap/MAP_FIXED).
+        mm.clear_mbind_policies_range(0x2000_0000, 0x2000_2000);
+        assert!(!mm.range_has_mbind_policy(0x2000_0000, 0x2000_2000));
+        assert_eq!(
+            mm.numa_policy_for_addr(0x2000_2000, 0, 0, -1),
+            (mm::numa::MPOL_BIND, 0b101, 1)
+        );
     }
 }

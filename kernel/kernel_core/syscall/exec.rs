@@ -1770,6 +1770,7 @@ pub(super) fn exec_from_bytes(
             mm.mm_exec_gen = mm.mm_exec_gen.wrapping_add(1);
             mm.mmap_regions.clear();
             mm.madv_flags.clear();
+            mm.mbind_policies.clear();
             mm.huge_ranges.clear();
             mm.thp_huge_pages_count = 0;
             mm.sealed_ranges.clear();

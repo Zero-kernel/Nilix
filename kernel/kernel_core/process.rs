@@ -2805,9 +2805,9 @@ pub struct MmState {
     /// trimmed/relocated on `munmap`/`mmap(MAP_FIXED)`/`mremap`, cleared on `execve()`.
     pub madv_flags: mm::AdmittedMap<usize, (usize, u8)>,
 
-    /// `mbind(237)` per-range NUMA memory policy intervals `(start, end, mode)`.
+    /// `mbind(237)` / `set_mempolicy_home_node(450)` per-range NUMA memory policy intervals.
     /// Inherited across `fork()` and cleared on `execve()`.
-    pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
+    pub mbind_policies: mm::AdmittedVec<MbindPolicyRange>,
 
     /// Linux AIO contexts (`io_setup(206)` / `io_destroy(207)`).
     /// Shared across `CLONE_VM` threads, NOT inherited across `fork()`, torn down on `execve()`/exit.
@@ -3128,6 +3128,17 @@ pub const HUGE_POLICY_NOHUGE: u8 = 3;
 pub const VMA_MADV_DONTFORK: u8 = 1 << 0;
 pub const VMA_MADV_WIPEONFORK: u8 = 1 << 1;
 pub const VMA_MADV_DONTDUMP: u8 = 1 << 2;
+
+/// Per-range NUMA memory policy interval recorded by `mbind(237)` and
+/// `set_mempolicy_home_node(450)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MbindPolicyRange {
+    pub start: usize,
+    pub end: usize,
+    pub mode: u32,
+    pub nodemask: u64,
+    pub home_node: i16,
+}
 
 impl MmState {
     /// O(log N) point lookup of the VMA `[base, base + entry.len())` containing
@@ -4143,6 +4154,230 @@ impl MmState {
             .try_insert(merged_start, merged_end)
             .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
         Ok(())
+    }
+
+    /// Resolve effective `(mode, nodemask, home_node)` for virtual address `addr`,
+    /// preferring any matching `mbind(237)` interval over the process default policy.
+    #[inline]
+    pub fn numa_policy_for_addr(
+        &self,
+        addr: usize,
+        default_mode: u32,
+        default_mask: u64,
+        default_home: i16,
+    ) -> (u32, u64, i16) {
+        for r in self.mbind_policies.as_slice().iter().rev() {
+            if addr >= r.start && addr < r.end {
+                return (r.mode, r.nodemask, r.home_node);
+            }
+        }
+        (default_mode, default_mask, default_home)
+    }
+
+    /// Return `true` if any `mbind(237)` / `set_mempolicy_home_node(450)` interval
+    /// overlaps `[start, end)`.
+    #[inline]
+    pub fn range_has_mbind_policy(&self, start: usize, end: usize) -> bool {
+        if self.mbind_policies.is_empty() || start >= end {
+            return false;
+        }
+        self.mbind_policies
+            .as_slice()
+            .iter()
+            .any(|r| r.end > start && r.start < end)
+    }
+
+    /// Return `true` when `[start, end)` carries a non-default NUMA placement policy
+    /// (any overlapping `mbind` interval or a restrictive process policy such as
+    /// `MPOL_BIND`, `MPOL_INTERLEAVE`, or explicit-node `MPOL_PREFERRED`) on a
+    /// multi-node system that cannot be guaranteed by global 2 MiB THP promotion.
+    #[inline]
+    pub fn range_has_restrictive_numa_policy(
+        &self,
+        start: usize,
+        end: usize,
+        proc_policy: u32,
+        proc_nodemask: u64,
+    ) -> bool {
+        if mm::numa::online_nodes_mask() == 1 {
+            return false;
+        }
+        if self.range_has_mbind_policy(start, end) {
+            return true;
+        }
+        matches!(proc_policy, mm::numa::MPOL_BIND | mm::numa::MPOL_INTERLEAVE)
+            || (proc_policy == mm::numa::MPOL_PREFERRED && proc_nodemask != 0)
+    }
+
+    /// Trim or split any `mbind_policies` intervals overlapping `[start, end)` when
+    /// VMAs are unmapped, replaced (`MAP_FIXED`), or shrunk.
+    pub fn clear_mbind_policies_range(&mut self, start: usize, end: usize) {
+        if self.mbind_policies.is_empty() || start >= end {
+            return;
+        }
+        if !self.range_has_mbind_policy(start, end) {
+            return;
+        }
+        let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for &r in self.mbind_policies.as_slice() {
+            if r.end <= start || r.start >= end {
+                if updated.try_push(r).is_err() {
+                    return;
+                }
+            } else {
+                if r.start < start
+                    && updated
+                        .try_push(MbindPolicyRange { end: start, ..r })
+                        .is_err()
+                {
+                    return;
+                }
+                if r.end > end
+                    && updated
+                        .try_push(MbindPolicyRange { start: end, ..r })
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        self.mbind_policies = updated;
+    }
+
+    /// Prepare the complete replacement `mbind_policies` table for an `mremap(2)` move
+    /// from `[old_base, old_base + old_len)` to `[new_base, new_base + new_len)`.
+    ///
+    /// Merges any growth tail (`new_len > old_len`) in-place onto the moved interval
+    /// reaching `old_base + old_len` so a 64-entry table never overflows on move+grow,
+    /// and propagates capacity/admission failure cleanly before Phase-2 VMA commit.
+    pub fn prepare_relocate_mbind_policies(
+        &self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) -> Result<Option<mm::AdmittedVec<MbindPolicyRange>>, crate::syscall::SyscallError> {
+        if self.mbind_policies.is_empty() || old_len == 0 {
+            return Ok(None);
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = new_base.saturating_add(new_len);
+        let copy_len = old_len.min(new_len);
+        let copy_end = old_base.saturating_add(copy_len);
+        if !self.range_has_mbind_policy(old_base, old_end)
+            && !self.range_has_mbind_policy(new_base, new_end)
+        {
+            return Ok(None);
+        }
+
+        const MAX_MBIND_RANGES: usize = 64;
+        let mut moved = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut kept = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+
+        for &r in self.mbind_policies.as_slice() {
+            if r.end > old_base && r.start < copy_end {
+                let ov_s = r.start.max(old_base);
+                let ov_e = r.end.min(copy_end);
+                let rel_s = new_base.saturating_add(ov_s - old_base);
+                // Merge growth tail in-place when this moved interval covers the tail page.
+                let rel_e = if new_len > old_len && ov_e == old_end {
+                    new_end
+                } else {
+                    new_base.saturating_add(ov_e - old_base)
+                };
+                if rel_e > rel_s {
+                    moved
+                        .try_push(MbindPolicyRange {
+                            start: rel_s,
+                            end: rel_e,
+                            ..r
+                        })
+                        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                }
+            }
+            // Keep portions strictly outside both `[old_base, old_end)` and `[new_base, new_end)`.
+            let mut rem = [(r.start, r.end); 4];
+            let mut rem_cnt = 1usize;
+            for &(cut_s, cut_e) in &[(old_base, old_end), (new_base, new_end)] {
+                let mut next = [(0usize, 0usize); 4];
+                let mut next_cnt = 0usize;
+                for &(s, e) in &rem[..rem_cnt] {
+                    if e <= cut_s || s >= cut_e {
+                        if next_cnt < 4 {
+                            next[next_cnt] = (s, e);
+                            next_cnt += 1;
+                        }
+                    } else {
+                        if s < cut_s && next_cnt < 4 {
+                            next[next_cnt] = (s, cut_s);
+                            next_cnt += 1;
+                        }
+                        if e > cut_e && next_cnt < 4 {
+                            next[next_cnt] = (cut_e, e);
+                            next_cnt += 1;
+                        }
+                    }
+                }
+                rem = next;
+                rem_cnt = next_cnt;
+            }
+            for &(s, e) in &rem[..rem_cnt] {
+                if kept.len() >= MAX_MBIND_RANGES {
+                    return Err(crate::syscall::SyscallError::ENOMEM);
+                }
+                kept.try_push(MbindPolicyRange {
+                    start: s,
+                    end: e,
+                    ..r
+                })
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+
+        for &m in moved.as_slice() {
+            if kept.len() >= MAX_MBIND_RANGES {
+                return Err(crate::syscall::SyscallError::ENOMEM);
+            }
+            kept.try_push(m)
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        }
+        Ok(Some(kept))
+    }
+
+    /// Relocate `mbind_policies` intervals covering `[old_base, old_base + old_len)` to
+    /// `[new_base, new_base + new_len)` on `mremap(2)` move.
+    pub fn relocate_mbind_policies(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if let Some(next) =
+            self.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?
+        {
+            self.mbind_policies = next;
+        }
+        Ok(())
+    }
+
+    /// Extend any policy covering the last page of `[old_base, old_base + old_len)` into
+    /// `[old_base + old_len, old_base + new_len)` on in-place `mremap(2)` growth.
+    pub fn extend_mbind_policy_tail(&mut self, old_base: usize, old_len: usize, new_len: usize) {
+        if self.mbind_policies.is_empty() || old_len == 0 || new_len <= old_len {
+            return;
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = old_base.saturating_add(new_len);
+        let last_va = old_end.saturating_sub(1);
+        for r in self.mbind_policies.as_mut_slice().iter_mut().rev() {
+            if last_va >= r.start && last_va < r.end {
+                if r.end == old_end {
+                    r.end = new_end;
+                }
+                return;
+            }
+        }
     }
 
     pub fn new(next_mmap_addr: usize) -> Self {
@@ -7777,6 +8012,9 @@ pub struct Process {
     pub personality: u32,
     pub ioprio: u16,
     pub numa_mempolicy: u32,
+    pub numa_nodemask: u64,
+    pub numa_home_node: i16,
+    pub numa_interleave_cursor: core::sync::atomic::AtomicU64,
     pub session_keyring: i32,
 
     /// 标记当前是否正在安装 seccomp 过滤器
@@ -8605,6 +8843,9 @@ impl Process {
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
+                numa_nodemask: _,
+                numa_home_node: _,
+                numa_interleave_cursor: _,
                 session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
@@ -8832,6 +9073,9 @@ impl Process {
         addr_of_mut!((*dst).personality).write(0);
         addr_of_mut!((*dst).ioprio).write(0);
         addr_of_mut!((*dst).numa_mempolicy).write(0);
+        addr_of_mut!((*dst).numa_nodemask).write(0);
+        addr_of_mut!((*dst).numa_home_node).write(mm::numa::MPOL_HOME_NODE_UNSET);
+        addr_of_mut!((*dst).numa_interleave_cursor).write(core::sync::atomic::AtomicU64::new(0));
         addr_of_mut!((*dst).session_keyring).write(0);
         // seccomp 安装状态标志
         addr_of_mut!((*dst).seccomp_installing).write(false);
@@ -11750,6 +11994,10 @@ fn try_recycle_reaped_pcb(
             proc.personality = 0;
             proc.ioprio = 0;
             proc.numa_mempolicy = 0;
+            proc.numa_nodemask = 0;
+            proc.numa_home_node = mm::numa::MPOL_HOME_NODE_UNSET;
+            proc.numa_interleave_cursor
+                .store(0, core::sync::atomic::Ordering::Relaxed);
             proc.session_keyring = 0;
             proc.rt_sigqueue = crate::signal::RtSigQueue::new();
             #[cfg(feature = "kcov")]
@@ -12147,6 +12395,9 @@ fn try_pop_recycled_pcb_for_fork(
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
+                numa_nodemask: _,
+                numa_home_node: _,
+                numa_interleave_cursor: _,
                 session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,

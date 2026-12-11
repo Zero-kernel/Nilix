@@ -241,6 +241,7 @@ enum NodeAttr {
     CpuList(u16),
     Distance(u16),
     MemInfo(u16),
+    NumaStat(u16),
 }
 
 #[derive(Clone, Copy)]
@@ -592,28 +593,48 @@ impl SysFsInode {
                         format_cpu_mask(mm::numa::online_nodes_mask(), out);
                     }
                     NodeAttr::CpuList(nid) => {
-                        if nid == 0 {
-                            format_cpu_mask(kernel_core::online_cpu_mask(), out);
+                        let mask = mm::numa::cpu_mask_for_node(nid, kernel_core::online_cpu_mask());
+                        if mask != 0 {
+                            format_cpu_mask(mask, out);
                         } else {
                             let _ = writeln!(out);
                         }
                     }
                     NodeAttr::Distance(nid) => {
-                        let cnt = mm::numa::online_node_count().max(1);
-                        for dst in 0..cnt {
-                            if dst > 0 {
+                        let mut rem = mm::numa::online_nodes_mask();
+                        let mut first = true;
+                        while rem != 0 {
+                            let dst = rem.trailing_zeros() as u16;
+                            rem &= rem - 1;
+                            if !first {
                                 let _ = out.write_char(' ');
                             }
-                            let _ = write!(out, "{}", mm::numa::node_distance(nid, dst as u16));
+                            first = false;
+                            let _ = write!(out, "{}", mm::numa::node_distance(nid, dst));
                         }
                         let _ = out.write_char('\n');
                     }
                     NodeAttr::MemInfo(nid) => {
-                        let stats = mm::memory::FrameAllocator::new().stats();
-                        let total_kb = (stats.total_physical_pages as u64).saturating_mul(4);
-                        let free_kb = (stats.free_physical_pages as u64).saturating_mul(4);
+                        let (mut total_pages, mut free_pages) =
+                            mm::buddy_allocator::numa_node_page_counts(nid);
+                        if total_pages == 0 && mm::numa::online_nodes_mask() == 1 && nid == 0 {
+                            let stats = mm::memory::FrameAllocator::new().stats();
+                            total_pages = stats.total_physical_pages;
+                            free_pages = stats.free_physical_pages;
+                        }
+                        let total_kb = (total_pages as u64).saturating_mul(4);
+                        let free_kb = (free_pages as u64).saturating_mul(4);
                         let _ = writeln!(out, "Node {} MemTotal: {} kB", nid, total_kb);
                         let _ = writeln!(out, "Node {} MemFree: {} kB", nid, free_kb);
+                    }
+                    NodeAttr::NumaStat(nid) => {
+                        let st = mm::numa::node_stats_snapshot(nid);
+                        let _ = writeln!(out, "numa_hit {}", st.numa_hit);
+                        let _ = writeln!(out, "numa_miss {}", st.numa_miss);
+                        let _ = writeln!(out, "numa_foreign {}", st.numa_foreign);
+                        let _ = writeln!(out, "interleave_hit {}", st.interleave_hit);
+                        let _ = writeln!(out, "local_node {}", st.local_node);
+                        let _ = writeln!(out, "other_node {}", st.other_node);
                     }
                 }
                 Ok(())
@@ -1230,7 +1251,9 @@ impl FileSystem for SysFs {
             SysFsKind::DevicesSystemNodeDir => {
                 if let Some(num_str) = name.strip_prefix("node") {
                     if let Ok(nid) = num_str.parse::<u16>() {
-                        if (nid as usize) < mm::numa::online_node_count().max(1) {
+                        if (nid as usize) < mm::numa::MAX_ACPI_NUMA_NODES
+                            && (mm::numa::online_nodes_mask() & (1u64 << nid)) != 0
+                        {
                             return Ok(alloc_sysfs_inode(
                                 self.fs_id,
                                 dynamic_ino(18, "node", name),
@@ -1255,11 +1278,15 @@ impl FileSystem for SysFs {
                     "cpulist" => NodeAttr::CpuList(*nid),
                     "distance" => NodeAttr::Distance(*nid),
                     "meminfo" => NodeAttr::MemInfo(*nid),
+                    "numastat" => NodeAttr::NumaStat(*nid),
                     _ => return Err(FsError::NotFound),
                 };
+                let mut sb = StackBuf::new();
+                let _ = write!(sb, "node{}", nid);
+                let node_key = core::str::from_utf8(sb.as_slice()).unwrap_or("node0");
                 alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(20, "node_attr", name),
+                    dynamic_ino(20, node_key, name),
                     SysFsKind::NodeAttrFile(attr),
                 )?
             }
@@ -1878,27 +1905,44 @@ impl Inode for SysFsInode {
                 )))
             }
             SysFsKind::DevicesSystemNodeDir => {
-                const ENTRIES: &[(&str, FileType)] = &[
-                    ("node0", FileType::Directory),
-                    ("online", FileType::Regular),
-                    ("possible", FileType::Regular),
-                ];
-                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
-                    return Ok(None);
-                };
-                Ok(Some((
-                    offset + 1,
-                    dir_entry(name, dynamic_ino(18, "node", name), ftype)?,
-                )))
+                const STATIC_ENTRIES: &[&str] = &["online", "possible"];
+                if let Some(&name) = STATIC_ENTRIES.get(offset) {
+                    return Ok(Some((
+                        offset + 1,
+                        dir_entry(name, dynamic_ino(19, "node", name), FileType::Regular)?,
+                    )));
+                }
+                let node_idx = offset - STATIC_ENTRIES.len();
+                let mut rem = mm::numa::online_nodes_mask();
+                let mut seen = 0usize;
+                while rem != 0 {
+                    let nid = rem.trailing_zeros() as u16;
+                    rem &= rem - 1;
+                    if seen == node_idx {
+                        let mut sb = StackBuf::new();
+                        let _ = write!(sb, "node{}", nid);
+                        let name = core::str::from_utf8(sb.as_slice()).unwrap_or("node0");
+                        let ino = dynamic_ino(18, "node", name);
+                        return Ok(Some((
+                            offset + 1,
+                            dir_entry(name, ino, FileType::Directory)?,
+                        )));
+                    }
+                    seen += 1;
+                }
+                Ok(None)
             }
-            SysFsKind::NodeUnitDir(_) => {
-                const ENTRIES: &[&str] = &["cpulist", "distance", "meminfo"];
+            SysFsKind::NodeUnitDir(nid) => {
+                const ENTRIES: &[&str] = &["cpulist", "distance", "meminfo", "numastat"];
                 let Some(&name) = ENTRIES.get(offset) else {
                     return Ok(None);
                 };
+                let mut sb = StackBuf::new();
+                let _ = write!(sb, "node{}", nid);
+                let node_key = core::str::from_utf8(sb.as_slice()).unwrap_or("node0");
                 Ok(Some((
                     offset + 1,
-                    dir_entry(name, dynamic_ino(20, "node_attr", name), FileType::Regular)?,
+                    dir_entry(name, dynamic_ino(20, node_key, name), FileType::Regular)?,
                 )))
             }
             SysFsKind::KernelDir => {
@@ -2116,6 +2160,9 @@ mod tests {
         assert!(!read_to_string(&fs.lookup(&node0, "cpulist").expect("cpulist")).is_empty());
         assert!(!read_to_string(&fs.lookup(&node0, "distance").expect("distance")).is_empty());
         assert!(read_to_string(&fs.lookup(&node0, "meminfo").expect("meminfo")).contains("Node 0"));
+        assert!(
+            read_to_string(&fs.lookup(&node0, "numastat").expect("numastat")).contains("numa_hit")
+        );
 
         // /sys/kernel/{audit_sink,cet_status,security/ima/*}
         let kernel_dir = fs.lookup(&root, "kernel").expect("kernel");
