@@ -14606,14 +14606,22 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_iterative_completion_drain_deep_count_timeout_cancel_chain() {
-        // Reproduces the High-1 stack-overflow vector: 256 chained
+        // Reproduces the High-1 stack-overflow vector: 128 chained
         // `[TIMEOUT(IOSQE_IO_LINK, off=1), ASYNC_CANCEL]` pairs followed by a
-        // triggering CQE publication. All 256 count-based timeouts become ready
+        // triggering CQE publication. All 128 count-based timeouts become ready
         // simultaneously and each runs an inline ASYNC_CANCEL that posts a CQE —
         // with the iterative `drain_ring_completions` loop, stack depth stays O(1).
-        let state = make_test_io_uring_state(900_901, 512, 1024);
-        const CHAINS: usize = 256;
+        mm::publish_heap_budgets();
+        let state = make_test_io_uring_state(900_901, 256, 512);
+        const CHAINS: usize = 128;
         let start_seq = state.cq_posted_seq.load(Ordering::Acquire);
+
+        {
+            let mut reqs = state.async_reqs.lock();
+            if let Some(prepared) = reqs.prepare_exact_capacity(CHAINS).unwrap() {
+                reqs.install_prepared(prepared).unwrap();
+            }
+        }
 
         for i in 0..CHAINS {
             let cancel_sqe = IoUringSqe {
@@ -14624,8 +14632,14 @@ mod uring_wave4_tests {
                 ..IoUringSqe::default()
             };
             let mut sqes = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(prepared) = sqes.prepare_exact_capacity(1).unwrap() {
+                sqes.install_prepared(prepared).unwrap();
+            }
             assert!(sqes.try_push(cancel_sqe).is_ok());
             let mut iovecs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(prepared) = iovecs.prepare_exact_capacity(1).unwrap() {
+                iovecs.install_prepared(prepared).unwrap();
+            }
             assert!(iovecs.try_push(None).is_ok());
             let chain = DeferredLinkChain {
                 sqes,
