@@ -6192,15 +6192,33 @@ pub fn net_rx_softirq_stats() -> &'static NetRxSoftirqStats {
 /// (wired during boot to `kernel_core::request_soft_progress_from_irq`).
 static NET_RX_SOFTIRQ_RAISE_HOOK: Once<fn()> = Once::new();
 
+/// Optional kernel callback raised when RPS steers a packet onto a remote CPU's
+/// `SOFTNET_DATA[target_cpu]` ring (wired during boot to `softirq::raise_softirq_on_cpu`).
+static NET_RX_SOFTIRQ_CPU_HOOK: Once<fn(usize)> = Once::new();
+
 /// Register the kernel soft-progress wakeup hook for `NET_RX_SOFTIRQ`.
 pub fn register_net_rx_softirq_hook(cb: fn()) {
     NET_RX_SOFTIRQ_RAISE_HOOK.call_once(|| cb);
+}
+
+/// Register the per-CPU `NET_RX_SOFTIRQ` wakeup hook used by remote RPS steering.
+pub fn register_net_rx_softirq_cpu_hook(cb: fn(usize)) {
+    NET_RX_SOFTIRQ_CPU_HOOK.call_once(|| cb);
 }
 
 #[inline]
 fn raise_net_rx_softirq() {
     if let Some(cb) = NET_RX_SOFTIRQ_RAISE_HOOK.get() {
         cb();
+    }
+}
+
+#[inline]
+fn raise_net_rx_softirq_on_cpu(target_cpu: usize) {
+    if let Some(cb) = NET_RX_SOFTIRQ_CPU_HOOK.get() {
+        cb(target_cpu);
+    } else {
+        raise_net_rx_softirq();
     }
 }
 
@@ -7083,7 +7101,13 @@ fn kick_net_rx_softirq(cpu: usize) {
         NET_RX_SOFTIRQ_STATS
             .nested_enqueues
             .fetch_add(1, Ordering::Relaxed);
-        raise_net_rx_softirq();
+        raise_net_rx_softirq_on_cpu(cpu);
+        return;
+    }
+    if cpu != exec_cpu {
+        // Remote RPS steering: wake the target CPU's NET_RX softirq / ksoftirqd
+        // instead of draining its backlog inline on the sending CPU.
+        raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
     let _ = drain_softnet_cpu(cpu, NET_RX_SOFTIRQ_BUDGET);
@@ -10924,56 +10948,6 @@ fn transmit_ipv6_eth_frame_step(
                 };
             }
         }
-        let is_oversized_udp6 = raw.len() > ETH_HEADER_SIZE + DEFAULT_MTU
-            && raw.len() > tcp_off + crate::udp::UDP_HEADER_LEN
-            && u16::from_be_bytes([raw[12], raw[13]]) == ETHERTYPE_IPV6
-            && raw[ETH_HEADER_SIZE + 6] == crate::udp::UDP_PROTO;
-        if is_oversized_udp6
-            && DEFAULT_MTU > crate::ipv6::IPV6_HEADER_LEN + crate::udp::UDP_HEADER_LEN
-        {
-            let max_udp_payload =
-                (DEFAULT_MTU - crate::ipv6::IPV6_HEADER_LEN - crate::udp::UDP_HEADER_LEN) as u16;
-            let mut tx_err: Option<TxError> = None;
-            let seg_res =
-                crate::gso_gro::segment_udp_v6_gso(raw, max_udp_payload, &mut |seg_frame| {
-                    if tx_err.is_some() {
-                        return;
-                    }
-                    crate::packet_sock::tap_packet_frame(
-                        net_ns_id,
-                        crate::route::IFINDEX_ETH0,
-                        crate::packet_sock::ARPHRD_ETHER,
-                        crate::packet_sock::PACKET_OUTGOING,
-                        seg_frame,
-                    );
-                    let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            tx_err = Some(TxError::NoBuffers);
-                            return;
-                        }
-                    };
-                    let Some(mut buf) = NetBuf::with_defaults(dma) else {
-                        tx_err = Some(TxError::NoBuffers);
-                        return;
-                    };
-                    let Some(data) = buf.push_tail(seg_frame.len()) else {
-                        tx_err = Some(TxError::InvalidBuffer);
-                        return;
-                    };
-                    data.copy_from_slice(seg_frame);
-                    if let Err((error, _returned)) = dev.transmit_ref(buf) {
-                        tx_err = Some(error);
-                    }
-                });
-            if let Err(e) = seg_res {
-                return Err(e);
-            }
-            return match tx_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            };
-        }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
         let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
@@ -11388,8 +11362,18 @@ pub fn transmit_ipv6_multicast_udp_gso(
     }
     let payload = &udp_pkt[crate::udp::UDP_HEADER_LEN..];
     let mss = usize::from(gso_size);
+    let link_mtu = if ifindex == crate::route::IFINDEX_ETH0 {
+        if net_ns_id == 0 {
+            root_eth0_mtu() as usize
+        } else {
+            DEFAULT_MTU
+        }
+    } else {
+        usize::from(u16::MAX)
+    };
     if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS
         || crate::udp::UDP_HEADER_LEN + mss > usize::from(u16::MAX)
+        || crate::ipv6::IPV6_HEADER_LEN + crate::udp::UDP_HEADER_LEN + mss > link_mtu
     {
         return Err(TxError::InvalidBuffer);
     }

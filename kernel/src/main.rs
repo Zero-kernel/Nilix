@@ -1241,6 +1241,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     kernel_core::register_timer_callback(kernel_core::workqueue::workqueue_timer_tick)
         .expect("Workqueue timer callback slots exhausted");
     net::register_net_rx_softirq_hook(kernel_core::request_soft_progress_from_irq);
+    net::register_net_rx_softirq_cpu_hook(|target_cpu| {
+        kernel_core::softirq::raise_softirq_on_cpu(
+            target_cpu,
+            kernel_core::softirq::SoftirqVec::NetRx,
+        );
+    });
 
     match iommu::init(rsdp_phys) {
         Ok(units) => {

@@ -2587,6 +2587,42 @@ impl TcpControlBlock {
         Some(tail_idx)
     }
 
+    /// Enter congestion recovery once per recovery window when RACK detects a
+    /// lost segment (RFC 8985 §7.2). Idempotent while already in `FastRecovery`.
+    pub fn enter_rack_loss_recovery(&mut self, now_ms: u64) {
+        if self.congestion_state == TcpCongestionState::FastRecovery {
+            return;
+        }
+        let mss = (self.snd_mss as u32).max(1);
+        let flight = self.bytes_in_flight().max(mss);
+        match &mut self.congestion_data {
+            TcpCongestionData::Reno => {
+                self.ssthresh = core::cmp::max(flight / 2, 2 * mss);
+                self.cwnd = self
+                    .ssthresh
+                    .saturating_add(3 * mss)
+                    .min(TCP_MAX_CWND_BYTES);
+            }
+            TcpCongestionData::Cubic(cubic) => {
+                let cur_segs = (self.cwnd / mss).max(2);
+                cubic.w_max_segs = cur_segs;
+                cubic.w_last_max_segs = cur_segs;
+                cubic.epoch_start_ms = now_ms;
+                let reduced = ((flight as u64 * 7) / 10) as u32;
+                self.ssthresh = core::cmp::max(reduced, 2 * mss);
+                self.cwnd = self.ssthresh.max(2 * mss).min(TCP_MAX_CWND_BYTES);
+            }
+            TcpCongestionData::Bbr(bbr) => {
+                let reduced = core::cmp::max(flight / 2, 2 * mss);
+                self.ssthresh = reduced;
+                self.cwnd = reduced.min(TCP_MAX_CWND_BYTES);
+                bbr.pacing_gain_num = BbrState::DRAIN_PACING_GAIN;
+            }
+        }
+        self.recover = self.snd_nxt;
+        self.congestion_state = TcpCongestionState::FastRecovery;
+    }
+
     /// Record a RACK-initiated fast retransmission on this connection.
     #[inline]
     pub fn note_rack_retransmit(&mut self) {
@@ -5797,6 +5833,21 @@ mod tests {
         tcb.rack_update_on_delivery(108, 3000, false, 134);
         assert!(tcb.rack_reord_seen);
         assert!(tcb.rack_reo_wnd_us >= 10_000);
+
+        // Entering RACK loss recovery reduces cwnd/ssthresh once per recovery window
+        // and stays idempotent while already in FastRecovery.
+        tcb.cwnd = 20_000;
+        tcb.ssthresh = 65_535;
+        tcb.congestion_state = TcpCongestionState::CongestionAvoidance;
+        tcb.enter_rack_loss_recovery(135);
+        assert_eq!(tcb.congestion_state, TcpCongestionState::FastRecovery);
+        assert_eq!(tcb.recover, tcb.snd_nxt);
+        let cwnd_after_first = tcb.cwnd;
+        let ssthresh_after_first = tcb.ssthresh;
+        assert!(ssthresh_after_first < 65_535);
+        tcb.enter_rack_loss_recovery(136);
+        assert_eq!(tcb.cwnd, cwnd_after_first);
+        assert_eq!(tcb.ssthresh, ssthresh_after_first);
     }
 
     #[test]

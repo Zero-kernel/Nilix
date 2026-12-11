@@ -5598,20 +5598,24 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
             return Err(SyscallError::EAGAIN);
         };
         let encoded = encode_zerocopy_errqueue_cmsg(socket.domain, notif);
-        let (out_ctrl_len, out_flags) = if hdr.msg_controllen >= ZEROCOPY_ERRQUEUE_CMSG_LEN {
-            if let Err(err) = copy_to_user(hdr.msg_control, &encoded) {
-                socket.restore_zerocopy_front(notif);
-                return Err(err);
+        let write_res: Result<(), SyscallError> = (|| {
+            let (out_ctrl_len, out_flags) = if hdr.msg_controllen >= ZEROCOPY_ERRQUEUE_CMSG_LEN {
+                copy_to_user(hdr.msg_control, &encoded)?;
+                (ZEROCOPY_ERRQUEUE_CMSG_LEN, MSG_ERRQUEUE as i32)
+            } else {
+                (0usize, (MSG_ERRQUEUE | MSG_CTRUNC) as i32)
+            };
+            if let Some(p) = name_len_ptr {
+                copy_to_user(p, &0u32.to_ne_bytes())?;
             }
-            (ZEROCOPY_ERRQUEUE_CMSG_LEN, MSG_ERRQUEUE as i32)
-        } else {
-            (0usize, (MSG_ERRQUEUE | MSG_CTRUNC) as i32)
-        };
-        if let Some(p) = name_len_ptr {
-            let _ = copy_to_user(p, &0u32.to_ne_bytes());
+            copy_to_user(ctrl_len_ptr, &out_ctrl_len.to_ne_bytes())?;
+            copy_to_user(flags_ptr, &out_flags.to_ne_bytes())?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            socket.restore_zerocopy_front(notif);
+            return Err(err);
         }
-        copy_to_user(ctrl_len_ptr, &out_ctrl_len.to_ne_bytes())?;
-        copy_to_user(flags_ptr, &out_flags.to_ne_bytes())?;
         return Ok(0);
     }
 

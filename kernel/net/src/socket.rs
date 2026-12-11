@@ -17177,9 +17177,6 @@ impl SocketTable {
         } else {
             None
         };
-        if rack_triggered {
-            tcb.note_rack_retransmit();
-        }
         let retransmit_idx = if tcb.snd_wnd == 0 {
             None
         } else {
@@ -17261,7 +17258,9 @@ impl SocketTable {
                     // unchanged. A triple-duplicate transition is also rolled
                     // back: Fast Recovery must not become externally visible
                     // until its retransmission is accepted by egress.
-                    seg.retransmit_pending = true;
+                    if !rack_triggered {
+                        seg.retransmit_pending = true;
+                    }
                     seg.record_tx_rejection(now_ms);
                     if action == CongestionAction::FastRetransmit {
                         (
@@ -17280,6 +17279,10 @@ impl SocketTable {
                 seg.clear_tx_rejection();
                 seg.retrans_count = seg.retrans_count.saturating_add(1);
                 seg.sent_at = now_ms;
+                if rack_triggered {
+                    tcb.enter_rack_loss_recovery(now_ms);
+                    tcb.note_rack_retransmit();
+                }
                 // `handle_ack` already records the inbound ACK as activity. This
                 // assignment additionally timestamps the admitted outbound work.
                 tcb.last_activity = now_ms;
@@ -17929,6 +17932,7 @@ impl SocketTable {
                             if prepared.is_some() {
                                 tcp_state.control.record_ack_sent();
                                 if is_rack {
+                                    tcp_state.control.enter_rack_loss_recovery(current_time_ms);
                                     tcp_state.control.note_rack_retransmit();
                                 } else if is_tlp {
                                     tcp_state.control.commit_tlp_probe();
@@ -18515,6 +18519,7 @@ impl SocketTable {
                                 if prepared.is_some() {
                                     tcp_state.control.record_ack_sent();
                                     if is_rack {
+                                        tcp_state.control.enter_rack_loss_recovery(current_time_ms);
                                         tcp_state.control.note_rack_retransmit();
                                     } else if is_tlp {
                                         tcp_state.control.commit_tlp_probe();
@@ -20097,8 +20102,18 @@ impl SocketTable {
         let gso_size = sock.udp_gso_size();
         if gso_size > 0 && payload.len() > usize::from(gso_size) {
             let mss = usize::from(gso_size);
+            let link_mtu = if send_on_wire && out_ifindex == crate::route::IFINDEX_ETH0 {
+                if sock.net_ns_id.0 == 0 {
+                    crate::stack::root_eth0_mtu() as usize
+                } else {
+                    crate::DEFAULT_MTU
+                }
+            } else {
+                usize::from(u16::MAX)
+            };
             if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS
                 || crate::udp::UDP_HEADER_LEN + mss > usize::from(u16::MAX)
+                || crate::ipv6::IPV6_HEADER_LEN + crate::udp::UDP_HEADER_LEN + mss > link_mtu
             {
                 return Err(SocketError::MessageTooLarge);
             }
