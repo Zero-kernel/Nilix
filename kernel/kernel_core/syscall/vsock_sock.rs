@@ -1265,11 +1265,29 @@ fn publish_vsock_fd(
     cloexec: bool,
     run_socket_lsm: bool,
 ) -> SyscallResult {
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let (tgid, net_ns_id, cap_authority, credentials) = {
+    publish_vsock_fd_for_proc(None, endpoint, rights, nonblock, cloexec, run_socket_lsm)
+        .map(|(fd, _)| fd)
+}
+
+fn publish_vsock_fd_for_proc(
+    target_proc: Option<&ProcessArc>,
+    endpoint: Arc<VsockEndpoint>,
+    rights: cap::CapRights,
+    nonblock: bool,
+    cloexec: bool,
+    run_socket_lsm: bool,
+) -> Result<(usize, cap::CapId), SyscallError> {
+    let process = match target_proc {
+        Some(p) => Arc::clone(p),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            get_process(pid).ok_or(SyscallError::ESRCH)?
+        }
+    };
+    let (pid, tgid, net_ns_id, cap_authority, credentials) = {
         let proc = process.lock();
         (
+            proc.pid,
             proc.tgid,
             proc.net_ns.id().raw(),
             proc.capability_table_authority(),
@@ -1316,7 +1334,7 @@ fn publish_vsock_fd(
             }
             let audited = grant.audit();
             debug_assert_eq!(cap_id, audited);
-            Ok(fd as usize)
+            Ok((fd as usize, cap_id))
         }
         Err(e) => {
             let _ = proc.cancel_fd_reservation(fd);
@@ -1332,10 +1350,24 @@ pub(super) fn resolve_vsock_from_locked_proc(
     proc: &crate::process::Process,
     vf: &VsockSocketFile,
 ) -> Result<ResolvedVsockFd, SyscallError> {
+    resolve_vsock_from_locked_proc_with_fallback(proc, vf, None)
+}
+
+fn resolve_vsock_from_locked_proc_with_fallback(
+    proc: &crate::process::Process,
+    vf: &VsockSocketFile,
+    fallback_cap: Option<&cap::CapEntry>,
+) -> Result<ResolvedVsockFd, SyscallError> {
     let cap_id = vf.cap_id_val();
-    let entry = proc
-        .capability_lookup(cap_id)
-        .map_err(cap_error_to_syscall)?;
+    let entry = match proc.capability_lookup(cap_id) {
+        Ok(entry) => entry,
+        Err(err) => match fallback_cap {
+            Some(captured) => {
+                cap::CapEntry::with_flags(captured.object.clone(), captured.rights, captured.flags)
+            }
+            None => return Err(cap_error_to_syscall(err)),
+        },
+    };
     let caller_ns_id = proc.net_ns.id();
     match &entry.object {
         cap::CapObject::Socket(ref h)
@@ -1364,6 +1396,31 @@ pub(super) fn try_vsock_from_fd(fd: i32) -> Result<Option<ResolvedVsockFd>, Sysc
         return Ok(None);
     };
     Ok(Some(resolve_vsock_from_locked_proc(&proc, vf)?))
+}
+
+pub(super) fn try_vsock_from_file_for_proc(
+    target_proc: Option<&ProcessArc>,
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+) -> Result<Option<ResolvedVsockFd>, SyscallError> {
+    let Some(vf) = fd_obj.as_any().downcast_ref::<VsockSocketFile>() else {
+        return Ok(None);
+    };
+    let owned_proc;
+    let process = match target_proc {
+        Some(p) => p,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            &owned_proc
+        }
+    };
+    let proc = process.lock();
+    Ok(Some(resolve_vsock_from_locked_proc_with_fallback(
+        &proc,
+        vf,
+        fallback_cap,
+    )?))
 }
 
 pub(super) fn sys_vsock_socket(type_: i32, protocol: i32) -> SyscallResult {
@@ -2029,6 +2086,16 @@ pub(super) fn sys_vsock_accept(
     addrlen: *mut u32,
     accept_flags: u32,
 ) -> SyscallResult {
+    sys_vsock_accept_for_proc(None, resolved, addr, addrlen, accept_flags).map(|(fd, _)| fd)
+}
+
+pub(super) fn sys_vsock_accept_for_proc(
+    target_proc: Option<&ProcessArc>,
+    resolved: &ResolvedVsockFd,
+    addr: *mut u8,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> Result<(usize, cap::CapId), SyscallError> {
     if !resolved.rights.allows(cap::CapRights::ACCEPT) {
         return Err(SyscallError::EACCES);
     }
@@ -2110,17 +2177,18 @@ pub(super) fn sys_vsock_accept(
     // (preventing privilege amplification from a restricted listening socket).
     let child_rights =
         resolved.rights & (cap::CapRights::READ | cap::CapRights::WRITE | cap::CapRights::CONNECT);
-    match publish_vsock_fd(
+    match publish_vsock_fd_for_proc(
+        target_proc,
         Arc::clone(&accepted),
         child_rights,
         nonblock,
         cloexec,
         false,
     ) {
-        Ok(fd) => {
+        Ok((fd, cap_id)) => {
             let mut lst = resolved.endpoint.state.lock();
             lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
-            Ok(fd)
+            Ok((fd, cap_id))
         }
         Err(e) => {
             rollback_accepted_endpoint(&resolved.endpoint, accepted);

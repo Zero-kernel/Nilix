@@ -2096,7 +2096,79 @@ pub(super) fn sys_accept4(
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    sys_accept_common(fd, addr, addrlen, flags)
+    sys_accept_common_inner(fd, addr, addrlen, flags, false)
+}
+
+/// Non-blocking accept4 variant against a retained `FileDescriptor` and explicit
+/// owning `ProcessArc` used by `io_uring` `IORING_ACCEPT_MULTISHOT`. Safe to run
+/// from both the owning process and background `io-ctrl` / `SQPOLL` workers; returns
+/// `(new_fd, new_cap_id)` directly from commit so teardown can verify exact file
+/// identity before closing an unpublished fd.
+pub(super) fn sys_accept4_file_nonblock_for_proc(
+    target_proc: &ProcessArc,
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+    flags: i32,
+) -> Result<(usize, cap::CapId), SyscallError> {
+    let flags = flags as u32;
+    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if let Some(mut vsock) =
+        super::vsock_sock::try_vsock_from_file_for_proc(Some(target_proc), fd_obj, fallback_cap)?
+    {
+        vsock.nonblock = true;
+        return super::vsock_sock::sys_vsock_accept_for_proc(
+            Some(target_proc),
+            &vsock,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            flags,
+        );
+    }
+    match resolve_socket_fd_unified_inner(
+        SocketFdSource::ByFile(fd_obj),
+        fallback_cap,
+        Some(target_proc),
+        false,
+    )? {
+        SocketFdLookup::NotFound => Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            ..
+        }) => sys_unix_accept_resolved_for_proc(
+            Some(target_proc),
+            cap_id,
+            entry,
+            sock,
+            true,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            flags,
+        ),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            ..
+        }) => sys_tcp_accept_resolved_for_proc(
+            Some(target_proc),
+            cap_id,
+            entry,
+            socket,
+            true,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            flags,
+        ),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Netlink { .. })
+        | SocketFdLookup::Resolved(ResolvedSocketFd::Packet { .. }) => {
+            Err(SyscallError::EOPNOTSUPP)
+        }
+    }
 }
 
 pub(super) fn sys_accept_common(
@@ -2105,25 +2177,82 @@ pub(super) fn sys_accept_common(
     addrlen: *mut u32,
     accept_flags: u32,
 ) -> SyscallResult {
+    sys_accept_common_inner(fd, addr, addrlen, accept_flags, false)
+}
+
+fn sys_accept_common_inner(
+    fd: i32,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    accept_flags: u32,
+    force_nonblock: bool,
+) -> SyscallResult {
     if let Some((cap_id, unix_id, listener_nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_accept(
             cap_id,
             unix_id,
-            listener_nonblock,
+            listener_nonblock || force_nonblock,
             addr as *mut u8,
             addrlen,
             accept_flags,
         );
     }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+    if let Some(mut vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        if force_nonblock {
+            vsock.nonblock = true;
+        }
         return super::vsock_sock::sys_vsock_accept(&vsock, addr as *mut u8, addrlen, accept_flags);
     }
     if try_netlink_handle_from_fd(fd)?.is_some() || try_packet_handle_from_fd(fd)?.is_some() {
         return Err(SyscallError::EOPNOTSUPP);
     }
     let (cap_id, socket_id, listener_nonblock) = socket_handle_from_fd(fd)?;
+    let listener_nonblock = listener_nonblock || force_nonblock;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
+    sys_tcp_accept_resolved(
+        cap_id,
+        entry,
+        socket,
+        listener_nonblock,
+        addr,
+        addrlen,
+        accept_flags,
+    )
+}
 
+fn sys_tcp_accept_resolved(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    socket: net::SocketArc,
+    listener_nonblock: bool,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> SyscallResult {
+    sys_tcp_accept_resolved_for_proc(
+        None,
+        cap_id,
+        entry,
+        socket,
+        listener_nonblock,
+        addr,
+        addrlen,
+        accept_flags,
+    )
+    .map(|(fd, _)| fd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sys_tcp_accept_resolved_for_proc(
+    target_proc: Option<&ProcessArc>,
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    socket: net::SocketArc,
+    listener_nonblock: bool,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> Result<(usize, cap::CapId), SyscallError> {
     // Only TCP sockets can accept
     if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
         return Err(SyscallError::EOPNOTSUPP);
@@ -2142,8 +2271,13 @@ pub(super) fn sys_accept_common(
         return Err(SyscallError::EFAULT);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let process = match target_proc {
+        Some(p) => Arc::clone(p),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            get_process(pid).ok_or(SyscallError::ESRCH)?
+        }
+    };
     let cap_authority = { process.lock().capability_table_authority() };
     let cloexec = accept_flags & SOCK_CLOEXEC != 0;
     // Linux accept() does not inherit O_NONBLOCK from the listener; only
@@ -2238,7 +2372,7 @@ pub(super) fn sys_accept_common(
         child_rights,
         cap::CapFlags::empty(),
     );
-    let (new_fd, _new_cap) = prepared.commit(cap_entry, &child, child_nonblock);
+    let (new_fd, new_cap) = prepared.commit(cap_entry, &child, child_nonblock);
 
     // peer-address copy failure is non-fatal after the child
     // descriptor is valid. Copy at most the caller-provided length and report
@@ -2255,7 +2389,7 @@ pub(super) fn sys_accept_common(
         }
     }
 
-    Ok(new_fd as usize)
+    Ok((new_fd as usize, new_cap))
 }
 
 #[cfg(test)]
@@ -3744,8 +3878,22 @@ pub(super) fn classify_rw_fd_unified(
     }
 }
 
+enum SocketFdSource<'a> {
+    ByNum(i32),
+    ByFile(&'a FileDescriptor),
+}
+
 pub(super) fn resolve_socket_fd_unified(
     fd: i32,
+    entry_proc: Option<&ProcessArc>,
+    need_unix_cred: bool,
+) -> Result<SocketFdLookup, SyscallError> {
+    resolve_socket_fd_unified_inner(SocketFdSource::ByNum(fd), None, entry_proc, need_unix_cred)
+}
+
+fn resolve_socket_fd_unified_inner(
+    source: SocketFdSource<'_>,
+    fallback_cap: Option<&cap::CapEntry>,
     entry_proc: Option<&ProcessArc>,
     need_unix_cred: bool,
 ) -> Result<SocketFdLookup, SyscallError> {
@@ -3756,6 +3904,22 @@ pub(super) fn resolve_socket_fd_unified(
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             owned_proc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             &owned_proc
+        }
+    };
+
+    let lookup_cap = |proc: &crate::process::Process,
+                      cap_id: cap::CapId|
+     -> Result<cap::CapEntry, SyscallError> {
+        match proc.capability_lookup(cap_id) {
+            Ok(entry) => Ok(entry),
+            Err(err) => match fallback_cap {
+                Some(captured) => Ok(cap::CapEntry::with_flags(
+                    captured.object.clone(),
+                    captured.rights,
+                    captured.flags,
+                )),
+                None => Err(cap_error_to_syscall(err)),
+            },
         }
     };
 
@@ -3798,15 +3962,21 @@ pub(super) fn resolve_socket_fd_unified(
 
     let raw = {
         let proc = process.lock();
-        let Some(fd_obj) = proc.get_fd(fd) else {
-            return Ok(SocketFdLookup::NotFound);
+        let fd_ref;
+        let fd_obj: &FileDescriptor = match source {
+            SocketFdSource::ByNum(fd) => match proc.get_fd(fd) {
+                Some(f) => {
+                    fd_ref = f;
+                    &*fd_ref
+                }
+                None => return Ok(SocketFdLookup::NotFound),
+            },
+            SocketFdSource::ByFile(f) => f,
         };
         if let Some(sock_file) = fd_obj.as_any().downcast_ref::<SocketFile>() {
             let cap_id = sock_file.cap_id_val();
             let socket_id = sock_file.socket_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -3823,9 +3993,7 @@ pub(super) fn resolve_socket_fd_unified(
         } else if let Some(unix_file) = fd_obj.as_any().downcast_ref::<UnixSocketFile>() {
             let cap_id = unix_file.cap_id_val();
             let unix_id = unix_file.unix_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -3873,9 +4041,7 @@ pub(super) fn resolve_socket_fd_unified(
         } else if let Some(nl_file) = fd_obj.as_any().downcast_ref::<NetlinkSocketFile>() {
             let cap_id = nl_file.cap_id_val();
             let netlink_id = nl_file.netlink_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -3893,9 +4059,7 @@ pub(super) fn resolve_socket_fd_unified(
         } else if let Some(pkt_file) = fd_obj.as_any().downcast_ref::<PacketSocketFile>() {
             let cap_id = pkt_file.cap_id_val();
             let packet_id = pkt_file.packet_id;
-            let entry = proc
-                .capability_lookup(cap_id)
-                .map_err(cap_error_to_syscall)?;
+            let entry = lookup_cap(&proc, cap_id)?;
             match &entry.object {
                 cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {}
                 _ => return Err(SyscallError::ENOTSOCK),
@@ -4713,6 +4877,224 @@ pub(super) fn sys_recvfrom(
     sys_recvfrom_resolved(resolved, buf, len, flags, src_addr, addrlen)
 }
 
+/// Non-blocking recvfrom variant against a retained `FileDescriptor` used by
+/// `io_uring` `IORING_RECV_MULTISHOT` in the owning process context (direct copy
+/// to user memory, zero bounce allocation).
+pub(super) fn sys_recvfrom_file_nonblock(
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+    buf: *mut u8,
+    len: usize,
+    flags: i32,
+) -> SyscallResult {
+    let nonblock_flags = flags | (MSG_DONTWAIT as i32);
+    if let Some(mut vsock) =
+        super::vsock_sock::try_vsock_from_file_for_proc(None, fd_obj, fallback_cap)?
+    {
+        vsock.nonblock = true;
+        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, nonblock_flags as u32);
+    }
+    let resolved = match resolve_socket_fd_unified_inner(
+        SocketFdSource::ByFile(fd_obj),
+        fallback_cap,
+        None,
+        false,
+    )? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    sys_recvfrom_resolved(
+        resolved,
+        buf,
+        len,
+        nonblock_flags,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    )
+}
+
+/// Non-blocking transactional recvfrom variant against a retained `FileDescriptor`
+/// and explicit owning `ProcessArc` that invokes `write_out(chunk)` strictly
+/// outside all socket spinlocks and commits socket consumption ONLY after
+/// `write_out` succeeds. Used by background `io-ctrl` / `SQPOLL` workers so
+/// remote-VM `EFAULT` never discards a datagram or advances a stream.
+pub(super) fn sys_recvfrom_file_nonblock_with_commit<F>(
+    target_proc: &ProcessArc,
+    fd_obj: &FileDescriptor,
+    fallback_cap: Option<&cap::CapEntry>,
+    len: usize,
+    flags: i32,
+    mut write_out: F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> Result<(), SyscallError>,
+{
+    let flag_bits = (flags as u32) | MSG_DONTWAIT;
+    let is_trunc = (flag_bits & MSG_TRUNC) != 0;
+
+    if let Some(mut vsock) =
+        super::vsock_sock::try_vsock_from_file_for_proc(Some(target_proc), fd_obj, fallback_cap)?
+    {
+        vsock.nonblock = true;
+        return super::vsock_sock::sys_vsock_recv_with_commit(
+            &vsock,
+            len,
+            flag_bits & !MSG_TRUNC,
+            &mut write_out,
+        );
+    }
+
+    let resolved = match resolve_socket_fd_unified_inner(
+        SocketFdSource::ByFile(fd_obj),
+        fallback_cap,
+        Some(target_proc),
+        false,
+    )? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+
+    match resolved {
+        ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            ctx,
+            ..
+        } => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            if (flag_bits & !(MSG_DONTWAIT | MSG_TRUNC)) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let map_recv_err = |error: net::RecvTransactionError<SyscallError>| match error {
+                net::RecvTransactionError::Socket(error) => socket_error_to_syscall(error),
+                net::RecvTransactionError::Commit(error) => error,
+            };
+            if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
+                net::socket_table()
+                    .tcp_recv_nonblock_unlocked_commit(&socket, &ctx, cap_id, len, |data| {
+                        if !data.is_empty() {
+                            write_out(data)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(map_recv_err)
+            } else if socket.ty == net::SocketType::Dgram
+                && socket.proto == net::SocketProtocol::Udp
+            {
+                net::socket_table()
+                    .recv_from_udp_nonblock_unlocked_commit(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        len,
+                        |prefix, orig_len| {
+                            if !prefix.is_empty() {
+                                write_out(prefix)?;
+                            }
+                            Ok(if is_trunc { orig_len } else { prefix.len() })
+                        },
+                    )
+                    .map_err(map_recv_err)
+            } else {
+                Err(SyscallError::EOPNOTSUPP)
+            }
+        }
+        ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        } => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_recv(&ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
+            let staged = crate::unix_socket::begin_unix_recv(&sock, len, false, Some(0))?;
+            let data = staged.chunk().data.as_slice();
+            let copy_res = if !data.is_empty() {
+                write_out(data)
+            } else {
+                Ok(())
+            };
+            match copy_res {
+                Ok(()) => {
+                    let ret_len = if is_trunc && sock.ty.preserves_boundaries() {
+                        staged.chunk().orig_len
+                    } else {
+                        data.len()
+                    };
+                    crate::unix_socket::commit_unix_recv(&sock, staged);
+                    Ok(ret_len)
+                }
+                Err(e) => {
+                    crate::unix_socket::rollback_unix_recv(&sock, staged);
+                    Err(e)
+                }
+            }
+        }
+        ResolvedSocketFd::Netlink {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        } => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_recv(&ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
+            netlink_recv_with_commit_blocking(&sock, false, true, |msg, _| {
+                let full_len = msg.len();
+                let n = core::cmp::min(len, full_len);
+                if n > 0 {
+                    write_out(&msg[..n])?;
+                }
+                Ok(if is_trunc { full_len } else { n })
+            })
+        }
+        ResolvedSocketFd::Packet {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        } => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+            lsm::hook_net_recv(&ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
+            let copy_cap = len.min(net::packet_sock::MAX_PACKET_FRAME_BYTES);
+            let mut kbuf = if copy_cap > 0 {
+                mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::SocketPayload, copy_cap)
+                    .map_err(|_| SyscallError::ENOMEM)?
+            } else {
+                mm::AdmittedVec::new(mm::HeapClass::SocketPayload)
+            };
+            packet_recv_with_commit_blocking(
+                &sock,
+                kbuf.as_mut_slice(),
+                false,
+                true,
+                |slice, orig_len, _| {
+                    if !slice.is_empty() {
+                        write_out(slice)?;
+                    }
+                    Ok(if is_trunc { orig_len } else { slice.len() })
+                },
+            )
+        }
+    }
+}
+
 #[inline(never)]
 pub(super) fn sys_recvfrom_resolved(
     resolved: ResolvedSocketFd,
@@ -4793,10 +5175,6 @@ pub(super) fn sys_recvfrom_resolved(
             ctx,
         } => (cap_id, entry, socket, nonblock, ctx),
     };
-    if flag_bits & !MSG_DONTWAIT != 0 {
-        return Err(SyscallError::EINVAL);
-    }
-
     // Check READ right
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
@@ -4808,6 +5186,15 @@ pub(super) fn sys_recvfrom_resolved(
     if !is_tcp && !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
     }
+    let allowed_flags = if is_udp {
+        MSG_DONTWAIT | MSG_TRUNC
+    } else {
+        MSG_DONTWAIT
+    };
+    if flag_bits & !allowed_flags != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let is_trunc = (flag_bits & MSG_TRUNC) != 0;
 
     // Clamp to MAX_RW_SIZE, matching sys_read/sys_write. Keep
     // this after fd/capability/namespace/rights/type validation so a zero-size
@@ -4859,7 +5246,8 @@ pub(super) fn sys_recvfrom_resolved(
     // Keep the exact datagram queued until payload and optional source address
     // have both copied successfully. A fault may leave partial destination
     // bytes, but retry observes the same source packet instead of data loss.
-    net::socket_table()
+    let mut orig_len = 0usize;
+    let copied = net::socket_table()
         .recv_from_udp_with_commit(&socket, &ctx, cap_id, timeout, |pkt| {
             if !src_addr.is_null() {
                 if socket.domain == net::SocketDomain::Inet6 {
@@ -4874,6 +5262,7 @@ pub(super) fn sys_recvfrom_resolved(
                 }
             }
             let payload = pkt.payload();
+            orig_len = payload.len();
             let copied = core::cmp::min(len, payload.len());
             if copied != 0 {
                 let copy = payload.get(..copied).ok_or(SyscallError::EIO)?;
@@ -4881,7 +5270,8 @@ pub(super) fn sys_recvfrom_resolved(
             }
             Ok(copied)
         })
-        .map_err(map_recv_err)
+        .map_err(map_recv_err)?;
+    Ok(if is_trunc { orig_len } else { copied })
 }
 
 /// Shared vectored socket receive core for `sys_readv` and `sys_recvmsg`.

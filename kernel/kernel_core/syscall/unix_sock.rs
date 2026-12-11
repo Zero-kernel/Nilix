@@ -957,6 +957,50 @@ pub(super) fn sys_unix_accept(
     accept_flags: u32,
 ) -> SyscallResult {
     let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
+    sys_unix_accept_resolved(
+        cap_id,
+        entry,
+        sock,
+        listener_nonblock,
+        addr,
+        addrlen,
+        accept_flags,
+    )
+}
+
+pub(super) fn sys_unix_accept_resolved(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    sock: Arc<crate::unix_socket::UnixSocketState>,
+    listener_nonblock: bool,
+    addr: *mut u8,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> SyscallResult {
+    sys_unix_accept_resolved_for_proc(
+        None,
+        cap_id,
+        entry,
+        sock,
+        listener_nonblock,
+        addr,
+        addrlen,
+        accept_flags,
+    )
+    .map(|(fd, _)| fd)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_unix_accept_resolved_for_proc(
+    target_proc: Option<&ProcessArc>,
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    sock: Arc<crate::unix_socket::UnixSocketState>,
+    listener_nonblock: bool,
+    addr: *mut u8,
+    addrlen: *mut u32,
+    accept_flags: u32,
+) -> Result<(usize, cap::CapId), SyscallError> {
     if !sock.ty.is_connection_oriented() {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -970,8 +1014,13 @@ pub(super) fn sys_unix_accept(
         return Err(SyscallError::EFAULT);
     }
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let process = match target_proc {
+        Some(p) => Arc::clone(p),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            get_process(pid).ok_or(SyscallError::ESRCH)?
+        }
+    };
     let cap_authority = { process.lock().capability_table_authority() };
     let cloexec = (accept_flags & SOCK_CLOEXEC) != 0;
     let child_nonblock = (accept_flags & SOCK_NONBLOCK) != 0;
@@ -1029,14 +1078,14 @@ pub(super) fn sys_unix_accept(
         child_rights,
         cap::CapFlags::empty(),
     );
-    let (new_fd, _new_cap) = prepared.commit(cap_entry, &child, child_nonblock);
+    let (new_fd, new_cap) = prepared.commit(cap_entry, &child, child_nonblock);
 
     if !addr.is_null() {
         let peer_addr = child.peer_bound_addr().unwrap_or(UnixBoundAddr::Unbound);
         let _ = write_sockaddr_un(&peer_addr, addr, addrlen);
     }
 
-    Ok(new_fd as usize)
+    Ok((new_fd as usize, new_cap))
 }
 
 pub(super) fn sys_unix_connect(

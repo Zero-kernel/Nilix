@@ -9314,6 +9314,22 @@ impl Process {
         self.files.lock().remove_fd(fd, &self.cap_table)
     }
 
+    /// Atomically check that `fd` still holds `expected_cap_id` and remove it
+    /// under a single shared `files` table lock, preventing a `CLONE_FILES`
+    /// sibling's concurrent `dup2` from racing between identity check and removal.
+    pub fn remove_fd_if_cap_matches(
+        &mut self,
+        fd: i32,
+        expected_cap_id: cap::CapId,
+    ) -> Option<FileDescriptor> {
+        let mut files = self.files.lock();
+        if files.get_fd_direct(fd).and_then(|f| f.cap_id()) == Some(expected_cap_id) {
+            files.remove_fd(fd, &self.cap_table)
+        } else {
+            None
+        }
+    }
+
     /// True if any currently open FD in this process references the same
     /// `(wait_key, write_end)` open file description.
     pub fn has_fd_with_wait_key(
