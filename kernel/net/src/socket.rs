@@ -20190,20 +20190,27 @@ impl SocketTable {
                                 let avail =
                                     TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(tcb.recv_buffer.len());
                                 let take = payload.len().min(avail);
-                                if take > 0
-                                    && self
-                                        .try_charge_ns_recv_gate(sock.net_ns_id, tcb, take)
-                                        .is_ok()
-                                {
-                                    let extended = tcb
-                                        .recv_buffer
-                                        .try_extend_from_slice(&payload[..take])
-                                        .is_ok();
-                                    self.reconcile_ns_recv(sock.net_ns_id, tcb);
-                                    if extended {
-                                        tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
-                                        sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
-                                        need_ack = true;
+                                if take > 0 {
+                                    if let Ok(reserved_charge) =
+                                        self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
+                                    {
+                                        if tcb
+                                            .recv_buffer
+                                            .try_extend_from_slice(&payload[..take])
+                                            .is_ok()
+                                        {
+                                            tcb.ns_charged_recv_bytes = tcb
+                                                .ns_charged_recv_bytes
+                                                .saturating_add(reserved_charge);
+                                            tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
+                                            sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
+                                            need_ack = true;
+                                        } else {
+                                            self.uncharge_ns_recv_residual(
+                                                sock.net_ns_id,
+                                                reserved_charge,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -20325,20 +20332,28 @@ impl SocketTable {
                                     let avail = TCP_MAX_RECV_BUFFER_BYTES
                                         .saturating_sub(tcb.recv_buffer.len());
                                     let take = trimmed.len().min(avail);
-                                    if take > 0
-                                        && self
-                                            .try_charge_ns_recv_gate(sock.net_ns_id, tcb, take)
-                                            .is_ok()
-                                    {
-                                        let extended = tcb
-                                            .recv_buffer
-                                            .try_extend_from_slice(&trimmed[..take])
-                                            .is_ok();
-                                        self.reconcile_ns_recv(sock.net_ns_id, tcb);
-                                        if extended {
-                                            tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
-                                            sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
-                                            need_ack = true;
+                                    if take > 0 {
+                                        if let Ok(reserved_charge) =
+                                            self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
+                                        {
+                                            if tcb
+                                                .recv_buffer
+                                                .try_extend_from_slice(&trimmed[..take])
+                                                .is_ok()
+                                            {
+                                                tcb.ns_charged_recv_bytes = tcb
+                                                    .ns_charged_recv_bytes
+                                                    .saturating_add(reserved_charge);
+                                                tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
+                                                sock.rx_bytes
+                                                    .fetch_add(take as u64, Ordering::Relaxed);
+                                                need_ack = true;
+                                            } else {
+                                                self.uncharge_ns_recv_residual(
+                                                    sock.net_ns_id,
+                                                    reserved_charge,
+                                                );
+                                            }
                                         }
                                     }
                                 }
