@@ -671,6 +671,16 @@ fn finish_open_using(
     descriptor: &dyn kernel_core::process::FileOps,
     truncate_hook: fn(&LsmProcessCtx, u64, u64) -> lsm::LsmResult,
 ) -> Result<bool, FsError> {
+    finish_open_with_dac(descriptor, truncate_hook, |context, stat, file| {
+        context.permits(stat, file.flags().is_readable(), true, false)
+    })
+}
+
+fn finish_open_with_dac(
+    descriptor: &dyn kernel_core::process::FileOps,
+    truncate_hook: fn(&LsmProcessCtx, u64, u64) -> lsm::LsmResult,
+    dac_allows_truncate: fn(&crate::context::OperationContext, &Stat, &FileHandle) -> bool,
+) -> Result<bool, FsError> {
     if descriptor.is_namespace_fd() || descriptor.pipe_id().is_some() {
         return Ok(false);
     }
@@ -693,7 +703,7 @@ fn finish_open_using(
     if !file.landlock_allows_truncate() {
         return Err(FsError::PermDenied);
     }
-    if !context.permits(&stat, file.flags().is_readable(), true, false) {
+    if !dac_allows_truncate(&context, &stat, file) {
         return Err(FsError::PermDenied);
     }
     truncate_hook(&context.subject, stat.ino, 0).map_err(|_| FsError::PermDenied)?;
@@ -704,6 +714,22 @@ fn finish_open_using(
 
 fn finish_syscall_open(descriptor: &dyn kernel_core::process::FileOps) -> Result<(), SyscallError> {
     finish_open(descriptor).map_err(fs_error_to_syscall)
+}
+
+fn finish_syscall_open_by_handle(
+    descriptor: &dyn kernel_core::process::FileOps,
+) -> Result<(), SyscallError> {
+    const CAP_DAC_OVERRIDE: u32 = 1;
+    finish_open_with_dac(
+        descriptor,
+        lsm::hook_file_truncate,
+        |context, stat, _file| {
+            context.has_root_cap(CAP_DAC_OVERRIDE)
+                || context.permits_strict(stat, false, true, false)
+        },
+    )
+    .map(|_| ())
+    .map_err(fs_error_to_syscall)
 }
 
 /// VFS stat callback for syscall registration
@@ -1087,8 +1113,18 @@ pub fn register_syscall_callbacks() {
             name_to_handle: |dfd, path, follow, empty_path| {
                 VFS.export_file_handle(dfd, path, follow, empty_path)
             },
-            open_by_handle: |mount_fd, fs_id, ino, flags| {
-                VFS.open_exported_file_handle(mount_fd, fs_id, ino, flags)
+            open_by_handle: |mount_fd, fs_id, ino, flags, authorization| {
+                let descriptor = VFS.open_exported_file_handle(
+                    mount_fd,
+                    fs_id,
+                    ino,
+                    flags,
+                    Some(authorization),
+                )?;
+                Ok(kernel_core::syscall::PreparedVfsOpen::new(
+                    descriptor,
+                    finish_syscall_open_by_handle,
+                ))
             },
         },
     );
@@ -2504,8 +2540,21 @@ pub(crate) fn lookup_exported_file_handle(
         .map(|(inode, mount)| (Arc::clone(inode), Arc::clone(mount)))
 }
 
-pub(crate) fn evict_exported_file_handle(fs_id: u64, ino: u64) {
-    let _ = EXPORTED_FILE_HANDLES.lock().remove(&(fs_id, ino));
+pub(crate) fn evict_exported_file_handle_if_matches(
+    fs_id: u64,
+    ino: u64,
+    expected_inode: &Arc<dyn Inode>,
+    expected_mount: &Arc<crate::path::Mount>,
+) {
+    let mut tbl = EXPORTED_FILE_HANDLES.lock();
+    let matches = tbl
+        .get(&(fs_id, ino))
+        .is_some_and(|(cur_inode, cur_mount)| {
+            Arc::ptr_eq(cur_inode, expected_inode) && Arc::ptr_eq(cur_mount, expected_mount)
+        });
+    if matches {
+        let _ = tbl.remove(&(fs_id, ino));
+    }
 }
 
 fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, SyscallError> {

@@ -5341,19 +5341,15 @@ impl Vfs {
         }
         // Linux `fs.protected_hardlinks = 1`: non-owners may only link regular,
         // non-SUID, non-SGID-executable files to which they hold both R+W DAC
-        // permission. For `euid == 0` linking another user's file, fall back to
-        // `link_at` so `CAP_FOWNER` is verified against the full credential snapshot.
+        // permission, unless they hold `CAP_FOWNER`. Because this fast path does
+        // not carry `CAP_FOWNER` (which a nonzero-EUID process may hold), defer
+        // any non-owner file that does not pass `safe_hardlink_source` to `link_at`.
         let target_stat = target.inode.stat()?;
         if target_stat.mode.is_dir() {
             return Err(FsError::NotPermitted);
         }
-        if euid != target_stat.uid {
-            if euid == 0 {
-                return Ok(None);
-            }
-            if !Self::safe_hardlink_source(&target_stat, euid, egid, &[]) {
-                return Err(FsError::NotPermitted);
-            }
+        if euid != target_stat.uid && !Self::safe_hardlink_source(&target_stat, euid, egid, &[]) {
+            return Ok(None);
         }
         let parent_stat = new_parent.inode.stat()?;
         if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
@@ -8990,43 +8986,67 @@ impl Vfs {
         fs_id: u64,
         ino: u64,
         raw_flags: u32,
+        authorization: Option<&kernel_core::process::CredentialAuthorization>,
     ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
         const CAP_DAC_OVERRIDE: u32 = 1;
         const CAP_DAC_READ_SEARCH: u32 = 2;
 
-        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        let context = OperationContext::current_using(authorization)
+            .map_err(crate::manager::fs_error_to_syscall)?;
         if !context.has_root_cap(CAP_DAC_READ_SEARCH) {
             return Err(kernel_core::syscall::SyscallError::EPERM);
         }
 
-        // If caller supplied a real mount_fd (not AT_FDCWD), verify it belongs to `fs_id`.
-        if mount_fd >= 0 {
+        // If caller supplied a real mount_fd (not AT_FDCWD), verify it belongs to `fs_id`
+        // and retain its pinned mount so mount policy (MS_RDONLY, MS_NODEV, detachment,
+        // writer reservation) is enforced on the mount the caller actually selected.
+        let mount_override: Option<Arc<crate::path::Mount>> = if mount_fd >= 0 {
             let pid =
                 kernel_core::current_pid().ok_or(kernel_core::syscall::SyscallError::ESRCH)?;
-            let mount_fs_id = kernel_core::process::with_process_ref(pid, |process| {
-                let proc = process.lock();
-                let desc = proc.get_fd(mount_fd)?;
-                desc.as_any()
-                    .downcast_ref::<FileHandle>()
-                    .map(|fh| fh.inode().fs_id())
-            })
-            .ok_or(kernel_core::syscall::SyscallError::ESRCH)?
-            .ok_or(kernel_core::syscall::SyscallError::EBADF)?;
+            let (mount_fs_id, pinned_mount) =
+                kernel_core::process::with_process_ref(pid, |process| {
+                    let proc = process.lock();
+                    let desc = proc.get_fd(mount_fd)?;
+                    desc.as_any()
+                        .downcast_ref::<FileHandle>()
+                        .map(|fh| (fh.inode().fs_id(), fh.pinned_mount().cloned()))
+                })
+                .ok_or(kernel_core::syscall::SyscallError::ESRCH)?
+                .ok_or(kernel_core::syscall::SyscallError::EBADF)?;
             if mount_fs_id != fs_id {
                 return Err(kernel_core::syscall::SyscallError::ESTALE);
             }
-        }
+            let pinned = pinned_mount.ok_or(kernel_core::syscall::SyscallError::ESTALE)?;
+            if pinned.is_detached() {
+                return Err(kernel_core::syscall::SyscallError::ESTALE);
+            }
+            Some(pinned)
+        } else {
+            None
+        };
 
-        let Some((inode, mount)) = crate::manager::lookup_exported_file_handle(fs_id, ino) else {
+        let Some((inode, cached_mount)) = crate::manager::lookup_exported_file_handle(fs_id, ino)
+        else {
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         };
-        if mount.is_detached() {
-            crate::manager::evict_exported_file_handle(fs_id, ino);
+        if mount_override.is_none() && cached_mount.is_detached() {
+            crate::manager::evict_exported_file_handle_if_matches(
+                fs_id,
+                ino,
+                &inode,
+                &cached_mount,
+            );
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         }
+        let mount = mount_override.unwrap_or_else(|| Arc::clone(&cached_mount));
         let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
         if stat.nlink == 0 {
-            crate::manager::evict_exported_file_handle(fs_id, ino);
+            crate::manager::evict_exported_file_handle_if_matches(
+                fs_id,
+                ino,
+                &inode,
+                &cached_mount,
+            );
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         }
 
@@ -9040,11 +9060,16 @@ impl Vfs {
         }
         let want_write = !is_path && (open_flags.is_writable() || open_flags.is_truncate());
         let want_read = !is_path && open_flags.is_readable();
+        let is_special = matches!(
+            stat.mode.file_type,
+            FileType::CharDevice | FileType::BlockDevice | FileType::Fifo | FileType::Socket
+        );
+        let needs_writer_guard = want_write && !is_special;
         if want_write {
             if stat.mode.is_dir() {
                 return Err(kernel_core::syscall::SyscallError::EISDIR);
             }
-            if mount.is_readonly() {
+            if needs_writer_guard && mount.is_readonly() {
                 return Err(kernel_core::syscall::SyscallError::EROFS);
             }
             // `CAP_DAC_READ_SEARCH` only authorizes bypassing read/search checks —
@@ -9055,6 +9080,15 @@ impl Vfs {
             {
                 return Err(kernel_core::syscall::SyscallError::EACCES);
             }
+        }
+        if !is_path
+            && matches!(
+                stat.mode.file_type,
+                FileType::CharDevice | FileType::BlockDevice
+            )
+            && mount.is_nodev()
+        {
+            return Err(kernel_core::syscall::SyscallError::EACCES);
         }
 
         if !lsm::is_permissive_noop() {
@@ -9072,7 +9106,7 @@ impl Vfs {
             }
         }
 
-        let _writer_guard = if want_write {
+        let writer_guard = if needs_writer_guard {
             Some(
                 crate::path::MountWriterGuard::try_acquire(&mount)
                     .map_err(crate::manager::fs_error_to_syscall)?,
@@ -9080,15 +9114,25 @@ impl Vfs {
         } else {
             None
         };
-        if !is_path && open_flags.is_truncate() && stat.mode.is_file() {
-            inode
-                .truncate(0)
-                .map_err(crate::manager::fs_error_to_syscall)?;
-        }
-
+        let landlock_allow_truncate = context
+            .landlock_domain
+            .as_deref()
+            .is_none_or(|d| !d.has_fs_restrictions());
         let prepared = PreparedFileHandle::try_new()
             .map_err(crate::manager::fs_error_to_syscall)?
-            .bind_mount_only_owned(mount);
+            .with_writer_guard(writer_guard)
+            .with_landlock_allow_truncate(landlock_allow_truncate);
+        // Defer `O_TRUNC` to `finish_syscall_open_by_handle` (inside `publish_prepared_open`,
+        // after FD reservation succeeds) so EMFILE, active-swap, write-denial, Landlock, and
+        // `hook_file_truncate` are all enforced before mutating the inode.
+        let need_open_context = !is_path && open_flags.is_truncate() && open_flags.is_writable();
+        let prepared = if need_open_context {
+            prepared
+                .try_bind_mount_owned(mount, context)
+                .map_err(crate::manager::fs_error_to_syscall)?
+        } else {
+            prepared.bind_mount_only_owned(mount)
+        };
         inode
             .open(open_flags, prepared)
             .map_err(crate::manager::fs_error_to_syscall)
@@ -12846,8 +12890,8 @@ impl Vfs {
                 && !context.has_root_cap(CAP_FOWNER)
                 && !Self::safe_hardlink_source(
                     &target_stat,
-                    context.uid,
-                    context.gid,
+                    context.fsuid,
+                    context.fsgid,
                     &context.groups,
                 )
             {
@@ -18273,17 +18317,18 @@ mod tests {
         vfs.create_trusted("/pub/root_suid", FileMode::regular(0o4666))
             .expect("create /pub/root_suid");
 
-        // Fast-path check for non-root user (uid=1000).
+        // Fast-path check for non-root user (uid=1000): non-owner RO/SUID targets
+        // defer to `link_at` (`Ok(None)`) so `CAP_FOWNER` can be evaluated uniformly.
         let seq = kernel_core::process::syscall_slow_event_seq();
         assert_eq!(
             vfs.fast_link_abs("/pub/root_ro", "/pub/link_ro", false, 1000, 1000, seq),
-            Err(FsError::NotPermitted),
-            "protected_hardlinks fast path must reject hardlinking root 0644 file"
+            Ok(None),
+            "protected_hardlinks fast path must defer non-owner 0644 file to link_at"
         );
         assert_eq!(
             vfs.fast_link_abs("/pub/root_suid", "/pub/link_suid", false, 1000, 1000, seq),
-            Err(FsError::NotPermitted),
-            "protected_hardlinks fast path must reject hardlinking SUID file"
+            Ok(None),
+            "protected_hardlinks fast path must defer non-owner SUID file to link_at"
         );
         assert_eq!(
             vfs.fast_link_abs("/pub/root_rw", "/pub/link_rw_fast", false, 1000, 1000, seq),
@@ -18440,5 +18485,21 @@ mod tests {
         unpriv_read_search.cap_effective = 1u64 << CAP_DAC_READ_SEARCH;
         assert!(!unpriv_read_search.has_root_cap(CAP_DAC_OVERRIDE));
         assert!(!unpriv_read_search.permits_strict(&stat_0600, false, true, false));
+
+        // Verify `permits_strict` evaluates `fsuid`/`fsgid` rather than `euid`/`egid`.
+        let mut euid0_fsuid1000 = context_at(&vfs, "/", "/", 0);
+        euid0_fsuid1000.fsuid = 1000;
+        euid0_fsuid1000.fsgid = 1000;
+        assert!(
+            !euid0_fsuid1000.permits_strict(&stat_0600, false, true, false),
+            "permits_strict must deny write when fsuid=1000 even if euid=0"
+        );
+        let mut euid1000_fsuid0 = context_at(&vfs, "/", "/", 1000);
+        euid1000_fsuid0.fsuid = 0;
+        euid1000_fsuid0.fsgid = 0;
+        assert!(
+            euid1000_fsuid0.permits_strict(&stat_0600, false, true, false),
+            "permits_strict must allow write when fsuid=0 owns 0600 file"
+        );
     }
 }

@@ -1885,6 +1885,23 @@ impl TcpListenState {
         result
     }
 
+    /// Claim and remove a pending IPv6 SYN entry only when it still points to `child`.
+    fn take_syn_v6_matching(
+        &mut self,
+        key: &TcpV6ConnKey,
+        child: &SocketArc,
+        table: &SocketTable,
+    ) -> Option<PendingSynV6> {
+        let matches = self
+            .syn_queue_v6
+            .get(key)
+            .is_some_and(|pending| Arc::ptr_eq(&pending.sock, child));
+        if !matches {
+            return None;
+        }
+        self.take_syn_v6(key, table)
+    }
+
     /// Enqueue a fully established connection for accept().
     ///
     /// Returns false if accept queue is full.
@@ -20174,14 +20191,20 @@ impl SocketTable {
                                     TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(tcb.recv_buffer.len());
                                 let take = payload.len().min(avail);
                                 if take > 0
-                                    && tcb
-                                        .recv_buffer
-                                        .try_extend_from_slice(&payload[..take])
+                                    && self
+                                        .try_charge_ns_recv_gate(sock.net_ns_id, tcb, take)
                                         .is_ok()
                                 {
-                                    tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
-                                    sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
-                                    need_ack = true;
+                                    let extended = tcb
+                                        .recv_buffer
+                                        .try_extend_from_slice(&payload[..take])
+                                        .is_ok();
+                                    self.reconcile_ns_recv(sock.net_ns_id, tcb);
+                                    if extended {
+                                        tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
+                                        sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
+                                        need_ack = true;
+                                    }
                                 }
                             }
                             if has_fin
@@ -20303,14 +20326,20 @@ impl SocketTable {
                                         .saturating_sub(tcb.recv_buffer.len());
                                     let take = trimmed.len().min(avail);
                                     if take > 0
-                                        && tcb
-                                            .recv_buffer
-                                            .try_extend_from_slice(&trimmed[..take])
+                                        && self
+                                            .try_charge_ns_recv_gate(sock.net_ns_id, tcb, take)
                                             .is_ok()
                                     {
-                                        tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
-                                        sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
-                                        need_ack = true;
+                                        let extended = tcb
+                                            .recv_buffer
+                                            .try_extend_from_slice(&trimmed[..take])
+                                            .is_ok();
+                                        self.reconcile_ns_recv(sock.net_ns_id, tcb);
+                                        if extended {
+                                            tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
+                                            sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
+                                            need_ack = true;
+                                        }
                                     }
                                 }
                             }
@@ -20353,86 +20382,54 @@ impl SocketTable {
                 }
             }
 
-            if let Some((listen_port, owning_listener_id)) = enqueue_to_listener {
-                // Release the half-open SYN slot on the owning listener before
-                // moving the completed child into the accept queue.
-                if let Some(lid) = owning_listener_id {
-                    let owner_opt = self.sockets.read().get(&lid).cloned();
-                    if let Some(owner) = owner_opt {
-                        if let Some(ref mut lstate) = *owner.listen.lock() {
-                            let _ = lstate.take_syn_v6(&conn_key, self);
-                        }
-                    }
-                }
-                let listener = {
-                    let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
-                        [const { None }; MAX_REUSEPORT_SLOTS];
-                    let live_count = {
-                        let mut v6t = self.v6_tcp_bindings.lock();
-                        if let Some(pb) = v6t.get_mut(&(net_ns_id, listen_port)) {
-                            if !pb.prune_dead(self) {
-                                let _ = v6t.remove(&(net_ns_id, listen_port));
-                                0
-                            } else {
-                                pb.collect_live(&mut live)
+            if let Some((_listen_port, owning_listener_id)) = enqueue_to_listener {
+                // Atomically claim the matching half-open child from the owning
+                // listener's `syn_queue_v6` under its listen lock and promote it
+                // into `accept_queue` ONLY if the claim succeeds. If the SYN
+                // timeout reaper already removed the entry and queued the child
+                // for cleanup, abort promotion without enqueueing a doomed child.
+                let Some(lid) = owning_listener_id else {
+                    return None;
+                };
+                let Some(owner) = self.sockets.read().get(&lid).cloned() else {
+                    return None;
+                };
+                let (claimed, pushed) = {
+                    let mut guard = owner.listen.lock();
+                    if let Some(ref mut lstate) = *guard {
+                        if lstate
+                            .take_syn_v6_matching(&conn_key, &sock, self)
+                            .is_some()
+                        {
+                            let queued = lstate.queue_accept(sock.clone());
+                            if queued {
+                                lstate.waiters().wake_one();
                             }
+                            (true, queued)
                         } else {
-                            0
+                            (false, false)
                         }
-                    };
-                    let mut listening: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
-                        [const { None }; MAX_REUSEPORT_SLOTS];
-                    let mut count = 0usize;
-                    let mut exact_owner: Option<SocketArc> = None;
-                    for slot in live.iter_mut().take(live_count) {
-                        if let Some(s) = slot.take() {
-                            if !s.is_listening() {
-                                continue;
-                            }
-                            let lmeta = s.meta_snapshot();
-                            let addr_ok = lmeta
-                                .local_ip6
-                                .map(crate::ipv6::Ipv6Addr)
-                                .map(|a| a.is_unspecified() || a == dst_ip6)
-                                .unwrap_or(true);
-                            if !addr_ok {
-                                continue;
-                            }
-                            if owning_listener_id == Some(s.id) {
-                                exact_owner = Some(s);
-                                break;
-                            }
-                            listening[count] = Some(s);
-                            count += 1;
-                        }
-                    }
-                    if exact_owner.is_some() {
-                        exact_owner
-                    } else if count == 0 {
-                        None
                     } else {
-                        let idx = if count == 1 {
-                            0
-                        } else {
-                            (reuseport_flow_hash_v6(src_ip6, header.src_port, dst_ip6, listen_port)
-                                as usize)
-                                % count
-                        };
-                        listening[idx].take()
+                        (false, false)
                     }
                 };
-                let pushed = if let Some(listener) = listener {
-                    let ok = listener.push_accept_ready(sock.clone());
-                    if ok {
-                        // Also wake general socket waiters / WaitKey epoll subscribers.
-                        listener.waiters.wake_all();
-                    }
-                    ok
+                if !claimed {
+                    // Timeout reaper or listener close already owns teardown.
+                    return None;
+                }
+                if pushed {
+                    // Also wake general socket waiters / WaitKey epoll subscribers.
+                    owner.waiters.wake_all();
                 } else {
-                    false
-                };
-                if !pushed {
-                    self.v6_tcp_conns.lock().remove(&conn_key);
+                    let mut conns = self.v6_tcp_conns.lock();
+                    if conns
+                        .get(&conn_key)
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|cur| Arc::ptr_eq(&cur, &sock))
+                    {
+                        let _ = conns.remove(&conn_key);
+                    }
+                    drop(conns);
                     self.close(sock.id);
                     return None;
                 }
@@ -24965,7 +24962,8 @@ mod tests {
             "blind ACK with mismatched seq_num must not complete v6 handshake"
         );
 
-        // Valid 3rd-handshake ACK completes handshake.
+        // Valid 3rd-handshake ACK carrying piggybacked payload completes handshake
+        // and charges per-namespace recv bytes in non-root namespace `ns`.
         let valid_ack = TcpHeader {
             src_port: peer_port,
             dst_port: server_port,
@@ -24978,7 +24976,7 @@ mod tests {
             checksum: 0,
             urgent_ptr: 0,
         };
-        let _ = table.handle_tcp_v6_segment(ns, peer_ip, server_ip, &valid_ack, &[]);
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip, server_ip, &valid_ack, b"hello");
         let accepted = listener
             .listen
             .lock()
@@ -24988,12 +24986,28 @@ mod tests {
             .pop_front()
             .expect("valid ACK must complete v6 handshake");
         assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
+        assert_eq!(
+            table.per_ns_recv_bytes.lock().get(&ns).copied(),
+            Some(5),
+            "piggybacked SynReceived payload must be charged in per_ns_recv_bytes"
+        );
+        // Partial read in non-root namespace via `tcp_recv_with_commit` must reconcile cleanly without panicking.
+        let mut partial = [0u8; 2];
+        let n = table
+            .tcp_recv_with_commit(&accepted, &ctx, CapId::INVALID, 2, None, |data| {
+                partial[..data.len()].copy_from_slice(data);
+                Ok::<_, ()>(())
+            })
+            .expect("partial recv");
+        assert_eq!(n, 2);
+        assert_eq!(&partial, b"he");
+        assert_eq!(table.per_ns_recv_bytes.lock().get(&ns).copied(), Some(3));
 
         // Data segment WITHOUT ACK flag must be dropped per RFC 9293 §3.10.7.4.
         let no_ack_data = TcpHeader {
             src_port: peer_port,
             dst_port: server_port,
-            seq_num: client_isn.wrapping_add(1),
+            seq_num: client_isn.wrapping_add(6),
             ack_num: 0,
             data_offset: 5,
             reserved: 0,
@@ -25012,7 +25026,7 @@ mod tests {
                 .control
                 .recv_buffer
                 .len(),
-            0,
+            3,
             "payload without ACK flag must be dropped"
         );
 
@@ -25038,7 +25052,7 @@ mod tests {
         let inwin_rst = TcpHeader {
             src_port: peer_port,
             dst_port: server_port,
-            seq_num: client_isn.wrapping_add(10),
+            seq_num: client_isn.wrapping_add(15),
             ack_num: 0,
             data_offset: 5,
             reserved: 0,
@@ -25058,7 +25072,7 @@ mod tests {
         let exact_rst = TcpHeader {
             src_port: peer_port,
             dst_port: server_port,
-            seq_num: client_isn.wrapping_add(1),
+            seq_num: client_isn.wrapping_add(6),
             ack_num: 0,
             data_offset: 5,
             reserved: 0,

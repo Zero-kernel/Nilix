@@ -2545,11 +2545,10 @@ impl Inode for ProcPidMapsInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Enforce PTRACE_MODE_READ_FSCREDS (dumpable, user_ns, LSM) on every read
-        // so post-open setuid exec or PR_SET_DUMPABLE(0) cannot leak ASLR maps.
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let content = generate_maps(&process)?;
+        // Capture the maps snapshot atomically inside `authorize_proc_ptrace_read`
+        // under the same target PCB lock as the PTRACE_MODE_READ_FSCREDS check so a
+        // concurrent setuid exec cannot leak the new image's mappings.
+        let content = generate_maps(&self.identity)?;
         read_from_content(&content, offset, buf)
     }
 
@@ -2741,11 +2740,14 @@ struct ProcPidFdDirInode {
 
 impl ProcPidFdDirInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
-        // Check access permission before returning fd entries
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        // Enforce PTRACE_MODE_READ_FSCREDS and check FD membership atomically
+        // under the same target PCB lock.
         let fd: u32 = name.parse().map_err(|_| FsError::NotFound)?;
-        let fds = list_process_fds(&process)?;
-        if !fds.iter().any(|&n| n == fd) {
+        let exists = authorize_proc_ptrace_read(&self.identity, |proc| {
+            let files = proc.files.lock();
+            files.fd_table.contains_key(&(fd as i32))
+        })?;
+        if !exists {
             return Err(FsError::NotFound);
         }
         Ok(try_new_procfs_arc(|charge| ProcPidFdSymlink {
@@ -2806,11 +2808,9 @@ impl Inode for ProcPidFdDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // Enforce PTRACE_MODE_READ_FSCREDS (matching /proc/[pid]/fdinfo) so
-        // non-dumpable / post-exec setuid FD tables cannot be enumerated.
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let fds = list_process_fds(&process)?;
+        // Capture the FD snapshot atomically inside `authorize_proc_ptrace_read`
+        // under the same target PCB lock as the PTRACE_MODE_READ_FSCREDS check.
+        let fds = authorize_proc_ptrace_read(&self.identity, list_process_fds_locked)??;
         if offset < fds.len() {
             let fd = fds[offset];
             return Ok(Some((
@@ -9449,8 +9449,9 @@ fn try_format_content(args: core::fmt::Arguments<'_>) -> Result<AdmittedString, 
 /// List file descriptors for a process
 ///
 /// Now returns actual FD list from process
-fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError> {
-    let process = process.lock();
+fn list_process_fds_locked(
+    process: &kernel_core::process::Process,
+) -> Result<AdmittedVec<u32>, FsError> {
     let files = process.files.lock();
     let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
     snapshot
@@ -9694,12 +9695,10 @@ const MAX_MAPS_OUTPUT: usize = 64 * 1024;
 /// Output is bounded by MAX_MAPS_ENTRIES and MAX_MAPS_OUTPUT
 /// to prevent kernel OOM from processes with many mmap regions. When the
 /// budget is exceeded, a `... (truncated)\n` marker is appended.
-fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
-    // Snapshot mmap_regions and user_stack under locks, then drop
-    // all locks before string formatting. This eliminates triple-nested lock
-    // hold (Process → MmState) during format! calls.
-    let (regions, user_stack) = {
-        let proc = bound.lock();
+fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
+    // Snapshot mmap_regions and user_stack atomically inside `authorize_proc_ptrace_read`
+    // under the target PCB lock, then drop all locks before string formatting.
+    let (regions, user_stack) = authorize_proc_ptrace_read(identity, |proc| {
         let mm = proc.mm.lock();
         // D2 Phase 2: mmap_regions values are MmapEntry; snapshot the raw
         // packed word so the downstream formatting (len/flags decode) is
@@ -9719,8 +9718,8 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
                 .map_err(|_| FsError::NoMem)?;
         }
         let stack = proc.user_stack.map(|s| s.as_u64());
-        (regions, stack)
-    };
+        Ok::<_, FsError>((regions, stack))
+    })??;
 
     let mut result = AdmittedString::new(HeapClass::Procfs);
     result

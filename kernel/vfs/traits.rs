@@ -1787,6 +1787,17 @@ impl PreparedFileHandle {
         Ok(self)
     }
 
+    pub(crate) fn try_bind_mount_owned(
+        mut self,
+        mount: Arc<crate::path::Mount>,
+        context: crate::context::OperationContext,
+    ) -> Result<Self, FsError> {
+        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
+        self.owner = Some(FileLifetime::Mount(mount));
+        self.context = Some(boxed);
+        Ok(self)
+    }
+
     pub(crate) fn bind_mount_only(mut self, path: &crate::path::ResolvedPath) -> Self {
         self.owner = Some(FileLifetime::Mount(path.mount.clone()));
         self.context = None;

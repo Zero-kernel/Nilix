@@ -1572,23 +1572,11 @@ fn drain_ring_completions(state: &IoUringState) {
             .store(false, Ordering::Release);
 
         loop {
-            let next_chain = {
-                let mut q = state.pending_deferred_chains.lock();
-                if q.is_empty() {
-                    None
-                } else {
-                    q.remove(0)
-                }
-            };
-            if let Some((chain, pred_res)) = next_chain {
-                execute_deferred_chain(state, chain, pred_res);
-                if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
-                    state.wake_sqpoll();
-                }
-                continue;
-            }
-
+            // Complete satisfied count-based timeouts BEFORE executing queued
+            // linked successors: when an async completion satisfies a count
+            // timeout and also links a `TIMEOUT_REMOVE` targeting it, the
+            // already-satisfied timeout must complete with `0` rather than
+            // `-ECANCELED` (matching the original synchronous finalizer order).
             let next_ready = {
                 let mut reqs = state.async_reqs.lock();
                 let cur_seq = state.cq_posted_seq.load(Ordering::Acquire);
@@ -1607,6 +1595,23 @@ fn drain_ring_completions(state: &IoUringState) {
             };
             if let Some(entry) = next_ready {
                 let _ = finalize_removed_async_req_no_drain(state, entry, 0, 0, true);
+                continue;
+            }
+
+            let next_chain = {
+                let mut q = state.pending_deferred_chains.lock();
+                if q.is_empty() {
+                    None
+                } else {
+                    q.remove(0)
+                }
+            };
+            if let Some((chain, pred_res)) = next_chain {
+                execute_deferred_chain(state, chain, pred_res);
+                if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                    state.wake_sqpoll();
+                }
                 continue;
             }
             break;

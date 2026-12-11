@@ -949,18 +949,32 @@ pub(super) fn sys_open_by_handle_at(
     let fs_id = u64::from_ne_bytes(payload[0..8].try_into().unwrap());
     let ino = u64::from_ne_bytes(payload[8..16].try_into().unwrap());
 
-    let cb = get_vfs_lease_handle_callbacks()?;
-    let desc = (cb.open_by_handle)(mount_fd, fs_id, ino, flags as u32)?;
     const O_CLOEXEC_U32: u32 = 0o2000000;
     let cloexec = (flags as u32 & O_CLOEXEC_U32) != 0;
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let new_fd = crate::process::with_process_ref(pid, |p| {
-        p.lock()
-            .allocate_fd_with_cloexec(desc, cloexec)
-            .map_err(|_| SyscallError::EMFILE)
-    })
-    .ok_or(SyscallError::ESRCH)??;
-    Ok(new_fd as usize)
+    let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let credentials = process.lock().shared_credentials();
+    let credential_authorization = credentials.begin_authorization();
+    let cred_gen_before = credentials.generation();
+    // Reserve the descriptor slot before preparing/truncating the file so EMFILE
+    // never mutates the target inode.
+    let fd_reservation = FdPublicationReservation::try_new(process.clone(), cloexec)?;
+    let cb = get_vfs_lease_handle_callbacks()?;
+    let prepared = (cb.open_by_handle)(
+        mount_fd,
+        fs_id,
+        ino,
+        flags as u32,
+        &credential_authorization,
+    )?;
+    publish_prepared_open(
+        &process,
+        flags as u32,
+        prepared,
+        fd_reservation,
+        credential_authorization,
+        cred_gen_before,
+    )
 }
 
 /// remap_file_pages(216) - deprecated nonlinear file mapping syscall.

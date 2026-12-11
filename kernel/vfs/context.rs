@@ -592,12 +592,13 @@ impl OperationContext {
         )
     }
 
-    /// Strict POSIX owner/group/other mode check without the implicit `uid == 0`
-    /// bypass (callers combine with explicit capability checks like `CAP_DAC_OVERRIDE`).
+    /// Strict POSIX owner/group/other mode check using filesystem credentials
+    /// (`fsuid`/`fsgid`) without the implicit `uid == 0` bypass (callers combine
+    /// with explicit capability checks like `CAP_DAC_OVERRIDE`).
     pub fn permits_strict(&self, stat: &Stat, read: bool, write: bool, execute: bool) -> bool {
         super::manager::permission_bits_allow_strict(
-            self.uid,
-            self.gid,
+            self.fsuid,
+            self.fsgid,
             &self.groups,
             stat.mode.perm,
             stat.uid,
