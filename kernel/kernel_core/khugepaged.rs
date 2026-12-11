@@ -1079,7 +1079,7 @@ pub fn run_khugepaged_scan_pass(
                     || p.memory_space == 0
                 {
                     false
-                } else if let Some(mut mm_guard) = p.mm.try_lock_mut() {
+                } else if let Some(mut mm_guard) = p.mm.try_lock_mut_for_fault() {
                     if mm_guard.khugepaged_sweep_gen == cursor.sweep_gen {
                         true
                     } else {

@@ -1624,6 +1624,11 @@ pub(super) fn sys_mbind(
             {
                 let proc = process.lock();
                 let mut mm = proc.mm.lock();
+                // Quiesce concurrent per-VMA fault readers and fold any pending
+                // resident bytes BEFORE snapshotting and scanning this window so
+                // no CLONE_VM sibling can fault a page onto a disallowed node
+                // mid-verification.
+                mm.quiesce_vma_readers();
                 check_vma_coverage(&mm)?;
                 let root_phys = proc.memory_space as u64;
                 let cur_snap = (mm.mm_exec_gen, mm.lazy_anon_resident_bytes, root_phys);

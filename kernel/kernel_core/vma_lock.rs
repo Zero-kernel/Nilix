@@ -39,8 +39,13 @@ use crate::syscall::MmapEntry;
 /// Each `VmaLockSlot` is 32 bytes (32 * 32 = 1024 bytes inline), keeping
 /// `MmLock` compact under tight per-process heap admission budgets while
 /// covering virtually all active anonymous working sets. Overflow VMAs fall
-/// back transparently to `MmLock::try_lock_mut()`.
+/// back transparently to `MmLock::try_lock_mut_for_fault()`.
 pub const VMA_LOCK_SLOTS: usize = 32;
+
+/// Hard upper bound on `MmState::mmap_regions` entries scanned during a single
+/// `VmaLockTable` rebuild so publication latency stays strictly O(1) even in
+/// address spaces with thousands of non-lazy mappings.
+const VMA_LOCK_MAX_SCAN: usize = 128;
 
 /// Per-VMA policy flag bits stored in `VmaLockSlot::meta_seq[3:0]`.
 pub const VMA_POLICY_HAS_HUGE: u8 = 1 << 0;
@@ -247,6 +252,10 @@ impl Drop for VmaReadGuard<'_> {
 /// Serializes only readers of the target VMA while allowing concurrent page
 /// faults on every other VMA in the same `MmLock`. Global structural writers
 /// (`MmLockGuard::deref_mut`) wait for `active_vma_writers == 0`.
+///
+/// Note: authoritative VMA metadata always lives in `MmState::mmap_regions`;
+/// `VmaWriteGuard` strictly serializes per-VMA access without mutating the
+/// cache out of band.
 pub struct VmaWriteGuard<'a> {
     table: &'a VmaLockTable,
     slot_idx: usize,
@@ -257,22 +266,6 @@ impl<'a> VmaWriteGuard<'a> {
     #[inline]
     pub fn slot_index(&self) -> usize {
         self.slot_idx
-    }
-
-    /// Update this VMA's cached entry and policy flags in place without
-    /// acquiring the global structural write sequence.
-    pub fn update_entry_inplace(&mut self, new_entry: MmapEntry, new_policy_flags: u8) {
-        let slot = &self.table.slots[self.slot_idx];
-        let old = slot.meta_seq.load(Ordering::Relaxed);
-        let odd_seq = (old & !VMA_POLICY_MASK).wrapping_add(VMA_SEQ_STEP);
-        slot.meta_seq
-            .store(odd_seq | (old & VMA_POLICY_MASK), Ordering::Release);
-        slot.entry_raw.store(new_entry.raw(), Ordering::Relaxed);
-        let even_seq = odd_seq.wrapping_add(VMA_SEQ_STEP);
-        slot.meta_seq.store(
-            even_seq | u32::from(new_policy_flags & (VMA_POLICY_MASK as u8)),
-            Ordering::Release,
-        );
     }
 }
 
@@ -620,6 +613,16 @@ impl VmaLockTable {
             .store(seq.wrapping_add(1), Ordering::Release);
     }
 
+    /// End a quiesced write section whose indexed VMA metadata did not change
+    /// (O(1) single atomic store, skipping any scan of `MmState::mmap_regions`).
+    #[inline]
+    fn end_write_without_republish(&self) {
+        let seq = self.mm_lock_seq.load(Ordering::Relaxed);
+        debug_assert_eq!(seq & 1, 1, "MmLock structural write end without odd seq");
+        self.mm_lock_seq
+            .store(seq.wrapping_add(1), Ordering::Release);
+    }
+
     /// Populate slots directly when no concurrent readers can exist (initial
     /// construction or after `begin_write_quiesce`).
     fn publish_slots_quiesced(&self, mm: &MmState) {
@@ -634,9 +637,15 @@ impl VmaLockTable {
         let has_mbind_list = !mm.mbind_policies.is_empty();
         let has_uffd_list = !mm.uffd_ranges.is_empty();
         let mut written = 0usize;
+        let mut scanned = 0usize;
         let mut overflow = false;
 
         for (&base, &entry) in mm.mmap_regions.iter() {
+            if scanned >= VMA_LOCK_MAX_SCAN {
+                overflow = true;
+                break;
+            }
+            scanned += 1;
             let len = entry.len();
             if len == 0
                 || !entry.is_lazy_anon()
@@ -746,6 +755,8 @@ impl MmLock {
             mm: self,
             guard,
             write_active: false,
+            needs_republish: false,
+            is_fault_guard: false,
         }
     }
 
@@ -762,13 +773,30 @@ impl MmLock {
         Some(MmReadGuard { guard })
     }
 
-    /// Non-blocking mutable acquisition of `MmState` for `#PF` fallback paths.
-    ///
-    /// Fails immediately (`None`) if either `OwnerCpuMutex<MmState>` is held OR
-    /// any concurrent per-VMA reader/writer is active, guaranteeing zero
-    /// spinning under `IF=0`.
+    /// Non-blocking mutable acquisition of `MmState` (republishes `VmaLockTable`
+    /// on drop). Fails immediately (`None`) if either `OwnerCpuMutex<MmState>`
+    /// is held or any concurrent per-VMA reader/writer is active.
     #[inline]
     pub fn try_lock_mut(&self) -> Option<MmLockGuard<'_>> {
+        self.try_lock_mut_inner(true, false)
+    }
+
+    /// Non-blocking mutable acquisition for `#PF` / background-scan fallback
+    /// paths that mutate only non-indexed accounting (`shared_fault_pt_frames`,
+    /// `lazy_anon_resident_bytes`, `khugepaged_sweep_gen`) unless they
+    /// explicitly call [`MmLockGuard::mark_vma_dirty`] (e.g. when clearing
+    /// `MMAP_REGION_FLAG_UNFAULTED` on a VMA's first fault).
+    #[inline]
+    pub fn try_lock_mut_for_fault(&self) -> Option<MmLockGuard<'_>> {
+        self.try_lock_mut_inner(false, true)
+    }
+
+    #[inline]
+    fn try_lock_mut_inner(
+        &self,
+        needs_republish: bool,
+        is_fault_guard: bool,
+    ) -> Option<MmLockGuard<'_>> {
         let mut guard = self.inner.try_lock()?;
         if !self.vma_table.try_begin_write_quiesce() {
             drop(guard);
@@ -782,6 +810,8 @@ impl MmLock {
             mm: self,
             guard,
             write_active: true,
+            needs_republish,
+            is_fault_guard,
         })
     }
 
@@ -843,6 +873,33 @@ pub struct MmLockGuard<'a> {
     mm: &'a MmLock,
     guard: OwnerCpuMutexGuard<'a, MmState>,
     write_active: bool,
+    needs_republish: bool,
+    is_fault_guard: bool,
+}
+
+impl MmLockGuard<'_> {
+    /// Explicitly quiesce all concurrent per-VMA fault readers and fold any
+    /// pending lockless resident-page deltas into `lazy_anon_resident_bytes`
+    /// BEFORE reading placement-sensitive state (such as `MPOL_MF_STRICT`
+    /// page-table verification windows in `sys_mbind`).
+    #[inline]
+    pub fn quiesce_vma_readers(&mut self) {
+        if !self.write_active {
+            self.mm.vma_table.begin_write_quiesce();
+            let delta = self.mm.vma_table.take_pending_resident_bytes();
+            if delta > 0 {
+                self.guard.lazy_anon_resident_bytes =
+                    self.guard.lazy_anon_resident_bytes.saturating_add(delta);
+            }
+            self.write_active = true;
+        }
+    }
+
+    /// Mark indexed VMA metadata as modified so `Drop` republishes `VmaLockTable`.
+    #[inline]
+    pub fn mark_vma_dirty(&mut self) {
+        self.needs_republish = true;
+    }
 }
 
 impl Deref for MmLockGuard<'_> {
@@ -858,13 +915,10 @@ impl DerefMut for MmLockGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut MmState {
         if !self.write_active {
-            self.mm.vma_table.begin_write_quiesce();
-            let delta = self.mm.vma_table.take_pending_resident_bytes();
-            if delta > 0 {
-                self.guard.lazy_anon_resident_bytes =
-                    self.guard.lazy_anon_resident_bytes.saturating_add(delta);
-            }
-            self.write_active = true;
+            self.quiesce_vma_readers();
+        }
+        if !self.is_fault_guard {
+            self.needs_republish = true;
         }
         &mut self.guard
     }
@@ -874,7 +928,11 @@ impl Drop for MmLockGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.write_active {
-            self.mm.vma_table.publish_and_end_write(&self.guard);
+            if self.needs_republish {
+                self.mm.vma_table.publish_and_end_write(&self.guard);
+            } else {
+                self.mm.vma_table.end_write_without_republish();
+            }
         }
     }
 }
@@ -972,7 +1030,7 @@ mod tests {
         drop(r_b1);
 
         // Per-VMA exclusive write lock on vma_a blocks ONLY vma_a readers while vma_b stays open.
-        let mut w_a = mm
+        let w_a = mm
             .lock_vma_write(vma_a)
             .expect("per-VMA write lock on vma_a");
         assert!(matches!(
@@ -986,26 +1044,59 @@ mod tests {
             };
             assert_eq!(r_b2.snapshot().base, vma_b);
         }
-        // In-place protection downgrade on vma_a is visible immediately once write lock drops.
-        let ro_entry =
-            MmapEntry::from_len_flags(len, MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_PROT_READ);
-        w_a.update_entry_inplace(ro_entry, VMA_POLICY_HAS_MBIND);
         drop(w_a);
+
+        // `quiesce_vma_readers()` blocks concurrent per-VMA reads before mutating or scanning.
+        {
+            let mut q = mm.lock();
+            q.quiesce_vma_readers();
+            assert!(matches!(mm.try_lock_vma_read(vma_a), VmaReadTry::Fallback));
+            assert!(matches!(mm.try_lock_vma_read(vma_b), VmaReadTry::Fallback));
+        }
+
+        // Authoritative protection downgrade through MmLockGuard updates both
+        // MmState::mmap_regions and the VmaLockTable slot consistently.
+        {
+            let mut guard = mm.lock();
+            let ro_entry = MmapEntry::from_len_flags(
+                len,
+                MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_PROT_READ,
+            );
+            *guard.mmap_regions.get_mut(&vma_a).unwrap() = ro_entry;
+        }
 
         {
             let r_a3 = match mm.try_lock_vma_read(vma_a) {
                 VmaReadTry::Locked(g) => g,
-                _ => panic!("vma_a readable after write lock drop"),
+                _ => panic!("vma_a readable after authoritative mprotect commit"),
             };
             assert!(!r_a3.snapshot().entry.prot_write());
-            assert!(r_a3.snapshot().has_mbind());
         }
 
-        // Next MmLock::lock() folds the exact 8192 pending resident bytes automatically,
-        // and mutating PENDING_MPROTECT / fork_in_progress / mbind updates the table on Drop.
+        // `try_lock_mut_for_fault` does NOT rebuild the table when VMA metadata is untouched,
+        // and DOES republish when `mark_vma_dirty()` is called (e.g. clearing UNFAULTED).
+        {
+            let mut fg = mm.try_lock_mut_for_fault().expect("fault guard");
+            fg.lazy_anon_resident_bytes = fg.lazy_anon_resident_bytes.saturating_add(4096);
+        }
+        assert_eq!(mm.vma_table().slot_count(), 2);
+        {
+            let mut fg = mm.try_lock_mut_for_fault().expect("fault guard unfaulted");
+            fg.mmap_regions
+                .get_mut(&vma_unfaulted)
+                .unwrap()
+                .clear_unfaulted();
+            fg.mark_vma_dirty();
+        }
+        assert_eq!(mm.vma_table().slot_count(), 3);
+
+        // Next MmLock::lock() sees the exact folded resident bytes (8192 + 4096 = 12288),
+        // and quiesce_vma_readers() followed by mutating PENDING_MPROTECT / mbind
+        // MUST still republish the updated VmaLockTable on Drop.
         {
             let mut guard = mm.lock();
-            assert_eq!(guard.lazy_anon_resident_bytes, 8192);
+            guard.quiesce_vma_readers();
+            assert_eq!(guard.lazy_anon_resident_bytes, 12288);
             guard
                 .mbind_policies
                 .try_push(MbindPolicyRange {
@@ -1022,8 +1113,8 @@ mod tests {
                 .unwrap()
                 .set_pending_mprotect();
         }
-        // vma_a (PENDING_MPROTECT) excluded; vma_b tagged with VMA_POLICY_HAS_MBIND.
-        assert_eq!(mm.vma_table().slot_count(), 1);
+        // vma_a (PENDING_MPROTECT) excluded; vma_b and vma_unfaulted (now faulted) remain indexed.
+        assert_eq!(mm.vma_table().slot_count(), 2);
         assert!(matches!(mm.try_lock_vma_read(vma_a), VmaReadTry::Fallback));
         match mm.try_lock_vma_read(vma_b) {
             VmaReadTry::Locked(g) => assert!(g.snapshot().has_mbind()),
@@ -1101,8 +1192,8 @@ mod tests {
             let mut step = 0usize;
             while !stop_w.load(Ordering::Acquire) {
                 if step % 3 == 0 {
-                    if let Some(mut wg) = mm_w.lock_vma_write(vma_a) {
-                        wg.update_entry_inplace(make_lazy_vma(len, 0), 0);
+                    if let Some(wg) = mm_w.lock_vma_write(vma_a) {
+                        drop(wg);
                     }
                 } else {
                     let mut guard = mm_w.lock();
