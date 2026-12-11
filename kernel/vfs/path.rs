@@ -1069,7 +1069,46 @@ impl MountView {
 
 pub(crate) struct NamespaceMountTable {
     pub view: RwLock<MountView>,
+    ns_id: u64,
+    rcu_epoch: AtomicU64,
+    rcu_mount_count: AtomicUsize,
+    rcu_covered_bloom: AtomicU64,
+    rcu_has_transitions: AtomicBool,
     _charge: HeapCharge,
+}
+
+/// RAII write guard over [`NamespaceMountTable::view`] that automatically
+/// synchronizes lockless RCU mount hints (`epoch`, `mount_count`, `covered_bloom`,
+/// `has_transitions`) before dropping the write lock.
+pub(crate) struct MountViewWriteGuard<'a> {
+    table: &'a NamespaceMountTable,
+    guard: spin::RwLockWriteGuard<'a, MountView>,
+}
+
+impl core::ops::Deref for MountViewWriteGuard<'_> {
+    type Target = MountView;
+
+    #[inline]
+    fn deref(&self) -> &MountView {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for MountViewWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut MountView {
+        &mut self.guard
+    }
+}
+
+impl Drop for MountViewWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.guard.covered_bloom_count != self.guard.mounts.len() {
+            self.guard.recompute_covered_bloom();
+        }
+        self.table.sync_rcu_hints(&self.guard);
+    }
 }
 
 impl NamespaceMountTable {
@@ -1182,8 +1221,21 @@ impl NamespaceMountTable {
                     .map_err(|_| FsError::NoMem)?;
             view.recompute_covered_bloom();
         }
+        let init_epoch = view.epoch;
+        let init_mount_count = view.mounts.len();
+        let init_covered_bloom = if view.covered_bloom_count == view.mounts.len() {
+            view.covered_ino_bloom
+        } else {
+            u64::MAX
+        };
+        let init_has_transitions = !view.transitions.is_empty();
         let table = Arc::try_new(Self {
             view: RwLock::new(view),
+            ns_id,
+            rcu_epoch: AtomicU64::new(init_epoch),
+            rcu_mount_count: AtomicUsize::new(init_mount_count),
+            rcu_covered_bloom: AtomicU64::new(init_covered_bloom),
+            rcu_has_transitions: AtomicBool::new(init_has_transitions),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -1196,10 +1248,700 @@ impl NamespaceMountTable {
         Ok(table)
     }
 
+    /// Acquire the mount view write lock with automatic RCU hint synchronization on drop.
+    #[inline]
+    pub(crate) fn write_view(&self) -> MountViewWriteGuard<'_> {
+        MountViewWriteGuard {
+            table: self,
+            guard: self.view.write(),
+        }
+    }
+
+    /// Synchronize lockless RCU hints from a held `MountView` guard.
+    #[inline]
+    pub(crate) fn sync_rcu_hints(&self, view: &MountView) {
+        self.rcu_epoch.store(view.epoch, Ordering::Release);
+        self.rcu_mount_count
+            .store(view.mounts.len(), Ordering::Release);
+        let bloom = if view.covered_bloom_count == view.mounts.len() {
+            view.covered_ino_bloom
+        } else {
+            u64::MAX
+        };
+        self.rcu_covered_bloom.store(bloom, Ordering::Release);
+        self.rcu_has_transitions
+            .store(!view.transitions.is_empty(), Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn ns_id(&self) -> u64 {
+        self.ns_id
+    }
+
+    #[inline]
+    pub(crate) fn rcu_epoch(&self) -> u64 {
+        self.rcu_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn rcu_mount_count(&self) -> usize {
+        self.rcu_mount_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn rcu_covered_bloom(&self) -> u64 {
+        self.rcu_covered_bloom.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn rcu_has_transitions(&self) -> bool {
+        self.rcu_has_transitions.load(Ordering::Acquire)
+    }
+
     pub fn root(&self) -> Result<ResolvedPath, FsError> {
         let view = self.view.read();
         view.root_path()
     }
+}
+
+// ============================================================================
+// Lockless Per-CPU Root Mount Cache & RCU-Walk Path Lookup
+// ============================================================================
+
+const RCU_ROOT_CACHE_CPUS: usize = 64;
+
+struct CachedRcuRoot {
+    ns_id: u64,
+    epoch: u64,
+    dir_meta_gen: u64,
+    mount: Arc<Mount>,
+    root_ino: u64,
+    root_dac: crate::traits::DacMeta,
+}
+
+#[repr(align(64))]
+struct PerCpuRcuRootSlot {
+    slot: spin::Mutex<Option<CachedRcuRoot>>,
+}
+
+impl PerCpuRcuRootSlot {
+    const fn new() -> Self {
+        Self {
+            slot: spin::Mutex::new(None),
+        }
+    }
+}
+
+static RCU_ROOT_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
+static RCU_ROOT_CACHE: [PerCpuRcuRootSlot; RCU_ROOT_CACHE_CPUS] =
+    [const { PerCpuRcuRootSlot::new() }; RCU_ROOT_CACHE_CPUS];
+
+/// Clear all per-CPU cached RCU root mount handles (invoked under `topology::write()`
+/// / `clear_open_path_cache()` so unmounted roots are never pinned).
+pub(crate) fn clear_rcu_root_cache() {
+    if RCU_ROOT_DIRTY_MASK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut mask = RCU_ROOT_DIRTY_MASK.swap(0, Ordering::AcqRel);
+    while mask != 0 {
+        let cpu = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if cpu >= RCU_ROOT_CACHE_CPUS {
+            break;
+        }
+        let evicted = { RCU_ROOT_CACHE[cpu].slot.lock().take() };
+        drop(evicted);
+    }
+}
+
+#[inline]
+fn rcu_root_cache_cpu() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        kernel_core::current_cpu_id()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Populate the calling CPU's private RCU root mount slot after a REF-walk.
+pub(crate) fn populate_rcu_root_cache(
+    ns_id: u64,
+    epoch: u64,
+    mount: &Arc<Mount>,
+    root_ino: u64,
+    root_dac: crate::traits::DacMeta,
+) {
+    if mount.is_detached() || mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled {
+        return;
+    }
+    let cpu = rcu_root_cache_cpu();
+    if cpu >= RCU_ROOT_CACHE_CPUS {
+        return;
+    }
+    let dir_meta_gen = crate::topology::dir_meta_gen();
+    let entry = CachedRcuRoot {
+        ns_id,
+        epoch,
+        dir_meta_gen,
+        mount: Arc::clone(mount),
+        root_ino,
+        root_dac,
+    };
+    let evicted = {
+        let Some(mut guard) = RCU_ROOT_CACHE[cpu].slot.try_lock() else {
+            return;
+        };
+        let old = guard.replace(entry);
+        let bit = 1u64 << cpu;
+        if (RCU_ROOT_DIRTY_MASK.load(Ordering::Relaxed) & bit) == 0 {
+            RCU_ROOT_DIRTY_MASK.fetch_or(bit, Ordering::Release);
+        }
+        old
+    };
+    drop(evicted);
+}
+
+#[inline]
+fn try_get_rcu_root_cached(
+    ns_id: u64,
+    epoch: u64,
+    dir_meta_gen: u64,
+) -> Option<(Arc<Mount>, u64, crate::traits::DacMeta)> {
+    let cpu = rcu_root_cache_cpu();
+    if cpu >= RCU_ROOT_CACHE_CPUS {
+        return None;
+    }
+    let guard = RCU_ROOT_CACHE[cpu].slot.try_lock()?;
+    let entry = guard.as_ref()?;
+    if entry.ns_id == ns_id
+        && entry.epoch == epoch
+        && entry.dir_meta_gen == dir_meta_gen
+        && !entry.mount.is_detached()
+    {
+        Some((Arc::clone(&entry.mount), entry.root_ino, entry.root_dac))
+    } else {
+        None
+    }
+}
+
+/// Outcome of a lockless seqlock-validated RCU-walk path lookup.
+pub(crate) enum RcuWalkOutcome {
+    /// Resolved entirely without `TOPOLOGY.read()` or `MountTable::view.read()`.
+    Found(ResolvedPath),
+    /// Proved missing via a seqlock-validated negative `dcache` entry.
+    NotFound,
+    /// Definitive path/permission error validated under `TOPOLOGY_SEQ`.
+    Err(FsError),
+    /// Could not complete in RCU-walk (cache miss, symlink, `..`, mountpoint
+    /// crossing, non-cacheable FS, or concurrent VFS writer) — fall back to
+    /// REF-walk (or return `FsError::Again` for `ResolveFlags::RESOLVE_CACHED`).
+    Fallback,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rcu_walk_components(
+    table: &NamespaceMountTable,
+    topo_seq: u64,
+    dir_meta_gen: u64,
+    mount: Arc<Mount>,
+    start_inode: Option<Arc<dyn Inode>>,
+    start_ino: u64,
+    start_dac: crate::traits::DacMeta,
+    epoch: u64,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+    groups: &[u32],
+    clear_expire: bool,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> RcuWalkOutcome {
+    if mount.is_detached()
+        || mount.fs.is_userspace_blocking()
+        || mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
+        || !mount.fs.is_cache_healthy()
+    {
+        return RcuWalkOutcome::Fallback;
+    }
+    let fs_id = mount.fs.fs_id();
+    let has_submounts = table.rcu_mount_count() > 1;
+    let covered_bloom = table.rcu_covered_bloom();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut cursor = 0usize;
+    let mut cur_ino = start_ino;
+    let mut cur_is_dir = true;
+    let mut cur_dac = start_dac;
+    let mut last_parent_ino: Option<u64> = None;
+
+    loop {
+        while cursor < len && bytes[cursor] == b'/' {
+            cursor += 1;
+        }
+        if cursor == len {
+            if len > 0 && bytes[len - 1] == b'/' && !cur_is_dir {
+                return if crate::topology::validate_rcu_walk(topo_seq) {
+                    RcuWalkOutcome::Err(FsError::NotDir)
+                } else {
+                    RcuWalkOutcome::Fallback
+                };
+            }
+            break;
+        }
+        let mut end = cursor;
+        while end < len && bytes[end] != b'/' {
+            end += 1;
+        }
+        let component = &input[cursor..end];
+        if !cur_is_dir {
+            return if crate::topology::validate_rcu_walk(topo_seq) {
+                RcuWalkOutcome::Err(FsError::NotDir)
+            } else {
+                RcuWalkOutcome::Fallback
+            };
+        }
+        if euid != 0
+            && !crate::manager::permission_bits_allow_dac(
+                euid,
+                egid,
+                groups,
+                cur_dac.perm,
+                cur_dac.uid,
+                cur_dac.gid,
+                false,
+                false,
+                true,
+            )
+        {
+            return if crate::topology::validate_rcu_walk(topo_seq) {
+                RcuWalkOutcome::Err(FsError::PermDenied)
+            } else {
+                RcuWalkOutcome::Fallback
+            };
+        }
+        if component.len() > 255 {
+            return if crate::topology::validate_rcu_walk(topo_seq) {
+                RcuWalkOutcome::Err(FsError::NameTooLong)
+            } else {
+                RcuWalkOutcome::Fallback
+            };
+        }
+        if component == "." {
+            cursor = end;
+            continue;
+        }
+        if component == ".." || component.len() > crate::cache::DCACHE_MAX_NAME_LEN {
+            return RcuWalkOutcome::Fallback;
+        }
+
+        let mut next_rest = end;
+        while next_rest < len && bytes[next_rest] == b'/' {
+            next_rest += 1;
+        }
+        let is_last = next_rest == len;
+        let trailing_slash = is_last && end < len;
+
+        match crate::cache::probe_dcache_rcu(fs_id, cur_ino, component.as_bytes()) {
+            crate::cache::RcuDcacheResult::Miss | crate::cache::RcuDcacheResult::Contended => {
+                return RcuWalkOutcome::Fallback;
+            }
+            crate::cache::RcuDcacheResult::Negative => {
+                if !mount.fs.is_cache_healthy() || !crate::topology::validate_rcu_walk(topo_seq) {
+                    return RcuWalkOutcome::Fallback;
+                }
+                crate::cache::record_rcu_walk_neg_hit();
+                return RcuWalkOutcome::NotFound;
+            }
+            crate::cache::RcuDcacheResult::Positive(child_ino) => {
+                if has_submounts && (covered_bloom & (1u64 << (child_ino & 63))) != 0 {
+                    // Potential mountpoint crossing: hand off to REF-walk.
+                    return RcuWalkOutcome::Fallback;
+                }
+                match crate::cache::probe_icache_meta_rcu(fs_id, child_ino, dir_meta_gen) {
+                    crate::cache::RcuIcacheMetaResult::Found(meta) => {
+                        if meta.is_symlink() {
+                            if is_last && !trailing_slash {
+                                if matches!(final_link, FinalLink::Return) {
+                                    last_parent_ino = Some(cur_ino);
+                                    cur_ino = child_ino;
+                                    cur_is_dir = false;
+                                    cur_dac = meta.dac();
+                                    cursor = end;
+                                    continue;
+                                }
+                                if matches!(final_link, FinalLink::Reject) {
+                                    return if crate::topology::validate_rcu_walk(topo_seq) {
+                                        RcuWalkOutcome::Err(FsError::SymlinkLoop)
+                                    } else {
+                                        RcuWalkOutcome::Fallback
+                                    };
+                                }
+                            }
+                            return RcuWalkOutcome::Fallback;
+                        }
+                        last_parent_ino = Some(cur_ino);
+                        cur_ino = child_ino;
+                        cur_is_dir = meta.is_dir();
+                        cur_dac = meta.dac();
+                        cursor = end;
+                    }
+                    crate::cache::RcuIcacheMetaResult::Miss
+                    | crate::cache::RcuIcacheMetaResult::Contended => {
+                        return RcuWalkOutcome::Fallback;
+                    }
+                }
+            }
+        }
+    }
+
+    // Materialize ONLY the final target `Arc<dyn Inode>` (`try_to_unlazy`),
+    // plus the immediate parent directory inode when requested (e.g. `O_PATH`).
+    let resolved_parent = if parent_out.is_some() {
+        if let Some(p_ino) = last_parent_ino {
+            let p = if p_ino == start_ino {
+                if let Some(ref s) = start_inode {
+                    Arc::clone(s)
+                } else {
+                    Arc::clone(&mount.root)
+                }
+            } else {
+                let Some(p) = crate::cache::probe_icache_try(fs_id, p_ino) else {
+                    return RcuWalkOutcome::Fallback;
+                };
+                p
+            };
+            if p.fs_id() != fs_id || p.ino() != p_ino || !p.is_dir() {
+                return RcuWalkOutcome::Fallback;
+            }
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let inode = if cur_ino == start_ino {
+        if let Some(s) = start_inode {
+            s
+        } else {
+            Arc::clone(&mount.root)
+        }
+    } else {
+        let Some(inode) = crate::cache::probe_icache_try(fs_id, cur_ino) else {
+            return RcuWalkOutcome::Fallback;
+        };
+        inode
+    };
+    if inode.fs_id() != fs_id || inode.ino() != cur_ino || !mount.fs.is_cache_healthy() {
+        return RcuWalkOutcome::Fallback;
+    }
+    if !crate::topology::validate_rcu_walk(topo_seq) {
+        return RcuWalkOutcome::Fallback;
+    }
+    if let Some(slot) = parent_out {
+        *slot = resolved_parent;
+    }
+    if clear_expire {
+        mount.clear_expire_mark();
+    }
+    crate::cache::record_rcu_walk_hit();
+    RcuWalkOutcome::Found(ResolvedPath {
+        mount,
+        inode,
+        epoch,
+    })
+}
+
+/// Lockless RCU-walk for zero-`OperationContext` fast paths (`fast_stat_at`,
+/// `fast_access_at`, `fast_open_rdonly_at`) on root-namespace absolute paths or
+/// `dirfd`-relative paths.
+///
+/// Acquires neither `TOPOLOGY.read()` nor `table.view.read()`; validates
+/// `TOPOLOGY_SEQ` and `syscall_slow_event_seq` before returning any result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_resolve_rcu_walk_fast(
+    table: &NamespaceMountTable,
+    base_dir: Option<&ResolvedPath>,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+) -> RcuWalkOutcome {
+    if kernel_core::process::syscall_slow_event_seq() != event_seq {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    if validate_path(input).is_err() {
+        return RcuWalkOutcome::Fallback;
+    }
+    let Some((topo_seq, dir_meta_gen)) = crate::topology::try_begin_rcu_walk() else {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    };
+    if table.rcu_has_transitions() {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    if kernel_core::process::syscall_slow_event_seq() != event_seq {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    let epoch = table.rcu_epoch();
+    let (mount, start_inode, start_ino, start_dac) = if input.starts_with('/') {
+        let Some((mount, root_ino, root_dac)) =
+            try_get_rcu_root_cached(table.ns_id(), epoch, dir_meta_gen)
+        else {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        };
+        (mount, None, root_ino, root_dac)
+    } else if let Some(dir) = base_dir {
+        if dir.epoch != epoch
+            || dir.mount.is_detached()
+            || dir.mount.owner_ns_id() != table.ns_id()
+            || dir.mount.fs.is_userspace_blocking()
+            || dir.mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
+            || !dir.mount.fs.is_cache_healthy()
+            || !dir.inode.is_dir()
+        {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        }
+        let Ok(dac) = dir.inode.dac_meta() else {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        };
+        (
+            Arc::clone(&dir.mount),
+            Some(Arc::clone(&dir.inode)),
+            dir.inode.ino(),
+            dac,
+        )
+    } else {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    };
+
+    let outcome = rcu_walk_components(
+        table,
+        topo_seq,
+        dir_meta_gen,
+        mount,
+        start_inode,
+        start_ino,
+        start_dac,
+        epoch,
+        input,
+        final_link,
+        euid,
+        egid,
+        &[],
+        true,
+        None,
+    );
+    if kernel_core::process::syscall_slow_event_seq() != event_seq {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    if matches!(outcome, RcuWalkOutcome::Fallback) {
+        crate::cache::record_rcu_walk_fallback();
+    }
+    outcome
+}
+
+/// Lockless RCU-walk for full `OperationContext` callers (`lookup_using_raw_tracked`,
+/// `open_with_resolve`, `openat2(..., RESOLVE_CACHED)`).
+///
+/// Honors `ResolveFlags` (`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`, `RESOLVE_NO_XDEV`,
+/// `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_CACHED`), chroot
+/// confinement, supplementary groups, and `OperationContext::revalidate()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_resolve_rcu_walk_context(
+    context: &OperationContext,
+    table: &NamespaceMountTable,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    clear_expire: bool,
+) -> RcuWalkOutcome {
+    try_resolve_rcu_walk_context_inner(
+        context,
+        table,
+        base,
+        input,
+        flags,
+        final_link,
+        clear_expire,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_resolve_rcu_walk_context_with_parent(
+    context: &OperationContext,
+    table: &NamespaceMountTable,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    clear_expire: bool,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> RcuWalkOutcome {
+    try_resolve_rcu_walk_context_inner(
+        context,
+        table,
+        base,
+        input,
+        flags,
+        final_link,
+        clear_expire,
+        parent_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_rcu_walk_context_inner(
+    context: &OperationContext,
+    table: &NamespaceMountTable,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    clear_expire: bool,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> RcuWalkOutcome {
+    if let Err(err) = validate_path(input) {
+        return RcuWalkOutcome::Err(err);
+    }
+    if flags.bits() & !0x3f != 0 || (flags.beneath() && flags.in_root()) {
+        return RcuWalkOutcome::Err(FsError::Invalid);
+    }
+    if flags.beneath() && input.starts_with('/') {
+        return RcuWalkOutcome::Err(FsError::CrossDev);
+    }
+    if !lsm::is_permissive_noop()
+        || context
+            .landlock_domain
+            .as_deref()
+            .is_some_and(|d| d.has_fs_restrictions())
+    {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    if context.revalidate().is_err() {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    let Some((topo_seq, dir_meta_gen)) = crate::topology::try_begin_rcu_walk() else {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    };
+    if table.rcu_has_transitions() {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    let epoch = table.rcu_epoch();
+    let ns_id = table.ns_id();
+
+    fn extract_dir_handle(h: &Option<Arc<dyn FsDirectoryHandle>>) -> Option<&ResolvedPath> {
+        h.as_ref()
+            .and_then(|d| d.as_any().downcast_ref::<DirectoryHandle>())
+            .map(|d| &d.path)
+    }
+
+    let start_ref: &ResolvedPath = if let Some(dir) = base {
+        if input.starts_with('/') && !flags.in_root() {
+            let Some(root) = extract_dir_handle(&context.fs.root) else {
+                crate::cache::record_rcu_walk_fallback();
+                return RcuWalkOutcome::Fallback;
+            };
+            root
+        } else {
+            if !dir.inode.is_dir() {
+                return RcuWalkOutcome::Err(FsError::NotDir);
+            }
+            dir
+        }
+    } else if input.starts_with('/') && !flags.in_root() {
+        let Some(root) = extract_dir_handle(&context.fs.root) else {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        };
+        root
+    } else {
+        let Some(cwd) = extract_dir_handle(&context.fs.cwd) else {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        };
+        let Some(root) = extract_dir_handle(&context.fs.root) else {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        };
+        if !cwd.same(root)
+            && !cwd.mount.is_detached()
+            && (context.fs.chrooted
+                || root.mount.parent.is_some()
+                || root.inode.ino() != root.mount.root_inode().ino()
+                || !Arc::ptr_eq(&cwd.mount.state, &root.mount.state))
+        {
+            crate::cache::record_rcu_walk_fallback();
+            return RcuWalkOutcome::Fallback;
+        }
+        cwd
+    };
+
+    if start_ref.epoch != epoch
+        || start_ref.mount.is_detached()
+        || start_ref.mount.owner_ns_id() != ns_id
+        || start_ref.mount.fs.is_userspace_blocking()
+        || start_ref.mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
+        || !start_ref.mount.fs.is_cache_healthy()
+        || !start_ref.inode.is_dir()
+    {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    let Ok(start_dac) = start_ref.inode.dac_meta() else {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    };
+
+    let effective_final_link = if flags.no_symlinks() {
+        FinalLink::Reject
+    } else {
+        final_link
+    };
+
+    let outcome = rcu_walk_components(
+        table,
+        topo_seq,
+        dir_meta_gen,
+        Arc::clone(&start_ref.mount),
+        Some(Arc::clone(&start_ref.inode)),
+        start_ref.inode.ino(),
+        start_dac,
+        epoch,
+        input,
+        effective_final_link,
+        context.uid,
+        context.gid,
+        &context.groups,
+        clear_expire,
+        parent_out,
+    );
+    if context.revalidate().is_err() {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+    if matches!(outcome, RcuWalkOutcome::Fallback) {
+        crate::cache::record_rcu_walk_fallback();
+    }
+    outcome
 }
 
 #[derive(Clone)]

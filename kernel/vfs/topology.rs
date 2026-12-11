@@ -21,6 +21,10 @@ static TOPOLOGY_SEQ: AtomicU64 = AtomicU64::new(1);
 /// updates (e.g., regular-file `chmod`) do not alter path resolution or
 /// directory search bits, so cached path lookups stay valid across them.
 static STRUCTURAL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Monotonic generation bumped whenever directory DAC metadata (`chmod`, `chown`,
+/// `utimens`, or untargeted topology writes) may have changed, ensuring lockless
+/// RCU-walk never honors stale directory search permissions from `icache`.
+static DIR_META_GEN: AtomicU64 = AtomicU64::new(1);
 /// Set while an untargeted `topology::write()` transaction (mount, umount,
 /// pivot_root, direct `setup()`, or unlocked-fs notification) is active so
 /// in-transaction `resolve_at` calls do not repopulate `dcache`/`icache`.
@@ -41,6 +45,34 @@ pub(crate) fn structural_sequence() -> u64 {
     STRUCTURAL_SEQ.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(crate) fn dir_meta_gen() -> u64 {
+    DIR_META_GEN.load(Ordering::Acquire)
+}
+
+/// Begin a lockless RCU-walk seqlock read section without acquiring `TOPOLOGY.read()`.
+///
+/// Returns `Some((topo_seq, dir_meta_gen))` when no VFS writer is currently active
+/// (`TOPOLOGY_SEQ` is odd and no untargeted write is in progress); returns `None`
+/// under writer contention so the caller falls back to REF-walk.
+#[inline]
+pub(crate) fn try_begin_rcu_walk() -> Option<(u64, u64)> {
+    let seq = TOPOLOGY_SEQ.load(Ordering::Acquire);
+    if (seq & 1) == 0 || UNTARGETED_WRITE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let dir_gen = DIR_META_GEN.load(Ordering::Acquire);
+    Some((seq, dir_gen))
+}
+
+/// Validate that zero VFS structural or metadata mutations ran since `seq` was
+/// sampled by [`try_begin_rcu_walk`].
+#[inline]
+pub(crate) fn validate_rcu_walk(seq: u64) -> bool {
+    core::sync::atomic::fence(Ordering::Acquire);
+    TOPOLOGY_SEQ.load(Ordering::Relaxed) == seq
+}
+
 pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
     TOPOLOGY.read()
 }
@@ -58,6 +90,8 @@ pub(crate) fn write() -> WriteGuard {
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
     STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
+    DIR_META_GEN.fetch_add(1, Ordering::Release);
     // Invalidate all per-CPU open-path cache entries and VFS dcache/icache
     // while holding the exclusive topology write lock (zero readers active, and
     // before unlink/umount removes any live directory/mount reference so cached
@@ -165,6 +199,8 @@ impl WriteGuard {
             self.structural = true;
             // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
             STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+            // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
+            DIR_META_GEN.fetch_add(1, Ordering::Release);
             crate::manager::operations::clear_open_path_cache();
         }
     }

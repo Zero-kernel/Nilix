@@ -30,10 +30,10 @@
 //!     evicts every filesystem in the destroyed namespace before dropping mounts.
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
-use crate::traits::{FileSystem, Inode, VfsCacheMode};
+use crate::traits::{DacMeta, FileSystem, Inode, VfsCacheMode};
 use crate::types::FsError;
 
 /// Number of independent hash shards in `dcache`.
@@ -70,6 +70,9 @@ pub struct VfsCacheStats {
     pub icache_misses: u64,
     pub icache_evictions: u64,
     pub icache_entries: usize,
+    pub rcu_walk_hits: u64,
+    pub rcu_walk_neg_hits: u64,
+    pub rcu_walk_fallbacks: u64,
 }
 
 static DCACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -80,6 +83,28 @@ static DCACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 static ICACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static ICACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static ICACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+static RCU_WALK_HITS: AtomicU64 = AtomicU64::new(0);
+static RCU_WALK_NEG_HITS: AtomicU64 = AtomicU64::new(0);
+static RCU_WALK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn record_rcu_walk_hit() {
+    // lint-fetch-add: allow (statistics counter)
+    RCU_WALK_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_rcu_walk_neg_hit() {
+    // lint-fetch-add: allow (statistics counter)
+    RCU_WALK_NEG_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_rcu_walk_fallback() {
+    // lint-fetch-add: allow (statistics counter)
+    RCU_WALK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Exact bitmask of non-empty `dcache` shards (bit `s` set iff shard `s` has >= 1
 /// entry; updated strictly while holding `DCACHE_SHARDS_ARR[s]`).
@@ -200,6 +225,58 @@ struct DcacheShard {
     neg_lru_tail: u16,
     pos_count: u16,
     neg_count: u16,
+}
+
+#[derive(Clone, Copy)]
+struct RcuShardDelta {
+    buckets: [u8; 4],
+    bucket_len: u8,
+    slots: [u16; 4],
+    slot_len: u8,
+}
+
+impl RcuShardDelta {
+    const fn empty() -> Self {
+        Self {
+            buckets: [0; 4],
+            bucket_len: 0,
+            slots: [NONE; 4],
+            slot_len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_bucket(&mut self, bucket: u8) {
+        let len = usize::from(self.bucket_len);
+        for i in 0..len {
+            if self.buckets[i] == bucket {
+                return;
+            }
+        }
+        if len < self.buckets.len() {
+            self.buckets[len] = bucket;
+            self.bucket_len += 1;
+        }
+    }
+
+    #[inline]
+    fn push_slot(&mut self, slot: u16) {
+        let len = usize::from(self.slot_len);
+        for i in 0..len {
+            if self.slots[i] == slot {
+                return;
+            }
+        }
+        if len < self.slots.len() {
+            self.slots[len] = slot;
+            self.slot_len += 1;
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.bucket_len == 0 && self.slot_len == 0
+    }
 }
 
 impl DcacheShard {
@@ -349,6 +426,18 @@ impl DcacheShard {
         self.free_head = idx;
     }
 
+    fn release_slot_tracked(&mut self, idx: u16, delta: &mut RcuShardDelta) {
+        let prev = self.slots[usize::from(idx)].hash_prev;
+        let bucket = self.slots[usize::from(idx)].bucket;
+        if prev != NONE {
+            delta.push_slot(prev);
+        } else {
+            delta.push_bucket(bucket);
+        }
+        delta.push_slot(idx);
+        self.release_slot(idx);
+    }
+
     fn pop_free(&mut self) -> Option<u16> {
         let idx = self.free_head;
         if idx == NONE {
@@ -402,6 +491,7 @@ impl DcacheShard {
         }
     }
 
+    #[cfg(test)]
     fn put(
         &mut self,
         fs_id: u64,
@@ -410,6 +500,21 @@ impl DcacheShard {
         hash: u64,
         bucket: usize,
         value: DcacheValue,
+    ) -> bool {
+        let mut delta = RcuShardDelta::empty();
+        self.put_tracked(fs_id, parent_ino, name, hash, bucket, value, &mut delta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_tracked(
+        &mut self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+        value: DcacheValue,
+        delta: &mut RcuShardDelta,
     ) -> bool {
         self.ensure_init();
         let new_state = match value {
@@ -430,13 +535,14 @@ impl DcacheShard {
                 && self.neg_lru_tail != NONE
             {
                 let victim = self.neg_lru_tail;
-                self.release_slot(victim);
+                self.release_slot_tracked(victim, delta);
                 // lint-fetch-add: allow
                 DCACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
             }
             self.slots[usize::from(idx)].state = new_state;
             self.slots[usize::from(idx)].child_ino = new_child_ino;
             self.link_lru_head(idx, new_state);
+            delta.push_slot(idx);
             return false;
         }
 
@@ -447,14 +553,14 @@ impl DcacheShard {
                     && self.neg_lru_tail != NONE
                 {
                     let victim = self.neg_lru_tail;
-                    self.release_slot(victim);
+                    self.release_slot_tracked(victim, delta);
                     evicted = true;
                     self.pop_free().expect("just released dcache victim")
                 } else if let Some(free) = self.pop_free() {
                     free
                 } else if self.neg_lru_tail != NONE {
                     let victim = self.neg_lru_tail;
-                    self.release_slot(victim);
+                    self.release_slot_tracked(victim, delta);
                     evicted = true;
                     self.pop_free().expect("just released dcache victim")
                 } else {
@@ -476,7 +582,7 @@ impl DcacheShard {
                     } else {
                         self.pos_lru_tail
                     };
-                    self.release_slot(victim);
+                    self.release_slot_tracked(victim, delta);
                     evicted = true;
                     self.pop_free().expect("just released dcache victim")
                 }
@@ -494,9 +600,12 @@ impl DcacheShard {
         slot.state = new_state;
         self.link_hash_head(idx, bucket);
         self.link_lru_head(idx, new_state);
+        delta.push_bucket(bucket as u8);
+        delta.push_slot(idx);
         evicted
     }
 
+    #[cfg(test)]
     fn remove_one(
         &mut self,
         fs_id: u64,
@@ -505,13 +614,27 @@ impl DcacheShard {
         hash: u64,
         bucket: usize,
     ) -> bool {
+        let mut delta = RcuShardDelta::empty();
+        self.remove_one_tracked(fs_id, parent_ino, name, hash, bucket, &mut delta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_one_tracked(
+        &mut self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+        delta: &mut RcuShardDelta,
+    ) -> bool {
         if !self.initialized || self.total_count() == 0 {
             return false;
         }
         let Some(idx) = self.find_slot(fs_id, parent_ino, name, hash, bucket) else {
             return false;
         };
-        self.release_slot(idx);
+        self.release_slot_tracked(idx, delta);
         true
     }
 
@@ -607,6 +730,7 @@ struct InodeSlot {
     fs_id: u64,
     ino: u64,
     inode: Option<CachedInode>,
+    meta: Option<RcuInodeMeta>,
     bucket: u8,
     hash_prev: u16,
     hash_next: u16,
@@ -620,6 +744,7 @@ impl InodeSlot {
             fs_id: 0,
             ino: 0,
             inode: None,
+            meta: None,
             bucket: 0,
             hash_prev: NONE,
             hash_next: NONE,
@@ -734,11 +859,24 @@ impl IcacheShard {
         self.unlink_hash(idx);
         self.unlink_lru(idx);
         let removed = self.slots[usize::from(idx)].inode.take();
+        self.slots[usize::from(idx)].meta = None;
         self.slots[usize::from(idx)].fs_id = 0;
         self.slots[usize::from(idx)].ino = 0;
         self.slots[usize::from(idx)].lru_next = self.free_head;
         self.free_head = idx;
         removed
+    }
+
+    fn release_slot_tracked(&mut self, idx: u16, delta: &mut RcuShardDelta) -> Option<CachedInode> {
+        let prev = self.slots[usize::from(idx)].hash_prev;
+        let bucket = self.slots[usize::from(idx)].bucket;
+        if prev != NONE {
+            delta.push_slot(prev);
+        } else {
+            delta.push_bucket(bucket);
+        }
+        delta.push_slot(idx);
+        self.release_slot(idx)
     }
 
     fn pop_free(&mut self) -> Option<u16> {
@@ -763,7 +901,19 @@ impl IcacheShard {
         None
     }
 
+    #[cfg(test)]
     fn lookup(&mut self, fs_id: u64, ino: u64, bucket: usize) -> Option<Arc<dyn Inode>> {
+        let mut delta = RcuShardDelta::empty();
+        self.lookup_tracked(fs_id, ino, bucket, &mut delta)
+    }
+
+    fn lookup_tracked(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        bucket: usize,
+        delta: &mut RcuShardDelta,
+    ) -> Option<Arc<dyn Inode>> {
         if !self.initialized || self.count == 0 {
             return None;
         }
@@ -778,23 +928,40 @@ impl IcacheShard {
             Some(arc)
         } else {
             // Weak entry expired: prune dead slot immediately (drops only Weak).
-            let _ = self.release_slot(idx);
+            let _ = self.release_slot_tracked(idx, delta);
             None
         }
     }
 
+    #[cfg(test)]
     fn put(
         &mut self,
         fs_id: u64,
         ino: u64,
         bucket: usize,
         inode: CachedInode,
+        meta: Option<RcuInodeMeta>,
+    ) -> (Option<CachedInode>, bool) {
+        let mut delta = RcuShardDelta::empty();
+        self.put_tracked(fs_id, ino, bucket, inode, meta, &mut delta)
+    }
+
+    fn put_tracked(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        bucket: usize,
+        inode: CachedInode,
+        meta: Option<RcuInodeMeta>,
+        delta: &mut RcuShardDelta,
     ) -> (Option<CachedInode>, bool) {
         self.ensure_init();
         if let Some(idx) = self.find_slot(fs_id, ino, bucket) {
             let old = self.slots[usize::from(idx)].inode.replace(inode);
+            self.slots[usize::from(idx)].meta = meta;
             self.unlink_lru(idx);
             self.link_lru_head(idx);
+            delta.push_slot(idx);
             return (old, false);
         }
 
@@ -804,7 +971,7 @@ impl IcacheShard {
             free
         } else {
             let victim = self.lru_tail;
-            evicted_arc = self.release_slot(victim);
+            evicted_arc = self.release_slot_tracked(victim, delta);
             evicted = true;
             self.pop_free().expect("just released icache victim")
         };
@@ -813,17 +980,45 @@ impl IcacheShard {
         slot.fs_id = fs_id;
         slot.ino = ino;
         slot.inode = Some(inode);
+        slot.meta = meta;
         self.link_hash_head(idx, bucket);
         self.link_lru_head(idx);
+        delta.push_bucket(bucket as u8);
+        delta.push_slot(idx);
         (evicted_arc, evicted)
     }
 
-    fn remove_one(&mut self, fs_id: u64, ino: u64, bucket: usize) -> Option<CachedInode> {
+    fn update_meta_tracked(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        bucket: usize,
+        meta: RcuInodeMeta,
+        delta: &mut RcuShardDelta,
+    ) -> bool {
+        if !self.initialized || self.count == 0 {
+            return false;
+        }
+        let Some(idx) = self.find_slot(fs_id, ino, bucket) else {
+            return false;
+        };
+        self.slots[usize::from(idx)].meta = Some(meta);
+        delta.push_slot(idx);
+        true
+    }
+
+    fn remove_one_tracked(
+        &mut self,
+        fs_id: u64,
+        ino: u64,
+        bucket: usize,
+        delta: &mut RcuShardDelta,
+    ) -> Option<CachedInode> {
         if !self.initialized || self.count == 0 {
             return None;
         }
         let idx = self.find_slot(fs_id, ino, bucket)?;
-        self.release_slot(idx)
+        self.release_slot_tracked(idx, delta)
     }
 
     fn remove_by_fs(
@@ -862,6 +1057,7 @@ impl IcacheShard {
             }
             self.slots[i].fs_id = 0;
             self.slots[i].ino = 0;
+            self.slots[i].meta = None;
             self.slots[i].bucket = 0;
             self.slots[i].hash_prev = NONE;
             self.slots[i].hash_next = NONE;
@@ -905,6 +1101,450 @@ static DCACHE: [Mutex<DcacheShard>; DCACHE_SHARDS] =
 static ICACHE: [Mutex<IcacheShard>; ICACHE_SHARDS] =
     [const { Mutex::new(IcacheShard::new()) }; ICACHE_SHARDS];
 
+// ============================================================================
+// Lockless Seqlock-Protected RCU Read Mirrors for Dcache & Icache Metadata
+// ============================================================================
+
+/// Encoded inode kind stored in [`RcuInodeMeta`].
+pub(crate) const RCU_FT_NONE: u8 = 0;
+pub(crate) const RCU_FT_DIR: u8 = 1;
+pub(crate) const RCU_FT_SYMLINK: u8 = 2;
+pub(crate) const RCU_FT_OTHER: u8 = 3;
+
+/// Cached DAC and type metadata used by lockless RCU-walk intermediate hops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RcuInodeMeta {
+    pub uid: u32,
+    pub gid: u32,
+    pub perm: u16,
+    pub file_type: u8,
+    pub dir_meta_gen: u64,
+}
+
+impl RcuInodeMeta {
+    #[inline]
+    pub(crate) fn dac(self) -> DacMeta {
+        DacMeta {
+            uid: self.uid,
+            gid: self.gid,
+            perm: self.perm,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_dir(self) -> bool {
+        self.file_type == RCU_FT_DIR
+    }
+
+    #[inline]
+    pub(crate) fn is_symlink(self) -> bool {
+        self.file_type == RCU_FT_SYMLINK
+    }
+}
+
+/// Outcome of a lockless seqlock `dcache` lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RcuDcacheResult {
+    Positive(u64),
+    Negative,
+    Miss,
+    Contended,
+}
+
+/// Outcome of a lockless seqlock `icache` metadata lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RcuIcacheMetaResult {
+    Found(RcuInodeMeta),
+    Miss,
+    Contended,
+}
+
+/// RAII seqlock writer guard for a single RCU mirror shard.
+///
+/// Writers always hold the corresponding shard mutex, guaranteeing single-writer
+/// exclusion. Entry marks `seq` odd with a `Release` barrier before any atomic
+/// mirror writes; `Drop` issues a `Release` fence and marks `seq` even.
+struct SeqlockWriteGuard<'a>(&'a AtomicU64);
+
+impl<'a> SeqlockWriteGuard<'a> {
+    #[inline]
+    fn begin(seq: &'a AtomicU64) -> Self {
+        let cur = seq.load(Ordering::Relaxed);
+        seq.store(cur.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        Self(seq)
+    }
+}
+
+impl Drop for SeqlockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        core::sync::atomic::fence(Ordering::Release);
+        let cur = self.0.load(Ordering::Relaxed);
+        self.0.store(cur.wrapping_add(1), Ordering::Release);
+    }
+}
+
+const NAME_WORDS: usize = DCACHE_MAX_NAME_LEN / 8;
+
+#[inline]
+fn pack_name_words(name: &[u8]) -> [u64; NAME_WORDS] {
+    let mut words = [0u64; NAME_WORDS];
+    for (i, chunk) in name.chunks(8).enumerate().take(NAME_WORDS) {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        words[i] = u64::from_ne_bytes(buf);
+    }
+    words
+}
+
+struct AtomicDentrySlot {
+    fs_id: AtomicU64,
+    parent_ino: AtomicU64,
+    child_ino: AtomicU64,
+    hash: AtomicU64,
+    name_words: [AtomicU64; NAME_WORDS],
+    name_len: AtomicU8,
+    state: AtomicU8,
+    hash_next: AtomicU16,
+}
+
+impl AtomicDentrySlot {
+    const fn empty() -> Self {
+        Self {
+            fs_id: AtomicU64::new(0),
+            parent_ino: AtomicU64::new(0),
+            child_ino: AtomicU64::new(0),
+            hash: AtomicU64::new(0),
+            name_words: [const { AtomicU64::new(0) }; NAME_WORDS],
+            name_len: AtomicU8::new(0),
+            state: AtomicU8::new(DentryState::Free as u8),
+            hash_next: AtomicU16::new(NONE),
+        }
+    }
+
+    #[inline]
+    fn store_from(&self, src: &DentrySlot) {
+        self.state.store(src.state as u8, Ordering::Relaxed);
+        self.hash_next.store(src.hash_next, Ordering::Relaxed);
+        if src.state == DentryState::Free {
+            self.fs_id.store(0, Ordering::Relaxed);
+            self.parent_ino.store(0, Ordering::Relaxed);
+            self.child_ino.store(0, Ordering::Relaxed);
+            self.hash.store(0, Ordering::Relaxed);
+            self.name_len.store(0, Ordering::Relaxed);
+            return;
+        }
+        self.fs_id.store(src.fs_id, Ordering::Relaxed);
+        self.parent_ino.store(src.parent_ino, Ordering::Relaxed);
+        self.child_ino.store(src.child_ino, Ordering::Relaxed);
+        self.hash.store(src.hash, Ordering::Relaxed);
+        self.name_len.store(src.name_len, Ordering::Relaxed);
+        let len = usize::from(src.name_len).min(DCACHE_MAX_NAME_LEN);
+        let words = pack_name_words(&src.name[..len]);
+        let needed = len.div_ceil(8);
+        for i in 0..needed {
+            self.name_words[i].store(words[i], Ordering::Relaxed);
+        }
+    }
+}
+
+struct RcuDcacheShard {
+    seq: AtomicU64,
+    buckets: [AtomicU16; DCACHE_BUCKETS_PER_SHARD],
+    slots: [AtomicDentrySlot; DCACHE_ENTRIES_PER_SHARD],
+}
+
+impl RcuDcacheShard {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            buckets: [const { AtomicU16::new(NONE) }; DCACHE_BUCKETS_PER_SHARD],
+            slots: [const { AtomicDentrySlot::empty() }; DCACHE_ENTRIES_PER_SHARD],
+        }
+    }
+
+    /// Incrementally publish only the slots and bucket heads touched by an
+    /// ordinary insert, overwrite, eviction, or single-entry removal.
+    /// Caller MUST hold `DCACHE[shard_idx].lock()`.
+    #[inline]
+    fn apply_delta(&self, src: &DcacheShard, delta: &RcuShardDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        let _guard = SeqlockWriteGuard::begin(&self.seq);
+        for i in 0..usize::from(delta.slot_len) {
+            let s = usize::from(delta.slots[i]);
+            self.slots[s].store_from(&src.slots[s]);
+        }
+        for i in 0..usize::from(delta.bucket_len) {
+            let b = usize::from(delta.buckets[i]);
+            self.buckets[b].store(src.buckets[b], Ordering::Relaxed);
+        }
+    }
+
+    /// Synchronize the entire shard's hash buckets and slots under the seqlock
+    /// (used only by bulk resets such as `invalidate_parent`/`invalidate_fs`/`shrink`).
+    /// Caller MUST hold `DCACHE[shard_idx].lock()`.
+    fn sync_from(&self, src: &DcacheShard) {
+        let _guard = SeqlockWriteGuard::begin(&self.seq);
+        for i in 0..DCACHE_BUCKETS_PER_SHARD {
+            self.buckets[i].store(src.buckets[i], Ordering::Relaxed);
+        }
+        for i in 0..DCACHE_ENTRIES_PER_SHARD {
+            self.slots[i].store_from(&src.slots[i]);
+        }
+    }
+
+    /// Locklessly probe `(fs_id, parent_ino, name)` using atomic loads validated
+    /// by the per-shard seqlock. Performs zero writes and zero locking.
+    #[inline]
+    fn probe_rcu(
+        &self,
+        fs_id: u64,
+        parent_ino: u64,
+        name: &[u8],
+        hash: u64,
+        bucket: usize,
+    ) -> RcuDcacheResult {
+        let want_len = name.len();
+        if want_len == 0 || want_len > DCACHE_MAX_NAME_LEN {
+            return RcuDcacheResult::Miss;
+        }
+        let want_words = pack_name_words(name);
+        let needed_words = want_len.div_ceil(8);
+
+        for _attempt in 0..2 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                return RcuDcacheResult::Contended;
+            }
+            let mut cur = self.buckets[bucket].load(Ordering::Relaxed);
+            let mut result = RcuDcacheResult::Miss;
+            let mut hops = 0usize;
+            let mut chain_corrupt = false;
+            while cur != NONE {
+                if hops >= DCACHE_ENTRIES_PER_SHARD || usize::from(cur) >= DCACHE_ENTRIES_PER_SHARD
+                {
+                    chain_corrupt = true;
+                    break;
+                }
+                hops += 1;
+                let slot = &self.slots[usize::from(cur)];
+                let st = slot.state.load(Ordering::Relaxed);
+                let next = slot.hash_next.load(Ordering::Relaxed);
+                if st != DentryState::Free as u8
+                    && slot.hash.load(Ordering::Relaxed) == hash
+                    && slot.fs_id.load(Ordering::Relaxed) == fs_id
+                    && slot.parent_ino.load(Ordering::Relaxed) == parent_ino
+                    && usize::from(slot.name_len.load(Ordering::Relaxed)) == want_len
+                {
+                    let mut name_eq = true;
+                    for i in 0..needed_words {
+                        if slot.name_words[i].load(Ordering::Relaxed) != want_words[i] {
+                            name_eq = false;
+                            break;
+                        }
+                    }
+                    if name_eq {
+                        result = if st == DentryState::Positive as u8 {
+                            RcuDcacheResult::Positive(slot.child_ino.load(Ordering::Relaxed))
+                        } else if st == DentryState::Negative as u8 {
+                            RcuDcacheResult::Negative
+                        } else {
+                            RcuDcacheResult::Miss
+                        };
+                        break;
+                    }
+                }
+                cur = next;
+            }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 && !chain_corrupt {
+                return result;
+            }
+        }
+        RcuDcacheResult::Contended
+    }
+}
+
+struct AtomicIcacheMetaSlot {
+    fs_id: AtomicU64,
+    ino: AtomicU64,
+    dir_meta_gen: AtomicU64,
+    uid: AtomicU32,
+    gid: AtomicU32,
+    perm: AtomicU16,
+    file_type: AtomicU8,
+    hash_next: AtomicU16,
+}
+
+impl AtomicIcacheMetaSlot {
+    const fn empty() -> Self {
+        Self {
+            fs_id: AtomicU64::new(0),
+            ino: AtomicU64::new(0),
+            dir_meta_gen: AtomicU64::new(0),
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+            perm: AtomicU16::new(0),
+            file_type: AtomicU8::new(RCU_FT_NONE),
+            hash_next: AtomicU16::new(NONE),
+        }
+    }
+
+    #[inline]
+    fn store_from(&self, src: &InodeSlot) {
+        self.hash_next.store(src.hash_next, Ordering::Relaxed);
+        match (src.inode.is_some(), src.meta) {
+            (true, Some(meta)) => {
+                self.fs_id.store(src.fs_id, Ordering::Relaxed);
+                self.ino.store(src.ino, Ordering::Relaxed);
+                self.dir_meta_gen
+                    .store(meta.dir_meta_gen, Ordering::Relaxed);
+                self.uid.store(meta.uid, Ordering::Relaxed);
+                self.gid.store(meta.gid, Ordering::Relaxed);
+                self.perm.store(meta.perm, Ordering::Relaxed);
+                self.file_type.store(meta.file_type, Ordering::Relaxed);
+            }
+            _ => {
+                self.file_type.store(RCU_FT_NONE, Ordering::Relaxed);
+                self.fs_id.store(0, Ordering::Relaxed);
+                self.ino.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct RcuIcacheMetaShard {
+    seq: AtomicU64,
+    buckets: [AtomicU16; ICACHE_BUCKETS_PER_SHARD],
+    slots: [AtomicIcacheMetaSlot; ICACHE_ENTRIES_PER_SHARD],
+}
+
+impl RcuIcacheMetaShard {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            buckets: [const { AtomicU16::new(NONE) }; ICACHE_BUCKETS_PER_SHARD],
+            slots: [const { AtomicIcacheMetaSlot::empty() }; ICACHE_ENTRIES_PER_SHARD],
+        }
+    }
+
+    /// Incrementally publish only the slots and bucket heads touched by an
+    /// ordinary inode insert, metadata refresh, eviction, or single removal.
+    /// Caller MUST hold `ICACHE[shard_idx].lock()`.
+    #[inline]
+    fn apply_delta(&self, src: &IcacheShard, delta: &RcuShardDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        let _guard = SeqlockWriteGuard::begin(&self.seq);
+        for i in 0..usize::from(delta.slot_len) {
+            let s = usize::from(delta.slots[i]);
+            self.slots[s].store_from(&src.slots[s]);
+        }
+        for i in 0..usize::from(delta.bucket_len) {
+            let b = usize::from(delta.buckets[i]);
+            self.buckets[b].store(src.buckets[b], Ordering::Relaxed);
+        }
+    }
+
+    /// Synchronize the entire shard's inode metadata mirror under the seqlock
+    /// (used only by bulk resets such as `invalidate_fs`/`invalidate_all`/`shrink`).
+    /// Caller MUST hold `ICACHE[shard_idx].lock()`.
+    fn sync_from(&self, src: &IcacheShard) {
+        let _guard = SeqlockWriteGuard::begin(&self.seq);
+        for i in 0..ICACHE_BUCKETS_PER_SHARD {
+            self.buckets[i].store(src.buckets[i], Ordering::Relaxed);
+        }
+        for i in 0..ICACHE_ENTRIES_PER_SHARD {
+            self.slots[i].store_from(&src.slots[i]);
+        }
+    }
+
+    #[inline]
+    fn probe_meta_rcu(
+        &self,
+        fs_id: u64,
+        ino: u64,
+        bucket: usize,
+        expected_dir_meta_gen: u64,
+    ) -> RcuIcacheMetaResult {
+        for _attempt in 0..2 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                return RcuIcacheMetaResult::Contended;
+            }
+            let mut cur = self.buckets[bucket].load(Ordering::Relaxed);
+            let mut result = RcuIcacheMetaResult::Miss;
+            let mut hops = 0usize;
+            let mut chain_corrupt = false;
+            while cur != NONE {
+                if hops >= ICACHE_ENTRIES_PER_SHARD || usize::from(cur) >= ICACHE_ENTRIES_PER_SHARD
+                {
+                    chain_corrupt = true;
+                    break;
+                }
+                hops += 1;
+                let slot = &self.slots[usize::from(cur)];
+                let ft = slot.file_type.load(Ordering::Relaxed);
+                let next = slot.hash_next.load(Ordering::Relaxed);
+                if ft != RCU_FT_NONE
+                    && slot.fs_id.load(Ordering::Relaxed) == fs_id
+                    && slot.ino.load(Ordering::Relaxed) == ino
+                {
+                    let gen = slot.dir_meta_gen.load(Ordering::Relaxed);
+                    if ft == RCU_FT_DIR && gen != expected_dir_meta_gen {
+                        result = RcuIcacheMetaResult::Miss;
+                    } else {
+                        result = RcuIcacheMetaResult::Found(RcuInodeMeta {
+                            uid: slot.uid.load(Ordering::Relaxed),
+                            gid: slot.gid.load(Ordering::Relaxed),
+                            perm: slot.perm.load(Ordering::Relaxed),
+                            file_type: ft,
+                            dir_meta_gen: gen,
+                        });
+                    }
+                    break;
+                }
+                cur = next;
+            }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 && !chain_corrupt {
+                return result;
+            }
+        }
+        RcuIcacheMetaResult::Contended
+    }
+}
+
+static DCACHE_RCU: [RcuDcacheShard; DCACHE_SHARDS] =
+    [const { RcuDcacheShard::new() }; DCACHE_SHARDS];
+static ICACHE_META_RCU: [RcuIcacheMetaShard; ICACHE_SHARDS] =
+    [const { RcuIcacheMetaShard::new() }; ICACHE_SHARDS];
+
+#[inline]
+fn extract_rcu_inode_meta(inode: &Arc<dyn Inode>) -> Option<RcuInodeMeta> {
+    let file_type = if inode.is_dir() {
+        RCU_FT_DIR
+    } else if inode.is_symlink() {
+        RCU_FT_SYMLINK
+    } else {
+        RCU_FT_OTHER
+    };
+    let dac = inode.dac_meta().ok()?;
+    Some(RcuInodeMeta {
+        uid: dac.uid,
+        gid: dac.gid,
+        perm: dac.perm,
+        file_type,
+        dir_meta_gen: crate::topology::dir_meta_gen(),
+    })
+}
+
 #[inline]
 fn sync_dcache_bit(shard_idx: usize, count: usize) {
     let bit = 1u16 << shard_idx;
@@ -929,12 +1569,65 @@ fn sync_icache_bit(shard_idx: usize, count: usize) {
 // Core Cache Operations
 // ============================================================================
 
+/// Lockless seqlock-protected `dcache` probe for RCU-walk path lookup.
+#[inline]
+pub(crate) fn probe_dcache_rcu(fs_id: u64, parent_ino: u64, name: &[u8]) -> RcuDcacheResult {
+    let hash = hash_dentry_key(fs_id, parent_ino, name);
+    let (shard_idx, bucket) = dcache_shard_and_bucket(hash);
+    if (DCACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return RcuDcacheResult::Miss;
+    }
+    DCACHE_RCU[shard_idx].probe_rcu(fs_id, parent_ino, name, hash, bucket)
+}
+
+/// Lockless seqlock-protected `icache` metadata probe for intermediate RCU-walk hops.
+#[inline]
+pub(crate) fn probe_icache_meta_rcu(
+    fs_id: u64,
+    ino: u64,
+    expected_dir_meta_gen: u64,
+) -> RcuIcacheMetaResult {
+    let hash = hash_inode_key(fs_id, ino);
+    let (shard_idx, bucket) = icache_shard_and_bucket(hash);
+    if (ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return RcuIcacheMetaResult::Miss;
+    }
+    ICACHE_META_RCU[shard_idx].probe_meta_rcu(fs_id, ino, bucket, expected_dir_meta_gen)
+}
+
+/// Non-blocking `icache` lookup used to materialize ONLY the final target inode
+/// at the end of a lockless RCU-walk (`try_to_unlazy`). Returns `None` on miss
+/// or shard lock contention so the caller falls back cleanly to REF-walk.
+#[inline]
+pub(crate) fn probe_icache_try(fs_id: u64, ino: u64) -> Option<Arc<dyn Inode>> {
+    let hash = hash_inode_key(fs_id, ino);
+    let (shard_idx, bucket) = icache_shard_and_bucket(hash);
+    if (ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
+        return None;
+    }
+    let mut shard = ICACHE[shard_idx].try_lock()?;
+    let mut delta = RcuShardDelta::empty();
+    let res = shard.lookup_tracked(fs_id, ino, bucket, &mut delta);
+    if !delta.is_empty() {
+        ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
+        sync_icache_bit(shard_idx, usize::from(shard.count));
+    }
+    res
+}
+
 #[inline]
 fn probe_dcache(fs_id: u64, parent_ino: u64, name: &[u8]) -> Option<DcacheValue> {
     let hash = hash_dentry_key(fs_id, parent_ino, name);
     let (shard_idx, bucket) = dcache_shard_and_bucket(hash);
     if (DCACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
         return None;
+    }
+    // Fast lockless read avoids bouncing the dcache shard mutex across CPUs.
+    match DCACHE_RCU[shard_idx].probe_rcu(fs_id, parent_ino, name, hash, bucket) {
+        RcuDcacheResult::Positive(ino) => return Some(DcacheValue::Positive(ino)),
+        RcuDcacheResult::Negative => return Some(DcacheValue::Negative),
+        RcuDcacheResult::Miss => return None,
+        RcuDcacheResult::Contended => {}
     }
     DCACHE[shard_idx]
         .lock()
@@ -950,7 +1643,9 @@ fn insert_dcache(fs_id: u64, parent_ino: u64, name: &[u8], value: DcacheValue) {
     let (shard_idx, bucket) = dcache_shard_and_bucket(hash);
     let evicted = {
         let mut shard = DCACHE[shard_idx].lock();
-        let ev = shard.put(fs_id, parent_ino, name, hash, bucket, value);
+        let mut delta = RcuShardDelta::empty();
+        let ev = shard.put_tracked(fs_id, parent_ino, name, hash, bucket, value, &mut delta);
+        DCACHE_RCU[shard_idx].apply_delta(&shard, &delta);
         sync_dcache_bit(shard_idx, shard.total_count());
         ev
     };
@@ -968,21 +1663,51 @@ pub(crate) fn probe_icache(fs_id: u64, ino: u64) -> Option<Arc<dyn Inode>> {
         return None;
     }
     let mut shard = ICACHE[shard_idx].lock();
-    let res = shard.lookup(fs_id, ino, bucket);
-    if res.is_none() {
+    let mut delta = RcuShardDelta::empty();
+    let res = shard.lookup_tracked(fs_id, ino, bucket, &mut delta);
+    if !delta.is_empty() {
+        ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
         sync_icache_bit(shard_idx, usize::from(shard.count));
     }
     res
 }
 
 #[inline]
+fn refresh_icache_meta_if_stale(fs_id: u64, ino: u64, inode: &Arc<dyn Inode>) {
+    if !inode.is_dir() {
+        return;
+    }
+    let cur_gen = crate::topology::dir_meta_gen();
+    if matches!(
+        probe_icache_meta_rcu(fs_id, ino, cur_gen),
+        RcuIcacheMetaResult::Found(_)
+    ) {
+        return;
+    }
+    let Some(meta) = extract_rcu_inode_meta(inode) else {
+        return;
+    };
+    let hash = hash_inode_key(fs_id, ino);
+    let (shard_idx, bucket) = icache_shard_and_bucket(hash);
+    let mut shard = ICACHE[shard_idx].lock();
+    let mut delta = RcuShardDelta::empty();
+    if shard.update_meta_tracked(fs_id, ino, bucket, meta, &mut delta) {
+        ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
+    }
+}
+
+#[inline]
 pub(crate) fn insert_icache(fs_id: u64, ino: u64, inode: Arc<dyn Inode>, mode: VfsCacheMode) {
+    // Capture DAC metadata strictly outside `ICACHE[shard]` lock (leaf-lock order).
+    let meta = extract_rcu_inode_meta(&inode);
     let entry = CachedInode::from_mode(inode, mode);
     let hash = hash_inode_key(fs_id, ino);
     let (shard_idx, bucket) = icache_shard_and_bucket(hash);
     let (evicted_arc, evicted) = {
         let mut shard = ICACHE[shard_idx].lock();
-        let res = shard.put(fs_id, ino, bucket, entry);
+        let mut delta = RcuShardDelta::empty();
+        let res = shard.put_tracked(fs_id, ino, bucket, entry, meta, &mut delta);
+        ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
         sync_icache_bit(shard_idx, usize::from(shard.count));
         res
     };
@@ -1037,6 +1762,7 @@ pub(crate) fn lookup_cached(
         Some(DcacheValue::Positive(child_ino)) => {
             if let Some(inode) = probe_icache(fs_id, child_ino) {
                 if inode.fs_id() == fs_id && inode.ino() == child_ino {
+                    refresh_icache_meta_if_stale(fs_id, child_ino, &inode);
                     // lint-fetch-add: allow
                     DCACHE_HITS.fetch_add(1, Ordering::Relaxed);
                     // lint-fetch-add: allow
@@ -1096,7 +1822,9 @@ fn invalidate_dentry_raw(fs_id: u64, parent_ino: u64, name: &[u8]) {
         return;
     }
     let mut shard = DCACHE[shard_idx].lock();
-    if shard.remove_one(fs_id, parent_ino, name, hash, bucket) {
+    let mut delta = RcuShardDelta::empty();
+    if shard.remove_one_tracked(fs_id, parent_ino, name, hash, bucket, &mut delta) {
+        DCACHE_RCU[shard_idx].apply_delta(&shard, &delta);
         sync_dcache_bit(shard_idx, shard.total_count());
     }
 }
@@ -1110,8 +1838,10 @@ fn invalidate_inode_raw(fs_id: u64, ino: u64) {
     }
     let removed = {
         let mut shard = ICACHE[shard_idx].lock();
-        let r = shard.remove_one(fs_id, ino, bucket);
+        let mut delta = RcuShardDelta::empty();
+        let r = shard.remove_one_tracked(fs_id, ino, bucket, &mut delta);
         if r.is_some() {
+            ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
             sync_icache_bit(shard_idx, usize::from(shard.count));
         }
         r
@@ -1129,6 +1859,7 @@ fn invalidate_parent_raw(fs_id: u64, parent_ino: u64) {
         }
         let mut shard = DCACHE[shard_idx].lock();
         if shard.remove_by_parent(fs_id, parent_ino) > 0 {
+            DCACHE_RCU[shard_idx].sync_from(&shard);
             sync_dcache_bit(shard_idx, shard.total_count());
         }
     }
@@ -1226,6 +1957,7 @@ pub(crate) fn invalidate_fs(fs_id: u64) {
         }
         let mut shard = DCACHE[shard_idx].lock();
         if shard.remove_by_fs(fs_id) > 0 {
+            DCACHE_RCU[shard_idx].sync_from(&shard);
             sync_dcache_bit(shard_idx, shard.total_count());
         }
     }
@@ -1243,6 +1975,7 @@ pub(crate) fn invalidate_fs(fs_id: u64) {
             let mut shard = ICACHE[shard_idx].lock();
             let n = shard.remove_by_fs(fs_id, &mut drained);
             if n > 0 {
+                ICACHE_META_RCU[shard_idx].sync_from(&shard);
                 sync_icache_bit(shard_idx, usize::from(shard.count));
             }
             n
@@ -1266,6 +1999,7 @@ pub(crate) fn invalidate_all() {
         }
         let mut shard = DCACHE[shard_idx].lock();
         if shard.clear() > 0 {
+            DCACHE_RCU[shard_idx].sync_from(&shard);
             sync_dcache_bit(shard_idx, 0);
         }
     }
@@ -1283,6 +2017,7 @@ pub(crate) fn invalidate_all() {
             let mut shard = ICACHE[shard_idx].lock();
             let n = shard.clear(&mut drained);
             if n > 0 {
+                ICACHE_META_RCU[shard_idx].sync_from(&shard);
                 sync_icache_bit(shard_idx, 0);
             }
             n
@@ -1314,6 +2049,7 @@ pub fn shrink_dcache(target: usize) -> usize {
         let mut shard = DCACHE[shard_idx].lock();
         let n = shard.shrink(target - evicted);
         if n > 0 {
+            DCACHE_RCU[shard_idx].sync_from(&shard);
             sync_dcache_bit(shard_idx, shard.total_count());
             evicted += n;
         }
@@ -1345,6 +2081,7 @@ pub fn shrink_icache(target: usize) -> usize {
             let mut shard = ICACHE[shard_idx].lock();
             let n = shard.shrink(target - evicted, &mut drained);
             if n > 0 {
+                ICACHE_META_RCU[shard_idx].sync_from(&shard);
                 sync_icache_bit(shard_idx, usize::from(shard.count));
             }
             n
@@ -1405,6 +2142,9 @@ pub fn cache_stats() -> VfsCacheStats {
         icache_misses: ICACHE_MISSES.load(Ordering::Relaxed),
         icache_evictions: ICACHE_EVICTIONS.load(Ordering::Relaxed),
         icache_entries,
+        rcu_walk_hits: RCU_WALK_HITS.load(Ordering::Relaxed),
+        rcu_walk_neg_hits: RCU_WALK_NEG_HITS.load(Ordering::Relaxed),
+        rcu_walk_fallbacks: RCU_WALK_FALLBACKS.load(Ordering::Relaxed),
     }
 }
 
@@ -1723,7 +2463,13 @@ mod tests {
             );
             let ih = hash_inode_key(fs_id, node.ino());
             let (_, ib) = icache_shard_and_bucket(ih);
-            let (ev, _) = ishard.put(fs_id, node.ino(), ib, CachedInode::Strong(Arc::clone(node)));
+            let (ev, _) = ishard.put(
+                fs_id,
+                node.ino(),
+                ib,
+                CachedInode::Strong(Arc::clone(node)),
+                None,
+            );
             assert!(ev.is_none());
         }
         // Add 2 negative dentries: shrink must evict negatives first before positives.
@@ -1834,8 +2580,13 @@ mod tests {
         for node in inodes.iter().take(ICACHE_ENTRIES_PER_SHARD) {
             let h = hash_inode_key(fs_id, node.ino());
             let (_, b) = icache_shard_and_bucket(h);
-            let (evicted, did_evict) =
-                shard.put(fs_id, node.ino(), b, CachedInode::Strong(Arc::clone(node)));
+            let (evicted, did_evict) = shard.put(
+                fs_id,
+                node.ino(),
+                b,
+                CachedInode::Strong(Arc::clone(node)),
+                None,
+            );
             assert!(evicted.is_none());
             assert!(!did_evict);
         }
@@ -1850,8 +2601,13 @@ mod tests {
         let n64 = &inodes[ICACHE_ENTRIES_PER_SHARD];
         let h64 = hash_inode_key(fs_id, n64.ino());
         let (_, b64) = icache_shard_and_bucket(h64);
-        let (evicted, did_evict) =
-            shard.put(fs_id, n64.ino(), b64, CachedInode::Strong(Arc::clone(n64)));
+        let (evicted, did_evict) = shard.put(
+            fs_id,
+            n64.ino(),
+            b64,
+            CachedInode::Strong(Arc::clone(n64)),
+            None,
+        );
         assert!(did_evict);
         assert_eq!(
             evicted
@@ -2115,5 +2871,135 @@ mod tests {
         assert!(shard
             .lookup(fs_id, parent_ino, b"idle_neg", hm, bm)
             .is_none());
+    }
+
+    #[test]
+    fn rcu_dcache_and_icache_meta_seqlock_probe_and_contention_fallback() {
+        let mut shard = DcacheShard::new();
+        let mirror = RcuDcacheShard::new();
+        let fs_id = 0x55aa_1100;
+        let parent_ino = 1;
+        let h_pos = hash_dentry_key(fs_id, parent_ino, b"hello");
+        let (_, b_pos) = dcache_shard_and_bucket(h_pos);
+        let h_neg = hash_dentry_key(fs_id, parent_ino, b"missing");
+        let (_, b_neg) = dcache_shard_and_bucket(h_neg);
+
+        let mut delta = RcuShardDelta::empty();
+        shard.put_tracked(
+            fs_id,
+            parent_ino,
+            b"hello",
+            h_pos,
+            b_pos,
+            DcacheValue::Positive(42),
+            &mut delta,
+        );
+        mirror.apply_delta(&shard, &delta);
+        let mut delta2 = RcuShardDelta::empty();
+        shard.put_tracked(
+            fs_id,
+            parent_ino,
+            b"missing",
+            h_neg,
+            b_neg,
+            DcacheValue::Negative,
+            &mut delta2,
+        );
+        mirror.apply_delta(&shard, &delta2);
+
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, b"hello", h_pos, b_pos),
+            RcuDcacheResult::Positive(42)
+        );
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, b"missing", h_neg, b_neg),
+            RcuDcacheResult::Negative
+        );
+
+        // Incremental single-entry removal must immediately clear the entry in the mirror.
+        let mut delta_rm = RcuShardDelta::empty();
+        assert!(shard.remove_one_tracked(
+            fs_id,
+            parent_ino,
+            b"missing",
+            h_neg,
+            b_neg,
+            &mut delta_rm
+        ));
+        mirror.apply_delta(&shard, &delta_rm);
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, b"missing", h_neg, b_neg),
+            RcuDcacheResult::Miss
+        );
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, b"hello", h_pos, b_pos),
+            RcuDcacheResult::Positive(42)
+        );
+
+        // Simulated active writer (odd seqlock) must return Contended without spinning.
+        let active_writer = SeqlockWriteGuard::begin(&mirror.seq);
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, b"hello", h_pos, b_pos),
+            RcuDcacheResult::Contended
+        );
+        drop(active_writer);
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, b"hello", h_pos, b_pos),
+            RcuDcacheResult::Positive(42)
+        );
+
+        // IcacheMeta seqlock checks dir_meta_gen staleness for directories and incremental update_meta.
+        let mut ishard = IcacheShard::new();
+        let imirror = RcuIcacheMetaShard::new();
+        let ramfs = RamFs::try_new().expect("ramfs");
+        let root = ramfs.root_inode();
+        let ih = hash_inode_key(fs_id, 7);
+        let (_, ib) = icache_shard_and_bucket(ih);
+        let meta = RcuInodeMeta {
+            uid: 1000,
+            gid: 1000,
+            perm: 0o755,
+            file_type: RCU_FT_DIR,
+            dir_meta_gen: 10,
+        };
+        let mut idelta = RcuShardDelta::empty();
+        ishard.put_tracked(
+            fs_id,
+            7,
+            ib,
+            CachedInode::Weak(Arc::downgrade(&root)),
+            Some(meta),
+            &mut idelta,
+        );
+        imirror.apply_delta(&ishard, &idelta);
+
+        assert_eq!(
+            imirror.probe_meta_rcu(fs_id, 7, ib, 10),
+            RcuIcacheMetaResult::Found(meta)
+        );
+        // After a directory chmod/chown advances dir_meta_gen -> 11, stale dir meta misses.
+        assert_eq!(
+            imirror.probe_meta_rcu(fs_id, 7, ib, 11),
+            RcuIcacheMetaResult::Miss
+        );
+        let meta_refreshed = RcuInodeMeta {
+            perm: 0o700,
+            dir_meta_gen: 11,
+            ..meta
+        };
+        let mut imeta_delta = RcuShardDelta::empty();
+        assert!(ishard.update_meta_tracked(fs_id, 7, ib, meta_refreshed, &mut imeta_delta));
+        imirror.apply_delta(&ishard, &imeta_delta);
+        assert_eq!(
+            imirror.probe_meta_rcu(fs_id, 7, ib, 11),
+            RcuIcacheMetaResult::Found(meta_refreshed)
+        );
+        // Active writer contention returns Contended.
+        let active_iwriter = SeqlockWriteGuard::begin(&imirror.seq);
+        assert_eq!(
+            imirror.probe_meta_rcu(fs_id, 7, ib, 11),
+            RcuIcacheMetaResult::Contended
+        );
+        drop(active_iwriter);
     }
 }
