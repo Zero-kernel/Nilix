@@ -17,6 +17,7 @@
 
 use alloc::string::String;
 use core::fmt::Write as _;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use cpu_local::{current_cpu, current_cpu_id, online_cpu_mask, MAX_CPUS};
 use spin::Mutex;
@@ -120,11 +121,6 @@ static SOFTIRQ_HANDLERS: [AtomicUsize; NR_SOFTIRQS] = [const { AtomicUsize::new(
 /// One-time registration guard for built-in kernel softirq handlers.
 static DEFAULT_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// Coalesced periodic-tick flags so non-tick `Tasklet`/`NetTx` softirq raises
-/// skip periodic-only housekeeping (`FrameAllocator::stats()` / port-charge sweep).
-static MM_TICK_POLL_PENDING: AtomicBool = AtomicBool::new(false);
-static PORT_SWEEP_TICK_PENDING: AtomicBool = AtomicBool::new(false);
-
 /// Global stop request for `stop_ksoftirqd()`.
 static KSOFTIRQD_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -138,6 +134,11 @@ struct PerCpuSoftirq {
     bh_disable_count: AtomicU32,
     /// Non-reentrant guard: `true` while this CPU is executing softirq handlers.
     active: AtomicBool,
+    /// Per-CPU periodic-tick flag for MM kthread wakeups (prevents concurrent
+    /// AP bootstrap drains from consuming each other's MM housekeeping pass).
+    mm_tick_poll_pending: AtomicBool,
+    /// Per-CPU periodic-tick flag for stranded ephemeral-port-charge sweeps.
+    port_sweep_tick_pending: AtomicBool,
     /// PID of `ksoftirqd/<cpu>` (`0` when not spawned).
     ksoftirqd_pid: AtomicUsize,
     /// `true` once `ksoftirqd/<cpu>` has entered its worker loop (and before exit).
@@ -165,6 +166,8 @@ impl PerCpuSoftirq {
             pending: AtomicU32::new(0),
             bh_disable_count: AtomicU32::new(0),
             active: AtomicBool::new(false),
+            mm_tick_poll_pending: AtomicBool::new(false),
+            port_sweep_tick_pending: AtomicBool::new(false),
             ksoftirqd_pid: AtomicUsize::new(0),
             ksoftirqd_ready: AtomicBool::new(false),
             ksoftirqd_running: AtomicBool::new(false),
@@ -284,7 +287,11 @@ pub fn register_default_softirqs() {
 }
 
 fn softirq_hi_handler() {
-    crate::scheduler_hook::drain_requested_soft_progress_within_softirq();
+    // Scope `SoftProgressGuard` strictly to the `HI` soft-progress callback
+    // snapshot so KCOV attribution stays fail-closed during `SOFT_PROGRESS_CBS`
+    // while process-context MM/writeback handlers (`BLOCK`/`TASKLET`) still see
+    // `in_soft_progress() == false`.
+    crate::scheduler_hook::drain_requested_soft_progress_from_softirq();
 }
 
 fn softirq_timer_handler() {
@@ -300,7 +307,8 @@ fn softirq_net_tx_handler() {
     {
         raise_softirq(SoftirqVec::NetTx);
     }
-    if PORT_SWEEP_TICK_PENDING.swap(false, Ordering::AcqRel) {
+    let slot = slot_for_cpu(current_cpu_id());
+    if slot.port_sweep_tick_pending.swap(false, Ordering::AcqRel) {
         crate::scheduler_hook::sweep_stranded_port_charges_if_due();
     }
     net::socket_table().drain_deferred_port_uncharges();
@@ -327,7 +335,8 @@ fn softirq_irq_poll_handler() {
 fn softirq_tasklet_handler() {
     crate::process::drain_deferred_irq_terminates();
     crate::process::drain_thread_autoreap();
-    if MM_TICK_POLL_PENDING.swap(false, Ordering::AcqRel) {
+    let slot = slot_for_cpu(current_cpu_id());
+    if slot.mm_tick_poll_pending.swap(false, Ordering::AcqRel) {
         crate::fork::drain_deferred_huge_frees();
         let now_ms = crate::time::current_timestamp_ms();
         let mem_stats = mm::FrameAllocator::new().stats();
@@ -346,11 +355,13 @@ fn softirq_rcu_handler() {
 }
 
 /// Mark that periodic-tick housekeeping (`FrameAllocator::stats()` MM wakes and
-/// stranded port-charge sweep) should execute on the next `Tasklet`/`NetTx` pass.
+/// stranded port-charge sweep) should execute on the current CPU's next
+/// `Tasklet`/`NetTx` pass.
 #[inline]
 pub(crate) fn arm_periodic_tick_softirq_subtasks() {
-    MM_TICK_POLL_PENDING.store(true, Ordering::Release);
-    PORT_SWEEP_TICK_PENDING.store(true, Ordering::Release);
+    let slot = slot_for_cpu(current_cpu_id());
+    slot.mm_tick_poll_pending.store(true, Ordering::Release);
+    slot.port_sweep_tick_pending.store(true, Ordering::Release);
 }
 
 /// Raise a softirq vector on the current CPU (safe from IRQ or process context).
@@ -489,8 +500,12 @@ pub fn local_bh_enable() {
 }
 
 /// RAII guard for [`local_bh_disable`] / [`local_bh_enable`].
+///
+/// `!Send` and `!Sync` (via `PhantomData<*mut ()>`) so the guard must be
+/// dropped or unlocked on the exact CPU/thread that acquired it.
 pub struct BhDisableGuard {
     run_on_drop: bool,
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl BhDisableGuard {
@@ -498,7 +513,10 @@ impl BhDisableGuard {
     #[inline]
     pub fn new() -> Self {
         local_bh_disable();
-        Self { run_on_drop: true }
+        Self {
+            run_on_drop: true,
+            _not_send: PhantomData,
+        }
     }
 
     /// Release the guard without running pending softirqs inline (safe while
@@ -608,10 +626,6 @@ pub fn do_softirq_inline() -> usize {
     }
     let _active_guard = ActiveSoftirqGuard { slot };
 
-    let Some(_soft_progress_guard) = cpu_local::try_enter_soft_progress() else {
-        return 0;
-    };
-
     let start_ns = crate::time::monotonic_ns();
     let mut total_executed = 0usize;
     let mut handoff_to_ksoftirqd = false;
@@ -653,7 +667,6 @@ pub fn do_softirq_inline() -> usize {
         }
     }
 
-    drop(_soft_progress_guard);
     drop(_active_guard);
 
     if handoff_to_ksoftirqd {
@@ -681,9 +694,6 @@ pub(crate) fn do_softirq_sync_all_for_boot_barrier() -> usize {
         return 0;
     }
     let _active_guard = ActiveSoftirqGuard { slot };
-    let Some(_soft_progress_guard) = cpu_local::try_enter_soft_progress() else {
-        return 0;
-    };
 
     cpu_local::clear_cpu_sched_pending_flag(cpu, cpu_local::SCHED_FLAG_SOFTIRQ_PENDING);
     let _ = slot.pending.swap(0, Ordering::AcqRel);
@@ -706,9 +716,6 @@ fn drain_on_ksoftirqd(cpu: usize, slot: &'static PerCpuSoftirq) -> usize {
         return 0;
     }
     let _active_guard = ActiveSoftirqGuard { slot };
-    let Some(_soft_progress_guard) = cpu_local::try_enter_soft_progress() else {
-        return 0;
-    };
 
     let start_ns = crate::time::monotonic_ns();
     let mut total = 0usize;
@@ -976,6 +983,7 @@ mod tests {
     }
 
     fn probe_timer() {
+        assert!(!current_cpu().in_soft_progress());
         record_vec(SoftirqVec::Timer as u8);
     }
 

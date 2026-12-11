@@ -396,21 +396,9 @@ fn drain_requested_soft_progress_inner(check_gs: bool) {
 }
 
 /// Run the level-triggered soft-progress callbacks from inside `SoftirqVec::Hi`,
-/// where the caller already holds `SoftProgressGuard` and `ActiveSoftirqGuard`.
-pub(crate) fn drain_requested_soft_progress_within_softirq() {
-    if !process_deferred_work_ready() {
-        return;
-    }
-    drivers::framebuffer::flush_if_due();
-    if !IRQ_SOFT_PROGRESS_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let _ = drain_level_triggered_deferred(&IRQ_SOFT_PROGRESS_PENDING, || {
-        let deferred_callbacks = SOFT_PROGRESS_CBS.lock().snapshot();
-        for callback in deferred_callbacks.iter().flatten() {
-            callback();
-        }
-    });
+/// scoping `SoftProgressGuard` strictly to the `SOFT_PROGRESS_CBS` snapshot.
+pub(crate) fn drain_requested_soft_progress_from_softirq() {
+    drain_requested_soft_progress_inner(false);
 }
 
 /// Rate-gated stranded ephemeral-port-charge sweep invoked by `SoftirqVec::NetTx`.
