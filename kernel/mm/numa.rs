@@ -34,6 +34,9 @@ pub const MPOL_BIND: u32 = 2;
 pub const MPOL_INTERLEAVE: u32 = 3;
 pub const MPOL_LOCAL: u32 = 4;
 
+/// Sentinel indicating no explicit `set_mempolicy_home_node(450)` home node is configured.
+pub const MPOL_HOME_NODE_UNSET: i16 = -1;
+
 /// A physical memory range belonging to a NUMA node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumaMemRange {
@@ -195,6 +198,289 @@ impl NumaTopology {
             _ => local_node,
         }
     }
+
+    /// Collect all ACPI SRAT physical memory affinity ranges `[base, end)` belonging to `node`.
+    /// Returns the number of ranges written into `out`.
+    pub fn phys_ranges_for_node(
+        &self,
+        node: u16,
+        out: &mut [(u64, u64); MAX_NUMA_MEM_RANGES],
+    ) -> usize {
+        let mut count = 0usize;
+        for r in self.mem_ranges[..self.mem_range_count].iter().flatten() {
+            if r.node == node && r.end > r.base && count < MAX_NUMA_MEM_RANGES {
+                out[count] = (r.base, r.end);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Pick the online node in `target_mask` with the smallest SLIT distance from `from_node`.
+    pub fn closest_node_in_mask(&self, from_node: u16, target_mask: u64) -> Option<u16> {
+        let online = self.online_nodes_mask.max(1);
+        let pool = online & target_mask;
+        if pool == 0 {
+            return None;
+        }
+        let mut best_node = pool.trailing_zeros() as u16;
+        let mut best_dist = u8::MAX;
+        let mut rem = pool;
+        while rem != 0 {
+            let n = rem.trailing_zeros() as u16;
+            rem &= rem - 1;
+            let d = self.distance(from_node, n);
+            if d < best_dist || (d == best_dist && n < best_node) {
+                best_dist = d;
+                best_node = n;
+            }
+        }
+        Some(best_node)
+    }
+
+    /// Build a SLIT-distance-ordered fallback zonelist in `out` according to Linux
+    /// memory policy semantics (`MPOL_DEFAULT`, `MPOL_LOCAL`, `MPOL_PREFERRED`,
+    /// `MPOL_BIND`, `MPOL_INTERLEAVE`) and optional `home_node` (`>= 0`).
+    ///
+    /// - `MPOL_BIND` strictly restricts the zonelist to `online & nodemask` (no
+    ///   fallback to nodes outside the bind mask).
+    /// - `MPOL_PREFERRED` puts the preferred node first, then falls back across all
+    ///   remaining online nodes sorted by SLIT distance.
+    /// - `MPOL_INTERLEAVE` puts the round-robin interleaved node first, then falls
+    ///   back across the remaining allowed nodes, then remaining online nodes.
+    /// - `MPOL_DEFAULT` / `MPOL_LOCAL` start at `local_node` (or `home_node` if set)
+    ///   and fall back across all online nodes sorted by SLIT distance.
+    pub fn build_zonelist_order(
+        &self,
+        policy: u32,
+        nodemask: u64,
+        local_node: u16,
+        home_node: i16,
+        interleave_cursor: u64,
+        out: &mut [u16; MAX_ACPI_NUMA_NODES],
+    ) -> usize {
+        let online = self.online_nodes_mask.max(1);
+        let allowed = if nodemask == 0 {
+            online
+        } else {
+            online & nodemask
+        };
+        let local_online = if (local_node as usize) < MAX_ACPI_NUMA_NODES
+            && (online & (1u64 << local_node)) != 0
+        {
+            local_node
+        } else {
+            online.trailing_zeros() as u16
+        };
+        let origin = if home_node >= 0
+            && (home_node as usize) < MAX_ACPI_NUMA_NODES
+            && (online & (1u64 << home_node)) != 0
+        {
+            home_node as u16
+        } else {
+            local_online
+        };
+
+        let mut len = 0usize;
+        let append_sorted_mask = |this: &Self,
+                                  ref_node: u16,
+                                  mut mask: u64,
+                                  out: &mut [u16; MAX_ACPI_NUMA_NODES],
+                                  len: &mut usize| {
+            // Limit to nodes addressable in MAX_ACPI_NUMA_NODES.
+            if MAX_ACPI_NUMA_NODES < 64 {
+                mask &= (1u64 << MAX_ACPI_NUMA_NODES) - 1;
+            }
+            while mask != 0 && *len < MAX_ACPI_NUMA_NODES {
+                let mut best_node = mask.trailing_zeros() as u16;
+                let mut best_dist = u8::MAX;
+                let mut rem = mask;
+                while rem != 0 {
+                    let n = rem.trailing_zeros() as u16;
+                    rem &= rem - 1;
+                    let d = this.distance(ref_node, n);
+                    if d < best_dist || (d == best_dist && n < best_node) {
+                        best_dist = d;
+                        best_node = n;
+                    }
+                }
+                out[*len] = best_node;
+                *len += 1;
+                mask &= !(1u64 << best_node);
+            }
+        };
+
+        match policy {
+            MPOL_BIND => {
+                if allowed == 0 {
+                    return 0;
+                }
+                append_sorted_mask(self, origin, allowed, out, &mut len);
+            }
+            MPOL_PREFERRED => {
+                let primary = if allowed != 0 {
+                    allowed.trailing_zeros() as u16
+                } else {
+                    origin
+                };
+                out[0] = primary;
+                len = 1;
+                let rest = online & !(1u64 << primary);
+                append_sorted_mask(self, primary, rest, out, &mut len);
+            }
+            MPOL_INTERLEAVE => {
+                let primary =
+                    self.select_node(MPOL_INTERLEAVE, nodemask, local_online, interleave_cursor);
+                out[0] = primary;
+                len = 1;
+                let pool = if allowed != 0 { allowed } else { online };
+                let rest_pool = pool & !(1u64 << primary);
+                append_sorted_mask(self, primary, rest_pool, out, &mut len);
+                let rest_online = online & !pool & !(1u64 << primary);
+                append_sorted_mask(self, primary, rest_online, out, &mut len);
+            }
+            _ => {
+                out[0] = origin;
+                len = 1;
+                let rest = online & !(1u64 << origin);
+                append_sorted_mask(self, origin, rest, out, &mut len);
+            }
+        }
+
+        len
+    }
+}
+
+/// Snapshot of per-node NUMA allocation and migration telemetry (matching Linux `numastat`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NumaNodeStats {
+    pub numa_hit: u64,
+    pub numa_miss: u64,
+    pub numa_foreign: u64,
+    pub interleave_hit: u64,
+    pub local_node: u64,
+    pub other_node: u64,
+    pub migrated_in: u64,
+    pub migrated_out: u64,
+}
+
+struct NumaNodeCounters {
+    numa_hit: AtomicU64,
+    numa_miss: AtomicU64,
+    numa_foreign: AtomicU64,
+    interleave_hit: AtomicU64,
+    local_node: AtomicU64,
+    other_node: AtomicU64,
+    migrated_in: AtomicU64,
+    migrated_out: AtomicU64,
+}
+
+impl NumaNodeCounters {
+    const fn new() -> Self {
+        Self {
+            numa_hit: AtomicU64::new(0),
+            numa_miss: AtomicU64::new(0),
+            numa_foreign: AtomicU64::new(0),
+            interleave_hit: AtomicU64::new(0),
+            local_node: AtomicU64::new(0),
+            other_node: AtomicU64::new(0),
+            migrated_in: AtomicU64::new(0),
+            migrated_out: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> NumaNodeStats {
+        NumaNodeStats {
+            numa_hit: self.numa_hit.load(Ordering::Relaxed),
+            numa_miss: self.numa_miss.load(Ordering::Relaxed),
+            numa_foreign: self.numa_foreign.load(Ordering::Relaxed),
+            interleave_hit: self.interleave_hit.load(Ordering::Relaxed),
+            local_node: self.local_node.load(Ordering::Relaxed),
+            other_node: self.other_node.load(Ordering::Relaxed),
+            migrated_in: self.migrated_in.load(Ordering::Relaxed),
+            migrated_out: self.migrated_out.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static NUMA_NODE_STATS: [NumaNodeCounters; MAX_ACPI_NUMA_NODES] =
+    [const { NumaNodeCounters::new() }; MAX_ACPI_NUMA_NODES];
+
+/// Record a completed NUMA allocation for `/sys/devices/system/node/nodeN/numastat`.
+#[inline]
+pub fn record_numa_alloc(
+    allocated_node: u16,
+    preferred_node: u16,
+    local_node: u16,
+    is_interleave: bool,
+) {
+    let alloc_idx = allocated_node as usize;
+    let pref_idx = preferred_node as usize;
+    if alloc_idx < MAX_ACPI_NUMA_NODES {
+        if allocated_node == preferred_node {
+            // lint-fetch-add: allow (NUMA telemetry counter)
+            NUMA_NODE_STATS[alloc_idx]
+                .numa_hit
+                .fetch_add(1, Ordering::Relaxed);
+            if is_interleave {
+                // lint-fetch-add: allow (NUMA telemetry counter)
+                NUMA_NODE_STATS[alloc_idx]
+                    .interleave_hit
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            // lint-fetch-add: allow (NUMA telemetry counter)
+            NUMA_NODE_STATS[alloc_idx]
+                .numa_foreign
+                .fetch_add(1, Ordering::Relaxed);
+            if pref_idx < MAX_ACPI_NUMA_NODES {
+                // lint-fetch-add: allow (NUMA telemetry counter)
+                NUMA_NODE_STATS[pref_idx]
+                    .numa_miss
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if allocated_node == local_node {
+            // lint-fetch-add: allow (NUMA telemetry counter)
+            NUMA_NODE_STATS[alloc_idx]
+                .local_node
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            // lint-fetch-add: allow (NUMA telemetry counter)
+            NUMA_NODE_STATS[alloc_idx]
+                .other_node
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Record a completed cross-node page migration.
+#[inline]
+pub fn record_numa_migration(from_node: u16, to_node: u16) {
+    let from_idx = from_node as usize;
+    let to_idx = to_node as usize;
+    if from_idx < MAX_ACPI_NUMA_NODES {
+        // lint-fetch-add: allow (NUMA telemetry counter)
+        NUMA_NODE_STATS[from_idx]
+            .migrated_out
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if to_idx < MAX_ACPI_NUMA_NODES {
+        // lint-fetch-add: allow (NUMA telemetry counter)
+        NUMA_NODE_STATS[to_idx]
+            .migrated_in
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Return a snapshot of per-node NUMA allocation and migration counters.
+pub fn node_stats_snapshot(node: u16) -> NumaNodeStats {
+    let idx = node as usize;
+    if idx < MAX_ACPI_NUMA_NODES {
+        NUMA_NODE_STATS[idx].snapshot()
+    } else {
+        NumaNodeStats::default()
+    }
 }
 
 static ONLINE_NODES_MASK_FAST: AtomicU64 = AtomicU64::new(1);
@@ -250,6 +536,84 @@ pub fn select_policy_node(
     NUMA_TOPOLOGY
         .read()
         .select_node(policy, nodemask, local_node, interleave_cursor)
+}
+
+/// Return the NUMA node owning the currently executing CPU (O(1) fast path on single-node).
+#[inline]
+pub fn current_cpu_numa_node() -> u16 {
+    if online_nodes_mask() == 1 {
+        return 0;
+    }
+    let cpu = cpu_local::current_cpu_id();
+    let Some(apic_id) = cpu_local::lapic_id_for_cpu(cpu) else {
+        return 0;
+    };
+    node_for_apic(apic_id)
+}
+
+/// Collect physical address affinity ranges `[base, end)` for `node`.
+pub fn phys_ranges_for_node(node: u16, out: &mut [(u64, u64); MAX_NUMA_MEM_RANGES]) -> usize {
+    if online_nodes_mask() == 1 {
+        return 0;
+    }
+    NUMA_TOPOLOGY.read().phys_ranges_for_node(node, out)
+}
+
+/// Build the SLIT-distance-ordered zonelist for a memory policy.
+pub fn build_policy_zonelist(
+    policy: u32,
+    nodemask: u64,
+    local_node: u16,
+    home_node: i16,
+    interleave_cursor: u64,
+    out: &mut [u16; MAX_ACPI_NUMA_NODES],
+) -> usize {
+    if online_nodes_mask() == 1 {
+        if policy == MPOL_BIND && nodemask != 0 && (nodemask & 1) == 0 {
+            return 0;
+        }
+        out[0] = 0;
+        return 1;
+    }
+    NUMA_TOPOLOGY.read().build_zonelist_order(
+        policy,
+        nodemask,
+        local_node,
+        home_node,
+        interleave_cursor,
+        out,
+    )
+}
+
+/// Find the closest online NUMA node in `target_mask` relative to `from_node`.
+pub fn closest_node_in_mask(from_node: u16, target_mask: u64) -> Option<u16> {
+    if online_nodes_mask() == 1 {
+        return ((target_mask & 1) != 0).then_some(0);
+    }
+    NUMA_TOPOLOGY
+        .read()
+        .closest_node_in_mask(from_node, target_mask)
+}
+
+/// Return the bitmask of online logical CPUs belonging to NUMA `node`.
+pub fn cpu_mask_for_node(node: u16, online_cpu_mask: u64) -> u64 {
+    if online_nodes_mask() == 1 {
+        return if node == 0 { online_cpu_mask } else { 0 };
+    }
+    let topo = NUMA_TOPOLOGY.read();
+    let mut out = 0u64;
+    let mut rem = online_cpu_mask;
+    while rem != 0 {
+        let cpu = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let cpu_node = cpu_local::lapic_id_for_cpu(cpu)
+            .map(|apic| topo.node_for_apic(apic))
+            .unwrap_or(0);
+        if cpu_node == node {
+            out |= 1u64 << cpu;
+        }
+    }
+    out
 }
 
 fn verify_acpi_checksum(table: &[u8]) -> bool {
@@ -481,5 +845,81 @@ mod tests {
         assert_eq!(topo.select_node(MPOL_INTERLEAVE, 0b11, 0, 0), 0);
         assert_eq!(topo.select_node(MPOL_INTERLEAVE, 0b11, 0, 1), 1);
         assert_eq!(topo.select_node(MPOL_BIND, 0b10, 0, 0), 1);
+    }
+
+    #[test]
+    fn zonelist_slit_ordering_bind_strictness_and_home_node() {
+        // 3-node topology with asymmetric SLIT distances:
+        // node 0: d(0,0)=10, d(0,1)=25, d(0,2)=15
+        // node 1: d(1,0)=25, d(1,1)=10, d(1,2)=18
+        // node 2: d(2,0)=15, d(2,1)=18, d(2,2)=10
+        let mut topo = NumaTopology::single_node_default();
+        topo.online_nodes_mask = 0b111;
+        topo.has_slit = true;
+        topo.distances[0][0] = 10;
+        topo.distances[0][1] = 25;
+        topo.distances[0][2] = 15;
+        topo.distances[1][0] = 25;
+        topo.distances[1][1] = 10;
+        topo.distances[1][2] = 18;
+        topo.distances[2][0] = 15;
+        topo.distances[2][1] = 18;
+        topo.distances[2][2] = 10;
+        topo.mem_ranges[0] = Some(NumaMemRange {
+            base: 0,
+            end: 0x4000_0000,
+            node: 0,
+            hotpluggable: false,
+        });
+        topo.mem_ranges[1] = Some(NumaMemRange {
+            base: 0x4000_0000,
+            end: 0x8000_0000,
+            node: 1,
+            hotpluggable: false,
+        });
+        topo.mem_ranges[2] = Some(NumaMemRange {
+            base: 0x8000_0000,
+            end: 0xc000_0000,
+            node: 2,
+            hotpluggable: false,
+        });
+        topo.mem_range_count = 3;
+
+        let mut zl = [0u16; MAX_ACPI_NUMA_NODES];
+
+        // Default on local node 0: 0 (d=10) -> 2 (d=15) -> 1 (d=25).
+        let n = topo.build_zonelist_order(MPOL_DEFAULT, 0, 0, MPOL_HOME_NODE_UNSET, 0, &mut zl);
+        assert_eq!(&zl[..n], &[0, 2, 1]);
+
+        // MPOL_BIND to {1, 2} from local node 0: strictly excludes node 0, closest first (2 then 1).
+        let n = topo.build_zonelist_order(MPOL_BIND, 0b110, 0, MPOL_HOME_NODE_UNSET, 0, &mut zl);
+        assert_eq!(&zl[..n], &[2, 1]);
+
+        // MPOL_BIND to {1, 2} with explicit home_node = 1: starts at home_node 1, then 2.
+        let n = topo.build_zonelist_order(MPOL_BIND, 0b110, 0, 1, 0, &mut zl);
+        assert_eq!(&zl[..n], &[1, 2]);
+
+        // MPOL_BIND to offline node 3 returns empty zonelist (fail-closed).
+        let n = topo.build_zonelist_order(MPOL_BIND, 0b1000, 0, MPOL_HOME_NODE_UNSET, 0, &mut zl);
+        assert_eq!(n, 0);
+
+        // MPOL_PREFERRED to node 1: prefers 1, falls back by SLIT distance from 1 -> 2 (18), then 0 (25).
+        let n =
+            topo.build_zonelist_order(MPOL_PREFERRED, 0b010, 0, MPOL_HOME_NODE_UNSET, 0, &mut zl);
+        assert_eq!(&zl[..n], &[1, 2, 0]);
+
+        // MPOL_INTERLEAVE across {0, 1}: cursor 1 selects node 1, fallback to 0 (in pool), then 2 (online).
+        let n =
+            topo.build_zonelist_order(MPOL_INTERLEAVE, 0b011, 0, MPOL_HOME_NODE_UNSET, 1, &mut zl);
+        assert_eq!(&zl[..n], &[1, 0, 2]);
+
+        // Closest node in {1, 2} from node 0 is node 2 (dist 15 vs 25).
+        assert_eq!(topo.closest_node_in_mask(0, 0b110), Some(2));
+
+        // SRAT phys ranges lookup.
+        let mut ranges = [(0u64, 0u64); MAX_NUMA_MEM_RANGES];
+        let rc = topo.phys_ranges_for_node(1, &mut ranges);
+        assert_eq!(rc, 1);
+        assert_eq!(ranges[0], (0x4000_0000, 0x8000_0000));
     }
 }

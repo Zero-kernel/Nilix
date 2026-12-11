@@ -3408,6 +3408,87 @@ impl PageTableManager {
         self.inspect_user_leaf(addr).is_some()
     }
 
+    /// Sparsely walk present user leaf translations in `[start_va, end_va)` (clamped to
+    /// `USER_HALF_END`), filling up to `out.len()` entries `(leaf_va, phys_addr, is_huge_2m)`
+    /// and returning `(written_count, next_va)`. Unmapped PML4 (512 GiB), PDPT (1 GiB),
+    /// and PD (2 MiB) subtrees are skipped in O(1).
+    pub fn collect_present_user_leaves_in_range(
+        &self,
+        start_va: usize,
+        end_va: usize,
+        out: &mut [(usize, u64, bool)],
+    ) -> (usize, usize) {
+        let limit = (end_va as u64).min(USER_HALF_END);
+        let mut cur = (start_va as u64) & !0xfff;
+        if cur >= limit || out.is_empty() {
+            return (0, limit as usize);
+        }
+        let mut count = 0usize;
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let pml4 = self.mapper.level_4_table();
+        let user_present = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+
+        while cur < limit && count < out.len() {
+            let addr = VirtAddr::new(cur);
+            let p4 = usize::from(addr.p4_index());
+            let pml4e = &pml4[p4];
+            if !pml4e.flags().contains(user_present)
+                || !page_table_frame_address_valid(pml4e.addr().as_u64())
+            {
+                cur = ((cur >> 39) + 1).saturating_mul(1u64 << 39);
+                continue;
+            }
+            let pdpt =
+                unsafe { &*(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *const PageTable) };
+            let p3 = usize::from(addr.p3_index());
+            let pdpte = &pdpt[p3];
+            let f3 = pdpte.flags();
+            if !f3.contains(user_present)
+                || f3.contains(PageTableFlags::HUGE_PAGE)
+                || !page_table_frame_address_valid(pdpte.addr().as_u64())
+            {
+                cur = ((cur >> 30) + 1).saturating_mul(1u64 << 30);
+                continue;
+            }
+            let pd =
+                unsafe { &*(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *const PageTable) };
+            let p2 = usize::from(addr.p2_index());
+            let pde = &pd[p2];
+            let f2 = pde.flags();
+            if !f2.contains(user_present) {
+                cur = ((cur >> 21) + 1).saturating_mul(1u64 << 21);
+                continue;
+            }
+            if f2.contains(PageTableFlags::HUGE_PAGE) {
+                let base_phys = pde.addr().as_u64() & !0x1f_ffff;
+                let va_2m = cur & !0x1f_ffff;
+                out[count] = (va_2m as usize, base_phys, true);
+                count += 1;
+                cur = ((cur >> 21) + 1).saturating_mul(1u64 << 21);
+                continue;
+            }
+            if !page_table_frame_address_valid(pde.addr().as_u64()) {
+                cur = ((cur >> 21) + 1).saturating_mul(1u64 << 21);
+                continue;
+            }
+            let pt =
+                unsafe { &*(phys_offset.wrapping_add(pde.addr().as_u64()) as *const PageTable) };
+            let p1_start = usize::from(addr.p1_index());
+            for p1 in p1_start..512 {
+                if cur >= limit || count >= out.len() {
+                    break;
+                }
+                let pte = &pt[p1];
+                if pte.flags().contains(user_present) {
+                    out[count] = (cur as usize, pte.addr().as_u64(), false);
+                    count += 1;
+                }
+                cur = cur.saturating_add(4096);
+            }
+        }
+        (count, cur.min(limit) as usize)
+    }
+
     /// Map a 2 MiB-aligned user virtual span to a physically 2 MiB-aligned
     /// contiguous 512-frame span using a single PDE `HUGE_PAGE` entry, without
     /// issuing a TLB flush (new non-present mappings never require a flush).

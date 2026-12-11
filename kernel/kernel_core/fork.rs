@@ -2424,6 +2424,12 @@ fn fork_prepare_child_state(
     child.personality = parent.personality;
     child.ioprio = parent.ioprio;
     child.numa_mempolicy = parent.numa_mempolicy;
+    child.numa_nodemask = parent.numa_nodemask;
+    child.numa_home_node = parent.numa_home_node;
+    child.numa_interleave_cursor.store(
+        parent.numa_interleave_cursor.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     child.session_keyring = parent.session_keyring;
     child.spec_ctrl_flags.store(
         parent.spec_ctrl_flags.load(Ordering::Acquire),
@@ -5369,15 +5375,42 @@ unsafe fn handle_private_anon_page_fault_locked(
         }
     }
 
-    // Allocate one pre-zeroed order-0 data frame from this CPU's PCP magazine
-    // strictly OUTSIDE `PT_LOCK` (zero buddy lock and zero 4 KiB memset on PCP hits).
-    let data_frame = match try_alloc_zeroed_order0_nonblocking() {
-        Ok(frame) => frame,
-        Err(AllocError::Busy) => return SharedFaultResult::Busy,
-        Err(AllocError::Exhausted) => {
-            return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+    // Allocate one pre-zeroed order-0 data frame strictly OUTSIDE `PT_LOCK`.
+    // Single-node fast path hits this CPU's PCP magazine directly; multi-node
+    // topologies follow the VMA `mbind` / process NUMA policy zonelist.
+    let data_frame = if mm::numa::online_nodes_mask() == 1 {
+        match try_alloc_zeroed_order0_nonblocking() {
+            Ok(frame) => frame,
+            Err(AllocError::Busy) => return SharedFaultResult::Busy,
+            Err(AllocError::Exhausted) => {
+                return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+            }
+            Err(_) => return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
         }
-        Err(_) => return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
+    } else {
+        let (pol_mode, pol_mask, pol_home) = mm_state.numa_policy_for_addr(
+            page_base,
+            proc.numa_mempolicy,
+            proc.numa_nodemask,
+            proc.numa_home_node,
+        );
+        let local_node = mm::numa::current_cpu_numa_node();
+        let cursor = if pol_mode == mm::numa::MPOL_INTERLEAVE {
+            // lint-fetch-add: allow (NUMA interleave round-robin cursor)
+            proc.numa_interleave_cursor.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        match mm::buddy_allocator::try_alloc_zeroed_order0_numa_nonblocking(
+            pol_mode, pol_mask, local_node, pol_home, cursor,
+        ) {
+            Ok(frame) => frame,
+            Err(AllocError::Busy) => return SharedFaultResult::Busy,
+            Err(AllocError::Exhausted) => {
+                return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+            }
+            Err(_) => return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
+        }
     };
 
     // Clear UNFAULTED BEFORE installing any PTE while `mm_state` is held,

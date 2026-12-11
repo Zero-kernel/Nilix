@@ -2805,9 +2805,9 @@ pub struct MmState {
     /// trimmed/relocated on `munmap`/`mmap(MAP_FIXED)`/`mremap`, cleared on `execve()`.
     pub madv_flags: mm::AdmittedMap<usize, (usize, u8)>,
 
-    /// `mbind(237)` per-range NUMA memory policy intervals `(start, end, mode)`.
+    /// `mbind(237)` / `set_mempolicy_home_node(450)` per-range NUMA memory policy intervals.
     /// Inherited across `fork()` and cleared on `execve()`.
-    pub mbind_policies: mm::AdmittedVec<(usize, usize, u32)>,
+    pub mbind_policies: mm::AdmittedVec<MbindPolicyRange>,
 
     /// Linux AIO contexts (`io_setup(206)` / `io_destroy(207)`).
     /// Shared across `CLONE_VM` threads, NOT inherited across `fork()`, torn down on `execve()`/exit.
@@ -3128,6 +3128,17 @@ pub const HUGE_POLICY_NOHUGE: u8 = 3;
 pub const VMA_MADV_DONTFORK: u8 = 1 << 0;
 pub const VMA_MADV_WIPEONFORK: u8 = 1 << 1;
 pub const VMA_MADV_DONTDUMP: u8 = 1 << 2;
+
+/// Per-range NUMA memory policy interval recorded by `mbind(237)` and
+/// `set_mempolicy_home_node(450)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MbindPolicyRange {
+    pub start: usize,
+    pub end: usize,
+    pub mode: u32,
+    pub nodemask: u64,
+    pub home_node: i16,
+}
 
 impl MmState {
     /// O(log N) point lookup of the VMA `[base, base + entry.len())` containing
@@ -4143,6 +4154,24 @@ impl MmState {
             .try_insert(merged_start, merged_end)
             .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
         Ok(())
+    }
+
+    /// Resolve effective `(mode, nodemask, home_node)` for virtual address `addr`,
+    /// preferring any matching `mbind(237)` interval over the process default policy.
+    #[inline]
+    pub fn numa_policy_for_addr(
+        &self,
+        addr: usize,
+        default_mode: u32,
+        default_mask: u64,
+        default_home: i16,
+    ) -> (u32, u64, i16) {
+        for r in self.mbind_policies.as_slice().iter().rev() {
+            if addr >= r.start && addr < r.end {
+                return (r.mode, r.nodemask, r.home_node);
+            }
+        }
+        (default_mode, default_mask, default_home)
     }
 
     pub fn new(next_mmap_addr: usize) -> Self {
@@ -7777,6 +7806,9 @@ pub struct Process {
     pub personality: u32,
     pub ioprio: u16,
     pub numa_mempolicy: u32,
+    pub numa_nodemask: u64,
+    pub numa_home_node: i16,
+    pub numa_interleave_cursor: core::sync::atomic::AtomicU64,
     pub session_keyring: i32,
 
     /// 标记当前是否正在安装 seccomp 过滤器
@@ -8605,6 +8637,9 @@ impl Process {
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
+                numa_nodemask: _,
+                numa_home_node: _,
+                numa_interleave_cursor: _,
                 session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,
@@ -8832,6 +8867,9 @@ impl Process {
         addr_of_mut!((*dst).personality).write(0);
         addr_of_mut!((*dst).ioprio).write(0);
         addr_of_mut!((*dst).numa_mempolicy).write(0);
+        addr_of_mut!((*dst).numa_nodemask).write(0);
+        addr_of_mut!((*dst).numa_home_node).write(mm::numa::MPOL_HOME_NODE_UNSET);
+        addr_of_mut!((*dst).numa_interleave_cursor).write(core::sync::atomic::AtomicU64::new(0));
         addr_of_mut!((*dst).session_keyring).write(0);
         // seccomp 安装状态标志
         addr_of_mut!((*dst).seccomp_installing).write(false);
@@ -11750,6 +11788,10 @@ fn try_recycle_reaped_pcb(
             proc.personality = 0;
             proc.ioprio = 0;
             proc.numa_mempolicy = 0;
+            proc.numa_nodemask = 0;
+            proc.numa_home_node = mm::numa::MPOL_HOME_NODE_UNSET;
+            proc.numa_interleave_cursor
+                .store(0, core::sync::atomic::Ordering::Relaxed);
             proc.session_keyring = 0;
             proc.rt_sigqueue = crate::signal::RtSigQueue::new();
             #[cfg(feature = "kcov")]
@@ -12147,6 +12189,9 @@ fn try_pop_recycled_pcb_for_fork(
                 personality: _,
                 ioprio: _,
                 numa_mempolicy: _,
+                numa_nodemask: _,
+                numa_home_node: _,
+                numa_interleave_cursor: _,
                 session_keyring: _,
                 seccomp_installing: _,
                 has_seccomp_or_pledge: _,

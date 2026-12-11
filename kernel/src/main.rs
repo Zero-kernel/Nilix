@@ -1333,6 +1333,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 let _ = mm::numa::parse_acpi_slit_into(slit_bytes, &mut numa_topo);
             }
             mm::numa::install_numa_topology(numa_topo);
+            mm::buddy_allocator::refresh_zone_numa_nodes();
             let node_count = mm::numa::online_node_count();
             klog_always!(
                 "      ✓ NUMA topology installed from ACPI SRAT/SLIT ({} node(s))",
