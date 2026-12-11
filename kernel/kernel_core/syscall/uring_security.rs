@@ -1193,19 +1193,15 @@ impl IoUringOwnerCtx {
         sys_close(fd, Some(&proc_arc)).map(|_| ())
     }
 
-    /// Atomically remove `fd` from the owning process's table ONLY if slot `fd`
+    /// Atomically remove `fd` under the shared `files` table lock ONLY if slot `fd`
     /// still holds the exact accepted capability `expected_cap_id` (preventing
-    /// ring teardown from closing an unrelated file installed via `dup2`).
+    /// ring teardown from closing an unrelated file installed via `dup2`, even by
+    /// a `CLONE_FILES` sibling).
     fn close_fd_if_cap_matches(&self, fd: i32, expected_cap_id: cap::CapId) {
         if let Some(proc_arc) = self.proc_weak.upgrade() {
-            let removed = {
-                let mut proc = proc_arc.lock();
-                if proc.get_fd(fd).and_then(|f| f.cap_id()) == Some(expected_cap_id) {
-                    proc.remove_fd(fd)
-                } else {
-                    None
-                }
-            };
+            let removed = proc_arc
+                .lock()
+                .remove_fd_if_cap_matches(fd, expected_cap_id);
             // Drop strictly outside `proc_arc.lock()` to preserve lock ordering.
             drop(removed);
         }
@@ -3057,52 +3053,22 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         } else {
                             let proc_arc = target_proc.as_ref().unwrap();
                             let buf_len = picked.buf.len as usize;
-                            let mut bounce = match IoScratchBuffer::try_zeroed(buf_len) {
-                                Ok(b) => b,
-                                Err(_) => {
-                                    restore_provided_or_pbuf_ring(state, bgid, picked);
-                                    match commit_multishot_shot(
-                                        state,
-                                        req_id,
-                                        SyscallError::ENOMEM as i32,
-                                        0,
-                                        None,
-                                    ) {
-                                        MultishotCommit::PostedAndFinalized(entry, res) => {
-                                            finalize_removed_async_req_already_posted(
-                                                state, entry, res,
-                                            );
-                                            completed += 1;
-                                        }
-                                        MultishotCommit::RetainedPending
-                                        | MultishotCommit::PostedActive => {}
-                                    }
-                                    shot_released = true;
-                                    break;
-                                }
-                            };
-                            match sys_recvfrom_file_nonblock_to_slice(
+                            let mut dst_off = 0usize;
+                            sys_recvfrom_file_nonblock_with_commit(
                                 proc_arc,
                                 &file,
                                 cap_entry.as_ref(),
-                                bounce.as_mut_slice(),
+                                buf_len,
                                 recv_flags,
-                            ) {
-                                Ok((ret_len, copied_len)) => {
-                                    if copied_len > 0 {
-                                        match owner.copy_to_user_bytes(
-                                            picked.buf.addr as usize,
-                                            &bounce.as_slice()[..copied_len],
-                                        ) {
-                                            Ok(()) => Ok(ret_len),
-                                            Err(e) => Err(e),
-                                        }
-                                    } else {
-                                        Ok(ret_len)
-                                    }
-                                }
-                                Err(e) => Err(e),
-                            }
+                                |chunk| {
+                                    let dst_addr = (picked.buf.addr as usize)
+                                        .checked_add(dst_off)
+                                        .ok_or(SyscallError::EFAULT)?;
+                                    owner.copy_to_user_bytes(dst_addr, chunk)?;
+                                    dst_off = dst_off.saturating_add(chunk.len());
+                                    Ok(())
+                                },
+                            )
                         };
                         match recv_res {
                             Ok(0) if is_stream => {

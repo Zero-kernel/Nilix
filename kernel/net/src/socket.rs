@@ -10058,34 +10058,39 @@ impl SocketTable {
                 return Err(RecvTransactionError::Socket(SocketError::Closed));
             }
 
-            let mut queue = sock.rx_queue.lock();
-            if let Some(pkt) = queue.front() {
-                let mut ctx = self.ctx_from_socket(sock);
-                ctx.remote = ipv4_to_u64(pkt.src_ip.0);
-                ctx.remote_port = pkt.src_port;
-                ctx.cap = Some(cap_id);
-                hook_net_recv(current, &ctx, pkt.data.len())
-                    .map_err(|error| RecvTransactionError::Socket(error.into()))?;
+            {
+                let _operation = self.lock_socket_operation(sock);
+                if sock.is_closed() {
+                    return Err(RecvTransactionError::Socket(SocketError::Closed));
+                }
+                let mut queue = sock.rx_queue.lock();
+                if let Some(pkt) = queue.front() {
+                    let mut ctx = self.ctx_from_socket(sock);
+                    ctx.remote = ipv4_to_u64(pkt.src_ip.0);
+                    ctx.remote_port = pkt.src_port;
+                    ctx.cap = Some(cap_id);
+                    hook_net_recv(current, &ctx, pkt.data.len())
+                        .map_err(|error| RecvTransactionError::Socket(error.into()))?;
 
-                let copied = commit(pkt).map_err(RecvTransactionError::Commit)?;
-                if copied > pkt.data.len() {
-                    return Err(RecvTransactionError::Socket(SocketError::InvalidState));
+                    let copied = commit(pkt).map_err(RecvTransactionError::Commit)?;
+                    if copied > pkt.data.len() {
+                        return Err(RecvTransactionError::Socket(SocketError::InvalidState));
+                    }
+                    let packet_len = pkt.data.len();
+                    let removed = queue.pop_front();
+                    if removed.is_none() {
+                        return Err(RecvTransactionError::Socket(SocketError::InvalidState));
+                    }
+                    sock.release_rx_queued_bytes(packet_len);
+                    let _ = GLOBAL_UDP_QUEUED_BYTES.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |current| Some(current.saturating_sub(packet_len)),
+                    );
+                    return Ok(copied);
                 }
-                let packet_len = pkt.data.len();
-                let removed = queue.pop_front();
-                if removed.is_none() {
-                    return Err(RecvTransactionError::Socket(SocketError::InvalidState));
-                }
-                sock.release_rx_queued_bytes(packet_len);
-                let _ = GLOBAL_UDP_QUEUED_BYTES.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |current| Some(current.saturating_sub(packet_len)),
-                );
-                return Ok(copied);
             }
 
-            drop(queue);
             // An empty nonblocking receive is not a timed-out wait.
             // Keep queued-packet commit/error behavior above this poll boundary.
             if timeout_ns == Some(0) {
@@ -10737,6 +10742,71 @@ impl SocketTable {
     /// bytes are staged without draining, copied out under the TCP lock, and
     /// removed/accounted only after the caller reports copyout success.
     #[inline(never)]
+    /// Non-blocking transactional UDP receive that releases `sock.rx_queue`
+    /// before invoking `commit(prefix, orig_len)` so remote-VM copyout (e.g.,
+    /// `io_uring` worker multishot recv) can safely acquire `proc.mm` without
+    /// lock inversion and without dequeuing the datagram if `commit` faults.
+    pub fn recv_from_udp_nonblock_unlocked_commit<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        max_len: usize,
+        mut commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&[u8], usize) -> Result<usize, E>,
+    {
+        if sock.ty != SocketType::Dgram || sock.proto != SocketProtocol::Udp {
+            return Err(RecvTransactionError::Socket(SocketError::InvalidType));
+        }
+        let _operation = self.lock_socket_operation(sock);
+        if sock.is_closed() {
+            return Err(RecvTransactionError::Socket(SocketError::Closed));
+        }
+
+        let (snapshot, orig_len) = {
+            let queue = sock.rx_queue.lock();
+            let Some(pkt) = queue.front() else {
+                return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
+            };
+            let mut ctx = self.ctx_from_socket(sock);
+            ctx.remote = ipv4_to_u64(pkt.src_ip.0);
+            ctx.remote_port = pkt.src_port;
+            ctx.cap = Some(cap_id);
+            hook_net_recv(current, &ctx, pkt.data.len())
+                .map_err(|error| RecvTransactionError::Socket(error.into()))?;
+
+            let payload = pkt.payload();
+            let orig_len = payload.len();
+            let copy_len = core::cmp::min(max_len, orig_len);
+            let snapshot = if copy_len > 0 {
+                AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &payload[..copy_len])
+                    .map_err(|_| RecvTransactionError::Socket(SocketError::NoMemory))?
+            } else {
+                AdmittedVec::new(HeapClass::SocketPayload)
+            };
+            (snapshot, orig_len)
+        };
+
+        // Run copyout strictly outside `sock.rx_queue`; on error the front
+        // datagram remains untouched in `sock.rx_queue`.
+        let ret = commit(snapshot.as_slice(), orig_len).map_err(RecvTransactionError::Commit)?;
+
+        let mut queue = sock.rx_queue.lock();
+        let removed = queue.pop_front();
+        if let Some(pkt) = removed {
+            let packet_len = pkt.data.len();
+            sock.release_rx_queued_bytes(packet_len);
+            let _ = GLOBAL_UDP_QUEUED_BYTES.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_sub(packet_len)),
+            );
+        }
+        Ok(ret)
+    }
+
     pub fn tcp_recv_with_commit<E, F>(
         &self,
         sock: &SocketArc,
@@ -10744,6 +10814,41 @@ impl SocketTable {
         cap_id: CapId,
         max_len: usize,
         timeout_ns: Option<u64>,
+        commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        self.tcp_recv_with_commit_inner(sock, current, cap_id, max_len, timeout_ns, false, commit)
+    }
+
+    /// Non-blocking transactional TCP receive that releases `sock.tcp` before
+    /// invoking `commit(data)` so remote-VM copyout (e.g., `io_uring` worker
+    /// multishot recv) can safely acquire `proc.mm` without lock inversion and
+    /// without advancing `recv_buffer` if `commit` faults.
+    pub fn tcp_recv_nonblock_unlocked_commit<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        max_len: usize,
+        commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        self.tcp_recv_with_commit_inner(sock, current, cap_id, max_len, Some(0), true, commit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_recv_with_commit_inner<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        max_len: usize,
+        timeout_ns: Option<u64>,
+        unlock_during_commit: bool,
         mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
@@ -10842,9 +10947,10 @@ impl SocketTable {
                     // zero heap allocation; `recv_buffer` is drained only if
                     // `commit` succeeds so transactional EFAULT semantics hold).
                     const TCP_RECV_STACK_BUF: usize = 4096;
-                    if actual <= TCP_RECV_STACK_BUF {
+                    let mut guard = if !unlock_during_commit && actual <= TCP_RECV_STACK_BUF {
                         commit(&tcp_state.control.recv_buffer.as_slice()[..actual])
                             .map_err(RecvTransactionError::Commit)?;
+                        guard
                     } else {
                         // The transactional read snapshot is admitted
                         // for its complete allocator capacity and remains charged
@@ -10855,8 +10961,19 @@ impl SocketTable {
                         )
                         .map_err(|_| RecvTransactionError::Socket(SocketError::NoMemory))?;
 
-                        commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
-                    }
+                        if unlock_during_commit {
+                            drop(guard);
+                            commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
+                            sock.tcp.lock()
+                        } else {
+                            commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
+                            guard
+                        }
+                    };
+                    let tcp_state = guard
+                        .as_mut()
+                        .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
+                    let actual = core::cmp::min(actual, tcp_state.control.recv_buffer.len());
 
                     // Capture pre-drain advertised window for RFC 1122 Clark's
                     // Algorithm window-update ACK detection.
