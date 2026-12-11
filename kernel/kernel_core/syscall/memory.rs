@@ -3156,7 +3156,9 @@ pub fn try_demand_grow_user_stack(
     let cgroup_id = proc.cgroup_id;
     let rlim_cur = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
     let mm_arc = Arc::clone(&proc.mm);
-    let mut mm = mm_arc.try_lock_mut().ok_or(SyscallError::EAGAIN)?;
+    let mut mm = mm_arc
+        .try_lock_mut_for_fault()
+        .ok_or(SyscallError::EAGAIN)?;
     let old_floor = mm.stack_floor_committed;
     if old_floor == 0 || fault_page_base >= old_floor {
         return Err(SyscallError::EINVAL);
