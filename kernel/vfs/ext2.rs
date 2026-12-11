@@ -18342,9 +18342,33 @@ impl Ext2Inode {
                 kernel_core::cgroup::uncharge_memory,
                 alloc_pfn,
                 |page_entry: &PageCacheEntry| {
-                    // This closure populates the page from disk
+                    // This closure populates the page on a cache miss only
+                    // (already-resident MAP_SHARED frames never enter here).
                     let page_phys = page_entry.physical_address();
                     let page_virt = (page_phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+
+                    // If a buffered write could not populate PAGE_CACHE earlier
+                    // (e.g. above readahead headroom while another page has
+                    // MAP_SHARED active), initialize the new cache frame from
+                    // the pending dirty frame rather than stale disk blocks.
+                    if block_size == PAGE_SIZE {
+                        if let Ok(block_idx) = u32::try_from(page_entry.index) {
+                            let dirty_guard = self.dirty.read();
+                            if let Some(dirty_page) = dirty_guard.find_page(block_idx) {
+                                // SAFETY: `page_entry` owns a 4 KiB direct-mapped frame under `io_lock`.
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE)
+                                };
+                                Self::copy_eof_zeroed_page(
+                                    dirty_page.frame.as_slice(),
+                                    file_size,
+                                    page_entry.index,
+                                    dst,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
 
                     // Zero the page first (handles sparse files and EOF)
                     unsafe {
@@ -21207,6 +21231,24 @@ impl Inode for Ext2Inode {
                 {
                     let page_phys = page_entry.physical_address();
                     let page_virt = (page_phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+                    if block_size == PAGE_SIZE {
+                        if let Ok(block_idx) = u32::try_from(page_entry.index) {
+                            let dirty_guard = self.dirty.read();
+                            if let Some(dirty_page) = dirty_guard.find_page(block_idx) {
+                                // SAFETY: `page_entry` owns a 4 KiB direct-mapped frame under `io_lock`.
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE)
+                                };
+                                Self::copy_eof_zeroed_page(
+                                    dirty_page.frame.as_slice(),
+                                    file_size,
+                                    page_entry.index,
+                                    dst,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
                     unsafe {
                         core::ptr::write_bytes(page_virt, 0, PAGE_SIZE);
                     }
