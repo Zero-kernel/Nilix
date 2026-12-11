@@ -6683,7 +6683,7 @@ pub(super) fn apply_capset_locked(
 fn current_creds_and_mm() -> Result<
     (
         Arc<crate::process::SharedCredentials>,
-        Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+        Arc<crate::process::MmLock>,
     ),
     SyscallError,
 > {

@@ -1142,7 +1142,7 @@ pub fn swap_out_user_range(
 /// preventing a concurrent `execve` from paging out the replacement address space.
 pub fn swap_out_user_range_for_mm(
     process: &ProcessArc,
-    expected_mm: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    expected_mm: &Arc<crate::process::MmLock>,
     start: usize,
     len: usize,
 ) -> Result<usize, SyscallError> {
@@ -1160,7 +1160,7 @@ pub fn swap_out_user_range_for_mm(
 /// exited or switched address spaces via `execve` while swap I/O was in flight.
 fn rollback_swap_wp_pte(
     process: &ProcessArc,
-    pinned_mm: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    pinned_mm: &Arc<crate::process::MmLock>,
     orig_root_phys: u64,
     page_va: usize,
     expected_phys: usize,
@@ -1247,7 +1247,7 @@ fn swap_out_user_range_inner(
     len: usize,
     honor_accessed: bool,
     expected_phys_and_as: Option<(usize, u64)>,
-    expected_mm: Option<&Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>>,
+    expected_mm: Option<&Arc<crate::process::MmLock>>,
     shared_stage_buf: Option<&mut mm::AdmittedVec<u8>>,
 ) -> Result<usize, SyscallError> {
     if !has_active_swap() || len == 0 {
@@ -1297,7 +1297,7 @@ fn swap_out_user_range_inner(
         drop(mm_guard);
         (mm_arc, root_phys)
     };
-    struct SwapOutGuard(Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>);
+    struct SwapOutGuard(Arc<crate::process::MmLock>);
     impl Drop for SwapOutGuard {
         fn drop(&mut self) {
             self.0.lock().swap_out_in_progress = false;
@@ -1495,7 +1495,7 @@ fn swap_out_user_range_inner(
         // clears `swap_out_in_progress`.
         struct SwapWpRollbackGuard<'a> {
             process: &'a ProcessArc,
-            pinned_mm: &'a Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+            pinned_mm: &'a Arc<crate::process::MmLock>,
             orig_root_phys: u64,
             page_va: usize,
             expected_phys: usize,

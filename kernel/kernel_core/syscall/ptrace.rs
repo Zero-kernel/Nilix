@@ -874,10 +874,7 @@ fn poke_tracee_word(
     enum ChunkOutcome {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
-        NeedsHugeSplit(
-            usize,
-            alloc::sync::Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
-        ),
+        NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
         Retry,
         Err(SyscallError),
     }
@@ -5225,10 +5222,7 @@ fn write_remote_vm_chunk(
         enum StepRes {
             Advanced(usize),
             NeedsSwapIn(usize, u64),
-            NeedsHugeSplit(
-                usize,
-                alloc::sync::Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
-            ),
+            NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
             Retry,
             Err(SyscallError),
         }

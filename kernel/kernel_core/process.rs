@@ -4,6 +4,10 @@ use crate::signal::PendingSignals;
 use crate::signal::{SigAction, NSIG};
 use crate::syscall::{SyscallError, VfsStat};
 use crate::time;
+pub use crate::vma_lock::{
+    MmLock, MmLockGuard, MmReadGuard, VmaLockStats, VmaLockTable, VmaReadGuard, VmaReadTry,
+    VmaSnapshot, VmaWriteGuard,
+};
 use alloc::alloc::{AllocError, Allocator, Global, Layout};
 use alloc::{
     boxed::Box,
@@ -7664,7 +7668,7 @@ pub struct Process {
     /// Shared virtual memory metadata.
     /// Under CLONE_VM, siblings share the same Arc. Under fork, each gets a clone.
     /// Lock ordering: Process → MmState (never reverse).
-    pub mm: Arc<OwnerCpuMutex<MmState>>,
+    pub mm: Arc<MmLock>,
 
     /// This task's fd table behind its own leaf lock. Private
     /// today (fork and clone give the child its own table); a CLONE_FILES
@@ -8221,9 +8225,9 @@ impl Process {
     ///
     /// 默认以root权限运行（uid=0, gid=0），umask为标准0o022
     pub fn new(pid: ProcessId, ppid: ProcessId, name: String, priority: Priority) -> Self {
-        let mm = Arc::new(OwnerCpuMutex::new(MmState::new(
-            security::randomized_mmap_base(DEFAULT_MMAP_BASE),
-        )));
+        let mm = Arc::new(MmLock::new(MmState::new(security::randomized_mmap_base(
+            DEFAULT_MMAP_BASE,
+        ))));
         let cap_table = Arc::new(CapTable::new());
         let thread_group = Arc::new(
             ThreadGroup::try_new_for_uid(if ppid == 0 {
@@ -8295,7 +8299,7 @@ impl Process {
                 .ok_or(ProcessCreateError::OutOfMemory)?;
         } else {
             for bytes in [
-                arc_charge_bytes::<OwnerCpuMutex<MmState>>(),
+                arc_charge_bytes::<MmLock>(),
                 arc_charge_bytes::<ThreadGroup>(),
                 arc_charge_bytes::<FilesTable>(),
                 arc_charge_bytes::<crate::signal::SignalTable>(),
@@ -8357,7 +8361,7 @@ impl Process {
                 } else {
                     DEFAULT_MMAP_BASE
                 };
-                let mm = Arc::try_new(OwnerCpuMutex::new(MmState::new(initial_mmap_base)))
+                let mm = Arc::try_new(MmLock::new(MmState::new(initial_mmap_base)))
                     .map_err(|_| ProcessCreateError::OutOfMemory)?;
                 let thread_group = Arc::try_new(
                     ThreadGroup::try_new_for_uid(if ppid == 0 {
@@ -8603,9 +8607,9 @@ impl Process {
     /// displaced shared `Arc` so the caller can drop it outside the PCB lock.
     pub fn commit_detached_mm(
         &mut self,
-        new_mm: Arc<OwnerCpuMutex<MmState>>,
+        new_mm: Arc<MmLock>,
         reservation: HeapReservation,
-    ) -> Arc<OwnerCpuMutex<MmState>> {
+    ) -> Arc<MmLock> {
         let new_charge = reservation.commit().expect("prepared detached mm charge");
         let displaced = core::mem::replace(&mut self.mm, new_mm);
         if let Some(old_charge) = self._vfork_mm_heap_charge.replace(new_charge) {
@@ -8620,7 +8624,7 @@ impl Process {
         ppid: ProcessId,
         name: String,
         priority: Priority,
-        mm: Arc<OwnerCpuMutex<MmState>>,
+        mm: Arc<MmLock>,
         cap_table: Arc<CapTable>,
         thread_group: Arc<ThreadGroup>,
         files: Arc<FilesTable>,
@@ -8664,7 +8668,7 @@ impl Process {
         ppid: ProcessId,
         name: String,
         priority: Priority,
-        mm: Arc<OwnerCpuMutex<MmState>>,
+        mm: Arc<MmLock>,
         cap_table: Arc<CapTable>,
         thread_group: Arc<ThreadGroup>,
         files: Arc<FilesTable>,
@@ -12910,7 +12914,7 @@ pub fn create_process<N: IntoProcessNameSnapshot>(
 /// `CapTable`, `FilesTable`, 2 KiB `SignalTable`, `FsContextHandle`), admission charges,
 /// and displacement drops per `pthread_create`.
 pub(crate) struct ThreadSharedSubArcs {
-    pub mm: Arc<OwnerCpuMutex<MmState>>,
+    pub mm: Arc<MmLock>,
     pub thread_group: Arc<ThreadGroup>,
     pub cap_table: CapabilityTableInheritance,
     pub files: Arc<FilesTable>,
@@ -14502,7 +14506,7 @@ pub fn address_space_share_count(memory_space: usize) -> usize {
 /// shares the original address space. Call with NO lock held.
 pub(crate) fn find_live_process_by_memory_space_and_mm(
     memory_space: usize,
-    mm: &Arc<OwnerCpuMutex<MmState>>,
+    mm: &Arc<MmLock>,
 ) -> Option<ProcessArc> {
     if memory_space == 0 {
         return None;
@@ -14544,21 +14548,14 @@ pub(crate) fn find_live_process_by_memory_space(memory_space: usize) -> Option<P
 /// Return `true` if any non-Terminated task sharing `mm` has a registered
 /// `clear_child_tid` pointer overlapping the 4 KiB page `[page_va, page_va + 4096)`.
 /// Call with NO process/mm lock held (acquires `PROCESS_TABLE -> Process`).
-pub(crate) fn mm_has_clear_child_tid_on_page(
-    mm: &Arc<OwnerCpuMutex<MmState>>,
-    page_va: usize,
-) -> bool {
+pub(crate) fn mm_has_clear_child_tid_on_page(mm: &Arc<MmLock>, page_va: usize) -> bool {
     mm_has_clear_child_tid_on_range(mm, page_va, page_va.saturating_add(4096))
 }
 
 /// Return `true` if any non-Terminated task sharing `mm` has a registered
 /// `clear_child_tid` pointer overlapping `[start, end)`.
 /// Call with NO process/mm lock held (acquires `PROCESS_TABLE -> Process`).
-pub(crate) fn mm_has_clear_child_tid_on_range(
-    mm: &Arc<OwnerCpuMutex<MmState>>,
-    start: usize,
-    end: usize,
-) -> bool {
+pub(crate) fn mm_has_clear_child_tid_on_range(mm: &Arc<MmLock>, start: usize, end: usize) -> bool {
     if start >= end {
         return false;
     }
@@ -23408,7 +23405,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // pre-resolved `clear_child_tid` and `robust_list` pages remain resident
         // and free of `PTE_SWAP_WP` after we transition to `Zombie` (where
         // yielding would lose our teardown continuation).
-        struct SwapOutInhibitGuard(Option<Arc<OwnerCpuMutex<MmState>>>);
+        struct SwapOutInhibitGuard(Option<Arc<MmLock>>);
         impl Drop for SwapOutInhibitGuard {
             fn drop(&mut self) {
                 if let Some(mm) = self.0.take() {
@@ -24421,13 +24418,13 @@ fn notify_parent_of_group_exit(
     }
 }
 
-static DETACHED_ZOMBIE_MM: spin::Once<Arc<OwnerCpuMutex<MmState>>> = spin::Once::new();
+static DETACHED_ZOMBIE_MM: spin::Once<Arc<MmLock>> = spin::Once::new();
 
-fn detached_zombie_mm() -> Option<Arc<OwnerCpuMutex<MmState>>> {
+fn detached_zombie_mm() -> Option<Arc<MmLock>> {
     if let Some(mm) = DETACHED_ZOMBIE_MM.get() {
         return Some(Arc::clone(mm));
     }
-    let fresh = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).ok()?;
+    let fresh = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).ok()?;
     Some(Arc::clone(DETACHED_ZOMBIE_MM.call_once(|| fresh)))
 }
 
@@ -24444,8 +24441,8 @@ pub(crate) fn commit_exec_memory_space_swap(
     process: &ProcessArc,
     new_memory_space: usize,
     new_user_memory_space: usize,
-    detached_mm: Option<(Arc<OwnerCpuMutex<MmState>>, HeapReservation)>,
-) -> (usize, usize, bool, Option<Arc<OwnerCpuMutex<MmState>>>) {
+    detached_mm: Option<(Arc<MmLock>, HeapReservation)>,
+) -> (usize, usize, bool, Option<Arc<MmLock>>) {
     let table = PROCESS_TABLE.lock();
     let (old_space, old_user_space, displaced_old_mm) = {
         let mut proc = process.lock();
@@ -24497,7 +24494,7 @@ pub(crate) fn detach_vfork_child_shared_vm(pid: ProcessId, process: &ProcessArc)
 fn detach_vfork_child_shared_vm_with_replacement(
     pid: ProcessId,
     process: &ProcessArc,
-    replacement_mm: Option<Arc<OwnerCpuMutex<MmState>>>,
+    replacement_mm: Option<Arc<MmLock>>,
 ) -> bool {
     // Fail closed without clearing `memory_space` if no replacement `MmState`
     // is available: page-table ownership and `MmState` ownership must remain
@@ -29036,9 +29033,9 @@ mod process_hotpath_tests {
             c.mm = Arc::clone(&shared_mm);
             c.state = ProcessState::Running;
         }
-        let mm_bytes = mm::arc_charge_bytes::<OwnerCpuMutex<MmState>>().unwrap();
+        let mm_bytes = mm::arc_charge_bytes::<MmLock>().unwrap();
         let res1 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
-        let new_mm1 = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
+        let new_mm1 = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
         let exec_ns = crate::user_namespace::UserNamespace::new_child(
             crate::user_namespace::root_user_namespace(),
         )
@@ -29085,7 +29082,7 @@ mod process_hotpath_tests {
             c.mm = Arc::clone(&shared_mm);
         }
         let res2 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
-        let new_mm2 = Arc::try_new(OwnerCpuMutex::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
+        let new_mm2 = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
         shared_mm.lock().dumpable = false;
         new_mm2.lock().apply_exec_access(false, &exec_ns);
         assert!(!shared_mm.lock().dumpable);

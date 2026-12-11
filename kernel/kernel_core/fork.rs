@@ -171,13 +171,11 @@ pub(crate) struct ForkChildTidConfig {
 /// through the parent-PTE COW commit.  Mutators observe `fork_in_progress`
 /// before arming their own transient state; Drop closes every error path.
 struct ForkMmReservation {
-    mm: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    mm: Arc<crate::process::MmLock>,
 }
 
 impl ForkMmReservation {
-    fn acquire(
-        mm: Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
-    ) -> Result<Self, ForkError> {
+    fn acquire(mm: Arc<crate::process::MmLock>) -> Result<Self, ForkError> {
         {
             let mut state = mm.lock();
             if state.fork_in_progress
@@ -3383,7 +3381,7 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
     let Some(proc) = proc_arc.try_lock() else {
         return CowFaultResult::Busy;
     };
-    let Some(mut mm_state) = proc.mm.try_lock() else {
+    let Some(mut mm_state) = proc.mm.try_lock_mut() else {
         return CowFaultResult::Busy;
     };
     let cgroup_id = proc.cgroup_id;
@@ -3899,7 +3897,14 @@ pub unsafe fn handle_demand_page_fault(
                 if !own_root {
                     return SharedFaultResult::NotShared;
                 }
-                let Some(mut mm_state) = proc.mm.try_lock() else {
+                if allow_private_demand {
+                    if let Some(res) = handle_private_anon_page_fault_vma_locked(
+                        proc, fault_addr, is_write, is_exec,
+                    ) {
+                        return res;
+                    }
+                }
+                let Some(mut mm_state) = proc.mm.try_lock_mut() else {
                     return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
                 };
 
@@ -3970,7 +3975,14 @@ pub unsafe fn handle_demand_page_fault(
         if !own_root {
             return SharedFaultResult::NotShared;
         }
-        let Some(mut mm_state) = proc.mm.try_lock() else {
+        if allow_private_demand {
+            if let Some(res) =
+                handle_private_anon_page_fault_vma_locked(&proc, fault_addr, is_write, is_exec)
+            {
+                return res;
+            }
+        }
+        let Some(mut mm_state) = proc.mm.try_lock_mut() else {
             return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
         };
 
@@ -5094,7 +5106,12 @@ pub unsafe fn handle_private_anon_page_fault(
                 if !own_root {
                     return SharedFaultResult::NotShared;
                 }
-                let Some(mut mm_state) = proc.mm.try_lock() else {
+                if let Some(res) =
+                    handle_private_anon_page_fault_vma_locked(proc, fault_addr, is_write, is_exec)
+                {
+                    return res;
+                }
+                let Some(mut mm_state) = proc.mm.try_lock_mut() else {
                     return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
                 };
                 handle_private_anon_page_fault_locked(
@@ -5134,11 +5151,193 @@ pub unsafe fn handle_private_anon_page_fault(
     if !own_root {
         return SharedFaultResult::NotShared;
     }
-    let Some(mut mm_state) = proc.mm.try_lock() else {
+    if let Some(res) =
+        handle_private_anon_page_fault_vma_locked(&proc, fault_addr, is_write, is_exec)
+    {
+        return res;
+    }
+    let Some(mut mm_state) = proc.mm.try_lock_mut() else {
         return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
     };
 
     handle_private_anon_page_fault_locked(&proc, &mut mm_state, fault_addr, is_write, is_exec)
+}
+
+/// Lockless per-VMA demand-fault fast path for already-faulted private-anonymous
+/// VMAs (`vma_start_read` without acquiring `MmLock::inner`).
+///
+/// Allows multiple `CLONE_VM` threads to resolve 4 KiB lazy-anon page faults
+/// concurrently across the same VMA or different VMAs with zero shared `MmState`
+/// mutex contention. Falls back (`None`) whenever a new page-table level must be
+/// linked and charged, a Swap PTE is encountered, or the VMA carries huge-page,
+/// `userfaultfd`, `mbind` (multi-node), `UNFAULTED`, or transient flags.
+unsafe fn handle_private_anon_page_fault_vma_locked(
+    proc: &crate::process::Process,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> Option<SharedFaultResult> {
+    use crate::vma_lock::{record_vma_lock_abort, record_vma_lock_success, VmaReadTry};
+    use mm::buddy_allocator::{
+        try_alloc_zeroed_order0_nonblocking, try_return_unused_zeroed_pcp_frame, AllocError,
+    };
+    use mm::page_table::{try_with_current_manager_opt_sync, SingleMapExistingError};
+    use x86_64::structures::paging::{Page, PageTableFlags};
+
+    let page_base = fault_addr & !0xfff;
+    let vma_guard = match proc.mm.try_lock_vma_read(page_base) {
+        VmaReadTry::Locked(g) => g,
+        VmaReadTry::Contended => return Some(SharedFaultResult::Busy),
+        VmaReadTry::Fallback => return None,
+    };
+    let snap = vma_guard.snapshot();
+    let entry = snap.entry;
+    if entry.is_shared()
+        || entry.is_prot_none()
+        || !entry.is_lazy_anon()
+        || entry.has_transient()
+        || entry.is_unfaulted()
+        || snap.has_huge_policy()
+        || snap.has_uffd()
+        || (mm::numa::online_nodes_mask() != 1 && snap.has_mbind())
+    {
+        drop(vma_guard);
+        record_vma_lock_abort();
+        return None;
+    }
+
+    if (is_write && !entry.prot_write())
+        || (is_exec && !entry.prot_exec())
+        || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
+    {
+        return Some(SharedFaultResult::NotShared);
+    }
+
+    // Allocate one pre-zeroed order-0 frame strictly outside both `PT_LOCK`
+    // and `MmLock`.
+    let data_frame = if mm::numa::online_nodes_mask() == 1 {
+        match try_alloc_zeroed_order0_nonblocking() {
+            Ok(frame) => frame,
+            Err(AllocError::Busy) => return Some(SharedFaultResult::Busy),
+            Err(AllocError::Exhausted) => {
+                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory))
+            }
+            Err(_) => return Some(SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt)),
+        }
+    } else {
+        let local_node = mm::numa::current_cpu_numa_node();
+        let cursor = if proc.numa_mempolicy == mm::numa::MPOL_INTERLEAVE {
+            // lint-fetch-add: allow (NUMA interleave round-robin cursor)
+            proc.numa_interleave_cursor.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        match mm::buddy_allocator::try_alloc_zeroed_order0_numa_nonblocking(
+            proc.numa_mempolicy,
+            proc.numa_nodemask,
+            local_node,
+            proc.numa_home_node,
+            cursor,
+        ) {
+            Ok(frame) => frame,
+            Err(AllocError::Busy) => return Some(SharedFaultResult::Busy),
+            Err(AllocError::Exhausted) => {
+                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory))
+            }
+            Err(_) => return Some(SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt)),
+        }
+    };
+
+    let virt = VirtAddr::new(page_base as u64);
+    let page = Page::containing_address(virt);
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if entry.prot_write() {
+        flags.insert(PageTableFlags::WRITABLE);
+    }
+    if !entry.prot_exec() {
+        flags.insert(PageTableFlags::NO_EXECUTE);
+    }
+
+    enum VmaFastMap {
+        Mapped,
+        NeedTables,
+        AlreadyMappedHandled,
+        AlreadyMappedNotShared,
+        SwapPteFallback,
+        SwapWpBusy,
+        MappingFailed,
+    }
+
+    let mapped = try_with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+        match manager.map_single_user_page_existing_pt_no_flush(page, data_frame, flags) {
+            Ok(pml4_mod) => (VmaFastMap::Mapped, pml4_mod),
+            Err(SingleMapExistingError::NeedTables(_)) => (VmaFastMap::NeedTables, false),
+            Err(SingleMapExistingError::PageAlreadyMapped) => {
+                if let Some(raw) = manager.read_raw_user_pte(virt) {
+                    if mm::page_table::is_swap_pte(raw) {
+                        return (VmaFastMap::SwapPteFallback, false);
+                    }
+                }
+                if let Some(leaf) = manager.inspect_user_leaf(virt) {
+                    let existing_flags = match leaf {
+                        mm::page_table::UserLeafEntry::Leaf4K { flags, .. }
+                        | mm::page_table::UserLeafEntry::Huge2M { flags, .. } => flags,
+                    };
+                    if existing_flags.contains(mm::page_table::PTE_SWAP_WP) {
+                        return (VmaFastMap::SwapWpBusy, false);
+                    }
+                    let present_user = existing_flags
+                        .contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE);
+                    let write_ok = !is_write
+                        || existing_flags.contains(PageTableFlags::WRITABLE)
+                        || existing_flags.contains(cow_flag());
+                    let exec_ok = !is_exec || !existing_flags.contains(PageTableFlags::NO_EXECUTE);
+                    if present_user && write_ok && exec_ok {
+                        mm::tlb_shootdown::flush_page_local(virt);
+                        return (VmaFastMap::AlreadyMappedHandled, false);
+                    }
+                }
+                (VmaFastMap::AlreadyMappedNotShared, false)
+            }
+            Err(SingleMapExistingError::Invalid) => (VmaFastMap::MappingFailed, false),
+        }
+    });
+
+    match mapped {
+        Some(VmaFastMap::Mapped) => {
+            proc.mm
+                .record_vma_locked_resident_bytes(SHARED_FAULT_PAGE_SIZE);
+            record_vma_lock_success();
+            Some(SharedFaultResult::Handled)
+        }
+        Some(VmaFastMap::AlreadyMappedHandled) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            record_vma_lock_success();
+            Some(SharedFaultResult::Handled)
+        }
+        Some(VmaFastMap::AlreadyMappedNotShared) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            Some(SharedFaultResult::NotShared)
+        }
+        Some(VmaFastMap::SwapWpBusy) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            Some(SharedFaultResult::Busy)
+        }
+        Some(VmaFastMap::SwapPteFallback) | Some(VmaFastMap::NeedTables) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            drop(vma_guard);
+            record_vma_lock_abort();
+            None
+        }
+        Some(VmaFastMap::MappingFailed) => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            Some(SharedFaultResult::Fatal(CowFaultFailure::MappingFailed))
+        }
+        None => {
+            let _ = try_return_unused_zeroed_pcp_frame(data_frame);
+            Some(SharedFaultResult::Busy)
+        }
+    }
 }
 
 unsafe fn handle_private_anon_page_fault_locked(
