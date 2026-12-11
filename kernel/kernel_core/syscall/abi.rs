@@ -319,8 +319,10 @@ pub(super) const MSG_CTRUNC: u32 = 0x08;
 pub(super) const MSG_TRUNC: u32 = 0x20;
 pub(super) const MSG_DONTWAIT: u32 = 0x40;
 pub(super) const MSG_EOR: u32 = 0x80;
+pub(super) const MSG_ERRQUEUE: u32 = 0x2000;
 pub(super) const MSG_NOSIGNAL: u32 = 0x4000;
 pub(super) const MSG_WAITFORONE: u32 = 0x1_0000;
+pub(super) const MSG_ZEROCOPY: u32 = 0x0400_0000;
 pub(super) const MSG_FASTOPEN: u32 = 0x2000_0000;
 pub(super) const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
@@ -353,6 +355,11 @@ pub(super) const SO_BINDTODEVICE: i32 = 25;
 pub(super) const SO_ACCEPTCONN: i32 = 30;
 pub(super) const SO_PROTOCOL: i32 = 38;
 pub(super) const SO_DOMAIN: i32 = 39;
+pub(super) const SO_ZEROCOPY: i32 = 60;
+
+/// Linux `<linux/errqueue.h>` `sock_extended_err` constants for `MSG_ZEROCOPY`.
+pub(super) const SO_EE_ORIGIN_ZEROCOPY: u8 = 5;
+pub(super) const SO_EE_CODE_ZEROCOPY_COPIED: u8 = 1;
 
 /// IPPROTO_TCP option names (Linux x86_64 ABI)
 pub(super) const TCP_NODELAY: i32 = 1;
@@ -681,6 +688,29 @@ const _: [(); 8] = [(); core::mem::align_of::<CMsgHdr>()];
 const _: [(); 0] = [(); core::mem::offset_of!(CMsgHdr, cmsg_len)];
 const _: [(); 8] = [(); core::mem::offset_of!(CMsgHdr, cmsg_level)];
 const _: [(); 12] = [(); core::mem::offset_of!(CMsgHdr, cmsg_type)];
+
+/// struct sock_extended_err (Linux `<linux/errqueue.h>` x86_64 ABI, 16 bytes)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SockExtendedErr {
+    pub(super) ee_errno: u32,
+    pub(super) ee_origin: u8,
+    pub(super) ee_type: u8,
+    pub(super) ee_code: u8,
+    pub(super) ee_pad: u8,
+    pub(super) ee_info: u32,
+    pub(super) ee_data: u32,
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<SockExtendedErr>()];
+const _: [(); 4] = [(); core::mem::align_of::<SockExtendedErr>()];
+const _: [(); 0] = [(); core::mem::offset_of!(SockExtendedErr, ee_errno)];
+const _: [(); 4] = [(); core::mem::offset_of!(SockExtendedErr, ee_origin)];
+const _: [(); 5] = [(); core::mem::offset_of!(SockExtendedErr, ee_type)];
+const _: [(); 6] = [(); core::mem::offset_of!(SockExtendedErr, ee_code)];
+const _: [(); 7] = [(); core::mem::offset_of!(SockExtendedErr, ee_pad)];
+const _: [(); 8] = [(); core::mem::offset_of!(SockExtendedErr, ee_info)];
+const _: [(); 12] = [(); core::mem::offset_of!(SockExtendedErr, ee_data)];
 
 /// struct ucred (Linux x86_64 ABI, 12 bytes, N4.1 `SO_PEERCRED`)
 #[repr(C)]

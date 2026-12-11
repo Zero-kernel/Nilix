@@ -4127,9 +4127,9 @@ pub(super) fn sys_sendto_resolved(
     let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
     let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
     let allowed_flags = if is_tcp {
-        MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN
+        MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN | MSG_ZEROCOPY
     } else {
-        MSG_DONTWAIT | MSG_NOSIGNAL
+        MSG_DONTWAIT | MSG_NOSIGNAL | MSG_ZEROCOPY
     };
     if flag_bits & !allowed_flags != 0 {
         return Err(SyscallError::EINVAL);
@@ -4144,166 +4144,188 @@ pub(super) fn sys_sendto_resolved(
         return Err(SyscallError::EOPNOTSUPP);
     }
 
-    // TCP (or connected AF_INET6 UDP): send() semantics when dest_addr is NULL
-    if dest_addr.is_null() {
-        if (flag_bits & MSG_FASTOPEN) != 0 {
-            return Err(SyscallError::EDESTADDRREQ);
-        }
-        if is_udp && socket.domain == net::SocketDomain::Inet6 {
-            let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+    let zerocopy_active = (flag_bits & MSG_ZEROCOPY) != 0 && socket.zerocopy();
+    if zerocopy_active && len > 0 && !socket.can_accept_zerocopy_completion() {
+        return Err(SyscallError::ENOBUFS);
+    }
+    let tx_flags = flag_bits & !MSG_ZEROCOPY;
+    let send_res: SyscallResult = (|| {
+        // TCP (or connected AF_INET6 UDP): send() semantics when dest_addr is NULL
+        if dest_addr.is_null() {
+            if (flag_bits & MSG_FASTOPEN) != 0 {
                 return Err(SyscallError::EDESTADDRREQ);
-            };
-            if len > UDP_MAX_PAYLOAD {
-                return Err(SyscallError::EMSGSIZE);
             }
-            let dst_ip6 = net::Ipv6Addr(rip6);
-            if len == 0 {
+            if is_udp && socket.domain == net::SocketDomain::Inet6 {
+                let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+                    return Err(SyscallError::EDESTADDRREQ);
+                };
+                if len > UDP_MAX_PAYLOAD {
+                    return Err(SyscallError::EMSGSIZE);
+                }
+                let dst_ip6 = net::Ipv6Addr(rip6);
+                if len == 0 {
+                    if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+                        if socket.ipv6_v6only() {
+                            return Err(SyscallError::ENETUNREACH);
+                        }
+                        return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &[]);
+                    }
+                    return net::socket_table()
+                        .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &[])
+                        .map_err(socket_error_to_syscall);
+                }
+                validate_user_ptr(buf, len)?;
+                let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+                copy_from_user(&mut data, buf)?;
                 if let Some(v4) = dst_ip6.to_ipv4_mapped() {
                     if socket.ipv6_v6only() {
                         return Err(SyscallError::ENETUNREACH);
                     }
-                    return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &[]);
+                    return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &data);
                 }
                 return net::socket_table()
-                    .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &[])
+                    .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &data)
                     .map_err(socket_error_to_syscall);
             }
+            if !is_tcp {
+                return Err(SyscallError::EDESTADDRREQ);
+            }
+
+            // Cap TCP send size pre-copy to avoid large allocations.
+            // tcp_send() also enforces this limit as the canonical check point.
+            if len > net::tcp::TCP_MAX_SEND_SIZE {
+                return Err(SyscallError::EMSGSIZE);
+            }
+
+            // REVIEW FIX: zero-length TCP send is successful only after
+            // flags, fd kind, capability generation, namespace, rights, socket
+            // type, connection state, and LSM validation. The net-layer connected
+            // fast path remains allocation-free and does not mutate TCP state.
+            if len == 0 {
+                if is_native_v6_peer(&socket) {
+                    return net::socket_table()
+                        .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
+                        .map_err(socket_error_to_syscall);
+                }
+                let (bytes_sent, segments) = net::socket_table()
+                    .tcp_send(&socket, &ctx, cap_id, &[])
+                    .map_err(socket_error_to_syscall)?;
+                debug_assert_eq!(bytes_sent, 0);
+                debug_assert!(segments.is_empty());
+                return Ok(0);
+            }
+
+            // Copy payload from user space.
+            // Use a stack buffer for <= 4 KiB payloads to avoid per-write heap
+            // allocation and global admission-ledger contention on hot stream paths.
             validate_user_ptr(buf, len)?;
+            const TCP_SEND_STACK_BUF: usize = 4096;
+            if len <= TCP_SEND_STACK_BUF {
+                let mut stack_raw = core::mem::MaybeUninit::<[u8; TCP_SEND_STACK_BUF]>::uninit();
+                // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
+                // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user, no struct padding)
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len)
+                };
+                copy_from_user(dst, buf)?;
+                return send_tcp_payload(&socket, &ctx, cap_id, dst, nonblock, tx_flags);
+            }
+            // Syscall copy staging competes with retained socket payloads
+            // in the same aggregate class. Its owner releases only after the net
+            // send path returns and the Vec backing has been deallocated.
             let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
             copy_from_user(&mut data, buf)?;
+
+            return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, tx_flags);
+        }
+
+        // TCP with MSG_FASTOPEN + dest_addr: initiate TFO connect with initial SYN data
+        // on cookie cache hit (RFC 7413), rejecting already-connected/connecting sockets.
+        if is_tcp && (tx_flags & MSG_FASTOPEN) != 0 {
+            let data = if len > 0 {
+                if len > net::TCP_MAX_SEND_SIZE {
+                    return Err(SyscallError::EMSGSIZE);
+                }
+                validate_user_ptr(buf, len)?;
+                let mut d = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+                copy_from_user(&mut d, buf)?;
+                Some(d)
+            } else {
+                None
+            };
+            let slice: &[u8] = data.as_deref().map_or(&[], |v| v.as_slice());
+            return send_tcp_fastopen_to_addr(
+                &entry,
+                &socket,
+                &ctx,
+                cap_id,
+                dest_addr as *const u8,
+                addrlen,
+                slice,
+                nonblock,
+                tx_flags,
+            );
+        }
+
+        // Non-TCP with dest_addr: must be UDP
+        if !is_udp {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+
+        // UDP size check
+        if len > UDP_MAX_PAYLOAD {
+            return Err(SyscallError::EMSGSIZE);
+        }
+
+        // Check BIND right if socket is not already bound.
+        // Auto-bind in sendto requires BIND capability to prevent capability bypass.
+        let is_bound = socket.local_port().is_some();
+        if !is_bound && !entry.rights.allows(cap::CapRights::BIND) {
+            // Socket not bound and no BIND right - cannot auto-bind
+            return Err(SyscallError::EACCES);
+        }
+
+        if socket.domain == net::SocketDomain::Inet6 {
+            let dest6 = read_sockaddr_in6(dest_addr as *const u8, addrlen)?;
+            if dest6.sin6_family != AF_INET6 as u16 {
+                return Err(SyscallError::EAFNOSUPPORT);
+            }
+            let dst_port = dest6.port();
+            if dst_port == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
             if let Some(v4) = dst_ip6.to_ipv4_mapped() {
                 if socket.ipv6_v6only() {
                     return Err(SyscallError::ENETUNREACH);
                 }
-                return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &data);
+                if len == 0 {
+                    return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &[]);
+                }
+                validate_user_ptr(buf, len)?;
+                let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+                copy_from_user(&mut data, buf)?;
+                return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
             }
-            return net::socket_table()
-                .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &data)
-                .map_err(socket_error_to_syscall);
-        }
-        if !is_tcp {
-            return Err(SyscallError::EDESTADDRREQ);
-        }
-
-        // Cap TCP send size pre-copy to avoid large allocations.
-        // tcp_send() also enforces this limit as the canonical check point.
-        if len > net::tcp::TCP_MAX_SEND_SIZE {
-            return Err(SyscallError::EMSGSIZE);
-        }
-
-        // REVIEW FIX: zero-length TCP send is successful only after
-        // flags, fd kind, capability generation, namespace, rights, socket
-        // type, connection state, and LSM validation. The net-layer connected
-        // fast path remains allocation-free and does not mutate TCP state.
-        if len == 0 {
-            if is_native_v6_peer(&socket) {
-                return net::socket_table()
-                    .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
-                    .map_err(socket_error_to_syscall);
-            }
-            let (bytes_sent, segments) = net::socket_table()
-                .tcp_send(&socket, &ctx, cap_id, &[])
-                .map_err(socket_error_to_syscall)?;
-            debug_assert_eq!(bytes_sent, 0);
-            debug_assert!(segments.is_empty());
-            return Ok(0);
-        }
-
-        // Copy payload from user space.
-        // Use a stack buffer for <= 4 KiB payloads to avoid per-write heap
-        // allocation and global admission-ledger contention on hot stream paths.
-        validate_user_ptr(buf, len)?;
-        const TCP_SEND_STACK_BUF: usize = 4096;
-        if len <= TCP_SEND_STACK_BUF {
-            let mut stack_raw = core::mem::MaybeUninit::<[u8; TCP_SEND_STACK_BUF]>::uninit();
-            // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
-            // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user, no struct padding)
-            let dst =
-                unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
-            copy_from_user(dst, buf)?;
-            return send_tcp_payload(&socket, &ctx, cap_id, dst, nonblock, flag_bits);
-        }
-        // Syscall copy staging competes with retained socket payloads
-        // in the same aggregate class. Its owner releases only after the net
-        // send path returns and the Vec backing has been deallocated.
-        let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
-        copy_from_user(&mut data, buf)?;
-
-        return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
-    }
-
-    // TCP with MSG_FASTOPEN + dest_addr: initiate TFO connect with initial SYN data
-    // on cookie cache hit (RFC 7413), rejecting already-connected/connecting sockets.
-    if is_tcp && (flag_bits & MSG_FASTOPEN) != 0 {
-        let data = if len > 0 {
-            if len > net::TCP_MAX_SEND_SIZE {
-                return Err(SyscallError::EMSGSIZE);
-            }
-            validate_user_ptr(buf, len)?;
-            let mut d = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
-            copy_from_user(&mut d, buf)?;
-            Some(d)
-        } else {
-            None
-        };
-        let slice: &[u8] = data.as_deref().map_or(&[], |v| v.as_slice());
-        return send_tcp_fastopen_to_addr(
-            &entry,
-            &socket,
-            &ctx,
-            cap_id,
-            dest_addr as *const u8,
-            addrlen,
-            slice,
-            nonblock,
-            flag_bits,
-        );
-    }
-
-    // Non-TCP with dest_addr: must be UDP
-    if !is_udp {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
-
-    // UDP size check
-    if len > UDP_MAX_PAYLOAD {
-        return Err(SyscallError::EMSGSIZE);
-    }
-
-    // Check BIND right if socket is not already bound.
-    // Auto-bind in sendto requires BIND capability to prevent capability bypass.
-    let is_bound = socket.local_port().is_some();
-    if !is_bound && !entry.rights.allows(cap::CapRights::BIND) {
-        // Socket not bound and no BIND right - cannot auto-bind
-        return Err(SyscallError::EACCES);
-    }
-
-    if socket.domain == net::SocketDomain::Inet6 {
-        let dest6 = read_sockaddr_in6(dest_addr as *const u8, addrlen)?;
-        if dest6.sin6_family != AF_INET6 as u16 {
-            return Err(SyscallError::EAFNOSUPPORT);
-        }
-        let dst_port = dest6.port();
-        if dst_port == 0 {
-            return Err(SyscallError::EINVAL);
-        }
-        let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
-        if let Some(v4) = dst_ip6.to_ipv4_mapped() {
-            if socket.ipv6_v6only() {
-                return Err(SyscallError::ENETUNREACH);
+            if dest6.sin6_scope_id != 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
             }
             if len == 0 {
-                return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &[]);
+                return net::socket_table()
+                    .send_udp_v6_loopback_scoped(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        dst_ip6,
+                        dst_port,
+                        Some(dest6.sin6_scope_id),
+                        &[],
+                    )
+                    .map_err(socket_error_to_syscall);
             }
             validate_user_ptr(buf, len)?;
             let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
             copy_from_user(&mut data, buf)?;
-            return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
-        }
-        if dest6.sin6_scope_id != 0 {
-            let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
-        }
-        if len == 0 {
             return net::socket_table()
                 .send_udp_v6_loopback_scoped(
                     &socket,
@@ -4312,57 +4334,51 @@ pub(super) fn sys_sendto_resolved(
                     dst_ip6,
                     dst_port,
                     Some(dest6.sin6_scope_id),
-                    &[],
+                    &data,
                 )
                 .map_err(socket_error_to_syscall);
         }
+
+        // Read destination address
+        let dest = read_sockaddr_in(dest_addr, addrlen)?;
+        if dest.sin_family != AF_INET as u16 {
+            return Err(SyscallError::EAFNOSUPPORT);
+        }
+        let dst_port = dest.port();
+        if dst_port == 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let dst_ip = net::Ipv4Addr(dest.ip_bytes());
+
+        if len == 0 {
+            return send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &[]);
+        }
+
         validate_user_ptr(buf, len)?;
+        const UDP_SEND_STACK_BUF: usize = 4096;
+        if len <= UDP_SEND_STACK_BUF {
+            let mut stack_raw = core::mem::MaybeUninit::<[u8; UDP_SEND_STACK_BUF]>::uninit();
+            // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
+            // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user)
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
+            copy_from_user(dst, buf)?;
+            return send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, dst);
+        }
+        // Include the user-copy staging buffer in the socket-payload
+        // ledger; PendingDatagram takes its own retained charge on publication.
         let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
         copy_from_user(&mut data, buf)?;
-        return net::socket_table()
-            .send_udp_v6_loopback_scoped(
-                &socket,
-                &ctx,
-                cap_id,
-                dst_ip6,
-                dst_port,
-                Some(dest6.sin6_scope_id),
-                &data,
-            )
-            .map_err(socket_error_to_syscall);
+        send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
+    })();
+    if zerocopy_active {
+        if let Ok(sent) = send_res {
+            if sent > 0 {
+                let _ = socket.record_zerocopy_send(true);
+            }
+        }
     }
-
-    // Read destination address
-    let dest = read_sockaddr_in(dest_addr, addrlen)?;
-    if dest.sin_family != AF_INET as u16 {
-        return Err(SyscallError::EAFNOSUPPORT);
-    }
-    let dst_port = dest.port();
-    if dst_port == 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let dst_ip = net::Ipv4Addr(dest.ip_bytes());
-
-    if len == 0 {
-        return send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &[]);
-    }
-
-    validate_user_ptr(buf, len)?;
-    const UDP_SEND_STACK_BUF: usize = 4096;
-    if len <= UDP_SEND_STACK_BUF {
-        let mut stack_raw = core::mem::MaybeUninit::<[u8; UDP_SEND_STACK_BUF]>::uninit();
-        // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
-        // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user)
-        let dst =
-            unsafe { core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len) };
-        copy_from_user(dst, buf)?;
-        return send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, dst);
-    }
-    // Include the user-copy staging buffer in the socket-payload
-    // ledger; PendingDatagram takes its own retained charge on publication.
-    let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
-    copy_from_user(&mut data, buf)?;
-    send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
+    send_res
 }
 
 /// Resolve the send timeout from nonblock/MSG_DONTWAIT and `SO_SNDTIMEO`.
@@ -5303,7 +5319,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
         )?;
         return super::vsock_sock::sys_vsock_send_slice(&vsock, &data, flag_bits);
     }
-    if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN) != 0 {
+    if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN | MSG_ZEROCOPY) != 0 {
         return Err(SyscallError::EINVAL);
     }
 
@@ -5333,119 +5349,134 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
-    let has_name = !hdr.msg_name.is_null() && hdr.msg_namelen != 0;
-    if !has_name {
-        if !is_tcp {
-            return Err(SyscallError::EDESTADDRREQ);
-        }
-        if (flag_bits & MSG_FASTOPEN) != 0 {
-            return Err(SyscallError::EDESTADDRREQ);
-        }
-        let data = gather_iovecs_from_user(
-            &iov_array,
-            mm::HeapClass::SocketPayload,
-            net::tcp::TCP_MAX_SEND_SIZE,
-            SyscallError::EMSGSIZE,
-        )?;
-        if data.is_empty() {
-            if is_native_v6_peer(&socket) {
-                return net::socket_table()
-                    .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
-                    .map_err(socket_error_to_syscall);
+    let zerocopy_active = (flag_bits & MSG_ZEROCOPY) != 0 && socket.zerocopy();
+    if zerocopy_active && !socket.can_accept_zerocopy_completion() {
+        return Err(SyscallError::ENOBUFS);
+    }
+    let tx_flags = flag_bits & !MSG_ZEROCOPY;
+    let send_res: SyscallResult = (|| {
+        let has_name = !hdr.msg_name.is_null() && hdr.msg_namelen != 0;
+        if !has_name {
+            if !is_tcp {
+                return Err(SyscallError::EDESTADDRREQ);
             }
-            let (bytes_sent, segments) = net::socket_table()
-                .tcp_send(&socket, &ctx, cap_id, &[])
-                .map_err(socket_error_to_syscall)?;
-            debug_assert_eq!(bytes_sent, 0);
-            debug_assert!(segments.is_empty());
-            return Ok(0);
+            if (tx_flags & MSG_FASTOPEN) != 0 {
+                return Err(SyscallError::EDESTADDRREQ);
+            }
+            let data = gather_iovecs_from_user(
+                &iov_array,
+                mm::HeapClass::SocketPayload,
+                net::tcp::TCP_MAX_SEND_SIZE,
+                SyscallError::EMSGSIZE,
+            )?;
+            if data.is_empty() {
+                if is_native_v6_peer(&socket) {
+                    return net::socket_table()
+                        .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
+                        .map_err(socket_error_to_syscall);
+                }
+                let (bytes_sent, segments) = net::socket_table()
+                    .tcp_send(&socket, &ctx, cap_id, &[])
+                    .map_err(socket_error_to_syscall)?;
+                debug_assert_eq!(bytes_sent, 0);
+                debug_assert!(segments.is_empty());
+                return Ok(0);
+            }
+            return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, tx_flags);
         }
-        return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, flag_bits);
-    }
 
-    if is_tcp && (flag_bits & MSG_FASTOPEN) != 0 {
-        let data = gather_iovecs_from_user(
-            &iov_array,
-            mm::HeapClass::SocketPayload,
-            net::tcp::TCP_MAX_SEND_SIZE,
-            SyscallError::EMSGSIZE,
-        )?;
-        return send_tcp_fastopen_to_addr(
-            &entry,
-            &socket,
-            &ctx,
-            cap_id,
-            hdr.msg_name as *const u8,
-            hdr.msg_namelen,
-            &data,
-            nonblock,
-            flag_bits,
-        );
-    }
+        if is_tcp && (tx_flags & MSG_FASTOPEN) != 0 {
+            let data = gather_iovecs_from_user(
+                &iov_array,
+                mm::HeapClass::SocketPayload,
+                net::tcp::TCP_MAX_SEND_SIZE,
+                SyscallError::EMSGSIZE,
+            )?;
+            return send_tcp_fastopen_to_addr(
+                &entry,
+                &socket,
+                &ctx,
+                cap_id,
+                hdr.msg_name as *const u8,
+                hdr.msg_namelen,
+                &data,
+                nonblock,
+                tx_flags,
+            );
+        }
 
-    if !is_udp {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
+        if !is_udp {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
 
-    if socket.local_port().is_none() && !entry.rights.allows(cap::CapRights::BIND) {
-        return Err(SyscallError::EACCES);
-    }
+        if socket.local_port().is_none() && !entry.rights.allows(cap::CapRights::BIND) {
+            return Err(SyscallError::EACCES);
+        }
 
-    if socket.domain == net::SocketDomain::Inet6 {
-        let dest6 = read_sockaddr_in6(hdr.msg_name as *const u8, hdr.msg_namelen)?;
-        if dest6.sin6_family != AF_INET6 as u16 {
+        if socket.domain == net::SocketDomain::Inet6 {
+            let dest6 = read_sockaddr_in6(hdr.msg_name as *const u8, hdr.msg_namelen)?;
+            if dest6.sin6_family != AF_INET6 as u16 {
+                return Err(SyscallError::EAFNOSUPPORT);
+            }
+            let dst_port = dest6.port();
+            if dst_port == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
+            let data = gather_iovecs_from_user(
+                &iov_array,
+                mm::HeapClass::SocketPayload,
+                UDP_MAX_PAYLOAD,
+                SyscallError::EMSGSIZE,
+            )?;
+            if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+                if socket.ipv6_v6only() {
+                    return Err(SyscallError::ENETUNREACH);
+                }
+                return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
+            }
+            if dest6.sin6_scope_id != 0 {
+                let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+            }
+            return net::socket_table()
+                .send_udp_v6_loopback_scoped(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    dst_ip6,
+                    dst_port,
+                    Some(dest6.sin6_scope_id),
+                    &data,
+                )
+                .map_err(socket_error_to_syscall);
+        }
+
+        let dest = read_sockaddr_in(hdr.msg_name as *const SockAddrIn, hdr.msg_namelen)?;
+        if dest.sin_family != AF_INET as u16 {
             return Err(SyscallError::EAFNOSUPPORT);
         }
-        let dst_port = dest6.port();
+        let dst_port = dest.port();
         if dst_port == 0 {
             return Err(SyscallError::EINVAL);
         }
-        let dst_ip6 = net::Ipv6Addr(dest6.sin6_addr);
+        let dst_ip = net::Ipv4Addr(dest.ip_bytes());
+
         let data = gather_iovecs_from_user(
             &iov_array,
             mm::HeapClass::SocketPayload,
             UDP_MAX_PAYLOAD,
             SyscallError::EMSGSIZE,
         )?;
-        if let Some(v4) = dst_ip6.to_ipv4_mapped() {
-            if socket.ipv6_v6only() {
-                return Err(SyscallError::ENETUNREACH);
+        send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
+    })();
+    if zerocopy_active {
+        if let Ok(sent) = send_res {
+            if sent > 0 {
+                let _ = socket.record_zerocopy_send(true);
             }
-            return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
         }
-        if dest6.sin6_scope_id != 0 {
-            let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
-        }
-        return net::socket_table()
-            .send_udp_v6_loopback_scoped(
-                &socket,
-                &ctx,
-                cap_id,
-                dst_ip6,
-                dst_port,
-                Some(dest6.sin6_scope_id),
-                &data,
-            )
-            .map_err(socket_error_to_syscall);
     }
-
-    let dest = read_sockaddr_in(hdr.msg_name as *const SockAddrIn, hdr.msg_namelen)?;
-    if dest.sin_family != AF_INET as u16 {
-        return Err(SyscallError::EAFNOSUPPORT);
-    }
-    let dst_port = dest.port();
-    if dst_port == 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let dst_ip = net::Ipv4Addr(dest.ip_bytes());
-
-    let data = gather_iovecs_from_user(
-        &iov_array,
-        mm::HeapClass::SocketPayload,
-        UDP_MAX_PAYLOAD,
-        SyscallError::EMSGSIZE,
-    )?;
-    send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
+    send_res
 }
 
 /// sys_recvmsg - Receive message from a socket into scatter-gather `msghdr` (syscall 47).
@@ -5519,21 +5550,74 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
             Some(msg),
         );
     }
-    if flag_bits & !MSG_DONTWAIT != 0 {
+    if flag_bits & !(MSG_DONTWAIT | MSG_ERRQUEUE) != 0 {
         return Err(SyscallError::EINVAL);
     }
 
     // Validate fd first so bad fds report EBADF/ENOTSOCK before msghdr checks.
-    let (_cap_id, _socket_id, _nonblock) = socket_handle_from_fd(fd)?;
+    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
 
     let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
-
-    // ancillary/control messages are not supported yet.
-    if hdr.msg_controllen != 0 {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
     if (hdr.msg_namelen as i32) < 0 {
         return Err(SyscallError::EINVAL);
+    }
+
+    // Linux `MSG_ERRQUEUE` (always non-blocking): pop pending `MSG_ZEROCOPY`
+    // completion notifications and serialize `cmsghdr + sock_extended_err`.
+    if (flag_bits & MSG_ERRQUEUE) != 0 {
+        let (entry, socket) = resolve_socket(cap_id, socket_id)?;
+        if !entry.rights.allows(cap::CapRights::READ) {
+            return Err(SyscallError::EACCES);
+        }
+        let base = msg as usize;
+        let ctrl_len_ptr = base
+            .checked_add(core::mem::offset_of!(MsgHdr, msg_controllen))
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+        let flags_ptr = base
+            .checked_add(core::mem::offset_of!(MsgHdr, msg_flags))
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+        validate_user_ptr_mut(ctrl_len_ptr, 8)?;
+        validate_user_ptr_mut(flags_ptr, 4)?;
+        let name_len_ptr = if !hdr.msg_name.is_null() {
+            let p = base
+                .checked_add(core::mem::offset_of!(MsgHdr, msg_namelen))
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
+            validate_user_ptr_mut(p, 4)?;
+            Some(p)
+        } else {
+            None
+        };
+        if hdr.msg_controllen >= ZEROCOPY_ERRQUEUE_CMSG_LEN {
+            if hdr.msg_control.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            validate_user_ptr_mut(hdr.msg_control, ZEROCOPY_ERRQUEUE_CMSG_LEN)?;
+        }
+
+        let Some(notif) = socket.pop_zerocopy_completion() else {
+            return Err(SyscallError::EAGAIN);
+        };
+        let encoded = encode_zerocopy_errqueue_cmsg(socket.domain, notif);
+        let (out_ctrl_len, out_flags) = if hdr.msg_controllen >= ZEROCOPY_ERRQUEUE_CMSG_LEN {
+            if let Err(err) = copy_to_user(hdr.msg_control, &encoded) {
+                socket.restore_zerocopy_front(notif);
+                return Err(err);
+            }
+            (ZEROCOPY_ERRQUEUE_CMSG_LEN, MSG_ERRQUEUE as i32)
+        } else {
+            (0usize, (MSG_ERRQUEUE | MSG_CTRUNC) as i32)
+        };
+        if let Some(p) = name_len_ptr {
+            let _ = copy_to_user(p, &0u32.to_ne_bytes());
+        }
+        copy_to_user(ctrl_len_ptr, &out_ctrl_len.to_ne_bytes())?;
+        copy_to_user(flags_ptr, &out_flags.to_ne_bytes())?;
+        return Ok(0);
+    }
+
+    // ancillary/control messages are not supported yet for non-errqueue INET recvmsg.
+    if hdr.msg_controllen != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
     }
 
     let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
@@ -5575,7 +5659,7 @@ fn validate_socket_fd_for_mmsg(fd: i32) -> Result<bool, SyscallError> {
 /// occurs after at least one message has been sent, returns the number of
 /// messages already transmitted (Linux semantics).
 pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32) -> SyscallResult {
-    if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 {
+    if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_ZEROCOPY)) != 0 {
         return Err(SyscallError::EINVAL);
     }
     let _ = validate_socket_fd_for_mmsg(fd)?;
@@ -6802,6 +6886,18 @@ pub(super) fn sys_setsockopt(
             socket.set_keepalive(val != 0);
             Ok(0)
         }
+        (SOL_SOCKET, SO_ZEROCOPY) => {
+            let is_tcp =
+                socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+            let is_udp =
+                socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
+            if !is_tcp && !is_udp {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let val = read_i32_opt()?;
+            socket.set_zerocopy(val != 0);
+            Ok(0)
+        }
         (SOL_SOCKET, SO_RCVBUF) => {
             let val = read_i32_opt()?;
             let size = if val < 0 { 0u32 } else { val as u32 };
@@ -7418,6 +7514,7 @@ pub(super) fn sys_getsockopt(
         (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
         (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
+        (SOL_SOCKET, SO_ZEROCOPY) => write_i32(i32::from(socket.zerocopy())),
         (SOL_SOCKET, SO_RCVBUF) => write_i32(socket.rcvbuf() as i32),
         (SOL_SOCKET, SO_SNDBUF) => write_i32(socket.sndbuf() as i32),
         (SOL_SOCKET, SO_TYPE) => {
@@ -8698,4 +8795,91 @@ fn resolve_local_ip_ifindex_in_ns(ns_id: u64, ip: net::Ipv4Addr) -> Option<u32> 
         }
     }
     None
+}
+
+/// Byte length of one `MSG_ERRQUEUE` `SO_EE_ORIGIN_ZEROCOPY` control message
+/// (`sizeof(cmsghdr) + sizeof(sock_extended_err) = 16 + 16 = 32` bytes).
+pub(super) const ZEROCOPY_ERRQUEUE_CMSG_LEN: usize =
+    core::mem::size_of::<CMsgHdr>() + core::mem::size_of::<SockExtendedErr>();
+
+/// Serialize a [`net::ZeroCopyNotification`] into the exact Linux x86_64
+/// `cmsghdr + sock_extended_err` ABI buffer for `recvmsg(MSG_ERRQUEUE)`.
+pub(super) fn encode_zerocopy_errqueue_cmsg(
+    domain: net::SocketDomain,
+    notif: net::ZeroCopyNotification,
+) -> [u8; ZEROCOPY_ERRQUEUE_CMSG_LEN] {
+    let (level, cmsg_type) = match domain {
+        net::SocketDomain::Inet6 => (IPPROTO_IPV6, IPV6_RECVERR),
+        net::SocketDomain::Inet4 => (IPPROTO_IP, IP_RECVERR),
+    };
+    let mut out = [0u8; ZEROCOPY_ERRQUEUE_CMSG_LEN];
+    out[0..8].copy_from_slice(&ZEROCOPY_ERRQUEUE_CMSG_LEN.to_ne_bytes());
+    out[8..12].copy_from_slice(&level.to_ne_bytes());
+    out[12..16].copy_from_slice(&cmsg_type.to_ne_bytes());
+    // sock_extended_err: ee_errno=0, ee_origin=SO_EE_ORIGIN_ZEROCOPY, ee_type=0,
+    // ee_code=SO_EE_CODE_ZEROCOPY_COPIED (if copied), ee_pad=0, ee_info=lo, ee_data=hi.
+    out[16..20].copy_from_slice(&0u32.to_ne_bytes());
+    out[20] = SO_EE_ORIGIN_ZEROCOPY;
+    out[21] = 0;
+    out[22] = if notif.copied {
+        SO_EE_CODE_ZEROCOPY_COPIED
+    } else {
+        0
+    };
+    out[23] = 0;
+    out[24..28].copy_from_slice(&notif.lo.to_ne_bytes());
+    out[28..32].copy_from_slice(&notif.hi.to_ne_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zerocopy_errqueue_cmsg_matches_linux_x86_64_abi() {
+        let notif = net::ZeroCopyNotification {
+            lo: 4,
+            hi: 9,
+            copied: true,
+        };
+        let v4 = encode_zerocopy_errqueue_cmsg(net::SocketDomain::Inet4, notif);
+        assert_eq!(v4.len(), 32);
+        assert_eq!(usize::from_ne_bytes(v4[0..8].try_into().unwrap()), 32);
+        assert_eq!(
+            i32::from_ne_bytes(v4[8..12].try_into().unwrap()),
+            IPPROTO_IP
+        );
+        assert_eq!(
+            i32::from_ne_bytes(v4[12..16].try_into().unwrap()),
+            IP_RECVERR
+        );
+        assert_eq!(u32::from_ne_bytes(v4[16..20].try_into().unwrap()), 0);
+        assert_eq!(v4[20], SO_EE_ORIGIN_ZEROCOPY);
+        assert_eq!(v4[21], 0);
+        assert_eq!(v4[22], SO_EE_CODE_ZEROCOPY_COPIED);
+        assert_eq!(v4[23], 0);
+        assert_eq!(u32::from_ne_bytes(v4[24..28].try_into().unwrap()), 4);
+        assert_eq!(u32::from_ne_bytes(v4[28..32].try_into().unwrap()), 9);
+
+        let v6 = encode_zerocopy_errqueue_cmsg(
+            net::SocketDomain::Inet6,
+            net::ZeroCopyNotification {
+                lo: 12,
+                hi: 12,
+                copied: false,
+            },
+        );
+        assert_eq!(
+            i32::from_ne_bytes(v6[8..12].try_into().unwrap()),
+            IPPROTO_IPV6
+        );
+        assert_eq!(
+            i32::from_ne_bytes(v6[12..16].try_into().unwrap()),
+            IPV6_RECVERR
+        );
+        assert_eq!(v6[22], 0);
+        assert_eq!(u32::from_ne_bytes(v6[24..28].try_into().unwrap()), 12);
+        assert_eq!(u32::from_ne_bytes(v6[28..32].try_into().unwrap()), 12);
+    }
 }

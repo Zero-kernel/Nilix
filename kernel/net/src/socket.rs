@@ -2156,6 +2156,115 @@ pub struct SockPollReadiness {
     pub rdhup: bool,
 }
 
+/// Capacity of the per-socket zero-copy completion error queue (`MSG_ERRQUEUE`).
+pub const ZERO_COPY_ERRQUEUE_CAP: usize = 32;
+
+/// One coalesced `MSG_ZEROCOPY` completion range (`ee_info = lo`, `ee_data = hi`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZeroCopyNotification {
+    /// First notification counter in this range (`ee_info`).
+    pub lo: u32,
+    /// Last notification counter in this range, inclusive (`ee_data`).
+    pub hi: u32,
+    /// True if any send in this range fell back to a kernel copy (`SO_EE_CODE_ZEROCOPY_COPIED`).
+    pub copied: bool,
+}
+
+/// Zero-heap inline FIFO ring for `SO_ZEROCOPY` / `MSG_ERRQUEUE` completions.
+///
+/// Adjacent notification IDs (`tail.hi.wrapping_add(1) == id`) are coalesced
+/// into a single `[lo..=hi]` range entry (matching Linux `sock_zerocopy_callback`).
+#[derive(Debug)]
+pub struct ZeroCopyErrQueue {
+    entries: [ZeroCopyNotification; ZERO_COPY_ERRQUEUE_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl ZeroCopyErrQueue {
+    /// Create an empty zero-copy error queue.
+    pub const fn new() -> Self {
+        Self {
+            entries: [ZeroCopyNotification {
+                lo: 0,
+                hi: 0,
+                copied: false,
+            }; ZERO_COPY_ERRQUEUE_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Push one completion ID, coalescing contiguous ranges onto the tail entry.
+    /// Returns `false` only if the ring is full and `id` is non-contiguous with the tail.
+    pub fn push(&mut self, id: u32, copied: bool) -> bool {
+        if self.len > 0 {
+            let tail_idx = (self.head + self.len - 1) % ZERO_COPY_ERRQUEUE_CAP;
+            let tail = &mut self.entries[tail_idx];
+            if tail.hi.wrapping_add(1) == id {
+                tail.hi = id;
+                tail.copied |= copied;
+                return true;
+            }
+        }
+        if self.len >= ZERO_COPY_ERRQUEUE_CAP {
+            return false;
+        }
+        let slot = (self.head + self.len) % ZERO_COPY_ERRQUEUE_CAP;
+        self.entries[slot] = ZeroCopyNotification {
+            lo: id,
+            hi: id,
+            copied,
+        };
+        self.len += 1;
+        true
+    }
+
+    /// Pop the oldest pending zero-copy notification range.
+    pub fn pop(&mut self) -> Option<ZeroCopyNotification> {
+        if self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.head];
+        self.head = (self.head + 1) % ZERO_COPY_ERRQUEUE_CAP;
+        self.len -= 1;
+        Some(entry)
+    }
+
+    /// Re-insert a previously popped notification at the head (rollback on `EFAULT`).
+    pub fn push_front(&mut self, entry: ZeroCopyNotification) -> bool {
+        if self.len >= ZERO_COPY_ERRQUEUE_CAP {
+            return false;
+        }
+        self.head = (self.head + ZERO_COPY_ERRQUEUE_CAP - 1) % ZERO_COPY_ERRQUEUE_CAP;
+        self.entries[self.head] = entry;
+        self.len += 1;
+        true
+    }
+
+    /// Return `true` if pushing `next_id` can succeed (either by coalescing or free slot).
+    #[inline]
+    pub fn can_accept(&self, next_id: u32) -> bool {
+        if self.len < ZERO_COPY_ERRQUEUE_CAP {
+            return true;
+        }
+        let tail_idx = (self.head + self.len - 1) % ZERO_COPY_ERRQUEUE_CAP;
+        self.entries[tail_idx].hi.wrapping_add(1) == next_id
+    }
+
+    /// True when no completion notifications are pending.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of queued notification ranges.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
 /// Per-socket state backing a capability handle.
 ///
 /// This structure is wrapped in `Arc` and stored in the capability table.
@@ -2294,6 +2403,14 @@ pub struct SocketState {
     opt_tcp_cc: AtomicU8,
     /// SOL_UDP / UDP_SEGMENT GSO segment size in bytes (0 = disabled)
     opt_udp_gso_size: AtomicU16,
+    /// SOL_SOCKET / SO_ZEROCOPY toggle (default false)
+    opt_zerocopy: AtomicBool,
+    /// Monotonic per-socket `MSG_ZEROCOPY` notification counter (`ee_info`/`ee_data`).
+    zc_next_id: AtomicU32,
+    /// Lock-free indicator that `zc_errqueue` is non-empty (for `POLLERR`).
+    zc_errqueue_pending: AtomicBool,
+    /// Inline FIFO ring of pending `MSG_ZEROCOPY` completion notifications (`MSG_ERRQUEUE`).
+    zc_errqueue: Mutex<ZeroCopyErrQueue>,
     /// IPPROTO_TCP / TCP_FASTOPEN server pending-TFO queue limit (0 = disabled)
     opt_tcp_fastopen_qlen: AtomicU32,
     /// IPPROTO_TCP / TCP_FASTOPEN_CONNECT client TFO toggle
@@ -2409,6 +2526,10 @@ impl SocketState {
             opt_ipv6_tclass: AtomicU8::new(0),
             opt_tcp_cc: AtomicU8::new(crate::tcp::default_congestion_algorithm().as_u8()),
             opt_udp_gso_size: AtomicU16::new(0),
+            opt_zerocopy: AtomicBool::new(false),
+            zc_next_id: AtomicU32::new(0),
+            zc_errqueue_pending: AtomicBool::new(false),
+            zc_errqueue: Mutex::new(ZeroCopyErrQueue::new()),
             opt_tcp_fastopen_qlen: AtomicU32::new(0),
             opt_tcp_fastopen_connect: AtomicBool::new(false),
             deferred_tfo_connect: Mutex::new(None),
@@ -2853,6 +2974,92 @@ impl SocketState {
     #[inline]
     pub fn set_udp_gso_size(&self, gso_size: u16) {
         self.opt_udp_gso_size.store(gso_size, Ordering::Relaxed);
+    }
+
+    /// SOL_SOCKET / SO_ZEROCOPY toggle.
+    #[inline]
+    pub fn zerocopy(&self) -> bool {
+        self.opt_zerocopy.load(Ordering::Acquire)
+    }
+
+    /// Set SOL_SOCKET / SO_ZEROCOPY toggle.
+    #[inline]
+    pub fn set_zerocopy(&self, enabled: bool) {
+        self.opt_zerocopy.store(enabled, Ordering::Release);
+    }
+
+    /// Allocate the next monotonic per-socket `MSG_ZEROCOPY` notification ID.
+    #[inline]
+    pub fn alloc_zerocopy_id(&self) -> u32 {
+        // lint-fetch-add: allow (monotonic per-socket MSG_ZEROCOPY completion ID)
+        self.zc_next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Enqueue a `MSG_ZEROCOPY` completion notification into `MSG_ERRQUEUE` and
+    /// wake any waiters polling for `POLLERR`.
+    pub fn push_zerocopy_completion(&self, id: u32, copied: bool) -> bool {
+        let ok = {
+            let mut q = self.zc_errqueue.lock();
+            let pushed = q.push(id, copied);
+            if pushed {
+                self.zc_errqueue_pending.store(true, Ordering::Release);
+            }
+            pushed
+        };
+        if ok {
+            self.waiters.wake_all();
+        }
+        ok
+    }
+
+    /// Atomically allocate the next monotonic `MSG_ZEROCOPY` ID and enqueue its
+    /// completion under the errqueue lock so concurrent senders always coalesce
+    /// in strict sequence order.
+    pub fn record_zerocopy_send(&self, copied: bool) -> Option<u32> {
+        let id = {
+            let mut q = self.zc_errqueue.lock();
+            let next_id = self.zc_next_id.load(Ordering::Relaxed);
+            if !q.push(next_id, copied) {
+                return None;
+            }
+            self.zc_next_id
+                .store(next_id.wrapping_add(1), Ordering::Relaxed);
+            self.zc_errqueue_pending.store(true, Ordering::Release);
+            next_id
+        };
+        self.waiters.wake_all();
+        Some(id)
+    }
+
+    /// Check whether the zero-copy errqueue can accept the next monotonic ID.
+    pub fn can_accept_zerocopy_completion(&self) -> bool {
+        let q = self.zc_errqueue.lock();
+        let next_id = self.zc_next_id.load(Ordering::Relaxed);
+        q.can_accept(next_id)
+    }
+
+    /// Re-insert a popped completion at the front of the errqueue (rollback on `EFAULT`).
+    pub fn restore_zerocopy_front(&self, entry: ZeroCopyNotification) {
+        let mut q = self.zc_errqueue.lock();
+        if q.push_front(entry) {
+            self.zc_errqueue_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Pop the next coalesced `MSG_ZEROCOPY` completion notification from `MSG_ERRQUEUE`.
+    pub fn pop_zerocopy_completion(&self) -> Option<ZeroCopyNotification> {
+        let mut q = self.zc_errqueue.lock();
+        let entry = q.pop();
+        if q.is_empty() {
+            self.zc_errqueue_pending.store(false, Ordering::Release);
+        }
+        entry
+    }
+
+    /// Fast lock-free check whether `MSG_ERRQUEUE` has pending notifications (`POLLERR`).
+    #[inline]
+    pub fn has_errqueue_pending(&self) -> bool {
+        self.zc_errqueue_pending.load(Ordering::Acquire)
     }
 
     /// Current TCP pacing rate in bytes/sec derived from the attached TCB
@@ -3557,7 +3764,7 @@ impl SocketState {
                             readable,
                             writable,
                             hup: false,
-                            err: false,
+                            err: self.has_errqueue_pending(),
                             rdhup: cb.fin_received,
                         }
                     }
@@ -3568,7 +3775,7 @@ impl SocketState {
                 readable: !self.rx_queue.lock().is_empty(),
                 writable: true,
                 hup: false,
-                err: false,
+                err: self.has_errqueue_pending(),
                 rdhup: false,
             },
         }
@@ -10171,8 +10378,9 @@ impl SocketTable {
 
         tcp_state.control.snd_nxt = base_seq.wrapping_add(offset as u32);
 
-        // Record activity timestamp for idle detection (RFC 2861)
+        // Record activity timestamp for idle detection (RFC 2861) and arm RFC 8985 TLP.
         tcp_state.control.last_activity = now_ms;
+        tcp_state.control.arm_tlp_timer(now_ms);
 
         drop(guard);
 
@@ -14744,12 +14952,16 @@ impl SocketTable {
                     return Some(dup_ack);
                 }
 
-                // RFC 6675: Update sender SACK scoreboard in closing states,
+                // RFC 6675 + RFC 8985 RACK: Update sender SACK scoreboard in closing states,
                 // so retransmit timer selects the right segment if data remains.
+                let now_ms = self.time_wait_now();
                 if tcp_state.control.sack_enabled() && !options.sack_blocks.is_empty() {
-                    tcp_state.control.process_sack_blocks(&options.sack_blocks);
+                    tcp_state
+                        .control
+                        .process_sack_blocks_at(&options.sack_blocks, now_ms);
                     tcp_state.control.sack_mark_lost();
                 }
+                let _ = tcp_state.control.rack_detect_loss(now_ms);
 
                 // Check if our FIN was ACKed
                 let acked_fin = seq_ge(header.ack_num, tcp_state.control.snd_nxt);
@@ -15147,11 +15359,15 @@ impl SocketTable {
                     return Some(dup_ack);
                 }
 
-                // RFC 6675: Update sender SACK scoreboard in FIN_WAIT_2.
+                // RFC 6675 + RFC 8985 RACK: Update sender SACK scoreboard in FIN_WAIT_2.
+                let now_ms = self.time_wait_now();
                 if tcp_state.control.sack_enabled() && !options.sack_blocks.is_empty() {
-                    tcp_state.control.process_sack_blocks(&options.sack_blocks);
+                    tcp_state
+                        .control
+                        .process_sack_blocks_at(&options.sack_blocks, now_ms);
                     tcp_state.control.sack_mark_lost();
                 }
+                let _ = tcp_state.control.rack_detect_loss(now_ms);
 
                 let mut data_received = false;
                 // Track OOO-drain-delivered FIN for wake side effects.
@@ -15514,12 +15730,16 @@ impl SocketTable {
                     return Some(dup_ack);
                 }
 
-                // RFC 6675: Update sender SACK scoreboard in CLOSE_WAIT.
+                // RFC 6675 + RFC 8985 RACK: Update sender SACK scoreboard in CLOSE_WAIT.
                 // Data may still be sent in this state (application has not closed yet).
+                let now_ms = self.time_wait_now();
                 if tcp_state.control.sack_enabled() && !options.sack_blocks.is_empty() {
-                    tcp_state.control.process_sack_blocks(&options.sack_blocks);
+                    tcp_state
+                        .control
+                        .process_sack_blocks_at(&options.sack_blocks, now_ms);
                     tcp_state.control.sack_mark_lost();
                 }
+                let _ = tcp_state.control.rack_detect_loss(now_ms);
 
                 // In CLOSE_WAIT, we don't expect more data but still ACK segments
                 if !payload.is_empty() || (header.flags & TCP_FLAG_FIN != 0) {
@@ -16868,12 +17088,13 @@ impl SocketTable {
         // Process ACK and get update info
         let ack_update = handle_ack(tcb, ack_num, now_ms);
 
-        // RFC 2018 / RFC 6675: Process incoming SACK blocks on the sender scoreboard.
-        // Mark segments as SACKed, update highest_sacked, then detect lost segments.
+        // RFC 2018 / RFC 6675 / RFC 8985: Process incoming SACK blocks and RACK
+        // time-based loss detection on the sender scoreboard.
         if tcb.sack_enabled() && !sack_blocks.is_empty() {
-            tcb.process_sack_blocks(sack_blocks);
+            tcb.process_sack_blocks_at(sack_blocks, now_ms);
             tcb.sack_mark_lost();
         }
+        let (rack_marked, _) = tcb.rack_detect_loss(now_ms);
 
         // RFC 5681 §3.2: Duplicate ACK definition — a pure duplicate ACK must:
         // 1. Have the same acknowledgment number as a previous ACK (ack_update.duplicate)
@@ -16919,6 +17140,7 @@ impl SocketTable {
         // FastRetransmit/RetransmitNext select new work. A previously failed
         // NewReno retransmission remains an explicit per-segment task and is
         // retried on the next ACK even when this ACK has no new CC action.
+        let mut rack_triggered = false;
         let action_idx = if matches!(
             action,
             CongestionAction::FastRetransmit | CongestionAction::RetransmitNext
@@ -16941,9 +17163,23 @@ impl SocketTable {
             } else {
                 first_eligible
             }
+        } else if rack_marked > 0 {
+            let idx = tcb.sack_find_lost_segment().filter(|idx| {
+                tcb.send_buffer
+                    .get(*idx)
+                    .map(|segment| !segment.retransmit_in_flight && segment.retry_due(now_ms))
+                    .unwrap_or(false)
+            });
+            if idx.is_some() {
+                rack_triggered = true;
+            }
+            idx
         } else {
             None
         };
+        if rack_triggered {
+            tcb.note_rack_retransmit();
+        }
         let retransmit_idx = if tcb.snd_wnd == 0 {
             None
         } else {
@@ -17573,6 +17809,12 @@ impl SocketTable {
                         // 2. Enter loss recovery
                         // 3. Build retransmit segment with mutable borrow
                         let zero_window = tcp_state.control.snd_wnd == 0;
+                        if !zero_window
+                            && tcp_state.control.rack_loss_timer_ms > 0
+                            && current_time_ms >= tcp_state.control.rack_loss_timer_ms
+                        {
+                            let _ = tcp_state.control.rack_detect_loss(current_time_ms);
+                        }
                         let pending_idx = if zero_window {
                             None
                         } else {
@@ -17580,6 +17822,15 @@ impl SocketTable {
                                 seg.retransmit_pending
                                     && !seg.retransmit_in_flight
                                     && seg.retry_due(current_time_ms)
+                            })
+                        };
+                        let rack_idx = if zero_window || pending_idx.is_some() {
+                            None
+                        } else {
+                            tcp_state.control.sack_find_lost_segment().filter(|idx| {
+                                tcp_state.control.send_buffer.get(*idx).is_some_and(|seg| {
+                                    !seg.retransmit_in_flight && seg.retry_due(current_time_ms)
+                                })
                             })
                         };
                         let rto_idx = tcp_state
@@ -17593,10 +17844,22 @@ impl SocketTable {
                                     && current_time_ms.saturating_sub(seg.sent_at) >= rto
                             })
                             .map(|_| 0);
-                        let retransmit_idx = pending_idx.or(rto_idx);
+                        let tlp_idx = if zero_window
+                            || pending_idx.is_some()
+                            || rack_idx.is_some()
+                            || rto_idx.is_some()
+                        {
+                            None
+                        } else {
+                            tcp_state.control.peek_tlp_due(current_time_ms)
+                        };
+                        let retransmit_idx = pending_idx.or(rack_idx).or(rto_idx).or(tlp_idx);
 
                         if let Some(retransmit_idx) = retransmit_idx {
-                            let is_pending = pending_idx == Some(retransmit_idx);
+                            let is_rack = rack_idx == Some(retransmit_idx);
+                            let is_tlp = tlp_idx == Some(retransmit_idx);
+                            let is_pending =
+                                pending_idx == Some(retransmit_idx) || is_rack || is_tlp;
                             // Reserve the deferred-work slot and build the packet before
                             // advancing RTO/retry state. OOM leaves the segment eligible
                             // for the blocking retry instead of recording a send that
@@ -17665,6 +17928,11 @@ impl SocketTable {
                             };
                             if prepared.is_some() {
                                 tcp_state.control.record_ack_sent();
+                                if is_rack {
+                                    tcp_state.control.note_rack_retransmit();
+                                } else if is_tlp {
+                                    tcp_state.control.commit_tlp_probe();
+                                }
                             }
 
                             if let Some(seg_bytes) = prepared {
@@ -18130,6 +18398,12 @@ impl SocketTable {
                             let advertised_wnd = Self::current_adv_window(&tcp_state.control);
 
                             let zero_window = tcp_state.control.snd_wnd == 0;
+                            if !zero_window
+                                && tcp_state.control.rack_loss_timer_ms > 0
+                                && current_time_ms >= tcp_state.control.rack_loss_timer_ms
+                            {
+                                let _ = tcp_state.control.rack_detect_loss(current_time_ms);
+                            }
                             let pending_idx = if zero_window {
                                 None
                             } else {
@@ -18137,6 +18411,15 @@ impl SocketTable {
                                     seg.retransmit_pending
                                         && !seg.retransmit_in_flight
                                         && seg.retry_due(current_time_ms)
+                                })
+                            };
+                            let rack_idx = if zero_window || pending_idx.is_some() {
+                                None
+                            } else {
+                                tcp_state.control.sack_find_lost_segment().filter(|idx| {
+                                    tcp_state.control.send_buffer.get(*idx).is_some_and(|seg| {
+                                        !seg.retransmit_in_flight && seg.retry_due(current_time_ms)
+                                    })
                                 })
                             };
                             let rto_idx = tcp_state
@@ -18150,10 +18433,22 @@ impl SocketTable {
                                         && current_time_ms.saturating_sub(seg.sent_at) >= rto
                                 })
                                 .map(|_| 0);
-                            let retransmit_idx = pending_idx.or(rto_idx);
+                            let tlp_idx = if zero_window
+                                || pending_idx.is_some()
+                                || rack_idx.is_some()
+                                || rto_idx.is_some()
+                            {
+                                None
+                            } else {
+                                tcp_state.control.peek_tlp_due(current_time_ms)
+                            };
+                            let retransmit_idx = pending_idx.or(rack_idx).or(rto_idx).or(tlp_idx);
 
                             if let Some(retransmit_idx) = retransmit_idx {
-                                let is_pending = pending_idx == Some(retransmit_idx);
+                                let is_rack = rack_idx == Some(retransmit_idx);
+                                let is_tlp = tlp_idx == Some(retransmit_idx);
+                                let is_pending =
+                                    pending_idx == Some(retransmit_idx) || is_rack || is_tlp;
                                 let ts_opt = tcp_state.control.ts_enabled.then(|| {
                                     TcpOptionKind::Timestamps {
                                         ts_val: tcp_state.control.current_ts_val(current_time_ms),
@@ -18219,6 +18514,11 @@ impl SocketTable {
                                 };
                                 if prepared.is_some() {
                                     tcp_state.control.record_ack_sent();
+                                    if is_rack {
+                                        tcp_state.control.note_rack_retransmit();
+                                    } else if is_tlp {
+                                        tcp_state.control.commit_tlp_probe();
+                                    }
                                 }
 
                                 if let Some(seg_bytes) = prepared {
@@ -19777,10 +20077,6 @@ impl SocketTable {
             }
         };
 
-        // Construct and verify a real RFC 8200 IPv6 UDP datagram.
-        let udp_pkt =
-            crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, payload)
-                .map_err(|_| SocketError::InvalidState)?;
         let hop_limit = if is_multicast {
             sock.ipv6_multicast_hops()
         } else {
@@ -19795,6 +20091,76 @@ impl SocketTable {
             && !explicit_loopback_bind
             && mcast_scope > 1
             && hop_limit > 0;
+
+        // Linux `UDP_SEGMENT` (IPv6 USO): split oversized payloads into `gso_size`-byte
+        // IPv6 UDP datagrams before loopback or multicast wire dispatch.
+        let gso_size = sock.udp_gso_size();
+        if gso_size > 0 && payload.len() > usize::from(gso_size) {
+            let mss = usize::from(gso_size);
+            if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS
+                || crate::udp::UDP_HEADER_LEN + mss > usize::from(u16::MAX)
+            {
+                return Err(SocketError::MessageTooLarge);
+            }
+            let mut segs_sent = 0u64;
+            for chunk in payload.chunks(mss) {
+                let udp_pkt =
+                    crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, chunk)
+                        .map_err(|_| SocketError::InvalidState)?;
+                if send_on_wire {
+                    crate::stack::transmit_ipv6_multicast_udp(
+                        sock.net_ns_id.0,
+                        out_ifindex,
+                        src_ip6,
+                        dst_ip6,
+                        hop_limit,
+                        tclass,
+                        udp_pkt.as_slice(),
+                    )
+                    .map_err(|e| match e {
+                        crate::TxError::NoBuffers | crate::TxError::QueueFull => {
+                            SocketError::WouldBlock
+                        }
+                        crate::TxError::NoMemory => SocketError::NoMemory,
+                        crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                        _ => SocketError::InvalidState,
+                    })?;
+                    if sock.ipv6_multicast_loop() {
+                        let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                            sock.net_ns_id.0,
+                            out_ifindex,
+                            src_ip6,
+                            dst_ip6,
+                            crate::ipv6::IPV6_NEXT_UDP,
+                            hop_limit,
+                            tclass,
+                            udp_pkt.as_slice(),
+                        );
+                    }
+                } else if !is_multicast || sock.ipv6_multicast_loop() {
+                    let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                        sock.net_ns_id.0,
+                        out_ifindex,
+                        src_ip6,
+                        dst_ip6,
+                        crate::ipv6::IPV6_NEXT_UDP,
+                        hop_limit,
+                        tclass,
+                        udp_pkt.as_slice(),
+                    );
+                }
+                segs_sent += 1;
+            }
+            sock.tx_bytes
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            sock.tx_datagrams.fetch_add(segs_sent, Ordering::Relaxed);
+            return Ok(payload.len());
+        }
+
+        // Construct and verify a real RFC 8200 IPv6 UDP datagram.
+        let udp_pkt =
+            crate::udp::build_udp_datagram_v6(src_ip6, dst_ip6, src_port, dst_port, payload)
+                .map_err(|_| SocketError::InvalidState)?;
 
         if send_on_wire {
             // RFC 3493 §5.2: Transmit IPv6 multicast on the selected outgoing interface
@@ -25137,5 +25503,58 @@ mod tests {
 
         table.close(accepted.id);
         table.close(listener.id);
+    }
+
+    #[test]
+    fn zerocopy_errqueue_coalesces_ranges_and_signals_pollerr() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let sock = table
+            .create_udp_socket(test_label(), NamespaceId(7299))
+            .expect("create udp socket");
+
+        assert!(!sock.zerocopy());
+        assert!(!sock.has_errqueue_pending());
+        assert!(!sock.poll_readiness().err);
+
+        sock.set_zerocopy(true);
+        assert!(sock.zerocopy());
+
+        // Sequential IDs 0, 1, 2 coalesce into a single [0..=2] notification.
+        let id0 = sock.alloc_zerocopy_id();
+        let id1 = sock.alloc_zerocopy_id();
+        let id2 = sock.alloc_zerocopy_id();
+        assert_eq!((id0, id1, id2), (0, 1, 2));
+        assert!(sock.push_zerocopy_completion(id0, false));
+        assert!(sock.push_zerocopy_completion(id1, false));
+        assert!(sock.push_zerocopy_completion(id2, true));
+        // Non-contiguous ID 10 occupies a second ring slot.
+        assert!(sock.push_zerocopy_completion(10, false));
+
+        assert!(sock.has_errqueue_pending());
+        assert!(sock.poll_readiness().err);
+
+        assert_eq!(
+            sock.pop_zerocopy_completion(),
+            Some(ZeroCopyNotification {
+                lo: 0,
+                hi: 2,
+                copied: true,
+            })
+        );
+        assert!(sock.has_errqueue_pending());
+        assert_eq!(
+            sock.pop_zerocopy_completion(),
+            Some(ZeroCopyNotification {
+                lo: 10,
+                hi: 10,
+                copied: false,
+            })
+        );
+        assert!(!sock.has_errqueue_pending());
+        assert!(!sock.poll_readiness().err);
+        assert_eq!(sock.pop_zerocopy_completion(), None);
+
+        table.close(sock.id);
     }
 }

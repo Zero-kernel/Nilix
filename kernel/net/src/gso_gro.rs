@@ -12,6 +12,9 @@
 //!   - [`segment_udp_v4_gso`]: splits an Ethernet + IPv4 + UDP super-frame into
 //!     `gso_size`-byte datagrams, updating IPv4 total length, IPv4 ID, IPv4
 //!     header checksum, UDP length, and UDP checksum.
+//!   - [`segment_udp_v6_gso`]: splits an Ethernet + IPv6 + UDP super-frame into
+//!     `gso_size`-byte datagrams, updating IPv6 payload length, UDP length, and
+//!     RFC 8200 mandatory IPv6 UDP checksum.
 //! - **GRO**:
 //!   - [`GroTable`]: NAPI-scoped software TCPv4 / TCPv6 receive coalescer that
 //!     merges contiguous in-order same-flow TCP data segments within a single
@@ -27,7 +30,7 @@ use crate::tcp::{
     TCP_FLAG_ACK, TCP_FLAG_CWR, TCP_FLAG_ECE, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
     TCP_FLAG_SYN, TCP_FLAG_URG, TCP_HEADER_MIN_LEN, TCP_PROTO,
 };
-use crate::udp::{compute_udp_checksum, UDP_HEADER_LEN, UDP_PROTO};
+use crate::udp::{compute_udp_checksum, compute_udp_checksum_v6, UDP_HEADER_LEN, UDP_PROTO};
 
 /// Maximum concurrent TCP flows tracked inside a single NAPI [`GroTable`].
 pub const GRO_MAX_FLOWS: usize = 8;
@@ -413,6 +416,116 @@ pub fn segment_udp_v4_gso(
         seg_buf[udp_off + 6] = 0;
         seg_buf[udp_off + 7] = 0;
         let raw_csum = compute_udp_checksum(src_ip, dst_ip, &seg_buf[udp_off..total_frame_len]);
+        let udp_csum = if raw_csum == 0 { 0xffff } else { raw_csum };
+        seg_buf[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
+
+        emit(&seg_buf[..total_frame_len]);
+        offset += chunk_len;
+        seg_idx += 1;
+    }
+
+    Ok(seg_idx)
+}
+
+/// Split a single Ethernet + IPv6 + UDP super-frame (Linux `UDP_SEGMENT` / IPv6 USO)
+/// into datagrams of at most `gso_size` payload bytes each, recomputing IPv6
+/// payload length, UDP length, and RFC 8200 mandatory IPv6 UDP checksums.
+pub fn segment_udp_v6_gso(
+    frame: &[u8],
+    gso_size: u16,
+    emit: &mut dyn FnMut(&[u8]),
+) -> Result<usize, TxError> {
+    if gso_size == 0 || frame.len() < ETH_HEADER_SIZE + IPV6_HEADER_LEN + UDP_HEADER_LEN {
+        return Err(TxError::InvalidBuffer);
+    }
+    if u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV6 {
+        return Err(TxError::InvalidBuffer);
+    }
+    if (frame[ETH_HEADER_SIZE] >> 4) != 6 || frame[ETH_HEADER_SIZE + 6] != UDP_PROTO {
+        return Err(TxError::InvalidBuffer);
+    }
+    let udp_off = ETH_HEADER_SIZE + IPV6_HEADER_LEN;
+    let hdr_len = udp_off + UDP_HEADER_LEN;
+    let payload = &frame[hdr_len..];
+    let mss = usize::from(gso_size);
+
+    let mut src_bytes = [0u8; 16];
+    let mut dst_bytes = [0u8; 16];
+    src_bytes.copy_from_slice(&frame[ETH_HEADER_SIZE + 8..ETH_HEADER_SIZE + 24]);
+    dst_bytes.copy_from_slice(&frame[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40]);
+    let src_ip = Ipv6Addr(src_bytes);
+    let dst_ip = Ipv6Addr(dst_bytes);
+
+    if payload.len() <= mss {
+        if UDP_HEADER_LEN + payload.len() > usize::from(u16::MAX) {
+            return Err(TxError::InvalidBuffer);
+        }
+        let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
+        let mut heap_buf = if frame.len() > GSO_STACK_BUF_CAP {
+            Some(
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
+                    .map_err(|_| TxError::InvalidBuffer)?,
+            )
+        } else {
+            None
+        };
+        let seg_buf: &mut [u8] = match heap_buf.as_mut() {
+            Some(v) => v.as_mut_slice(),
+            None => &mut stack_buf[..frame.len()],
+        };
+        seg_buf.copy_from_slice(frame);
+        let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+        seg_buf[ETH_HEADER_SIZE + 4..ETH_HEADER_SIZE + 6].copy_from_slice(&udp_len.to_be_bytes());
+        seg_buf[udp_off + 4..udp_off + 6].copy_from_slice(&udp_len.to_be_bytes());
+        seg_buf[udp_off + 6] = 0;
+        seg_buf[udp_off + 7] = 0;
+        let raw_csum = compute_udp_checksum_v6(src_ip, dst_ip, &seg_buf[udp_off..]);
+        let udp_csum = if raw_csum == 0 { 0xffff } else { raw_csum };
+        seg_buf[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
+        emit(seg_buf);
+        return Ok(1);
+    }
+
+    if payload.len().div_ceil(mss) > UDP_GSO_MAX_SEGS {
+        return Err(TxError::InvalidBuffer);
+    }
+    let seg_cap = hdr_len.checked_add(mss).ok_or(TxError::InvalidBuffer)?;
+    if UDP_HEADER_LEN + mss > usize::from(u16::MAX) {
+        return Err(TxError::InvalidBuffer);
+    }
+
+    let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
+    let mut heap_buf = if seg_cap > GSO_STACK_BUF_CAP {
+        Some(
+            mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
+                .map_err(|_| TxError::InvalidBuffer)?,
+        )
+    } else {
+        None
+    };
+    let seg_buf: &mut [u8] = match heap_buf.as_mut() {
+        Some(v) => v.as_mut_slice(),
+        None => &mut stack_buf[..seg_cap],
+    };
+
+    let mut offset = 0usize;
+    let mut seg_idx = 0usize;
+    while offset < payload.len() {
+        let chunk_len = (payload.len() - offset).min(mss);
+        let total_frame_len = hdr_len + chunk_len;
+        let udp_len = (UDP_HEADER_LEN + chunk_len) as u16;
+
+        seg_buf[..hdr_len].copy_from_slice(&frame[..hdr_len]);
+        seg_buf[hdr_len..total_frame_len].copy_from_slice(&payload[offset..offset + chunk_len]);
+
+        // Update IPv6 payload length.
+        seg_buf[ETH_HEADER_SIZE + 4..ETH_HEADER_SIZE + 6].copy_from_slice(&udp_len.to_be_bytes());
+
+        // Update UDP length and mandatory IPv6 UDP checksum (RFC 8200: 0 -> 0xffff).
+        seg_buf[udp_off + 4..udp_off + 6].copy_from_slice(&udp_len.to_be_bytes());
+        seg_buf[udp_off + 6] = 0;
+        seg_buf[udp_off + 7] = 0;
+        let raw_csum = compute_udp_checksum_v6(src_ip, dst_ip, &seg_buf[udp_off..total_frame_len]);
         let udp_csum = if raw_csum == 0 { 0xffff } else { raw_csum };
         seg_buf[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
 
@@ -1114,5 +1227,53 @@ mod tests {
         gro.flush_all(|f, _| out.push(f.to_vec()));
         assert_eq!(out.len(), 2);
         assert_eq!(&out[1][54..], b"world");
+    }
+
+    #[test]
+    fn udp_v6_uso_segments_superframe_and_recomputes_ipv6_checksums() {
+        mm::publish_heap_budgets();
+        let src = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let dst = Ipv6Addr([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let payload: Vec<u8> = (0..550u32).map(|i| ((i * 5 + 3) & 0xff) as u8).collect();
+        let udp_off = ETH_HEADER_SIZE + IPV6_HEADER_LEN;
+        let hdr_len = udp_off + UDP_HEADER_LEN;
+        let mut frame = alloc::vec![0u8; hdr_len + payload.len()];
+        frame[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        frame[14] = 0x60;
+        let total_udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+        frame[18..20].copy_from_slice(&total_udp_len.to_be_bytes());
+        frame[20] = UDP_PROTO;
+        frame[21] = 64;
+        frame[22..38].copy_from_slice(&src.0);
+        frame[38..54].copy_from_slice(&dst.0);
+        frame[udp_off..udp_off + 2].copy_from_slice(&6000u16.to_be_bytes());
+        frame[udp_off + 2..udp_off + 4].copy_from_slice(&7000u16.to_be_bytes());
+        frame[udp_off + 4..udp_off + 6].copy_from_slice(&total_udp_len.to_be_bytes());
+        frame[hdr_len..].copy_from_slice(&payload);
+
+        let mut segs: Vec<Vec<u8>> = Vec::new();
+        let count =
+            segment_udp_v6_gso(&frame, 200, &mut |s| segs.push(s.to_vec())).expect("udpv6 uso");
+        assert_eq!(count, 3);
+        assert_eq!(segs[0].len(), hdr_len + 200);
+        assert_eq!(segs[1].len(), hdr_len + 200);
+        assert_eq!(segs[2].len(), hdr_len + 150);
+        assert_eq!(&segs[0][hdr_len..], &payload[0..200]);
+        assert_eq!(&segs[1][hdr_len..], &payload[200..400]);
+        assert_eq!(&segs[2][hdr_len..], &payload[400..550]);
+        for (idx, seg) in segs.iter().enumerate() {
+            let expected_udp_len = if idx < 2 { 208u16 } else { 158u16 };
+            assert_eq!(u16::from_be_bytes([seg[18], seg[19]]), expected_udp_len);
+            assert_eq!(
+                u16::from_be_bytes([seg[udp_off + 4], seg[udp_off + 5]]),
+                expected_udp_len
+            );
+            assert_ne!(u16::from_be_bytes([seg[udp_off + 6], seg[udp_off + 7]]), 0);
+            assert!(crate::udp::verify_udp_checksum_v6(
+                src,
+                dst,
+                &seg[udp_off..]
+            ));
+        }
     }
 }

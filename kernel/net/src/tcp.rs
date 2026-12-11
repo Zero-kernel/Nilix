@@ -1398,6 +1398,37 @@ pub struct TcpControlBlock {
     pub(crate) peer_ack_generation: u64,
     /// A keepalive probe is prepared and awaiting its queue result.
     pub(crate) keepalive_probe_in_flight: bool,
+
+    // -- RFC 8985 RACK-TLP (Recent ACKnowledgment & Tail Loss Probe) --
+    /// Whether RFC 8985 RACK-TLP time-based loss recovery is enabled.
+    pub rack_enabled: bool,
+    /// Transmission timestamp (ms) of the most recently delivered segment (`RACK.xmit_ts`).
+    pub rack_xmit_ms: u64,
+    /// End sequence number of the most recently delivered segment (`RACK.end_seq`).
+    pub rack_end_seq: u32,
+    /// RTT sample (µs) of the RACK reference delivery (`RACK.rtt`).
+    pub rack_rtt_us: u64,
+    /// Highest acknowledged/SACKed sequence number seen by RACK (`RACK.fack`).
+    pub rack_fack: u32,
+    /// Minimum observed RTT (µs) for reordering-window sizing (`RACK.min_rtt`).
+    pub rack_min_rtt_us: u64,
+    /// Current reordering window in microseconds (`RACK.reo_wnd`).
+    pub rack_reo_wnd_us: u64,
+    /// True once out-of-order delivery has been observed on this connection.
+    pub rack_reord_seen: bool,
+    /// Earliest wall-clock ms deadline when an unsacked earlier segment expires its
+    /// RACK reordering window (`0` when no reorder timer is armed).
+    pub rack_loss_timer_ms: u64,
+    /// Sequence watermark (`snd_nxt`) when the current TLP probe was emitted.
+    pub tlp_high_seq: u32,
+    /// True while an unacknowledged Tail Loss Probe is in flight.
+    pub tlp_probe_in_flight: bool,
+    /// Monotonic ms deadline for the next Tail Loss Probe (`0` when disarmed).
+    pub tlp_pto_deadline_ms: u64,
+    /// Total TLP probes emitted on this connection.
+    pub tlp_probes_sent: u32,
+    /// Total RACK-initiated retransmissions on this connection.
+    pub rack_retransmits: u32,
 }
 
 /// A TCP segment for buffering
@@ -1570,6 +1601,20 @@ impl TcpControlBlock {
             keepalive_probes_sent: 0,
             peer_ack_generation: 0,
             keepalive_probe_in_flight: false,
+            rack_enabled: true,
+            rack_xmit_ms: 0,
+            rack_end_seq: iss,
+            rack_rtt_us: 0,
+            rack_fack: iss,
+            rack_min_rtt_us: 0,
+            rack_reo_wnd_us: 0,
+            rack_reord_seen: false,
+            rack_loss_timer_ms: 0,
+            tlp_high_seq: iss,
+            tlp_probe_in_flight: false,
+            tlp_pto_deadline_ms: 0,
+            tlp_probes_sent: 0,
+            rack_retransmits: 0,
         }
     }
 
@@ -2153,6 +2198,13 @@ impl TcpControlBlock {
     /// This prevents CPU amplification where an attacker crafts ACKs with varied
     /// SACK ranges to trigger O(buffer_len * sack_blocks) processing per packet.
     pub fn process_sack_blocks(&mut self, blocks: &[SackBlock]) {
+        let now_ms = self.last_activity;
+        self.process_sack_blocks_at(blocks, now_ms);
+    }
+
+    /// Process incoming SACK blocks at explicit monotonic timestamp `now_ms`,
+    /// updating both the RFC 6675 SACK scoreboard and RFC 8985 RACK state.
+    pub fn process_sack_blocks_at(&mut self, blocks: &[SackBlock], now_ms: u64) {
         if blocks.is_empty() {
             return;
         }
@@ -2222,6 +2274,8 @@ impl TcpControlBlock {
         // Both send_buffer (sorted by seq) and merged blocks (sorted by left)
         // are traversed left-to-right, yielding O(n + m) after the sort.
         let mut bi = 0usize;
+        let mut rack_deliveries: [(u64, u32, bool); 16] = [(0, 0, false); 16];
+        let mut rack_delivery_len = 0usize;
         for seg in self.send_buffer.iter_mut() {
             let seg_left_rel = seg.seq.wrapping_sub(self.snd_una);
             let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
@@ -2235,10 +2289,32 @@ impl TcpControlBlock {
             if bi < merged_len {
                 let (bl, br) = merged[bi];
                 if bl <= seg_left_rel && seg_right_rel <= br {
+                    let newly_sacked = !seg.sacked;
                     seg.sacked = true;
                     seg.lost = false; // SACKed implies not lost
+                    if newly_sacked {
+                        if rack_delivery_len < rack_deliveries.len() {
+                            rack_deliveries[rack_delivery_len] =
+                                (seg.sent_at, seg_end, seg.retrans_count > 0);
+                            rack_delivery_len += 1;
+                        } else {
+                            // Keep the most recent delivery timestamp when >16 segments SACKed at once.
+                            let last = rack_deliveries.len() - 1;
+                            if seg.sent_at > rack_deliveries[last].0
+                                || (seg.sent_at == rack_deliveries[last].0
+                                    && seq_gt(seg_end, rack_deliveries[last].1))
+                            {
+                                rack_deliveries[last] =
+                                    (seg.sent_at, seg_end, seg.retrans_count > 0);
+                            }
+                        }
+                    }
                 }
             }
+        }
+
+        for &(sent_at, seg_end, retransmitted) in &rack_deliveries[..rack_delivery_len] {
+            self.rack_update_on_delivery(sent_at, seg_end, retransmitted, now_ms);
         }
     }
 
@@ -2308,6 +2384,253 @@ impl TcpControlBlock {
             .iter()
             .position(|seg| seg.lost && seg.retrans_count == 0)
     }
+
+    // ========================================================================
+    // RFC 8985 RACK-TLP (Time-Based Loss Detection & Tail Loss Probe)
+    // ========================================================================
+
+    /// Update RACK delivery reference state (`RACK.xmit_ts`, `RACK.end_seq`,
+    /// `RACK.rtt`, `RACK.fack`, and `RACK.reo_wnd`) when a segment ending at
+    /// `seg_end_seq` transmitted at `seg_xmit_ms` is ACKed or SACKed at `now_ms`.
+    pub fn rack_update_on_delivery(
+        &mut self,
+        seg_xmit_ms: u64,
+        seg_end_seq: u32,
+        retransmitted: bool,
+        now_ms: u64,
+    ) {
+        if !self.rack_enabled || seg_xmit_ms == 0 {
+            return;
+        }
+        let sample_rtt_us = now_ms.saturating_sub(seg_xmit_ms).saturating_mul(1_000);
+        // RFC 8985 §7.2: ignore ambiguous retransmission deliveries whose implied
+        // RTT is smaller than `min_rtt` (likely ACK of the original transmission).
+        if retransmitted {
+            if sample_rtt_us == 0
+                || (self.rack_min_rtt_us > 0 && sample_rtt_us < self.rack_min_rtt_us)
+            {
+                return;
+            }
+        }
+        if sample_rtt_us > 0 && (self.rack_min_rtt_us == 0 || sample_rtt_us < self.rack_min_rtt_us)
+        {
+            self.rack_min_rtt_us = sample_rtt_us;
+        }
+
+        // RFC 8985 §6.2: detect reordering whenever a delivered segment ends
+        // strictly before the highest acknowledged/SACKed sequence watermark.
+        if seq_gt(seg_end_seq, self.rack_fack) {
+            self.rack_fack = seg_end_seq;
+        } else if seq_lt(seg_end_seq, self.rack_fack) {
+            self.rack_reord_seen = true;
+        }
+
+        // Advance RACK reference timestamp / end_seq if this delivery was sent
+        // more recently (tie-breaking on higher end sequence number).
+        if seg_xmit_ms > self.rack_xmit_ms
+            || (seg_xmit_ms == self.rack_xmit_ms && seq_gt(seg_end_seq, self.rack_end_seq))
+        {
+            self.rack_xmit_ms = seg_xmit_ms;
+            self.rack_end_seq = seg_end_seq;
+            self.rack_rtt_us = if sample_rtt_us > 0 {
+                sample_rtt_us
+            } else {
+                self.srtt_us
+            };
+        }
+
+        self.rack_update_reorder_window();
+    }
+
+    /// Recompute `rack_reo_wnd_us` per RFC 8985 §6.2.
+    pub fn rack_update_reorder_window(&mut self) {
+        let min_rtt = if self.rack_min_rtt_us > 0 {
+            self.rack_min_rtt_us
+        } else {
+            self.srtt_us
+        };
+        let cap = self.srtt_us.max(min_rtt);
+        if !self.rack_reord_seen
+            && (self.dup_ack_count >= 3
+                || self.congestion_state == TcpCongestionState::FastRecovery)
+        {
+            self.rack_reo_wnd_us = 0;
+        } else if self.rack_reord_seen {
+            let expanded = (min_rtt / 2).max(2_000);
+            self.rack_reo_wnd_us = if cap > 0 {
+                expanded.min(cap.max(2_000))
+            } else {
+                expanded
+            };
+        } else {
+            let base = min_rtt / 4;
+            self.rack_reo_wnd_us = if cap > 0 { base.min(cap) } else { base };
+        }
+    }
+
+    /// Scan `send_buffer` for segments sent strictly earlier than
+    /// `(rack_xmit_ms, rack_end_seq)` whose reordering window has elapsed by
+    /// `now_ms`. Marks expired segments `lost = true` and returns
+    /// `(newly_marked_lost, next_reorder_timer_ms)`.
+    pub fn rack_detect_loss(&mut self, now_ms: u64) -> (usize, u64) {
+        if !self.rack_enabled || self.rack_xmit_ms == 0 || self.send_buffer.is_empty() {
+            self.rack_loss_timer_ms = 0;
+            return (0, 0);
+        }
+        self.rack_update_reorder_window();
+        let rack_rtt_ms = self.rack_rtt_us.div_ceil(1_000);
+        let reo_wnd_ms = self.rack_reo_wnd_us.div_ceil(1_000);
+
+        let mut newly_marked = 0usize;
+        let mut next_deadline_ms = 0u64;
+
+        for seg in self.send_buffer.iter_mut() {
+            if seg.sacked || seg.lost || seg.sent_at == 0 {
+                continue;
+            }
+            let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
+            let sent_earlier = seg.sent_at < self.rack_xmit_ms
+                || (seg.sent_at == self.rack_xmit_ms && seq_lt(seg_end, self.rack_end_seq));
+            if !sent_earlier {
+                continue;
+            }
+            let loss_time_ms = seg
+                .sent_at
+                .saturating_add(rack_rtt_ms)
+                .saturating_add(reo_wnd_ms);
+            if now_ms >= loss_time_ms {
+                seg.lost = true;
+                newly_marked += 1;
+            } else if next_deadline_ms == 0 || loss_time_ms < next_deadline_ms {
+                next_deadline_ms = loss_time_ms;
+            }
+        }
+
+        if newly_marked > 0 {
+            // lint-fetch-add: allow (monotonic RACK loss telemetry counter)
+            TCP_RACK_LOSS_MARKED.fetch_add(newly_marked as u64, Ordering::Relaxed);
+        }
+        self.rack_loss_timer_ms = next_deadline_ms;
+        (newly_marked, next_deadline_ms)
+    }
+
+    /// Compute the RFC 8985 §7.3 Tail Loss Probe Timeout (PTO) in milliseconds.
+    pub fn compute_tlp_pto_ms(&self) -> u64 {
+        if self.srtt_us == 0 {
+            return TCP_INITIAL_RTO_MS.min(self.rto_ms.max(TCP_MIN_RTO_MS));
+        }
+        let mut pto_us = self.srtt_us.saturating_mul(2);
+        // RFC 8985 §7.3: when only one segment is in flight, account for the
+        // peer's worst-case delayed ACK timer (WCDelAckT = 200 ms).
+        if self.send_buffer.len() == 1 {
+            let wc_delack = self
+                .srtt_us
+                .saturating_add(self.srtt_us / 2)
+                .saturating_add(200_000);
+            pto_us = pto_us.max(wc_delack);
+        }
+        let pto_ms = (pto_us / 1_000).max(10);
+        pto_ms.min(self.rto_ms.max(10))
+    }
+
+    /// Arm (or disarm) the RFC 8985 TLP timer at `now_ms`.
+    pub fn arm_tlp_timer(&mut self, now_ms: u64) {
+        if !self.rack_enabled
+            || self.state != TcpState::Established
+            || self.send_buffer.is_empty()
+            || self.tlp_probe_in_flight
+            || self.congestion_state == TcpCongestionState::FastRecovery
+        {
+            self.tlp_pto_deadline_ms = 0;
+            return;
+        }
+        self.tlp_pto_deadline_ms = now_ms.saturating_add(self.compute_tlp_pto_ms());
+    }
+
+    /// Peek whether a Tail Loss Probe is due at `now_ms` without mutating TCB state.
+    pub fn peek_tlp_due(&self, now_ms: u64) -> Option<usize> {
+        if !self.rack_enabled
+            || self.state != TcpState::Established
+            || self.tlp_probe_in_flight
+            || self.tlp_pto_deadline_ms == 0
+            || now_ms < self.tlp_pto_deadline_ms
+            || self.send_buffer.is_empty()
+            || self.congestion_state == TcpCongestionState::FastRecovery
+        {
+            return None;
+        }
+        self.send_buffer
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, seg)| !seg.sacked && !seg.retransmit_in_flight && seg.retry_due(now_ms))
+            .map(|(idx, _)| idx)
+    }
+
+    /// Commit an in-flight Tail Loss Probe after the wire packet is prepared.
+    pub fn commit_tlp_probe(&mut self) {
+        self.tlp_probe_in_flight = true;
+        self.tlp_high_seq = self.snd_nxt;
+        self.tlp_pto_deadline_ms = 0;
+        self.tlp_probes_sent = self.tlp_probes_sent.saturating_add(1);
+        record_tlp_probe();
+    }
+
+    /// Check whether a Tail Loss Probe is due at `now_ms`.
+    ///
+    /// When due, selects the highest-sequence unsacked segment in `send_buffer`,
+    /// marks `tlp_probe_in_flight = true`, records `tlp_high_seq = snd_nxt`,
+    /// increments telemetry counters, and returns `Some(seg_idx)`.
+    pub fn check_tlp_due(&mut self, now_ms: u64) -> Option<usize> {
+        let tail_idx = self.peek_tlp_due(now_ms)?;
+        self.commit_tlp_probe();
+        Some(tail_idx)
+    }
+
+    /// Record a RACK-initiated fast retransmission on this connection.
+    #[inline]
+    pub fn note_rack_retransmit(&mut self) {
+        self.rack_retransmits = self.rack_retransmits.saturating_add(1);
+        record_rack_retransmit();
+    }
+}
+
+/// Global TCP RACK-TLP telemetry snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpRackTlpStats {
+    /// Total segments marked lost by RACK time-based loss detection.
+    pub rack_loss_marked: u64,
+    /// Total RACK-initiated retransmissions.
+    pub rack_retransmits: u64,
+    /// Total Tail Loss Probe (TLP) probes emitted.
+    pub tlp_probes_sent: u64,
+}
+
+static TCP_RACK_LOSS_MARKED: AtomicU64 = AtomicU64::new(0);
+static TCP_RACK_RETRANSMITS: AtomicU64 = AtomicU64::new(0);
+static TCP_TLP_PROBES_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// Return a snapshot of global TCP RACK-TLP counters.
+pub fn tcp_rack_tlp_stats() -> TcpRackTlpStats {
+    TcpRackTlpStats {
+        rack_loss_marked: TCP_RACK_LOSS_MARKED.load(Ordering::Relaxed),
+        rack_retransmits: TCP_RACK_RETRANSMITS.load(Ordering::Relaxed),
+        tlp_probes_sent: TCP_TLP_PROBES_SENT.load(Ordering::Relaxed),
+    }
+}
+
+/// Record a global RACK retransmission.
+#[inline]
+pub fn record_rack_retransmit() {
+    // lint-fetch-add: allow (monotonic RACK retransmit telemetry counter)
+    TCP_RACK_RETRANSMITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a global TLP probe emission.
+#[inline]
+pub fn record_tlp_probe() {
+    // lint-fetch-add: allow (monotonic TLP probe telemetry counter)
+    TCP_TLP_PROBES_SENT.fetch_add(1, Ordering::Relaxed);
 }
 
 // ============================================================================
@@ -2433,6 +2756,10 @@ pub fn update_rtt(tcb: &mut TcpControlBlock, sample_us: u64) {
         return;
     }
 
+    if tcb.rack_min_rtt_us == 0 || sample_us < tcb.rack_min_rtt_us {
+        tcb.rack_min_rtt_us = sample_us;
+    }
+
     if tcb.srtt_us == 0 {
         // First RTT measurement (RFC 6298 Section 2.2)
         tcb.srtt_us = sample_us;
@@ -2554,6 +2881,9 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
             // Decrement byte counter to track cumulative buffer size.
             tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(seg.data.len());
 
+            // RFC 8985: record delivery timestamp for RACK loss detection.
+            tcb.rack_update_on_delivery(seg.sent_at, end_seq, seg.retrans_count > 0, now_ms);
+
             // Karn's algorithm: only sample RTT from non-retransmitted segments
             // This prevents RTT estimate corruption from ambiguous RTT samples
             if !rtt_sampled && seg.retrans_count == 0 {
@@ -2589,6 +2919,17 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
 
         // Update send unacknowledged pointer
         tcb.snd_una = ack_num;
+
+        // Clear any in-flight Tail Loss Probe once its high watermark is ACKed.
+        if tcb.tlp_probe_in_flight && seq_ge(ack_num, tcb.tlp_high_seq) {
+            tcb.tlp_probe_in_flight = false;
+        }
+        if tcb.send_buffer.is_empty() {
+            tcb.tlp_pto_deadline_ms = 0;
+            tcb.rack_loss_timer_ms = 0;
+        } else {
+            tcb.arm_tlp_timer(now_ms);
+        }
 
         // Reset consecutive retransmission counter on progress
         tcb.retries = 0;
@@ -3063,6 +3404,9 @@ pub fn handle_retransmission_timeout(tcb: &mut TcpControlBlock) {
     tcb.congestion_state = TcpCongestionState::SlowStart;
     tcb.recover = tcb.snd_nxt; // Reset recovery point
     tcb.dup_ack_count = 0;
+    tcb.tlp_probe_in_flight = false;
+    tcb.tlp_pto_deadline_ms = 0;
+    tcb.rack_loss_timer_ms = 0;
 }
 
 /// RFC 2861 idle cwnd validation to prevent stale bursts.
@@ -5381,5 +5725,138 @@ mod tests {
             tcb.cwnd > before,
             "Reno congestion avoidance must increase cwnd on new ACK"
         );
+    }
+
+    #[test]
+    fn tcp_rack_time_based_loss_detection_and_reorder_window() {
+        mm::publish_heap_budgets();
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 2, 15]),
+            41000,
+            Ipv4Addr([10, 0, 2, 2]),
+            443,
+            1000,
+        );
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 1000;
+        tcb.snd_nxt = 4000;
+        update_rtt(&mut tcb, 20_000); // 20 ms SRTT & min_rtt -> reo_wnd = 5 ms
+
+        let make_seg = |seq: u32, sent_at: u64| {
+            let mut data = AdmittedVec::new(HeapClass::SocketPayload);
+            let _ = data.try_extend_from_slice(&[0x5au8; 1000]);
+            TcpSegment {
+                seq,
+                data,
+                sent_at,
+                retrans_count: 0,
+                sacked: false,
+                lost: false,
+                retransmit_pending: false,
+                retransmit_in_flight: false,
+                retransmit_requires_rto: false,
+                tx_reject_count: 0,
+                retry_not_before_ms: 0,
+            }
+        };
+        // Three segments in flight: seg0 at t=100, seg1 at t=108, seg2 at t=110.
+        let _ = tcb.send_buffer.try_push(make_seg(1000, 100));
+        let _ = tcb.send_buffer.try_push(make_seg(2000, 108));
+        let _ = tcb.send_buffer.try_push(make_seg(3000, 110));
+        tcb.send_buffer_bytes = 3000;
+
+        // Only 1 SACK block arrives for seg2 at t=130 (RTT=20ms).
+        // Classic RFC 6675 needs 3 SACKed segments above seg0, so it marks nothing.
+        tcb.process_sack_blocks_at(
+            &[SackBlock {
+                left_edge: 3000,
+                right_edge: 4000,
+            }],
+            130,
+        );
+        tcb.sack_mark_lost();
+        assert!(!tcb.send_buffer[0].lost);
+        assert!(!tcb.send_buffer[1].lost);
+
+        // RACK detects seg0 as lost immediately (100 + 20 + 5 = 125 <= 130),
+        // while sparing seg1 (108 + 20 + 5 = 133 > 130) and arming its timer at 133.
+        let (marked, next_timer) = tcb.rack_detect_loss(130);
+        assert_eq!(marked, 1);
+        assert!(tcb.send_buffer[0].lost);
+        assert!(!tcb.send_buffer[1].lost);
+        assert_eq!(next_timer, 133);
+
+        // Once the reorder timer reaches 133 ms, seg1 is marked lost too.
+        let (marked2, next_timer2) = tcb.rack_detect_loss(133);
+        assert_eq!(marked2, 1);
+        assert!(tcb.send_buffer[1].lost);
+        assert_eq!(next_timer2, 0);
+
+        // Delivering an older segment after a higher sequence sets rack_reord_seen
+        // and expands the reordering window.
+        tcb.rack_update_on_delivery(108, 3000, false, 134);
+        assert!(tcb.rack_reord_seen);
+        assert!(tcb.rack_reo_wnd_us >= 10_000);
+    }
+
+    #[test]
+    fn tcp_tlp_tail_loss_probe_pto_and_firing() {
+        mm::publish_heap_budgets();
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 2, 15]),
+            41001,
+            Ipv4Addr([10, 0, 2, 2]),
+            443,
+            5000,
+        );
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 5000;
+        tcb.snd_nxt = 7000;
+        update_rtt(&mut tcb, 30_000); // 30ms SRTT -> 2*SRTT = 60ms
+
+        let make_seg = |seq: u32, sent_at: u64| {
+            let mut data = AdmittedVec::new(HeapClass::SocketPayload);
+            let _ = data.try_extend_from_slice(&[0xa5u8; 1000]);
+            TcpSegment {
+                seq,
+                data,
+                sent_at,
+                retrans_count: 0,
+                sacked: false,
+                lost: false,
+                retransmit_pending: false,
+                retransmit_in_flight: false,
+                retransmit_requires_rto: false,
+                tx_reject_count: 0,
+                retry_not_before_ms: 0,
+            }
+        };
+        let _ = tcb.send_buffer.try_push(make_seg(5000, 100));
+        tcb.send_buffer_bytes = 1000;
+        // Single segment in flight includes WCDelAckT (200ms) -> 245ms, clamped by RTO.
+        let single_pto = tcb.compute_tlp_pto_ms();
+        assert!(single_pto >= 200);
+
+        // Add a second segment: 2 segments in flight -> PTO = 2 * SRTT = 60ms.
+        let _ = tcb.send_buffer.try_push(make_seg(6000, 105));
+        tcb.send_buffer_bytes = 2000;
+        assert_eq!(tcb.compute_tlp_pto_ms(), 60);
+
+        tcb.arm_tlp_timer(105);
+        assert_eq!(tcb.tlp_pto_deadline_ms, 165);
+        assert_eq!(tcb.check_tlp_due(164), None);
+
+        // At t=165, TLP fires on the tail (highest-sequence) segment index 1.
+        assert_eq!(tcb.check_tlp_due(165), Some(1));
+        assert!(tcb.tlp_probe_in_flight);
+        assert_eq!(tcb.tlp_high_seq, 7000);
+        assert_eq!(tcb.tlp_probes_sent, 1);
+        // Only one TLP probe allowed in flight at a time.
+        assert_eq!(tcb.check_tlp_due(200), None);
+
+        // Full ACK clears tlp_probe_in_flight and disarms timer when buffer empties.
+        let _ = handle_ack(&mut tcb, 7000, 195);
+        assert!(!tcb.tlp_probe_in_flight);
+        assert_eq!(tcb.tlp_pto_deadline_ms, 0);
     }
 }
