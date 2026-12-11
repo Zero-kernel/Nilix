@@ -717,6 +717,21 @@ pub fn swap_in_kernel_page(key: u64, dst: &mut [u8; 4096]) -> Result<(), Syscall
     }
 }
 
+/// Increment the reference count of a kernel-owned swap slot (`tmpfs`/shmem)
+/// while the caller holds its inode lock so a concurrent swap-in cannot free
+/// the slot before we finish reading it.
+///
+/// Strict leaf operation: acquires only `SWAP_AREAS` briefly, never allocates.
+pub fn dup_kernel_swap_slot(key: u64) -> bool {
+    let Some((swap_type, swap_slot)) = decode_kernel_swap_key(key) else {
+        return false;
+    };
+    matches!(
+        pin_swap_slot_raw(swap_type, swap_slot),
+        SwapPin::Pinned(_, _)
+    )
+}
+
 /// Release a kernel-owned swap slot previously allocated by [`swap_out_kernel_page`].
 pub fn free_kernel_swap_slot(key: u64) {
     if let Some((swap_type, swap_slot)) = decode_kernel_swap_key(key) {

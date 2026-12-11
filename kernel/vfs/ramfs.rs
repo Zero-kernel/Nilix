@@ -112,19 +112,18 @@ fn runtime_max_total_bytes() -> usize {
     }
 }
 
-/// Fixed-capacity `.bss` registry of swappable `tmpfs` regular-file inodes
-/// (zero heap allocation, safe under memory pressure).
-const TMPFS_SWAP_REGISTRY_CAP: usize = 256;
-
+/// Growable, fallibly admitted registry of swappable `tmpfs` regular-file
+/// inodes so every live tmpfs file remains discoverable by reclaim and `swapoff`
+/// even when more than 256 files are open simultaneously.
 struct TmpfsSwapRegistry {
-    slots: [Option<Weak<RamFsInode>>; TMPFS_SWAP_REGISTRY_CAP],
+    slots: mm::AdmittedVec<Weak<RamFsInode>>,
     scan_cursor: usize,
 }
 
 impl TmpfsSwapRegistry {
     const fn new() -> Self {
         Self {
-            slots: [const { None }; TMPFS_SWAP_REGISTRY_CAP],
+            slots: mm::AdmittedVec::new(HeapClass::RamFs),
             scan_cursor: 0,
         }
     }
@@ -133,18 +132,15 @@ impl TmpfsSwapRegistry {
 static TMPFS_SWAP_REGISTRY: spin::Mutex<TmpfsSwapRegistry> =
     spin::Mutex::new(TmpfsSwapRegistry::new());
 
-fn register_tmpfs_file_for_swap(weak: Weak<RamFsInode>) {
+fn register_tmpfs_file_for_swap(weak: Weak<RamFsInode>) -> bool {
     let mut reg = TMPFS_SWAP_REGISTRY.lock();
-    for slot in &mut reg.slots {
-        let reusable = match slot {
-            None => true,
-            Some(existing) => existing.strong_count() == 0,
-        };
-        if reusable {
-            *slot = Some(weak);
-            return;
+    for slot in reg.slots.as_mut_slice() {
+        if slot.strong_count() == 0 {
+            *slot = weak;
+            return true;
         }
     }
+    reg.slots.try_push(weak).is_ok()
 }
 
 /// Swap out up to `target_pages` cold unmapped `tmpfs` regular-file pages
@@ -170,22 +166,31 @@ pub fn reclaim_tmpfs_pages(
         let mut swapped = 0usize;
         let mut low_skipped = 0usize;
         const BATCH: usize = 16;
+        let max_scan = TMPFS_SWAP_REGISTRY.lock().slots.len();
         let mut scanned_slots = 0usize;
-        while swapped < target_pages && scanned_slots < TMPFS_SWAP_REGISTRY_CAP {
+        while swapped < target_pages && scanned_slots < max_scan {
             let mut batch: [Option<Arc<RamFsInode>>; BATCH] = [const { None }; BATCH];
             let mut batch_len = 0usize;
             {
                 let mut reg = TMPFS_SWAP_REGISTRY.lock();
-                while batch_len < BATCH && scanned_slots < TMPFS_SWAP_REGISTRY_CAP {
-                    let idx = reg.scan_cursor % TMPFS_SWAP_REGISTRY_CAP;
-                    reg.scan_cursor = (idx + 1) % TMPFS_SWAP_REGISTRY_CAP;
+                let len = reg.slots.len();
+                if len == 0 {
+                    break;
+                }
+                while batch_len < BATCH && scanned_slots < max_scan && !reg.slots.is_empty() {
+                    let cur_len = reg.slots.len();
+                    let idx = reg.scan_cursor % cur_len;
                     scanned_slots += 1;
-                    if let Some(ref w) = reg.slots[idx] {
-                        if let Some(inode) = w.upgrade() {
-                            batch[batch_len] = Some(inode);
-                            batch_len += 1;
+                    if let Some(inode) = reg.slots.as_slice()[idx].upgrade() {
+                        reg.scan_cursor = (idx + 1) % cur_len;
+                        batch[batch_len] = Some(inode);
+                        batch_len += 1;
+                    } else {
+                        let _ = reg.slots.remove(idx);
+                        if !reg.slots.is_empty() {
+                            reg.scan_cursor = idx % reg.slots.len();
                         } else {
-                            reg.slots[idx] = None;
+                            reg.scan_cursor = 0;
                         }
                     }
                 }
@@ -223,24 +228,25 @@ pub fn swapoff_recall_tmpfs_pages(swap_type: u8) -> Result<usize, kernel_core::S
         let mut recalled = 0usize;
         const BATCH: usize = 16;
         let mut cursor = 0usize;
-        while cursor < TMPFS_SWAP_REGISTRY_CAP {
+        loop {
             let mut batch: [Option<Arc<RamFsInode>>; BATCH] = [const { None }; BATCH];
             let mut batch_len = 0usize;
             {
                 let mut reg = TMPFS_SWAP_REGISTRY.lock();
-                while cursor < TMPFS_SWAP_REGISTRY_CAP && batch_len < BATCH {
-                    if let Some(ref w) = reg.slots[cursor] {
-                        if let Some(inode) = w.upgrade() {
-                            if inode.swapped_pages.load(Ordering::Acquire) > 0 {
-                                batch[batch_len] = Some(inode);
-                                batch_len += 1;
-                            }
-                        } else {
-                            reg.slots[cursor] = None;
+                while cursor < reg.slots.len() && batch_len < BATCH {
+                    if let Some(inode) = reg.slots.as_slice()[cursor].upgrade() {
+                        cursor += 1;
+                        if inode.swapped_pages.load(Ordering::Acquire) > 0 {
+                            batch[batch_len] = Some(inode);
+                            batch_len += 1;
                         }
+                    } else {
+                        let _ = reg.slots.remove(cursor);
                     }
-                    cursor += 1;
                 }
+            }
+            if batch_len == 0 {
+                break;
             }
             for inode in batch[..batch_len].iter().flatten() {
                 recalled = recalled.saturating_add(inode.recall_swapped_pages_for_area(swap_type)?);
@@ -2111,6 +2117,8 @@ pub struct RamFsInode {
     /// Monotonic mutation sequence bumped under `state.write()` so lockless tmpfs
     /// swap-out aborts cleanly if a concurrent write/truncate raced.
     swap_write_seq: AtomicU64,
+    /// `true` once this `tmpfs` regular file is registered in `TMPFS_SWAP_REGISTRY`.
+    swap_registered: AtomicBool,
     kind: NodeKind,
     /// A removed directory may remain alive through an open file
     /// description, but it is no longer a valid topology parent.
@@ -2314,6 +2322,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::Dir {
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
@@ -2372,6 +2381,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::File {
                 state: RwLock::new(FileState::new(charge)),
             },
@@ -2385,14 +2395,39 @@ impl RamFsInode {
         })
         .map_err(|_| FsError::NoSpace)?;
         inode.self_weak.call_once(|| Arc::downgrade(&inode));
-        if inode.mount_quota.is_some() {
-            register_tmpfs_file_for_swap(Arc::downgrade(&inode));
+        if inode.mount_quota.is_some() && register_tmpfs_file_for_swap(Arc::downgrade(&inode)) {
+            inode.swap_registered.store(true, Ordering::Release);
         }
         Ok(inode)
     }
 
+    /// Ensure a `tmpfs` regular file that previously skipped registration under
+    /// transient heap pressure is registered once it holds resident pages.
+    #[inline]
+    fn ensure_registered_for_swap(&self) {
+        if self.mount_quota.is_some()
+            && self
+                .swap_registered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            if let Some(weak) = self.self_weak.get() {
+                if !register_tmpfs_file_for_swap(weak.clone()) {
+                    self.swap_registered.store(false, Ordering::Release);
+                }
+            } else {
+                self.swap_registered.store(false, Ordering::Release);
+            }
+        }
+    }
+
     /// Swap in a single swapped-out tmpfs page without holding `state` locks
     /// across swap I/O or physical frame allocation.
+    ///
+    /// Pins the swap slot (`dup_kernel_swap_slot`) while STILL holding
+    /// `state_lock.read()` so a racing swap-in that installs a resident frame
+    /// and drops the `Swapped` entry cannot release the slot before our read
+    /// and revalidation complete.
     fn swap_in_single_page(&self, page_idx: usize) -> Result<(), FsError> {
         #[cfg(any(test, feature = "host_harness"))]
         {
@@ -2401,18 +2436,28 @@ impl RamFsInode {
         }
         #[cfg(not(any(test, feature = "host_harness")))]
         {
+            struct KernelSwapPin(u64);
+            impl Drop for KernelSwapPin {
+                fn drop(&mut self) {
+                    kernel_core::swap::free_kernel_swap_slot(self.0);
+                }
+            }
+
             let NodeKind::File { state: state_lock } = &self.kind else {
                 return Ok(());
             };
-            let (swap_key, cgroup_id) = {
+            let (swap_key, cgroup_id, _slot_pin) = {
                 let state = state_lock.read();
                 let Some(page) = state.pages.get(page_idx) else {
                     return Ok(());
                 };
-                match page.swapped_info() {
-                    Some(info) => info,
-                    None => return Ok(()),
+                let Some((key, cg)) = page.swapped_info() else {
+                    return Ok(());
+                };
+                if !kernel_core::swap::dup_kernel_swap_slot(key) {
+                    return Err(FsError::Again);
                 }
+                (key, cg, KernelSwapPin(key))
             };
             let mut resident = RamFsPage::try_alloc_zeroed(cgroup_id)?;
             kernel_core::swap::swap_in_kernel_page(swap_key, resident.as_mut_page_array())
@@ -2424,7 +2469,8 @@ impl RamFsInode {
                 let mut state = state_lock.write();
                 if let Some(slot) = state.pages.get_mut(page_idx) {
                     if slot.swapped_info().is_some_and(|(k, _)| k == swap_key) {
-                        // Replace Swapped slot; its Drop frees `swap_key`.
+                        // Replace Swapped slot; its Drop releases the inode's refcount,
+                        // and `_slot_pin` releases our transient pin on scope exit.
                         *slot = resident;
                         self.swapped_pages.fetch_sub(1, Ordering::AcqRel);
                         self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
@@ -2625,6 +2671,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::File {
                 state: RwLock::new(FileState::new(charge)),
             },
@@ -2673,6 +2720,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::Fifo {
                 channel,
                 _heap_charge: charge,
@@ -2718,6 +2766,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::Socket {
                 _heap_charge: charge,
             },
@@ -2774,6 +2823,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::CharDevice {
                 rdev,
                 _heap_charge: charge,
@@ -2837,6 +2887,7 @@ impl RamFsInode {
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
             kind: NodeKind::Symlink {
                 state: RwLock::new(SymlinkState {
                     target: target_owned,
@@ -4100,6 +4151,10 @@ impl Inode for RamFsInode {
                     meta.ctime = now;
                     self.cached_write_ms.store(now_ms, Ordering::Release);
                 }
+                drop(state);
+                if required_len > current_len {
+                    self.ensure_registered_for_swap();
+                }
 
                 Ok(data_in.len())
             }
@@ -4186,6 +4241,10 @@ impl Inode for RamFsInode {
                 meta.mtime = now;
                 meta.ctime = now;
                 self.cached_write_ms.store(u64::MAX, Ordering::Release);
+                drop(state);
+                if required_len > offset {
+                    self.ensure_registered_for_swap();
+                }
 
                 Ok((data_in.len(), required_len as u64))
             }
