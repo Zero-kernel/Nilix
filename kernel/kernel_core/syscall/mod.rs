@@ -2981,7 +2981,13 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_fadvise64_fast_on_cpu(files_ptr, arg0 as i32, arg2 as i64, arg3 as i32) {
+            match sys_fadvise64_fast_on_cpu(
+                files_ptr,
+                arg0 as i32,
+                arg1 as i64,
+                arg2 as i64,
+                arg3 as i32,
+            ) {
                 Some(r) => r,
                 None => return None,
             }

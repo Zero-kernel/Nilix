@@ -134,6 +134,10 @@ pub struct PageCacheEntry {
     /// Whether the page has been modified since last writeback
     dirty: AtomicBool,
 
+    /// Linux `PG_readahead` marker: hitting this page on sequential read triggers
+    /// the next asynchronous readahead window.
+    readahead: AtomicBool,
+
     /// Monotonic timestamp (ms) when this page transitioned clean -> dirty (0 when clean).
     dirty_since_ms: AtomicU64,
 
@@ -179,6 +183,7 @@ impl PageCacheEntry {
             inode_id,
             index,
             dirty: AtomicBool::new(false),
+            readahead: AtomicBool::new(false),
             dirty_since_ms: AtomicU64::new(0),
             refcount: AtomicU32::new(0), // Start with 0 (no active pins)
             state: AtomicU32::new(PageState::Invalid as u32),
@@ -225,6 +230,25 @@ impl PageCacheEntry {
     pub fn clear_dirty(&self) {
         self.dirty.store(false, Ordering::Release);
         self.dirty_since_ms.store(0, Ordering::Release);
+    }
+
+    /// Check whether this page carries the `PG_readahead` async trigger marker.
+    #[inline]
+    pub fn is_readahead(&self) -> bool {
+        self.readahead.load(Ordering::Acquire)
+    }
+
+    /// Mark this page with `PG_readahead` so a sequential reader hitting it
+    /// launches the next asynchronous readahead window.
+    #[inline]
+    pub fn set_readahead(&self) {
+        self.readahead.store(true, Ordering::Release);
+    }
+
+    /// Atomically clear and return the previous `PG_readahead` marker state.
+    #[inline]
+    pub fn take_readahead(&self) -> bool {
+        self.readahead.swap(false, Ordering::AcqRel)
     }
 
     /// Timestamp (ms) when this page was marked dirty, or 0 if clean/unknown.
@@ -1232,6 +1256,81 @@ impl GlobalPageCache {
             .range((inode_id, first)..=(inode_id, last))
             .next()
             .map(|(_, page)| page.clone())
+    }
+
+    /// Evict clean, unpinned cached pages of `inode_id` in `[first, last]`
+    /// (inclusive). Dirty or actively pinned/in-I/O pages are left untouched.
+    /// Used by `POSIX_FADV_DONTNEED` and `O_DIRECT` cache invalidation.
+    pub fn invalidate_range(&self, inode_id: InodeId, first: PageIndex, last: PageIndex) -> usize {
+        if first > last {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        let mut cursor = first;
+        while cursor <= last {
+            let next_idx = {
+                let index = self.index.read();
+                let res = index
+                    .range((inode_id, cursor)..=(inode_id, last))
+                    .next()
+                    .map(|(key, _)| key.1);
+                res
+            };
+            let Some(page_index) = next_idx else {
+                break;
+            };
+            if self.remove_from_cache(inode_id, page_index) {
+                evicted += 1;
+            }
+            let Some(next) = page_index.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        evicted
+    }
+
+    /// Return `true` if `(inode_id, page_index)` is currently resident and `Uptodate`.
+    #[inline]
+    pub fn is_page_uptodate(&self, inode_id: InodeId, page_index: PageIndex) -> bool {
+        self.index
+            .read()
+            .get(&(inode_id, page_index))
+            .is_some_and(|p| p.is_uptodate())
+    }
+
+    /// Return `true` if `PAGE_CACHE` has comfortable headroom for `want`
+    /// speculative readahead pages (reserving >= 25% capacity for foreground I/O).
+    #[inline]
+    pub fn has_readahead_headroom(&self, want: u64) -> bool {
+        let cap = self.max_pages();
+        let ceiling = cap.saturating_mul(3) / 4;
+        let used = self.allocated_slots.load(Ordering::Acquire);
+        used.saturating_add(want) <= ceiling
+    }
+
+    /// Check `[first, last]` (inclusive) for any resident page carrying the
+    /// `PG_readahead` marker, atomically clearing it and recording a readahead hit.
+    pub fn check_and_clear_readahead_marker(
+        &self,
+        inode_id: InodeId,
+        first: PageIndex,
+        last: PageIndex,
+    ) -> bool {
+        if first > last {
+            return false;
+        }
+        let mut hit = false;
+        let index = self.index.read();
+        for (_, page) in index.range((inode_id, first)..=(inode_id, last)) {
+            if page.take_readahead() {
+                hit = true;
+            }
+        }
+        if hit {
+            record_readahead_hit();
+        }
+        hit
     }
 
     /// Retire a write-through inode after its final reference disappears.
@@ -2476,6 +2575,207 @@ static DIRTY_WRITEBACK_FLUSHED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PAGES_WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static DIRTY_WRITEBACK_RUNS: AtomicU64 = AtomicU64::new(0);
 static DIRTY_THROTTLE_EVENTS: AtomicU64 = AtomicU64::new(0);
+static PGREADAHEAD_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PGREADAHEAD_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DIRECT_IO_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DIRECT_IO_WRITES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Default per-file readahead window in 4 KiB pages (128 KiB, Linux `VM_READAHEAD_PAGES`).
+pub const RA_DEFAULT_PAGES: u32 = 32;
+/// Maximum per-file readahead window in 4 KiB pages (256 KiB, `POSIX_FADV_SEQUENTIAL`).
+pub const RA_MAX_PAGES: u32 = 64;
+/// Linux `POSIX_FADV_*` advice constants.
+pub const RA_ADVICE_NORMAL: u8 = 0;
+pub const RA_ADVICE_RANDOM: u8 = 1;
+pub const RA_ADVICE_SEQUENTIAL: u8 = 2;
+pub const RA_ADVICE_WILLNEED: u8 = 3;
+pub const RA_ADVICE_DONTNEED: u8 = 4;
+pub const RA_ADVICE_NOREUSE: u8 = 5;
+
+/// Planned speculative readahead window returned by [`FileReadaheadState::plan_readahead`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadaheadPlan {
+    /// First page index to prefetch into `PAGE_CACHE`.
+    pub start: PageIndex,
+    /// Number of pages to prefetch (`1..=RA_MAX_PAGES`).
+    pub size: u32,
+    /// Index within `0..size` that should carry `PG_readahead` to trigger the next async window.
+    pub async_marker_offset: u32,
+}
+
+/// Per-open-file adaptive readahead state machine (Linux `struct file_ra_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileReadaheadState {
+    pub start: PageIndex,
+    pub size: u32,
+    pub async_size: u32,
+    pub ra_pages: u32,
+    pub prev_index: PageIndex,
+    pub advice: u8,
+}
+
+impl Default for FileReadaheadState {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileReadaheadState {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            start: 0,
+            size: 0,
+            async_size: 0,
+            ra_pages: RA_DEFAULT_PAGES,
+            prev_index: u64::MAX,
+            advice: RA_ADVICE_NORMAL,
+        }
+    }
+
+    /// Update per-FD access pattern advice (`POSIX_FADV_NORMAL`/`RANDOM`/`SEQUENTIAL`/`NOREUSE`).
+    #[inline]
+    pub fn set_advice(&mut self, advice: u8) {
+        self.advice = advice;
+        match advice {
+            RA_ADVICE_RANDOM => {
+                self.ra_pages = 0;
+                self.size = 0;
+                self.async_size = 0;
+            }
+            RA_ADVICE_SEQUENTIAL => {
+                self.ra_pages = RA_MAX_PAGES;
+            }
+            _ => {
+                self.ra_pages = RA_DEFAULT_PAGES;
+            }
+        }
+    }
+
+    /// Compute the next readahead window (if any) after reading `[first_page, first_page + req_pages)`.
+    pub fn plan_readahead(
+        &mut self,
+        first_page: PageIndex,
+        req_pages: u32,
+        hit_marker: bool,
+    ) -> Option<ReadaheadPlan> {
+        let req = req_pages.max(1);
+        let last_page = first_page.saturating_add(u64::from(req) - 1);
+        if self.ra_pages == 0 {
+            self.prev_index = last_page;
+            return None;
+        }
+        let max_ra = self.ra_pages.min(RA_MAX_PAGES);
+        let win_end = self.start.saturating_add(u64::from(self.size));
+        let async_trigger = win_end.saturating_sub(u64::from(self.async_size));
+
+        // 1. Async readahead marker hit or read crossed into async tail of active window.
+        let crossed_async = self.size > 0
+            && self.async_size > 0
+            && last_page >= async_trigger
+            && first_page <= win_end;
+        if hit_marker || crossed_async {
+            let next_start = win_end.max(last_page.saturating_add(1));
+            let base = self.size.max(req).max(4);
+            let next_size = if base < max_ra / 2 {
+                base.saturating_mul(2)
+            } else {
+                max_ra
+            }
+            .min(max_ra);
+            self.start = next_start;
+            self.size = next_size;
+            self.async_size = next_size;
+            self.prev_index = last_page;
+            return Some(ReadaheadPlan {
+                start: next_start,
+                size: next_size,
+                async_marker_offset: 0,
+            });
+        }
+
+        // 2. Read is still well inside the already-prefetched window.
+        if self.size > 0 && first_page >= self.start && last_page < async_trigger {
+            self.prev_index = last_page;
+            return None;
+        }
+
+        // 3. Initial sequential read (offset 0, contiguous continuation, or FADV_SEQUENTIAL).
+        let is_sequential = first_page == 0
+            || self.advice == RA_ADVICE_SEQUENTIAL
+            || (self.prev_index != u64::MAX
+                && (first_page == self.prev_index
+                    || first_page == self.prev_index.saturating_add(1)));
+        if is_sequential {
+            let init_size = if self.advice == RA_ADVICE_SEQUENTIAL {
+                max_ra
+            } else {
+                req.saturating_mul(2).clamp(4, max_ra)
+            };
+            let ra_start = last_page.saturating_add(1);
+            let async_size = (init_size / 2).max(1);
+            let async_marker_offset = init_size.saturating_sub(async_size);
+            self.start = ra_start;
+            self.size = init_size;
+            self.async_size = async_size;
+            self.prev_index = last_page;
+            return Some(ReadaheadPlan {
+                start: ra_start,
+                size: init_size,
+                async_marker_offset,
+            });
+        }
+
+        // 4. Random jump: reset active window and avoid speculative I/O.
+        self.start = first_page;
+        self.size = 0;
+        self.async_size = 0;
+        self.prev_index = last_page;
+        None
+    }
+}
+
+/// Global readahead and direct-I/O telemetry snapshot for `/proc/vmstat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadaheadDirectIoStats {
+    pub pgreadahead_pages: u64,
+    pub pgreadahead_hits: u64,
+    pub direct_io_reads: u64,
+    pub direct_io_writes: u64,
+}
+
+#[inline]
+pub fn record_readahead_pages(pages: u64) {
+    if pages > 0 {
+        PGREADAHEAD_PAGES_TOTAL.fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_readahead_hit() {
+    PGREADAHEAD_HITS_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic vmstat counter)
+}
+
+#[inline]
+pub fn record_direct_io_read() {
+    DIRECT_IO_READS_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic vmstat counter)
+}
+
+#[inline]
+pub fn record_direct_io_write() {
+    DIRECT_IO_WRITES_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic vmstat counter)
+}
+
+#[inline]
+pub fn readahead_direct_io_stats() -> ReadaheadDirectIoStats {
+    ReadaheadDirectIoStats {
+        pgreadahead_pages: PGREADAHEAD_PAGES_TOTAL.load(Ordering::Relaxed),
+        pgreadahead_hits: PGREADAHEAD_HITS_TOTAL.load(Ordering::Relaxed),
+        direct_io_reads: DIRECT_IO_READS_TOTAL.load(Ordering::Relaxed),
+        direct_io_writes: DIRECT_IO_WRITES_TOTAL.load(Ordering::Relaxed),
+    }
+}
 
 /// Linux-compatible `/proc/sys/vm/dirty_background_ratio` default (10%).
 pub const DEFAULT_DIRTY_BACKGROUND_RATIO: u64 = 10;
@@ -3969,5 +4269,86 @@ mod tests {
         assert!(set_dirty_ratio(DEFAULT_DIRTY_RATIO).is_ok());
         assert!(set_dirty_writeback_centisecs(DEFAULT_DIRTY_WRITEBACK_CENTISECS).is_ok());
         assert!(set_dirty_expire_centisecs(DEFAULT_DIRTY_EXPIRE_CENTISECS).is_ok());
+    }
+
+    #[test]
+    fn file_readahead_state_ramps_sequentially_doubles_on_async_hit_and_respects_fadvise() {
+        let mut ra = FileReadaheadState::new();
+        // Start-of-file read at page 0 (1 page) triggers initial 4-page ramp at pages 1..5.
+        let p1 = ra
+            .plan_readahead(0, 1, false)
+            .expect("initial sequential ramp");
+        assert_eq!(p1.start, 1);
+        assert_eq!(p1.size, 4);
+        assert_eq!(p1.async_marker_offset, 2);
+
+        // Reading page 1 is ahead of async marker (page 3): no duplicate I/O.
+        assert_eq!(ra.plan_readahead(1, 1, false), None);
+        assert_eq!(ra.plan_readahead(2, 1, false), None);
+
+        // Hitting page 3 (PG_readahead marker) doubles window to 8 pages starting at page 5.
+        let p2 = ra
+            .plan_readahead(3, 1, true)
+            .expect("async marker doubles window");
+        assert_eq!(p2.start, 5);
+        assert_eq!(p2.size, 8);
+        assert_eq!(p2.async_marker_offset, 0);
+
+        // Random jump resets window without issuing speculative I/O.
+        assert_eq!(ra.plan_readahead(200, 1, false), None);
+        assert_eq!(ra.size, 0);
+
+        // POSIX_FADV_RANDOM disables readahead completely even on sequential reads.
+        ra.set_advice(RA_ADVICE_RANDOM);
+        assert_eq!(ra.plan_readahead(0, 1, false), None);
+        assert_eq!(ra.plan_readahead(1, 1, false), None);
+
+        // POSIX_FADV_SEQUENTIAL jumps straight to RA_MAX_PAGES (64).
+        ra.set_advice(RA_ADVICE_SEQUENTIAL);
+        let p3 = ra
+            .plan_readahead(10, 1, false)
+            .expect("sequential advice maximizes window");
+        assert_eq!(p3.start, 11);
+        assert_eq!(p3.size, RA_MAX_PAGES);
+    }
+
+    #[test]
+    fn page_cache_invalidate_range_evicts_clean_preserves_dirty_and_clears_readahead_marker() {
+        let inode = 0x55AA_0001;
+        let p0 = find_or_create_page(inode, 0, 0, |_, _| true, |_, _| {}, || Some(0x3000))
+            .expect("page 0");
+        p0.set_state(PageState::Uptodate);
+        p0.set_readahead();
+        drop(p0);
+
+        let p1 = find_or_create_page(inode, 1, 0, |_, _| true, |_, _| {}, || Some(0x3001))
+            .expect("page 1");
+        p1.set_state(PageState::Uptodate);
+        PAGE_CACHE.mark_dirty(&p1);
+        drop(p1);
+
+        let p2 = find_or_create_page(inode, 2, 0, |_, _| true, |_, _| {}, || Some(0x3002))
+            .expect("page 2");
+        p2.set_state(PageState::Uptodate);
+        drop(p2);
+
+        assert!(PAGE_CACHE.is_page_uptodate(inode, 0));
+        let hits_before = readahead_direct_io_stats().pgreadahead_hits;
+        assert!(PAGE_CACHE.check_and_clear_readahead_marker(inode, 0, 2));
+        assert_eq!(
+            readahead_direct_io_stats().pgreadahead_hits,
+            hits_before + 1
+        );
+        // Second check sees cleared marker.
+        assert!(!PAGE_CACHE.check_and_clear_readahead_marker(inode, 0, 2));
+
+        // invalidate_range evicts clean p0 and p2 while preserving dirty p1.
+        assert_eq!(PAGE_CACHE.invalidate_range(inode, 0, 2), 2);
+        assert!(!PAGE_CACHE.is_page_uptodate(inode, 0));
+        assert!(PAGE_CACHE.is_page_uptodate(inode, 1));
+        assert!(!PAGE_CACHE.is_page_uptodate(inode, 2));
+
+        PAGE_CACHE.clear_inode_dirty(inode);
+        assert_eq!(PAGE_CACHE.invalidate_range(inode, 0, 2), 1);
     }
 }

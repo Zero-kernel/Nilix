@@ -777,6 +777,17 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
     // Validate user buffer early
     validate_user_ptr_mut(buf, count)?;
 
+    if let PositionedFd::Direct(ref direct) = target {
+        if let Some(align) = direct.direct_io_align() {
+            if !(buf as usize).is_multiple_of(align)
+                || !(offset as u64).is_multiple_of(align as u64)
+                || !count.is_multiple_of(align)
+            {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+    }
+
     // stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
     let mut tmp = IoScratchBuffer::try_zeroed(count)?;
 
@@ -831,6 +842,14 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
 
     // Validate user buffer early
     validate_user_ptr(buf, count)?;
+
+    if let PositionedFd::Direct(ref direct) = target {
+        if let Some(align) = direct.direct_io_align() {
+            if !(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align) {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+    }
 
     // stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
     // admitted heap otherwise.
@@ -985,6 +1004,31 @@ fn preadv_stream_iovecs(
     Ok(total_read)
 }
 
+/// Validate every nonempty user iovec buffer address, length, and optional
+/// positioned offset against an `O_DIRECT` alignment requirement before staging.
+#[inline]
+fn validate_direct_io_iovecs(
+    align: usize,
+    iovs: &[Iovec],
+    offset: Option<u64>,
+) -> Result<(), SyscallError> {
+    if let Some(off) = offset {
+        if !off.is_multiple_of(align as u64) {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    for entry in iovs.iter() {
+        if entry.iov_len == 0 {
+            continue;
+        }
+        if !(entry.iov_base as usize).is_multiple_of(align) || !entry.iov_len.is_multiple_of(align)
+        {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    Ok(())
+}
+
 fn sys_preadv_common(
     fd: i32,
     iov: *const Iovec,
@@ -1006,6 +1050,11 @@ fn sys_preadv_common(
     let target = classify_positioned_fd(fd)?;
     if total_req == 0 {
         return Ok(0);
+    }
+    if let PositionedFd::Direct(ref direct) = target {
+        if let Some(align) = direct.direct_io_align() {
+            validate_direct_io_iovecs(align, &iov_array, Some(offset as u64))?;
+        }
     }
 
     if total_req <= SMALL_IO_STACK_BUF {
@@ -1173,6 +1222,11 @@ fn sys_pwritev_common(
     let target = classify_positioned_fd(fd)?;
     if total_req == 0 {
         return Ok(0);
+    }
+    if let PositionedFd::Direct(ref direct) = target {
+        if let Some(align) = direct.direct_io_align() {
+            validate_direct_io_iovecs(align, &iov_array, None)?;
+        }
     }
 
     let res = if total_req <= SMALL_IO_STACK_BUF {
@@ -1471,6 +1525,13 @@ pub(super) fn sys_read(
                 {
                     coverage::trace_pc(1003);
                 }
+                if let Some(align) = direct.direct_io_align() {
+                    if count > 0
+                        && (!(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align))
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
                 const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
                 const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
                 const POSIX_READ_CHUNK_MAX_REQUEST: usize = 512 * 1024;
@@ -1751,6 +1812,13 @@ pub(super) fn sys_write(
                 #[cfg(feature = "kcov")]
                 {
                     coverage::trace_pc(1013);
+                }
+                if let Some(align) = direct.direct_io_align() {
+                    if count > 0
+                        && (!(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align))
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
                 }
                 if count <= 64 {
                     let mut small = [core::mem::MaybeUninit::<u8>::uninit(); 64];
@@ -2069,6 +2137,9 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
     match fd_kind {
         RwFdLookup::Console(console) => return sys_writev_console(console, &iov_array),
         RwFdLookup::Direct(direct) => {
+            if let Some(align) = direct.direct_io_align() {
+                validate_direct_io_iovecs(align, &iov_array, None)?;
+            }
             let res = if total_req <= SMALL_IO_STACK_BUF {
                 writev_direct_small(&direct, &iov_array, total_req)
             } else {
@@ -2714,7 +2785,12 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
                 &resolved, &iov_array, read_cap, 0, None, None,
             );
         }
-        RwFdLookup::Direct(direct) => Some(direct),
+        RwFdLookup::Direct(direct) => {
+            if let Some(align) = direct.direct_io_align() {
+                validate_direct_io_iovecs(align, &iov_array, None)?;
+            }
+            Some(direct)
+        }
         RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }
@@ -6223,9 +6299,12 @@ pub(super) fn sys_syncfs_fast_on_cpu(files_ptr: usize, fd: i32) -> Option<Syscal
 pub(super) fn sys_fadvise64_fast_on_cpu(
     files_ptr: usize,
     fd: i32,
+    offset: i64,
     len: i64,
     advice: i32,
 ) -> Option<SyscallResult> {
+    const POSIX_FADV_WILLNEED: i32 = 3;
+    const POSIX_FADV_DONTNEED: i32 = 4;
     const POSIX_FADV_NOREUSE: i32 = 5;
     const S_IFMT: u32 = 0o170000;
     const S_IFIFO: u32 = 0o010000;
@@ -6233,8 +6312,13 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
     if fd < 0 {
         return Some(Err(SyscallError::EBADF));
     }
-    if len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
+    if offset < 0 || len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
         return Some(Err(SyscallError::EINVAL));
+    }
+    // WILLNEED (readahead I/O) and DONTNEED (dirty flush + cache eviction) must
+    // execute outside the `files_ptr` spinlock in full process context.
+    if advice == POSIX_FADV_WILLNEED || advice == POSIX_FADV_DONTNEED {
+        return None;
     }
     if files_ptr == 0 {
         return None;
@@ -6245,11 +6329,10 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
                 return Some(Err(SyscallError::EBADF));
             };
             if let Some((kind, _)) = fd_obj.try_fadvise_readahead_kind_fast() {
-                return if kind == 2 {
-                    Some(Err(SyscallError::ESPIPE))
-                } else {
-                    Some(Ok(0))
-                };
+                if kind == 2 {
+                    return Some(Err(SyscallError::ESPIPE));
+                }
+                return Some(fd_obj.fadvise(0, len as u64, advice).map(|()| 0));
             }
             if fd_obj.as_any().is::<SocketFile>()
                 || fd_obj.as_any().is::<UnixSocketFile>()
@@ -6267,7 +6350,7 @@ pub(super) fn sys_fadvise64_fast_on_cpu(
             if ftype == S_IFIFO || ftype == S_IFSOCK {
                 Some(Err(SyscallError::ESPIPE))
             } else {
-                Some(Ok(0))
+                Some(fd_obj.fadvise(0, len as u64, advice).map(|()| 0))
             }
         })
     }
@@ -6303,7 +6386,9 @@ pub(super) fn sys_readahead_fast_on_cpu(
                     return Some(Err(SyscallError::EBADF));
                 }
                 return if kind == 0 {
-                    Some(Ok(0))
+                    // Regular readable VFS file: fall through to `sys_readahead`
+                    // so disk readahead executes outside the `files_ptr` spinlock.
+                    None
                 } else {
                     Some(Err(SyscallError::EINVAL))
                 };
@@ -6329,7 +6414,7 @@ pub(super) fn sys_readahead_fast_on_cpu(
             if (st.mode & S_IFMT) != S_IFREG {
                 Some(Err(SyscallError::EINVAL))
             } else {
-                Some(Ok(0))
+                None
             }
         })
     }
@@ -6895,7 +6980,7 @@ pub(super) fn sys_vmsplice_fast_on_cpu(
 }
 
 /// fadvise64(221) - predeclare an access pattern for file data.
-pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> SyscallResult {
+pub(super) fn sys_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> SyscallResult {
     const POSIX_FADV_NOREUSE: i32 = 5;
     const S_IFMT: u32 = 0o170000;
     const S_IFIFO: u32 = 0o010000;
@@ -6904,16 +6989,19 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
-    if len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
+    if offset < 0 || len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
         return Err(SyscallError::EINVAL);
     }
-    enum FadviseStep {
-        Done(Result<VfsStat, SyscallError>),
-        Slow(crate::process::FileDescriptor),
-    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let step =
-        crate::process::with_process_ref(pid, |process| -> Result<FadviseStep, SyscallError> {
+    let (file_ops, fast_st) = crate::process::with_process_ref(
+        pid,
+        |process| -> Result<
+            (
+                crate::process::FileDescriptor,
+                Option<Result<VfsStat, SyscallError>>,
+            ),
+            SyscallError,
+        > {
             let proc = process.lock();
             let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             if fd_obj.as_any().is::<SocketFile>()
@@ -6924,28 +7012,26 @@ pub(super) fn sys_fadvise64(fd: i32, _offset: i64, len: i64, advice: i32) -> Sys
             {
                 return Err(SyscallError::ESPIPE);
             }
-            if let Some(res) = fd_obj.try_stat_fast() {
-                Ok(FadviseStep::Done(res))
-            } else {
-                Ok(FadviseStep::Slow(
-                    fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?,
-                ))
-            }
-        })
-        .ok_or(SyscallError::ESRCH)??;
-    let st = match step {
-        FadviseStep::Done(res) => res?,
-        FadviseStep::Slow(file_ops) => file_ops.stat()?,
+            let fast_st = fd_obj.try_stat_fast();
+            let cloned = fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+            Ok((cloned, fast_st))
+        },
+    )
+    .ok_or(SyscallError::ESRCH)??;
+    let st = match fast_st {
+        Some(res) => res?,
+        None => file_ops.stat()?,
     };
     let ftype = st.mode & S_IFMT;
     if ftype == S_IFIFO || ftype == S_IFSOCK {
         return Err(SyscallError::ESPIPE);
     }
+    file_ops.fadvise(offset as u64, len as u64, advice)?;
     Ok(0)
 }
 
 /// readahead(187) - initiate file readahead into page cache.
-pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResult {
+pub(super) fn sys_readahead(fd: i32, offset: i64, count: usize) -> SyscallResult {
     const O_ACCMODE: u32 = 0o3;
     const O_WRONLY_U32: u32 = 0o1;
     const S_IFMT: u32 = 0o170000;
@@ -6957,13 +7043,16 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
     if offset < 0 {
         return Err(SyscallError::EINVAL);
     }
-    enum ReadaheadStep {
-        Done(Result<VfsStat, SyscallError>),
-        Slow(crate::process::FileDescriptor),
-    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let step =
-        crate::process::with_process_ref(pid, |process| -> Result<ReadaheadStep, SyscallError> {
+    let (file_ops, fast_st) = crate::process::with_process_ref(
+        pid,
+        |process| -> Result<
+            (
+                crate::process::FileDescriptor,
+                Option<Result<VfsStat, SyscallError>>,
+            ),
+            SyscallError,
+        > {
             let proc = process.lock();
             let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
             if let Ok(flags) = fd_obj.status_flags() {
@@ -6980,22 +7069,20 @@ pub(super) fn sys_readahead(fd: i32, offset: i64, _count: usize) -> SyscallResul
             {
                 return Err(SyscallError::EINVAL);
             }
-            if let Some(res) = fd_obj.try_stat_fast() {
-                Ok(ReadaheadStep::Done(res))
-            } else {
-                Ok(ReadaheadStep::Slow(
-                    fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?,
-                ))
-            }
-        })
-        .ok_or(SyscallError::ESRCH)??;
-    let st = match step {
-        ReadaheadStep::Done(res) => res?,
-        ReadaheadStep::Slow(file_ops) => file_ops.stat()?,
+            let fast_st = fd_obj.try_stat_fast();
+            let cloned = fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+            Ok((cloned, fast_st))
+        },
+    )
+    .ok_or(SyscallError::ESRCH)??;
+    let st = match fast_st {
+        Some(res) => res?,
+        None => file_ops.stat()?,
     };
     if (st.mode & S_IFMT) != S_IFREG {
         return Err(SyscallError::EINVAL);
     }
+    file_ops.readahead(offset as u64, count)?;
     Ok(0)
 }
 

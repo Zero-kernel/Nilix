@@ -18342,9 +18342,33 @@ impl Ext2Inode {
                 kernel_core::cgroup::uncharge_memory,
                 alloc_pfn,
                 |page_entry: &PageCacheEntry| {
-                    // This closure populates the page from disk
+                    // This closure populates the page on a cache miss only
+                    // (already-resident MAP_SHARED frames never enter here).
                     let page_phys = page_entry.physical_address();
                     let page_virt = (page_phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+
+                    // If a buffered write could not populate PAGE_CACHE earlier
+                    // (e.g. above readahead headroom while another page has
+                    // MAP_SHARED active), initialize the new cache frame from
+                    // the pending dirty frame rather than stale disk blocks.
+                    if block_size == PAGE_SIZE {
+                        if let Ok(block_idx) = u32::try_from(page_entry.index) {
+                            let dirty_guard = self.dirty.read();
+                            if let Some(dirty_page) = dirty_guard.find_page(block_idx) {
+                                // SAFETY: `page_entry` owns a 4 KiB direct-mapped frame under `io_lock`.
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE)
+                                };
+                                Self::copy_eof_zeroed_page(
+                                    dirty_page.frame.as_slice(),
+                                    file_size,
+                                    page_entry.index,
+                                    dst,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
 
                     // Zero the page first (handles sparse files and EOF)
                     unsafe {
@@ -18436,6 +18460,16 @@ impl Ext2Inode {
     }
 
     fn publish_cached_write(&self, cursor: u64, data: &[u8], mark_dirty: bool) -> bool {
+        self.publish_cached_write_inner(cursor, data, mark_dirty, true)
+    }
+
+    fn publish_cached_write_inner(
+        &self,
+        cursor: u64,
+        data: &[u8],
+        mark_dirty: bool,
+        copy_bytes: bool,
+    ) -> bool {
         let inode_id = self.cache_id;
         let mut remaining = data.len();
         let mut cache_cursor = cursor;
@@ -18456,7 +18490,7 @@ impl Ext2Inode {
                 if page.is_uptodate() {
                     hit_uptodate = true;
                     #[cfg(not(any(test, feature = "host_harness")))]
-                    {
+                    if copy_bytes {
                         let page_virt =
                             (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
                         unsafe {
@@ -18467,6 +18501,8 @@ impl Ext2Inode {
                             );
                         }
                     }
+                    #[cfg(any(test, feature = "host_harness"))]
+                    let _ = copy_bytes;
                     // writeback alignment): volatile buffered writes
                     // mark resident cache pages dirty so LRU reclaim never evicts
                     // unpersisted bytes; durable ordered-data JBD2/flush commits
@@ -18490,6 +18526,569 @@ impl Ext2Inode {
             }
         }
         all_resident_uptodate
+    }
+
+    /// Copy valid bytes `[0..valid_len)` of `src` for `page_index` under
+    /// `file_size` into `dst` and zero the EOF tail `[valid_len..PAGE_SIZE)`
+    /// so partial last pages never expose on-disk padding beyond EOF.
+    #[inline]
+    fn copy_eof_zeroed_page(src: &[u8], file_size: u64, page_index: u64, dst: &mut [u8]) {
+        let page_start = page_index.saturating_mul(PAGE_SIZE as u64);
+        let valid_len = file_size
+            .saturating_sub(page_start)
+            .min(PAGE_SIZE as u64)
+            .min(src.len() as u64)
+            .min(dst.len() as u64) as usize;
+        if valid_len > 0 {
+            dst[..valid_len].copy_from_slice(&src[..valid_len]);
+        }
+        if valid_len < dst.len() {
+            dst[valid_len..].fill(0);
+        }
+    }
+
+    fn publish_or_populate_cached_write(
+        &self,
+        cursor: u64,
+        data: &[u8],
+        mark_dirty: bool,
+        full_page_slice: Option<&[u8]>,
+        file_size: u64,
+    ) -> bool {
+        if self.publish_cached_write(cursor, data, mark_dirty) {
+            return true;
+        }
+        #[cfg(not(any(test, feature = "host_harness")))]
+        if let Some(page_bytes) = full_page_slice {
+            if page_bytes.len() == PAGE_SIZE && PAGE_CACHE.has_readahead_headroom(1) {
+                let page_index = cursor / PAGE_SIZE as u64;
+                let owner_cgroup = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                if let Some(page) = page_cache::find_or_create_page(
+                    self.cache_id,
+                    page_index,
+                    owner_cgroup,
+                    |cgroup_id, bytes| {
+                        kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok()
+                    },
+                    kernel_core::cgroup::uncharge_memory,
+                    page_cache::alloc_page_cache_pfn,
+                ) {
+                    let _io_lock = page.lock_io();
+                    let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+                    // SAFETY: `page` owns a valid 4 KiB physical frame mapped in the direct map
+                    // and `page.lock_io()` serializes concurrent cache loaders/writers.
+                    let dst = unsafe { core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE) };
+                    Self::copy_eof_zeroed_page(page_bytes, file_size, page_index, dst);
+                    page.set_state(page_cache::PageState::Uptodate);
+                    if mark_dirty {
+                        PAGE_CACHE.mark_dirty(&page);
+                    } else {
+                        PAGE_CACHE.clear_dirty(&page);
+                    }
+                    page.put();
+                    return true;
+                }
+            }
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        let _ = (full_page_slice, file_size);
+        false
+    }
+
+    /// Overlay already-resident `Uptodate` `PAGE_CACHE` bytes onto `dst`
+    /// (without allocating any new cache entries) so `O_DIRECT` reads stay
+    /// coherent with live writable `MAP_SHARED` CPU stores prior to `msync`.
+    fn overlay_resident_page_cache_locked(&self, offset: u64, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let file_off = offset.saturating_add(pos as u64);
+            let page_index = file_off / PAGE_SIZE as u64;
+            let off_in_page = (file_off % PAGE_SIZE as u64) as usize;
+            let chunk = cmp::min(PAGE_SIZE - off_in_page, dst.len() - pos);
+            if let Some(page) = PAGE_CACHE.find_get_page(self.cache_id, page_index) {
+                {
+                    let _io_lock = page.lock_io();
+                    if page.is_uptodate() {
+                        #[cfg(not(any(test, feature = "host_harness")))]
+                        {
+                            let page_virt =
+                                (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *const u8;
+                            // SAFETY: `page` is resident and `Uptodate` under `io_lock` and `raw.read()`.
+                            let src = unsafe {
+                                core::slice::from_raw_parts(page_virt.add(off_in_page), chunk)
+                            };
+                            dst[pos..pos + chunk].copy_from_slice(src);
+                        }
+                    }
+                }
+                page.put();
+            }
+            pos += chunk;
+        }
+    }
+
+    /// Read a contiguous range of physical filesystem blocks through an
+    /// asynchronous [`block::BioChain`] (falling back to `read_sync` only for
+    /// test devices whose `submit_bio` returns `BlockError::NotSupported`).
+    fn read_phys_run_via_bio_chain(
+        fs: &Ext2Fs,
+        start_phys_block: u32,
+        block_count: usize,
+        dst: &mut [u8],
+    ) -> Result<(), FsError> {
+        let block_size = fs.block_size as usize;
+        let expected_bytes = block_count
+            .checked_mul(block_size)
+            .ok_or(FsError::Invalid)?;
+        if dst.len() < expected_bytes || block_count == 0 {
+            return Err(FsError::Invalid);
+        }
+        let sector_size = fs.dev.sector_size() as usize;
+        if sector_size == 0 || !block_size.is_multiple_of(sector_size) {
+            return Err(FsError::Invalid);
+        }
+        let sectors_per_block = (block_size / sector_size) as u64;
+        let max_sectors = fs
+            .dev
+            .max_sectors_per_bio()
+            .min(block::MAX_BIO_SECTORS)
+            .max(sectors_per_block as u32) as usize;
+        let max_blocks_per_bio = (max_sectors / sectors_per_block as usize)
+            .min(block::MAX_BIO_BYTES / block_size)
+            .max(1);
+
+        let chain = block::BioChain::try_new().map_err(|_| FsError::NoMem)?;
+        let shared_buf =
+            Arc::try_new(spin::Mutex::new(Vec::<u8>::new())).map_err(|_| FsError::NoMem)?;
+        {
+            let mut guard = shared_buf.lock();
+            guard
+                .try_reserve_exact(expected_bytes)
+                .map_err(|_| FsError::NoMem)?;
+            guard.resize(expected_bytes, 0);
+        }
+
+        let mut submitted_any = false;
+        let mut fallback_to_sync = false;
+        let mut blk_offset = 0usize;
+        while blk_offset < block_count {
+            let chunk_blocks = (block_count - blk_offset).min(max_blocks_per_bio);
+            let chunk_bytes = chunk_blocks * block_size;
+            let phys = (start_phys_block as u64)
+                .checked_add(blk_offset as u64)
+                .ok_or(FsError::Invalid)?;
+            let sector = phys
+                .checked_mul(sectors_per_block)
+                .ok_or(FsError::Invalid)?;
+            let mut bio =
+                block::Bio::new(block::BioOp::Read, sector).map_err(|_| FsError::NoMem)?;
+            let bv = block::BioVec::zeroed(chunk_bytes).map_err(|_| FsError::NoMem)?;
+            bio.push_vec(bv).map_err(|_| FsError::NoMem)?;
+            let byte_pos = blk_offset * block_size;
+            let sink = Arc::clone(&shared_buf);
+            let cb = alloc::boxed::Box::try_new(move |res: block::BioResult, bio: block::Bio| {
+                if res.is_ok() {
+                    let mut out = sink.lock();
+                    let mut pos = byte_pos;
+                    for vec in bio.vectors() {
+                        let slice = vec.as_slice();
+                        if pos + slice.len() <= out.len() {
+                            out[pos..pos + slice.len()].copy_from_slice(slice);
+                            pos += slice.len();
+                        }
+                    }
+                }
+            })
+            .map_err(|_| FsError::NoMem)?;
+            bio = bio.with_completion(cb);
+
+            match chain.submit_bio(&*fs.dev, bio) {
+                Ok(()) => {
+                    submitted_any = true;
+                    blk_offset += chunk_blocks;
+                }
+                Err(block::BlockError::NotSupported) if !submitted_any => {
+                    fallback_to_sync = true;
+                    break;
+                }
+                Err(_) => {
+                    let _ = chain.finish_and_wait();
+                    return Err(FsError::Io);
+                }
+            }
+        }
+
+        if fallback_to_sync {
+            let _ = chain.finish_and_wait();
+            for i in 0..block_count {
+                let phys = start_phys_block
+                    .checked_add(i as u32)
+                    .ok_or(FsError::Invalid)?;
+                let start = i * block_size;
+                fs.read_block(phys, &mut dst[start..start + block_size])?;
+            }
+            return Ok(());
+        }
+
+        match chain.finish_and_wait() {
+            Ok(bytes) if bytes >= expected_bytes => {
+                let guard = shared_buf.lock();
+                dst[..expected_bytes].copy_from_slice(&guard[..expected_bytes]);
+                Ok(())
+            }
+            _ => Err(FsError::Io),
+        }
+    }
+
+    /// Direct (`O_DIRECT`) read bypassing `PAGE_CACHE`, flushing pending dirty
+    /// writes first and coalescing contiguous physical blocks through `BioChain`.
+    fn read_direct_at_impl(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !self.is_file_inner() {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        let align = (fs.dev.sector_size() as usize).max(512);
+        if !offset.is_multiple_of(align as u64) || !buf.len().is_multiple_of(align) {
+            return Err(FsError::Invalid);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Hold `write_lock` across both the dirty flush and acquisition of
+        // `self.raw.read()` (canonical `write_lock -> raw` order) so no
+        // concurrent buffered append can advance `self.size` with an unflushed
+        // dirty block between the flush and our direct-read snapshot.
+        let raw_guard = {
+            let _inode_guard = self.write_lock.lock();
+            let _ = self.flush_dirty_holding_write_lock(&fs)?;
+            self.raw.read()
+        };
+        fs.ensure_io_healthy()?;
+        let raw_inode = *raw_guard;
+        let file_size = self.size.load(Ordering::Acquire);
+        if offset >= file_size {
+            return Ok(0);
+        }
+        let block_size = fs.block_size as usize;
+        let to_read = buf.len().min((file_size - offset) as usize);
+        let mut bytes_read = 0usize;
+
+        // Scratch buffer sized to at most 8 blocks (32 KiB on 4 KiB ext2) for
+        // contiguous BioChain reads.
+        const MAX_DIRECT_RUN_BLOCKS: usize = 8;
+        let mut run_buf = Vec::new();
+        let max_run_bytes = block_size.saturating_mul(MAX_DIRECT_RUN_BLOCKS);
+        run_buf
+            .try_reserve_exact(max_run_bytes)
+            .map_err(|_| FsError::NoMem)?;
+
+        while bytes_read < to_read {
+            let cur_off = offset + bytes_read as u64;
+            let first_fblk =
+                u32::try_from(cur_off / block_size as u64).map_err(|_| FsError::Invalid)?;
+            let off_in_first = (cur_off % block_size as u64) as usize;
+            let first_phys = fs.map_file_block(&raw_inode, first_fblk)?;
+
+            let Some(phys0) = first_phys else {
+                // Sparse hole: zero-fill up to end of this block or `to_read`.
+                let chunk = cmp::min(block_size - off_in_first, to_read - bytes_read);
+                buf[bytes_read..bytes_read + chunk].fill(0);
+                bytes_read += chunk;
+                continue;
+            };
+
+            // Coalesce contiguous on-disk physical blocks covered by remaining `to_read`.
+            let rem_after_first = to_read.saturating_sub(bytes_read);
+            let blocks_needed = ((off_in_first + rem_after_first) + block_size - 1) / block_size;
+            let max_blocks = blocks_needed.min(MAX_DIRECT_RUN_BLOCKS);
+            let mut run_blocks = 1usize;
+            while run_blocks < max_blocks {
+                let next_fblk = match first_fblk.checked_add(run_blocks as u32) {
+                    Some(b) => b,
+                    None => break,
+                };
+                match fs.map_file_block(&raw_inode, next_fblk)? {
+                    Some(p) if p == phys0.wrapping_add(run_blocks as u32) => {
+                        run_blocks += 1;
+                    }
+                    _ => break,
+                }
+            }
+
+            let run_bytes = run_blocks * block_size;
+            run_buf.clear();
+            run_buf.resize(run_bytes, 0);
+            Self::read_phys_run_via_bio_chain(&fs, phys0, run_blocks, &mut run_buf[..run_bytes])?;
+
+            let avail = run_bytes - off_in_first;
+            let copy_len = cmp::min(avail, to_read - bytes_read);
+            buf[bytes_read..bytes_read + copy_len]
+                .copy_from_slice(&run_buf[off_in_first..off_in_first + copy_len]);
+            bytes_read += copy_len;
+        }
+
+        if bytes_read > 0 && self.shared_mmap_count.load(Ordering::Acquire) > 0 {
+            self.overlay_resident_page_cache_locked(offset, &mut buf[..bytes_read]);
+        }
+
+        drop(raw_guard);
+        page_cache::record_direct_io_read();
+        Ok(bytes_read)
+    }
+
+    /// Direct (`O_DIRECT`) positioned write bypassing `PAGE_CACHE` with
+    /// pre/post page-cache invalidation and optional `O_SYNC` flush barrier.
+    fn write_direct_at_impl(&self, offset: u64, data: &[u8], sync: bool) -> Result<usize, FsError> {
+        if !self.is_file_inner() {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let align = (fs.dev.sector_size() as usize).max(512);
+        if !offset.is_multiple_of(align as u64) || !data.len().is_multiple_of(align) {
+            return Err(FsError::Invalid);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let first_page = offset / PAGE_SIZE as u64;
+        let last_page =
+            offset.saturating_add(data.len() as u64).saturating_sub(1) / PAGE_SIZE as u64;
+        // Flush any dirty buffered pages and evict clean cache pages before writing.
+        let _ = self.flush_dirty_to_disk_with_fs(&fs)?;
+        let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
+        let (written, _) =
+            self.write_mutation_inner(Ext2WriteMode::Positioned(offset), data, false, Some(align))?;
+        // Post-invalidate catches any reader that populated cache concurrently.
+        let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
+        if sync {
+            match fs.dev.flush() {
+                Ok(()) | Err(block::BlockError::NotSupported) => {}
+                Err(_) => return Err(FsError::Io),
+            }
+        }
+        page_cache::record_direct_io_write();
+        Ok(written)
+    }
+
+    /// Direct (`O_DIRECT | O_APPEND`) atomic append validating EOF alignment
+    /// under `self.write_lock` after flushing buffered dirty data.
+    fn append_write_direct_impl(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
+        if !self.is_file_inner() {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let align = (fs.dev.sector_size() as usize).max(512);
+        if !data.len().is_multiple_of(align) {
+            return Err(FsError::Invalid);
+        }
+        if data.is_empty() {
+            return Ok((0, self.size.load(Ordering::Acquire)));
+        }
+        let (written, end_offset) =
+            self.write_mutation_inner(Ext2WriteMode::Append, data, false, Some(align))?;
+        if written > 0 {
+            let start_off = end_offset.saturating_sub(written as u64);
+            let first_page = start_off / PAGE_SIZE as u64;
+            let last_page = end_offset.saturating_sub(1) / PAGE_SIZE as u64;
+            let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
+        }
+        if sync {
+            match fs.dev.flush() {
+                Ok(()) | Err(block::BlockError::NotSupported) => {}
+                Err(_) => return Err(FsError::Io),
+            }
+        }
+        page_cache::record_direct_io_write();
+        Ok((written, end_offset))
+    }
+
+    /// Speculatively prefetch up to `nr_pages` starting at `start_page` via
+    /// coalesced `BioChain` reads into `PAGE_CACHE`, marking `PG_readahead` on
+    /// `async_marker_offset`. Returns the number of pages populated.
+    fn readahead_pages_inner<A>(
+        &self,
+        start_page: u64,
+        nr_pages: u32,
+        async_marker_offset: Option<u32>,
+        owner_cgroup: u64,
+        mut alloc_pfn: A,
+    ) -> usize
+    where
+        A: FnMut() -> Option<u64>,
+    {
+        if nr_pages == 0 || !self.is_file_inner() {
+            return 0;
+        }
+        let Some(fs) = self.fs.upgrade() else {
+            return 0;
+        };
+        if !fs.is_cache_healthy() || fs.block_size as usize != PAGE_SIZE {
+            return 0;
+        }
+        let want = nr_pages.min(page_cache::RA_MAX_PAGES) as usize;
+        if !PAGE_CACHE.has_readahead_headroom(1) {
+            return 0;
+        }
+
+        let raw_guard = self.raw.read();
+        if !fs.is_cache_healthy() {
+            return 0;
+        }
+        let raw_inode = *raw_guard;
+        let file_size = self.size.load(Ordering::Acquire);
+        let max_file_pages = (file_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
+        if start_page >= max_file_pages {
+            return 0;
+        }
+        let actual_want = (max_file_pages - start_page).min(want as u64) as usize;
+        if actual_want == 0 {
+            return 0;
+        }
+
+        // Plan contiguous physical block runs on the stack (zero heap allocation).
+        #[derive(Clone, Copy)]
+        struct RaRun {
+            start_page: u64,
+            start_phys: u32,
+            count: usize,
+        }
+        const MAX_RA_RUNS: usize = 64;
+        let mut runs = [RaRun {
+            start_page: 0,
+            start_phys: 0,
+            count: 0,
+        }; MAX_RA_RUNS];
+        let mut run_count = 0usize;
+        let dirty_guard = self.dirty.read();
+
+        let mut i = 0usize;
+        while i < actual_want && run_count < MAX_RA_RUNS {
+            let pg = start_page + i as u64;
+            if PAGE_CACHE.is_page_uptodate(self.cache_id, pg) {
+                i += 1;
+                continue;
+            }
+            let Ok(fblk) = u32::try_from(pg) else {
+                break;
+            };
+            if dirty_guard.find_page(fblk).is_some() {
+                i += 1;
+                continue;
+            }
+            let phys_opt = match fs.map_file_block(&raw_inode, fblk) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let Some(phys) = phys_opt else {
+                i += 1;
+                continue;
+            };
+            if run_count > 0 {
+                let prev = &mut runs[run_count - 1];
+                if prev.start_page + prev.count as u64 == pg
+                    && prev.start_phys.wrapping_add(prev.count as u32) == phys
+                    && prev.count < 16
+                {
+                    prev.count += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            runs[run_count] = RaRun {
+                start_page: pg,
+                start_phys: phys,
+                count: 1,
+            };
+            run_count += 1;
+            i += 1;
+        }
+        drop(dirty_guard);
+
+        if run_count == 0 {
+            return 0;
+        }
+
+        let marker_page = async_marker_offset.map(|off| start_page.saturating_add(u64::from(off)));
+        let mut populated = 0usize;
+        let mut scratch = Vec::new();
+
+        for run in &runs[..run_count] {
+            if !PAGE_CACHE.has_readahead_headroom(run.count as u64) {
+                break;
+            }
+            let run_bytes = run.count * PAGE_SIZE;
+            if scratch.capacity() < run_bytes
+                && scratch
+                    .try_reserve_exact(run_bytes - scratch.len())
+                    .is_err()
+            {
+                break;
+            }
+            scratch.clear();
+            scratch.resize(run_bytes, 0);
+            if Self::read_phys_run_via_bio_chain(&fs, run.start_phys, run.count, &mut scratch)
+                .is_err()
+            {
+                break;
+            }
+            for step in 0..run.count {
+                let pg = run.start_page + step as u64;
+                if PAGE_CACHE.is_page_uptodate(self.cache_id, pg) {
+                    continue;
+                }
+                let Some(page) = page_cache::find_or_create_page(
+                    self.cache_id,
+                    pg,
+                    owner_cgroup,
+                    |cgroup_id, bytes| {
+                        kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok()
+                    },
+                    kernel_core::cgroup::uncharge_memory,
+                    &mut alloc_pfn,
+                ) else {
+                    break;
+                };
+                {
+                    let _io_lock = page.lock_io();
+                    if !page.is_uptodate() {
+                        #[cfg(not(any(test, feature = "host_harness")))]
+                        {
+                            let src = &scratch[step * PAGE_SIZE..(step + 1) * PAGE_SIZE];
+                            let dst_ptr =
+                                (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+                            // SAFETY: `page` owns a valid 4 KiB physical frame in the direct map.
+                            let dst =
+                                unsafe { core::slice::from_raw_parts_mut(dst_ptr, PAGE_SIZE) };
+                            Self::copy_eof_zeroed_page(src, file_size, pg, dst);
+                        }
+                        page.set_state(page_cache::PageState::Uptodate);
+                    }
+                    if marker_page == Some(pg) {
+                        page.set_readahead();
+                    }
+                }
+                page.put();
+                populated += 1;
+            }
+        }
+
+        drop(raw_guard);
+        if populated > 0 {
+            page_cache::record_readahead_pages(populated as u64);
+        }
+        populated
     }
 
     /// EXT2-MUT: zero resident cache bytes in `[start, end)` under the writer's
@@ -19137,7 +19736,7 @@ impl Ext2Inode {
             }
         }
 
-        for page in &pages {
+        for page in &mut pages {
             let page_offset = u64::from(page.block_index) * PAGE_SIZE as u64;
             if page_offset >= saved_logical_size {
                 break;
@@ -19155,6 +19754,18 @@ impl Ext2Inode {
                 ),
                 _ => full_page_len,
             };
+            // When writable MAP_SHARED mappings are attached, CPU stores update
+            // the resident PAGE_CACHE frame directly without modifying our
+            // private `self.dirty` copy. Refresh `page.frame` from the resident
+            // PAGE_CACHE frame before writeback and skip overwriting live
+            // mapped cache bytes on completion so newer mapped writes survive.
+            let preserve_mapped_cache = self.shared_mmap_count.load(Ordering::Acquire) > 0;
+            if preserve_mapped_cache {
+                self.overlay_resident_page_cache_locked(
+                    page_offset,
+                    &mut page.frame.as_mut_slice()[..page_len],
+                );
+            }
             match self.write_data_locked(
                 fs,
                 &mut raw_guard,
@@ -19164,6 +19775,7 @@ impl Ext2Inode {
                 page_offset,
                 &page.frame.as_slice()[..page_len],
                 Some(flush_ts),
+                preserve_mapped_cache,
             ) {
                 Ok((n, _)) => {
                     flushed_tx = true;
@@ -19413,6 +20025,7 @@ impl Ext2Inode {
             cursor,
             remaining,
             None,
+            false,
         ) {
             Ok((rest, final_off)) => Ok((written + rest, final_off)),
             Err(error) => finish_err(error),
@@ -19674,8 +20287,26 @@ impl Ext2Inode {
                 dirty.ts_dirty = true;
             }
             self.size.store(new_size, Ordering::Release);
-            let cached_dirty =
-                self.publish_cached_write(cursor, &data[written..written + to_copy], true);
+            let cached_dirty = {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                let page_copy_opt = {
+                    let dirty = self.dirty.read();
+                    dirty.find_page(block_idx).map(|p| {
+                        let mut copy = [0u8; PAGE_SIZE];
+                        copy.copy_from_slice(p.frame.as_slice());
+                        copy
+                    })
+                };
+                #[cfg(any(test, feature = "host_harness"))]
+                let page_copy_opt: Option<[u8; PAGE_SIZE]> = None;
+                self.publish_or_populate_cached_write(
+                    cursor,
+                    &data[written..written + to_copy],
+                    true,
+                    page_copy_opt.as_ref().map(|a| a.as_slice()),
+                    new_size,
+                )
+            };
             {
                 let mut dirty = self.dirty.write();
                 if let Ok(pos) = dirty
@@ -19706,7 +20337,7 @@ impl Ext2Inode {
     /// per allocated block. Unsupported geometry is found before the first write. Earlier durable chunks are returned as a POSIX
     /// short-write prefix if a later chunk fails.
     fn write_mutation(&self, mode: Ext2WriteMode, data: &[u8]) -> Result<(usize, u64), FsError> {
-        self.write_mutation_inner(mode, data, false)
+        self.write_mutation_inner(mode, data, false, None)
     }
 
     fn write_mutation_inner(
@@ -19714,6 +20345,7 @@ impl Ext2Inode {
         mode: Ext2WriteMode,
         data: &[u8],
         initializing: bool,
+        direct_align: Option<usize>,
     ) -> Result<(usize, u64), FsError> {
         if !initializing && !self.is_file_inner() {
             return Err(FsError::IsDir);
@@ -19754,6 +20386,11 @@ impl Ext2Inode {
             Ext2WriteMode::Positioned(offset) => offset,
             Ext2WriteMode::Append => current_size,
         };
+        if let Some(align) = direct_align {
+            if !offset.is_multiple_of(align as u64) || !data.len().is_multiple_of(align) {
+                return Err(FsError::Invalid);
+            }
+        }
 
         if (raw_guard.flags & EXT2_IMMUTABLE_FL) != 0 {
             return Err(FsError::PermDenied);
@@ -19842,6 +20479,7 @@ impl Ext2Inode {
             offset,
             data,
             None,
+            false,
         )
     }
 
@@ -19856,6 +20494,7 @@ impl Ext2Inode {
         offset: u64,
         data: &[u8],
         timestamp_override: Option<u32>,
+        preserve_mapped_cache: bool,
     ) -> Result<(usize, u64), FsError> {
         let block_size = fs.block_size as usize;
         let mut written = 0usize;
@@ -19954,7 +20593,12 @@ impl Ext2Inode {
                         fs.io_faulted.store(true, Ordering::Release);
                         return fail(error, written);
                     }
-                    self.publish_cached_write(cursor, &data[written..written + to_copy], false);
+                    self.publish_cached_write_inner(
+                        cursor,
+                        &data[written..written + to_copy],
+                        false,
+                        !preserve_mapped_cache,
+                    );
                     written += to_copy;
                     cursor += to_copy as u64;
                     continue;
@@ -20018,7 +20662,12 @@ impl Ext2Inode {
                 *raw_guard = next_raw;
                 let logical_size = self.size.load(Ordering::Acquire).max(published_size);
                 self.size.store(logical_size, Ordering::Release);
-                self.publish_cached_write(cursor, &data[written..written + to_copy], false);
+                self.publish_cached_write_inner(
+                    cursor,
+                    &data[written..written + to_copy],
+                    false,
+                    !preserve_mapped_cache,
+                );
                 written += to_copy;
                 cursor += to_copy as u64;
                 if let Some(failure) = transaction_failure {
@@ -20129,7 +20778,12 @@ impl Ext2Inode {
             *raw_guard = plan.new_inode;
             let logical_size = self.size.load(Ordering::Acquire).max(published_size);
             self.size.store(logical_size, Ordering::Release);
-            self.publish_cached_write(cursor, &data[written..written + to_copy], false);
+            self.publish_cached_write_inner(
+                cursor,
+                &data[written..written + to_copy],
+                false,
+                !preserve_mapped_cache,
+            );
             written += to_copy;
             cursor += to_copy as u64;
 
@@ -20452,6 +21106,58 @@ impl Inode for Ext2Inode {
         self.write_buffered_mutation(Ext2WriteMode::Append, data)
     }
 
+    fn direct_io_align(&self) -> Option<usize> {
+        if !self.is_file_inner() {
+            return None;
+        }
+        let fs = self.fs.upgrade()?;
+        Some((fs.dev.sector_size() as usize).max(512))
+    }
+
+    fn read_direct_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.read_direct_at_impl(offset, buf)
+    }
+
+    fn write_direct_at(&self, offset: u64, data: &[u8], sync: bool) -> Result<usize, FsError> {
+        self.write_direct_at_impl(offset, data, sync)
+    }
+
+    fn append_write_direct(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
+        self.append_write_direct_impl(data, sync)
+    }
+
+    fn supports_readahead(&self) -> bool {
+        self.is_file_inner()
+            && self
+                .fs
+                .upgrade()
+                .is_some_and(|fs| fs.is_cache_healthy() && fs.block_size as usize == PAGE_SIZE)
+    }
+
+    fn readahead_pages(
+        &self,
+        start_page: u64,
+        nr_pages: u32,
+        async_marker_offset: Option<u32>,
+        owner_cgroup_id: u64,
+    ) -> usize {
+        self.readahead_pages_inner(
+            start_page,
+            nr_pages,
+            async_marker_offset,
+            owner_cgroup_id,
+            page_cache::alloc_page_cache_pfn,
+        )
+    }
+
+    fn evict_cached_range(&self, start_page: u64, end_page: u64) -> usize {
+        PAGE_CACHE.invalidate_range(self.cache_id, start_page, end_page)
+    }
+
+    fn check_and_clear_readahead_marker(&self, start_page: u64, end_page: u64) -> bool {
+        PAGE_CACHE.check_and_clear_readahead_marker(self.cache_id, start_page, end_page)
+    }
+
     fn flush_buffered(&self) -> Result<(), FsError> {
         let _ = self.flush_dirty_to_disk()?;
         Ok(())
@@ -20525,6 +21231,24 @@ impl Inode for Ext2Inode {
                 {
                     let page_phys = page_entry.physical_address();
                     let page_virt = (page_phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+                    if block_size == PAGE_SIZE {
+                        if let Ok(block_idx) = u32::try_from(page_entry.index) {
+                            let dirty_guard = self.dirty.read();
+                            if let Some(dirty_page) = dirty_guard.find_page(block_idx) {
+                                // SAFETY: `page_entry` owns a 4 KiB direct-mapped frame under `io_lock`.
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE)
+                                };
+                                Self::copy_eof_zeroed_page(
+                                    dirty_page.frame.as_slice(),
+                                    file_size,
+                                    page_entry.index,
+                                    dst,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
                     unsafe {
                         core::ptr::write_bytes(page_virt, 0, PAGE_SIZE);
                     }
@@ -22419,5 +23143,233 @@ mod ext2_fastpath_tests {
         let rphys = rcfg_ext2.raw.read().block[0];
         remount.read_block(rphys, &mut blk).unwrap();
         assert_eq!(&blk[..10], b"version=2\n");
+    }
+
+    /// BlockDevice wrapper adding deferred async `submit_bio` (`complete_bio_async`)
+    /// on top of `CoalescingCrashDevice` so hosted tests exercise the full
+    /// `Ext2Inode` -> `BioChain` -> `SoftirqVec::Block` completion pipeline.
+    struct AsyncBioCrashDevice {
+        inner: CoalescingCrashDevice,
+        bio_reads: AtomicUsize,
+    }
+
+    impl AsyncBioCrashDevice {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                inner: CoalescingCrashDevice::new(bytes),
+                bio_reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BlockDevice for AsyncBioCrashDevice {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+
+        fn capacity_sectors(&self) -> u64 {
+            self.inner.capacity_sectors()
+        }
+
+        fn submit_bio(&self, mut bio: block::Bio) -> Result<(), block::BlockError> {
+            if bio.op != block::BioOp::Read {
+                bio.complete(Err(block::BlockError::NotSupported));
+                return Err(block::BlockError::NotSupported);
+            }
+            let total = bio.total_len();
+            let mut sector = bio.sector;
+            let sector_sz = self.sector_size() as u64;
+            for idx in 0..bio.vectors().len() {
+                let dst = bio.vector_mut(idx).unwrap();
+                let n = match self.inner.read_sync(sector, dst) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        bio.complete(Err(e));
+                        return Err(e);
+                    }
+                };
+                if n != dst.len() {
+                    bio.complete(Err(block::BlockError::Io));
+                    return Err(block::BlockError::Io);
+                }
+                sector += (dst.len() as u64) / sector_sz;
+            }
+            // lint-fetch-add: allow (bounded unit-test BIO read counter)
+            self.bio_reads.fetch_add(1, Ordering::AcqRel);
+            block::complete_bio_async(bio, Ok(total));
+            Ok(())
+        }
+
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, block::BlockError> {
+            self.inner.read_sync(sector, buf)
+        }
+
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, block::BlockError> {
+            self.inner.write_sync(sector, buf)
+        }
+
+        fn flush(&self) -> Result<(), block::BlockError> {
+            self.inner.flush()
+        }
+
+        fn durability(&self) -> block::DurabilityGuarantee {
+            self.inner.durability()
+        }
+
+        fn supports_coalesced_write(&self) -> bool {
+            self.inner.supports_coalesced_write()
+        }
+    }
+
+    #[test]
+    fn ext2_odirect_bypass_alignment_and_buffered_coherence_via_bio_chain() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(AsyncBioCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        assert_eq!(file.direct_io_align(), Some(512));
+
+        // 1) Unaligned offset or length must fail with Invalid (EINVAL).
+        let mut unaligned = [0u8; 513];
+        assert_eq!(
+            file.read_direct_at(0, &mut unaligned),
+            Err(FsError::Invalid)
+        );
+        let mut aligned = [0u8; 512];
+        assert_eq!(
+            file.read_direct_at(128, &mut aligned),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            file.write_direct_at(128, &aligned, false),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            file.write_direct_at(0, &unaligned, false),
+            Err(FsError::Invalid)
+        );
+
+        // 2) Buffered write followed by O_DIRECT read flushes dirty data and reads
+        //    directly via async BioChain without inserting into PAGE_CACHE.
+        let buffered_payload = [0x33u8; BLK];
+        assert_eq!(file.write_buffered_at(0, &buffered_payload), Ok(BLK));
+        assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 0));
+
+        let dio_reads_before = page_cache::readahead_direct_io_stats().direct_io_reads;
+        let bio_reads_before = dev.bio_reads.load(Ordering::Acquire);
+        let mut read_buf = [0u8; BLK];
+        assert_eq!(file.read_direct_at(0, &mut read_buf), Ok(BLK));
+        assert_eq!(read_buf, buffered_payload);
+        assert!(dev.bio_reads.load(Ordering::Acquire) > bio_reads_before);
+        assert_eq!(
+            page_cache::readahead_direct_io_stats().direct_io_reads,
+            dio_reads_before + 1
+        );
+        // O_DIRECT read MUST NOT pollute PAGE_CACHE.
+        assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 0));
+
+        // 3) Seed a clean page in PAGE_CACHE; O_DIRECT write must invalidate it,
+        //    persist directly to disk, and leave PAGE_CACHE empty.
+        let seeded = page_cache::find_or_create_page(
+            file.cache_id,
+            0,
+            0,
+            |_, _| true,
+            |_, _| {},
+            || Some(0x6100),
+        )
+        .expect("seed page 0");
+        seeded.set_state(page_cache::PageState::Uptodate);
+        drop(seeded);
+        assert!(PAGE_CACHE.is_page_uptodate(file.cache_id, 0));
+
+        let dio_writes_before = page_cache::readahead_direct_io_stats().direct_io_writes;
+        let direct_payload = [0x99u8; BLK];
+        assert_eq!(file.write_direct_at(0, &direct_payload, true), Ok(BLK));
+        assert_eq!(
+            page_cache::readahead_direct_io_stats().direct_io_writes,
+            dio_writes_before + 1
+        );
+        assert!(
+            !PAGE_CACHE.is_page_uptodate(file.cache_id, 0),
+            "O_DIRECT write must invalidate cached page"
+        );
+        let mut verify = [0u8; BLK];
+        assert_eq!(file.read_direct_at(0, &mut verify), Ok(BLK));
+        assert_eq!(verify, direct_payload);
+
+        // 4) O_DIRECT | O_APPEND succeeds on aligned EOF and rejects unaligned EOF.
+        let append_payload = [0xCCu8; BLK];
+        assert_eq!(
+            file.append_write_direct(&append_payload, false),
+            Ok((BLK, 2 * BLK as u64))
+        );
+        // Write 7 bytes buffered so EOF becomes unaligned (2*BLK + 7), then O_DIRECT append fails.
+        assert_eq!(file.write_buffered_at(2 * BLK as u64, b"unalign"), Ok(7));
+        assert_eq!(
+            file.append_write_direct(&append_payload, false),
+            Err(FsError::Invalid)
+        );
+    }
+
+    #[test]
+    fn ext2_readahead_bio_chain_prefetch_marker_and_fadvise_dontneed_eviction() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(AsyncBioCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+
+        // Populate 3 contiguous 4 KiB blocks durably on disk.
+        let mut data = Vec::new();
+        data.try_reserve_exact(3 * BLK).unwrap();
+        data.resize(3 * BLK, 0);
+        data[0..BLK].fill(0x11);
+        data[BLK..2 * BLK].fill(0x22);
+        data[2 * BLK..3 * BLK].fill(0x33);
+        assert_eq!(file.write_at(0, &data), Ok(3 * BLK));
+
+        // Coalesced async BioChain readahead prefetches pages 0..3 with PG_readahead on page 1.
+        let mut next_pfn = 0x7100u64;
+        let bio_before = dev.bio_reads.load(Ordering::Acquire);
+        let ra_before = page_cache::readahead_direct_io_stats().pgreadahead_pages;
+        let populated = file.readahead_pages_inner(0, 3, Some(1), 0, || {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            Some(pfn)
+        });
+        assert_eq!(populated, 3);
+        assert_eq!(
+            page_cache::readahead_direct_io_stats().pgreadahead_pages,
+            ra_before + 3
+        );
+        // Contiguous physical blocks coalesce into a single async BIO read!
+        assert!(dev.bio_reads.load(Ordering::Acquire) >= bio_before + 1);
+        assert!(PAGE_CACHE.is_page_uptodate(file.cache_id, 0));
+        assert!(PAGE_CACHE.is_page_uptodate(file.cache_id, 1));
+        assert!(PAGE_CACHE.is_page_uptodate(file.cache_id, 2));
+
+        // Marker sits on page 1 (not page 0), triggers once, then clears.
+        assert!(!file.check_and_clear_readahead_marker(0, 0));
+        assert!(file.check_and_clear_readahead_marker(1, 1));
+        assert!(!file.check_and_clear_readahead_marker(1, 1));
+
+        // POSIX_FADV_DONTNEED evicts the clean prefetched pages.
+        assert_eq!(file.evict_cached_range(0, 2), 3);
+        assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 0));
+        assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 1));
+        assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 2));
+
+        // Partial EOF page tail-zeroing prevents exposing on-disk padding beyond file_size.
+        let src_dirty_tail = [0xABu8; PAGE_SIZE];
+        let mut dst_page = [0xFFu8; PAGE_SIZE];
+        Ext2Inode::copy_eof_zeroed_page(&src_dirty_tail, PAGE_SIZE as u64 + 77, 1, &mut dst_page);
+        assert_eq!(&dst_page[..77], &[0xABu8; 77]);
+        assert!(dst_page[77..].iter().all(|&b| b == 0));
     }
 }

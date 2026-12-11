@@ -321,7 +321,25 @@ fn softirq_net_rx_handler() {
     }
 }
 
+/// Optional async BIO completion drain callback registered by `kernel` (`block::drain_async_bio_completions`).
+static BLOCK_COMPLETION_DRAIN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the block layer's deferred async BIO completion drainer for `SoftirqVec::Block`.
+pub fn register_block_completion_drain(drainer: fn(usize) -> usize) {
+    BLOCK_COMPLETION_DRAIN_HOOK.store(drainer as usize, Ordering::Release);
+}
+
 fn softirq_block_handler() {
+    let raw = BLOCK_COMPLETION_DRAIN_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: Registered exclusively via `register_block_completion_drain(fn(usize) -> usize)`.
+        let drainer: fn(usize) -> usize = unsafe { core::mem::transmute(raw) };
+        const BLOCK_COMPLETION_BUDGET: usize = 64;
+        let drained = drainer(BLOCK_COMPLETION_BUDGET);
+        if drained >= BLOCK_COMPLETION_BUDGET {
+            raise_softirq(SoftirqVec::Block);
+        }
+    }
     let now_ms = crate::time::current_timestamp_ms();
     let _ = crate::bdi_flush::poll_or_wake_bdi_flush(now_ms);
 }

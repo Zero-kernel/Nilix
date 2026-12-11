@@ -568,7 +568,8 @@ const FD_HIGH_WORDS: usize = FD_RESERVATION_WORDS - FD_INLINE_WORDS;
 /// Linux mutable open-file-description status bits supported by this kernel.
 pub const FILE_STATUS_APPEND: u32 = 0x400;
 pub const FILE_STATUS_NONBLOCK: u32 = 0x800;
-pub const FILE_STATUS_MUTABLE: u32 = FILE_STATUS_APPEND | FILE_STATUS_NONBLOCK;
+pub const FILE_STATUS_DIRECT: u32 = 0x4000;
+pub const FILE_STATUS_MUTABLE: u32 = FILE_STATUS_APPEND | FILE_STATUS_NONBLOCK | FILE_STATUS_DIRECT;
 
 /// F_SETFL ignores access/creation bits, but must not pretend to enable SIGIO.
 pub fn mutable_file_status_bits(flags: u32) -> Result<u32, SyscallError> {
@@ -902,6 +903,25 @@ pub trait FileOps: Send + Sync {
     /// `0` = regular readable/writable VFS file, `1` = directory, `2` = FIFO/pipe/socket.
     fn try_fadvise_readahead_kind_fast(&self) -> Option<(u8, bool)> {
         None
+    }
+
+    /// Required user-buffer / offset / length alignment in bytes when this open
+    /// file description has `O_DIRECT` active on a direct-I/O-capable inode
+    /// (`None` for buffered descriptors or non-direct filesystems).
+    fn direct_io_align(&self) -> Option<usize> {
+        None
+    }
+
+    /// Apply Linux `posix_fadvise64(2)` hint (`NORMAL`/`RANDOM`/`SEQUENTIAL`/
+    /// `WILLNEED`/`DONTNEED`/`NOREUSE`) on this open file description.
+    fn fadvise(&self, _offset: u64, _len: u64, _advice: i32) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    /// Initiate Linux `readahead(2)` prefetch of `[offset, offset + count)` into
+    /// the global page cache for this open file description.
+    fn readahead(&self, _offset: u64, _count: usize) -> Result<(), SyscallError> {
+        Ok(())
     }
 
     /// Leaf-safe fast path for `pread64(2)` into an uninitialized caller stack

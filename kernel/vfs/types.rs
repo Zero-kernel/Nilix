@@ -454,6 +454,8 @@ impl OpenFlags {
     pub const O_NONBLOCK: u32 = 0o4000;
     /// Synchronized data I/O (Linux x86-64 ABI)
     pub const O_DSYNC: u32 = 0o10000;
+    /// Direct I/O bypassing page cache (Linux x86-64 ABI)
+    pub const O_DIRECT: u32 = 0o40000;
     /// Open directory
     pub const O_DIRECTORY: u32 = 0o200000;
     /// Do not follow the final symlink in path
@@ -527,6 +529,12 @@ impl OpenFlags {
     /// Check if synchronous write durability (O_SYNC or O_DSYNC) is requested
     pub fn is_sync(&self) -> bool {
         (self.0 & (Self::O_DSYNC | Self::O_SYNC)) != 0
+    }
+
+    /// Check if direct I/O bypassing the page cache (O_DIRECT) is requested
+    #[inline]
+    pub fn is_direct(&self) -> bool {
+        (self.0 & Self::O_DIRECT) != 0
     }
 
     /// Check if exclusive creation is requested (O_EXCL)
