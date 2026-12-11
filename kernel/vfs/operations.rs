@@ -481,6 +481,7 @@ fn open_path_cache_cpu() -> usize {
 /// directory/mount edge). Entries are moved onto the stack and dropped AFTER
 /// releasing each leaf bank lock.
 pub(crate) fn clear_open_path_cache() {
+    crate::path::clear_rcu_root_cache();
     if OPEN_PATH_CACHE_DIRTY_MASK.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -1179,7 +1180,7 @@ impl Vfs {
         } else {
             Some(self.trusted_context(ns)?)
         };
-        let mut view = table.view.write();
+        let mut view = table.write_view();
         let covered = match context.as_ref() {
             Some(context) => Some(
                 path::resolve(
@@ -1475,7 +1476,7 @@ impl Vfs {
 
         let mut child_pg = created.peer_group();
         for other_table in tables.iter() {
-            let mut other_view = other_table.view.write();
+            let mut other_view = other_table.write_view();
             // Non-root user namespaces must NEVER propagate mounts into host
             // ROOT_MNT_NAMESPACE or sibling container mount namespaces.
             if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
@@ -1583,7 +1584,7 @@ impl Vfs {
         }
 
         for other_table in tables.iter() {
-            let mut other_view = other_table.view.write();
+            let mut other_view = other_table.write_view();
             // Non-root user namespaces must NEVER propagate unmounts into host
             // ROOT_MNT_NAMESPACE or sibling container mount namespaces.
             if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
@@ -1669,7 +1670,7 @@ impl Vfs {
         let topology = topology::write();
         let mutation = topology.context(&context);
         mutation.defer(&retirement)?;
-        let mut view = table.view.write();
+        let mut view = table.write_view();
         context.revalidate()?;
         let current = if covered_blocking {
             view.canonical_same_mount(&covered)?
@@ -1703,7 +1704,7 @@ impl Vfs {
         let removed =
             {
                 let _topology = topology::write();
-                let mut view = table.view.write();
+                let mut view = table.write_view();
                 context.revalidate()?;
                 let parent_blocking = target
                     .mount
@@ -2040,7 +2041,7 @@ impl Vfs {
             mutation
                 .defer(&retirement)
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let mut view = table.view.write();
+            let mut view = table.write_view();
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
@@ -2295,7 +2296,7 @@ impl Vfs {
                 _ => return Err(SyscallError::EINVAL),
             };
             let _topology = topology::write();
-            let view = table.view.write();
+            let view = table.write_view();
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
@@ -2360,7 +2361,7 @@ impl Vfs {
                 .defer(&retirement)
                 .map_err(crate::manager::fs_error_to_syscall)?;
             let old_mount = {
-                let mut view = table.view.write();
+                let mut view = table.write_view();
                 context
                     .revalidate()
                     .map_err(crate::manager::fs_error_to_syscall)?;
@@ -3059,7 +3060,7 @@ impl Vfs {
                 mutation
                     .defer(&retirement)
                     .map_err(crate::manager::fs_error_to_syscall)?;
-                let mut view = table.view.write();
+                let mut view = table.write_view();
                 context
                     .revalidate()
                     .map_err(crate::manager::fs_error_to_syscall)?;
@@ -3465,7 +3466,7 @@ impl Vfs {
         mutation
             .defer(&retirement)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let mut view = table.view.write();
+        let mut view = table.write_view();
         context
             .revalidate()
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -3599,7 +3600,7 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
         let removed_mounts = {
             let _topology = topology::write();
-            let mut view = table.view.write();
+            let mut view = table.write_view();
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4083,6 +4084,28 @@ impl Vfs {
         clear_expire: bool,
     ) -> Result<(ResolvedPath, bool), FsError> {
         let table = self.ensure_namespace_table(context.mount_namespace())?;
+        // Lockless RCU-walk fast path (skips `TOPOLOGY.read()` and `table.view.read()`).
+        match path::try_resolve_rcu_walk_context(
+            context,
+            &table,
+            None,
+            name,
+            flags,
+            final_link,
+            clear_expire,
+        ) {
+            path::RcuWalkOutcome::Found(resolved) => {
+                let touched_blocking = resolved.mount.fs.is_userspace_blocking();
+                return Ok((resolved, touched_blocking));
+            }
+            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+            path::RcuWalkOutcome::Err(err) => return Err(err),
+            path::RcuWalkOutcome::Fallback => {
+                if flags.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
+                    return Err(FsError::Again);
+                }
+            }
+        }
         let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
         let resolved = path::resolve_with_expire_policy_locks(
@@ -4196,6 +4219,15 @@ impl Vfs {
             && !name.contains('\0');
         if cache_ok {
             if let Ok(root) = view.root_path() {
+                if let Ok(root_dac) = root.inode.dac_meta() {
+                    path::populate_rcu_root_cache(
+                        root.mount.owner_ns_id(),
+                        view.epoch,
+                        &root.mount,
+                        root.inode.ino(),
+                        root_dac,
+                    );
+                }
                 let seq = topology::structural_sequence();
                 let root_mnt_id = root.mount.id;
                 let root_ino = root.inode.ino();
@@ -4329,6 +4361,33 @@ impl Vfs {
             .map(|opt| opt.map(|(resolved, _)| resolved))
     }
 
+    #[inline]
+    fn extract_fast_rcu_dir_base(
+        table: &path::NamespaceMountTable,
+        dir_fd: Option<&FileDescriptor>,
+    ) -> Option<ResolvedPath> {
+        let desc = dir_fd?;
+        if desc.as_any().is::<kernel_core::syscall::MountTreeFile>() {
+            return None;
+        }
+        let handle = desc.as_any().downcast_ref::<FileHandle>()?;
+        if !handle.inode().is_dir() {
+            return None;
+        }
+        let pinned = handle.pinned_mount()?;
+        if pinned.is_detached()
+            || pinned.owner_ns_id() != table.ns_id()
+            || handle.inode().fs_id() != pinned.fs.fs_id()
+        {
+            return None;
+        }
+        Some(ResolvedPath {
+            mount: pinned.clone(),
+            inode: handle.inode().clone(),
+            epoch: table.rcu_epoch(),
+        })
+    }
+
     /// Zero-`OperationContext` fast path for `stat`/`lstat`/`newfstatat`/`statx`
     /// on absolute paths or `dirfd`-relative paths in root mount/user namespace.
     pub fn fast_stat_at(
@@ -4351,7 +4410,29 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let resolved = {
+        // Lockless RCU-walk attempt (zero `TOPOLOGY.read()`, zero `table.view.read()`).
+        let rcu_base = if name.starts_with('/') {
+            None
+        } else {
+            Self::extract_fast_rcu_dir_base(table, dir_fd)
+        };
+        let rcu_resolved = match path::try_resolve_rcu_walk_fast(
+            table,
+            rcu_base.as_ref(),
+            name,
+            final_link,
+            euid,
+            egid,
+            event_seq,
+        ) {
+            path::RcuWalkOutcome::Found(r) => Some(r),
+            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+            path::RcuWalkOutcome::Err(err) => return Err(err),
+            path::RcuWalkOutcome::Fallback => None,
+        };
+        let resolved = if let Some(r) = rcu_resolved {
+            r
+        } else {
             let _topology = topology::read();
             let view = table.view.read();
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
@@ -4409,15 +4490,37 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let _topology = topology::read();
-        let view = table.view.read();
-        if kernel_core::process::syscall_slow_event_seq() != event_seq {
-            return Ok(None);
-        }
-        let Some(resolved) =
-            Self::resolve_fast_cached(&view, dir_fd, name, final_link, euid, egid)?
-        else {
-            return Ok(None);
+        let rcu_base = if name.starts_with('/') {
+            None
+        } else {
+            Self::extract_fast_rcu_dir_base(table, dir_fd)
+        };
+        let rcu_resolved = match path::try_resolve_rcu_walk_fast(
+            table,
+            rcu_base.as_ref(),
+            name,
+            final_link,
+            euid,
+            egid,
+            event_seq,
+        ) {
+            path::RcuWalkOutcome::Found(r) => Some(r),
+            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+            path::RcuWalkOutcome::Err(err) => return Err(err),
+            path::RcuWalkOutcome::Fallback => None,
+        };
+        let resolved = if let Some(r) = rcu_resolved {
+            r
+        } else {
+            let _topology = topology::read();
+            let view = table.view.read();
+            if kernel_core::process::syscall_slow_event_seq() != event_seq {
+                return Ok(None);
+            }
+            match Self::resolve_fast_cached(&view, dir_fd, name, final_link, euid, egid)? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
         };
         resolved.mount.clear_expire_mark();
         let stat = resolved.inode.stat()?;
@@ -4607,7 +4710,28 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let resolved = {
+        let rcu_base = if name.starts_with('/') {
+            None
+        } else {
+            Self::extract_fast_rcu_dir_base(table, dir_fd)
+        };
+        let rcu_resolved = match path::try_resolve_rcu_walk_fast(
+            table,
+            rcu_base.as_ref(),
+            name,
+            final_link,
+            euid,
+            egid,
+            event_seq,
+        ) {
+            path::RcuWalkOutcome::Found(r) => Some(r),
+            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+            path::RcuWalkOutcome::Err(err) => return Err(err),
+            path::RcuWalkOutcome::Fallback => None,
+        };
+        let resolved = if let Some(r) = rcu_resolved {
+            r
+        } else {
             let _topology = topology::read();
             let view = table.view.read();
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
@@ -5900,7 +6024,59 @@ impl Vfs {
                 .as_deref()
                 .is_none_or(|d| !d.has_fs_restrictions())
         {
-            let fast_resolved = {
+            // Lockless RCU-walk attempt (zero `TOPOLOGY.read()`, zero `table.view.read()`).
+            // Also handles Linux 5.12 `ResolveFlags::RESOLVE_CACHED` directly: succeeds
+            // on cached hits and returns `FsError::Again` on cache miss / fallback.
+            let rcu_base = base_handle.and_then(|h| {
+                if !h.inode().is_dir() {
+                    return None;
+                }
+                let pinned = h.pinned_mount()?;
+                if pinned.is_detached()
+                    || pinned.owner_ns_id() != table.ns_id()
+                    || h.inode().fs_id() != pinned.fs.fs_id()
+                {
+                    return None;
+                }
+                Some(ResolvedPath {
+                    mount: pinned.clone(),
+                    inode: h.inode().clone(),
+                    epoch: table.rcu_epoch(),
+                })
+            });
+            let rcu_hit = if base_handle.is_none() || rcu_base.is_some() {
+                match path::try_resolve_rcu_walk_context(
+                    &context,
+                    &table,
+                    rcu_base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    true,
+                ) {
+                    path::RcuWalkOutcome::Found(resolved_path) => {
+                        let (open_stat, guard) = check_file(&resolved_path)?;
+                        let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
+                        Some((resolved_path, summary, guard))
+                    }
+                    path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+                    path::RcuWalkOutcome::Err(err) => return Err(err),
+                    path::RcuWalkOutcome::Fallback => {
+                        if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
+                            return Err(FsError::Again);
+                        }
+                        None
+                    }
+                }
+            } else {
+                if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
+                    return Err(FsError::Again);
+                }
+                None
+            };
+            let fast_resolved = if let Some(hit) = rcu_hit {
+                Some(hit)
+            } else {
                 let _topology = topology::read();
                 let view = table.view.read();
                 // Re-check after acquiring `topology::read()` so a concurrent
@@ -12014,7 +12190,7 @@ impl Vfs {
         mutation
             .defer(&retirement)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let mut view = table.view.write();
+        let mut view = table.write_view();
         context
             .revalidate()
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -12202,7 +12378,7 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
         let mut displaced: mm::AdmittedVec<Arc<Mount>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         {
-            let mut view = table.view.write();
+            let mut view = table.write_view();
             context
                 .revalidate()
                 .map_err(crate::manager::fs_error_to_syscall)?;
@@ -13242,7 +13418,7 @@ impl Vfs {
         let (old_view, old_init) = {
             let topology = topology::write();
             topology.context(&context).defer(&retirement)?;
-            let mut view = table.view.write();
+            let mut view = table.write_view();
             context.revalidate()?;
             let (current_new, current_old) = if pivot_blocking {
                 let cn = view.canonical_same_mount(&new_root)?;
@@ -14029,7 +14205,7 @@ mod tests {
                 Mount::try_new(RamFs::try_new().unwrap(), Some(&first.root(0)), &retirement)
                     .unwrap();
             {
-                let mut view = table.view.write();
+                let mut view = table.write_view();
                 view.mounts.try_insert(second.id, second.clone()).unwrap();
                 if cycle {
                     // Immutable Arc ownership stays acyclic, while the selected
@@ -14354,9 +14530,21 @@ mod tests {
             .ino(),
             vfs.stat_trusted("/jail").unwrap().ino
         );
-        assert!(matches!(
+        assert_eq!(
             vfs.lookup_using(
                 ".",
+                ResolveFlags::from_bits(32),
+                FinalLink::Follow,
+                &context
+            )
+            .unwrap()
+            .inode
+            .ino(),
+            vfs.stat_trusted("/jail").unwrap().ino
+        );
+        assert!(matches!(
+            vfs.lookup_using(
+                "uncached_child",
                 ResolveFlags::from_bits(32),
                 FinalLink::Follow,
                 &context
@@ -18591,6 +18779,135 @@ mod tests {
         assert!(
             euid1000_fsuid0.permits_strict(&stat_0600, false, true, false),
             "permits_strict must allow write when fsuid=0 owns 0600 file"
+        );
+    }
+
+    #[test]
+    fn rcu_walk_cached_lookup_negative_chmod_unlink_and_resolve_cached() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/rcu", FileMode::directory(0o755))
+            .expect("mkdir /rcu");
+        let sub_dir = vfs
+            .create_trusted("/rcu/sub", FileMode::directory(0o755))
+            .expect("mkdir /rcu/sub");
+        vfs.create_trusted("/rcu/sub/data", FileMode::regular(0o644))
+            .expect("create /rcu/sub/data");
+        vfs.symlink_trusted("/rcu/sub/sym", "/rcu/sub/data")
+            .expect("symlink");
+
+        // Warm dcache/icache via initial REF-walk lookup.
+        let st_warm = vfs
+            .stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 0))
+            .expect("warm stat");
+        assert_eq!(st_warm.mode.file_type, FileType::Regular);
+
+        // Second lookup must succeed on the lockless RCU-walk fast path.
+        let before = crate::cache::cache_stats();
+        let st_rcu = vfs
+            .stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 0))
+            .expect("rcu stat");
+        assert_eq!(st_rcu.ino, st_warm.ino);
+        let after = crate::cache::cache_stats();
+        assert!(
+            after.rcu_walk_hits > before.rcu_walk_hits,
+            "expected lockless RCU-walk hit on warm multi-level path"
+        );
+
+        // openat2(..., RESOLVE_CACHED) must succeed on cached path and fail with EAGAIN on cold/symlink.
+        let resolve_cached = ResolveFlags::from_bits(ResolveFlags::RESOLVE_CACHED);
+        let rdonly = OpenFlags::new(OpenFlags::O_RDONLY);
+        let (fd_cached, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/rcu/sub/data",
+                rdonly,
+                0,
+                resolve_cached,
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("RESOLVE_CACHED succeeds on warm cached file");
+        drop(fd_cached);
+
+        // Cold uncached path returns EAGAIN under RESOLVE_CACHED.
+        let err_cold = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/rcu/sub/never_looked_up",
+                rdonly,
+                0,
+                resolve_cached,
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .err()
+            .expect("cold RESOLVE_CACHED must fail");
+        assert_eq!(err_cold, FsError::Again);
+
+        // Following a symlink under RESOLVE_CACHED falls back -> EAGAIN.
+        let err_sym = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/rcu/sub/sym",
+                rdonly,
+                0,
+                resolve_cached,
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .err()
+            .expect("symlink RESOLVE_CACHED must fail");
+        assert_eq!(err_sym, FsError::Again);
+
+        // Warm negative dcache entry, then verify lockless RCU negative hit.
+        assert_eq!(
+            vfs.stat_using("/rcu/sub/no_such_file", true, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::NotFound)
+        );
+        let neg_before = crate::cache::cache_stats().rcu_walk_neg_hits;
+        assert_eq!(
+            vfs.stat_using("/rcu/sub/no_such_file", true, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::NotFound)
+        );
+        assert!(
+            crate::cache::cache_stats().rcu_walk_neg_hits > neg_before,
+            "expected lockless RCU negative dcache hit"
+        );
+
+        // Non-root uid 1000 can stat through 0o755 /rcu/sub, then chmod 0o600 must
+        // immediately deny search even on cached RCU-walk entries!
+        assert!(vfs
+            .stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 1000))
+            .is_ok());
+        vfs.apply_chmod_on_inode(&context_at(&vfs, "/", "/", 0), &sub_dir, 0o600)
+            .expect("chmod /rcu/sub 0o600");
+        assert_eq!(
+            vfs.stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 1000))
+                .err(),
+            Some(FsError::PermDenied),
+            "chmod 0o600 on directory must immediately revoke RCU-walk search permission"
+        );
+        // Restore 0o755 and verify unlink immediately invalidates RCU-walk.
+        vfs.apply_chmod_on_inode(&context_at(&vfs, "/", "/", 0), &sub_dir, 0o755)
+            .expect("restore /rcu/sub 0o755");
+        assert!(vfs
+            .stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 0))
+            .is_ok());
+        vfs.unlink_using("/rcu/sub/data", Some(false), context_at(&vfs, "/", "/", 0))
+            .expect("unlink /rcu/sub/data");
+        assert_eq!(
+            vfs.stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::NotFound)
         );
     }
 }
