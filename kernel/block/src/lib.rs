@@ -77,7 +77,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use mm::{AdmittedDeque, AdmittedVec, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -129,6 +129,43 @@ pub enum BlockError {
     MediaError,
     /// Permission denied (LSM policy).
     PermissionDenied,
+}
+
+impl BlockError {
+    #[inline]
+    pub(crate) const fn to_code(self) -> u8 {
+        match self {
+            BlockError::Io => 1,
+            BlockError::Invalid => 2,
+            BlockError::TooLarge => 3,
+            BlockError::Busy => 4,
+            BlockError::NoMem => 5,
+            BlockError::NotSupported => 6,
+            BlockError::NotFound => 7,
+            BlockError::Offline => 8,
+            BlockError::ReadOnly => 9,
+            BlockError::MediaError => 10,
+            BlockError::PermissionDenied => 11,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(BlockError::Io),
+            2 => Some(BlockError::Invalid),
+            3 => Some(BlockError::TooLarge),
+            4 => Some(BlockError::Busy),
+            5 => Some(BlockError::NoMem),
+            6 => Some(BlockError::NotSupported),
+            7 => Some(BlockError::NotFound),
+            8 => Some(BlockError::Offline),
+            9 => Some(BlockError::ReadOnly),
+            10 => Some(BlockError::MediaError),
+            11 => Some(BlockError::PermissionDenied),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for BlockError {
@@ -462,6 +499,350 @@ impl Bio {
     #[inline]
     pub fn is_write(&self) -> bool {
         self.op == BioOp::Write
+    }
+}
+
+// ============================================================================
+// Deferred Async BIO Completion Queue & Multi-BIO Completion Chain
+// ============================================================================
+
+/// Fixed-capacity IRQ-safe ring for deferred BIO completions drained by
+/// `SoftirqVec::Block`. Zero heap allocation in completion/IRQ context.
+const ASYNC_BIO_COMPLETION_RING_CAP: usize = 64;
+
+struct AsyncBioCompletionRing {
+    slots: [Option<(Bio, BioResult)>; ASYNC_BIO_COMPLETION_RING_CAP],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl AsyncBioCompletionRing {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; ASYNC_BIO_COMPLETION_RING_CAP],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: (Bio, BioResult)) -> Result<(), (Bio, BioResult)> {
+        if self.len >= ASYNC_BIO_COMPLETION_RING_CAP {
+            return Err(item);
+        }
+        self.slots[self.tail] = Some(item);
+        self.tail = (self.tail + 1) % ASYNC_BIO_COMPLETION_RING_CAP;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<(Bio, BioResult)> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.slots[self.head].take();
+        self.head = (self.head + 1) % ASYNC_BIO_COMPLETION_RING_CAP;
+        self.len -= 1;
+        item
+    }
+}
+
+static ASYNC_BIO_COMPLETIONS: Mutex<AsyncBioCompletionRing> =
+    Mutex::new(AsyncBioCompletionRing::new());
+static ASYNC_BIO_PENDING: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_SOFTIRQ_RAISER: AtomicUsize = AtomicUsize::new(0);
+static ASYNC_BIO_SUBMITTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ASYNC_BIO_COMPLETED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ASYNC_BIO_DEFERRED_ENQUEUED: AtomicU64 = AtomicU64::new(0);
+static ASYNC_BIO_DEFERRED_DRAINED: AtomicU64 = AtomicU64::new(0);
+
+/// Telemetry snapshot for asynchronous BIO chains and softirq completions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockAsyncStats {
+    pub chain_bios_submitted: u64,
+    pub chain_bios_completed: u64,
+    pub deferred_enqueued: u64,
+    pub deferred_drained: u64,
+    pub deferred_pending: usize,
+}
+
+/// Snapshot async BIO completion telemetry.
+#[inline]
+pub fn async_bio_stats() -> BlockAsyncStats {
+    BlockAsyncStats {
+        chain_bios_submitted: ASYNC_BIO_SUBMITTED_TOTAL.load(Ordering::Relaxed),
+        chain_bios_completed: ASYNC_BIO_COMPLETED_TOTAL.load(Ordering::Relaxed),
+        deferred_enqueued: ASYNC_BIO_DEFERRED_ENQUEUED.load(Ordering::Relaxed),
+        deferred_drained: ASYNC_BIO_DEFERRED_DRAINED.load(Ordering::Relaxed),
+        deferred_pending: ASYNC_BIO_PENDING.load(Ordering::Acquire),
+    }
+}
+
+/// Register the `SoftirqVec::Block` raiser callback invoked whenever a BIO
+/// completion is deferred via [`complete_bio_async`].
+pub fn register_block_softirq_raiser(raiser: fn()) {
+    BLOCK_SOFTIRQ_RAISER.store(raiser as usize, Ordering::Release);
+}
+
+#[inline]
+fn raise_block_softirq() {
+    let raw = BLOCK_SOFTIRQ_RAISER.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: Registered exclusively via `register_block_softirq_raiser(fn())`.
+        let raiser: fn() = unsafe { core::mem::transmute(raw) };
+        raiser();
+    }
+}
+
+/// Number of completed BIOs currently queued for `SoftirqVec::Block` drain.
+#[inline]
+pub fn pending_async_bio_completions() -> usize {
+    ASYNC_BIO_PENDING.load(Ordering::Acquire)
+}
+
+/// Enqueue a completed BIO for lock-free deferred completion in `SoftirqVec::Block`.
+///
+/// Safe to call from hard-IRQ context (zero heap allocation). If the bounded
+/// ring is full, completes `bio` inline after releasing the ring lock so no
+/// completion can ever be lost.
+pub fn complete_bio_async(bio: Bio, result: BioResult) {
+    let overflow = {
+        let mut ring = ASYNC_BIO_COMPLETIONS.lock();
+        match ring.push((bio, result)) {
+            Ok(()) => {
+                ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
+                ASYNC_BIO_DEFERRED_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Err(item) => Some(item),
+        }
+    };
+    if let Some((bio, result)) = overflow {
+        bio.complete(result);
+    } else {
+        raise_block_softirq();
+    }
+}
+
+/// Drain up to `budget` deferred BIO completions outside the completion ring lock.
+///
+/// Called from `SoftirqVec::Block` and from synchronous chain waiters.
+pub fn drain_async_bio_completions(budget: usize) -> usize {
+    if budget == 0 || ASYNC_BIO_PENDING.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let cap = budget.min(ASYNC_BIO_COMPLETION_RING_CAP);
+    let mut batch: [Option<(Bio, BioResult)>; ASYNC_BIO_COMPLETION_RING_CAP] =
+        [const { None }; ASYNC_BIO_COMPLETION_RING_CAP];
+    let mut count = 0usize;
+    {
+        let mut ring = ASYNC_BIO_COMPLETIONS.lock();
+        while count < cap {
+            let Some(item) = ring.pop() else {
+                break;
+            };
+            batch[count] = Some(item);
+            count += 1;
+        }
+        ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
+    }
+    for slot in batch.iter_mut().take(count) {
+        if let Some((bio, result)) = slot.take() {
+            bio.complete(result);
+        }
+    }
+    if count > 0 {
+        ASYNC_BIO_DEFERRED_DRAINED.fetch_add(count as u64, Ordering::Relaxed);
+    }
+    count
+}
+
+/// Terminal callback invoked once every BIO in a [`BioChain`] finishes.
+pub type BioChainComplete = Box<dyn FnOnce(BioResult) + Send + 'static>;
+
+struct BioChainState {
+    /// Starts at `1` (caller submission sentinel) + 1 per in-flight sub-BIO.
+    remaining: AtomicUsize,
+    bytes: AtomicUsize,
+    first_error: AtomicU8,
+    dropped_without_complete: AtomicBool,
+    completed: AtomicBool,
+    on_complete: Mutex<Option<BioChainComplete>>,
+    _charge: mm::HeapCharge,
+}
+
+impl BioChainState {
+    #[inline]
+    fn record_error(&self, err: BlockError) {
+        let _ = self.first_error.compare_exchange(
+            0,
+            err.to_code(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    #[inline]
+    fn result_snapshot(&self) -> BioResult {
+        let err_code = self.first_error.load(Ordering::Acquire);
+        if let Some(err) = BlockError::from_code(err_code) {
+            Err(err)
+        } else if self.dropped_without_complete.load(Ordering::Acquire) {
+            Err(BlockError::Io)
+        } else {
+            Ok(self.bytes.load(Ordering::Acquire))
+        }
+    }
+
+    fn release_ref(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.completed.store(true, Ordering::Release);
+            let cb = self.on_complete.lock().take();
+            if let Some(cb) = cb {
+                cb(self.result_snapshot());
+            }
+        }
+    }
+}
+
+struct ChainSubBioToken {
+    state: Arc<BioChainState>,
+    finished: bool,
+}
+
+impl ChainSubBioToken {
+    fn finish(mut self, result: BioResult) {
+        self.finished = true;
+        ASYNC_BIO_COMPLETED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        match result {
+            Ok(n) => {
+                self.state.bytes.fetch_add(n, Ordering::AcqRel);
+            }
+            Err(err) => {
+                self.state.record_error(err);
+            }
+        }
+        self.state.release_ref();
+    }
+}
+
+impl Drop for ChainSubBioToken {
+    fn drop(&mut self) {
+        if !self.finished {
+            ASYNC_BIO_COMPLETED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            self.state
+                .dropped_without_complete
+                .store(true, Ordering::Release);
+            self.state.release_ref();
+        }
+    }
+}
+
+/// Asynchronous multi-BIO completion aggregator (Linux `bio_chain` model).
+///
+/// Fans out multiple [`Bio`] requests across a [`BlockDevice`], runs each
+/// sub-BIO's completion callback before decrementing the chain counter, latches
+/// the first [`BlockError`], and signals completion (via callback or waiter)
+/// once both all sub-BIOs and the caller's submission pass finish.
+pub struct BioChain {
+    state: Arc<BioChainState>,
+    sentinel_released: AtomicBool,
+}
+
+impl BioChain {
+    /// Construct a fallibly heap-admitted BIO completion chain.
+    pub fn try_new() -> Result<Self, BlockError> {
+        let bytes = mm::arc_charge_bytes::<BioChainState>().map_err(|_| BlockError::NoMem)?;
+        let reservation =
+            mm::try_reserve_heap(HeapClass::BlockingIo, bytes).map_err(|_| BlockError::NoMem)?;
+        let charge = reservation.commit().map_err(|_| BlockError::NoMem)?;
+        let state = Arc::try_new(BioChainState {
+            remaining: AtomicUsize::new(1),
+            bytes: AtomicUsize::new(0),
+            first_error: AtomicU8::new(0),
+            dropped_without_complete: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            on_complete: Mutex::new(None),
+            _charge: charge,
+        })
+        .map_err(|_| BlockError::NoMem)?;
+        Ok(Self {
+            state,
+            sentinel_released: AtomicBool::new(false),
+        })
+    }
+
+    /// Install an optional terminal callback invoked once all chained BIOs
+    /// finish and [`Self::finish`] has been called.
+    pub fn set_completion(&self, cb: BioChainComplete) {
+        *self.state.on_complete.lock() = Some(cb);
+    }
+
+    /// Attach `bio` to this chain and submit it asynchronously to `dev`.
+    ///
+    /// Any existing completion callback on `bio` runs BEFORE the chain counter
+    /// decrements, guaranteeing per-segment buffer copies are visible before
+    /// [`Self::finish_and_wait`] or the chain callback observes completion.
+    pub fn submit_bio(&self, dev: &dyn BlockDevice, mut bio: Bio) -> Result<(), BlockError> {
+        let inner_cb = bio.completion.take();
+        self.state.remaining.fetch_add(1, Ordering::AcqRel);
+        let token = ChainSubBioToken {
+            state: Arc::clone(&self.state),
+            finished: false,
+        };
+        let wrapper = Box::try_new(move |res: BioResult, bio: Bio| {
+            if let Some(cb) = inner_cb {
+                cb(res, bio);
+            }
+            token.finish(res);
+        });
+        let wrapper = match wrapper {
+            Ok(cb) => cb,
+            Err(_) => {
+                self.state.record_error(BlockError::NoMem);
+                return Err(BlockError::NoMem);
+            }
+        };
+        bio.completion = Some(wrapper);
+        ASYNC_BIO_SUBMITTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let res = dev.submit_bio(bio);
+        if let Err(err) = res {
+            self.state.record_error(err);
+        }
+        res
+    }
+
+    /// Release the caller's submission sentinel so the chain can complete once
+    /// all submitted sub-BIOs finish. Idempotent.
+    pub fn finish(&self) {
+        if !self.sentinel_released.swap(true, Ordering::AcqRel) {
+            self.state.release_ref();
+        }
+    }
+
+    /// Return `true` if every submitted sub-BIO and [`Self::finish`] have completed.
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.state.completed.load(Ordering::Acquire)
+    }
+
+    /// Finish submission and wait until all chained BIOs complete, draining
+    /// any deferred `SoftirqVec::Block` completions along the way.
+    pub fn finish_and_wait(&self) -> BioResult {
+        self.finish();
+        while !self.state.completed.load(Ordering::Acquire) {
+            if drain_async_bio_completions(16) == 0 {
+                core::hint::spin_loop();
+            }
+        }
+        self.state.result_snapshot()
+    }
+}
+
+impl Drop for BioChain {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -2077,5 +2458,152 @@ mod tests {
             RequestQueue::new(512, 1024, usize::MAX, 1),
             Err(BlockError::NoMem)
         ));
+    }
+
+    struct AsyncMockBlockDevice {
+        storage: Mutex<Vec<u8>>,
+        defer_completions: bool,
+        fail_sector: Option<u64>,
+    }
+
+    impl BlockDevice for AsyncMockBlockDevice {
+        fn name(&self) -> &str {
+            "mock0"
+        }
+
+        fn capacity_sectors(&self) -> u64 {
+            (self.storage.lock().len() / 512) as u64
+        }
+
+        fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
+            if self.fail_sector == Some(bio.sector) {
+                // Deliberately drop `bio` without calling `bio.complete` to
+                // prove `ChainSubBioToken` never leaks `remaining`.
+                return Err(BlockError::MediaError);
+            }
+            let start = (bio.sector as usize) * 512;
+            let len = bio.total_len();
+            let mut store = self.storage.lock();
+            if start + len > store.len() {
+                drop(store);
+                bio.complete(Err(BlockError::Invalid));
+                return Err(BlockError::Invalid);
+            }
+            match bio.op {
+                BioOp::Read => {
+                    let mut off = start;
+                    for idx in 0..bio.vectors().len() {
+                        let dst = bio.vector_mut(idx).unwrap();
+                        dst.copy_from_slice(&store[off..off + dst.len()]);
+                        off += dst.len();
+                    }
+                }
+                BioOp::Write => {
+                    let mut off = start;
+                    for vec in bio.vectors() {
+                        let src = vec.as_slice();
+                        store[off..off + src.len()].copy_from_slice(src);
+                        off += src.len();
+                    }
+                }
+                _ => {}
+            }
+            drop(store);
+            if self.defer_completions {
+                complete_bio_async(bio, Ok(len));
+            } else {
+                bio.complete(Ok(len));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bio_chain_aggregates_deferred_async_reads_and_runs_callbacks_in_order() {
+        let _serial = BIO_TEST_LOCK.lock();
+        static SOFTIRQ_RAISES: AtomicUsize = AtomicUsize::new(0);
+        fn mock_raise() {
+            SOFTIRQ_RAISES.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        register_block_softirq_raiser(mock_raise);
+        let raises_before = SOFTIRQ_RAISES.load(AtomicOrdering::SeqCst);
+
+        let mut backing = alloc::vec![0u8; 8 * 512];
+        backing[0..512].fill(0xA5);
+        backing[2 * 512..4 * 512].fill(0x5A);
+        let dev = AsyncMockBlockDevice {
+            storage: Mutex::new(backing),
+            defer_completions: true,
+            fail_sector: None,
+        };
+
+        let chain = BioChain::try_new().expect("create BioChain");
+        let observed_seg0 = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let observed_seg1 = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let terminal_result = Arc::new(Mutex::new(None::<BioResult>));
+        {
+            let term = Arc::clone(&terminal_result);
+            chain.set_completion(Box::new(move |res| {
+                *term.lock() = Some(res);
+            }));
+        }
+
+        let mut b0 = Bio::new(BioOp::Read, 0).unwrap();
+        b0.push_vec(BioVec::zeroed(512).unwrap()).unwrap();
+        {
+            let seg = Arc::clone(&observed_seg0);
+            b0 = b0.with_completion(Box::new(move |res, bio| {
+                assert_eq!(res, Ok(512));
+                seg.lock().extend_from_slice(bio.vectors()[0].as_slice());
+            }));
+        }
+        chain.submit_bio(&dev, b0).unwrap();
+
+        let mut b1 = Bio::new(BioOp::Read, 2).unwrap();
+        b1.push_vec(BioVec::zeroed(1024).unwrap()).unwrap();
+        {
+            let seg = Arc::clone(&observed_seg1);
+            b1 = b1.with_completion(Box::new(move |res, bio| {
+                assert_eq!(res, Ok(1024));
+                seg.lock().extend_from_slice(bio.vectors()[0].as_slice());
+            }));
+        }
+        chain.submit_bio(&dev, b1).unwrap();
+
+        assert!(pending_async_bio_completions() >= 2);
+        assert!(SOFTIRQ_RAISES.load(AtomicOrdering::SeqCst) >= raises_before + 2);
+        assert!(!chain.is_completed());
+
+        let total = chain.finish_and_wait();
+        assert_eq!(total, Ok(1536));
+        assert!(chain.is_completed());
+        assert_eq!(*terminal_result.lock(), Some(Ok(1536)));
+        assert_eq!(observed_seg0.lock().as_slice(), &[0xA5; 512]);
+        assert_eq!(observed_seg1.lock().as_slice(), &[0x5A; 1024]);
+    }
+
+    #[test]
+    fn bio_chain_propagates_error_even_when_driver_drops_bio_without_completing() {
+        let _serial = BIO_TEST_LOCK.lock();
+        let dev = AsyncMockBlockDevice {
+            storage: Mutex::new(alloc::vec![0u8; 4 * 512]),
+            defer_completions: false,
+            fail_sector: Some(1),
+        };
+        let chain = BioChain::try_new().expect("create BioChain");
+        let mut ok_bio = Bio::new(BioOp::Read, 0).unwrap();
+        ok_bio.push_vec(BioVec::zeroed(512).unwrap()).unwrap();
+        chain.submit_bio(&dev, ok_bio).unwrap();
+
+        let mut fail_bio = Bio::new(BioOp::Read, 1).unwrap();
+        fail_bio.push_vec(BioVec::zeroed(512).unwrap()).unwrap();
+        assert_eq!(
+            chain.submit_bio(&dev, fail_bio),
+            Err(BlockError::MediaError)
+        );
+
+        // Even though the driver dropped `fail_bio` without invoking `complete()`,
+        // `finish_and_wait` must terminate immediately with `MediaError`.
+        assert_eq!(chain.finish_and_wait(), Err(BlockError::MediaError));
     }
 }

@@ -249,6 +249,7 @@ enum OwnedDirectRwInner {
         pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
         pwrite:
             unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
+        direct_io_align: unsafe fn(*const u8) -> Option<usize>,
         drop_in_place: unsafe fn(*mut u8),
     },
 }
@@ -359,6 +360,10 @@ impl OwnedDirectRw {
             let this = &*(raw as *const T);
             this.pwrite_flags(offset, data, rwf_flags)
         }
+        unsafe fn direct_io_align_trampoline<T: DirectRwInline>(raw: *const u8) -> Option<usize> {
+            let this = &*(raw as *const T);
+            this.direct_io_align()
+        }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
         }
@@ -374,6 +379,7 @@ impl OwnedDirectRw {
                 write: write_trampoline::<T>,
                 pread: pread_trampoline::<T>,
                 pwrite: pwrite_trampoline::<T>,
+                direct_io_align: direct_io_align_trampoline::<T>,
                 drop_in_place: drop_trampoline::<T>,
             },
         }
@@ -384,6 +390,18 @@ impl OwnedDirectRw {
     #[inline]
     pub fn is_buffered_file(&self) -> bool {
         matches!(self.inner, OwnedDirectRwInner::Inline { .. })
+    }
+
+    #[inline]
+    pub fn direct_io_align(&self) -> Option<usize> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => None,
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                direct_io_align,
+                ..
+            } => unsafe { direct_io_align(storage.as_ptr().cast::<u8>()) },
+        }
     }
 
     #[inline]
@@ -551,6 +569,10 @@ pub trait DirectRwInline {
 
     fn pwrite(&self, _offset: u64, _data: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
         Err(crate::syscall::SyscallError::ESPIPE)
+    }
+
+    fn direct_io_align(&self) -> Option<usize> {
+        None
     }
 
     fn pwrite_flags(

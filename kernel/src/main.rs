@@ -2116,6 +2116,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
+    // Connect async BIO completion deferral to `SoftirqVec::Block` before
+    // starting `ksoftirqd/N`.
+    block::register_block_softirq_raiser(|| {
+        kernel_core::softirq::raise_softirq(kernel_core::softirq::SoftirqVec::Block);
+    });
+    kernel_core::softirq::register_block_completion_drain(block::drain_async_bio_completions);
+
     // Start per-CPU ksoftirqd/N and background MM kernel threads now that
     // interrupts are enabled (`sti`), cpuset/VFS/page-cache are initialized,
     // and boot probes have completed.

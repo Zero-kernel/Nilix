@@ -2337,14 +2337,14 @@ impl Ext2Fs {
             bytes[19] = self.disk_dirent_type(EXT2_FT_DIR);
             bytes[20..22].copy_from_slice(b"..");
             let written = child
-                .write_mutation_inner(Ext2WriteMode::Positioned(0), bytes, true)?
+                .write_mutation_inner(Ext2WriteMode::Positioned(0), bytes, true, None)?
                 .0;
             if written != bytes.len() {
                 return Err(FsError::Io);
             }
         } else if let Some(target) = target.filter(|target| target.len() >= 60) {
             if child
-                .write_mutation_inner(Ext2WriteMode::Positioned(0), target.as_bytes(), true)?
+                .write_mutation_inner(Ext2WriteMode::Positioned(0), target.as_bytes(), true, None)?
                 .0
                 != target.len()
             {

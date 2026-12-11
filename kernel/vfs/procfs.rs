@@ -7407,6 +7407,7 @@ impl Inode for ProcVmstatInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let vm = mm::reclaim::vmstat_snapshot();
         let vma = kernel_core::vma_lock::vma_lock_stats();
+        let ra = mm::page_cache::readahead_direct_io_stats();
         let nr_dirty = mm::page_cache::dirty_page_count();
         let nr_written = mm::page_cache::pages_written_count();
         let content = try_format_content(format_args!(
@@ -7429,7 +7430,11 @@ impl Inode for ProcVmstatInode {
              vma_lock_success {}\n\
              vma_lock_abort {}\n\
              vma_lock_retry {}\n\
-             vma_lock_miss {}\n",
+             vma_lock_miss {}\n\
+             pgreadahead_pages {}\n\
+             pgreadahead_hits {}\n\
+             direct_io_reads {}\n\
+             direct_io_writes {}\n",
             vm.nr_active_anon,
             vm.nr_inactive_anon,
             vm.nr_active_file,
@@ -7450,6 +7455,10 @@ impl Inode for ProcVmstatInode {
             vma.vma_lock_abort,
             vma.vma_lock_retry,
             vma.vma_lock_miss,
+            ra.pgreadahead_pages,
+            ra.pgreadahead_hits,
+            ra.direct_io_reads,
+            ra.direct_io_writes,
         ))?;
         let bytes = content.as_bytes();
         let off = offset as usize;
@@ -11756,6 +11765,10 @@ mod thread_listing_tests {
         assert!(vmstat_txt.contains("vma_lock_abort "));
         assert!(vmstat_txt.contains("vma_lock_retry "));
         assert!(vmstat_txt.contains("vma_lock_miss "));
+        assert!(vmstat_txt.contains("pgreadahead_pages "));
+        assert!(vmstat_txt.contains("pgreadahead_hits "));
+        assert!(vmstat_txt.contains("direct_io_reads "));
+        assert!(vmstat_txt.contains("direct_io_writes "));
     }
 
     #[test]
