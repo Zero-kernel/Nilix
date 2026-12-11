@@ -8970,7 +8970,7 @@ impl Vfs {
     }
 
     /// Export an opaque `(fs_id, ino, mnt_id)` file handle for `name_to_handle_at(303)`
-    /// and cache its `(inode, mount)` in the bounded VFS handle table.
+    /// and cache its `(inode, mount, parent)` in the bounded VFS handle table.
     pub fn export_file_handle(
         &self,
         dirfd: i32,
@@ -8978,8 +8978,61 @@ impl Vfs {
         follow: bool,
         empty_path: bool,
     ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
-        let (resolved, stat, context) = self
-            .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
+        let name = path.unwrap_or("");
+        let context = OperationContext::current_for_path(name)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let final_link = if follow {
+            FinalLink::Follow
+        } else {
+            FinalLink::Return
+        };
+        let (resolved, parent_dir) = if empty_path && name.is_empty() {
+            let resolved = self
+                .observe_locks(&context, |locks| {
+                    Self::resolve_target_in_locks(
+                        &context,
+                        locks,
+                        dirfd,
+                        base_handle.as_ref(),
+                        name,
+                        final_link,
+                        true,
+                    )
+                })
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let parent = base_handle
+                .as_ref()
+                .and_then(|h| h.offset.parent_dir().cloned());
+            (resolved, parent)
+        } else {
+            self.observe_locks(&context, |locks| {
+                let base = match base_handle.as_ref() {
+                    Some(h) => Some(h.resolved_path(locks.view())?),
+                    None => None,
+                };
+                let (resolution, parent) = path::resolve_at_with_parent_opt_locks(
+                    &context,
+                    locks,
+                    base.as_ref(),
+                    name,
+                    ResolveFlags::empty(),
+                    final_link,
+                    false,
+                    false,
+                )?;
+                match resolution {
+                    Resolution::Found(r) => Ok((r, parent.map(|p| p.inode))),
+                    Resolution::Missing { .. } => Err(FsError::NotFound),
+                }
+            })
+            .map_err(crate::manager::fs_error_to_syscall)?
+        };
+        resolved.mount.clear_expire_mark();
+        let stat = resolved
+            .inode
+            .stat()
             .map_err(crate::manager::fs_error_to_syscall)?;
         if !lsm::is_permissive_noop() {
             lsm::hook_file_permission(&context.subject, stat.ino, 4)
@@ -8993,6 +9046,7 @@ impl Vfs {
             ino,
             Arc::clone(&resolved.inode),
             Arc::clone(&resolved.mount),
+            parent_dir,
         )?;
         Ok((fs_id, ino, mnt_id))
     }
@@ -9043,7 +9097,8 @@ impl Vfs {
             None
         };
 
-        let Some((inode, cached_mount)) = crate::manager::lookup_exported_file_handle(fs_id, ino)
+        let Some((inode, cached_mount, parent_dir)) =
+            crate::manager::lookup_exported_file_handle(fs_id, ino)
         else {
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         };
@@ -9133,7 +9188,7 @@ impl Vfs {
                         &context,
                         &mount,
                         &inode,
-                        None,
+                        parent_dir.as_ref(),
                         open_access,
                     )
                 {
@@ -9143,7 +9198,7 @@ impl Vfs {
                     &context,
                     &mount,
                     &inode,
-                    None,
+                    parent_dir.as_ref(),
                     kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
                 );
             }
@@ -9156,10 +9211,13 @@ impl Vfs {
         } else {
             None
         };
+        let verified_parent =
+            parent_dir.filter(|p| path::parent_still_contains_child(&mount, p, &inode));
         let prepared = PreparedFileHandle::try_new()
             .map_err(crate::manager::fs_error_to_syscall)?
             .with_writer_guard(writer_guard)
-            .with_landlock_allow_truncate(landlock_allow_truncate);
+            .with_landlock_allow_truncate(landlock_allow_truncate)
+            .with_parent_dir(verified_parent);
         // Defer `O_TRUNC` to `finish_syscall_open_by_handle` (inside `publish_prepared_open`,
         // after FD reservation succeeds) so EMFILE, active-swap, write-denial, Landlock, and
         // `hook_file_truncate` are all enforced before mutating the inode.

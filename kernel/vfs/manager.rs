@@ -2506,7 +2506,14 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
 const MAX_EXPORTED_FILE_HANDLES: usize = 512;
 
 static EXPORTED_FILE_HANDLES: spin::Mutex<
-    mm::AdmittedMap<(u64, u64), (Arc<dyn Inode>, Arc<crate::path::Mount>)>,
+    mm::AdmittedMap<
+        (u64, u64),
+        (
+            Arc<dyn Inode>,
+            Arc<crate::path::Mount>,
+            Option<Arc<dyn Inode>>,
+        ),
+    >,
 > = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs));
 
 pub(crate) fn register_exported_file_handle(
@@ -2514,6 +2521,7 @@ pub(crate) fn register_exported_file_handle(
     ino: u64,
     inode: Arc<dyn Inode>,
     mount: Arc<crate::path::Mount>,
+    parent: Option<Arc<dyn Inode>>,
 ) -> Result<(), SyscallError> {
     let mut tbl = EXPORTED_FILE_HANDLES.lock();
     let key = (fs_id, ino);
@@ -2526,7 +2534,7 @@ pub(crate) fn register_exported_file_handle(
             let _ = tbl.remove(&k);
         }
     }
-    tbl.try_insert(key, (inode, mount))
+    tbl.try_insert(key, (inode, mount, parent))
         .map_err(|_| SyscallError::ENOMEM)?;
     Ok(())
 }
@@ -2534,10 +2542,19 @@ pub(crate) fn register_exported_file_handle(
 pub(crate) fn lookup_exported_file_handle(
     fs_id: u64,
     ino: u64,
-) -> Option<(Arc<dyn Inode>, Arc<crate::path::Mount>)> {
+) -> Option<(
+    Arc<dyn Inode>,
+    Arc<crate::path::Mount>,
+    Option<Arc<dyn Inode>>,
+)> {
     let tbl = EXPORTED_FILE_HANDLES.lock();
-    tbl.get(&(fs_id, ino))
-        .map(|(inode, mount)| (Arc::clone(inode), Arc::clone(mount)))
+    tbl.get(&(fs_id, ino)).map(|(inode, mount, parent)| {
+        (
+            Arc::clone(inode),
+            Arc::clone(mount),
+            parent.as_ref().map(Arc::clone),
+        )
+    })
 }
 
 pub(crate) fn evict_exported_file_handle_if_matches(
@@ -2549,7 +2566,7 @@ pub(crate) fn evict_exported_file_handle_if_matches(
     let mut tbl = EXPORTED_FILE_HANDLES.lock();
     let matches = tbl
         .get(&(fs_id, ino))
-        .is_some_and(|(cur_inode, cur_mount)| {
+        .is_some_and(|(cur_inode, cur_mount, _)| {
             Arc::ptr_eq(cur_inode, expected_inode) && Arc::ptr_eq(cur_mount, expected_mount)
         });
     if matches {

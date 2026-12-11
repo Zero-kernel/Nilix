@@ -1559,6 +1559,36 @@ fn mark_completion_drain_needed(state: &IoUringState) {
     );
 }
 
+/// Complete all currently satisfied standalone count-based `IORING_OP_TIMEOUT`
+/// entries iteratively without recursing into deferred chains (their own
+/// deferred chains are queued onto `pending_deferred_chains` for the enclosing
+/// `drain_ring_completions` loop).
+fn complete_ready_count_timeouts_no_drain(state: &IoUringState) {
+    loop {
+        let next_ready = {
+            let mut reqs = state.async_reqs.lock();
+            let cur_seq = state.cq_posted_seq.load(Ordering::Acquire);
+            let pos = reqs.as_slice().iter().position(|r| match r.kind {
+                AsyncReqKind::Timeout {
+                    start_cq_seq,
+                    target_events,
+                    linked_target_id: None,
+                    ..
+                } if target_events > 0 => {
+                    cur_seq >= start_cq_seq.saturating_add(u64::from(target_events))
+                }
+                _ => false,
+            });
+            pos.and_then(|idx| reqs.remove(idx))
+        };
+        if let Some(entry) = next_ready {
+            let _ = finalize_removed_async_req_no_drain(state, entry, 0, 0, true);
+            continue;
+        }
+        break;
+    }
+}
+
 /// Iteratively drain all queued deferred link chains and armed standalone
 /// count-based `IORING_OP_TIMEOUT` entries whose `target_events` threshold has
 /// been satisfied. Uses a single `AtomicU8` state machine (`IDLE` / `ACTIVE` /
@@ -1629,26 +1659,7 @@ fn drain_ring_completions(state: &IoUringState) {
             // timeout and also links a `TIMEOUT_REMOVE` targeting it, the
             // already-satisfied timeout must complete with `0` rather than
             // `-ECANCELED` (matching the original synchronous finalizer order).
-            let next_ready = {
-                let mut reqs = state.async_reqs.lock();
-                let cur_seq = state.cq_posted_seq.load(Ordering::Acquire);
-                let pos = reqs.as_slice().iter().position(|r| match r.kind {
-                    AsyncReqKind::Timeout {
-                        start_cq_seq,
-                        target_events,
-                        linked_target_id: None,
-                        ..
-                    } if target_events > 0 => {
-                        cur_seq >= start_cq_seq.saturating_add(u64::from(target_events))
-                    }
-                    _ => false,
-                });
-                pos.and_then(|idx| reqs.remove(idx))
-            };
-            if let Some(entry) = next_ready {
-                let _ = finalize_removed_async_req_no_drain(state, entry, 0, 0, true);
-                continue;
-            }
+            complete_ready_count_timeouts_no_drain(state);
 
             let next_chain = {
                 let mut q = state.pending_deferred_chains.lock();
@@ -3856,6 +3867,12 @@ fn submit_sqe_batch_inner(
     let mut idx = 0usize;
 
     while idx < batch.len() {
+        // When executing a deferred linked chain inside `drain_ring_completions`,
+        // complete any count-based timeout satisfied by the preceding inline SQE
+        // before running the next linked SQE (e.g., `PROVIDE_BUFFERS -> TIMEOUT_REMOVE`).
+        if from_async_ctx && idx > 0 {
+            complete_ready_count_timeouts_no_drain(state);
+        }
         let sqe = &batch[idx];
         let is_link = (sqe.flags & IOSQE_IO_LINK) != 0;
         let is_hardlink = (sqe.flags & IOSQE_IO_HARDLINK) != 0;

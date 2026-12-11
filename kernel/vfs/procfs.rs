@@ -2539,7 +2539,11 @@ impl Inode for ProcPidMapsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -2798,7 +2802,11 @@ impl Inode for ProcPidFdDirInode {
         if flags.is_writable() {
             return Err(FsError::IsDir);
         }
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))
     }
@@ -3303,7 +3311,11 @@ impl Inode for ProcPidFdInfoEntryInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -3366,7 +3378,11 @@ impl Inode for ProcPidSmapsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
