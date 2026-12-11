@@ -845,10 +845,7 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
 
     if let PositionedFd::Direct(ref direct) = target {
         if let Some(align) = direct.direct_io_align() {
-            if !(buf as usize).is_multiple_of(align)
-                || !(offset as u64).is_multiple_of(align as u64)
-                || !count.is_multiple_of(align)
-            {
+            if !(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align) {
                 return Err(SyscallError::EINVAL);
             }
         }
@@ -1007,6 +1004,31 @@ fn preadv_stream_iovecs(
     Ok(total_read)
 }
 
+/// Validate every nonempty user iovec buffer address, length, and optional
+/// positioned offset against an `O_DIRECT` alignment requirement before staging.
+#[inline]
+fn validate_direct_io_iovecs(
+    align: usize,
+    iovs: &[Iovec],
+    offset: Option<u64>,
+) -> Result<(), SyscallError> {
+    if let Some(off) = offset {
+        if !off.is_multiple_of(align as u64) {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    for entry in iovs.iter() {
+        if entry.iov_len == 0 {
+            continue;
+        }
+        if !(entry.iov_base as usize).is_multiple_of(align) || !entry.iov_len.is_multiple_of(align)
+        {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    Ok(())
+}
+
 fn sys_preadv_common(
     fd: i32,
     iov: *const Iovec,
@@ -1028,6 +1050,11 @@ fn sys_preadv_common(
     let target = classify_positioned_fd(fd)?;
     if total_req == 0 {
         return Ok(0);
+    }
+    if let PositionedFd::Direct(ref direct) = target {
+        if let Some(align) = direct.direct_io_align() {
+            validate_direct_io_iovecs(align, &iov_array, Some(offset as u64))?;
+        }
     }
 
     if total_req <= SMALL_IO_STACK_BUF {
@@ -1195,6 +1222,11 @@ fn sys_pwritev_common(
     let target = classify_positioned_fd(fd)?;
     if total_req == 0 {
         return Ok(0);
+    }
+    if let PositionedFd::Direct(ref direct) = target {
+        if let Some(align) = direct.direct_io_align() {
+            validate_direct_io_iovecs(align, &iov_array, None)?;
+        }
     }
 
     let res = if total_req <= SMALL_IO_STACK_BUF {
@@ -2105,6 +2137,9 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
     match fd_kind {
         RwFdLookup::Console(console) => return sys_writev_console(console, &iov_array),
         RwFdLookup::Direct(direct) => {
+            if let Some(align) = direct.direct_io_align() {
+                validate_direct_io_iovecs(align, &iov_array, None)?;
+            }
             let res = if total_req <= SMALL_IO_STACK_BUF {
                 writev_direct_small(&direct, &iov_array, total_req)
             } else {
@@ -2750,7 +2785,12 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
                 &resolved, &iov_array, read_cap, 0, None, None,
             );
         }
-        RwFdLookup::Direct(direct) => Some(direct),
+        RwFdLookup::Direct(direct) => {
+            if let Some(align) = direct.direct_io_align() {
+                validate_direct_io_iovecs(align, &iov_array, None)?;
+            }
+            Some(direct)
+        }
         RwFdLookup::EventFd { .. }
         | RwFdLookup::TimerFd { .. }
         | RwFdLookup::SignalFd { .. }

@@ -550,6 +550,25 @@ impl AsyncBioCompletionRing {
 
 static ASYNC_BIO_COMPLETIONS: Mutex<AsyncBioCompletionRing> =
     Mutex::new(AsyncBioCompletionRing::new());
+
+/// Guard every access to `ASYNC_BIO_COMPLETIONS` with local IRQ masking so a
+/// hard IRQ calling `complete_bio_async` cannot deadlock on a same-CPU
+/// process-context waiter inside `drain_async_bio_completions`.
+#[inline]
+fn with_completion_ring_irq_saved<R>(f: impl FnOnce(&mut AsyncBioCompletionRing) -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut ring = ASYNC_BIO_COMPLETIONS.lock();
+            f(&mut ring)
+        })
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let mut ring = ASYNC_BIO_COMPLETIONS.lock();
+        f(&mut ring)
+    }
+}
 static ASYNC_BIO_PENDING: AtomicUsize = AtomicUsize::new(0);
 static BLOCK_SOFTIRQ_RAISER: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_BIO_SUBMITTED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -607,17 +626,14 @@ pub fn pending_async_bio_completions() -> usize {
 /// ring is full, completes `bio` inline after releasing the ring lock so no
 /// completion can ever be lost.
 pub fn complete_bio_async(bio: Bio, result: BioResult) {
-    let overflow = {
-        let mut ring = ASYNC_BIO_COMPLETIONS.lock();
-        match ring.push((bio, result)) {
-            Ok(()) => {
-                ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
-                ASYNC_BIO_DEFERRED_ENQUEUED.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            Err(item) => Some(item),
+    let overflow = with_completion_ring_irq_saved(|ring| match ring.push((bio, result)) {
+        Ok(()) => {
+            ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
+            ASYNC_BIO_DEFERRED_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+            None
         }
-    };
+        Err(item) => Some(item),
+    });
     if let Some((bio, result)) = overflow {
         bio.complete(result);
     } else {
@@ -636,8 +652,7 @@ pub fn drain_async_bio_completions(budget: usize) -> usize {
     let mut batch: [Option<(Bio, BioResult)>; ASYNC_BIO_COMPLETION_RING_CAP] =
         [const { None }; ASYNC_BIO_COMPLETION_RING_CAP];
     let mut count = 0usize;
-    {
-        let mut ring = ASYNC_BIO_COMPLETIONS.lock();
+    with_completion_ring_irq_saved(|ring| {
         while count < cap {
             let Some(item) = ring.pop() else {
                 break;
@@ -646,7 +661,7 @@ pub fn drain_async_bio_completions(budget: usize) -> usize {
             count += 1;
         }
         ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
-    }
+    });
     for slot in batch.iter_mut().take(count) {
         if let Some((bio, result)) = slot.take() {
             bio.complete(result);

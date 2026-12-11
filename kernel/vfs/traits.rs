@@ -3061,6 +3061,110 @@ struct FileDirectRw {
     is_special: bool,
 }
 
+const READAHEAD_QUEUE_CAP: usize = 32;
+
+struct ReadaheadJob {
+    inode: Arc<dyn Inode>,
+    start_page: u64,
+    nr_pages: u32,
+    async_marker_offset: Option<u32>,
+}
+
+struct ReadaheadRing {
+    slots: [Option<ReadaheadJob>; READAHEAD_QUEUE_CAP],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl ReadaheadRing {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; READAHEAD_QUEUE_CAP],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn try_enqueue(&mut self, job: ReadaheadJob) -> bool {
+        if self.len >= READAHEAD_QUEUE_CAP {
+            return false;
+        }
+        self.slots[self.tail] = Some(job);
+        self.tail = (self.tail + 1) % READAHEAD_QUEUE_CAP;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) -> Option<ReadaheadJob> {
+        if self.len == 0 {
+            return None;
+        }
+        let job = self.slots[self.head].take();
+        self.head = (self.head + 1) % READAHEAD_QUEUE_CAP;
+        self.len -= 1;
+        job
+    }
+}
+
+static READAHEAD_QUEUE: spin::Mutex<ReadaheadRing> = spin::Mutex::new(ReadaheadRing::new());
+static READAHEAD_WORK_SCHEDULED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn readahead_work_fn(_arg: usize) {
+    const MAX_JOBS_PER_RUN: usize = 4;
+    for _ in 0..MAX_JOBS_PER_RUN {
+        let next = READAHEAD_QUEUE.lock().pop();
+        let Some(job) = next else {
+            break;
+        };
+        let _ = job
+            .inode
+            .readahead_pages(job.start_page, job.nr_pages, job.async_marker_offset);
+    }
+    READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
+    let more = READAHEAD_QUEUE.lock().len > 0;
+    if more
+        && READAHEAD_WORK_SCHEDULED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        && kernel_core::workqueue::schedule_work(readahead_work_fn, 0).is_err()
+    {
+        READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
+    }
+}
+
+fn enqueue_async_readahead(
+    inode: &Arc<dyn Inode>,
+    start_page: u64,
+    nr_pages: u32,
+    async_marker_offset: Option<u32>,
+) -> bool {
+    let workers_ready = kernel_core::workqueue::system_wq().is_some_and(|wq| wq.workers_started());
+    if !workers_ready {
+        return false;
+    }
+    let queued = READAHEAD_QUEUE.lock().try_enqueue(ReadaheadJob {
+        inode: Arc::clone(inode),
+        start_page,
+        nr_pages,
+        async_marker_offset,
+    });
+    if !queued {
+        return false;
+    }
+    if READAHEAD_WORK_SCHEDULED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+        && kernel_core::workqueue::schedule_work(readahead_work_fn, 0).is_err()
+    {
+        READAHEAD_WORK_SCHEDULED.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
 fn trigger_adaptive_readahead(
     inode: &Arc<dyn Inode>,
     offset: &SharedFileOffset,
@@ -3086,7 +3190,11 @@ fn trigger_adaptive_readahead(
         .lock()
         .plan_readahead(first_page, req_pages, hit_marker);
     if let Some(plan) = plan {
-        let _ = inode.readahead_pages(plan.start, plan.size, Some(plan.async_marker_offset));
+        // Dispatch speculative readahead asynchronously on `system_wq` so
+        // foreground `read()`/`pread()` returns immediately without waiting for
+        // speculative disk I/O.
+        let _ =
+            enqueue_async_readahead(inode, plan.start, plan.size, Some(plan.async_marker_offset));
     }
 }
 

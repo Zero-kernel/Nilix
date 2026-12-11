@@ -18492,12 +18492,32 @@ impl Ext2Inode {
         all_resident_uptodate
     }
 
+    /// Copy valid bytes `[0..valid_len)` of `src` for `page_index` under
+    /// `file_size` into `dst` and zero the EOF tail `[valid_len..PAGE_SIZE)`
+    /// so partial last pages never expose on-disk padding beyond EOF.
+    #[inline]
+    fn copy_eof_zeroed_page(src: &[u8], file_size: u64, page_index: u64, dst: &mut [u8]) {
+        let page_start = page_index.saturating_mul(PAGE_SIZE as u64);
+        let valid_len = file_size
+            .saturating_sub(page_start)
+            .min(PAGE_SIZE as u64)
+            .min(src.len() as u64)
+            .min(dst.len() as u64) as usize;
+        if valid_len > 0 {
+            dst[..valid_len].copy_from_slice(&src[..valid_len]);
+        }
+        if valid_len < dst.len() {
+            dst[valid_len..].fill(0);
+        }
+    }
+
     fn publish_or_populate_cached_write(
         &self,
         cursor: u64,
         data: &[u8],
         mark_dirty: bool,
         full_page_slice: Option<&[u8]>,
+        file_size: u64,
     ) -> bool {
         if self.publish_cached_write(cursor, data, mark_dirty) {
             return true;
@@ -18521,9 +18541,8 @@ impl Ext2Inode {
                     let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
                     // SAFETY: `page` owns a valid 4 KiB physical frame mapped in the direct map
                     // and `page.lock_io()` serializes concurrent cache loaders/writers.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(page_bytes.as_ptr(), page_virt, PAGE_SIZE);
-                    }
+                    let dst = unsafe { core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE) };
+                    Self::copy_eof_zeroed_page(page_bytes, file_size, page_index, dst);
                     page.set_state(page_cache::PageState::Uptodate);
                     if mark_dirty {
                         PAGE_CACHE.mark_dirty(&page);
@@ -18536,8 +18555,43 @@ impl Ext2Inode {
             }
         }
         #[cfg(any(test, feature = "host_harness"))]
-        let _ = full_page_slice;
+        let _ = (full_page_slice, file_size);
         false
+    }
+
+    /// Overlay already-resident `Uptodate` `PAGE_CACHE` bytes onto `dst`
+    /// (without allocating any new cache entries) so `O_DIRECT` reads stay
+    /// coherent with live writable `MAP_SHARED` CPU stores prior to `msync`.
+    fn overlay_resident_page_cache_locked(&self, offset: u64, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let file_off = offset.saturating_add(pos as u64);
+            let page_index = file_off / PAGE_SIZE as u64;
+            let off_in_page = (file_off % PAGE_SIZE as u64) as usize;
+            let chunk = cmp::min(PAGE_SIZE - off_in_page, dst.len() - pos);
+            if let Some(page) = PAGE_CACHE.find_get_page(self.cache_id, page_index) {
+                {
+                    let _io_lock = page.lock_io();
+                    if page.is_uptodate() {
+                        #[cfg(not(any(test, feature = "host_harness")))]
+                        {
+                            let page_virt =
+                                (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *const u8;
+                            // SAFETY: `page` is resident and `Uptodate` under `io_lock` and `raw.read()`.
+                            let src = unsafe {
+                                core::slice::from_raw_parts(page_virt.add(off_in_page), chunk)
+                            };
+                            dst[pos..pos + chunk].copy_from_slice(src);
+                        }
+                    }
+                }
+                page.put();
+            }
+            pos += chunk;
+        }
     }
 
     /// Read a contiguous range of physical filesystem blocks through an
@@ -18735,6 +18789,10 @@ impl Ext2Inode {
             buf[bytes_read..bytes_read + copy_len]
                 .copy_from_slice(&run_buf[off_in_first..off_in_first + copy_len]);
             bytes_read += copy_len;
+        }
+
+        if bytes_read > 0 && self.shared_mmap_count.load(Ordering::Acquire) > 0 {
+            self.overlay_resident_page_cache_locked(offset, &mut buf[..bytes_read]);
         }
 
         drop(raw_guard);
@@ -18968,11 +19026,12 @@ impl Ext2Inode {
                         #[cfg(not(any(test, feature = "host_harness")))]
                         {
                             let src = &scratch[step * PAGE_SIZE..(step + 1) * PAGE_SIZE];
-                            let dst = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+                            let dst_ptr =
+                                (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
                             // SAFETY: `page` owns a valid 4 KiB physical frame in the direct map.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(src.as_ptr(), dst, PAGE_SIZE);
-                            }
+                            let dst =
+                                unsafe { core::slice::from_raw_parts_mut(dst_ptr, PAGE_SIZE) };
+                            Self::copy_eof_zeroed_page(src, file_size, pg, dst);
                         }
                         page.set_state(page_cache::PageState::Uptodate);
                     }
@@ -20191,6 +20250,7 @@ impl Ext2Inode {
                     &data[written..written + to_copy],
                     true,
                     page_copy_opt.as_ref().map(|a| a.as_slice()),
+                    new_size,
                 )
             };
             {
@@ -23205,5 +23265,12 @@ mod ext2_fastpath_tests {
         assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 0));
         assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 1));
         assert!(!PAGE_CACHE.is_page_uptodate(file.cache_id, 2));
+
+        // Partial EOF page tail-zeroing prevents exposing on-disk padding beyond file_size.
+        let src_dirty_tail = [0xABu8; PAGE_SIZE];
+        let mut dst_page = [0xFFu8; PAGE_SIZE];
+        Ext2Inode::copy_eof_zeroed_page(&src_dirty_tail, PAGE_SIZE as u64 + 77, 1, &mut dst_page);
+        assert_eq!(&dst_page[..77], &[0xABu8; 77]);
+        assert!(dst_page[77..].iter().all(|&b| b == 0));
     }
 }
