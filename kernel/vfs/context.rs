@@ -105,6 +105,8 @@ pub(crate) struct OperationContext {
     /// Effective `CAP_SYS_ADMIN` sampled from `authorization` so mount/umount
     /// authority is tied to the exact credential snapshot verified by `revalidate()`.
     pub has_cap_sys_admin: bool,
+    /// Full effective Linux POSIX capability bitmask sampled from `authorization`.
+    pub cap_effective: u64,
     pub groups: AdmittedVec<u32>,
     pub subject: lsm::ProcessCtx,
     /// `kernel_core::process::fs_ctx_mutation_seq()` snapshot captured under
@@ -318,9 +320,10 @@ impl OperationContext {
         snapshot_seq: u64,
         cwd_omitted: bool,
     ) -> Result<Self, FsError> {
-        let (uid, gid, fsuid, fsgid, has_cap_sys_admin, groups, subject) = {
+        let (uid, gid, fsuid, fsgid, has_cap_sys_admin, cap_effective, groups, subject) = {
             let creds = authorization.read();
             let has_cap_sys_admin = creds.has_cap(kernel_core::process::CAP_SYS_ADMIN);
+            let cap_effective = creds.cap_effective;
             let is_root_user_ns = match &user_namespace {
                 None => true,
                 Some(ns) => ns.is_root(),
@@ -340,7 +343,16 @@ impl OperationContext {
                     }
                 }
                 let subject = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, uid, gid);
-                (uid, gid, fsuid, fsgid, has_cap_sys_admin, groups, subject)
+                (
+                    uid,
+                    gid,
+                    fsuid,
+                    fsgid,
+                    has_cap_sys_admin,
+                    cap_effective,
+                    groups,
+                    subject,
+                )
             } else {
                 let uns = user_namespace
                     .as_ref()
@@ -370,7 +382,16 @@ impl OperationContext {
                     uid,
                     gid,
                 );
-                (uid, gid, fsuid, fsgid, has_cap_sys_admin, groups, subject)
+                (
+                    uid,
+                    gid,
+                    fsuid,
+                    fsgid,
+                    has_cap_sys_admin,
+                    cap_effective,
+                    groups,
+                    subject,
+                )
             }
         };
         if fs.root.is_none() || (!cwd_omitted && fs.cwd.is_none()) {
@@ -390,6 +411,7 @@ impl OperationContext {
             fsuid,
             fsgid,
             has_cap_sys_admin,
+            cap_effective,
             groups,
             subject,
             snapshot_seq,
@@ -538,6 +560,7 @@ impl OperationContext {
             fsuid: 0,
             fsgid: 0,
             has_cap_sys_admin: true,
+            cap_effective: kernel_core::process::CAP_VALID_MASK,
             groups: AdmittedVec::new(HeapClass::Vfs),
             subject: lsm::ProcessCtx::new(0, 0, 0, 0, 0, 0),
             snapshot_seq: 0,
@@ -546,12 +569,40 @@ impl OperationContext {
         }
     }
 
+    #[inline]
+    pub fn has_cap(&self, cap_bit: u32) -> bool {
+        cap_bit <= kernel_core::process::CAP_LAST_CAP
+            && (self.cap_effective & (1u64 << cap_bit)) != 0
+    }
+
+    #[inline]
+    pub fn has_root_cap(&self, cap_bit: u32) -> bool {
+        self.user_namespace().is_root() && self.has_cap(cap_bit)
+    }
+
     pub fn permits(&self, stat: &Stat, read: bool, write: bool, execute: bool) -> bool {
         super::manager::permission_bits_allow(
             self.uid,
             self.gid,
             &self.groups,
             stat,
+            read,
+            write,
+            execute,
+        )
+    }
+
+    /// Strict POSIX owner/group/other mode check using filesystem credentials
+    /// (`fsuid`/`fsgid`) without the implicit `uid == 0` bypass (callers combine
+    /// with explicit capability checks like `CAP_DAC_OVERRIDE`).
+    pub fn permits_strict(&self, stat: &Stat, read: bool, write: bool, execute: bool) -> bool {
+        super::manager::permission_bits_allow_strict(
+            self.fsuid,
+            self.fsgid,
+            &self.groups,
+            stat.mode.perm,
+            stat.uid,
+            stat.gid,
             read,
             write,
             execute,

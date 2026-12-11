@@ -1134,7 +1134,19 @@ pub fn swap_out_user_range(
     start: usize,
     len: usize,
 ) -> Result<usize, SyscallError> {
-    swap_out_user_range_inner(process, start, len, false, None, None)
+    swap_out_user_range_inner(process, start, len, false, None, None, None)
+}
+
+/// Swap out a user address range ONLY if `process.mm` still matches the exact
+/// `expected_mm` authorized by the caller (e.g., `process_madvise(MADV_PAGEOUT)`),
+/// preventing a concurrent `execve` from paging out the replacement address space.
+pub fn swap_out_user_range_for_mm(
+    process: &ProcessArc,
+    expected_mm: &Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>,
+    start: usize,
+    len: usize,
+) -> Result<usize, SyscallError> {
+    swap_out_user_range_inner(process, start, len, false, None, Some(expected_mm), None)
 }
 
 /// Restore a transiently write-protected (`PTE_SWAP_WP`) PTE if swap-out aborts
@@ -1235,6 +1247,7 @@ fn swap_out_user_range_inner(
     len: usize,
     honor_accessed: bool,
     expected_phys_and_as: Option<(usize, u64)>,
+    expected_mm: Option<&Arc<crate::owner_lock::OwnerCpuMutex<crate::process::MmState>>>,
     shared_stage_buf: Option<&mut mm::AdmittedVec<u8>>,
 ) -> Result<usize, SyscallError> {
     if !has_active_swap() || len == 0 {
@@ -1264,6 +1277,11 @@ fn swap_out_user_range_inner(
         let root_phys = proc.memory_space as u64;
         if let Some((_, exp_as)) = expected_phys_and_as {
             if root_phys != exp_as {
+                return Ok(0);
+            }
+        }
+        if let Some(exp_mm) = expected_mm {
+            if !Arc::ptr_eq(&proc.mm, exp_mm) {
                 return Ok(0);
             }
         }
@@ -1823,6 +1841,7 @@ pub fn swap_out_inactive_anon_candidates(
             4096,
             true,
             Some((phys as usize, mapping.as_id)),
+            None,
             Some(&mut stage_buf),
         ) {
             swapped = swapped.saturating_add(n);

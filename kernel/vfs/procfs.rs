@@ -2539,17 +2539,20 @@ impl Inode for ProcPidMapsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if validate_proc_identity(&self.identity).is_none() {
-            return Err(FsError::PermDenied);
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
         }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Validate both ownership and generation
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let content = generate_maps(&process)?;
+        // Capture the maps snapshot atomically inside `authorize_proc_ptrace_read`
+        // under the same target PCB lock as the PTRACE_MODE_READ_FSCREDS check so a
+        // concurrent setuid exec cannot leak the new image's mappings.
+        let content = generate_maps(&self.identity)?;
         read_from_content(&content, offset, buf)
     }
 
@@ -2741,11 +2744,14 @@ struct ProcPidFdDirInode {
 
 impl ProcPidFdDirInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
-        // Check access permission before returning fd entries
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        // Enforce PTRACE_MODE_READ_FSCREDS and check FD membership atomically
+        // under the same target PCB lock.
         let fd: u32 = name.parse().map_err(|_| FsError::NotFound)?;
-        let fds = list_process_fds(&process)?;
-        if !fds.iter().any(|&n| n == fd) {
+        let exists = authorize_proc_ptrace_read(&self.identity, |proc| {
+            let files = proc.files.lock();
+            files.fd_table.contains_key(&(fd as i32))
+        })?;
+        if !exists {
             return Err(FsError::NotFound);
         }
         Ok(try_new_procfs_arc(|charge| ProcPidFdSymlink {
@@ -2796,6 +2802,11 @@ impl Inode for ProcPidFdDirInode {
         if flags.is_writable() {
             return Err(FsError::IsDir);
         }
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, false))
     }
@@ -2805,9 +2816,9 @@ impl Inode for ProcPidFdDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // Defense-in-depth access check for fd listing
-        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let fds = list_process_fds(&process)?;
+        // Capture the FD snapshot atomically inside `authorize_proc_ptrace_read`
+        // under the same target PCB lock as the PTRACE_MODE_READ_FSCREDS check.
+        let fds = authorize_proc_ptrace_read(&self.identity, list_process_fds_locked)??;
         if offset < fds.len() {
             let fd = fds[offset];
             return Ok(Some((
@@ -3013,17 +3024,13 @@ fn can_write_timens_offsets(time_ns: &Arc<kernel_core::TimeNamespace>) -> Result
             .cloned()
             .ok_or(FsError::PermDenied)?
     };
-    let (caller_user_ns, caller_is_host_root, caller_has_time_cap) = {
+    let (caller_user_ns, caller_has_time_cap) = {
         let caller = caller_arc.lock();
         let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
         let user_ns = Arc::clone(&caller.user_ns);
-        let is_host_root = user_ns.map_uid_from_ns(creds.euid) == Some(0);
         let has_cap = (creds.cap_effective & CAP_SYS_TIME_BIT) != 0;
-        (user_ns, is_host_root, has_cap)
+        (user_ns, has_cap)
     };
-    if caller_is_host_root {
-        return Ok(());
-    }
     if caller_has_time_cap && is_same_or_ancestor_user_ns(&caller_user_ns, time_ns.owner_user_ns())
     {
         return Ok(());
@@ -3304,7 +3311,11 @@ impl Inode for ProcPidFdInfoEntryInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -3367,7 +3378,11 @@ impl Inode for ProcPidSmapsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        } else {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -6611,22 +6626,8 @@ impl Inode for ProcCorePatternInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if flags.is_writable() {
-            let is_root = kernel_core::process::current_pid()
-                .and_then(|pid| {
-                    kernel_core::process::with_process_ref(pid, |p| {
-                        let proc = p.lock();
-                        proc.user_ns.is_root()
-                            && proc
-                                .try_credentials_read()
-                                .map(|c| c.euid == 0)
-                                .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if !is_root {
-                return Err(FsError::PermDenied);
-            }
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
         }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
@@ -6671,7 +6672,7 @@ fn current_is_root_sysctl_writer() -> bool {
                 proc.user_ns.is_root()
                     && proc
                         .try_credentials_read()
-                        .map(|c| c.euid == 0)
+                        .map(|c| c.has_cap(kernel_core::process::CAP_SYS_ADMIN))
                         .unwrap_or(false)
             })
         })
@@ -9464,8 +9465,9 @@ fn try_format_content(args: core::fmt::Arguments<'_>) -> Result<AdmittedString, 
 /// List file descriptors for a process
 ///
 /// Now returns actual FD list from process
-fn list_process_fds(process: &BoundProcess) -> Result<AdmittedVec<u32>, FsError> {
-    let process = process.lock();
+fn list_process_fds_locked(
+    process: &kernel_core::process::Process,
+) -> Result<AdmittedVec<u32>, FsError> {
     let files = process.files.lock();
     let mut snapshot = AdmittedVec::new(HeapClass::Procfs);
     snapshot
@@ -9709,12 +9711,10 @@ const MAX_MAPS_OUTPUT: usize = 64 * 1024;
 /// Output is bounded by MAX_MAPS_ENTRIES and MAX_MAPS_OUTPUT
 /// to prevent kernel OOM from processes with many mmap regions. When the
 /// budget is exceeded, a `... (truncated)\n` marker is appended.
-fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
-    // Snapshot mmap_regions and user_stack under locks, then drop
-    // all locks before string formatting. This eliminates triple-nested lock
-    // hold (Process → MmState) during format! calls.
-    let (regions, user_stack) = {
-        let proc = bound.lock();
+fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
+    // Snapshot mmap_regions and user_stack atomically inside `authorize_proc_ptrace_read`
+    // under the target PCB lock, then drop all locks before string formatting.
+    let (regions, user_stack) = authorize_proc_ptrace_read(identity, |proc| {
         let mm = proc.mm.lock();
         // D2 Phase 2: mmap_regions values are MmapEntry; snapshot the raw
         // packed word so the downstream formatting (len/flags decode) is
@@ -9734,8 +9734,8 @@ fn generate_maps(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
                 .map_err(|_| FsError::NoMem)?;
         }
         let stack = proc.user_stack.map(|s| s.as_u64());
-        (regions, stack)
-    };
+        Ok::<_, FsError>((regions, stack))
+    })??;
 
     let mut result = AdmittedString::new(HeapClass::Procfs);
     result

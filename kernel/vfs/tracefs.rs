@@ -43,6 +43,7 @@ fn alloc_trace_inode<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, F
 }
 
 fn caller_is_root_tracing_admin() -> bool {
+    const CAP_PERFMON: u32 = 38;
     kernel_core::process::current_pid()
         .and_then(|pid| {
             kernel_core::process::with_process_ref(pid, |p| {
@@ -50,7 +51,9 @@ fn caller_is_root_tracing_admin() -> bool {
                 proc.user_ns.is_root()
                     && proc
                         .try_credentials_read()
-                        .map(|c| c.euid == 0)
+                        .map(|c| {
+                            c.has_cap(CAP_PERFMON) || c.has_cap(kernel_core::process::CAP_SYS_ADMIN)
+                        })
                         .unwrap_or(false)
             })
         })

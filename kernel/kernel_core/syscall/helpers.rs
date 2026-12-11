@@ -2513,8 +2513,13 @@ pub struct VfsLeaseHandleCallbacks {
     /// Export `(fs_id, ino, mnt_id)` for `(dfd, path, follow, empty_path)`.
     pub name_to_handle: fn(i32, Option<&str>, bool, bool) -> Result<(u64, u64, i32), SyscallError>,
     /// Reopen an exported `(fs_id, ino)` handle relative to `mount_fd` with `open_flags`.
-    pub open_by_handle:
-        fn(i32, u64, u64, u32) -> Result<crate::process::FileDescriptor, SyscallError>,
+    pub open_by_handle: fn(
+        i32,
+        u64,
+        u64,
+        u32,
+        &crate::process::CredentialAuthorization,
+    ) -> Result<PreparedVfsOpen, SyscallError>,
 }
 
 static VFS_LEASE_HANDLE_CALLBACKS: spin::Once<VfsLeaseHandleCallbacks> = spin::Once::new();

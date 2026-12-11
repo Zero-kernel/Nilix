@@ -2115,7 +2115,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         86 => {
-            if !slot.root_abs_fast() {
+            if !slot.root_abs_fast() || !slot.fsuid_eq_euid() || !slot.fsgid_eq_egid() {
                 return None;
             }
             let euid_egid = slot.euid_egid();
@@ -2138,7 +2138,7 @@ fn try_dispatch_tier1_leaf(
             && (arg2 as i32) == AT_FDCWD
             && (arg4 as i32 & !0x400) == 0 =>
         {
-            if !slot.root_abs_fast() {
+            if !slot.root_abs_fast() || !slot.fsuid_eq_euid() || !slot.fsgid_eq_egid() {
                 return None;
             }
             let euid_egid = slot.euid_egid();
@@ -4998,13 +4998,7 @@ fn try_dispatch_tier1_leaf(
                         sys_setregid(r_g, e_g)
                     }
                 }
-                116 => {
-                    if arg0 == 0 && groups_empty && (euid == 0 || (cap_eff & (1u64 << 6)) != 0) {
-                        Ok(0)
-                    } else {
-                        sys_setgroups(arg0 as usize, arg1 as *const u32)
-                    }
-                }
+                116 => sys_setgroups(arg0 as usize, arg1 as *const u32),
                 117 => {
                     let (r_u, e_u, s_u) = (arg0 as u32, arg1 as u32, arg2 as u32);
                     if (r_u == u32::MAX || r_u == ruid)

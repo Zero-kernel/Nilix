@@ -8,13 +8,53 @@
 //!   `userfaultfd(323)`, `perf_event_open(298)`, `bpf(321)`
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 
 const CAP_SYS_PTRACE: u32 = 19;
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_SYS_ADMIN: u32 = 21;
+const CAP_SYS_NICE: u32 = 23;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
+
+/// Global cap on simultaneous `IORING_SETUP_SQPOLL` rings so SQPOLL kernel
+/// threads can never exhaust the fixed 64-slot global kthread registry
+/// (`kernel_core::kthread::MAX_KTHREADS`) and starve system workqueues / io-wq.
+const IORING_MAX_SQPOLL_RINGS: usize = 8;
+static ACTIVE_SQPOLL_RINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII token holding one slot in `ACTIVE_SQPOLL_RINGS` until transferred to
+/// `IoUringState` or released on setup failure.
+struct SqpollQuotaGuard {
+    held: bool,
+}
+
+impl SqpollQuotaGuard {
+    fn try_acquire() -> Result<Self, SyscallError> {
+        ACTIVE_SQPOLL_RINGS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < IORING_MAX_SQPOLL_RINGS).then_some(cur + 1)
+            })
+            .map_err(|_| SyscallError::EAGAIN)?;
+        Ok(Self { held: true })
+    }
+
+    fn into_held(mut self) -> bool {
+        let h = self.held;
+        self.held = false;
+        h
+    }
+}
+
+impl Drop for SqpollQuotaGuard {
+    fn drop(&mut self) {
+        if self.held {
+            ACTIVE_SQPOLL_RINGS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
 
 /// Hardware PMU overflow arm/disarm hooks registered once at boot by `arch::interrupts`.
 #[derive(Clone, Copy)]
@@ -1234,6 +1274,14 @@ pub struct IoUringState {
     iowq_inflight: AtomicU32,
     pending_iowq: spin::Mutex<mm::AdmittedVec<u64>>,
     async_reqs: spin::Mutex<mm::AdmittedVec<AsyncReqEntry>>,
+    /// FIFO queue of deferred linked SQE chains waiting for iterative execution
+    /// on the outermost completion drain (prevents unbounded kernel-stack recursion).
+    pending_deferred_chains: spin::Mutex<mm::AdmittedVec<(DeferredLinkChain, i32)>>,
+    /// Single-atomic completion drain state (`DRAIN_IDLE` / `DRAIN_ACTIVE` / `DRAIN_NEEDED`)
+    /// providing an atomic lock-free handoff with O(1) stack depth and no lost wakeups.
+    completion_drain_state: AtomicU8,
+    /// True if this ring holds one slot in `ACTIVE_SQPOLL_RINGS`.
+    sqpoll_quota_held: bool,
     sqpoll_ctrl: Option<Arc<SqpollControl>>,
     sqpoll_handle: spin::Mutex<Option<crate::kthread::KthreadHandle>>,
 }
@@ -1255,7 +1303,12 @@ impl Drop for IoUringState {
                 let _ = crate::kthread::kthread_stop(handle);
             }
         }
+        if self.sqpoll_quota_held {
+            self.sqpoll_quota_held = false;
+            ACTIVE_SQPOLL_RINGS.fetch_sub(1, Ordering::AcqRel);
+        }
         self.pending_iowq.lock().clear();
+        self.pending_deferred_chains.lock().clear();
         let drained = {
             let mut reqs = self.async_reqs.lock();
             core::mem::replace(&mut *reqs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
@@ -1419,9 +1472,9 @@ fn publish_cqe_raw(
     Some(seq)
 }
 
-/// Publish one CQE into `state`'s completion ring and iteratively complete any
-/// armed count-based `IORING_OP_TIMEOUT` whose `target_events` threshold has
-/// now been reached.
+/// Publish one CQE into `state`'s completion ring and iteratively drain any
+/// armed count-based `IORING_OP_TIMEOUT` entries and deferred linked chains in
+/// constant O(1) kernel stack space.
 fn publish_cqe(
     state: &IoUringState,
     user_data: u64,
@@ -1430,17 +1483,87 @@ fn publish_cqe(
     from_async: bool,
 ) -> bool {
     if publish_cqe_raw(state, user_data, res, cqe_flags, from_async).is_some() {
-        complete_count_reached_timeouts(state);
+        drain_ring_completions(state);
         true
     } else {
         false
     }
 }
 
-/// Iteratively drain all armed standalone count-based `IORING_OP_TIMEOUT`
-/// entries whose `target_events` count has been satisfied against the coherent
-/// 64-bit `cq_posted_seq`, avoiding wraparound underflow and recursive nesting.
-fn complete_count_reached_timeouts(state: &IoUringState) {
+/// Queue a deferred linked SQE chain for iterative execution on the outermost
+/// completion drain, preserving `inflight_sqes > 0` until the chain completes.
+fn enqueue_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_res: i32) {
+    let inflight_reserved = state
+        .inflight_sqes
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .is_ok();
+    if inflight_reserved {
+        let pushed = state
+            .pending_deferred_chains
+            .lock()
+            .try_push((chain, pred_res));
+        match pushed {
+            Ok(()) => {
+                mark_completion_drain_needed(state);
+                return;
+            }
+            Err((_, failed_chain)) => {
+                if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                    state.wake_sqpoll();
+                }
+                for sqe in failed_chain.0.sqes.as_slice() {
+                    let _ = publish_cqe_raw(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
+                }
+                mark_completion_drain_needed(state);
+            }
+        }
+    } else {
+        for sqe in chain.sqes.as_slice() {
+            let _ = publish_cqe_raw(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
+        }
+        mark_completion_drain_needed(state);
+    }
+}
+
+/// Execute one deferred linked SQE chain (called strictly from the iterative
+/// `drain_ring_completions` loop so nested completions never recurse).
+fn execute_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pred_res: i32) {
+    if (pred_res < 0 && !chain.hardlink) || state.closing.load(Ordering::Acquire) {
+        for sqe in chain.sqes.as_slice() {
+            let _ = publish_cqe_raw(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
+        }
+        mark_completion_drain_needed(state);
+        return;
+    }
+    let _ = submit_sqe_batch_inner(
+        state,
+        chain.sqes.as_slice(),
+        Some(chain.iovecs.as_mut_slice()),
+        true,
+        chain.owner.as_ref(),
+    );
+}
+
+const DRAIN_IDLE: u8 = 0;
+const DRAIN_ACTIVE: u8 = 1;
+const DRAIN_NEEDED: u8 = 2;
+
+#[inline]
+fn mark_completion_drain_needed(state: &IoUringState) {
+    let _ = state.completion_drain_state.compare_exchange(
+        DRAIN_ACTIVE,
+        DRAIN_NEEDED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+/// Complete all currently satisfied standalone count-based `IORING_OP_TIMEOUT`
+/// entries iteratively without recursing into deferred chains (their own
+/// deferred chains are queued onto `pending_deferred_chains` for the enclosing
+/// `drain_ring_completions` loop).
+fn complete_ready_count_timeouts_no_drain(state: &IoUringState) {
     loop {
         let next_ready = {
             let mut reqs = state.async_reqs.lock();
@@ -1458,16 +1581,138 @@ fn complete_count_reached_timeouts(state: &IoUringState) {
             });
             pos.and_then(|idx| reqs.remove(idx))
         };
-        let Some(entry) = next_ready else {
-            break;
-        };
-        let _ = finalize_removed_async_req_inner(state, entry, 0, 0, false);
+        if let Some(entry) = next_ready {
+            let _ = finalize_removed_async_req_no_drain(state, entry, 0, 0, true);
+            continue;
+        }
+        break;
     }
 }
 
-/// Cancel a linked `IORING_OP_LINK_TIMEOUT` when its parent async request completes
-/// before the deadline, posting `-ECANCELED` for the linked timeout.
-fn cancel_linked_timeout(state: &IoUringState, timeout_req_id: u64) {
+/// Iteratively drain all queued deferred link chains and armed standalone
+/// count-based `IORING_OP_TIMEOUT` entries whose `target_events` threshold has
+/// been satisfied. Uses a single `AtomicU8` state machine (`IDLE` / `ACTIVE` /
+/// `NEEDED`) so producer publication and drainer retirement serialize atomically
+/// with O(1) stack depth and no lost-wakeup window.
+fn drain_ring_completions(state: &IoUringState) {
+    struct DrainGuard<'a> {
+        state: &'a IoUringState,
+        armed: bool,
+    }
+    impl Drop for DrainGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.state
+                    .completion_drain_state
+                    .store(DRAIN_IDLE, Ordering::Release);
+            }
+        }
+    }
+
+    let mut cur = state.completion_drain_state.load(Ordering::Acquire);
+    loop {
+        match cur {
+            DRAIN_IDLE => {
+                match state.completion_drain_state.compare_exchange_weak(
+                    DRAIN_IDLE,
+                    DRAIN_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            DRAIN_ACTIVE => {
+                match state.completion_drain_state.compare_exchange_weak(
+                    DRAIN_ACTIVE,
+                    DRAIN_NEEDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+            _ => {
+                // Establish release-acquire ordering with the active drainer's
+                // `DRAIN_NEEDED -> DRAIN_ACTIVE` CAS so our prior CQE/queue writes
+                // are guaranteed visible if the drainer consumes `DRAIN_NEEDED`.
+                match state.completion_drain_state.compare_exchange_weak(
+                    DRAIN_NEEDED,
+                    DRAIN_NEEDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    let mut guard = DrainGuard { state, armed: true };
+    loop {
+        loop {
+            // Complete satisfied count-based timeouts BEFORE executing queued
+            // linked successors: when an async completion satisfies a count
+            // timeout and also links a `TIMEOUT_REMOVE` targeting it, the
+            // already-satisfied timeout must complete with `0` rather than
+            // `-ECANCELED` (matching the original synchronous finalizer order).
+            complete_ready_count_timeouts_no_drain(state);
+
+            let next_chain = {
+                let mut q = state.pending_deferred_chains.lock();
+                if q.is_empty() {
+                    None
+                } else {
+                    q.remove(0)
+                }
+            };
+            if let Some((chain, pred_res)) = next_chain {
+                execute_deferred_chain(state, chain, pred_res);
+                if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                    state.wake_sqpoll();
+                }
+                continue;
+            }
+            break;
+        }
+
+        match state.completion_drain_state.compare_exchange(
+            DRAIN_ACTIVE,
+            DRAIN_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                guard.armed = false;
+                return;
+            }
+            Err(_) => {
+                // Transition `DRAIN_NEEDED -> DRAIN_ACTIVE` with `AcqRel` so any
+                // producer that observed/set `DRAIN_NEEDED` synchronizes-with our
+                // next drain iteration.
+                let _ = state.completion_drain_state.compare_exchange(
+                    DRAIN_NEEDED,
+                    DRAIN_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+    }
+}
+
+/// Iteratively drain all armed standalone count-based `IORING_OP_TIMEOUT`
+/// entries whose `target_events` count has been satisfied against the coherent
+/// 64-bit `cq_posted_seq`, avoiding wraparound underflow and recursive nesting.
+fn complete_count_reached_timeouts(state: &IoUringState) {
+    drain_ring_completions(state);
+}
+
+fn cancel_linked_timeout_no_drain(state: &IoUringState, timeout_req_id: u64) {
     let removed = {
         let mut reqs = state.async_reqs.lock();
         if let Some(pos) = reqs
@@ -1483,24 +1728,20 @@ fn cancel_linked_timeout(state: &IoUringState, timeout_req_id: u64) {
     let Some(entry) = removed else {
         return;
     };
-    finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
+    let _ = finalize_removed_async_req_no_drain(state, entry, IORING_ERR_ECANCELED, 0, false);
+}
+
+/// Cancel a linked `IORING_OP_LINK_TIMEOUT` when its parent async request completes
+/// before the deadline, posting `-ECANCELED` for the linked timeout.
+fn cancel_linked_timeout(state: &IoUringState, timeout_req_id: u64) {
+    cancel_linked_timeout_no_drain(state, timeout_req_id);
+    drain_ring_completions(state);
 }
 
 /// Complete or cancel a deferred linked SQE chain once its async predecessor finishes.
-fn finish_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pred_res: i32) {
-    if (pred_res < 0 && !chain.hardlink) || state.closing.load(Ordering::Acquire) {
-        for sqe in chain.sqes.as_slice() {
-            publish_cqe(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
-        }
-        return;
-    }
-    let _ = submit_sqe_batch_inner(
-        state,
-        chain.sqes.as_slice(),
-        Some(chain.iovecs.as_mut_slice()),
-        true,
-        chain.owner.as_ref(),
-    );
+fn finish_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_res: i32) {
+    enqueue_deferred_chain(state, chain, pred_res);
+    drain_ring_completions(state);
 }
 
 /// Finalize a removed async request entry outside `state.async_reqs`.
@@ -1510,15 +1751,16 @@ fn finalize_removed_async_req(
     res: i32,
     cqe_flags: u32,
 ) {
-    let _ = finalize_removed_async_req_inner(state, entry, res, cqe_flags, true);
+    let _ = finalize_removed_async_req_no_drain(state, entry, res, cqe_flags, true);
+    drain_ring_completions(state);
 }
 
-fn finalize_removed_async_req_inner(
+fn finalize_removed_async_req_no_drain(
     state: &IoUringState,
     entry: AsyncReqEntry,
     res: i32,
     cqe_flags: u32,
-    trigger_count_timeouts: bool,
+    allow_cancel_linked: bool,
 ) -> Option<u64> {
     // Release `IO_URING_WQ_JOBS` lock BEFORE dropping/pumping pending jobs
     // (Rust 2021 `if let` would keep the temporary MutexGuard live through the body).
@@ -1560,14 +1802,16 @@ fn finalize_removed_async_req_inner(
         drop(file);
     }
     let posted_seq = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
-    if trigger_count_timeouts && posted_seq.is_some() {
-        complete_count_reached_timeouts(state);
+    if posted_seq.is_some() {
+        mark_completion_drain_needed(state);
     }
-    if let Some(lt_id) = entry.linked_timeout_id {
-        cancel_linked_timeout(state, lt_id);
+    if allow_cancel_linked {
+        if let Some(lt_id) = entry.linked_timeout_id {
+            cancel_linked_timeout_no_drain(state, lt_id);
+        }
     }
     if let Some(chain) = entry.deferred_chain {
-        finish_deferred_chain(state, chain, res);
+        enqueue_deferred_chain(state, chain, res);
     }
     if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
@@ -3623,6 +3867,12 @@ fn submit_sqe_batch_inner(
     let mut idx = 0usize;
 
     while idx < batch.len() {
+        // When executing a deferred linked chain inside `drain_ring_completions`,
+        // complete any count-based timeout satisfied by the preceding inline SQE
+        // before running the next linked SQE (e.g., `PROVIDE_BUFFERS -> TIMEOUT_REMOVE`).
+        if from_async_ctx && idx > 0 {
+            complete_ready_count_timeouts_no_drain(state);
+        }
         let sqe = &batch[idx];
         let is_link = (sqe.flags & IOSQE_IO_LINK) != 0;
         let is_hardlink = (sqe.flags & IOSQE_IO_HARDLINK) != 0;
@@ -4195,6 +4445,18 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     if (params.flags & !IORING_SETUP_SUPPORTED_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
+    let sqpoll_enabled = (params.flags & IORING_SETUP_SQPOLL) != 0;
+    if (params.flags & IORING_SETUP_SQ_AFF) != 0 {
+        if !sqpoll_enabled || (params.sq_thread_cpu as usize) >= cpu_local::max_cpus() {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    if sqpoll_enabled
+        && !current_has_root_cap(CAP_SYS_NICE)?
+        && !current_has_root_cap(CAP_SYS_ADMIN)?
+    {
+        return Err(SyscallError::EPERM);
+    }
     let clamp = (params.flags & IORING_SETUP_CLAMP) != 0;
     if entries == 0 || (!clamp && entries > 4096) {
         return Err(SyscallError::EINVAL);
@@ -4256,7 +4518,6 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_TAIL, 0);
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_MASK, sq_mask);
     let _ = ring_pages.store_u32_release(RING_OFF_SQ_ENTRIES, sq_entries);
-    let sqpoll_enabled = (params.flags & IORING_SETUP_SQPOLL) != 0;
     let sq_thread_idle_ms = if sqpoll_enabled {
         if params.sq_thread_idle == 0 {
             1_000
@@ -4312,6 +4573,12 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         user_addr: 0,
     };
 
+    let sqpoll_quota = if sqpoll_enabled {
+        Some(SqpollQuotaGuard::try_acquire()?)
+    } else {
+        None
+    };
+
     copy_struct_out(params_ptr, &params)?;
 
     let ring_id = next_security_obj_id()?;
@@ -4354,6 +4621,9 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         iowq_inflight: AtomicU32::new(0),
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+        pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+        completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+        sqpoll_quota_held: sqpoll_quota.map_or(false, SqpollQuotaGuard::into_held),
         sqpoll_ctrl: sqpoll_ctrl.clone(),
         sqpoll_handle: spin::Mutex::new(None),
     })
@@ -14021,6 +14291,11 @@ mod uring_wave4_tests {
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(
+                mm::HeapClass::CoreProcess,
+            )),
+            completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+            sqpoll_quota_held: false,
             sqpoll_ctrl: None,
             sqpoll_handle: spin::Mutex::new(None),
         })
@@ -14416,5 +14691,128 @@ mod uring_wave4_tests {
         }
         assert_eq!(pop_test_cqe(&state), Some((0xbb02, 0, 0)));
         assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_iterative_completion_drain_deep_count_timeout_cancel_chain() {
+        // Reproduces the High-1 stack-overflow vector: 128 chained
+        // `[TIMEOUT(IOSQE_IO_LINK, off=1), ASYNC_CANCEL]` pairs followed by a
+        // triggering CQE publication. All 128 count-based timeouts become ready
+        // simultaneously and each runs an inline ASYNC_CANCEL that posts a CQE —
+        // with the iterative `drain_ring_completions` loop, stack depth stays O(1).
+        mm::publish_heap_budgets();
+        let state = make_test_io_uring_state(900_901, 256, 512);
+        const CHAINS: usize = 128;
+        let start_seq = state.cq_posted_seq.load(Ordering::Acquire);
+
+        {
+            let mut reqs = state.async_reqs.lock();
+            if let Some(prepared) = reqs.prepare_exact_capacity(CHAINS).unwrap() {
+                reqs.install_prepared(prepared).unwrap();
+            }
+        }
+
+        for i in 0..CHAINS {
+            let cancel_sqe = IoUringSqe {
+                opcode: IORING_OP_ASYNC_CANCEL,
+                flags: 0,
+                addr: 0xdead_beef, // non-existent user_data -> inline -ENOENT CQE
+                user_data: 0x20_0000 + i as u64,
+                ..IoUringSqe::default()
+            };
+            let mut sqes = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(prepared) = sqes.prepare_exact_capacity(1).unwrap() {
+                sqes.install_prepared(prepared).unwrap();
+            }
+            assert!(sqes.try_push(cancel_sqe).is_ok());
+            let mut iovecs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(prepared) = iovecs.prepare_exact_capacity(1).unwrap() {
+                iovecs.install_prepared(prepared).unwrap();
+            }
+            assert!(iovecs.try_push(None).is_ok());
+            let chain = DeferredLinkChain {
+                sqes,
+                iovecs,
+                hardlink: false,
+                owner: None,
+            };
+            let req_id = next_async_req_id().unwrap();
+            // lint-fetch-add: allow
+            state.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+            state
+                .async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id,
+                    user_data: 0x10_0000 + i as u64,
+                    kind: AsyncReqKind::Timeout {
+                        deadline_ns: u64::MAX,
+                        start_cq_seq: start_seq,
+                        target_events: 1,
+                        linked_target_id: None,
+                        timer_gen: 0,
+                    },
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: Some(chain),
+                })
+                .unwrap();
+        }
+
+        // Trigger all 256 count-based timeouts with a single CQE publication.
+        assert!(publish_cqe(&state, 0x99_9999, 0, 0, false));
+
+        let mut nop_seen = false;
+        let mut timeout_cqes = 0usize;
+        let mut cancel_cqes = 0usize;
+        while let Some((ud, res, _flags)) = pop_test_cqe(&state) {
+            if ud == 0x99_9999 {
+                assert_eq!(res, 0);
+                nop_seen = true;
+            } else if (0x10_0000..0x10_0000 + CHAINS as u64).contains(&ud) {
+                assert_eq!(res, 0);
+                timeout_cqes += 1;
+            } else if (0x20_0000..0x20_0000 + CHAINS as u64).contains(&ud) {
+                assert_eq!(res, SyscallError::ENOENT as i32);
+                cancel_cqes += 1;
+            } else {
+                panic!("unexpected CQE user_data=0x{:x} res={}", ud, res);
+            }
+        }
+        assert!(nop_seen, "triggering NOP CQE missing");
+        assert_eq!(
+            timeout_cqes, CHAINS,
+            "all chained count timeouts must complete"
+        );
+        assert_eq!(
+            cancel_cqes, CHAINS,
+            "all deferred ASYNC_CANCEL successors must complete"
+        );
+        assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_sqpoll_quota_enforces_cap_and_releases_on_drop() {
+        // High-4 regression: SQPOLL ring quota caps simultaneous SQPOLL rings
+        // strictly below MAX_KTHREADS=64 and restores slots cleanly on drop.
+        let mut guards = alloc::vec::Vec::new();
+        for _ in 0..IORING_MAX_SQPOLL_RINGS {
+            guards.push(
+                SqpollQuotaGuard::try_acquire()
+                    .expect("quota within IORING_MAX_SQPOLL_RINGS must succeed"),
+            );
+        }
+        assert!(
+            matches!(SqpollQuotaGuard::try_acquire(), Err(SyscallError::EAGAIN)),
+            "exceeding IORING_MAX_SQPOLL_RINGS must fail with EAGAIN"
+        );
+        guards.pop();
+        let reacquired = SqpollQuotaGuard::try_acquire()
+            .expect("dropping one guard must release its quota slot");
+        drop(reacquired);
+        drop(guards);
+        assert_eq!(ACTIVE_SQPOLL_RINGS.load(Ordering::Acquire), 0);
     }
 }

@@ -175,6 +175,40 @@ pub(crate) fn permission_bits_allow(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub(crate) fn permission_bits_allow_strict(
+    euid: u32,
+    egid: u32,
+    supplementary: &[u32],
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    need_read: bool,
+    need_write: bool,
+    need_exec: bool,
+) -> bool {
+    let check_bits = if euid == uid {
+        (perm >> 6) & 0o7
+    } else if egid == gid || supplementary.iter().any(|&g| g == gid) {
+        (perm >> 3) & 0o7
+    } else {
+        perm & 0o7
+    };
+
+    if need_read && (check_bits & 0o4) == 0 {
+        return false;
+    }
+    if need_write && (check_bits & 0o2) == 0 {
+        return false;
+    }
+    if need_exec && (check_bits & 0o1) == 0 {
+        return false;
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn permission_bits_allow_dac(
     euid: u32,
     egid: u32,
@@ -190,27 +224,17 @@ pub(crate) fn permission_bits_allow_dac(
     if euid == 0 {
         return true;
     }
-
-    // Determine which permission bits to check based on uid/gid (supplementary groups too).
-    let check_bits = if euid == uid {
-        (perm >> 6) & 0o7 // Owner: high bits (0o700)
-    } else if egid == gid || supplementary.iter().any(|&g| g == gid) {
-        (perm >> 3) & 0o7 // Group (primary or supplementary): middle bits (0o070)
-    } else {
-        perm & 0o7 // Others: low bits (0o007)
-    };
-
-    if need_read && (check_bits & 0o4) == 0 {
-        return false;
-    }
-    if need_write && (check_bits & 0o2) == 0 {
-        return false;
-    }
-    if need_exec && (check_bits & 0o1) == 0 {
-        return false;
-    }
-
-    true
+    permission_bits_allow_strict(
+        euid,
+        egid,
+        supplementary,
+        perm,
+        uid,
+        gid,
+        need_read,
+        need_write,
+        need_exec,
+    )
 }
 
 /// Global VFS registry; namespace identities own tables through their destruction hook.
@@ -647,6 +671,16 @@ fn finish_open_using(
     descriptor: &dyn kernel_core::process::FileOps,
     truncate_hook: fn(&LsmProcessCtx, u64, u64) -> lsm::LsmResult,
 ) -> Result<bool, FsError> {
+    finish_open_with_dac(descriptor, truncate_hook, |context, stat, file| {
+        context.permits(stat, file.flags().is_readable(), true, false)
+    })
+}
+
+fn finish_open_with_dac(
+    descriptor: &dyn kernel_core::process::FileOps,
+    truncate_hook: fn(&LsmProcessCtx, u64, u64) -> lsm::LsmResult,
+    dac_allows_truncate: fn(&crate::context::OperationContext, &Stat, &FileHandle) -> bool,
+) -> Result<bool, FsError> {
     if descriptor.is_namespace_fd() || descriptor.pipe_id().is_some() {
         return Ok(false);
     }
@@ -669,7 +703,7 @@ fn finish_open_using(
     if !file.landlock_allows_truncate() {
         return Err(FsError::PermDenied);
     }
-    if !context.permits(&stat, file.flags().is_readable(), true, false) {
+    if !dac_allows_truncate(&context, &stat, file) {
         return Err(FsError::PermDenied);
     }
     truncate_hook(&context.subject, stat.ino, 0).map_err(|_| FsError::PermDenied)?;
@@ -680,6 +714,22 @@ fn finish_open_using(
 
 fn finish_syscall_open(descriptor: &dyn kernel_core::process::FileOps) -> Result<(), SyscallError> {
     finish_open(descriptor).map_err(fs_error_to_syscall)
+}
+
+fn finish_syscall_open_by_handle(
+    descriptor: &dyn kernel_core::process::FileOps,
+) -> Result<(), SyscallError> {
+    const CAP_DAC_OVERRIDE: u32 = 1;
+    finish_open_with_dac(
+        descriptor,
+        lsm::hook_file_truncate,
+        |context, stat, _file| {
+            context.has_root_cap(CAP_DAC_OVERRIDE)
+                || context.permits_strict(stat, false, true, false)
+        },
+    )
+    .map(|_| ())
+    .map_err(fs_error_to_syscall)
 }
 
 /// VFS stat callback for syscall registration
@@ -1063,8 +1113,18 @@ pub fn register_syscall_callbacks() {
             name_to_handle: |dfd, path, follow, empty_path| {
                 VFS.export_file_handle(dfd, path, follow, empty_path)
             },
-            open_by_handle: |mount_fd, fs_id, ino, flags| {
-                VFS.open_exported_file_handle(mount_fd, fs_id, ino, flags)
+            open_by_handle: |mount_fd, fs_id, ino, flags, authorization| {
+                let descriptor = VFS.open_exported_file_handle(
+                    mount_fd,
+                    fs_id,
+                    ino,
+                    flags,
+                    Some(authorization),
+                )?;
+                Ok(kernel_core::syscall::PreparedVfsOpen::new(
+                    descriptor,
+                    finish_syscall_open_by_handle,
+                ))
             },
         },
     );
@@ -2446,7 +2506,14 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
 const MAX_EXPORTED_FILE_HANDLES: usize = 512;
 
 static EXPORTED_FILE_HANDLES: spin::Mutex<
-    mm::AdmittedMap<(u64, u64), (Arc<dyn Inode>, Arc<crate::path::Mount>)>,
+    mm::AdmittedMap<
+        (u64, u64),
+        (
+            Arc<dyn Inode>,
+            Arc<crate::path::Mount>,
+            Option<Arc<dyn Inode>>,
+        ),
+    >,
 > = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs));
 
 pub(crate) fn register_exported_file_handle(
@@ -2454,6 +2521,7 @@ pub(crate) fn register_exported_file_handle(
     ino: u64,
     inode: Arc<dyn Inode>,
     mount: Arc<crate::path::Mount>,
+    parent: Option<Arc<dyn Inode>>,
 ) -> Result<(), SyscallError> {
     let mut tbl = EXPORTED_FILE_HANDLES.lock();
     let key = (fs_id, ino);
@@ -2466,7 +2534,7 @@ pub(crate) fn register_exported_file_handle(
             let _ = tbl.remove(&k);
         }
     }
-    tbl.try_insert(key, (inode, mount))
+    tbl.try_insert(key, (inode, mount, parent))
         .map_err(|_| SyscallError::ENOMEM)?;
     Ok(())
 }
@@ -2474,10 +2542,36 @@ pub(crate) fn register_exported_file_handle(
 pub(crate) fn lookup_exported_file_handle(
     fs_id: u64,
     ino: u64,
-) -> Option<(Arc<dyn Inode>, Arc<crate::path::Mount>)> {
+) -> Option<(
+    Arc<dyn Inode>,
+    Arc<crate::path::Mount>,
+    Option<Arc<dyn Inode>>,
+)> {
     let tbl = EXPORTED_FILE_HANDLES.lock();
-    tbl.get(&(fs_id, ino))
-        .map(|(inode, mount)| (Arc::clone(inode), Arc::clone(mount)))
+    tbl.get(&(fs_id, ino)).map(|(inode, mount, parent)| {
+        (
+            Arc::clone(inode),
+            Arc::clone(mount),
+            parent.as_ref().map(Arc::clone),
+        )
+    })
+}
+
+pub(crate) fn evict_exported_file_handle_if_matches(
+    fs_id: u64,
+    ino: u64,
+    expected_inode: &Arc<dyn Inode>,
+    expected_mount: &Arc<crate::path::Mount>,
+) {
+    let mut tbl = EXPORTED_FILE_HANDLES.lock();
+    let matches = tbl
+        .get(&(fs_id, ino))
+        .is_some_and(|(cur_inode, cur_mount, _)| {
+            Arc::ptr_eq(cur_inode, expected_inode) && Arc::ptr_eq(cur_mount, expected_mount)
+        });
+    if matches {
+        let _ = tbl.remove(&(fs_id, ino));
+    }
 }
 
 fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, SyscallError> {

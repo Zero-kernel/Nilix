@@ -3603,6 +3603,24 @@ fn resolve_at_inner(
             if next.mount.is_nosymfollow() {
                 return Err(FsError::SymlinkLoop);
             }
+            // Linux `fs.protected_symlinks = 1`: inside a sticky world-writable
+            // directory (e.g. `/tmp`, mode 01777), forbid following symlinks not
+            // owned by either the caller (`fsuid`) or the containing directory owner.
+            if !next.inode.is_magiclink() {
+                let dir_stat = locks
+                    .with_released_if(current.mount.fs.is_userspace_blocking(), || {
+                        current.inode.stat()
+                    })?;
+                if (dir_stat.mode.perm & 0o1002) == 0o1002 {
+                    let sym_stat = locks
+                        .with_released_if(next.mount.fs.is_userspace_blocking(), || {
+                            next.inode.stat()
+                        })?;
+                    if sym_stat.uid != context.fsuid && sym_stat.uid != dir_stat.uid {
+                        return Err(FsError::PermDenied);
+                    }
+                }
+            }
             symlinks += 1;
             if symlinks > 40 {
                 return Err(FsError::SymlinkLoop);

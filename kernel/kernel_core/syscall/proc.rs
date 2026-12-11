@@ -1885,7 +1885,7 @@ fn sys_clone_with_extra(
                 .map_err(|_| SyscallError::ENOMEM)?,
             parent.seccomp_generation,
             parent.pledge_state.clone(),
-            parent.seccomp_installing,
+            parent.seccomp_installing || parent.thread_group.is_seccomp_installing(),
             parent.pid_ns_for_children.clone(),   // PID namespace
             parent.mount_ns.clone(),              // Mount namespace
             parent.mount_ns_for_children.clone(), // Mount namespace for children
@@ -2325,10 +2325,10 @@ fn sys_clone_with_extra(
     // immediately below checks `parent.seccomp_installing` and `parent_thread_group.closed()`
     // atomically, so skip the redundant extra `parent_arc.lock()` here.
     let live_seccomp_installing = if flags & CLONE_THREAD != 0 {
-        parent_seccomp_installing
+        parent_seccomp_installing || parent_thread_group.is_seccomp_installing()
     } else {
         let parent = parent_arc.lock();
-        parent.seccomp_installing
+        parent.seccomp_installing || parent_thread_group.is_seccomp_installing()
     };
     // leader exec: a group draining for exec is closed like an exiting one.
     let live_group_exiting = parent_thread_group.closed();
@@ -2380,6 +2380,7 @@ fn sys_clone_with_extra(
                     || !Arc::ptr_eq(&parent.pid_ns_for_children, &parent_pid_ns_for_children)
                     || parent.tgid != parent_tgid
                     || parent.seccomp_installing
+                    || parent_thread_group.is_seccomp_installing()
                     || parent_thread_group.closed();
                 if !stale {
                     // Cache the group's namespace-local id;
@@ -2468,6 +2469,8 @@ fn sys_clone_with_extra(
                 child.is_thread = false;
             }
             if parent.exec_in_progress
+                || parent.seccomp_installing
+                || parent_thread_group.is_seccomp_installing()
                 || (flags & CLONE_THREAD == 0 && parent.thread_group.exec_draining())
                 || parent.memory_space != parent_space
                 || parent.user_memory_space != parent_user_memory_space
@@ -2716,6 +2719,7 @@ fn sys_clone_with_extra(
         let dl_fork_forbidden = parent.sched_policy == crate::sched_policy::SCHED_DEADLINE
             && !parent.sched_reset_on_fork;
         if parent.seccomp_installing
+            || parent_thread_group.is_seccomp_installing()
             || parent.seccomp_generation != parent_seccomp_generation
             || dl_fork_forbidden
         {
@@ -7110,10 +7114,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 let proc = proc_arc.lock();
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
-                    if !c.setgroups_denied
-                        && (c.euid == 0 || has_cap_setgid)
-                        && c.supplementary_groups.is_empty()
-                    {
+                    if !c.setgroups_denied && has_cap_setgid && c.supplementary_groups.is_empty() {
                         return Some(Ok(0));
                     }
                 }

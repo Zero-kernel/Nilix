@@ -317,15 +317,32 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             //
             // Lock ordering: read tgid/memory_space under process lock, drop it,
             // then call thread_group_size/non_thread_group_vm_share_count (which
+            // Acquire exclusive thread-group seccomp installation ownership BEFORE
+            // counting threads/siblings so no sibling can race `clone(CLONE_THREAD|CLONE_VM)`
+            // across the snapshot->install window.
+            struct ThreadGroupSeccompGuard(Arc<crate::process::ThreadGroup>);
+            impl Drop for ThreadGroupSeccompGuard {
+                fn drop(&mut self) {
+                    self.0.end_seccomp_install();
+                }
+            }
+
+            // Read tgid/memory_space/thread_group under process lock, then drop
+            // before calling thread_group_size/non_thread_group_vm_share_count (which
             // acquire PROCESS_TABLE lock). PROCESS_TABLE → Process ordering preserved.
-            let (tgid, memory_space) = {
+            let (tgid, memory_space, thread_group) = {
                 let proc = proc_arc.lock();
                 // Check if another thread is already installing
                 if proc.seccomp_installing {
                     return Err(SyscallError::EBUSY);
                 }
-                (proc.tgid, proc.memory_space)
+                (proc.tgid, proc.memory_space, Arc::clone(&proc.thread_group))
             }; // Process lock dropped
+
+            if !thread_group.try_begin_seccomp_install() {
+                return Err(SyscallError::EBUSY);
+            }
+            let _tg_seccomp_guard = ThreadGroupSeccompGuard(thread_group);
 
             let thread_count = crate::process::thread_group_size(tgid);
             if thread_count > 1 {
@@ -426,13 +443,25 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-            // Read tgid/memory_space under process lock, then drop
+            // Acquire exclusive thread-group seccomp installation ownership BEFORE
+            // counting threads or snapshotting `tsync_siblings` and hold it until
+            // ALL sibling threads are synchronized (or rolled back) and any listener
+            // FD is published. Linearizes with `sys_clone`'s `PROCESS_TABLE` and
+            // `parent_arc` gates so no sibling thread can spawn an unfiltered child.
+            struct ThreadGroupSeccompGuard(Arc<crate::process::ThreadGroup>);
+            impl Drop for ThreadGroupSeccompGuard {
+                fn drop(&mut self) {
+                    self.0.end_seccomp_install();
+                }
+            }
+
+            // Read tgid/memory_space/thread_group under process lock, then drop
             // before calling thread_group_size/non_thread_group_vm_share_count
             // (which acquire PROCESS_TABLE lock). Holding process lock while
             // calling those helpers is a latent self-deadlock: the helpers
             // iterate PROCESS_TABLE and lock each Process entry, including
             // the caller's own entry → spin forever.
-            let (tgid, memory_space, caller_has_listener) = {
+            let (tgid, memory_space, caller_has_listener, thread_group) = {
                 let proc = proc_arc.lock();
                 // Check if another thread is already installing
                 if proc.seccomp_installing {
@@ -442,12 +471,22 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
                     && proc
                         .seccomp_state
                         .has_live_listener(crate::seccomp_notif::is_listener_live);
-                (proc.tgid, proc.memory_space, has_listener)
+                (
+                    proc.tgid,
+                    proc.memory_space,
+                    has_listener,
+                    Arc::clone(&proc.thread_group),
+                )
             }; // Process lock dropped
 
             if caller_has_listener {
                 return Err(SyscallError::EBUSY);
             }
+
+            if !thread_group.try_begin_seccomp_install() {
+                return Err(SyscallError::EBUSY);
+            }
+            let _tg_seccomp_guard = ThreadGroupSeccompGuard(thread_group);
 
             // Reject seccomp in multi-threaded processes without TSYNC
             // Correctly distinguish CLONE_THREAD vs pure CLONE_VM siblings.

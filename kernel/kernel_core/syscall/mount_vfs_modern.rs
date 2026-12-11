@@ -1183,7 +1183,15 @@ pub(super) fn sys_process_madvise(
         .ok_or(SyscallError::ESRCH)??;
 
     let target_proc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
-    let (target_ctx, target_mm) = {
+    let (
+        target_ctx,
+        target_mm,
+        target_user_ns,
+        target_mm_user_ns,
+        target_dumpable,
+        target_ids,
+        target_cap_permitted,
+    ) = {
         let tproc = target_proc.lock();
         if matches!(
             tproc.state,
@@ -1191,29 +1199,102 @@ pub(super) fn sys_process_madvise(
         ) {
             return Err(SyscallError::ESRCH);
         }
+        let tc_arc = tproc.shared_credentials();
+        let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        let uns = alloc::sync::Arc::clone(&tproc.user_ns);
+        let ids = (
+            uns.map_uid_from_ns(tc.uid),
+            uns.map_uid_from_ns(tc.euid),
+            uns.map_uid_from_ns(tc.suid),
+            uns.map_gid_from_ns(tc.gid),
+            uns.map_gid_from_ns(tc.egid),
+            uns.map_gid_from_ns(tc.sgid),
+        );
+        let t_cap_perm = tc.cap_permitted;
+        drop(tc);
+        let (dumpable, mm_uns) = {
+            let mm = tproc.mm.lock();
+            (mm.dumpable, alloc::sync::Arc::clone(&mm.user_ns))
+        };
         (
             lsm_process_ctx_from(&tproc)?,
             alloc::sync::Arc::clone(&tproc.mm),
+            uns,
+            mm_uns,
+            dumpable,
+            ids,
+            t_cap_perm,
         )
     };
     let same_mm = alloc::sync::Arc::ptr_eq(&caller_mm, &target_mm);
     if !same_mm {
-        if !lsm::is_permissive_noop() {
-            lsm::hook_ptrace(&caller_ctx, &target_ctx, 1).map_err(lsm_error_to_syscall)?;
-        }
-        // Require same UID or CAP_SYS_ADMIN / CAP_SYS_PTRACE in root user_ns.
-        let permitted = crate::process::with_process_ref(caller_pid, |process| {
-            let p = process.lock();
-            let c_arc = p.shared_credentials();
-            let Ok(c) = c_arc.try_read().ok_or(()) else {
-                return false;
-            };
-            (p.user_ns.is_root() && (c.has_cap(19) || c.has_cap(CAP_SYS_ADMIN)))
-                || c.euid == target_ctx.uid
-        })
-        .unwrap_or(false);
+        // Enforce Linux `PTRACE_MODE_READ_FSCREDS` authorization using the
+        // existing ptrace DAC + mm-dumpability helpers:
+        // - Privileged override requires `CAP_SYS_PTRACE` (or root-ns `CapRights::ADMIN`)
+        //   in a same-or-ancestor user namespace covering BOTH `target.user_ns` and
+        //   `target.mm.user_ns` (never bare `CAP_SYS_ADMIN` in a child user namespace).
+        // - Unprivileged access requires matching `user_ns`, `mm.dumpable`,
+        //   host-mapped `fsuid`/`fsgid` matching target `{uid,euid,suid}`/`{gid,egid,sgid}`,
+        //   AND `caller.cap_permitted` covering `target.cap_permitted`.
+        let permitted =
+            crate::process::with_process_ref(caller_pid, |process| -> Result<bool, SyscallError> {
+                let p = process.lock();
+                let c_arc = p.shared_credentials();
+                let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                let caller_uns = &p.user_ns;
+                const CAP_SYS_PTRACE: u32 = 19;
+                const CAP_SYS_NICE: u32 = 23;
+                let has_root_sys_nice = caller_uns.is_root()
+                    && (c.has_cap(CAP_SYS_NICE) || p.has_cap_rights(cap::CapRights::ADMIN));
+                if !has_root_sys_nice {
+                    return Ok(false);
+                }
+                let has_ptrace_cap = c.has_cap(CAP_SYS_PTRACE)
+                    || (caller_uns.is_root() && p.has_cap_rights(cap::CapRights::ADMIN));
+                let same_user_ns = alloc::sync::Arc::ptr_eq(caller_uns, &target_user_ns);
+                let ns_over_target = same_user_ns
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        caller_uns,
+                        &target_user_ns,
+                    );
+                let ns_over_mm = alloc::sync::Arc::ptr_eq(caller_uns, &target_mm_user_ns)
+                    || crate::signal::user_namespace_is_strict_ancestor(
+                        caller_uns,
+                        &target_mm_user_ns,
+                    );
+                let cfsuid = caller_uns.map_uid_from_ns(c.fsuid);
+                let cfsgid = caller_uns.map_gid_from_ns(c.fsgid);
+                let (t_uid, t_euid, t_suid, t_gid, t_egid, t_sgid) = target_ids;
+                let (dac_ok, _) = super::ptrace::ptrace_dac_permits(
+                    has_ptrace_cap,
+                    ns_over_target,
+                    same_user_ns,
+                    target_dumpable,
+                    cfsuid,
+                    cfsgid,
+                    c.cap_effective,
+                    t_uid,
+                    t_euid,
+                    t_suid,
+                    t_gid,
+                    t_egid,
+                    t_sgid,
+                    target_cap_permitted,
+                );
+                let mm_ok = super::ptrace::ptrace_mm_access_permits(
+                    target_dumpable,
+                    has_ptrace_cap,
+                    ns_over_mm,
+                );
+                Ok(dac_ok && mm_ok)
+            })
+            .ok_or(SyscallError::ESRCH)??;
         if !permitted {
             return Err(SyscallError::EPERM);
+        }
+        if !lsm::is_permissive_noop() {
+            lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::READ)
+                .map_err(lsm_error_to_syscall)?;
         }
     }
 
@@ -1279,7 +1360,12 @@ pub(super) fn sys_process_madvise(
                 }
             }
             if behavior == MADV_PAGEOUT {
-                let _ = crate::swap::swap_out_user_range(&target_proc, base, len_aligned)?;
+                let _ = crate::swap::swap_out_user_range_for_mm(
+                    &target_proc,
+                    &target_mm,
+                    base,
+                    len_aligned,
+                )?;
             }
             Ok(())
         })();
