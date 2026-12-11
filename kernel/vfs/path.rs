@@ -1457,8 +1457,10 @@ fn rcu_walk_components(
     egid: u32,
     groups: &[u32],
     clear_expire: bool,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
 ) -> RcuWalkOutcome {
     if mount.is_detached()
+        || mount.fs.is_userspace_blocking()
         || mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
         || !mount.fs.is_cache_healthy()
     {
@@ -1473,6 +1475,7 @@ fn rcu_walk_components(
     let mut cur_ino = start_ino;
     let mut cur_is_dir = true;
     let mut cur_dac = start_dac;
+    let mut last_parent_ino: Option<u64> = None;
 
     loop {
         while cursor < len && bytes[cursor] == b'/' {
@@ -1562,6 +1565,7 @@ fn rcu_walk_components(
                         if meta.is_symlink() {
                             if is_last && !trailing_slash {
                                 if matches!(final_link, FinalLink::Return) {
+                                    last_parent_ino = Some(cur_ino);
                                     cur_ino = child_ino;
                                     cur_is_dir = false;
                                     cur_dac = meta.dac();
@@ -1578,6 +1582,7 @@ fn rcu_walk_components(
                             }
                             return RcuWalkOutcome::Fallback;
                         }
+                        last_parent_ino = Some(cur_ino);
                         cur_ino = child_ino;
                         cur_is_dir = meta.is_dir();
                         cur_dac = meta.dac();
@@ -1592,7 +1597,32 @@ fn rcu_walk_components(
         }
     }
 
-    // Materialize ONLY the final target `Arc<dyn Inode>` (`try_to_unlazy`).
+    // Materialize ONLY the final target `Arc<dyn Inode>` (`try_to_unlazy`),
+    // plus the immediate parent directory inode when requested (e.g. `O_PATH`).
+    let resolved_parent = if parent_out.is_some() {
+        if let Some(p_ino) = last_parent_ino {
+            let p = if p_ino == start_ino {
+                if let Some(ref s) = start_inode {
+                    Arc::clone(s)
+                } else {
+                    Arc::clone(&mount.root)
+                }
+            } else {
+                let Some(p) = crate::cache::probe_icache_try(fs_id, p_ino) else {
+                    return RcuWalkOutcome::Fallback;
+                };
+                p
+            };
+            if p.fs_id() != fs_id || p.ino() != p_ino || !p.is_dir() {
+                return RcuWalkOutcome::Fallback;
+            }
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let inode = if cur_ino == start_ino {
         if let Some(s) = start_inode {
             s
@@ -1610,6 +1640,9 @@ fn rcu_walk_components(
     }
     if !crate::topology::validate_rcu_walk(topo_seq) {
         return RcuWalkOutcome::Fallback;
+    }
+    if let Some(slot) = parent_out {
+        *slot = resolved_parent;
     }
     if clear_expire {
         mount.clear_expire_mark();
@@ -1670,6 +1703,9 @@ pub(crate) fn try_resolve_rcu_walk_fast(
         if dir.epoch != epoch
             || dir.mount.is_detached()
             || dir.mount.owner_ns_id() != table.ns_id()
+            || dir.mount.fs.is_userspace_blocking()
+            || dir.mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
+            || !dir.mount.fs.is_cache_healthy()
             || !dir.inode.is_dir()
         {
             crate::cache::record_rcu_walk_fallback();
@@ -1705,6 +1741,7 @@ pub(crate) fn try_resolve_rcu_walk_fast(
         egid,
         &[],
         true,
+        None,
     );
     if kernel_core::process::syscall_slow_event_seq() != event_seq {
         crate::cache::record_rcu_walk_fallback();
@@ -1731,6 +1768,52 @@ pub(crate) fn try_resolve_rcu_walk_context(
     flags: ResolveFlags,
     final_link: FinalLink,
     clear_expire: bool,
+) -> RcuWalkOutcome {
+    try_resolve_rcu_walk_context_inner(
+        context,
+        table,
+        base,
+        input,
+        flags,
+        final_link,
+        clear_expire,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_resolve_rcu_walk_context_with_parent(
+    context: &OperationContext,
+    table: &NamespaceMountTable,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    clear_expire: bool,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> RcuWalkOutcome {
+    try_resolve_rcu_walk_context_inner(
+        context,
+        table,
+        base,
+        input,
+        flags,
+        final_link,
+        clear_expire,
+        parent_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_rcu_walk_context_inner(
+    context: &OperationContext,
+    table: &NamespaceMountTable,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    clear_expire: bool,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
 ) -> RcuWalkOutcome {
     if let Err(err) = validate_path(input) {
         return RcuWalkOutcome::Err(err);
@@ -1815,6 +1898,9 @@ pub(crate) fn try_resolve_rcu_walk_context(
     if start_ref.epoch != epoch
         || start_ref.mount.is_detached()
         || start_ref.mount.owner_ns_id() != ns_id
+        || start_ref.mount.fs.is_userspace_blocking()
+        || start_ref.mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
+        || !start_ref.mount.fs.is_cache_healthy()
         || !start_ref.inode.is_dir()
     {
         crate::cache::record_rcu_walk_fallback();
@@ -1846,6 +1932,7 @@ pub(crate) fn try_resolve_rcu_walk_context(
         context.gid,
         &context.groups,
         clear_expire,
+        parent_out,
     );
     if context.revalidate().is_err() {
         crate::cache::record_rcu_walk_fallback();

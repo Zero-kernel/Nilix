@@ -4219,14 +4219,20 @@ impl Vfs {
             && !name.contains('\0');
         if cache_ok {
             if let Ok(root) = view.root_path() {
-                if let Ok(root_dac) = root.inode.dac_meta() {
-                    path::populate_rcu_root_cache(
-                        root.mount.owner_ns_id(),
-                        view.epoch,
-                        &root.mount,
-                        root.inode.ino(),
-                        root_dac,
-                    );
+                if !root.mount.is_detached()
+                    && !root.mount.fs.is_userspace_blocking()
+                    && root.mount.fs.vfs_cache_mode() != crate::traits::VfsCacheMode::Disabled
+                    && root.mount.fs.is_cache_healthy()
+                {
+                    if let Ok(root_dac) = root.inode.dac_meta() {
+                        path::populate_rcu_root_cache(
+                            root.mount.owner_ns_id(),
+                            view.epoch,
+                            &root.mount,
+                            root.inode.ino(),
+                            root_dac,
+                        );
+                    }
                 }
                 let seq = topology::structural_sequence();
                 let root_mnt_id = root.mount.id;
@@ -5958,6 +5964,17 @@ impl Vfs {
     {
         let flags = OpenFlags::new(flags.0 & !OpenFlags::FMODE_NONOTIFY);
         flags.validate_access_mode()?;
+        if resolve.bits() & !0x3f != 0 || (resolve.beneath() && resolve.in_root()) {
+            return Err(FsError::Invalid);
+        }
+        // Linux 5.12 `openat2(RESOLVE_CACHED)` requires `-EAGAIN` whenever
+        // `O_CREAT` or `O_TRUNC` is requested, even if the target is warm in
+        // dcache/icache, so file contents are never modified on a cached open.
+        if (resolve.bits() & ResolveFlags::RESOLVE_CACHED) != 0
+            && (flags.is_create() || flags.is_truncate())
+        {
+            return Err(FsError::Again);
+        }
         let prepared = prepare()?;
         let final_link = if (flags.is_create() && flags.is_exclusive())
             || (flags.is_path() && flags.is_nofollow())
@@ -6011,13 +6028,11 @@ impl Vfs {
 
         // Single-pass existing-file open fast path: when `authorize` is proven to
         // be the built-in `PermissivePolicy` no-op and `O_CREAT` is unset, we
-        // can validate `check_file` (lock-free `open_stat()` + DAC check) under
-        // Pass 1's `topology::read()` + `table.view.read()`, and reuse the
-        // topology-validated per-CPU positive path cache for root-namespace
-        // absolute paths.
+        // first attempt lockless RCU-walk (including `O_PATH` and `RESOLVE_CACHED`),
+        // then for non-`O_PATH` opens fall back to the single-pass `topology::read()`
+        // + `OPEN_PATH_CACHE` fast path.
         if authorize_is_noop
             && !flags.is_create()
-            && !flags.is_path()
             && !crate::fuse::has_active_fuse_mounts()
             && context
                 .landlock_domain
@@ -6026,7 +6041,7 @@ impl Vfs {
         {
             // Lockless RCU-walk attempt (zero `TOPOLOGY.read()`, zero `table.view.read()`).
             // Also handles Linux 5.12 `ResolveFlags::RESOLVE_CACHED` directly: succeeds
-            // on cached hits and returns `FsError::Again` on cache miss / fallback.
+            // on cached hits (including `O_PATH`) and returns `FsError::Again` on miss.
             let rcu_base = base_handle.and_then(|h| {
                 if !h.inode().is_dir() {
                     return None;
@@ -6034,6 +6049,8 @@ impl Vfs {
                 let pinned = h.pinned_mount()?;
                 if pinned.is_detached()
                     || pinned.owner_ns_id() != table.ns_id()
+                    || pinned.fs.is_userspace_blocking()
+                    || pinned.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
                     || h.inode().fs_id() != pinned.fs.fs_id()
                 {
                     return None;
@@ -6044,8 +6061,9 @@ impl Vfs {
                     epoch: table.rcu_epoch(),
                 })
             });
+            let mut rcu_parent_dir: Option<Arc<dyn Inode>> = None;
             let rcu_hit = if base_handle.is_none() || rcu_base.is_some() {
-                match path::try_resolve_rcu_walk_context(
+                match path::try_resolve_rcu_walk_context_with_parent(
                     &context,
                     &table,
                     rcu_base.as_ref(),
@@ -6053,11 +6071,12 @@ impl Vfs {
                     resolve,
                     final_link,
                     true,
+                    flags.is_path().then_some(&mut rcu_parent_dir),
                 ) {
                     path::RcuWalkOutcome::Found(resolved_path) => {
                         let (open_stat, guard) = check_file(&resolved_path)?;
                         let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                        Some((resolved_path, summary, guard))
+                        Some((resolved_path, summary, guard, rcu_parent_dir))
                     }
                     path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
                     path::RcuWalkOutcome::Err(err) => return Err(err),
@@ -6076,7 +6095,7 @@ impl Vfs {
             };
             let fast_resolved = if let Some(hit) = rcu_hit {
                 Some(hit)
-            } else {
+            } else if !flags.is_path() {
                 let _topology = topology::read();
                 let view = table.view.read();
                 // Re-check after acquiring `topology::read()` so a concurrent
@@ -6164,10 +6183,12 @@ impl Vfs {
                             (resolved_path, st, g)
                         };
                     let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                    Some((path, summary, guard))
+                    Some((path, summary, guard, None))
                 }
+            } else {
+                None
             };
-            if let Some((resolved, stat_summary, writer_guard)) = fast_resolved {
+            if let Some((resolved, stat_summary, writer_guard, fast_parent_dir)) = fast_resolved {
                 Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
                 let notify_info =
                     if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
@@ -6181,7 +6202,9 @@ impl Vfs {
                     } else {
                         None
                     };
-                let prepared = prepared.with_writer_guard(writer_guard);
+                let prepared = prepared
+                    .with_writer_guard(writer_guard)
+                    .with_parent_dir(fast_parent_dir);
                 let need_open_context = (flags.is_truncate() && flags.is_writable())
                     || resolved
                         .inode
@@ -18814,9 +18837,20 @@ mod tests {
             "expected lockless RCU-walk hit on warm multi-level path"
         );
 
-        // openat2(..., RESOLVE_CACHED) must succeed on cached path and fail with EAGAIN on cold/symlink.
+        // openat2(..., RESOLVE_CACHED) must succeed on cached path (including O_PATH)
+        // and return EAGAIN on O_TRUNC, cold paths, or symlinks without modifying data.
         let resolve_cached = ResolveFlags::from_bits(ResolveFlags::RESOLVE_CACHED);
         let rdonly = OpenFlags::new(OpenFlags::O_RDONLY);
+        let data_node = vfs
+            .lookup_using(
+                "/rcu/sub/data",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .expect("lookup data")
+            .inode;
+        assert_eq!(data_node.write_at(0, b"keep-me").expect("write data"), 7);
         let (fd_cached, _) = vfs
             .open_at_authorized_with_stat(
                 None,
@@ -18831,6 +18865,44 @@ mod tests {
             )
             .expect("RESOLVE_CACHED succeeds on warm cached file");
         drop(fd_cached);
+
+        // O_PATH | O_DIRECTORY with RESOLVE_CACHED succeeds on a warm cached directory.
+        let (fd_opath_dir, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/rcu/sub",
+                OpenFlags::new(OpenFlags::O_PATH | OpenFlags::O_DIRECTORY),
+                0,
+                resolve_cached,
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("O_PATH | O_DIRECTORY with RESOLVE_CACHED succeeds on warm dir");
+        drop(fd_opath_dir);
+
+        // O_WRONLY | O_TRUNC with RESOLVE_CACHED must fail with EAGAIN and preserve file data.
+        let err_trunc = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/rcu/sub/data",
+                OpenFlags::new(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                0,
+                resolve_cached,
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .err()
+            .expect("RESOLVE_CACHED + O_TRUNC must return EAGAIN");
+        assert_eq!(err_trunc, FsError::Again);
+        assert_eq!(
+            data_node.stat().expect("stat after rejected O_TRUNC").size,
+            7,
+            "RESOLVE_CACHED + O_TRUNC must not truncate file contents"
+        );
 
         // Cold uncached path returns EAGAIN under RESOLVE_CACHED.
         let err_cold = vfs
