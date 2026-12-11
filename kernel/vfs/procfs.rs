@@ -591,6 +591,10 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "softirqs" => Ok(try_new_procfs_arc(|charge| ProcSoftirqsInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             "cpuinfo" => Ok(try_new_procfs_arc(|charge| ProcCpuinfoInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -751,6 +755,7 @@ impl Inode for ProcRootInode {
             "modules",
             "cmdline",
             "pressure",
+            "softirqs",
         ];
 
         if offset < static_entries.len() {
@@ -772,6 +777,7 @@ impl Inode for ProcRootInode {
                 "modules" => 31,
                 "cmdline" => 32,
                 "pressure" => 70,
+                "softirqs" => PROC_SOFTIRQS_INO,
                 _ => (offset + 2) as u64,
             };
             return Ok(Some((
@@ -7455,6 +7461,76 @@ impl Inode for ProcVmstatInode {
     }
 }
 
+/// Distinct inode number for `/proc/softirqs` (unused across all root/subdir inodes).
+const PROC_SOFTIRQS_INO: u64 = 80;
+
+/// `/proc/softirqs` inode (inode 80): per-CPU softirq invocation counters.
+struct ProcSoftirqsInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSoftirqsInode {
+    fn ino(&self) -> u64 {
+        PROC_SOFTIRQS_INO
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: PROC_SOFTIRQS_INO,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = kernel_core::softirq::format_proc_softirqs().map_err(|_| FsError::NoMem)?;
+        let bytes = content.as_bytes();
+        let off = offset as usize;
+        if off >= bytes.len() {
+            return Ok(0);
+        }
+        let avail = &bytes[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/proc/sys/vm/overcommit_memory` — live-wired to `kernel_core::syscall::OvercommitPolicy`.
 struct ProcSysVmOvercommitInode {
     fs_id: u64,
@@ -11667,5 +11743,33 @@ mod thread_listing_tests {
         let vmstat_txt = read_all(&vmstat);
         assert!(vmstat_txt.contains("nr_dirty "));
         assert!(vmstat_txt.contains("nr_written "));
+    }
+
+    #[test]
+    fn procfs_softirqs_exposes_linux_vectors_and_distinct_inode() {
+        let proc_fs = ProcFs::try_new().expect("create procfs");
+        let root = proc_fs.root_inode();
+        let softirqs = proc_fs.lookup(&root, "softirqs").expect("/proc/softirqs");
+        assert_eq!(softirqs.ino(), PROC_SOFTIRQS_INO);
+        assert_eq!(softirqs.stat().expect("stat").ino, PROC_SOFTIRQS_INO);
+
+        let text = read_all(&softirqs);
+        assert!(text.contains("CPU0"));
+        for name in kernel_core::softirq::SOFTIRQ_NAMES {
+            assert!(text.contains(name), "missing softirq vector {}", name);
+        }
+
+        // Verify readdir reports the same inode number for `softirqs`.
+        let mut found = false;
+        let mut off = 0usize;
+        while let Ok(Some((next, entry))) = root.readdir(off) {
+            if entry.name == "softirqs" {
+                assert_eq!(entry.ino, PROC_SOFTIRQS_INO);
+                found = true;
+                break;
+            }
+            off = next;
+        }
+        assert!(found, "softirqs missing from /proc readdir");
     }
 }

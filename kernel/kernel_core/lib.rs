@@ -120,6 +120,7 @@ pub mod seccomp_notif;
 pub mod shared_fault_reentry_probe;
 pub mod signal;
 pub mod signal_frame;
+pub mod softirq;
 pub mod steal_hint;
 pub mod swap;
 pub mod syscall;
@@ -561,6 +562,9 @@ pub fn init() {
     // net_namespace upcall). Must precede userspace so no child netns can ever
     // transmit against an unregistered gate (which admits only the root ns).
     syscall::register_netns_device_hooks();
+
+    // Register built-in Linux-compatible softirq vectors before enabling deferred work.
+    softirq::register_default_softirqs();
 
     // Register socket timeout checker as timer callback
     scheduler_hook::register_timer_callback(syscall::check_socket_timeouts)

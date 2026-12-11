@@ -672,6 +672,9 @@ pub fn on_timer_tick_delta(delta: u64) {
             .ok();
         TCP_TIMER_DEFERRED.store(true, Ordering::Release);
         crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_TCP_TIMERS);
+        if fq_due {
+            crate::softirq::raise_softirq_irqoff(crate::softirq::SoftirqVec::NetTx);
+        }
         crate::request_resched_from_irq();
     }
 }
@@ -931,11 +934,23 @@ pub fn drain_deferred_tcp_timers() {
 /// gate guarantees `kernel_core::init` (which registers the netns device hooks)
 /// completed before the first call, satisfying the RX-WIRING start-gate the
 /// poll asserts. Uses the same process-context clock as the TCP drain.
-pub fn poll_net_rx_ingress() {
-    let _ = net::rx_ingress_poll_throttled(current_timestamp_ms());
+/// Bounded NAPI RX ingress poll invoked by `SoftirqVec::NetRx`.
+pub fn poll_net_rx_only() -> usize {
+    net::rx_ingress_poll_throttled(current_timestamp_ms())
+}
+
+/// Bounded paced `sch_fq` TX drain invoked by `SoftirqVec::NetTx`.
+pub fn drain_net_tx_paced() -> usize {
     if net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= monotonic_ns()) {
-        let _ = net::drain_paced_tx_queue(monotonic_ns(), 32);
+        net::drain_paced_tx_queue(monotonic_ns(), 32)
+    } else {
+        0
     }
+}
+
+pub fn poll_net_rx_ingress() {
+    let _ = poll_net_rx_only();
+    let _ = drain_net_tx_paced();
 }
 
 // ============================================================================

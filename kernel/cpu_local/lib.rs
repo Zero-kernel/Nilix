@@ -191,6 +191,10 @@ pub const SCHED_FLAG_WAKE_KICK: u8 = 1 << 4;
 /// mid-slice; consumed promptly by voluntary `cond_resched()` safepoints and
 /// syscall returns without triggering spurious eager IRQ preemption.
 pub const SCHED_FLAG_LAZY_RESCHED: u8 = 1 << 5;
+/// Per-CPU pending softirq bit on the same cache line as `need_resched` so
+/// `syscall_return_is_idle()` detects pending softirqs on THIS CPU without
+/// cross-CPU false clears or an extra cache-line load.
+pub const SCHED_FLAG_SOFTIRQ_PENDING: u8 = 1 << 6;
 
 /// LAPIC ID to CPU index mapping table.
 ///
