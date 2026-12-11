@@ -8089,6 +8089,24 @@ impl Vfs {
         )
     }
 
+    /// Linux `fs.protected_hardlinks = 1` non-owner eligibility check with full
+    /// `OperationContext` capabilities: preserves regular-file and non-SUID/
+    /// non-SGID-exec checks while honoring root `CAP_DAC_OVERRIDE` for R+W.
+    #[inline]
+    fn safe_hardlink_source_context(stat: &Stat, context: &OperationContext) -> bool {
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        if !stat.mode.is_file() {
+            return false;
+        }
+        if (stat.mode.perm & 0o4000) != 0 {
+            return false;
+        }
+        if (stat.mode.perm & 0o2010) == 0o2010 {
+            return false;
+        }
+        context.has_root_cap(CAP_DAC_OVERRIDE) || context.permits_strict(stat, true, true, false)
+    }
+
     pub fn change_directory(&self, name: &str, change_root: bool) -> Result<(), FsError> {
         const CAP_SYS_CHROOT: u32 = 18;
         let context = OperationContext::current()?;
@@ -9106,6 +9124,30 @@ impl Vfs {
             }
         }
 
+        let mut landlock_allow_truncate = true;
+        if let Some(ref domain) = context.landlock_domain {
+            if domain.has_fs_restrictions() {
+                let open_access = Self::landlock_open_access(open_flags, stat.mode.is_dir());
+                if open_access != 0
+                    && !self.landlock_allows_target_access(
+                        &context,
+                        &mount,
+                        &inode,
+                        None,
+                        open_access,
+                    )
+                {
+                    return Err(kernel_core::syscall::SyscallError::EACCES);
+                }
+                landlock_allow_truncate = self.landlock_allows_target_access(
+                    &context,
+                    &mount,
+                    &inode,
+                    None,
+                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                );
+            }
+        }
         let writer_guard = if needs_writer_guard {
             Some(
                 crate::path::MountWriterGuard::try_acquire(&mount)
@@ -9114,10 +9156,6 @@ impl Vfs {
         } else {
             None
         };
-        let landlock_allow_truncate = context
-            .landlock_domain
-            .as_deref()
-            .is_none_or(|d| !d.has_fs_restrictions());
         let prepared = PreparedFileHandle::try_new()
             .map_err(crate::manager::fs_error_to_syscall)?
             .with_writer_guard(writer_guard)
@@ -12888,12 +12926,7 @@ impl Vfs {
             const CAP_FOWNER: u32 = 3;
             if context.fsuid != target_stat.uid
                 && !context.has_root_cap(CAP_FOWNER)
-                && !Self::safe_hardlink_source(
-                    &target_stat,
-                    context.fsuid,
-                    context.fsgid,
-                    &context.groups,
-                )
+                && !Self::safe_hardlink_source_context(&target_stat, &context)
             {
                 return Err(FsError::NotPermitted);
             }

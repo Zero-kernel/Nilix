@@ -1243,6 +1243,12 @@ pub(super) fn sys_process_madvise(
                 let c = c_arc.try_read().ok_or(SyscallError::EAGAIN)?;
                 let caller_uns = &p.user_ns;
                 const CAP_SYS_PTRACE: u32 = 19;
+                const CAP_SYS_NICE: u32 = 23;
+                let has_root_sys_nice = caller_uns.is_root()
+                    && (c.has_cap(CAP_SYS_NICE) || p.has_cap_rights(cap::CapRights::ADMIN));
+                if !has_root_sys_nice {
+                    return Ok(false);
+                }
                 let has_ptrace_cap = c.has_cap(CAP_SYS_PTRACE)
                     || (caller_uns.is_root() && p.has_cap_rights(cap::CapRights::ADMIN));
                 let same_user_ns = alloc::sync::Arc::ptr_eq(caller_uns, &target_user_ns);
@@ -1266,7 +1272,7 @@ pub(super) fn sys_process_madvise(
                     target_dumpable,
                     cfsuid,
                     cfsgid,
-                    c.cap_permitted,
+                    c.cap_effective,
                     t_uid,
                     t_euid,
                     t_suid,
@@ -1354,7 +1360,12 @@ pub(super) fn sys_process_madvise(
                 }
             }
             if behavior == MADV_PAGEOUT {
-                let _ = crate::swap::swap_out_user_range(&target_proc, base, len_aligned)?;
+                let _ = crate::swap::swap_out_user_range_for_mm(
+                    &target_proc,
+                    &target_mm,
+                    base,
+                    len_aligned,
+                )?;
             }
             Ok(())
         })();

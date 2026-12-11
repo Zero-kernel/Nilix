@@ -8,7 +8,9 @@
 //!   `userfaultfd(323)`, `perf_event_open(298)`, `bpf(321)`
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 
 const CAP_SYS_PTRACE: u32 = 19;
 const CAP_NET_ADMIN: u32 = 12;
@@ -1275,11 +1277,9 @@ pub struct IoUringState {
     /// FIFO queue of deferred linked SQE chains waiting for iterative execution
     /// on the outermost completion drain (prevents unbounded kernel-stack recursion).
     pending_deferred_chains: spin::Mutex<mm::AdmittedVec<(DeferredLinkChain, i32)>>,
-    /// Reentrancy guard for `drain_ring_completions`.
-    completion_draining: AtomicBool,
-    /// Set whenever a CQE or deferred chain is enqueued while another caller holds
-    /// `completion_draining`, ensuring the drainer loops before exiting.
-    completion_drain_needed: AtomicBool,
+    /// Single-atomic completion drain state (`DRAIN_IDLE` / `DRAIN_ACTIVE` / `DRAIN_NEEDED`)
+    /// providing an atomic lock-free handoff with O(1) stack depth and no lost wakeups.
+    completion_drain_state: AtomicU8,
     /// True if this ring holds one slot in `ACTIVE_SQPOLL_RINGS`.
     sqpoll_quota_held: bool,
     sqpoll_ctrl: Option<Arc<SqpollControl>>,
@@ -1504,7 +1504,7 @@ fn enqueue_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_r
             .try_push((chain, pred_res));
         match pushed {
             Ok(()) => {
-                state.completion_drain_needed.store(true, Ordering::Release);
+                mark_completion_drain_needed(state);
                 return;
             }
             Err((_, failed_chain)) => {
@@ -1515,14 +1515,14 @@ fn enqueue_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_r
                 for sqe in failed_chain.0.sqes.as_slice() {
                     let _ = publish_cqe_raw(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
                 }
-                state.completion_drain_needed.store(true, Ordering::Release);
+                mark_completion_drain_needed(state);
             }
         }
     } else {
         for sqe in chain.sqes.as_slice() {
             let _ = publish_cqe_raw(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
         }
-        state.completion_drain_needed.store(true, Ordering::Release);
+        mark_completion_drain_needed(state);
     }
 }
 
@@ -1533,7 +1533,7 @@ fn execute_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pr
         for sqe in chain.sqes.as_slice() {
             let _ = publish_cqe_raw(state, sqe.user_data, IORING_ERR_ECANCELED, 0, true);
         }
-        state.completion_drain_needed.store(true, Ordering::Release);
+        mark_completion_drain_needed(state);
         return;
     }
     let _ = submit_sqe_batch_inner(
@@ -1545,32 +1545,84 @@ fn execute_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pr
     );
 }
 
+const DRAIN_IDLE: u8 = 0;
+const DRAIN_ACTIVE: u8 = 1;
+const DRAIN_NEEDED: u8 = 2;
+
+#[inline]
+fn mark_completion_drain_needed(state: &IoUringState) {
+    let _ = state.completion_drain_state.compare_exchange(
+        DRAIN_ACTIVE,
+        DRAIN_NEEDED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
 /// Iteratively drain all queued deferred link chains and armed standalone
 /// count-based `IORING_OP_TIMEOUT` entries whose `target_events` threshold has
-/// been satisfied. Reentrant calls from nested `publish_cqe` / `cancel_async_reqs`
-/// mark `completion_drain_needed` and return immediately in O(1) stack space.
+/// been satisfied. Uses a single `AtomicU8` state machine (`IDLE` / `ACTIVE` /
+/// `NEEDED`) so producer publication and drainer retirement serialize atomically
+/// with O(1) stack depth and no lost-wakeup window.
 fn drain_ring_completions(state: &IoUringState) {
-    struct DrainGuard<'a>(&'a IoUringState);
+    struct DrainGuard<'a> {
+        state: &'a IoUringState,
+        armed: bool,
+    }
     impl Drop for DrainGuard<'_> {
         fn drop(&mut self) {
-            self.0.completion_draining.store(false, Ordering::Release);
+            if self.armed {
+                self.state
+                    .completion_drain_state
+                    .store(DRAIN_IDLE, Ordering::Release);
+            }
         }
     }
 
-    state.completion_drain_needed.store(true, Ordering::Release);
+    let mut cur = state.completion_drain_state.load(Ordering::Acquire);
     loop {
-        if state
-            .completion_draining
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
+        match cur {
+            DRAIN_IDLE => {
+                match state.completion_drain_state.compare_exchange_weak(
+                    DRAIN_IDLE,
+                    DRAIN_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            DRAIN_ACTIVE => {
+                match state.completion_drain_state.compare_exchange_weak(
+                    DRAIN_ACTIVE,
+                    DRAIN_NEEDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+            _ => {
+                // Establish release-acquire ordering with the active drainer's
+                // `DRAIN_NEEDED -> DRAIN_ACTIVE` CAS so our prior CQE/queue writes
+                // are guaranteed visible if the drainer consumes `DRAIN_NEEDED`.
+                match state.completion_drain_state.compare_exchange_weak(
+                    DRAIN_NEEDED,
+                    DRAIN_NEEDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
-        let guard = DrainGuard(state);
-        state
-            .completion_drain_needed
-            .store(false, Ordering::Release);
+    }
 
+    let mut guard = DrainGuard { state, armed: true };
+    loop {
         loop {
             // Complete satisfied count-based timeouts BEFORE executing queued
             // linked successors: when an async completion satisfies a count
@@ -1617,9 +1669,27 @@ fn drain_ring_completions(state: &IoUringState) {
             break;
         }
 
-        drop(guard);
-        if !state.completion_drain_needed.load(Ordering::Acquire) {
-            break;
+        match state.completion_drain_state.compare_exchange(
+            DRAIN_ACTIVE,
+            DRAIN_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                guard.armed = false;
+                return;
+            }
+            Err(_) => {
+                // Transition `DRAIN_NEEDED -> DRAIN_ACTIVE` with `AcqRel` so any
+                // producer that observed/set `DRAIN_NEEDED` synchronizes-with our
+                // next drain iteration.
+                let _ = state.completion_drain_state.compare_exchange(
+                    DRAIN_NEEDED,
+                    DRAIN_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
     }
 }
@@ -1722,7 +1792,7 @@ fn finalize_removed_async_req_no_drain(
     }
     let posted_seq = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
     if posted_seq.is_some() {
-        state.completion_drain_needed.store(true, Ordering::Release);
+        mark_completion_drain_needed(state);
     }
     if allow_cancel_linked {
         if let Some(lt_id) = entry.linked_timeout_id {
@@ -4535,8 +4605,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-        completion_draining: AtomicBool::new(false),
-        completion_drain_needed: AtomicBool::new(false),
+        completion_drain_state: AtomicU8::new(DRAIN_IDLE),
         sqpoll_quota_held: sqpoll_quota.map_or(false, SqpollQuotaGuard::into_held),
         sqpoll_ctrl: sqpoll_ctrl.clone(),
         sqpoll_handle: spin::Mutex::new(None),
@@ -14208,8 +14277,7 @@ mod uring_wave4_tests {
             pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(
                 mm::HeapClass::CoreProcess,
             )),
-            completion_draining: AtomicBool::new(false),
-            completion_drain_needed: AtomicBool::new(false),
+            completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sqpoll_quota_held: false,
             sqpoll_ctrl: None,
             sqpoll_handle: spin::Mutex::new(None),

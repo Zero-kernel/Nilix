@@ -34,10 +34,38 @@ pub(crate) fn caller_is_dev_admin() -> bool {
     has_root_cap_admin || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
 }
 
-/// Require host root (`euid == 0`) or `CAP_SYS_ADMIN` for privileged device-control
-/// ioctls (`DM_*` mutations, `RTC_SET_TIME`/`RTC_ALM_SET`, `WDIOC_*`, `KDSETMODE`).
+/// Require `CAP_SYS_ADMIN` in the initial user namespace (or `CapRights::ADMIN`)
+/// for privileged device-control ioctls (`DM_*` mutations, `RTC_ALM_SET`,
+/// `WDIOC_*`, `KDSETMODE`).
 fn require_dev_admin() -> Result<(), SyscallError> {
     if caller_is_dev_admin() {
+        Ok(())
+    } else {
+        Err(SyscallError::EPERM)
+    }
+}
+
+/// Require `CAP_SYS_TIME` in the initial user namespace (or `CapRights::ADMIN`)
+/// for `RTC_SET_TIME`, matching Linux `rtc(4)` and `clock_settime(2)`.
+fn require_rtc_time_admin() -> Result<(), SyscallError> {
+    #[cfg(test)]
+    if kernel_core::current_pid().is_none() {
+        return Ok(());
+    }
+    const CAP_SYS_TIME: u32 = 25;
+    let has_root_cap_time = kernel_core::current_pid()
+        .and_then(|pid| {
+            kernel_core::process::with_process_ref(pid, |p| {
+                let proc = p.lock();
+                proc.user_ns.is_root()
+                    && proc
+                        .try_credentials_read()
+                        .map(|c| c.has_cap(CAP_SYS_TIME))
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if has_root_cap_time || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN) {
         Ok(())
     } else {
         Err(SyscallError::EPERM)
@@ -1713,7 +1741,7 @@ fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         RTC_SET_TIME => {
-            require_dev_admin()?;
+            require_rtc_time_admin()?;
             let mut raw = [0u8; 36];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             drivers::bus::set_rtc_time(decode_rtc_time(&raw)).map_err(|_| SyscallError::EINVAL)?;

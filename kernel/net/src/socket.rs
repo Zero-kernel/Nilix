@@ -20101,13 +20101,22 @@ impl SocketTable {
                     } else {
                         104
                     }); // ECONNREFUSED / ECONNRESET
-                    self.v6_tcp_conns.lock().remove(&conn_key);
+                    {
+                        let mut conns = self.v6_tcp_conns.lock();
+                        if conns
+                            .get(&conn_key)
+                            .and_then(|w| w.upgrade())
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &sock))
+                        {
+                            let _ = conns.remove(&conn_key);
+                        }
+                    }
                     if old_state == TcpState::SynReceived {
                         if let Some(lid) = owning_listener_id {
                             let listener_opt = self.sockets.read().get(&lid).cloned();
                             if let Some(listener) = listener_opt {
                                 if let Some(ref mut lstate) = *listener.listen.lock() {
-                                    let _ = lstate.take_syn_v6(&conn_key, self);
+                                    let _ = lstate.take_syn_v6_matching(&conn_key, &sock, self);
                                 }
                             }
                         }
@@ -20190,7 +20199,19 @@ impl SocketTable {
                                 let avail =
                                     TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(tcb.recv_buffer.len());
                                 let take = payload.len().min(avail);
-                                if take > 0 {
+                                let payload_allowed = if take > 0 && !lsm::is_permissive_noop() {
+                                    let mut rctx = self.ctx_from_socket(&sock);
+                                    rctx.local = ipv4_to_u64(fold_ipv6_for_isn(dst_ip6).0);
+                                    rctx.local_port = header.dst_port;
+                                    rctx.remote = ipv4_to_u64(fold_ipv6_for_isn(src_ip6).0);
+                                    rctx.remote_port = header.src_port;
+                                    hook_net_recv(&sock.label.creator, &rctx, take).is_ok()
+                                } else {
+                                    true
+                                };
+                                if !payload_allowed {
+                                    sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                } else if take > 0 {
                                     if let Ok(reserved_charge) =
                                         self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                     {
@@ -20332,7 +20353,20 @@ impl SocketTable {
                                     let avail = TCP_MAX_RECV_BUFFER_BYTES
                                         .saturating_sub(tcb.recv_buffer.len());
                                     let take = trimmed.len().min(avail);
-                                    if take > 0 {
+                                    let payload_allowed = if take > 0 && !lsm::is_permissive_noop()
+                                    {
+                                        let mut rctx = self.ctx_from_socket(&sock);
+                                        rctx.local = ipv4_to_u64(fold_ipv6_for_isn(dst_ip6).0);
+                                        rctx.local_port = header.dst_port;
+                                        rctx.remote = ipv4_to_u64(fold_ipv6_for_isn(src_ip6).0);
+                                        rctx.remote_port = header.src_port;
+                                        hook_net_recv(&sock.label.creator, &rctx, take).is_ok()
+                                    } else {
+                                        true
+                                    };
+                                    if !payload_allowed {
+                                        sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                    } else if take > 0 {
                                         if let Ok(reserved_charge) =
                                             self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                         {
