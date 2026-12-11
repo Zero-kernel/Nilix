@@ -1218,7 +1218,8 @@ fn xdp_target_cpu_online(cpu: usize) -> bool {
 }
 
 /// Transmit a raw Layer-2 Ethernet frame to `dst_ifindex` inside `net_ns_id`
-/// for `XDP_TX` or `XDP_REDIRECT(DEVMAP)`.
+/// for `XDP_TX` or `XDP_REDIRECT(DEVMAP)`. Enforces the same namespace
+/// authorization as regular egress (`eth0`, `veth`, `tap`, and VLAN parents).
 fn xdp_transmit_eth_frame(
     net_ns_id: u64,
     dst_ifindex: u32,
@@ -1228,7 +1229,10 @@ fn xdp_transmit_eth_frame(
     if frame.len() < ETH_HEADER_SIZE {
         return Err(TxError::InvalidBuffer);
     }
-    if dst_ifindex == crate::route::IFINDEX_ETH0 {
+    let target_ifindex = crate::vlan::lookup_vlan_by_index(net_ns_id, dst_ifindex)
+        .map(|v| v.parent_ifindex)
+        .unwrap_or(dst_ifindex);
+    if target_ifindex == crate::route::IFINDEX_ETH0 {
         let dev = resolve_authorized_tx_device(net_ns_id)?;
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
@@ -1243,10 +1247,10 @@ fn xdp_transmit_eth_frame(
         );
         return dev.transmit(buf).map_err(|(err, _)| err);
     }
-    if let Some(peer) = crate::veth::resolve_veth_tx_peer(net_ns_id, dst_ifindex) {
+    if let Some(peer) = crate::veth::resolve_veth_tx_peer(net_ns_id, target_ifindex) {
         let (eth_hdr, vlan_tag, eth_payload) =
             crate::ethernet::parse_ethernet_vlan(frame).map_err(|_| TxError::InvalidBuffer)?;
-        crate::veth::record_veth_transfer(dst_ifindex, peer.peer_ifindex, frame.len());
+        crate::veth::record_veth_transfer(target_ifindex, peer.peer_ifindex, frame.len());
         if eth_hdr.ethertype == ETHERTYPE_IPV4 {
             let ip_pkt =
                 WirePacket::try_copy_from_slice(eth_payload).map_err(|_| TxError::NoMemory)?;
@@ -1263,7 +1267,23 @@ fn xdp_transmit_eth_frame(
             );
             return Ok(());
         }
-        // Non-IPv4 L2 frame (ARP/IPv6/etc.): tap onto peer AF_PACKET sockets.
+        if eth_hdr.ethertype == ETHERTYPE_IPV6 {
+            let wire_frame =
+                WirePacket::try_copy_from_slice(frame).map_err(|_| TxError::NoMemory)?;
+            let mut queue = Ipv6VirtualHopQueue::new();
+            queue.push(Ipv6VirtualHop {
+                ns_id: peer.peer_ns_id,
+                ifindex: peer.peer_ifindex,
+                egress: false,
+                vlan_id: vlan_tag.map(|t| t.vid),
+                rx_mac: peer.peer_mac,
+                depth: 0,
+                frame: wire_frame,
+            });
+            drain_ipv6_virtual_hops(&mut queue, now_ms);
+            return Ok(());
+        }
+        // Non-IP L2 frame (ARP/etc.): tap onto peer AF_PACKET sockets.
         let pkttype = if eth_hdr.dst.is_broadcast() {
             crate::packet_sock::PACKET_BROADCAST
         } else if eth_hdr.dst.is_multicast() {
@@ -1282,6 +1302,26 @@ fn xdp_transmit_eth_frame(
         );
         return Ok(());
     }
+    if let Some((mode, _mtu, _, _)) = crate::tuntap::resolve_tuntap_tx(net_ns_id, target_ifindex) {
+        if mode == crate::tuntap::TunTapMode::Tap {
+            let outer_ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+            crate::tuntap::enqueue_kernel_to_tuntap(
+                net_ns_id,
+                target_ifindex,
+                frame,
+                outer_ethertype,
+            )
+            .map_err(|_| TxError::QueueFull)?;
+            crate::packet_sock::tap_packet_frame(
+                net_ns_id,
+                target_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                frame,
+            );
+            return Ok(());
+        }
+    }
     Err(TxError::Unreachable)
 }
 
@@ -1289,6 +1329,7 @@ fn xdp_transmit_eth_frame(
 fn xdp_execute_redirect(
     target: crate::socket::XdpRedirectTarget,
     net_ns_id: NamespaceId,
+    rx_ifindex: u32,
     our_mac: EthAddr,
     our_ip: Ipv4Addr,
     frame: &[u8],
@@ -1335,6 +1376,7 @@ fn xdp_execute_redirect(
             };
             let item = LoopbackBacklogItem::XdpRedirectFrame {
                 net_ns_id,
+                rx_ifindex,
                 our_mac,
                 our_ip,
                 now_ms,
@@ -1384,8 +1426,15 @@ fn handle_xdp_eth_verdict(
             true
         }
         crate::socket::XDP_REDIRECT => {
-            let _ =
-                xdp_execute_redirect(verdict.redirect, net_ns_id, our_mac, our_ip, frame, now_ms);
+            let _ = xdp_execute_redirect(
+                verdict.redirect,
+                net_ns_id,
+                rx_ifindex,
+                our_mac,
+                our_ip,
+                frame,
+                now_ms,
+            );
             true
         }
         _ => false,
@@ -1405,9 +1454,19 @@ pub fn process_frame(
     net_ns_id: NamespaceId,
     now_ms: u64,
 ) -> ProcessResult {
-    process_frame_inner(frame, our_mac, our_ip, stats, net_ns_id, now_ms, true)
+    process_frame_inner(
+        frame,
+        our_mac,
+        our_ip,
+        stats,
+        net_ns_id,
+        now_ms,
+        true,
+        crate::route::IFINDEX_ETH0,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_frame_inner(
     frame: &[u8],
     our_mac: EthAddr,
@@ -1416,6 +1475,7 @@ fn process_frame_inner(
     net_ns_id: NamespaceId,
     now_ms: u64,
     allow_xdp: bool,
+    parent_ifindex: u32,
 ) -> ProcessResult {
     stats.inc_rx_packets();
 
@@ -1428,17 +1488,15 @@ fn process_frame_inner(
         }
     };
     let rx_ifindex = if let Some(tag) = vlan_tag {
-        let Some(vlan_idx) = crate::vlan::lookup_vlan_by_parent_and_vid(
-            net_ns_id.0,
-            crate::route::IFINDEX_ETH0,
-            tag.vid,
-        ) else {
+        let Some(vlan_idx) =
+            crate::vlan::lookup_vlan_by_parent_and_vid(net_ns_id.0, parent_ifindex, tag.vid)
+        else {
             return ProcessResult::Handled;
         };
         crate::vlan::record_vlan_rx(net_ns_id.0, vlan_idx, frame.len());
         vlan_idx
     } else {
-        crate::route::IFINDEX_ETH0
+        parent_ifindex
     };
 
     // XDP ingress hook (runs at earliest L2 RX point before MAC/AF_PACKET/IP).
@@ -5790,9 +5848,47 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
 
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
-                let action = hooks.run_xdp(ns_id, hop.in_ifindex, hop.ip_pkt.as_slice());
-                if action == crate::socket::XDP_DROP || action == crate::socket::XDP_ABORTED {
-                    continue;
+                let verdict = hooks.run_xdp_verdict(ns_id, hop.in_ifindex, hop.ip_pkt.as_slice());
+                match verdict.action {
+                    crate::socket::XDP_DROP | crate::socket::XDP_ABORTED => {
+                        continue;
+                    }
+                    crate::socket::XDP_TX | crate::socket::XDP_REDIRECT => {
+                        let eth_frame = if let Some(vid) = hop.vlan_id {
+                            crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+                                hop.dst_mac,
+                                hop.src_mac,
+                                crate::ethernet::VlanTag::new(vid),
+                                ETHERTYPE_IPV4,
+                                &[hop.ip_pkt.as_slice()],
+                            )
+                        } else {
+                            try_build_ethernet_frame_from_parts(
+                                hop.dst_mac,
+                                hop.src_mac,
+                                ETHERTYPE_IPV4,
+                                &[hop.ip_pkt.as_slice()],
+                            )
+                        };
+                        if let Ok(frame) = eth_frame {
+                            let our_ip = virtual_ifindex_primary_ip(ns_id, hop.in_ifindex)
+                                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                            let _ = handle_xdp_eth_verdict(
+                                NamespaceId::new(ns_id),
+                                hop.in_ifindex,
+                                hop.dst_mac,
+                                our_ip,
+                                frame.as_slice(),
+                                now_ms,
+                                verdict,
+                            );
+                        } else {
+                            // lint-fetch-add: allow (monotonic XDP drop telemetry counter)
+                            XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -6499,6 +6595,7 @@ enum LoopbackBacklogItem {
     /// Linux `cpu_map_kthread_run` -> `netif_receive_skb`) to prevent redirect loops.
     XdpRedirectFrame {
         net_ns_id: NamespaceId,
+        rx_ifindex: u32,
         our_mac: EthAddr,
         our_ip: Ipv4Addr,
         now_ms: u64,
@@ -7275,12 +7372,16 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
         }
         LoopbackBacklogItem::XdpRedirectFrame {
             net_ns_id,
+            rx_ifindex,
             our_mac,
             our_ip,
             now_ms,
             frame,
         } => {
-            let _ = process_frame_inner(
+            let parent_ifindex = crate::vlan::lookup_vlan_by_index(net_ns_id.0, rx_ifindex)
+                .map(|v| v.parent_ifindex)
+                .unwrap_or(rx_ifindex);
+            if let ProcessResult::Reply(reply) = process_frame_inner(
                 frame.as_slice(),
                 our_mac,
                 our_ip,
@@ -7288,7 +7389,39 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 net_ns_id,
                 now_ms,
                 false,
-            );
+                parent_ifindex,
+            ) {
+                let tx_ok = if parent_ifindex == crate::route::IFINDEX_ETH0 {
+                    transmit_prepared_reply(reply, now_ms, stats).is_ok()
+                } else if let Ok(reply_copy) =
+                    WirePacket::try_copy_from_slice(reply.frame.as_slice())
+                {
+                    complete_prepared_reply_transaction(
+                        reply,
+                        now_ms,
+                        net_ns_id.0,
+                        stats,
+                        false,
+                        move || {
+                            xdp_transmit_eth_frame(
+                                net_ns_id.0,
+                                rx_ifindex,
+                                reply_copy.as_slice(),
+                                now_ms,
+                            )
+                        },
+                    )
+                    .is_ok()
+                } else {
+                    false
+                };
+                if !tx_ok {
+                    // lint-fetch-add: allow (monotonic reply TX failure telemetry counter)
+                    RX_INGRESS_STATS
+                        .reply_tx_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -11876,14 +12009,32 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
         };
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
-                let action = hooks.run_xdp(ns_id, in_ifindex, frame);
-                if action == crate::socket::XDP_DROP || action == crate::socket::XDP_ABORTED {
+                let tap_mac = resolve_ipv6_link_identity(ns_id, rx_ifindex)
+                    .map(|(m, _)| m)
+                    .unwrap_or(eth_hdr.dst);
+                let parent_verdict = hooks.run_xdp_verdict(ns_id, in_ifindex, frame);
+                if handle_xdp_eth_verdict(
+                    NamespaceId::new(ns_id),
+                    in_ifindex,
+                    tap_mac,
+                    Ipv4Addr::UNSPECIFIED,
+                    frame,
+                    now_ms,
+                    parent_verdict,
+                ) {
                     return Ok(());
                 }
                 if matched_vlan {
-                    let v_action = hooks.run_xdp(ns_id, rx_ifindex, frame);
-                    if v_action == crate::socket::XDP_DROP || v_action == crate::socket::XDP_ABORTED
-                    {
+                    let vlan_verdict = hooks.run_xdp_verdict(ns_id, rx_ifindex, frame);
+                    if handle_xdp_eth_verdict(
+                        NamespaceId::new(ns_id),
+                        rx_ifindex,
+                        tap_mac,
+                        Ipv4Addr::UNSPECIFIED,
+                        frame,
+                        now_ms,
+                        vlan_verdict,
+                    ) {
                         return Ok(());
                     }
                 }
@@ -15636,6 +15787,7 @@ mod tests {
         assert!(xdp_execute_redirect(
             crate::socket::XdpRedirectTarget::Cpu(target_cpu),
             NamespaceId::new(1),
+            crate::route::IFINDEX_ETH0,
             mac,
             Ipv4Addr([10, 0, 2, 15]),
             &frame,
@@ -15648,6 +15800,7 @@ mod tests {
         assert!(!xdp_execute_redirect(
             crate::socket::XdpRedirectTarget::Cpu(cpu_local::MAX_CPUS + 1),
             NamespaceId::new(1),
+            crate::route::IFINDEX_ETH0,
             mac,
             Ipv4Addr([10, 0, 2, 15]),
             &frame,
@@ -15656,6 +15809,7 @@ mod tests {
         assert!(!xdp_execute_redirect(
             crate::socket::XdpRedirectTarget::None,
             NamespaceId::new(1),
+            crate::route::IFINDEX_ETH0,
             mac,
             Ipv4Addr([10, 0, 2, 15]),
             &frame,
@@ -15665,6 +15819,7 @@ mod tests {
         assert!(!xdp_execute_redirect(
             crate::socket::XdpRedirectTarget::Dev(9999),
             NamespaceId::new(1),
+            crate::route::IFINDEX_ETH0,
             mac,
             Ipv4Addr([10, 0, 2, 15]),
             &frame,

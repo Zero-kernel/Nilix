@@ -11812,34 +11812,39 @@ fn build_vmlinux_btf_blob() -> Result<mm::AdmittedVec<u8>, SyscallError> {
 
 static BPF_BTF_REGISTRY: spin::Mutex<mm::AdmittedVec<Arc<BpfBtfState>>> =
     spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
-static VMLINUX_BTF: spin::Once<Option<Arc<BpfBtfState>>> = spin::Once::new();
+static VMLINUX_BTF: spin::Mutex<Option<Arc<BpfBtfState>>> = spin::Mutex::new(None);
 
 /// Lazily build, validate, and register the built-in kernel `vmlinux` BTF object
-/// at reserved ID `VMLINUX_BTF_ID` (1).
+/// at reserved ID `VMLINUX_BTF_ID` (1). Transient allocation or registry-insertion
+/// failures leave the cache empty so subsequent requests can retry cleanly.
 fn ensure_vmlinux_btf_registered() -> Option<Arc<BpfBtfState>> {
-    VMLINUX_BTF
-        .call_once(|| {
-            let raw = build_vmlinux_btf_blob().ok()?;
-            let (info, types) = parse_and_validate_btf_blob(raw.as_slice()).ok()?;
-            let state = Arc::try_new(BpfBtfState {
-                id: VMLINUX_BTF_ID,
-                hdr_len: info.hdr_len,
-                type_off: info.type_off,
-                type_len: info.type_len,
-                str_off: info.str_off,
-                str_len: info.str_len,
-                raw,
-                types,
-            })
-            .ok()?;
-            let mut reg = BPF_BTF_REGISTRY.lock();
-            if !reg.as_slice().iter().any(|b| b.id == VMLINUX_BTF_ID) {
-                let _ = reg.try_push(Arc::clone(&state));
-            }
-            Some(state)
-        })
-        .as_ref()
-        .map(Arc::clone)
+    let mut cached = VMLINUX_BTF.lock();
+    if let Some(ref state) = *cached {
+        return Some(Arc::clone(state));
+    }
+    let raw = build_vmlinux_btf_blob().ok()?;
+    let (info, types) = parse_and_validate_btf_blob(raw.as_slice()).ok()?;
+    let state = Arc::try_new(BpfBtfState {
+        id: VMLINUX_BTF_ID,
+        hdr_len: info.hdr_len,
+        type_off: info.type_off,
+        type_len: info.type_len,
+        str_off: info.str_off,
+        str_len: info.str_len,
+        raw,
+        types,
+    })
+    .ok()?;
+    {
+        let mut reg = BPF_BTF_REGISTRY.lock();
+        if !reg.as_slice().iter().any(|b| b.id == VMLINUX_BTF_ID)
+            && reg.try_push(Arc::clone(&state)).is_err()
+        {
+            return None;
+        }
+    }
+    *cached = Some(Arc::clone(&state));
+    Some(state)
 }
 
 fn register_bpf_btf_blob(raw: mm::AdmittedVec<u8>) -> Result<Arc<BpfBtfState>, SyscallError> {
@@ -13982,24 +13987,6 @@ fn dispatch_bpf_trampoline(
         return;
     }
     let target = BpfAttachTarget::Tracing { site, attach_type };
-    let mut progs: [Option<Arc<BpfProgState>>; 8] = [const { None }; 8];
-    let mut count = 0usize;
-    {
-        let reg = BPF_ATTACHMENTS.read();
-        for entry in reg.tracing.as_slice() {
-            if entry.target == target {
-                if count < progs.len() {
-                    progs[count] = Some(Arc::clone(&entry.prog));
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    if count == 0 {
-        return;
-    }
     let mut ctx_buf = [0u8; crate::ebpf::BPF_STATIC_CTX_SIZE];
     let nr_args = site.param_count().min(6);
     for (i, &arg) in args.iter().take(nr_args).enumerate() {
@@ -14031,17 +14018,52 @@ fn dispatch_bpf_trampoline(
         })
         .unwrap_or((tid, 0, [0u8; 16]));
 
-    for slot in progs.iter_mut().take(count) {
-        if let Some(prog) = slot.take() {
-            let _ = prog.execute_trace_ctx(&ctx_buf, cpu_id, tid, tgid, cgroup_id, comm);
-            if attach_type == BPF_TRACE_FENTRY {
-                // lint-fetch-add: allow (monotonic fentry trampoline telemetry counter)
-                BPF_TRAMPOLINE_FENTRY_CALLS.fetch_add(1, Ordering::Relaxed);
-            } else {
-                // lint-fetch-add: allow (monotonic fexit trampoline telemetry counter)
-                BPF_TRAMPOLINE_FEXIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    // Dispatch every attached tracing program for this target in fixed 8-entry
+    // batches outside `BPF_ATTACHMENTS.read()` so attaching >8 links (up to
+    // `BPF_MAX_TRACING_ATTACHMENTS`) never silently skips later programs.
+    let mut skip = 0usize;
+    loop {
+        let mut progs: [Option<Arc<BpfProgState>>; 8] = [const { None }; 8];
+        let mut count = 0usize;
+        let mut seen = 0usize;
+        let mut has_more = false;
+        {
+            let reg = BPF_ATTACHMENTS.read();
+            for entry in reg.tracing.as_slice() {
+                if entry.target == target {
+                    if seen < skip {
+                        seen += 1;
+                        continue;
+                    }
+                    if count < progs.len() {
+                        progs[count] = Some(Arc::clone(&entry.prog));
+                        count += 1;
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                }
             }
         }
+        if count == 0 {
+            break;
+        }
+        for slot in progs.iter_mut().take(count) {
+            if let Some(prog) = slot.take() {
+                let _ = prog.execute_trace_ctx(&ctx_buf, cpu_id, tid, tgid, cgroup_id, comm);
+                if attach_type == BPF_TRACE_FENTRY {
+                    // lint-fetch-add: allow (monotonic fentry trampoline telemetry counter)
+                    BPF_TRAMPOLINE_FENTRY_CALLS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // lint-fetch-add: allow (monotonic fexit trampoline telemetry counter)
+                    BPF_TRAMPOLINE_FEXIT_CALLS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if !has_more {
+            break;
+        }
+        skip += count;
     }
 }
 
