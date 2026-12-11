@@ -2096,7 +2096,23 @@ pub(super) fn sys_accept4(
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    sys_accept_common(fd, addr, addrlen, flags)
+    sys_accept_common_inner(fd, addr, addrlen, flags, false)
+}
+
+/// Non-blocking accept4 variant used by `io_uring` `IORING_ACCEPT_MULTISHOT` so
+/// ready connections can be drained from a blocking listener without ever sleeping.
+pub(super) fn sys_accept4_nonblock(fd: i32, flags: i32) -> SyscallResult {
+    let flags = flags as u32;
+    if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    sys_accept_common_inner(
+        fd,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        flags,
+        true,
+    )
 }
 
 pub(super) fn sys_accept_common(
@@ -2105,23 +2121,37 @@ pub(super) fn sys_accept_common(
     addrlen: *mut u32,
     accept_flags: u32,
 ) -> SyscallResult {
+    sys_accept_common_inner(fd, addr, addrlen, accept_flags, false)
+}
+
+fn sys_accept_common_inner(
+    fd: i32,
+    addr: *mut SockAddrIn,
+    addrlen: *mut u32,
+    accept_flags: u32,
+    force_nonblock: bool,
+) -> SyscallResult {
     if let Some((cap_id, unix_id, listener_nonblock)) = try_unix_handle_from_fd(fd)? {
         return sys_unix_accept(
             cap_id,
             unix_id,
-            listener_nonblock,
+            listener_nonblock || force_nonblock,
             addr as *mut u8,
             addrlen,
             accept_flags,
         );
     }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+    if let Some(mut vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
+        if force_nonblock {
+            vsock.nonblock = true;
+        }
         return super::vsock_sock::sys_vsock_accept(&vsock, addr as *mut u8, addrlen, accept_flags);
     }
     if try_netlink_handle_from_fd(fd)?.is_some() || try_packet_handle_from_fd(fd)?.is_some() {
         return Err(SyscallError::EOPNOTSUPP);
     }
     let (cap_id, socket_id, listener_nonblock) = socket_handle_from_fd(fd)?;
+    let listener_nonblock = listener_nonblock || force_nonblock;
     let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
     // Only TCP sockets can accept

@@ -314,6 +314,9 @@ const IORING_CQE_F_MORE: u32 = 1 << 1;
 const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 
 const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
+const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
+const IORING_RECV_MULTISHOT: u16 = 1 << 1;
+const IORING_MULTISHOT_BATCH_LIMIT: usize = 16;
 const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
 const IORING_ASYNC_CANCEL_FD: u32 = 1 << 1;
 const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
@@ -341,11 +344,53 @@ const IORING_REGISTER_EVENTFD_ASYNC: u32 = 7;
 const IORING_REGISTER_PROBE: u32 = 8;
 const IORING_REGISTER_ENABLE_RINGS: u32 = 12;
 const IORING_REGISTER_IOWQ_MAX_WORKERS: u32 = 19;
+const IORING_REGISTER_PBUF_RING: u32 = 22;
+const IORING_UNREGISTER_PBUF_RING: u32 = 23;
 
 const IORING_MAX_REGISTERED_FILES: usize = 256;
 const IORING_MAX_REGISTERED_BUFFERS: usize = 64;
 const IORING_MAX_PROVIDED_BUFFERS: usize = 1024;
 const IORING_MAX_PROVIDED_GROUPS: usize = 64;
+const IORING_MAX_PBUF_RINGS: usize = 64;
+const IORING_MAX_PBUF_RING_ENTRIES: u32 = 32_768;
+
+/// Linux `<linux/io_uring.h>` `struct io_uring_buf_reg` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct IoUringBufReg {
+    ring_addr: u64,
+    ring_entries: u32,
+    bgid: u16,
+    flags: u16,
+    resv: [u64; 3],
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<IoUringBufReg>()];
+const _: [(); 0] = [(); core::mem::offset_of!(IoUringBufReg, ring_addr)];
+const _: [(); 8] = [(); core::mem::offset_of!(IoUringBufReg, ring_entries)];
+const _: [(); 12] = [(); core::mem::offset_of!(IoUringBufReg, bgid)];
+const _: [(); 14] = [(); core::mem::offset_of!(IoUringBufReg, flags)];
+const _: [(); 16] = [(); core::mem::offset_of!(IoUringBufReg, resv)];
+
+/// Linux `<linux/io_uring.h>` `struct io_uring_buf` (16 bytes).
+///
+/// In the user-mapped `struct io_uring_buf_ring` union, the shared producer
+/// `tail: u16` lives at byte offset 14 (overlapping `bufs[0].resv`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct IoUringBufEntry {
+    addr: u64,
+    len: u32,
+    bid: u16,
+    resv: u16,
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<IoUringBufEntry>()];
+const _: [(); 0] = [(); core::mem::offset_of!(IoUringBufEntry, addr)];
+const _: [(); 8] = [(); core::mem::offset_of!(IoUringBufEntry, len)];
+const _: [(); 12] = [(); core::mem::offset_of!(IoUringBufEntry, bid)];
+const _: [(); 14] = [(); core::mem::offset_of!(IoUringBufEntry, resv)];
+const IORING_PBUF_RING_TAIL_OFF: usize = 14;
 
 const IO_URING_OP_SUPPORTED: u16 = 1;
 
@@ -542,8 +587,32 @@ struct IoUringProvidedBuf {
     bid: u16,
 }
 
+/// One selected buffer from either a legacy `PROVIDE_BUFFERS` group or a
+/// memory-mapped `IORING_REGISTER_PBUF_RING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickedProvidedBuf {
+    buf: IoUringProvidedBuf,
+    /// `Some((ring_gen, consumed_head))` when popped from a `PBUF_RING` slot.
+    pbuf_ring_slot: Option<(u64, u16)>,
+}
+
+/// Kernel metadata for a registered user-mapped provided buffer ring (`IORING_REGISTER_PBUF_RING`).
+struct IoUringPbufRing {
+    ring_gen: u64,
+    ring_addr: u64,
+    ring_entries: u32,
+    mask: u16,
+    head: u16,
+    owner: Option<IoUringOwnerCtx>,
+    /// Rolled-back buffers that could not rewind `head` contiguously due to a
+    /// concurrent consumer advancing `head` past them.
+    returned: mm::AdmittedDeque<IoUringProvidedBuf>,
+}
+
 struct IoUringProvidedBufTable {
     groups: mm::AdmittedMap<u16, mm::AdmittedDeque<IoUringProvidedBuf>>,
+    pbuf_rings: mm::AdmittedMap<u16, IoUringPbufRing>,
+    next_pbuf_gen: u64,
     total_count: usize,
 }
 
@@ -551,8 +620,158 @@ impl IoUringProvidedBufTable {
     const fn new() -> Self {
         Self {
             groups: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            pbuf_rings: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            next_pbuf_gen: 1,
             total_count: 0,
         }
+    }
+
+    fn parse_buf_reg(raw: &[u8; 40]) -> IoUringBufReg {
+        IoUringBufReg {
+            ring_addr: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+            ring_entries: u32::from_ne_bytes(raw[8..12].try_into().unwrap()),
+            bgid: u16::from_ne_bytes(raw[12..14].try_into().unwrap()),
+            flags: u16::from_ne_bytes(raw[14..16].try_into().unwrap()),
+            resv: [
+                u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+                u64::from_ne_bytes(raw[24..32].try_into().unwrap()),
+                u64::from_ne_bytes(raw[32..40].try_into().unwrap()),
+            ],
+        }
+    }
+
+    fn validate_pbuf_reg(reg: &IoUringBufReg) -> Result<usize, SyscallError> {
+        if reg.flags != 0 || reg.resv != [0, 0, 0] {
+            return Err(SyscallError::EINVAL);
+        }
+        if reg.ring_entries == 0
+            || reg.ring_entries > IORING_MAX_PBUF_RING_ENTRIES
+            || !reg.ring_entries.is_power_of_two()
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        if reg.ring_addr == 0 || (reg.ring_addr & 0xfff) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let total_bytes = (reg.ring_entries as usize)
+            .checked_mul(core::mem::size_of::<IoUringBufEntry>())
+            .ok_or(SyscallError::EFAULT)?;
+        let _ = (reg.ring_addr as usize)
+            .checked_add(total_bytes)
+            .ok_or(SyscallError::EFAULT)?;
+        Ok(total_bytes)
+    }
+
+    fn register_pbuf_ring(
+        &mut self,
+        reg: &IoUringBufReg,
+        owner: Option<IoUringOwnerCtx>,
+    ) -> Result<u64, SyscallError> {
+        let _ = Self::validate_pbuf_reg(reg)?;
+        if self.pbuf_rings.get(&reg.bgid).is_some() || self.groups.get(&reg.bgid).is_some() {
+            return Err(SyscallError::EEXIST);
+        }
+        if self.pbuf_rings.len() >= IORING_MAX_PBUF_RINGS {
+            return Err(SyscallError::ENOMEM);
+        }
+        let gen = self.next_pbuf_gen;
+        self.next_pbuf_gen = self.next_pbuf_gen.wrapping_add(1).max(1);
+        self.pbuf_rings
+            .try_insert(
+                reg.bgid,
+                IoUringPbufRing {
+                    ring_gen: gen,
+                    ring_addr: reg.ring_addr,
+                    ring_entries: reg.ring_entries,
+                    mask: (reg.ring_entries - 1) as u16,
+                    head: 0,
+                    owner,
+                    returned: mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
+                },
+            )
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(gen)
+    }
+
+    fn unregister_pbuf_ring(&mut self, reg: &IoUringBufReg) -> Result<(), SyscallError> {
+        if reg.ring_addr != 0 || reg.ring_entries != 0 || reg.flags != 0 || reg.resv != [0, 0, 0] {
+            return Err(SyscallError::EINVAL);
+        }
+        self.pbuf_rings
+            .remove(&reg.bgid)
+            .map(|_| ())
+            .ok_or(SyscallError::ENOENT)
+    }
+
+    /// Consume one entry from a registered `PBUF_RING` using a caller-supplied
+    /// ring-memory reader closure (used in hosted unit tests).
+    #[cfg(test)]
+    fn pop_pbuf_ring_with<R>(
+        &mut self,
+        bgid: u16,
+        mut read_bytes: R,
+    ) -> Result<PickedProvidedBuf, SyscallError>
+    where
+        R: FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+    {
+        let ring = self
+            .pbuf_rings
+            .get_mut(&bgid)
+            .ok_or(SyscallError::ENOBUFS)?;
+        if let Some(buf) = ring.returned.pop_front_retaining_capacity() {
+            return Ok(PickedProvidedBuf {
+                buf,
+                pbuf_ring_slot: Some((ring.ring_gen, ring.head.wrapping_sub(1))),
+            });
+        }
+        let mut tail_raw = [0u8; 2];
+        let tail_addr = (ring.ring_addr as usize)
+            .checked_add(IORING_PBUF_RING_TAIL_OFF)
+            .ok_or(SyscallError::EFAULT)?;
+        read_bytes(tail_addr, &mut tail_raw)?;
+        let tail = u16::from_ne_bytes(tail_raw);
+        if ring.head == tail {
+            return Err(SyscallError::ENOBUFS);
+        }
+        let slot_idx = usize::from(ring.head & ring.mask);
+        let entry_addr = (ring.ring_addr as usize)
+            .checked_add(slot_idx * core::mem::size_of::<IoUringBufEntry>())
+            .ok_or(SyscallError::EFAULT)?;
+        let mut entry_raw = [0u8; 16];
+        read_bytes(entry_addr, &mut entry_raw)?;
+        let addr = u64::from_ne_bytes(entry_raw[0..8].try_into().unwrap());
+        let len = u32::from_ne_bytes(entry_raw[8..12].try_into().unwrap());
+        let bid = u16::from_ne_bytes(entry_raw[12..14].try_into().unwrap());
+        if (len as usize) > MAX_RW_SIZE {
+            return Err(SyscallError::EFAULT);
+        }
+        if len > 0 {
+            if addr == 0 || addr.checked_add(u64::from(len)).is_none() {
+                return Err(SyscallError::EFAULT);
+            }
+        }
+        let old_head = ring.head;
+        ring.head = old_head.wrapping_add(1);
+        Ok(PickedProvidedBuf {
+            buf: IoUringProvidedBuf { addr, len, bid },
+            pbuf_ring_slot: Some((ring.ring_gen, old_head)),
+        })
+    }
+
+    fn restore_picked(&mut self, bgid: u16, picked: PickedProvidedBuf) {
+        if let Some((ring_gen, old_head)) = picked.pbuf_ring_slot {
+            if let Some(ring) = self.pbuf_rings.get_mut(&bgid) {
+                if ring.ring_gen == ring_gen {
+                    if ring.head == old_head.wrapping_add(1) && ring.returned.is_empty() {
+                        ring.head = old_head;
+                    } else {
+                        let _ = ring.returned.try_push_front(picked.buf);
+                    }
+                }
+            }
+            return;
+        }
+        self.restore_front(bgid, picked.buf);
     }
 
     fn provide(
@@ -563,6 +782,9 @@ impl IoUringProvidedBufTable {
         nr: usize,
         start_bid: u16,
     ) -> Result<(), SyscallError> {
+        if self.pbuf_rings.get(&bgid).is_some() {
+            return Err(SyscallError::EEXIST);
+        }
         if nr == 0 || nr > IORING_MAX_PROVIDED_BUFFERS {
             return Err(SyscallError::EINVAL);
         }
@@ -658,7 +880,7 @@ impl IoUringProvidedBufTable {
     }
 
     fn remove(&mut self, bgid: u16, max_nr: usize) -> Result<usize, SyscallError> {
-        if max_nr == 0 {
+        if max_nr == 0 || self.pbuf_rings.get(&bgid).is_some() {
             return Err(SyscallError::EINVAL);
         }
         let mut removed = 0usize;
@@ -683,6 +905,122 @@ impl IoUringProvidedBufTable {
             Ok(removed)
         }
     }
+}
+
+/// Pop one buffer from either a registered `IORING_REGISTER_PBUF_RING` or a legacy
+/// `IORING_OP_PROVIDE_BUFFERS` group without ever holding `state.provided_buffers`
+/// across user-memory reads.
+fn pop_provided_or_pbuf_ring(
+    state: &IoUringState,
+    bgid: u16,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> Result<PickedProvidedBuf, SyscallError> {
+    const MAX_PBUF_CAS_RETRIES: usize = 16;
+    for _ in 0..MAX_PBUF_CAS_RETRIES {
+        enum Snapshot {
+            Legacy(IoUringProvidedBuf),
+            PbufReturned(PickedProvidedBuf),
+            PbufRead {
+                ring_gen: u64,
+                ring_addr: u64,
+                mask: u16,
+                head: u16,
+                owner: Option<IoUringOwnerCtx>,
+            },
+        }
+        let snap = {
+            let mut tbl = state.provided_buffers.lock();
+            if let Some(ring) = tbl.pbuf_rings.get_mut(&bgid) {
+                if let Some(buf) = ring.returned.pop_front_retaining_capacity() {
+                    Snapshot::PbufReturned(PickedProvidedBuf {
+                        buf,
+                        pbuf_ring_slot: Some((ring.ring_gen, ring.head.wrapping_sub(1))),
+                    })
+                } else {
+                    Snapshot::PbufRead {
+                        ring_gen: ring.ring_gen,
+                        ring_addr: ring.ring_addr,
+                        mask: ring.mask,
+                        head: ring.head,
+                        owner: ring.owner.clone(),
+                    }
+                }
+            } else {
+                Snapshot::Legacy(tbl.pop(bgid)?)
+            }
+        };
+        match snap {
+            Snapshot::Legacy(buf) => {
+                return Ok(PickedProvidedBuf {
+                    buf,
+                    pbuf_ring_slot: None,
+                });
+            }
+            Snapshot::PbufReturned(picked) => return Ok(picked),
+            Snapshot::PbufRead {
+                ring_gen,
+                ring_addr,
+                mask,
+                head,
+                owner,
+            } => {
+                let effective_owner = owner_ctx.or(owner.as_ref());
+                let read_user = |addr: usize, out: &mut [u8]| -> Result<(), SyscallError> {
+                    if let Some(ctx) = effective_owner {
+                        ctx.copy_from_user_bytes(addr, out)
+                    } else {
+                        copy_from_user(out, addr as *const u8)
+                    }
+                };
+                let tail_addr = (ring_addr as usize)
+                    .checked_add(IORING_PBUF_RING_TAIL_OFF)
+                    .ok_or(SyscallError::EFAULT)?;
+                let mut tail_raw = [0u8; 2];
+                read_user(tail_addr, &mut tail_raw)?;
+                let tail = u16::from_ne_bytes(tail_raw);
+                if head == tail {
+                    return Err(SyscallError::ENOBUFS);
+                }
+                let slot_idx = usize::from(head & mask);
+                let entry_addr = (ring_addr as usize)
+                    .checked_add(slot_idx * core::mem::size_of::<IoUringBufEntry>())
+                    .ok_or(SyscallError::EFAULT)?;
+                let mut entry_raw = [0u8; 16];
+                read_user(entry_addr, &mut entry_raw)?;
+                let addr = u64::from_ne_bytes(entry_raw[0..8].try_into().unwrap());
+                let len = u32::from_ne_bytes(entry_raw[8..12].try_into().unwrap());
+                let bid = u16::from_ne_bytes(entry_raw[12..14].try_into().unwrap());
+                if (len as usize) > MAX_RW_SIZE {
+                    return Err(SyscallError::EFAULT);
+                }
+                if len > 0 {
+                    if addr == 0 || addr.checked_add(u64::from(len)).is_none() {
+                        return Err(SyscallError::EFAULT);
+                    }
+                }
+                let mut tbl = state.provided_buffers.lock();
+                let Some(ring) = tbl.pbuf_rings.get_mut(&bgid) else {
+                    return Err(SyscallError::ENOBUFS);
+                };
+                if ring.ring_gen != ring_gen {
+                    return Err(SyscallError::ENOBUFS);
+                }
+                if ring.head == head {
+                    ring.head = head.wrapping_add(1);
+                    return Ok(PickedProvidedBuf {
+                        buf: IoUringProvidedBuf { addr, len, bid },
+                        pbuf_ring_slot: Some((ring_gen, head)),
+                    });
+                }
+            }
+        }
+    }
+    Err(SyscallError::EAGAIN)
+}
+
+#[inline]
+fn restore_provided_or_pbuf_ring(state: &IoUringState, bgid: u16, picked: PickedProvidedBuf) {
+    state.provided_buffers.lock().restore_picked(bgid, picked);
 }
 
 /// Owning process snapshot used by background `io-wq` and `SQPOLL` kthreads to
@@ -820,6 +1158,26 @@ enum AsyncReqKind {
         file: Option<FileDescriptor>,
         wait_key: Option<crate::wait_key::WaitKey>,
     },
+    MultishotAccept {
+        fd: i32,
+        accept_flags: i32,
+        notify_pending: bool,
+        kind: Arc<super::poll::FdKind>,
+        file: Option<FileDescriptor>,
+        wait_key: Option<crate::wait_key::WaitKey>,
+        owner: IoUringOwnerCtx,
+    },
+    MultishotRecv {
+        fd: i32,
+        recv_flags: i32,
+        bgid: u16,
+        is_stream: bool,
+        notify_pending: bool,
+        kind: Arc<super::poll::FdKind>,
+        file: Option<FileDescriptor>,
+        wait_key: Option<crate::wait_key::WaitKey>,
+        owner: IoUringOwnerCtx,
+    },
     Timeout {
         deadline_ns: u64,
         start_cq_seq: u64,
@@ -873,7 +1231,7 @@ struct IoWqJob {
     ring_id: u64,
     sqe: IoUringSqe,
     file: Option<FileDescriptor>,
-    picked_buf: Option<(u16, IoUringProvidedBuf)>,
+    picked_buf: Option<(u16, PickedProvidedBuf)>,
     /// Snapshotted `(base, len)` iovecs imported at submission time to satisfy
     /// `IORING_FEAT_SUBMIT_STABLE` for queued `READV` / `WRITEV` requests.
     iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
@@ -1048,20 +1406,38 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
             // Mark ONLY polls watching this exact `WaitKey` as having a pending
             // notification so unrelated descriptors on the same ring never emit
             // spurious multishot `IORING_CQE_F_MORE` completions.
+            let mut has_owner_multishot = false;
             {
                 let mut reqs = state.async_reqs.lock();
                 for req in reqs.as_mut_slice() {
-                    if let AsyncReqKind::Poll {
-                        wait_key: Some(wk),
-                        ref mut notify_pending,
-                        ..
-                    } = req.kind
-                    {
-                        if wk == key {
+                    match req.kind {
+                        AsyncReqKind::Poll {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        } if wk == key => {
                             *notify_pending = true;
                         }
+                        AsyncReqKind::MultishotAccept {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        }
+                        | AsyncReqKind::MultishotRecv {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        } if wk == key => {
+                            *notify_pending = true;
+                            has_owner_multishot = true;
+                        }
+                        _ => {}
                     }
                 }
+            }
+            if has_owner_multishot {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
             }
             if state
                 .poll_recheck_queued
@@ -1336,12 +1712,17 @@ impl Drop for IoUringState {
                     let _ = wq.cancel_work_sync(wid);
                 }
             }
-            if let AsyncReqKind::Poll { wait_key, file, .. } = req.kind {
-                crate::wait_key::dec_active_io_uring_polls();
-                if let Some(wk) = wait_key {
-                    unregister_uring_poll_sub(wk, self.id);
+            match req.kind {
+                AsyncReqKind::Poll { wait_key, file, .. }
+                | AsyncReqKind::MultishotAccept { wait_key, file, .. }
+                | AsyncReqKind::MultishotRecv { wait_key, file, .. } => {
+                    crate::wait_key::dec_active_io_uring_polls();
+                    if let Some(wk) = wait_key {
+                        unregister_uring_poll_sub(wk, self.id);
+                    }
+                    drop(file);
                 }
-                drop(file);
+                _ => {}
             }
         }
     }
@@ -1767,7 +2148,7 @@ fn finalize_removed_async_req_no_drain(
     let removed_job = IO_URING_WQ_JOBS.lock().remove(&entry.req_id);
     if let Some(job) = removed_job {
         if let Some((bgid, buf)) = job.picked_buf {
-            state.provided_buffers.lock().restore_front(bgid, buf);
+            restore_provided_or_pbuf_ring(state, bgid, buf);
         }
         let had_slot = job.slot_acquired;
         drop(job);
@@ -1794,12 +2175,17 @@ fn finalize_removed_async_req_no_drain(
             let _ = wq.cancel_work_sync(wid);
         }
     }
-    if let AsyncReqKind::Poll { wait_key, file, .. } = entry.kind {
-        crate::wait_key::dec_active_io_uring_polls();
-        if let Some(wk) = wait_key {
-            unregister_uring_poll_sub(wk, state.id);
+    match entry.kind {
+        AsyncReqKind::Poll { wait_key, file, .. }
+        | AsyncReqKind::MultishotAccept { wait_key, file, .. }
+        | AsyncReqKind::MultishotRecv { wait_key, file, .. } => {
+            crate::wait_key::dec_active_io_uring_polls();
+            if let Some(wk) = wait_key {
+                unregister_uring_poll_sub(wk, state.id);
+            }
+            drop(file);
         }
-        drop(file);
+        _ => {}
     }
     let posted_seq = publish_cqe_raw(state, entry.user_data, res, cqe_flags, true);
     if posted_seq.is_some() {
@@ -1936,6 +2322,357 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 if let Some(entry) = removed {
                     finalize_removed_async_req(state, entry, (revents as u16) as i32, 0);
                     completed += 1;
+                }
+            }
+        }
+        if snap_len < snap.len() {
+            break;
+        }
+    }
+    completed += check_async_multishot_ops(state);
+    completed
+}
+
+#[inline]
+fn cq_has_free_slot(state: &IoUringState) -> bool {
+    let head = state
+        .ring_pages
+        .load_u32_acquire(RING_OFF_CQ_HEAD)
+        .unwrap_or(0);
+    let tail = state
+        .ring_pages
+        .load_u32_acquire(RING_OFF_CQ_TAIL)
+        .unwrap_or(0);
+    tail.wrapping_sub(head) < state.cq_entries
+}
+
+/// Drain ready `IORING_ACCEPT_MULTISHOT` and `IORING_RECV_MULTISHOT` requests
+/// whenever executing in the owning process context. Non-owner background workers
+/// leave `notify_pending` armed and wake `WaitKey::IoUring(state.id)` so the
+/// owning process's `io_uring_enter` drains them directly with full fd/mm access.
+fn check_async_multishot_ops(state: &IoUringState) -> usize {
+    enum ShotSnap {
+        Accept {
+            req_id: u64,
+            fd: i32,
+            accept_flags: i32,
+            owner: IoUringOwnerCtx,
+        },
+        Recv {
+            req_id: u64,
+            fd: i32,
+            recv_flags: i32,
+            bgid: u16,
+            is_stream: bool,
+            owner: IoUringOwnerCtx,
+        },
+    }
+
+    let cur_pid = current_pid();
+    let mut completed = 0usize;
+    let mut cursor_req_id: u64 = 0;
+
+    loop {
+        let mut snap: [Option<ShotSnap>; 16] = [const { None }; 16];
+        let mut snap_len = 0usize;
+        let mut need_owner_wake = false;
+        {
+            let mut reqs = state.async_reqs.lock();
+            for req in reqs.as_mut_slice() {
+                if req.req_id <= cursor_req_id {
+                    continue;
+                }
+                match req.kind {
+                    AsyncReqKind::MultishotAccept {
+                        fd,
+                        accept_flags,
+                        ref mut notify_pending,
+                        ref owner,
+                        ..
+                    } => {
+                        if !*notify_pending {
+                            continue;
+                        }
+                        if cur_pid != Some(owner.pid) {
+                            need_owner_wake = true;
+                            continue;
+                        }
+                        *notify_pending = false;
+                        snap[snap_len] = Some(ShotSnap::Accept {
+                            req_id: req.req_id,
+                            fd,
+                            accept_flags,
+                            owner: owner.clone(),
+                        });
+                        snap_len += 1;
+                        if snap_len == snap.len() {
+                            break;
+                        }
+                    }
+                    AsyncReqKind::MultishotRecv {
+                        fd,
+                        recv_flags,
+                        bgid,
+                        is_stream,
+                        ref mut notify_pending,
+                        ref owner,
+                        ..
+                    } => {
+                        if !*notify_pending {
+                            continue;
+                        }
+                        if cur_pid != Some(owner.pid) {
+                            need_owner_wake = true;
+                            continue;
+                        }
+                        *notify_pending = false;
+                        snap[snap_len] = Some(ShotSnap::Recv {
+                            req_id: req.req_id,
+                            fd,
+                            recv_flags,
+                            bgid,
+                            is_stream,
+                            owner: owner.clone(),
+                        });
+                        snap_len += 1;
+                        if snap_len == snap.len() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if need_owner_wake {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+        }
+        if snap_len == 0 {
+            break;
+        }
+        for item in snap.iter_mut().take(snap_len) {
+            let Some(shot) = item.take() else {
+                continue;
+            };
+            match shot {
+                ShotSnap::Accept {
+                    req_id,
+                    fd,
+                    accept_flags,
+                    owner,
+                } => {
+                    cursor_req_id = req_id;
+                    let mut shots_this_pass = 0usize;
+                    while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
+                        if !cq_has_free_slot(state) {
+                            let mut reqs = state.async_reqs.lock();
+                            if let Some(entry) =
+                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                            {
+                                if let AsyncReqKind::MultishotAccept {
+                                    ref mut notify_pending,
+                                    ..
+                                } = entry.kind
+                                {
+                                    *notify_pending = true;
+                                }
+                            }
+                            break;
+                        }
+                        match sys_accept4_nonblock(fd, accept_flags) {
+                            Ok(new_fd) => {
+                                let posted = {
+                                    let reqs = state.async_reqs.lock();
+                                    if let Some(user_data) = reqs
+                                        .as_slice()
+                                        .iter()
+                                        .find(|r| r.req_id == req_id)
+                                        .map(|r| r.user_data)
+                                    {
+                                        write_cqe_slot(
+                                            state,
+                                            user_data,
+                                            new_fd as i32,
+                                            IORING_CQE_F_MORE,
+                                        )
+                                        .is_some()
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if posted {
+                                    notify_cqe_published(state, true);
+                                    complete_count_reached_timeouts(state);
+                                    completed += 1;
+                                    shots_this_pass += 1;
+                                } else {
+                                    let _ = owner.close_fd(new_fd as i32);
+                                    break;
+                                }
+                            }
+                            Err(SyscallError::EAGAIN) => {
+                                break;
+                            }
+                            Err(err) => {
+                                let removed = {
+                                    let mut reqs = state.async_reqs.lock();
+                                    reqs.as_slice()
+                                        .iter()
+                                        .position(|r| r.req_id == req_id)
+                                        .and_then(|pos| reqs.remove(pos))
+                                };
+                                if let Some(entry) = removed {
+                                    finalize_removed_async_req(state, entry, err as i32, 0);
+                                    completed += 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+                        let mut reqs = state.async_reqs.lock();
+                        if let Some(entry) =
+                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                        {
+                            if let AsyncReqKind::MultishotAccept {
+                                ref mut notify_pending,
+                                ..
+                            } = entry.kind
+                            {
+                                *notify_pending = true;
+                            }
+                        }
+                    }
+                }
+                ShotSnap::Recv {
+                    req_id,
+                    fd,
+                    recv_flags,
+                    bgid,
+                    is_stream,
+                    owner,
+                } => {
+                    cursor_req_id = req_id;
+                    let mut shots_this_pass = 0usize;
+                    while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
+                        if !cq_has_free_slot(state) {
+                            let mut reqs = state.async_reqs.lock();
+                            if let Some(entry) =
+                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                            {
+                                if let AsyncReqKind::MultishotRecv {
+                                    ref mut notify_pending,
+                                    ..
+                                } = entry.kind
+                                {
+                                    *notify_pending = true;
+                                }
+                            }
+                            break;
+                        }
+                        let picked = match pop_provided_or_pbuf_ring(state, bgid, Some(&owner)) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                let removed = {
+                                    let mut reqs = state.async_reqs.lock();
+                                    reqs.as_slice()
+                                        .iter()
+                                        .position(|r| r.req_id == req_id)
+                                        .and_then(|pos| reqs.remove(pos))
+                                };
+                                if let Some(entry) = removed {
+                                    finalize_removed_async_req(state, entry, err as i32, 0);
+                                    completed += 1;
+                                }
+                                break;
+                            }
+                        };
+                        let nonblock_flags = recv_flags | (MSG_DONTWAIT as i32);
+                        match sys_recvfrom(
+                            fd,
+                            picked.buf.addr as *mut u8,
+                            picked.buf.len as usize,
+                            nonblock_flags,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            None,
+                        ) {
+                            Ok(0) if is_stream => {
+                                restore_provided_or_pbuf_ring(state, bgid, picked);
+                                let removed = {
+                                    let mut reqs = state.async_reqs.lock();
+                                    reqs.as_slice()
+                                        .iter()
+                                        .position(|r| r.req_id == req_id)
+                                        .and_then(|pos| reqs.remove(pos))
+                                };
+                                if let Some(entry) = removed {
+                                    finalize_removed_async_req(state, entry, 0, 0);
+                                    completed += 1;
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let cqe_flags = IORING_CQE_F_MORE
+                                    | IORING_CQE_F_BUFFER
+                                    | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
+                                let posted = {
+                                    let reqs = state.async_reqs.lock();
+                                    if let Some(user_data) = reqs
+                                        .as_slice()
+                                        .iter()
+                                        .find(|r| r.req_id == req_id)
+                                        .map(|r| r.user_data)
+                                    {
+                                        write_cqe_slot(state, user_data, n as i32, cqe_flags)
+                                            .is_some()
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if posted {
+                                    notify_cqe_published(state, true);
+                                    complete_count_reached_timeouts(state);
+                                    completed += 1;
+                                    shots_this_pass += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(SyscallError::EAGAIN) => {
+                                restore_provided_or_pbuf_ring(state, bgid, picked);
+                                break;
+                            }
+                            Err(err) => {
+                                restore_provided_or_pbuf_ring(state, bgid, picked);
+                                let removed = {
+                                    let mut reqs = state.async_reqs.lock();
+                                    reqs.as_slice()
+                                        .iter()
+                                        .position(|r| r.req_id == req_id)
+                                        .and_then(|pos| reqs.remove(pos))
+                                };
+                                if let Some(entry) = removed {
+                                    finalize_removed_async_req(state, entry, err as i32, 0);
+                                    completed += 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+                        let mut reqs = state.async_reqs.lock();
+                        if let Some(entry) =
+                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                        {
+                            if let AsyncReqKind::MultishotRecv {
+                                ref mut notify_pending,
+                                ..
+                            } = entry.kind
+                            {
+                                *notify_pending = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2124,6 +2861,8 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
                     AsyncReqKind::Poll { fd, fixed, .. } | AsyncReqKind::IoWq { fd, fixed, .. } => {
                         fd == sqe.fd && fixed == match_fixed
                     }
+                    AsyncReqKind::MultishotAccept { fd, .. }
+                    | AsyncReqKind::MultishotRecv { fd, .. } => fd == sqe.fd && !match_fixed,
                     AsyncReqKind::Timeout { .. } => false,
                 }
             } else {
@@ -2633,6 +3372,250 @@ fn arm_async_poll_add(
     Ok(PollAddOutcome::Armed(req_id))
 }
 
+fn validate_multishot_accept_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+) -> Result<(), SyscallError> {
+    if fixed || buf_select {
+        return Err(SyscallError::EINVAL);
+    }
+    if (sqe.ioprio & !IORING_ACCEPT_MULTISHOT) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if sqe.addr != 0 || sqe.off != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (sqe.op_flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
+fn validate_multishot_recv_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+) -> Result<(), SyscallError> {
+    if fixed || !buf_select {
+        return Err(SyscallError::EINVAL);
+    }
+    if (sqe.ioprio & !IORING_RECV_MULTISHOT) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if sqe.addr != 0 || sqe.len != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (sqe.op_flags & MSG_PEEK) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (sqe.op_flags & !(MSG_DONTWAIT | MSG_TRUNC)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
+fn classify_socket_fd_for_multishot(
+    fd: i32,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> Result<(super::poll::FdKind, FileDescriptor, IoUringOwnerCtx, bool), SyscallError> {
+    let owner = match owner_ctx {
+        Some(o) => o.clone(),
+        None => IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?,
+    };
+    let (kind, file) = owner.classify_fd(fd, None)?;
+    let is_stream = match &kind {
+        super::poll::FdKind::Socket { socket_id, .. } => net::socket_table()
+            .get(*socket_id)
+            .is_some_and(|s| s.ty == net::SocketType::Stream),
+        super::poll::FdKind::UnixSocket { unix_id, .. } => {
+            crate::unix_socket::get_unix_socket(*unix_id)
+                .is_some_and(|s| s.ty != crate::unix_socket::UnixSockType::Dgram)
+        }
+        super::poll::FdKind::NetlinkSocket { .. } | super::poll::FdKind::PacketSocket { .. } => {
+            false
+        }
+        super::poll::FdKind::Dyn { .. }
+            if file.as_any().is::<super::vsock_sock::VsockSocketFile>() =>
+        {
+            true
+        }
+        _ => {
+            drop(file);
+            return Err(SyscallError::ENOTSOCK);
+        }
+    };
+    Ok((kind, file, owner, is_stream))
+}
+
+fn arm_async_multishot_accept(
+    state: &IoUringState,
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    deferred_chain: Option<DeferredLinkChain>,
+) -> Result<u64, SyscallError> {
+    validate_multishot_accept_sqe(sqe, fixed, buf_select)?;
+    let (kind, file, owner, is_stream) = classify_socket_fd_for_multishot(sqe.fd, owner_ctx)?;
+    if !is_stream {
+        drop(file);
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    let req_id = next_async_req_id()?;
+    let wait_key = kind.wait_key();
+    let kind_arc = Arc::try_new(kind).map_err(|_| SyscallError::ENOMEM)?;
+
+    state
+        .inflight_sqes
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .map_err(|_| SyscallError::EAGAIN)?;
+    let _ = io_uring_ctrl_wq();
+    crate::wait_key::inc_active_io_uring_polls();
+    if let Some(wk) = wait_key {
+        if !register_uring_poll_sub(wk, state.id) {
+            crate::wait_key::dec_active_io_uring_polls();
+            if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
+            }
+            drop(file);
+            return Err(SyscallError::ENOMEM);
+        }
+    }
+
+    let push_res = {
+        let mut reqs = state.async_reqs.lock();
+        if reqs.len() >= IORING_MAX_ASYNC_REQS {
+            Err((SyscallError::ENOMEM, file))
+        } else {
+            let entry = AsyncReqEntry {
+                req_id,
+                user_data: sqe.user_data,
+                kind: AsyncReqKind::MultishotAccept {
+                    fd: sqe.fd,
+                    accept_flags: sqe.op_flags as i32,
+                    notify_pending: true,
+                    kind: Arc::clone(&kind_arc),
+                    file: Some(file),
+                    wait_key,
+                    owner,
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain,
+            };
+            if let Err((_, e)) = reqs.try_push(entry) {
+                let mut f_opt = None;
+                if let AsyncReqKind::MultishotAccept { file, .. } = e.kind {
+                    f_opt = file;
+                }
+                Err((SyscallError::ENOMEM, f_opt.unwrap()))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    if let Err((err, file)) = push_res {
+        crate::wait_key::dec_active_io_uring_polls();
+        if let Some(wk) = wait_key {
+            unregister_uring_poll_sub(wk, state.id);
+        }
+        if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
+        }
+        drop(file);
+        return Err(err);
+    }
+
+    let _ = check_async_multishot_ops(state);
+    Ok(req_id)
+}
+
+fn arm_async_multishot_recv(
+    state: &IoUringState,
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    deferred_chain: Option<DeferredLinkChain>,
+) -> Result<u64, SyscallError> {
+    validate_multishot_recv_sqe(sqe, fixed, buf_select)?;
+    let (kind, file, owner, is_stream) = classify_socket_fd_for_multishot(sqe.fd, owner_ctx)?;
+    let req_id = next_async_req_id()?;
+    let wait_key = kind.wait_key();
+    let kind_arc = Arc::try_new(kind).map_err(|_| SyscallError::ENOMEM)?;
+
+    state
+        .inflight_sqes
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+        .map_err(|_| SyscallError::EAGAIN)?;
+    let _ = io_uring_ctrl_wq();
+    crate::wait_key::inc_active_io_uring_polls();
+    if let Some(wk) = wait_key {
+        if !register_uring_poll_sub(wk, state.id) {
+            crate::wait_key::dec_active_io_uring_polls();
+            if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+                state.wake_sqpoll();
+            }
+            drop(file);
+            return Err(SyscallError::ENOMEM);
+        }
+    }
+
+    let push_res = {
+        let mut reqs = state.async_reqs.lock();
+        if reqs.len() >= IORING_MAX_ASYNC_REQS {
+            Err((SyscallError::ENOMEM, file))
+        } else {
+            let entry = AsyncReqEntry {
+                req_id,
+                user_data: sqe.user_data,
+                kind: AsyncReqKind::MultishotRecv {
+                    fd: sqe.fd,
+                    recv_flags: sqe.op_flags as i32,
+                    bgid: sqe.buf_index,
+                    is_stream,
+                    notify_pending: true,
+                    kind: Arc::clone(&kind_arc),
+                    file: Some(file),
+                    wait_key,
+                    owner,
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain,
+            };
+            if let Err((_, e)) = reqs.try_push(entry) {
+                let mut f_opt = None;
+                if let AsyncReqKind::MultishotRecv { file, .. } = e.kind {
+                    f_opt = file;
+                }
+                Err((SyscallError::ENOMEM, f_opt.unwrap()))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    if let Err((err, file)) = push_res {
+        crate::wait_key::dec_active_io_uring_polls();
+        if let Some(wk) = wait_key {
+            unregister_uring_poll_sub(wk, state.id);
+        }
+        if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
+        }
+        drop(file);
+        return Err(err);
+    }
+
+    let _ = check_async_multishot_ops(state);
+    Ok(req_id)
+}
+
 /// Dispatch queued `io-wq` jobs waiting in `state.pending_iowq` whenever a
 /// per-ring `iowq_max_workers` slot is available.
 fn pump_pending_iowq_jobs(state: &IoUringState) {
@@ -2700,7 +3683,7 @@ fn pump_pending_iowq_jobs(state: &IoUringState) {
                 let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                 if let Some(mut job) = removed_job {
                     if let Some((bgid, buf)) = job.picked_buf.take() {
-                        state.provided_buffers.lock().restore_front(bgid, buf);
+                        restore_provided_or_pbuf_ring(state, bgid, buf);
                     }
                     let had_slot = job.slot_acquired;
                     job.slot_acquired = false;
@@ -2847,7 +3830,7 @@ fn try_dispatch_iowq_sqe(
     let picked_buf = if buf_select {
         Some((
             sqe.buf_index,
-            state.provided_buffers.lock().pop(sqe.buf_index)?,
+            pop_provided_or_pbuf_ring(state, sqe.buf_index, owner_ctx)?,
         ))
     } else {
         None
@@ -2862,7 +3845,7 @@ fn try_dispatch_iowq_sqe(
             Ok(v) => v,
             Err(e) => {
                 if let Some((bgid, buf)) = picked_buf {
-                    state.provided_buffers.lock().restore_front(bgid, buf);
+                    restore_provided_or_pbuf_ring(state, bgid, buf);
                 }
                 return Err(e);
             }
@@ -2876,7 +3859,7 @@ fn try_dispatch_iowq_sqe(
         .is_err()
     {
         if let Some((bgid, buf)) = picked_buf {
-            state.provided_buffers.lock().restore_front(bgid, buf);
+            restore_provided_or_pbuf_ring(state, bgid, buf);
         }
         return Err(SyscallError::EAGAIN);
     }
@@ -2910,7 +3893,7 @@ fn try_dispatch_iowq_sqe(
     };
     if let Err(job) = insert_job_res {
         if let Some((bgid, buf)) = job.picked_buf {
-            state.provided_buffers.lock().restore_front(bgid, buf);
+            restore_provided_or_pbuf_ring(state, bgid, buf);
         }
         if slot_acquired {
             state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
@@ -2949,7 +3932,7 @@ fn try_dispatch_iowq_sqe(
         let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
         if let Some(j) = removed_job {
             if let Some((bgid, buf)) = j.picked_buf {
-                state.provided_buffers.lock().restore_front(bgid, buf);
+                restore_provided_or_pbuf_ring(state, bgid, buf);
             }
             if j.slot_acquired {
                 state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
@@ -2984,7 +3967,7 @@ fn try_dispatch_iowq_sqe(
                     let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                     if let Some(j) = removed_job {
                         if let Some((bgid, buf)) = j.picked_buf {
-                            state.provided_buffers.lock().restore_front(bgid, buf);
+                            restore_provided_or_pbuf_ring(state, bgid, buf);
                         }
                         if j.slot_acquired {
                             state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
@@ -3018,7 +4001,7 @@ fn try_dispatch_iowq_sqe(
                 let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                 if let Some(j) = removed_job {
                     if let Some((bgid, buf)) = j.picked_buf {
-                        state.provided_buffers.lock().restore_front(bgid, buf);
+                        restore_provided_or_pbuf_ring(state, bgid, buf);
                     }
                     if j.slot_acquired {
                         state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
@@ -3067,14 +4050,14 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             };
             let (dst_addr, count, cqe_flags) = if let Some((_, picked)) = job.picked_buf {
                 let len = if sqe.len == 0 {
-                    picked.len as usize
+                    picked.buf.len as usize
                 } else {
-                    sqe.len.min(picked.len) as usize
+                    sqe.len.min(picked.buf.len) as usize
                 };
                 (
-                    picked.addr as usize,
+                    picked.buf.addr as usize,
                     len,
-                    IORING_CQE_F_BUFFER | (u32::from(picked.bid) << IORING_CQE_BUFFER_SHIFT),
+                    IORING_CQE_F_BUFFER | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT),
                 )
             } else {
                 (sqe.addr as usize, sqe.len as usize, 0)
@@ -3474,7 +4457,7 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
     };
     if !claimed_running {
         if let Some((bgid, buf)) = job.picked_buf {
-            state.provided_buffers.lock().restore_front(bgid, buf);
+            restore_provided_or_pbuf_ring(&state, bgid, buf);
         }
         let had_slot = job.slot_acquired;
         drop(job);
@@ -3488,7 +4471,7 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
     let (res, cqe_flags) = execute_iowq_job_body(&state, &job);
     if res < 0 {
         if let Some((bgid, buf)) = job.picked_buf {
-            state.provided_buffers.lock().restore_front(bgid, buf);
+            restore_provided_or_pbuf_ring(&state, bgid, buf);
         }
     }
 
@@ -4146,6 +5129,66 @@ fn submit_sqe_batch_inner(
                         link_broken = true;
                     }
                     in_link_chain = is_link || is_hardlink;
+                    last_async_req_id = None;
+                    idx += 1;
+                    continue;
+                }
+                Err(e) => {
+                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    if is_link && !is_hardlink {
+                        link_broken = true;
+                    }
+                    in_link_chain = is_link || is_hardlink;
+                    last_async_req_id = None;
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Async multishot `IORING_OP_ACCEPT` (`IORING_ACCEPT_MULTISHOT`) and
+        // multishot `IORING_OP_RECV` (`IORING_RECV_MULTISHOT`).
+        if (sqe.opcode == IORING_OP_ACCEPT && (sqe.ioprio & IORING_ACCEPT_MULTISHOT) != 0)
+            || (sqe.opcode == IORING_OP_RECV && (sqe.ioprio & IORING_RECV_MULTISHOT) != 0)
+        {
+            let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
+            let deferred = match build_deferred_chain(
+                batch,
+                preimported_iovecs.as_deref_mut(),
+                deferred_tail_start,
+                is_hardlink,
+                owner_ctx,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
+                    if is_link && !is_hardlink {
+                        link_broken = true;
+                    }
+                    in_link_chain = is_link || is_hardlink;
+                    last_async_req_id = None;
+                    idx += 1;
+                    continue;
+                }
+            };
+            let arm_res = if sqe.opcode == IORING_OP_ACCEPT {
+                arm_async_multishot_accept(state, sqe, fixed, buf_select, owner_ctx, deferred)
+            } else {
+                arm_async_multishot_recv(state, sqe, fixed, buf_select, owner_ctx, deferred)
+            };
+            match arm_res {
+                Ok(req_id) => {
+                    if has_immediate_link_timeout {
+                        last_async_req_id = Some(req_id);
+                        in_link_chain = true;
+                        tail_already_deferred = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if deferred_tail_start < batch.len() {
+                        break;
+                    }
+                    in_link_chain = false;
                     last_async_req_id = None;
                     idx += 1;
                     continue;
@@ -4983,34 +6026,34 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
         return (execute_io_uring_timeout(state, sqe), 0);
     }
     if buf_select {
-        let picked = match state.provided_buffers.lock().pop(sqe.buf_index) {
+        let picked = match pop_provided_or_pbuf_ring(state, sqe.buf_index, None) {
             Ok(b) => b,
             Err(e) => return (e as i32, 0),
         };
         let eff_len = if sqe.len == 0 {
-            picked.len as usize
+            picked.buf.len as usize
         } else {
-            (sqe.len.min(picked.len)) as usize
+            (sqe.len.min(picked.buf.len)) as usize
         };
         let io_res: SyscallResult = match sqe.opcode {
             IORING_OP_READ => {
                 if fixed {
                     clone_registered_file(state, sqe.fd).and_then(|desc| {
-                        fixed_file_read(&desc, picked.addr as *mut u8, eff_len, sqe.off)
+                        fixed_file_read(&desc, picked.buf.addr as *mut u8, eff_len, sqe.off)
                     })
                 } else if sqe.off == u64::MAX {
-                    sys_read(sqe.fd, picked.addr as *mut u8, eff_len, None)
+                    sys_read(sqe.fd, picked.buf.addr as *mut u8, eff_len, None)
                 } else {
-                    sys_pread64(sqe.fd, picked.addr as *mut u8, eff_len, sqe.off as i64)
+                    sys_pread64(sqe.fd, picked.buf.addr as *mut u8, eff_len, sqe.off as i64)
                 }
             }
             IORING_OP_RECV => {
-                if fixed {
+                if fixed || (sqe.ioprio & !IORING_RECV_MULTISHOT) != 0 {
                     Err(SyscallError::EINVAL)
                 } else {
                     sys_recvfrom(
                         sqe.fd,
-                        picked.addr as *mut u8,
+                        picked.buf.addr as *mut u8,
                         eff_len,
                         sqe.op_flags as i32,
                         core::ptr::null_mut(),
@@ -5024,13 +6067,10 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
         return match io_res {
             Ok(v) => (
                 v as i32,
-                IORING_CQE_F_BUFFER | (u32::from(picked.bid) << IORING_CQE_BUFFER_SHIFT),
+                IORING_CQE_F_BUFFER | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT),
             ),
             Err(e) => {
-                state
-                    .provided_buffers
-                    .lock()
-                    .restore_front(sqe.buf_index, picked);
+                restore_provided_or_pbuf_ring(state, sqe.buf_index, picked);
                 (e as i32, 0)
             }
         };
@@ -5250,7 +6290,7 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
             }
         }
         IORING_OP_ACCEPT => {
-            if fixed {
+            if fixed || (sqe.ioprio & !IORING_ACCEPT_MULTISHOT) != 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 sys_accept4(
@@ -5284,7 +6324,7 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
             }
         }
         IORING_OP_RECV => {
-            if fixed {
+            if fixed || (sqe.ioprio & !IORING_RECV_MULTISHOT) != 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 sys_recvfrom(
@@ -5866,6 +6906,11 @@ pub(super) fn sys_io_uring_enter(
         }
     }
 
+    // Non-blocking reap on `IORING_ENTER_GETEVENTS` with `min_complete == 0`.
+    if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete == 0 && state.has_active_async_reqs() {
+        let _ = check_async_polls_and_timeouts(&state);
+    }
+
     // Honor `min_complete` when `IORING_ENTER_GETEVENTS` is requested (event-driven wait).
     if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete > 0 {
         let target = min_complete.min(state.cq_entries);
@@ -6253,6 +7298,38 @@ pub(super) fn sys_io_uring_register(
             raw[0..4].copy_from_slice(&prev[0].to_ne_bytes());
             raw[4..8].copy_from_slice(&prev[1].to_ne_bytes());
             copy_to_user(arg, &raw)?;
+            Ok(0)
+        }
+        IORING_REGISTER_PBUF_RING => {
+            if nr_args != 1 {
+                return Err(SyscallError::EINVAL);
+            }
+            if arg.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 40];
+            copy_from_user(&mut raw, arg as *const u8)?;
+            let reg = IoUringProvidedBufTable::parse_buf_reg(&raw);
+            let total_bytes = IoUringProvidedBufTable::validate_pbuf_reg(&reg)?;
+            validate_user_ptr(reg.ring_addr as *const u8, total_bytes)?;
+            let owner = IoUringOwnerCtx::capture_current();
+            state
+                .provided_buffers
+                .lock()
+                .register_pbuf_ring(&reg, owner)?;
+            Ok(0)
+        }
+        IORING_UNREGISTER_PBUF_RING => {
+            if nr_args != 1 {
+                return Err(SyscallError::EINVAL);
+            }
+            if arg.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 40];
+            copy_from_user(&mut raw, arg as *const u8)?;
+            let reg = IoUringProvidedBufTable::parse_buf_reg(&raw);
+            state.provided_buffers.lock().unregister_pbuf_ring(&reg)?;
             Ok(0)
         }
         _ => Err(SyscallError::EINVAL),
@@ -13410,6 +14487,238 @@ mod uring_wave4_tests {
         // Enforces global cap.
         assert_eq!(
             tbl.provide(1, 0x2000_0000, 64, IORING_MAX_PROVIDED_BUFFERS + 1, 0),
+            Err(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn io_uring_pbuf_ring_abi_validation_consumption_and_rollback() {
+        let mut tbl = IoUringProvidedBufTable::new();
+
+        // Reject non-power-of-two, unaligned, non-zero flags/resv.
+        let bad_pow2 = IoUringBufReg {
+            ring_addr: 0x1000_0000,
+            ring_entries: 3,
+            bgid: 1,
+            flags: 0,
+            resv: [0; 3],
+        };
+        assert_eq!(
+            tbl.register_pbuf_ring(&bad_pow2, None),
+            Err(SyscallError::EINVAL)
+        );
+        let bad_align = IoUringBufReg {
+            ring_addr: 0x1000_0008,
+            ring_entries: 4,
+            bgid: 1,
+            flags: 0,
+            resv: [0; 3],
+        };
+        assert_eq!(
+            tbl.register_pbuf_ring(&bad_align, None),
+            Err(SyscallError::EINVAL)
+        );
+        let bad_flags = IoUringBufReg {
+            ring_addr: 0x1000_0000,
+            ring_entries: 4,
+            bgid: 1,
+            flags: 1,
+            resv: [0; 3],
+        };
+        assert_eq!(
+            tbl.register_pbuf_ring(&bad_flags, None),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Simulate a 4-entry page-aligned user-mapped ring in a 64-byte stack buffer.
+        let mut ring_mem = [0u8; 64];
+        let base: usize = 0x4000_0000;
+        let reg = IoUringBufReg {
+            ring_addr: base as u64,
+            ring_entries: 4,
+            bgid: 9,
+            flags: 0,
+            resv: [0; 3],
+        };
+        tbl.register_pbuf_ring(&reg, None)
+            .expect("register pbuf ring");
+        // Duplicate bgid fails with EEXIST.
+        assert_eq!(
+            tbl.register_pbuf_ring(&reg, None),
+            Err(SyscallError::EEXIST)
+        );
+
+        let read_mem =
+            |ring_mem: &[u8; 64], addr: usize, out: &mut [u8]| -> Result<(), SyscallError> {
+                let off = addr.checked_sub(base).ok_or(SyscallError::EFAULT)?;
+                if off + out.len() > ring_mem.len() {
+                    return Err(SyscallError::EFAULT);
+                }
+                out.copy_from_slice(&ring_mem[off..off + out.len()]);
+                Ok(())
+            };
+
+        // Empty ring (head == tail == 0) returns ENOBUFS.
+        assert_eq!(
+            tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o)),
+            Err(SyscallError::ENOBUFS)
+        );
+
+        // Publish 2 entries (tail = 2 at offset 14).
+        let write_entry = |mem: &mut [u8; 64], idx: usize, addr: u64, len: u32, bid: u16| {
+            let off = idx * 16;
+            mem[off..off + 8].copy_from_slice(&addr.to_ne_bytes());
+            mem[off + 8..off + 12].copy_from_slice(&len.to_ne_bytes());
+            mem[off + 12..off + 14].copy_from_slice(&bid.to_ne_bytes());
+        };
+        write_entry(&mut ring_mem, 0, 0x5000_0000, 1024, 100);
+        write_entry(&mut ring_mem, 1, 0x5000_1000, 2048, 101);
+        ring_mem[IORING_PBUF_RING_TAIL_OFF..IORING_PBUF_RING_TAIL_OFF + 2]
+            .copy_from_slice(&2u16.to_ne_bytes());
+
+        let p0 = tbl
+            .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+            .expect("pop slot 0");
+        assert_eq!(p0.buf.addr, 0x5000_0000);
+        assert_eq!(p0.buf.len, 1024);
+        assert_eq!(p0.buf.bid, 100);
+
+        // Contiguous rollback rewinds head cleanly.
+        tbl.restore_picked(9, p0);
+        let p0_again = tbl
+            .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+            .expect("pop slot 0 again");
+        assert_eq!(p0_again.buf.bid, 100);
+
+        // Out-of-order rollback (after slot 1 consumed) preserves p0_again in `returned`.
+        let p1 = tbl
+            .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+            .expect("pop slot 1");
+        assert_eq!(p1.buf.bid, 101);
+        tbl.restore_picked(9, p0_again);
+        let p_returned = tbl
+            .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+            .expect("pop returned slot 0");
+        assert_eq!(p_returned.buf.bid, 100);
+        assert_eq!(
+            tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o)),
+            Err(SyscallError::ENOBUFS)
+        );
+
+        // Unregister rejects non-zero addr/entries and succeeds when zeroed.
+        assert_eq!(tbl.unregister_pbuf_ring(&reg), Err(SyscallError::EINVAL));
+        let unreg = IoUringBufReg {
+            ring_addr: 0,
+            ring_entries: 0,
+            bgid: 9,
+            flags: 0,
+            resv: [0; 3],
+        };
+        tbl.unregister_pbuf_ring(&unreg)
+            .expect("unregister pbuf ring");
+        assert_eq!(tbl.unregister_pbuf_ring(&unreg), Err(SyscallError::ENOENT));
+    }
+
+    #[test]
+    fn io_uring_pbuf_ring_conflict_with_legacy_provide_and_remove() {
+        let mut tbl = IoUringProvidedBufTable::new();
+        let reg = IoUringBufReg {
+            ring_addr: 0x6000_0000,
+            ring_entries: 8,
+            bgid: 4,
+            flags: 0,
+            resv: [0; 3],
+        };
+        tbl.register_pbuf_ring(&reg, None).expect("register bgid 4");
+        // Legacy PROVIDE_BUFFERS and REMOVE_BUFFERS cannot touch a registered pbuf ring.
+        assert_eq!(
+            tbl.provide(4, 0x7000_0000, 128, 2, 0),
+            Err(SyscallError::EEXIST)
+        );
+        assert_eq!(tbl.remove(4, 1), Err(SyscallError::EINVAL));
+
+        // Legacy group on bgid 5 blocks registering a pbuf ring on bgid 5.
+        tbl.provide(5, 0x7000_0000, 128, 1, 0)
+            .expect("provide bgid 5");
+        let reg5 = IoUringBufReg {
+            ring_addr: 0x6000_1000,
+            ring_entries: 8,
+            bgid: 5,
+            flags: 0,
+            resv: [0; 3],
+        };
+        assert_eq!(
+            tbl.register_pbuf_ring(&reg5, None),
+            Err(SyscallError::EEXIST)
+        );
+    }
+
+    #[test]
+    fn io_uring_multishot_accept_and_recv_flag_validation() {
+        let mut accept_sqe = IoUringSqe {
+            opcode: IORING_OP_ACCEPT,
+            flags: 0,
+            ioprio: IORING_ACCEPT_MULTISHOT,
+            fd: 3,
+            off: 0,
+            addr: 0,
+            len: 0,
+            op_flags: SOCK_NONBLOCK | SOCK_CLOEXEC,
+            user_data: 0x1111,
+            buf_index: 0,
+            personality: 0,
+            splice_fd_in: 0,
+            addr3: 0,
+            pad2: 0,
+        };
+        assert!(validate_multishot_accept_sqe(&accept_sqe, false, false).is_ok());
+        // Non-zero addr/off, fixed, buffer_select, or invalid flags must fail with EINVAL.
+        accept_sqe.addr = 0x1000;
+        assert_eq!(
+            validate_multishot_accept_sqe(&accept_sqe, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        accept_sqe.addr = 0;
+        assert_eq!(
+            validate_multishot_accept_sqe(&accept_sqe, true, false),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_multishot_accept_sqe(&accept_sqe, false, true),
+            Err(SyscallError::EINVAL)
+        );
+
+        let mut recv_sqe = IoUringSqe {
+            opcode: IORING_OP_RECV,
+            flags: IOSQE_BUFFER_SELECT,
+            ioprio: IORING_RECV_MULTISHOT,
+            fd: 4,
+            off: 0,
+            addr: 0,
+            len: 0,
+            op_flags: MSG_DONTWAIT,
+            user_data: 0x2222,
+            buf_index: 7,
+            personality: 0,
+            splice_fd_in: 0,
+            addr3: 0,
+            pad2: 0,
+        };
+        assert!(validate_multishot_recv_sqe(&recv_sqe, false, true).is_ok());
+        // Missing IOSQE_BUFFER_SELECT, non-zero len, or MSG_PEEK must fail with EINVAL.
+        assert_eq!(
+            validate_multishot_recv_sqe(&recv_sqe, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        recv_sqe.len = 64;
+        assert_eq!(
+            validate_multishot_recv_sqe(&recv_sqe, false, true),
+            Err(SyscallError::EINVAL)
+        );
+        recv_sqe.len = 0;
+        recv_sqe.op_flags = MSG_PEEK;
+        assert_eq!(
+            validate_multishot_recv_sqe(&recv_sqe, false, true),
             Err(SyscallError::EINVAL)
         );
     }
