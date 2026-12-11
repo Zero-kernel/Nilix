@@ -24,11 +24,13 @@
 //! Lock ordering: `Process` -> `MmLock` (or `VmaReadGuard`) -> `PT_LOCK` -> `Buddy`.
 //! Never acquire `MmLock` while holding `VmaReadGuard` or `VmaWriteGuard`.
 
+use alloc::boxed::Box;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{
     fence, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
+use spin::Once;
 
 use crate::owner_lock::{OwnerCpuLock, OwnerCpuMutex, OwnerCpuMutexGuard};
 use crate::process::{MmState, HUGE_POLICY_HUGETLB, HUGE_POLICY_NOHUGE, HUGE_POLICY_THP};
@@ -240,9 +242,11 @@ impl<'a> VmaReadGuard<'a> {
 impl Drop for VmaReadGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.table.slots[self.slot_idx]
-            .rw_lock
-            .fetch_sub(1, Ordering::Release);
+        if let Some(storage) = self.table.slots.get() {
+            storage.slots[self.slot_idx]
+                .rw_lock
+                .fetch_sub(1, Ordering::Release);
+        }
         self.table.active_readers.fetch_sub(1, Ordering::Release);
     }
 }
@@ -272,12 +276,51 @@ impl<'a> VmaWriteGuard<'a> {
 impl Drop for VmaWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.table.slots[self.slot_idx]
-            .rw_lock
-            .store(0, Ordering::Release);
+        if let Some(storage) = self.table.slots.get() {
+            storage.slots[self.slot_idx]
+                .rw_lock
+                .store(0, Ordering::Release);
+        }
         self.table
             .active_vma_writers
             .fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Heap-admitted backing storage for [`VmaLockTable`]'s 32 per-VMA lock slots.
+///
+/// Allocated lazily in process context only once an address space actually has
+/// a lazy-anonymous VMA, keeping `MmLock` compact (~56 bytes overhead instead
+/// of ~1 KiB) for kernel threads, zombie placeholders, and dummy PCBs.
+struct AdmittedVmaSlots {
+    slots: Box<[VmaLockSlot; VMA_LOCK_SLOTS]>,
+    _charge: mm::HeapCharge,
+}
+
+impl AdmittedVmaSlots {
+    fn try_new() -> Result<Self, ()> {
+        let bytes = mm::allocation_charge_bytes(
+            core::mem::size_of::<[VmaLockSlot; VMA_LOCK_SLOTS]>(),
+            core::mem::align_of::<[VmaLockSlot; VMA_LOCK_SLOTS]>(),
+        )
+        .map_err(|_| ())?;
+        let reservation =
+            mm::try_reserve_heap(mm::HeapClass::CoreProcess, bytes).map_err(|_| ())?;
+        let mut uninit = Box::<[VmaLockSlot; VMA_LOCK_SLOTS]>::try_new_uninit().map_err(|_| ())?;
+        let base_ptr = uninit.as_mut_ptr() as *mut VmaLockSlot;
+        for i in 0..VMA_LOCK_SLOTS {
+            // SAFETY: `uninit` owns aligned, writable storage for `VMA_LOCK_SLOTS` entries.
+            unsafe {
+                base_ptr.add(i).write(VmaLockSlot::empty());
+            }
+        }
+        // SAFETY: Every element in `0..VMA_LOCK_SLOTS` was initialized above.
+        let slots = unsafe { uninit.assume_init() };
+        let charge = reservation.commit().map_err(|_| ())?;
+        Ok(Self {
+            slots,
+            _charge: charge,
+        })
     }
 }
 
@@ -289,7 +332,7 @@ pub struct VmaLockTable {
     slot_count: AtomicU16,
     mm_flags: AtomicU8,
     pending_lazy_anon_resident_bytes: AtomicU64,
-    slots: [VmaLockSlot; VMA_LOCK_SLOTS],
+    slots: Once<AdmittedVmaSlots>,
 }
 
 impl core::fmt::Debug for VmaLockTable {
@@ -319,7 +362,7 @@ impl VmaLockTable {
             slot_count: AtomicU16::new(0),
             mm_flags: AtomicU8::new(0),
             pending_lazy_anon_resident_bytes: AtomicU64::new(0),
-            slots: [const { VmaLockSlot::empty() }; VMA_LOCK_SLOTS],
+            slots: Once::new(),
         }
     }
 
@@ -363,16 +406,20 @@ impl VmaLockTable {
     /// Binary-search `slots[..count]` for the VMA covering `addr` (`base <= addr < end`).
     /// Caller MUST have stabilized `slots[..count]` via `active_readers` or `active_vma_writers`.
     #[inline]
-    fn find_slot_containing(&self, count: usize, addr: usize) -> Option<usize> {
+    fn find_slot_containing(
+        slots: &[VmaLockSlot; VMA_LOCK_SLOTS],
+        count: usize,
+        addr: usize,
+    ) -> Option<usize> {
         let mut lo = 0usize;
         let mut hi = count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let base = self.slots[mid].base.load(Ordering::Relaxed);
+            let base = slots[mid].base.load(Ordering::Relaxed);
             if addr < base {
                 hi = mid;
             } else {
-                let end = self.slots[mid].end.load(Ordering::Relaxed);
+                let end = slots[mid].end.load(Ordering::Relaxed);
                 if addr < end {
                     return Some(mid);
                 }
@@ -384,12 +431,16 @@ impl VmaLockTable {
 
     /// Binary-search `slots[..count]` for exact VMA base `vma_base`.
     #[inline]
-    fn find_slot_by_base(&self, count: usize, vma_base: usize) -> Option<usize> {
+    fn find_slot_by_base(
+        slots: &[VmaLockSlot; VMA_LOCK_SLOTS],
+        count: usize,
+        vma_base: usize,
+    ) -> Option<usize> {
         let mut lo = 0usize;
         let mut hi = count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let base = self.slots[mid].base.load(Ordering::Relaxed);
+            let base = slots[mid].base.load(Ordering::Relaxed);
             if vma_base < base {
                 hi = mid;
             } else if vma_base > base {
@@ -404,6 +455,10 @@ impl VmaLockTable {
     /// Attempt to acquire a lockless per-VMA read guard covering `addr` without
     /// acquiring `MmLock::inner` (`OwnerCpuMutex<MmState>`).
     pub fn try_lock_vma_read(&self, addr: usize) -> VmaReadTry<'_> {
+        let Some(storage) = self.slots.get() else {
+            record_vma_lock_miss();
+            return VmaReadTry::Fallback;
+        };
         let seq1 = self.mm_lock_seq.load(Ordering::Acquire);
         if (seq1 & 1) != 0 {
             record_vma_lock_abort();
@@ -431,13 +486,13 @@ impl VmaLockTable {
             record_vma_lock_miss();
             return VmaReadTry::Fallback;
         }
-        let Some(idx) = self.find_slot_containing(count, addr) else {
+        let Some(idx) = Self::find_slot_containing(&storage.slots, count, addr) else {
             self.active_readers.fetch_sub(1, Ordering::Release);
             record_vma_lock_miss();
             return VmaReadTry::Fallback;
         };
 
-        let slot = &self.slots[idx];
+        let slot = &storage.slots[idx];
         // Acquire per-VMA shared read lock (`rw_lock: n -> n + 1`, abort if `< 0`).
         let mut cur = slot.rw_lock.load(Ordering::Acquire);
         loop {
@@ -494,6 +549,7 @@ impl VmaLockTable {
     /// Returns `None` if a structural writer is active, `vma_base` is not in
     /// the hot VMA table, or the target VMA currently has readers/writer.
     pub fn try_lock_vma_write(&self, vma_base: usize) -> Option<VmaWriteGuard<'_>> {
+        let storage = self.slots.get()?;
         let seq1 = self.mm_lock_seq.load(Ordering::Acquire);
         if (seq1 & 1) != 0 {
             return None;
@@ -506,11 +562,11 @@ impl VmaLockTable {
             return None;
         }
         let count = usize::from(self.slot_count.load(Ordering::Acquire)).min(VMA_LOCK_SLOTS);
-        let Some(idx) = self.find_slot_by_base(count, vma_base) else {
+        let Some(idx) = Self::find_slot_by_base(&storage.slots, count, vma_base) else {
             self.active_vma_writers.fetch_sub(1, Ordering::Release);
             return None;
         };
-        if self.slots[idx]
+        if storage.slots[idx]
             .rw_lock
             .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -530,6 +586,7 @@ impl VmaLockTable {
     /// faulting concurrently. Returns `None` if a structural writer is active,
     /// another per-VMA writer holds `vma_base`, or `vma_base` is not indexed.
     pub fn lock_vma_write(&self, vma_base: usize) -> Option<VmaWriteGuard<'_>> {
+        let storage = self.slots.get()?;
         let seq1 = self.mm_lock_seq.load(Ordering::Acquire);
         if (seq1 & 1) != 0 {
             return None;
@@ -542,11 +599,11 @@ impl VmaLockTable {
             return None;
         }
         let count = usize::from(self.slot_count.load(Ordering::Acquire)).min(VMA_LOCK_SLOTS);
-        let Some(idx) = self.find_slot_by_base(count, vma_base) else {
+        let Some(idx) = Self::find_slot_by_base(&storage.slots, count, vma_base) else {
             self.active_vma_writers.fetch_sub(1, Ordering::Release);
             return None;
         };
-        let slot = &self.slots[idx];
+        let slot = &storage.slots[idx];
         loop {
             let cur = slot.rw_lock.load(Ordering::Acquire);
             if cur < 0 {
@@ -605,8 +662,8 @@ impl VmaLockTable {
 
     /// Republish sorted fault-eligible VMAs from `mm` and flip `mm_lock_seq`
     /// back to even. Caller MUST hold `MmLock::inner` after `begin_write_quiesce`.
-    fn publish_and_end_write(&self, mm: &MmState) {
-        self.publish_slots_quiesced(mm);
+    fn publish_and_end_write(&self, mm: &MmState, allow_alloc: bool) {
+        self.publish_slots_quiesced(mm, allow_alloc);
         let seq = self.mm_lock_seq.load(Ordering::Relaxed);
         debug_assert_eq!(seq & 1, 1, "MmLock structural write end without odd seq");
         self.mm_lock_seq
@@ -625,13 +682,48 @@ impl VmaLockTable {
 
     /// Populate slots directly when no concurrent readers can exist (initial
     /// construction or after `begin_write_quiesce`).
-    fn publish_slots_quiesced(&self, mm: &MmState) {
+    ///
+    /// Lazily allocates the 32-slot heap-admitted backing ONLY in process
+    /// context (`allow_alloc == true`) once the address space has at least one
+    /// lazy-anonymous VMA. Never allocates under `#PF` (`allow_alloc == false`).
+    fn publish_slots_quiesced(&self, mm: &MmState, allow_alloc: bool) {
         let busy = mm.fork_in_progress || mm.swap_out_in_progress || mm.swap_out_inhibit > 0;
         if busy {
             self.slot_count.store(0, Ordering::Relaxed);
             self.mm_flags.store(MM_VMA_BUSY, Ordering::Release);
             return;
         }
+        if mm.mmap_regions.is_empty() {
+            self.slot_count.store(0, Ordering::Release);
+            self.mm_flags.store(0, Ordering::Release);
+            return;
+        }
+
+        let storage = if let Some(existing) = self.slots.get() {
+            existing
+        } else if allow_alloc {
+            let has_lazy_vma =
+                mm.mmap_regions.values().take(VMA_LOCK_MAX_SCAN).any(|e| {
+                    e.len() > 0 && e.is_lazy_anon() && !e.is_shared() && !e.is_prot_none()
+                });
+            if !has_lazy_vma {
+                self.slot_count.store(0, Ordering::Release);
+                self.mm_flags.store(0, Ordering::Release);
+                return;
+            }
+            match self.slots.try_call_once(AdmittedVmaSlots::try_new) {
+                Ok(allocated) => allocated,
+                Err(()) => {
+                    self.slot_count.store(0, Ordering::Release);
+                    self.mm_flags.store(MM_VMA_OVERFLOW, Ordering::Release);
+                    return;
+                }
+            }
+        } else {
+            self.slot_count.store(0, Ordering::Release);
+            self.mm_flags.store(MM_VMA_OVERFLOW, Ordering::Release);
+            return;
+        };
 
         let has_huge_map = !mm.huge_ranges.is_empty();
         let has_mbind_list = !mm.mbind_policies.is_empty();
@@ -699,7 +791,7 @@ impl VmaLockTable {
                 pflags |= VMA_POLICY_HAS_UFFD;
             }
 
-            self.slots[written].write_quiesced(base, end, entry, pflags);
+            storage.slots[written].write_quiesced(base, end, entry, pflags);
             written += 1;
         }
 
@@ -726,7 +818,7 @@ pub struct MmLock {
 impl MmLock {
     pub fn new(state: MmState) -> Self {
         let vma_table = VmaLockTable::new();
-        vma_table.publish_slots_quiesced(&state);
+        vma_table.publish_slots_quiesced(&state, false);
         Self {
             inner: OwnerCpuMutex::new(state),
             vma_table,
@@ -929,7 +1021,9 @@ impl Drop for MmLockGuard<'_> {
     fn drop(&mut self) {
         if self.write_active {
             if self.needs_republish {
-                self.mm.vma_table.publish_and_end_write(&self.guard);
+                self.mm
+                    .vma_table
+                    .publish_and_end_write(&self.guard, !self.is_fault_guard);
             } else {
                 self.mm.vma_table.end_write_without_republish();
             }
