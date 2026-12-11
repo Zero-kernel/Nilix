@@ -90,6 +90,26 @@ fn parse_cpulist(input: &str) -> Result<u64, FsError> {
     Ok(mask)
 }
 
+/// Parse a Linux cgroup v2 `memory.reclaim` byte count (`"4096"`, `"64K"`, `"2M"`, `"1G"`).
+fn parse_memory_reclaim_bytes(input: &str) -> Result<u64, FsError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(FsError::Invalid);
+    }
+    let bytes = trimmed.as_bytes();
+    let (num_str, mult): (&str, u64) = match bytes[bytes.len() - 1] {
+        b'K' | b'k' => (&trimmed[..trimmed.len() - 1], 1024),
+        b'M' | b'm' => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        b'G' | b'g' => (&trimmed[..trimmed.len() - 1], 1024 * 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FsError::Invalid);
+    }
+    let val: u64 = num_str.parse().map_err(|_| FsError::Invalid)?;
+    val.checked_mul(mult).ok_or(FsError::Invalid)
+}
+
 fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
     use core::fmt::Write;
     let mut out = AdmittedString::new(HeapClass::Cgroup);
@@ -390,6 +410,8 @@ enum CtrlKind {
     PidsPeak,
     /// cpu.weight.nice - CPU weight expressed as nice value (-20..=19)
     CpuWeightNice,
+    /// memory.reclaim - Proactive hierarchical memory reclaim (write-only byte count)
+    MemoryReclaim,
 }
 
 impl CtrlKind {
@@ -437,6 +459,7 @@ impl CtrlKind {
             CtrlKind::MemoryOomGroup => "memory.oom.group",
             CtrlKind::PidsPeak => "pids.peak",
             CtrlKind::CpuWeightNice => "cpu.weight.nice",
+            CtrlKind::MemoryReclaim => "memory.reclaim",
         }
     }
 
@@ -464,9 +487,9 @@ impl CtrlKind {
         )
     }
 
-    /// Check if this control file is write-only (mode `0o200`, e.g. `cgroup.kill`).
+    /// Check if this control file is write-only (mode `0o200`, e.g. `cgroup.kill`, `memory.reclaim`).
     fn is_writeonly(&self) -> bool {
-        matches!(self, CtrlKind::Kill)
+        matches!(self, CtrlKind::Kill | CtrlKind::MemoryReclaim)
     }
 
     /// Check if this control requires a specific controller to be enabled
@@ -484,7 +507,8 @@ impl CtrlKind {
             | CtrlKind::MemoryCurrent
             | CtrlKind::MemoryPeak
             | CtrlKind::MemoryStat
-            | CtrlKind::MemoryEvents => Some(CgroupControllers::MEMORY),
+            | CtrlKind::MemoryEvents
+            | CtrlKind::MemoryReclaim => Some(CgroupControllers::MEMORY),
             CtrlKind::PidsMax
             | CtrlKind::PidsCurrent
             | CtrlKind::PidsPeak
@@ -544,6 +568,7 @@ impl CtrlKind {
             CtrlKind::MemoryOomGroup,
             CtrlKind::PidsPeak,
             CtrlKind::CpuWeightNice,
+            CtrlKind::MemoryReclaim,
         ]
     }
 
@@ -596,6 +621,7 @@ impl CtrlKind {
             "memory.oom.group" => Some(CtrlKind::MemoryOomGroup),
             "pids.peak" => Some(CtrlKind::PidsPeak),
             "cpu.weight.nice" => Some(CtrlKind::CpuWeightNice),
+            "memory.reclaim" => Some(CtrlKind::MemoryReclaim),
             _ => None,
         }
     }
@@ -1489,7 +1515,7 @@ impl CgroupCtrlInode {
                     })
                     .unwrap_or_else(|_| String::from("0\n"))
             }
-            CtrlKind::Kill => String::new(),
+            CtrlKind::Kill | CtrlKind::MemoryReclaim => String::new(),
         }
     }
 
@@ -1990,6 +2016,20 @@ impl CgroupCtrlInode {
                 apply_limit(&cgroup, &limits, is_delegate)?;
                 Ok(())
             }
+            CtrlKind::MemoryReclaim => {
+                let target_bytes = parse_memory_reclaim_bytes(data)?;
+                let reclaimed = cgroup::reclaim_cgroup_memory(self.cgroup_id, target_bytes)
+                    .map_err(|e| match e {
+                        CgroupError::NotFound => FsError::NotFound,
+                        CgroupError::PermissionDenied => FsError::PermDenied,
+                        CgroupError::OutOfMemory => FsError::NoMem,
+                        _ => FsError::Invalid,
+                    })?;
+                if target_bytes > 0 && reclaimed < target_bytes {
+                    return Err(FsError::Again);
+                }
+                Ok(())
+            }
             CtrlKind::MemoryOomGroup => {
                 if self.cgroup_id == 0 {
                     return Err(FsError::Invalid);
@@ -2140,6 +2180,7 @@ impl Inode for CgroupCtrlInode {
         if matches!(
             self.kind,
             CtrlKind::Kill
+                | CtrlKind::MemoryReclaim
                 | CtrlKind::CpuPressure
                 | CtrlKind::MemoryPressure
                 | CtrlKind::IoPressure
@@ -2558,5 +2599,30 @@ mod tests {
         assert!(CtrlKind::CpusetCpusEffective.is_readonly());
         assert!(!CtrlKind::CpusetMems.is_readonly());
         assert!(CtrlKind::CpusetMemsEffective.is_readonly());
+    }
+
+    #[test]
+    fn test_memory_reclaim_parse_and_ctrl_metadata() {
+        assert_eq!(
+            CtrlKind::from_filename("memory.reclaim"),
+            Some(CtrlKind::MemoryReclaim)
+        );
+        assert!(CtrlKind::MemoryReclaim.is_writeonly());
+        assert!(!CtrlKind::MemoryReclaim.is_readonly());
+        assert_eq!(
+            CtrlKind::MemoryReclaim.required_controller(),
+            Some(CgroupControllers::MEMORY)
+        );
+        assert_eq!(parse_memory_reclaim_bytes("0").unwrap(), 0);
+        assert_eq!(parse_memory_reclaim_bytes("4096").unwrap(), 4096);
+        assert_eq!(parse_memory_reclaim_bytes("64K").unwrap(), 64 * 1024);
+        assert_eq!(parse_memory_reclaim_bytes("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(
+            parse_memory_reclaim_bytes("1G").unwrap(),
+            1024 * 1024 * 1024
+        );
+        assert!(parse_memory_reclaim_bytes("").is_err());
+        assert!(parse_memory_reclaim_bytes("-4096").is_err());
+        assert!(parse_memory_reclaim_bytes("12X").is_err());
     }
 }

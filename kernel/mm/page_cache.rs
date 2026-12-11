@@ -118,12 +118,31 @@ pub enum PageState {
     Error = 4,
 }
 
+/// Cgroup v2 memory reclaim protection state reported to page-cache reclaim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MemcgProtection {
+    /// Unprotected: eligible for normal global reclaim.
+    None = 0,
+    /// Protected by `memory.low`: skipped on pass 1, reclaimable on fallback pass with breach event.
+    Low = 1,
+    /// Protected by `memory.min`: strictly spared from global reclaim.
+    Min = 2,
+}
+
+/// Callback returning the current cgroup v2 reclaim protection level for `owner_cgroup_id`.
+pub type MemcgProtectionFn = fn(u64) -> MemcgProtection;
+
+/// Callback recording a `memory.low` protection breach for `owner_cgroup_id`.
+pub type MemcgLowBreachFn = fn(u64);
+
 /// A cached page entry
 ///
 /// Contains a physical page frame along with metadata for cache management.
 pub struct PageCacheEntry {
-    /// Physical frame number (PFN) of the page
-    pub pfn: u64,
+    /// Physical frame number (PFN) of the page (atomic so `kcompactd0` can
+    /// migrate clean unpinned frames in place under exclusive index+io locks).
+    pfn: AtomicU64,
 
     /// Inode this page belongs to
     pub inode_id: InodeId,
@@ -179,7 +198,7 @@ impl PageCacheEntry {
         uncharge_cgroup: PageCacheUnchargeFn,
     ) -> Self {
         Self {
-            pfn,
+            pfn: AtomicU64::new(pfn),
             inode_id,
             index,
             dirty: AtomicBool::new(false),
@@ -204,13 +223,13 @@ impl PageCacheEntry {
     /// Get the physical frame number
     #[inline]
     pub fn pfn(&self) -> u64 {
-        self.pfn
+        self.pfn.load(Ordering::Acquire)
     }
 
     /// Get the physical address of this page
     #[inline]
     pub fn physical_address(&self) -> u64 {
-        self.pfn * PAGE_SIZE as u64
+        self.pfn() * PAGE_SIZE as u64
     }
 
     /// Check if the page is dirty
@@ -351,7 +370,7 @@ impl PageCacheEntry {
 impl Drop for PageCacheEntry {
     fn drop(&mut self) {
         // Free the physical frame back to the buddy allocator
-        let phys_addr = self.pfn * PAGE_SIZE as u64;
+        let phys_addr = self.pfn.load(Ordering::Acquire) * PAGE_SIZE as u64;
         let frame = PhysFrame::containing_address(PhysAddr::new(phys_addr));
         buddy_allocator::free_physical_pages(frame, 1);
 
@@ -379,6 +398,142 @@ pub struct ShrinkOutcome {
     pub contended: bool,
     /// True if the pass ran out of reclaim candidates before hitting its scan budget.
     pub exhausted: bool,
+    /// Number of clean candidates skipped solely because their owning cgroup was
+    /// protected by `memory.low` during the unprotected first pass.
+    pub low_protected_skipped: usize,
+}
+
+/// Number of 2-way associative sets in the inline workingset shadow table
+/// (`32 * 2 = 64` shadow entries, 2 KiB fixed inline storage, zero heap).
+const WORKINGSET_SHADOW_SETS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct WorkingsetShadow {
+    inode_id: InodeId,
+    page_index: PageIndex,
+    owner_cgroup_id: u64,
+    /// Monotonic `nonresident_age` when evicted (`0` = empty slot).
+    eviction_seq: u64,
+}
+
+impl WorkingsetShadow {
+    const fn empty() -> Self {
+        Self {
+            inode_id: 0,
+            page_index: 0,
+            owner_cgroup_id: 0,
+            eviction_seq: 0,
+        }
+    }
+}
+
+/// Linux `mm/workingset.c`-style bounded shadow entry tracker for detecting
+/// file-cache thrashing (short refault distance) without heap allocation.
+struct WorkingsetShadows {
+    /// Monotonic non-zero eviction/demotion age clock.
+    nonresident_age: u64,
+    /// 2-way set-associative shadow slots.
+    slots: [[WorkingsetShadow; 2]; WORKINGSET_SHADOW_SETS],
+}
+
+impl WorkingsetShadows {
+    const fn new() -> Self {
+        Self {
+            nonresident_age: 1,
+            slots: [[WorkingsetShadow::empty(); 2]; WORKINGSET_SHADOW_SETS],
+        }
+    }
+
+    #[inline]
+    fn set_index(inode_id: InodeId, page_index: PageIndex) -> usize {
+        let mixed = inode_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ page_index.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((mixed ^ (mixed >> 32)) as usize) & (WORKINGSET_SHADOW_SETS - 1)
+    }
+
+    #[inline]
+    fn bump_age(&mut self) -> u64 {
+        let cur = self.nonresident_age;
+        let next = cur.wrapping_add(1);
+        self.nonresident_age = if next == 0 { 1 } else { next };
+        cur
+    }
+
+    /// Record a shadow entry for a pressure-evicted clean page and advance age.
+    fn record_eviction(&mut self, inode_id: InodeId, page_index: PageIndex, owner_cgroup_id: u64) {
+        let seq = self.bump_age();
+        let set = &mut self.slots[Self::set_index(inode_id, page_index)];
+        let entry = WorkingsetShadow {
+            inode_id,
+            page_index,
+            owner_cgroup_id,
+            eviction_seq: seq,
+        };
+        for slot in set.iter_mut() {
+            if slot.eviction_seq != 0
+                && slot.inode_id == inode_id
+                && slot.page_index == page_index
+                && slot.owner_cgroup_id == owner_cgroup_id
+            {
+                *slot = entry;
+                return;
+            }
+        }
+        if set[0].eviction_seq == 0 {
+            set[0] = entry;
+        } else if set[1].eviction_seq == 0 {
+            set[1] = entry;
+        } else if set[0].eviction_seq <= set[1].eviction_seq {
+            set[0] = entry;
+        } else {
+            set[1] = entry;
+        }
+    }
+
+    /// Probe and consume a shadow entry on cache admission. Returns the
+    /// refault distance (`current_age - eviction_seq`) if a matching shadow existed.
+    fn take_refault_distance(
+        &mut self,
+        inode_id: InodeId,
+        page_index: PageIndex,
+        owner_cgroup_id: u64,
+    ) -> Option<u64> {
+        let set = &mut self.slots[Self::set_index(inode_id, page_index)];
+        for slot in set.iter_mut() {
+            if slot.eviction_seq != 0
+                && slot.inode_id == inode_id
+                && slot.page_index == page_index
+                && slot.owner_cgroup_id == owner_cgroup_id
+            {
+                let dist = self.nonresident_age.wrapping_sub(slot.eviction_seq);
+                *slot = WorkingsetShadow::empty();
+                return Some(dist);
+            }
+        }
+        None
+    }
+
+    /// Erase any shadow for `(inode_id, page_index)` on explicit invalidation.
+    fn erase_page(&mut self, inode_id: InodeId, page_index: PageIndex) {
+        let set = &mut self.slots[Self::set_index(inode_id, page_index)];
+        for slot in set.iter_mut() {
+            if slot.eviction_seq != 0 && slot.inode_id == inode_id && slot.page_index == page_index
+            {
+                *slot = WorkingsetShadow::empty();
+            }
+        }
+    }
+
+    /// Erase all shadows for `inode_id` when an inode is retired/unlinked.
+    fn erase_inode(&mut self, inode_id: InodeId) {
+        for set in &mut self.slots {
+            for slot in set.iter_mut() {
+                if slot.eviction_seq != 0 && slot.inode_id == inode_id {
+                    *slot = WorkingsetShadow::empty();
+                }
+            }
+        }
+    }
 }
 
 /// LRU list entry belonging to either the Inactive or Active doubly-linked list.
@@ -433,6 +588,8 @@ struct LruList {
     /// allocator sweep (capped at 1 so sustained activity hands off to the live
     /// OOM scan instead of looping indefinitely in `shrink_nonblocking`).
     sweep_restarts: u8,
+    /// Workingset shadow table tracking recently evicted file pages for refault activation.
+    workingset: WorkingsetShadows,
 }
 
 impl LruList {
@@ -455,6 +612,7 @@ impl LruList {
             sweep_exhausted: false,
             sweep_exhausted_epoch: 0,
             sweep_restarts: 0,
+            workingset: WorkingsetShadows::new(),
         }
     }
 
@@ -540,7 +698,12 @@ impl LruList {
         *count += 1;
     }
 
-    /// Add a newly cached page to the MRU head of the Inactive list (`referenced = false`).
+    /// Add a newly cached page to the LRU head.
+    ///
+    /// Probes the workingset shadow table first: if the same `(inode_id, index, owner_cgroup_id)`
+    /// was recently pressure-evicted within the resident working-set distance,
+    /// promotes it directly onto the `Active` list (`workingset_refault_file` /
+    /// `workingset_activate_file`) to break cache thrashing.
     ///
     /// New backing storage is reserved fallibly before mutation. Reusing a
     /// removed node is allocation-free, which is important when `shrink`
@@ -569,8 +732,21 @@ impl LruList {
             idx
         };
 
+        let mut activate = false;
+        if let Some(dist) =
+            self.workingset
+                .take_refault_distance(page.inode_id, page.index, page.owner_cgroup_id)
+        {
+            crate::reclaim::record_workingset_refault_file();
+            let ws_limit = self.active_count.saturating_add(self.inactive_count).max(1) as u64;
+            if dist <= ws_limit {
+                activate = true;
+                crate::reclaim::record_workingset_activate_file();
+            }
+        }
+
         self.entries[idx as usize].referenced = false;
-        self.link_front(idx, false);
+        self.link_front(idx, activate);
         page.lru_index.store(idx, Ordering::Release);
         self.entries[idx as usize].entry = Some(page);
         self.clear_exhausted();
@@ -627,6 +803,7 @@ impl LruList {
             } else {
                 self.entries[idx as usize].referenced = false;
                 self.link_front(idx, false);
+                let _ = self.workingset.bump_age();
                 demoted += 1;
             }
         }
@@ -638,11 +815,17 @@ impl LruList {
     /// drops the LRU lock before taking the index lock, and concurrent admission
     /// must not consume the node needed for an allocation-free requeue.
     fn detach(&mut self, idx: u64) -> Option<Arc<PageCacheEntry>> {
+        self.detach_with_origin(idx).map(|(entry, _)| entry)
+    }
+
+    /// Detach an entry and also report whether it originated from the Active list.
+    fn detach_with_origin(&mut self, idx: u64) -> Option<(Arc<PageCacheEntry>, bool)> {
         if idx == u64::MAX || idx as usize >= self.entries.len() {
             return None;
         }
 
         let idx_usize = idx as usize;
+        let was_active = self.entries[idx_usize].active;
         let entry = self.entries[idx_usize].entry.take()?;
         self.unlink_node(idx);
         self.entries[idx_usize].active = false;
@@ -651,17 +834,23 @@ impl LruList {
         // Clear index in page entry
         entry.lru_index.store(u64::MAX, Ordering::Release);
 
-        Some(entry)
+        Some((entry, was_active))
     }
 
     /// Restore a node reserved by `detach` to the Inactive MRU head, infallibly.
+    #[allow(dead_code)]
     fn restore_detached(&mut self, idx: u64, page: Arc<PageCacheEntry>) {
+        self.restore_detached_to(idx, page, false);
+    }
+
+    /// Restore a node reserved by `detach` to `to_active` MRU head, infallibly.
+    fn restore_detached_to(&mut self, idx: u64, page: Arc<PageCacheEntry>, to_active: bool) {
         let idx_usize = idx as usize;
         assert!(idx_usize < self.entries.len());
         assert!(self.entries[idx_usize].entry.is_none());
 
         self.entries[idx_usize].referenced = false;
-        self.link_front(idx, false);
+        self.link_front(idx, to_active);
         page.lru_index.store(idx, Ordering::Release);
         self.entries[idx_usize].entry = Some(page);
     }
@@ -698,7 +887,7 @@ impl LruList {
         &mut self,
         scan_budget: usize,
         allow_active_demote: bool,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, usize) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, usize) {
         let mut scanned = 0usize;
         let mut promoted = 0usize;
         while scanned < scan_budget {
@@ -712,7 +901,12 @@ impl LruList {
                     self.link_front(idx, true);
                     continue;
                 }
-                return (self.detach(idx).map(|page| (idx, page)), scanned, promoted);
+                return (
+                    self.detach_with_origin(idx)
+                        .map(|(page, was_active)| (idx, page, was_active)),
+                    scanned,
+                    promoted,
+                );
             }
             if !allow_active_demote || self.active_tail == u64::MAX {
                 return (None, scanned, promoted);
@@ -728,6 +922,7 @@ impl LruList {
             } else {
                 self.entries[act_idx as usize].referenced = false;
                 self.link_front(act_idx, false);
+                let _ = self.workingset.bump_age();
             }
         }
         (None, scanned, promoted)
@@ -740,7 +935,7 @@ impl LruList {
     fn detach_active_reclaim_candidate(
         &mut self,
         scan_budget: usize,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize) {
         let mut scanned = 0usize;
         while scanned < scan_budget {
             let act_idx = self.active_tail;
@@ -754,25 +949,29 @@ impl LruList {
                 self.link_front(act_idx, true);
                 continue;
             }
-            return (self.detach(act_idx).map(|page| (act_idx, page)), scanned);
+            return (
+                self.detach_with_origin(act_idx)
+                    .map(|(page, was_active)| (act_idx, page, was_active)),
+                scanned,
+            );
         }
         (None, scanned)
     }
 
-    /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*`):
-    /// walks `Inactive` or `Active` from `cursor` (or tail when `None`) toward head
-    /// without unlinking, demoting, or clearing `referenced` on entries owned by
-    /// other cgroups. Updates `cursor` to the next unexamined node so a rejected
-    /// pinned candidate does not force rescanning the same foreign prefix.
+    /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*` /
+    /// `shrink_subtree`): walks `Inactive` or `Active` from `cursor` (or tail when `None`)
+    /// toward head without unlinking, demoting, or clearing `referenced` on entries
+    /// owned by other cgroups. Updates `cursor` to the next unexamined node so a
+    /// rejected pinned candidate does not force rescanning the same foreign prefix.
     ///
     /// Returns `(detached_candidate, extra_scanned, reached_end, cleared_ref)`.
     fn detach_owner_reclaim_candidate(
         &mut self,
         from_active: bool,
-        owner_cgroup_id: u64,
+        owner_cgroup_ids: &[u64],
         scan_budget: usize,
         cursor: &mut Option<u64>,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, bool, bool) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, bool, bool) {
         let mut scanned = 0usize;
         let mut cleared_ref = false;
         let mut cur = match *cursor {
@@ -797,7 +996,7 @@ impl LruList {
             let owner_matches = self.entries[cur as usize]
                 .entry
                 .as_ref()
-                .map(|p| p.owner_cgroup_id == owner_cgroup_id)
+                .map(|p| owner_cgroup_ids.contains(&p.owner_cgroup_id))
                 .unwrap_or(false);
             if !owner_matches {
                 scanned += 1;
@@ -815,7 +1014,8 @@ impl LruList {
             }
             *cursor = Some(prev_idx);
             return (
-                self.detach(cur).map(|page| (cur, page)),
+                self.detach_with_origin(cur)
+                    .map(|(page, was_active)| (cur, page, was_active)),
                 scanned,
                 false,
                 cleared_ref,
@@ -877,6 +1077,10 @@ pub struct GlobalPageCache {
     /// key-ordered OOM eligibility scan detects new admissions/cleanups without
     /// ever being starved by read hits or LRU list reordering.
     oom_invalidation_epoch: AtomicU64,
+    /// Optional cgroup v2 reclaim protection callback (`fn(u64) -> MemcgProtection`).
+    memcg_protection_hook: AtomicUsize,
+    /// Optional cgroup v2 `memory.low` breach notification callback (`fn(u64)`).
+    memcg_low_breach_hook: AtomicUsize,
 }
 
 /// RAII slot reservation acquired after cgroup admission and before frame/Arc
@@ -964,7 +1168,50 @@ impl GlobalPageCache {
             allocated_slots: AtomicU64::new(0),
             sweep_epoch: AtomicU64::new(0),
             oom_invalidation_epoch: AtomicU64::new(0),
+            memcg_protection_hook: AtomicUsize::new(0),
+            memcg_low_breach_hook: AtomicUsize::new(0),
         }
+    }
+
+    /// Register cgroup v2 `memory.min` / `memory.low` reclaim protection hooks
+    /// on this page cache instance.
+    pub fn register_memcg_protection_hooks(
+        &self,
+        check: MemcgProtectionFn,
+        on_low_breach: MemcgLowBreachFn,
+    ) {
+        self.memcg_protection_hook
+            .store(check as usize, Ordering::Release);
+        self.memcg_low_breach_hook
+            .store(on_low_breach as usize, Ordering::Release);
+    }
+
+    #[inline]
+    fn query_memcg_protection(&self, owner_cgroup_id: u64) -> MemcgProtection {
+        if owner_cgroup_id == 0 {
+            return MemcgProtection::None;
+        }
+        let raw = self.memcg_protection_hook.load(Ordering::Acquire);
+        if raw == 0 {
+            return MemcgProtection::None;
+        }
+        // SAFETY: `raw` was published by `register_memcg_protection_hooks`.
+        let hook: MemcgProtectionFn = unsafe { core::mem::transmute(raw) };
+        hook(owner_cgroup_id)
+    }
+
+    #[inline]
+    fn notify_memcg_low_breach(&self, owner_cgroup_id: u64) {
+        if owner_cgroup_id == 0 {
+            return;
+        }
+        let raw = self.memcg_low_breach_hook.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        // SAFETY: `raw` was published by `register_memcg_protection_hooks`.
+        let hook: MemcgLowBreachFn = unsafe { core::mem::transmute(raw) };
+        hook(owner_cgroup_id);
     }
 
     #[inline]
@@ -1227,6 +1474,7 @@ impl GlobalPageCache {
             None => return false,
         };
         let lru_page = lru.remove(lru_idx);
+        lru.workingset.erase_page(inode_id, index);
         self.sync_lru_counts(&lru);
         drop(lru);
         drop(cache_index);
@@ -1363,6 +1611,8 @@ impl GlobalPageCache {
             };
             first = next;
         }
+        let mut lru = self.lru.lock();
+        lru.workingset.erase_inode(inode_id);
     }
 
     /// Mark a page as dirty, recording the current monotonic clock hint.
@@ -1460,8 +1710,20 @@ impl GlobalPageCache {
     /// Lock ordering: index lock -> LRU lock (same as find_get_page/add_to_cache).
     /// To avoid deadlock, we release LRU before acquiring the index lock.
     pub fn shrink(&self, nr_to_reclaim: usize) -> usize {
-        self.shrink_matching(nr_to_reclaim, None, None, false, true, false)
-            .reclaimed
+        let out = self.shrink_matching(nr_to_reclaim, None, None, false, true, false, false);
+        if out.reclaimed < nr_to_reclaim && out.low_protected_skipped > 0 {
+            let extra = self.shrink_matching(
+                nr_to_reclaim - out.reclaimed,
+                None,
+                None,
+                false,
+                true,
+                false,
+                true,
+            );
+            return out.reclaimed.saturating_add(extra.reclaimed);
+        }
+        out.reclaimed
     }
 
     /// Nonblocking variant for allocator-triggered low-watermark reclaim:
@@ -1477,12 +1739,23 @@ impl GlobalPageCache {
             return (0, false);
         }
         let budget = nr_to_reclaim.saturating_mul(4).clamp(64, 512);
-        let out = self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true, true);
+        let out = self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true, true, false);
         if out.reclaimed > 0 {
             return (out.reclaimed, out.contended);
         }
         if out.contended {
             return (0, true);
+        }
+        if out.low_protected_skipped > 0 {
+            let fallback =
+                self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true, false, true);
+            if fallback.reclaimed > 0 {
+                return (fallback.reclaimed, fallback.contended);
+            }
+            if fallback.contended {
+                return (0, true);
+            }
+            return (0, !fallback.exhausted);
         }
         (0, !out.exhausted)
     }
@@ -1537,6 +1810,7 @@ impl GlobalPageCache {
 
                 let want = (nr_to_reclaim - reclaimed).min(BATCH_CAP);
                 let mut evict_keys = [(0u64, 0u64); BATCH_CAP];
+                let mut evict_low_breach = [0u64; BATCH_CAP];
                 let mut evict_len = 0usize;
                 let mut examined = 0usize;
                 let mut hit_budget_or_want = false;
@@ -1568,8 +1842,17 @@ impl GlobalPageCache {
                         saw_detached = true;
                         continue;
                     }
+                    let prot = self.query_memcg_protection(page.owner_cgroup_id);
+                    if prot == MemcgProtection::Min {
+                        continue;
+                    }
                     if PageCacheEntry::can_reclaim(page) {
                         evict_keys[evict_len] = key;
+                        evict_low_breach[evict_len] = if prot == MemcgProtection::Low {
+                            page.owner_cgroup_id
+                        } else {
+                            0
+                        };
                         evict_len += 1;
                     }
                 }
@@ -1577,19 +1860,34 @@ impl GlobalPageCache {
                     done_all = true;
                 }
 
-                for &key in evict_keys.iter().take(evict_len) {
+                for i in 0..evict_len {
+                    let key = evict_keys[i];
                     if let Some(indexed_arc) = cache_index.remove(&key) {
                         let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
                         let lru_arc = lru.remove(lru_idx);
                         debug_assert!(lru_arc.is_some());
+                        lru.workingset.record_eviction(
+                            indexed_arc.inode_id,
+                            indexed_arc.index,
+                            indexed_arc.owner_cgroup_id,
+                        );
                         batch[batch_len] = Some((indexed_arc, lru_arc));
                         batch_len += 1;
+                    } else {
+                        evict_low_breach[i] = 0;
                     }
                 }
 
                 if batch_len > 0 {
                     lru.reset_sweep();
                     self.sync_lru_counts(&lru);
+                }
+                drop(lru);
+                drop(cache_index);
+                for &cg_id in evict_low_breach.iter().take(evict_len) {
+                    if cg_id != 0 {
+                        self.notify_memcg_low_breach(cg_id);
+                    }
                 }
             }
 
@@ -1630,6 +1928,25 @@ impl GlobalPageCache {
         max_scan: usize,
         allow_active_demote: bool,
     ) -> ShrinkOutcome {
+        self.shrink_nonblocking_budgeted_with_low(
+            nr_to_reclaim,
+            max_scan,
+            allow_active_demote,
+            false,
+        )
+    }
+
+    /// Bounded nonblocking reclaim with explicit `memory.low` breach control
+    /// (`ignore_low_protection = false` on pass 1, `true` on pass 2 if pass 1
+    /// skipped `memory.low`-protected pages while `memory.min` remains strictly
+    /// honored on both passes).
+    pub fn shrink_nonblocking_budgeted_with_low(
+        &self,
+        nr_to_reclaim: usize,
+        max_scan: usize,
+        allow_active_demote: bool,
+        ignore_low_protection: bool,
+    ) -> ShrinkOutcome {
         self.shrink_matching(
             nr_to_reclaim,
             Some(max_scan),
@@ -1637,6 +1954,7 @@ impl GlobalPageCache {
             true,
             allow_active_demote,
             false,
+            ignore_low_protection,
         )
     }
 
@@ -1644,31 +1962,178 @@ impl GlobalPageCache {
     /// refusal so a tenant can replace its own clean working set without
     /// evicting another tenant merely to retry the same charge.
     fn shrink_owner(&self, owner_cgroup_id: u64, nr_to_reclaim: usize) -> usize {
+        let ids = [owner_cgroup_id];
+        self.shrink_matching(nr_to_reclaim, None, Some(&ids), false, true, false, true)
+            .reclaimed
+    }
+
+    /// Reclaim clean cached pages charged to any cgroup in `cgroup_ids`
+    /// (supporting hierarchical cgroup v2 `memory.reclaim` and `memory.high`
+    /// subtree reclaim without disturbing unrelated tenants).
+    pub fn shrink_subtree(&self, cgroup_ids: &[u64], nr_to_reclaim: usize) -> usize {
+        if cgroup_ids.is_empty() || nr_to_reclaim == 0 {
+            return 0;
+        }
         self.shrink_matching(
             nr_to_reclaim,
             None,
-            Some(owner_cgroup_id),
+            Some(cgroup_ids),
             false,
             true,
             false,
+            true,
         )
         .reclaimed
     }
 
+    /// Check whether `pfn` currently belongs to a clean, `Uptodate`, unpinned
+    /// resident `PageCacheEntry` that `kcompactd0` can migrate in place.
+    pub fn is_clean_migratable_pfn(&self, pfn: u64) -> bool {
+        if pfn == 0 || self.nr_pages.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let Some(index) = self.index.try_read() else {
+            return false;
+        };
+        for (_, page) in index.iter() {
+            if page.pfn() == pfn {
+                return page.lru_index.load(Ordering::Acquire) != u64::MAX
+                    && Arc::strong_count(page) == 2
+                    && page.refcount() == 0
+                    && !page.is_dirty()
+                    && page.state() == PageState::Uptodate
+                    && page.io_lock.try_lock().is_some();
+            }
+        }
+        false
+    }
+
+    /// Migrate a clean, unpinned `PageCacheEntry` backing `src_pfn` to `dst_pfn`
+    /// using `copy_fn(src_pfn, dst_pfn)` to copy the 4 KiB contents while holding
+    /// exclusive index + LRU + page I/O locks so no concurrent reader, writer,
+    /// `mmap`, or shrinker can observe a torn frame or old PFN.
+    ///
+    /// Returns `true` iff ownership of `dst_pfn` transferred into the
+    /// `PageCacheEntry` (caller is then responsible for freeing `src_pfn`).
+    /// On `false`, `PageCacheEntry` is untouched and caller must free `dst_pfn`.
+    pub fn migrate_clean_page_frame_with<F>(&self, src_pfn: u64, dst_pfn: u64, copy_fn: F) -> bool
+    where
+        F: FnOnce(u64, u64) -> bool,
+    {
+        if src_pfn == 0 || dst_pfn == 0 || src_pfn == dst_pfn {
+            return false;
+        }
+        if self.nr_pages.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        // Phase 1: locate candidate key under shared read lock (avoid scanning under write lock).
+        let candidate_key = {
+            let index = self.index.read();
+            let mut found = None;
+            for (&key, page) in index.iter() {
+                if page.pfn() == src_pfn {
+                    found = Some(key);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(key) = candidate_key else {
+            return false;
+        };
+
+        // Phase 2: canonical `index.write() -> lru.lock() -> page.io_lock.try_lock()`
+        // guarantees zero concurrent readers/mmaps/shrinkers hold an external Arc.
+        let cache_index = self.index.write();
+        let Some(page) = cache_index.get(&key) else {
+            return false;
+        };
+        if page.pfn() != src_pfn {
+            return false;
+        }
+        let lru = self.lru.lock();
+        let lru_idx = page.lru_index.load(Ordering::Acquire);
+        let lru_matches = lru_idx != u64::MAX
+            && lru
+                .entries
+                .get(lru_idx as usize)
+                .and_then(|e| e.entry.as_ref())
+                .map(|e| Arc::ptr_eq(e, page))
+                .unwrap_or(false);
+        if !lru_matches
+            || Arc::strong_count(page) != 2
+            || page.refcount() != 0
+            || page.is_dirty()
+            || page.state() != PageState::Uptodate
+        {
+            return false;
+        }
+        let Some(_io) = page.io_lock.try_lock() else {
+            return false;
+        };
+        if !copy_fn(src_pfn, dst_pfn) {
+            return false;
+        }
+        page.pfn.store(dst_pfn, Ordering::Release);
+        drop(_io);
+        drop(lru);
+        drop(cache_index);
+        true
+    }
+
+    /// Bare-metal physical-frame migration wrapper for `kcompactd0`.
+    pub fn migrate_clean_page_frame(&self, src_pfn: u64, dst_pfn: u64) -> bool {
+        self.migrate_clean_page_frame_with(src_pfn, dst_pfn, |s_pfn, d_pfn| {
+            #[cfg(not(any(test, feature = "host_harness")))]
+            {
+                let Some(src_virt) = crate::try_phys_to_virt(
+                    PhysAddr::new(s_pfn * PAGE_SIZE as u64),
+                    PAGE_SIZE as u64,
+                ) else {
+                    return false;
+                };
+                let Some(dst_virt) = crate::try_phys_to_virt(
+                    PhysAddr::new(d_pfn * PAGE_SIZE as u64),
+                    PAGE_SIZE as u64,
+                ) else {
+                    return false;
+                };
+                // SAFETY: Both `src_virt` and `dst_virt` are distinct, exclusively owned
+                // direct-mapped 4 KiB physical frames validated by `try_phys_to_virt`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_virt.as_ptr::<u8>(),
+                        dst_virt.as_mut_ptr::<u8>(),
+                        PAGE_SIZE,
+                    );
+                }
+                true
+            }
+            #[cfg(any(test, feature = "host_harness"))]
+            {
+                let _ = (s_pfn, d_pfn);
+                false
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn shrink_matching(
         &self,
         nr_to_reclaim: usize,
         max_scan_budget: Option<usize>,
-        owner_cgroup_id: Option<u64>,
+        owner_cgroup_ids: Option<&[u64]>,
         nonblocking: bool,
         allow_active_demote: bool,
         persist_sweep: bool,
+        ignore_low_protection: bool,
     ) -> ShrinkOutcome {
         let mut reclaimed = 0usize;
         let mut contended = false;
         let mut exhausted = false;
         let mut scanned = 0usize;
         let mut promoted = 0usize;
+        let mut low_protected_skipped = 0usize;
         let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
         let max_scan = match max_scan_budget {
             Some(budget) => budget,
@@ -1681,6 +2146,7 @@ impl GlobalPageCache {
                 promoted: 0,
                 contended: false,
                 exhausted: resident == 0,
+                low_protected_skipped: 0,
             };
         }
 
@@ -1700,7 +2166,7 @@ impl GlobalPageCache {
             //   so lock contention never disturbs LRU order.
             // - On the blocking admission path, detach under `lru.lock()`, release
             //   `lru`, then wait for `index.write()`.
-            let (mut cache_index, detached_idx, page) = if nonblocking {
+            let (mut cache_index, detached_idx, page, was_active) = if nonblocking {
                 let Some(cache_index) = self.index.try_write() else {
                     contended = true;
                     break;
@@ -1716,7 +2182,7 @@ impl GlobalPageCache {
                         &mut lru,
                         remaining_budget,
                         allow_active_demote,
-                        owner_cgroup_id,
+                        owner_cgroup_ids,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
                         &mut local_owner_inactive_cursor,
@@ -1731,11 +2197,11 @@ impl GlobalPageCache {
                 if hit_exhausted {
                     exhausted = true;
                 }
-                let Some((detached_idx, page)) = cand else {
+                let Some((detached_idx, page, was_active)) = cand else {
                     break;
                 };
                 drop(lru);
-                (cache_index, detached_idx, page)
+                (cache_index, detached_idx, page, was_active)
             } else {
                 let (cand, extra_scanned, extra_promoted, hit_exhausted) = {
                     let mut lru = self.lru.lock();
@@ -1743,7 +2209,7 @@ impl GlobalPageCache {
                         &mut lru,
                         remaining_budget,
                         allow_active_demote,
-                        owner_cgroup_id,
+                        owner_cgroup_ids,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
                         &mut local_owner_inactive_cursor,
@@ -1759,10 +2225,10 @@ impl GlobalPageCache {
                 if hit_exhausted {
                     exhausted = true;
                 }
-                let Some((detached_idx, page)) = cand else {
+                let Some((detached_idx, page, was_active)) = cand else {
                     break;
                 };
-                (self.index.write(), detached_idx, page)
+                (self.index.write(), detached_idx, page, was_active)
             };
             scanned = scanned.saturating_add(1);
             let still_indexed = cache_index
@@ -1781,25 +2247,49 @@ impl GlobalPageCache {
                 continue;
             }
 
-            let owner_matches = owner_cgroup_id
-                .map(|owner| page.owner_cgroup_id == owner)
+            let owner_matches = owner_cgroup_ids
+                .map(|owners| owners.contains(&page.owner_cgroup_id))
                 .unwrap_or(true);
-            if !owner_matches || !PageCacheEntry::can_reclaim(&page) {
+            let prot = if owner_cgroup_ids.is_none() {
+                self.query_memcg_protection(page.owner_cgroup_id)
+            } else {
+                MemcgProtection::None
+            };
+            let blocked_by_prot = match prot {
+                MemcgProtection::Min => true,
+                MemcgProtection::Low if !ignore_low_protection => {
+                    low_protected_skipped = low_protected_skipped.saturating_add(1);
+                    true
+                }
+                _ => false,
+            };
+            if !owner_matches || blocked_by_prot || !PageCacheEntry::can_reclaim(&page) {
                 // Keep index -> LRU order while restoring the reserved node so
                 // explicit removal cannot detach the index entry between
                 // validation and publication. No allocation can occur here.
                 let mut lru = self.lru.lock();
-                lru.restore_detached(detached_idx, page);
+                lru.restore_detached_to(detached_idx, page, was_active);
                 self.sync_lru_counts(&lru);
                 drop(lru);
                 drop(cache_index);
                 continue;
             }
 
-            let removed = cache_index.remove(&(page.inode_id, page.index));
+            let breached_low_cgroup = if prot == MemcgProtection::Low {
+                page.owner_cgroup_id
+            } else {
+                0
+            };
+            let evict_inode = page.inode_id;
+            let evict_index = page.index;
+            let evict_cgroup = page.owner_cgroup_id;
+
+            let removed = cache_index.remove(&(evict_inode, evict_index));
             debug_assert!(removed.is_some());
             let mut lru = self.lru.lock();
             lru.recycle_detached(detached_idx);
+            lru.workingset
+                .record_eviction(evict_inode, evict_index, evict_cgroup);
             lru.reset_sweep();
             self.sync_lru_counts(&lru);
             // Reset local sweep allowances after making reclaim progress.
@@ -1811,6 +2301,10 @@ impl GlobalPageCache {
             local_owner_active_second_pass = false;
             drop(lru);
             drop(cache_index);
+
+            if breached_low_cgroup != 0 {
+                self.notify_memcg_low_breach(breached_low_cgroup);
+            }
 
             // Destroy both cache-owned Arcs (and therefore the entry/frame/
             // cgroup charge) before making the metadata slot reusable.
@@ -1830,6 +2324,7 @@ impl GlobalPageCache {
             promoted,
             contended,
             exhausted,
+            low_protected_skipped,
         }
     }
 
@@ -1843,14 +2338,14 @@ impl GlobalPageCache {
         lru: &mut LruList,
         remaining_budget: usize,
         allow_active_demote: bool,
-        owner_cgroup_id: Option<u64>,
+        owner_cgroup_ids: Option<&[u64]>,
         local_inactive_rem: &mut Option<usize>,
         local_active_rem: &mut Option<usize>,
         local_owner_inactive_cursor: &mut Option<u64>,
         local_owner_active_cursor: &mut Option<u64>,
         local_owner_active_cleared_ref: &mut bool,
         local_owner_active_second_pass: &mut bool,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, usize, bool) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, usize, bool) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
         loop {
@@ -1862,10 +2357,10 @@ impl GlobalPageCache {
             if rem_inact > 0 {
                 let step_budget = budget.min(rem_inact);
                 let (cand, extra, extra_promoted, reached_end, cleared_ref) =
-                    if let Some(owner) = owner_cgroup_id {
+                    if let Some(owners) = owner_cgroup_ids {
                         let (c, e, end, clr) = lru.detach_owner_reclaim_candidate(
                             false,
-                            owner,
+                            owners,
                             step_budget,
                             local_owner_inactive_cursor,
                         );
@@ -1893,7 +2388,7 @@ impl GlobalPageCache {
             }
             let rem_act = *local_active_rem.get_or_insert(lru.active_count);
             if rem_act == 0 || lru.active_count == 0 {
-                if owner_cgroup_id.is_some()
+                if owner_cgroup_ids.is_some()
                     && *local_owner_active_cleared_ref
                     && !*local_owner_active_second_pass
                     && lru.active_count > 0
@@ -1906,10 +2401,10 @@ impl GlobalPageCache {
                 }
                 return (None, total_extra, total_promoted, true);
             }
-            let (cand, extra, reached_end, cleared_ref) = if let Some(owner) = owner_cgroup_id {
+            let (cand, extra, reached_end, cleared_ref) = if let Some(owners) = owner_cgroup_ids {
                 lru.detach_owner_reclaim_candidate(
                     true,
-                    owner,
+                    owners,
                     budget.min(rem_act),
                     local_owner_active_cursor,
                 )
@@ -1922,7 +2417,7 @@ impl GlobalPageCache {
             }
             total_extra = total_extra.saturating_add(extra);
             if cand.is_some() {
-                *local_active_rem = Some(rem_act.saturating_sub(if owner_cgroup_id.is_some() {
+                *local_active_rem = Some(rem_act.saturating_sub(if owner_cgroup_ids.is_some() {
                     extra.saturating_add(1)
                 } else {
                     1
@@ -1931,7 +2426,7 @@ impl GlobalPageCache {
             }
             if reached_end {
                 *local_active_rem = Some(0);
-                if owner_cgroup_id.is_some()
+                if owner_cgroup_ids.is_some()
                     && *local_owner_active_cleared_ref
                     && !*local_owner_active_second_pass
                     && lru.active_count > 0
@@ -1944,7 +2439,7 @@ impl GlobalPageCache {
                 }
                 return (None, total_extra, total_promoted, true);
             }
-            if owner_cgroup_id.is_some() {
+            if owner_cgroup_ids.is_some() {
                 *local_active_rem = Some(rem_act.saturating_sub(extra));
                 if *local_active_rem == Some(0) {
                     if *local_owner_active_cleared_ref
@@ -1973,7 +2468,7 @@ impl GlobalPageCache {
         &self,
         lru: &mut LruList,
         remaining_budget: usize,
-    ) -> (Option<(u64, Arc<PageCacheEntry>)>, usize, usize, bool) {
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, usize, bool) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
         loop {
@@ -3265,25 +3760,51 @@ pub fn age_active_pages(nr_to_scan: usize) -> (usize, usize) {
     PAGE_CACHE.age_active(nr_to_scan, true)
 }
 
+/// Register global cgroup v2 `memory.min` / `memory.low` reclaim protection
+/// hooks on [`PAGE_CACHE`].
+pub fn register_memcg_protection_hooks(check: MemcgProtectionFn, on_low_breach: MemcgLowBreachFn) {
+    PAGE_CACHE.register_memcg_protection_hooks(check, on_low_breach);
+}
+
 /// Bounded nonblocking reclaim returning exact examined (`scanned`), `reclaimed`,
-/// and `contended` counts. When `allow_active_demote` is `false` (used by `kswapd0`),
-/// victims are drawn strictly from the Inactive list so hot Active pages are spared
-/// until aged.
+/// `contended`, and `low_protected_skipped` counts. When `allow_active_demote`
+/// is `false` (used by `kswapd0`), victims are drawn strictly from the Inactive
+/// list so hot Active pages are spared until aged.
 pub fn reclaim_pages_budgeted(
     nr_to_reclaim: usize,
     max_scan: usize,
     allow_active_demote: bool,
 ) -> ShrinkOutcome {
+    reclaim_pages_budgeted_with_low(nr_to_reclaim, max_scan, allow_active_demote, false)
+}
+
+/// Bounded nonblocking reclaim with explicit `memory.low` breach control.
+pub fn reclaim_pages_budgeted_with_low(
+    nr_to_reclaim: usize,
+    max_scan: usize,
+    allow_active_demote: bool,
+    ignore_low_protection: bool,
+) -> ShrinkOutcome {
     if nr_to_reclaim == 0 || max_scan == 0 {
         return ShrinkOutcome::default();
     }
-    let out = PAGE_CACHE.shrink_nonblocking_budgeted(nr_to_reclaim, max_scan, allow_active_demote);
+    let out = PAGE_CACHE.shrink_nonblocking_budgeted_with_low(
+        nr_to_reclaim,
+        max_scan,
+        allow_active_demote,
+        ignore_low_protection,
+    );
     if out.reclaimed < nr_to_reclaim
         && (dirty_page_count() > 0 || EXTERNAL_DIRTY_HINT.load(Ordering::Relaxed))
     {
         request_background_writeback();
     }
     out
+}
+
+/// Reclaim up to `nr_to_reclaim` clean cached pages owned by any cgroup in `cgroup_ids`.
+pub fn reclaim_cgroup_subtree_pages(cgroup_ids: &[u64], nr_to_reclaim: usize) -> usize {
+    PAGE_CACHE.shrink_subtree(cgroup_ids, nr_to_reclaim)
 }
 
 /// Nonblocking allocator/OOM reclaim returning `(reclaimed_pages, contended)`.
@@ -4350,5 +4871,209 @@ mod tests {
 
         PAGE_CACHE.clear_inode_dirty(inode);
         assert_eq!(PAGE_CACHE.invalidate_range(inode, 0, 2), 1);
+    }
+
+    #[test]
+    fn workingset_refault_activates_thrashing_pages_and_spares_streaming_scans() {
+        let cache = GlobalPageCache::new(4);
+        let inode = 0x7700_0001;
+        let mut next_pfn = 0x4000u64;
+        let mut alloc = || {
+            let p = next_pfn;
+            next_pfn += 1;
+            Some(p)
+        };
+
+        // Fill cache with 4 pages (0..4), all landing on Inactive.
+        for idx in 0..4 {
+            let p =
+                find_or_create_page_in(&cache, inode, idx, 10, |_, _| true, |_, _| {}, &mut alloc)
+                    .expect("initial fill");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert_eq!(cache.active_inactive_counts(), (0, 4));
+
+        // Insert page 4 -> evicts page 0 under pressure (records shadow for page 0).
+        let p4 = find_or_create_page_in(&cache, inode, 4, 10, |_, _| true, |_, _| {}, &mut alloc)
+            .expect("page 4");
+        p4.set_state(PageState::Uptodate);
+        drop(p4);
+        assert!(cache.find_get_page(inode, 0).is_none());
+
+        // Immediately refault page 0 (short refault distance <= working set size):
+        // must activate directly onto Active and bump vmstat workingset counters.
+        let before = crate::reclaim::vmstat_snapshot();
+        let p0_refault =
+            find_or_create_page_in(&cache, inode, 0, 10, |_, _| true, |_, _| {}, &mut alloc)
+                .expect("refault page 0");
+        p0_refault.set_state(PageState::Uptodate);
+        drop(p0_refault);
+        let after = crate::reclaim::vmstat_snapshot();
+        assert!(after.workingset_refault_file > before.workingset_refault_file);
+        assert!(after.workingset_activate_file > before.workingset_activate_file);
+        let (act, _inact) = cache.active_inactive_counts();
+        assert_eq!(act, 1, "refaulted thrashing page must land on Active");
+
+        // Now stream 12 unrelated pages to push eviction distance far beyond cache size.
+        let far_inode = 0x7700_0002;
+        let p_far =
+            find_or_create_page_in(&cache, far_inode, 0, 10, |_, _| true, |_, _| {}, &mut alloc)
+                .expect("far page");
+        p_far.set_state(PageState::Uptodate);
+        drop(p_far);
+        // Evict `p_far` + 8 more pages so `dist > 4`.
+        for idx in 10..20 {
+            let p = find_or_create_page_in(
+                &cache,
+                far_inode,
+                idx,
+                10,
+                |_, _| true,
+                |_, _| {},
+                &mut alloc,
+            )
+            .expect("stream page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        // Re-insert `far_inode` page 0: shadow exists (if not collided) or expired -> must NOT activate.
+        let act_before = cache.active_inactive_counts().0;
+        let p_far2 =
+            find_or_create_page_in(&cache, far_inode, 0, 10, |_, _| true, |_, _| {}, &mut alloc)
+                .expect("far refault");
+        p_far2.set_state(PageState::Uptodate);
+        drop(p_far2);
+        assert_eq!(
+            cache.active_inactive_counts().0,
+            act_before,
+            "long-distance streaming refault must remain Inactive"
+        );
+    }
+
+    #[test]
+    fn memcg_min_low_protection_and_subtree_reclaim_isolation() {
+        static LOW_BREACHES: AtomicUsize = AtomicUsize::new(0);
+        fn mock_prot(cg: u64) -> MemcgProtection {
+            match cg {
+                101 => MemcgProtection::Min,
+                102 => MemcgProtection::Low,
+                _ => MemcgProtection::None,
+            }
+        }
+        fn mock_low_breach(cg: u64) {
+            if cg == 102 {
+                LOW_BREACHES.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (test counter)
+            }
+        }
+
+        LOW_BREACHES.store(0, Ordering::Relaxed);
+        let cache = GlobalPageCache::new(16);
+        cache.register_memcg_protection_hooks(mock_prot, mock_low_breach);
+
+        let mut pfn = 0x5000u64;
+        for (inode, cg) in [(1, 101u64), (2, 102u64), (3, 103u64), (4, 104u64)] {
+            let p = find_or_create_page_in(
+                &cache,
+                inode,
+                0,
+                cg,
+                |_, _| true,
+                |_, _| {},
+                || {
+                    let cur = pfn;
+                    pfn += 1;
+                    Some(cur)
+                },
+            )
+            .expect("insert page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+
+        // Pass 1 (honor memory.low & memory.min): only unprotected cgroups 103 & 104 reclaimed.
+        let pass1 = cache.shrink_nonblocking_budgeted_with_low(4, 16, true, false);
+        assert_eq!(pass1.reclaimed, 2);
+        assert!(pass1.low_protected_skipped >= 1);
+        assert!(cache.find_get_page(1, 0).is_some(), "memory.min spared");
+        assert!(
+            cache.find_get_page(2, 0).is_some(),
+            "memory.low spared on pass 1"
+        );
+        assert_eq!(LOW_BREACHES.load(Ordering::Relaxed), 0);
+
+        // Pass 2 (breach memory.low, still honor memory.min): cgroup 102 reclaimed + event recorded, 101 spared!
+        let pass2 = cache.shrink_nonblocking_budgeted_with_low(4, 16, true, true);
+        assert_eq!(pass2.reclaimed, 1);
+        assert_eq!(LOW_BREACHES.load(Ordering::Relaxed), 1);
+        assert!(
+            cache.find_get_page(1, 0).is_some(),
+            "memory.min strictly spared"
+        );
+        assert!(
+            cache.find_get_page(2, 0).is_none(),
+            "memory.low reclaimed on pass 2"
+        );
+
+        // Targeted subtree reclaim can reclaim even a memory.min-protected cgroup explicitly.
+        assert_eq!(cache.shrink_subtree(&[101, 200], 4), 1);
+        assert!(cache.find_get_page(1, 0).is_none());
+    }
+
+    #[test]
+    fn clean_file_page_compaction_migration_swaps_pfn_and_rejects_dirty_or_pinned() {
+        let cache = GlobalPageCache::new(8);
+        let inode = 0x8800_0001;
+
+        let p0 =
+            find_or_create_page_in(&cache, inode, 0, 0, |_, _| true, |_, _| {}, || Some(0x6100))
+                .expect("p0");
+        p0.set_state(PageState::Uptodate);
+        drop(p0);
+
+        let p1 =
+            find_or_create_page_in(&cache, inode, 1, 0, |_, _| true, |_, _| {}, || Some(0x6101))
+                .expect("p1");
+        p1.set_state(PageState::Uptodate);
+        cache.mark_dirty(&p1);
+        drop(p1);
+
+        let p2_pinned =
+            find_or_create_page_in(&cache, inode, 2, 0, |_, _| true, |_, _| {}, || Some(0x6102))
+                .expect("p2");
+        p2_pinned.set_state(PageState::Uptodate);
+
+        assert!(cache.is_clean_migratable_pfn(0x6100));
+        assert!(
+            !cache.is_clean_migratable_pfn(0x6101),
+            "dirty page must not migrate"
+        );
+        assert!(
+            !cache.is_clean_migratable_pfn(0x6102),
+            "externally pinned Arc must not migrate"
+        );
+
+        let mut copied = None;
+        assert!(
+            cache.migrate_clean_page_frame_with(0x6100, 0x7200, |src, dst| {
+                copied = Some((src, dst));
+                true
+            })
+        );
+        assert_eq!(copied, Some((0x6100, 0x7200)));
+
+        let migrated = cache
+            .find_get_page(inode, 0)
+            .expect("migrated page still resident");
+        assert_eq!(migrated.pfn(), 0x7200);
+        assert!(migrated.is_uptodate());
+        assert!(!migrated.is_dirty());
+        drop(migrated);
+
+        // Dirty and pinned rejections leave PFNs untouched.
+        assert!(!cache.migrate_clean_page_frame_with(0x6101, 0x7201, |_, _| true));
+        assert!(!cache.migrate_clean_page_frame_with(0x6102, 0x7202, |_, _| true));
+        assert_eq!(p2_pinned.pfn(), 0x6102);
+        drop(p2_pinned);
     }
 }

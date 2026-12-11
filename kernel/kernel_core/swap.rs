@@ -74,10 +74,70 @@ pub struct VfsSwapCallbacks {
 
 static VFS_SWAP_CALLBACKS: spin::Once<VfsSwapCallbacks> = spin::Once::new();
 
+/// VFS callbacks for swapping cold `tmpfs`/shmem pages out under memory
+/// pressure and recalling them on `swapoff(168)`.
+#[derive(Clone, Copy)]
+pub struct ShmemSwapCallbacks {
+    /// Reclaim up to `target_pages` cold tmpfs/shmem pages.
+    ///
+    /// Arguments: `(cgroup_filter, target_pages, ignore_low_protection)`.
+    /// Returns `(swapped_out_pages, low_protected_skipped)`.
+    pub reclaim_pages: fn(Option<&[u64]>, usize, bool) -> (usize, usize),
+    /// Recall every swapped-out tmpfs/shmem page stored on `swap_type` back into
+    /// RAM so `swapoff(168)` can safely release the swap area.
+    pub swapoff_recall: fn(u8) -> Result<usize, SyscallError>,
+}
+
+static SHMEM_SWAP_CALLBACKS: spin::Once<ShmemSwapCallbacks> = spin::Once::new();
+
 /// Register VFS swap file I/O callbacks and wire the `mm` Swap PTE drop hook.
 pub fn register_vfs_swap_callbacks(callbacks: VfsSwapCallbacks) {
     register_swap_pte_drop_hook(free_swap_slot);
     VFS_SWAP_CALLBACKS.call_once(|| callbacks);
+}
+
+/// Register VFS `tmpfs`/shmem swap-out and `swapoff` recall callbacks.
+pub fn register_shmem_swap_callbacks(callbacks: ShmemSwapCallbacks) {
+    SHMEM_SWAP_CALLBACKS.call_once(|| callbacks);
+}
+
+/// Ask VFS `tmpfs`/shmem to swap out up to `target_pages` cold resident pages.
+/// Returns `(swapped_out, low_protected_skipped)`.
+pub fn reclaim_shmem_pages(
+    cgroup_filter: Option<&[u64]>,
+    target_pages: usize,
+    ignore_low_protection: bool,
+) -> (usize, usize) {
+    if target_pages == 0 || !has_active_swap() {
+        return (0, 0);
+    }
+    let Some(cb) = SHMEM_SWAP_CALLBACKS.get() else {
+        return (0, 0);
+    };
+    (cb.reclaim_pages)(cgroup_filter, target_pages, ignore_low_protection)
+}
+
+const KERNEL_SWAP_KEY_TAG: u64 = 1u64 << 63;
+
+/// Encode `(swap_type, swap_slot)` into a non-zero kernel-owned swap slot key
+/// (used by `tmpfs`/shmem pages swapped out under memory pressure).
+#[inline]
+pub const fn encode_kernel_swap_key(swap_type: u8, swap_slot: u32) -> u64 {
+    KERNEL_SWAP_KEY_TAG | ((swap_type as u64) << 32) | (swap_slot as u64)
+}
+
+/// Decode a kernel swap slot key back into `(swap_type, swap_slot)`.
+#[inline]
+pub const fn decode_kernel_swap_key(key: u64) -> Option<(u8, u32)> {
+    if (key & KERNEL_SWAP_KEY_TAG) == 0 {
+        return None;
+    }
+    let swap_type = ((key >> 32) & 0xff) as u8;
+    let swap_slot = (key & 0xffff_ffff) as u32;
+    if swap_slot == 0 {
+        return None;
+    }
+    Some((swap_type, swap_slot))
 }
 
 #[inline]
@@ -543,6 +603,33 @@ pub fn free_swap_slot(raw_pte: u64) {
     let Some((swap_type, swap_slot, _, _, _)) = decode_swap_pte(raw_pte) else {
         return;
     };
+    free_swap_slot_raw(swap_type, swap_slot);
+}
+
+fn pin_swap_slot_raw(swap_type: u8, swap_slot: u32) -> SwapPin {
+    let guard = SWAP_AREAS.lock();
+    let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
+        return SwapPin::AlreadyFreed;
+    };
+    let Some(rc) = area.slots.get(swap_slot as usize) else {
+        return SwapPin::AlreadyFreed;
+    };
+    let mut cur = rc.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || cur == SLOT_RESERVED {
+            return SwapPin::AlreadyFreed;
+        }
+        if cur >= SLOT_MAX_REFCOUNT {
+            return SwapPin::Saturated;
+        }
+        match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return SwapPin::Pinned(Arc::clone(area), swap_slot),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn free_swap_slot_raw(swap_type: u8, swap_slot: u32) {
     let guard = SWAP_AREAS.lock();
     let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
         return;
@@ -564,6 +651,91 @@ pub fn free_swap_slot(raw_pte: u64) {
             }
             Err(actual) => cur = actual,
         }
+    }
+}
+
+/// Write one 4 KiB kernel/tmpfs data page into an active swap area and return
+/// its opaque non-zero swap key.
+///
+/// MUST be called in safe process/kthread context with no inode or MM locks held.
+pub fn swap_out_kernel_page(data: &[u8; 4096]) -> Result<u64, SyscallError> {
+    if !has_active_swap() {
+        return Err(SyscallError::ENOSPC);
+    }
+    let cb = swap_callbacks()?;
+    let Some((area, swap_type, swap_slot)) = alloc_swap_slot() else {
+        return Err(SyscallError::ENOSPC);
+    };
+    let byte_offset = (swap_slot as u64)
+        .checked_mul(4096)
+        .ok_or(SyscallError::EINVAL)?;
+    let write_res = (cb.write_at)(&area.file, byte_offset, data);
+    match write_res {
+        Ok(n) if n == 4096 => {
+            mm::reclaim::record_swap_out(1);
+            mm::reclaim::record_shmem_swap_out(1);
+            Ok(encode_kernel_swap_key(swap_type, swap_slot))
+        }
+        Ok(_) => {
+            free_swap_slot_raw(swap_type, swap_slot);
+            Err(SyscallError::EIO)
+        }
+        Err(err) => {
+            free_swap_slot_raw(swap_type, swap_slot);
+            Err(err)
+        }
+    }
+}
+
+/// Read one 4 KiB kernel/tmpfs data page back from swap storage without freeing
+/// its slot (caller calls [`free_kernel_swap_slot`] once the restored page is
+/// committed into the owning inode).
+///
+/// MUST be called in safe process/kthread context with no inode or MM locks held.
+pub fn swap_in_kernel_page(key: u64, dst: &mut [u8; 4096]) -> Result<(), SyscallError> {
+    let (swap_type, swap_slot) = decode_kernel_swap_key(key).ok_or(SyscallError::EINVAL)?;
+    let cb = swap_callbacks()?;
+    let (area, slot) = match pin_swap_slot_raw(swap_type, swap_slot) {
+        SwapPin::Pinned(a, s) => (a, s),
+        SwapPin::AlreadyFreed => return Err(SyscallError::ENOENT),
+        SwapPin::Saturated => return Err(SyscallError::EAGAIN),
+    };
+    let byte_offset = (slot as u64).checked_mul(4096).ok_or_else(|| {
+        free_swap_slot_raw(swap_type, slot);
+        SyscallError::EINVAL
+    })?;
+    let read_res = (cb.read_at)(&area.file, byte_offset, dst);
+    free_swap_slot_raw(swap_type, slot);
+    match read_res {
+        Ok(n) if n == 4096 => {
+            mm::reclaim::record_swap_in(1);
+            mm::reclaim::record_shmem_swap_in(1);
+            Ok(())
+        }
+        Ok(_) => Err(SyscallError::EIO),
+        Err(err) => Err(err),
+    }
+}
+
+/// Increment the reference count of a kernel-owned swap slot (`tmpfs`/shmem)
+/// while the caller holds its inode lock so a concurrent swap-in cannot free
+/// the slot before we finish reading it.
+///
+/// Strict leaf operation: acquires only `SWAP_AREAS` briefly, never allocates.
+pub fn dup_kernel_swap_slot(key: u64) -> bool {
+    let Some((swap_type, swap_slot)) = decode_kernel_swap_key(key) else {
+        return false;
+    };
+    matches!(
+        pin_swap_slot_raw(swap_type, swap_slot),
+        SwapPin::Pinned(_, _)
+    )
+}
+
+/// Release a kernel-owned swap slot previously allocated by [`swap_out_kernel_page`].
+pub fn free_kernel_swap_slot(key: u64) {
+    if let Some((swap_type, swap_slot)) = decode_kernel_swap_key(key) {
+        free_swap_slot_raw(swap_type, swap_slot);
     }
 }
 
@@ -1794,21 +1966,38 @@ pub fn swap_out_inactive_anon_candidates(
     candidates: &[u64],
     target_pages: usize,
 ) -> (usize, usize) {
+    let (attempted, swapped, _) =
+        swap_out_inactive_anon_candidates_with_low(candidates, target_pages, false);
+    (attempted, swapped)
+}
+
+/// Memcg-protection-aware variant of [`swap_out_inactive_anon_candidates`]:
+/// strictly spares `memory.min`-protected cgroups, skips `memory.low`-protected
+/// cgroups when `!ignore_low_protection`, and records a hierarchical `memory.low`
+/// breach event when reclaiming a `memory.low`-protected page on pass 2.
+///
+/// Returns `(attempted, swapped_out, low_protected_skipped)`.
+pub fn swap_out_inactive_anon_candidates_with_low(
+    candidates: &[u64],
+    target_pages: usize,
+    ignore_low_protection: bool,
+) -> (usize, usize, usize) {
     if !has_active_swap() || candidates.is_empty() || target_pages == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     if swap_callbacks().is_err() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let Ok(pids) = snapshot_live_pids() else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     let Ok(mut stage_buf) = alloc_zeroed_page_buf() else {
-        return (0, 0);
+        return (0, 0, 0);
     };
 
     let mut attempted = 0usize;
     let mut swapped = 0usize;
+    let mut low_skipped = 0usize;
 
     for &phys in candidates {
         if swapped >= target_pages || !has_active_swap() {
@@ -1834,6 +2023,16 @@ pub fn swap_out_inactive_anon_candidates(
         let Some(proc_arc) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
             continue;
         };
+        let proc_cgroup_id = proc_arc.lock().cgroup_id;
+        let prot = crate::cgroup::memory_protection_state(proc_cgroup_id);
+        match prot {
+            crate::cgroup::MemoryProtection::MinProtected => continue,
+            crate::cgroup::MemoryProtection::LowProtected if !ignore_low_protection => {
+                low_skipped = low_skipped.saturating_add(1);
+                continue;
+            }
+            _ => {}
+        }
         attempted += 1;
         if let Ok(n) = swap_out_user_range_inner(
             &proc_arc,
@@ -1844,11 +2043,91 @@ pub fn swap_out_inactive_anon_candidates(
             None,
             Some(&mut stage_buf),
         ) {
+            if n > 0 && prot == crate::cgroup::MemoryProtection::LowProtected {
+                crate::cgroup::record_memory_low_event(proc_cgroup_id);
+            }
             swapped = swapped.saturating_add(n);
         }
     }
 
-    (attempted, swapped)
+    (attempted, swapped, low_skipped)
+}
+
+/// Swap out up to `target_pages` cold inactive anonymous 4 KiB pages owned by
+/// processes belonging to `cgroup_ids` (used by hierarchical `memory.reclaim`
+/// and over-`memory.high` per-memcg reclaim).
+pub fn swap_out_cgroup_subtree_anon(cgroup_ids: &[u64], target_pages: usize) -> usize {
+    if !has_active_swap() || cgroup_ids.is_empty() || target_pages == 0 {
+        return 0;
+    }
+    if swap_callbacks().is_err() {
+        return 0;
+    }
+    let Ok(pids) = snapshot_live_pids() else {
+        return 0;
+    };
+    let Ok(mut stage_buf) = alloc_zeroed_page_buf() else {
+        return 0;
+    };
+
+    let mut swapped = 0usize;
+    let mut cands = [0u64; 64];
+    for _ in 0..4 {
+        if swapped >= target_pages || !has_active_swap() {
+            break;
+        }
+        let scan = mm::reclaim::lru_scan_inactive_anon_candidates(64, &mut cands);
+        if scan.candidates == 0 {
+            if scan.exhausted {
+                break;
+            }
+            continue;
+        }
+        for &phys in &cands[..scan.candidates] {
+            if swapped >= target_pages || !has_active_swap() {
+                break;
+            }
+            let mut rmap_entries = [mm::RmapEntry {
+                phys_addr: 0,
+                as_id: 0,
+                va: 0,
+                flags: 0,
+            }; 2];
+            let rmap = mm::rmap_collect_for_frame_checked(phys, &mut rmap_entries);
+            if rmap.incomplete || rmap.total_matching != 1 || rmap.entries != 1 {
+                continue;
+            }
+            let mapping = rmap_entries[0];
+            if (mapping.flags & mm::RMAP_FLAG_ANON) == 0
+                || (mapping.flags & (mm::RMAP_FLAG_SHARED | mm::RMAP_FLAG_HUGE_2M)) != 0
+            {
+                continue;
+            }
+            let Some(proc_arc) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
+                continue;
+            };
+            let proc_cg = proc_arc.lock().cgroup_id;
+            if !cgroup_ids.contains(&proc_cg) {
+                continue;
+            }
+            if let Ok(n) = swap_out_user_range_inner(
+                &proc_arc,
+                mapping.va,
+                4096,
+                true,
+                Some((phys as usize, mapping.as_id)),
+                None,
+                Some(&mut stage_buf),
+            ) {
+                swapped = swapped.saturating_add(n);
+            }
+        }
+        if scan.exhausted {
+            break;
+        }
+    }
+
+    swapped
 }
 
 /// Snapshot all currently live PIDs into an admitted vector outside `Process` locks.
@@ -1907,9 +2186,15 @@ pub fn swapoff_path(path: &str) -> Result<(), SyscallError> {
         committed: false,
     };
 
-    // Repeatedly scan all live (including unreaped zombie) processes and swap
-    // back in every entry referencing `swap_type`.
+    // Repeatedly scan all live (including unreaped zombie) processes and any
+    // swapped-out tmpfs/shmem files, swapping back in every entry referencing `swap_type`.
     for round in 0..64 {
+        if area.used_slots.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        if let Some(shmem_cb) = SHMEM_SWAP_CALLBACKS.get() {
+            let _ = (shmem_cb.swapoff_recall)(swap_type)?;
+        }
         if area.used_slots.load(Ordering::Acquire) == 0 {
             break;
         }
@@ -2067,5 +2352,17 @@ mod tests {
         );
         assert_eq!(swap_out_inactive_anon_candidates(&[], 4), (0, 0));
         assert_eq!(swap_out_inactive_anon_candidates(&[0x10_0000], 0), (0, 0));
+        assert_eq!(swap_out_cgroup_subtree_anon(&[1, 2], 4), 0);
+        assert_eq!(reclaim_shmem_pages(None, 4, false), (0, 0));
+    }
+
+    #[test]
+    fn kernel_swap_key_roundtrip_and_invalid_rejection() {
+        let key = encode_kernel_swap_key(3, 42);
+        assert_ne!(key, 0);
+        assert_eq!(decode_kernel_swap_key(key), Some((3, 42)));
+        assert_eq!(decode_kernel_swap_key(0), None);
+        assert_eq!(decode_kernel_swap_key(encode_kernel_swap_key(0, 0)), None);
+        assert_eq!(decode_kernel_swap_key(42), None);
     }
 }

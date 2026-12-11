@@ -646,6 +646,7 @@ impl FaultMemoryCharge {
                     node.stats.update_memory_peak(new);
                     if high.is_some_and(|limit| new > limit) {
                         node.stats.record_memory_high();
+                        note_memory_high_breach(node.id);
                         high_breached = true;
                     }
                 }
@@ -710,6 +711,7 @@ impl FaultMemoryCharge {
                     charged_len += 1;
                     if high.is_some_and(|limit| new > limit) {
                         node.stats.record_memory_high();
+                        note_memory_high_breach(node.id);
                         high_breached = true;
                     }
                 }
@@ -5268,6 +5270,7 @@ fn try_charge_memory_inner(
                         if let Some(high) = root_high {
                             if new > high {
                                 root.stats.record_memory_high();
+                                note_memory_high_breach(root.id);
                                 record_psi_stall_hierarchical(
                                     root,
                                     PsiResource::Memory,
@@ -5342,6 +5345,7 @@ fn try_charge_memory_inner(
                         if let Some(high) = node_high {
                             if new > high {
                                 node.stats.record_memory_high();
+                                note_memory_high_breach(node.id);
                                 high_breached = true;
                             }
                         }
@@ -5380,6 +5384,7 @@ fn try_charge_memory_inner(
                         if let Some(high) = root_high {
                             if new > high {
                                 root.stats.record_memory_high();
+                                note_memory_high_breach(root.id);
                                 high_breached = true;
                             }
                         }
@@ -5508,6 +5513,7 @@ fn try_charge_memory_inner(
                 if let Some(high) = high {
                     if new > high {
                         cgroup.stats.record_memory_high();
+                        note_memory_high_breach(cgroup.id);
                         high_breached = true;
                     }
                 }
@@ -6093,6 +6099,7 @@ pub fn try_charge_fork_resources(
                             if let Some(high) = node_mem_high {
                                 if new > high {
                                     node.stats.record_memory_high();
+                                    note_memory_high_breach(node.id);
                                     high_breached = true;
                                 }
                             }
@@ -6138,6 +6145,7 @@ pub fn try_charge_fork_resources(
                             if let Some(high) = root_mem_high {
                                 if new > high {
                                     root.stats.record_memory_high();
+                                    note_memory_high_breach(root.id);
                                     high_breached = true;
                                 }
                             }
@@ -7033,6 +7041,333 @@ pub fn record_memory_low_event(cgroup_id: CgroupId) {
         depth = depth.saturating_add(1);
         cursor = cgroup.parent();
     }
+}
+
+/// Lock-free queue of cgroup IDs (encoded as `id + 1`, `0` = empty) that have
+/// breached `memory.high` and need asynchronous per-memcg reclaim by `kswapd0`.
+const HIGH_RECLAIM_QUEUE_LEN: usize = 16;
+static HIGH_RECLAIM_SLOTS: [AtomicU64; HIGH_RECLAIM_QUEUE_LEN] =
+    [const { AtomicU64::new(0) }; HIGH_RECLAIM_QUEUE_LEN];
+static HIGH_RECLAIM_PENDING: AtomicBool = AtomicBool::new(false);
+static HIGH_RECLAIM_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+/// Record an over-`memory.high` breach lock-free (safe from `#PF`, IRQ, or
+/// under `CGROUP_REGISTRY.read()`) and wake `kswapd0` asynchronously.
+///
+/// Retries empty slots on CAS contention and latches `HIGH_RECLAIM_OVERFLOW`
+/// if the bounded ring is full so `kswapd0` rescans live cgroups without
+/// dropping any over-`memory.high` tenant.
+#[inline]
+pub fn note_memory_high_breach(cgroup_id: CgroupId) {
+    let encoded = cgroup_id.wrapping_add(1);
+    if encoded == 0 {
+        return;
+    }
+    let mut inserted = false;
+    for _attempt in 0..2 {
+        let mut saw_empty = false;
+        for slot in &HIGH_RECLAIM_SLOTS {
+            let cur = slot.load(Ordering::Acquire);
+            if cur == encoded {
+                inserted = true;
+                break;
+            }
+            if cur == 0 {
+                saw_empty = true;
+                if slot
+                    .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    inserted = true;
+                    break;
+                }
+            }
+        }
+        if inserted || !saw_empty {
+            break;
+        }
+    }
+    if !inserted {
+        HIGH_RECLAIM_OVERFLOW.store(true, Ordering::Release);
+    }
+    HIGH_RECLAIM_PENDING.store(true, Ordering::Release);
+    let _ = mm::reclaim::wakeup_kswapd();
+}
+
+/// Return `true` when at least one cgroup has breached `memory.high` and awaits
+/// background per-memcg reclaim in `kswapd0`.
+#[inline]
+pub fn has_pending_high_reclaim() -> bool {
+    HIGH_RECLAIM_PENDING.load(Ordering::Acquire) || HIGH_RECLAIM_OVERFLOW.load(Ordering::Acquire)
+}
+
+/// Check whether `node` equals `ancestor_id` or has `ancestor_id` in its parent chain.
+#[inline]
+fn is_in_cgroup_subtree(node: &CgroupArc, ancestor_id: CgroupId) -> bool {
+    if node.id == ancestor_id {
+        return true;
+    }
+    if ancestor_id == 0 {
+        return true;
+    }
+    let mut depth: u32 = 0;
+    let mut cursor = node.parent();
+    while let Some(cur) = cursor {
+        if cur.id == ancestor_id {
+            return true;
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cursor = cur.parent();
+    }
+    false
+}
+
+/// Collect the next batch (up to `out.len()`) of live cgroup IDs in
+/// `root_cgroup_id`'s subtree with `id > after_id` (or `>= 0` when `None`),
+/// advancing `after_id` so callers can traverse arbitrarily wide subtrees
+/// (up to `MAX_CGROUPS = 4096`) with zero heap allocation.
+fn collect_subtree_ids_batch(
+    root_cgroup_id: CgroupId,
+    after_id: &mut Option<CgroupId>,
+    out: &mut [CgroupId],
+) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let registry = CGROUP_REGISTRY.read();
+    let range = match *after_id {
+        Some(prev) => (
+            core::ops::Bound::Excluded(prev),
+            core::ops::Bound::Unbounded,
+        ),
+        None => (core::ops::Bound::Unbounded, core::ops::Bound::Unbounded),
+    };
+    for (&id, node) in registry.range(range) {
+        if node.deleted.load(Ordering::Acquire) {
+            continue;
+        }
+        if is_in_cgroup_subtree(node, root_cgroup_id) {
+            out[count] = id;
+            count += 1;
+            *after_id = Some(id);
+            if count >= out.len() {
+                break;
+            }
+        }
+    }
+    count
+}
+
+/// Collect `cgroup_id` and its live descendants into `out` without heap allocation.
+pub fn collect_subtree_ids(cgroup_id: CgroupId, out: &mut [CgroupId]) -> usize {
+    let mut cursor = None;
+    collect_subtree_ids_batch(cgroup_id, &mut cursor, out)
+}
+
+/// Proactively reclaim up to `target_bytes` from `cgroup_id` and its complete
+/// subtree (Linux cgroup v2 `memory.reclaim` / `memory.high` local reclaim),
+/// traversing arbitrarily wide subtrees in bounded zero-heap batches.
+///
+/// Reclaims clean file-cache pages first, then swaps out cold anonymous pages
+/// and cold `tmpfs`/shmem pages belonging to the subtree. Returns the number of
+/// bytes actually reclaimed.
+pub fn reclaim_cgroup_memory(cgroup_id: CgroupId, target_bytes: u64) -> Result<u64, CgroupError> {
+    let cgroup = lookup_cgroup(cgroup_id).ok_or(CgroupError::NotFound)?;
+    if cgroup.deleted.load(Ordering::Acquire) {
+        return Err(CgroupError::NotFound);
+    }
+    if cgroup_id != 0 && !cgroup.controllers.contains(CgroupControllers::MEMORY) {
+        return Err(CgroupError::ControllerDisabled);
+    }
+    if target_bytes == 0 {
+        return Ok(0);
+    }
+
+    const MAX_PAGES_PER_RECLAIM: usize = 4096;
+    let target_pages = usize::try_from(target_bytes.div_ceil(mm::PAGE_SIZE as u64))
+        .unwrap_or(MAX_PAGES_PER_RECLAIM)
+        .clamp(1, MAX_PAGES_PER_RECLAIM);
+
+    const SUBTREE_BATCH_CAP: usize = 64;
+    let mut ids = [0u64; SUBTREE_BATCH_CAP];
+    let mut reclaimed_pages = 0usize;
+
+    // Pass 1: clean page-cache pages across the complete subtree.
+    let mut cursor = None;
+    loop {
+        if reclaimed_pages >= target_pages {
+            break;
+        }
+        let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
+        if n == 0 {
+            break;
+        }
+        let file_reclaimed =
+            mm::page_cache::reclaim_cgroup_subtree_pages(&ids[..n], target_pages - reclaimed_pages);
+        reclaimed_pages = reclaimed_pages.saturating_add(file_reclaimed);
+        if n < SUBTREE_BATCH_CAP {
+            break;
+        }
+    }
+
+    // Pass 2: if still short and swap is active, swap out cold anonymous pages across the subtree.
+    if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+        let mut cursor = None;
+        loop {
+            if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+                break;
+            }
+            let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
+            if n == 0 {
+                break;
+            }
+            let anon_swapped = crate::swap::swap_out_cgroup_subtree_anon(
+                &ids[..n],
+                target_pages - reclaimed_pages,
+            );
+            reclaimed_pages = reclaimed_pages.saturating_add(anon_swapped);
+            if n < SUBTREE_BATCH_CAP {
+                break;
+            }
+        }
+    }
+
+    // Pass 3: if still short and swap is active, swap out cold tmpfs/shmem pages across the subtree.
+    if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+        let mut cursor = None;
+        loop {
+            if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+                break;
+            }
+            let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
+            if n == 0 {
+                break;
+            }
+            let (shmem_swapped, _) = crate::swap::reclaim_shmem_pages(
+                Some(&ids[..n]),
+                target_pages - reclaimed_pages,
+                true,
+            );
+            reclaimed_pages = reclaimed_pages.saturating_add(shmem_swapped);
+            if n < SUBTREE_BATCH_CAP {
+                break;
+            }
+        }
+    }
+
+    if reclaimed_pages > 0 {
+        mm::reclaim::record_memcg_reclaimed(reclaimed_pages as u64);
+    }
+
+    Ok((reclaimed_pages as u64).saturating_mul(mm::PAGE_SIZE as u64))
+}
+
+fn reclaim_over_high_cgroup(cg_id: CgroupId) -> usize {
+    const MAX_HIGH_EXCESS_BYTES: u64 = 16 * 1024 * 1024;
+    let Some(cg) = lookup_cgroup(cg_id) else {
+        return 0;
+    };
+    if cg.deleted.load(Ordering::Acquire) {
+        return 0;
+    }
+    let (_, high_opt) = cg.memory_limits_atomic();
+    let Some(high) = high_opt else {
+        return 0;
+    };
+    let cur = cg.stats.memory_current.load(Ordering::Acquire);
+    if cur <= high {
+        return 0;
+    }
+    let excess = (cur - high).min(MAX_HIGH_EXCESS_BYTES);
+    match reclaim_cgroup_memory(cg_id, excess) {
+        Ok(reclaimed_bytes) => (reclaimed_bytes / mm::PAGE_SIZE as u64) as usize,
+        Err(_) => 0,
+    }
+}
+
+/// Drain pending over-`memory.high` cgroups in safe lock-free `kswapd0` context,
+/// reclaiming each cgroup's excess over `memory.high`. If the lock-free queue
+/// overflowed, performs a bounded full-registry rescan so no cgroup is dropped.
+pub fn drain_pending_high_reclaim_cgroups() -> usize {
+    let had_pending = HIGH_RECLAIM_PENDING.swap(false, Ordering::AcqRel);
+    let had_overflow = HIGH_RECLAIM_OVERFLOW.swap(false, Ordering::AcqRel);
+    if !had_pending && !had_overflow {
+        return 0;
+    }
+    let mut total_pages = 0usize;
+    for slot in &HIGH_RECLAIM_SLOTS {
+        let encoded = slot.swap(0, Ordering::AcqRel);
+        if encoded == 0 {
+            continue;
+        }
+        let cg_id = encoded.wrapping_sub(1);
+        total_pages = total_pages.saturating_add(reclaim_over_high_cgroup(cg_id));
+    }
+    if had_overflow {
+        const SCAN_BATCH: usize = 16;
+        let mut after_id: Option<CgroupId> = None;
+        loop {
+            let mut batch = [0u64; SCAN_BATCH];
+            let mut len = 0usize;
+            {
+                let registry = CGROUP_REGISTRY.read();
+                let range = match after_id {
+                    Some(prev) => (
+                        core::ops::Bound::Excluded(prev),
+                        core::ops::Bound::Unbounded,
+                    ),
+                    None => (core::ops::Bound::Unbounded, core::ops::Bound::Unbounded),
+                };
+                for (&id, node) in registry.range(range) {
+                    after_id = Some(id);
+                    if node.deleted.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (_, high_opt) = node.memory_limits_atomic();
+                    if let Some(high) = high_opt {
+                        if node.stats.memory_current.load(Ordering::Acquire) > high {
+                            batch[len] = id;
+                            len += 1;
+                            if len >= SCAN_BATCH {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if len == 0 {
+                break;
+            }
+            for &cg_id in &batch[..len] {
+                total_pages = total_pages.saturating_add(reclaim_over_high_cgroup(cg_id));
+            }
+            if len < SCAN_BATCH {
+                break;
+            }
+        }
+    }
+    total_pages
+}
+
+fn page_cache_memcg_protection_bridge(cgroup_id: u64) -> mm::page_cache::MemcgProtection {
+    match memory_protection_state(cgroup_id) {
+        MemoryProtection::None => mm::page_cache::MemcgProtection::None,
+        MemoryProtection::LowProtected => mm::page_cache::MemcgProtection::Low,
+        MemoryProtection::MinProtected => mm::page_cache::MemcgProtection::Min,
+    }
+}
+
+/// Wire `kernel_core::cgroup`'s `memory.min` / `memory.low` protection state and
+/// breach counter into `mm::PAGE_CACHE` global reclaim.
+pub fn register_page_cache_protection_hooks() {
+    mm::page_cache::register_memcg_protection_hooks(
+        page_cache_memcg_protection_bridge,
+        record_memory_low_event,
+    );
 }
 
 /// Handle a cgroup v2 OOM kill event (allocation-free, try-lock only):
@@ -10092,5 +10427,73 @@ mod cgroup_limit_tests {
         delete_cgroup(other.id()).expect("delete other");
         delete_cgroup(parent.id()).expect("delete parent");
         assert_eq!(ANY_CGROUP_FROZEN.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn memcg_subtree_reclaim_and_high_breach_queue_reclaim_only_target_subtree() {
+        let parent = create_cgroup(0, CgroupControllers::MEMORY).expect("parent");
+        let child = create_cgroup(parent.id(), CgroupControllers::MEMORY).expect("child");
+        let sibling = create_cgroup(0, CgroupControllers::MEMORY).expect("sibling");
+
+        // Subtree collection includes parent + child and excludes sibling.
+        let mut ids = [0u64; 16];
+        let n = collect_subtree_ids(parent.id(), &mut ids);
+        assert_eq!(n, 2);
+        assert!(ids[..n].contains(&parent.id()));
+        assert!(ids[..n].contains(&child.id()));
+        assert!(!ids[..n].contains(&sibling.id()));
+
+        // Populate PAGE_CACHE entries owned by child and sibling.
+        let inode_child = 0x9900_0001u64;
+        let inode_sib = 0x9900_0002u64;
+        let p_child = mm::find_or_create_page(
+            inode_child,
+            0,
+            child.id(),
+            |cg, bytes| try_charge_memory(cg, bytes).is_ok(),
+            uncharge_memory,
+            || Some(0x9100),
+        )
+        .expect("child cache page");
+        p_child.set_state(mm::PageState::Uptodate);
+        drop(p_child);
+
+        let p_sib = mm::find_or_create_page(
+            inode_sib,
+            0,
+            sibling.id(),
+            |cg, bytes| try_charge_memory(cg, bytes).is_ok(),
+            uncharge_memory,
+            || Some(0x9101),
+        )
+        .expect("sibling cache page");
+        p_sib.set_state(mm::PageState::Uptodate);
+        drop(p_sib);
+
+        // Proactive memory.reclaim on `parent` reclaims child's page without touching sibling.
+        let before = mm::reclaim::vmstat_snapshot().memcg_reclaimed;
+        let reclaimed = reclaim_cgroup_memory(parent.id(), 4096).expect("reclaim parent");
+        assert_eq!(reclaimed, 4096);
+        assert!(mm::PAGE_CACHE.find_get_page(inode_child, 0).is_none());
+        assert!(mm::PAGE_CACHE.find_get_page(inode_sib, 0).is_some());
+        assert!(mm::reclaim::vmstat_snapshot().memcg_reclaimed > before);
+
+        // Breaching memory.high enqueues the cgroup for asynchronous kswapd0 reclaim.
+        sibling
+            .set_limit(CgroupLimits {
+                memory_high: Some(1024),
+                ..Default::default()
+            })
+            .expect("set sibling memory.high");
+        assert!(try_charge_memory(sibling.id(), 4096).is_ok());
+        assert!(has_pending_high_reclaim());
+        let drained = drain_pending_high_reclaim_cgroups();
+        assert!(drained >= 1);
+        assert!(mm::PAGE_CACHE.find_get_page(inode_sib, 0).is_none());
+
+        uncharge_memory(sibling.id(), 4096);
+        delete_cgroup(child.id()).expect("delete child");
+        delete_cgroup(parent.id()).expect("delete parent");
+        delete_cgroup(sibling.id()).expect("delete sibling");
     }
 }

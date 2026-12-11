@@ -173,6 +173,7 @@ pub fn init_kswapd() -> Result<(), KthreadError> {
                 *slot = Some(handle);
             }
             KSWAPD_PID.store(pid, Ordering::Release);
+            crate::cgroup::register_page_cache_protection_hooks();
             mm::reclaim::register_kswapd_wakeup_hook(wakeup_kswapd);
             KSWAPD_TRANSITIONING.store(false, Ordering::Release);
             Ok(())
@@ -343,6 +344,12 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     {
         let epoch = waitq.wake_epoch();
         let wake_requested = KSWAPD_WAKE_PENDING.swap(false, Ordering::AcqRel);
+        if crate::cgroup::has_pending_high_reclaim() {
+            let high_freed = crate::cgroup::drain_pending_high_reclaim_cgroups();
+            if high_freed > 0 {
+                KSWAPD_PAGES_RECLAIMED.fetch_add(high_freed as u64, Ordering::Relaxed);
+            }
+        }
         let mem_stats = mm::FrameAllocator::new().stats();
         let wm = mm::reclaim::ZoneWatermarks::from_total_pages(mem_stats.total_physical_pages);
         let below_low = wm.needs_kswapd(mem_stats.free_physical_pages);
@@ -452,19 +459,25 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let mut freed = 0usize;
                 let mut anon_evict_scanned = 0usize;
                 let mut anon_more_work = false;
+                let mut anon_low_skipped = 0usize;
+                let mut anon_cands = [0u64; KSWAPD_ANON_SWAP_BATCH_CAP];
+                let mut anon_cand_len = 0usize;
                 if has_swap && swappiness > 0 && anon_evict_budget > 0 {
-                    let mut cands = [0u64; KSWAPD_ANON_SWAP_BATCH_CAP];
                     let scan = mm::reclaim::lru_scan_inactive_anon_candidates(
                         anon_evict_budget,
-                        &mut cands,
+                        &mut anon_cands,
                     );
                     anon_evict_scanned = scan.scanned;
+                    anon_cand_len = scan.candidates;
                     anon_more_work = !scan.exhausted || scan.promoted > 0;
-                    if scan.candidates > 0 {
-                        let (_attempted, swapped) = crate::swap::swap_out_inactive_anon_candidates(
-                            &cands[..scan.candidates],
-                            target,
-                        );
+                    if anon_cand_len > 0 {
+                        let (_attempted, swapped, low_sk) =
+                            crate::swap::swap_out_inactive_anon_candidates_with_low(
+                                &anon_cands[..anon_cand_len],
+                                target,
+                                false,
+                            );
+                        anon_low_skipped = low_sk;
                         if swapped > 0 {
                             lru_stolen = lru_stolen.saturating_add(swapped);
                             freed = freed.saturating_add(swapped);
@@ -483,9 +496,70 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
                 let evict_budget = file_budget.saturating_sub(aged_scanned);
                 let file_target = target.saturating_sub(freed);
-                let out = mm::page_cache::reclaim_pages_budgeted(file_target, evict_budget, false);
+                let out = mm::page_cache::reclaim_pages_budgeted_with_low(
+                    file_target,
+                    evict_budget,
+                    false,
+                    false,
+                );
                 lru_stolen = lru_stolen.saturating_add(out.reclaimed);
                 freed = freed.saturating_add(out.reclaimed);
+
+                // Pass 1 tmpfs/shmem swap-out (honoring memory.min / memory.low)
+                // when file + anon reclaim did not satisfy `target`.
+                let mut shmem_low_skipped = 0usize;
+                if freed < target && has_swap && swappiness > 0 {
+                    let (shmem_swapped, s_low) =
+                        crate::swap::reclaim_shmem_pages(None, target - freed, false);
+                    shmem_low_skipped = s_low;
+                    if shmem_swapped > 0 {
+                        lru_stolen = lru_stolen.saturating_add(shmem_swapped);
+                        freed = freed.saturating_add(shmem_swapped);
+                    }
+                }
+
+                // Pass 2 (`memory.low` best-effort breach fallback while STILL
+                // strictly sparing `memory.min`-protected cgroups): only entered
+                // when unprotected reclaim could not meet `target`.
+                let mut extra_file_scanned = 0usize;
+                if freed < target
+                    && (out.low_protected_skipped > 0
+                        || anon_low_skipped > 0
+                        || shmem_low_skipped > 0)
+                {
+                    if out.low_protected_skipped > 0 && evict_budget > 0 {
+                        let out2 = mm::page_cache::reclaim_pages_budgeted_with_low(
+                            target - freed,
+                            evict_budget,
+                            false,
+                            true,
+                        );
+                        extra_file_scanned = extra_file_scanned.saturating_add(out2.scanned);
+                        lru_stolen = lru_stolen.saturating_add(out2.reclaimed);
+                        freed = freed.saturating_add(out2.reclaimed);
+                    }
+                    if freed < target && anon_low_skipped > 0 && anon_cand_len > 0 {
+                        let (_att2, swapped2, _) =
+                            crate::swap::swap_out_inactive_anon_candidates_with_low(
+                                &anon_cands[..anon_cand_len],
+                                target - freed,
+                                true,
+                            );
+                        if swapped2 > 0 {
+                            lru_stolen = lru_stolen.saturating_add(swapped2);
+                            freed = freed.saturating_add(swapped2);
+                            KSWAPD_ANON_SWAPPED_OUT.fetch_add(swapped2 as u64, Ordering::Relaxed);
+                        }
+                    }
+                    if freed < target && shmem_low_skipped > 0 && has_swap && swappiness > 0 {
+                        let (shmem_swapped2, _) =
+                            crate::swap::reclaim_shmem_pages(None, target - freed, true);
+                        if shmem_swapped2 > 0 {
+                            lru_stolen = lru_stolen.saturating_add(shmem_swapped2);
+                            freed = freed.saturating_add(shmem_swapped2);
+                        }
+                    }
+                }
 
                 if freed < target {
                     freed = freed.saturating_add(mm::reclaim_slab_caches_budgeted(target - freed));
@@ -500,6 +574,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     || flushed > 0;
                 let file_scanned = aged_scanned
                     .saturating_add(out.scanned)
+                    .saturating_add(extra_file_scanned)
                     .saturating_add(anon_evict_scanned);
                 KswapdBatchOutcome {
                     total_scanned: anon_aged_scanned.saturating_add(file_scanned),

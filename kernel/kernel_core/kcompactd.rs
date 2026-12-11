@@ -68,6 +68,7 @@ static KCOMPACTD_LAST_POLL_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 static KCOMPACTD_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 static KCOMPACTD_PASSES: AtomicU64 = AtomicU64::new(0);
 static KCOMPACTD_PAGES_MIGRATED: AtomicU64 = AtomicU64::new(0);
+static KCOMPACTD_FILE_PAGES_MIGRATED: AtomicU64 = AtomicU64::new(0);
 static KCOMPACTD_BLOCKS_COALESCED: AtomicU64 = AtomicU64::new(0);
 static KCOMPACTD_MIGRATION_FAILED: AtomicU64 = AtomicU64::new(0);
 
@@ -101,6 +102,7 @@ pub struct KcompactdStats {
     pub wakeups: u64,
     pub passes: u64,
     pub pages_migrated: u64,
+    pub file_pages_migrated: u64,
     pub blocks_coalesced: u64,
     pub migration_failed: u64,
 }
@@ -138,6 +140,7 @@ pub fn kcompactd_stats() -> KcompactdStats {
         wakeups: KCOMPACTD_WAKEUPS.load(Ordering::Relaxed),
         passes: KCOMPACTD_PASSES.load(Ordering::Relaxed),
         pages_migrated: KCOMPACTD_PAGES_MIGRATED.load(Ordering::Relaxed),
+        file_pages_migrated: KCOMPACTD_FILE_PAGES_MIGRATED.load(Ordering::Relaxed),
         blocks_coalesced: KCOMPACTD_BLOCKS_COALESCED.load(Ordering::Relaxed),
         migration_failed: KCOMPACTD_MIGRATION_FAILED.load(Ordering::Relaxed),
     }
@@ -204,6 +207,60 @@ fn rmap_sole_private_anon_4k(phys: u64) -> Option<(u64, usize)> {
         return None;
     }
     Some((entry.as_id, entry.va))
+}
+
+/// Return `true` iff `phys` has zero user page-table reverse mappings and is
+/// currently backed by a clean, `Uptodate`, unpinned `PAGE_CACHE` file page.
+#[inline]
+fn is_clean_migratable_file_page(phys: u64) -> bool {
+    if phys == 0 || (phys & 0xfff) != 0 {
+        return false;
+    }
+    let mut entries = [mm::RmapEntry {
+        phys_addr: 0,
+        as_id: 0,
+        va: 0,
+        flags: 0,
+    }; 1];
+    let res = mm::rmap_collect_for_frame_checked(phys, &mut entries);
+    if res.incomplete || res.total_matching != 0 {
+        return false;
+    }
+    mm::PAGE_CACHE.is_clean_migratable_pfn(phys / mm::PAGE_SIZE as u64)
+}
+
+/// Migrate a clean, unmapped, unpinned `PAGE_CACHE` file frame at `src_phys`
+/// into `dst_frame`, releasing `src_phys` back to buddy on commit (or freeing
+/// `dst_frame` on abort/ineligibility).
+pub fn migrate_file_page(src_phys: u64, dst_frame: PhysFrame<Size4KiB>) -> MigrateOutcome {
+    let dst_phys = dst_frame.start_address().as_u64();
+    if src_phys == 0 || (src_phys & 0xfff) != 0 || src_phys == dst_phys {
+        mm::buddy_allocator::free_physical_pages_batch(&[dst_frame]);
+        return MigrateOutcome::NotEligible;
+    }
+    let mut entries = [mm::RmapEntry {
+        phys_addr: 0,
+        as_id: 0,
+        va: 0,
+        flags: 0,
+    }; 1];
+    let res = mm::rmap_collect_for_frame_checked(src_phys, &mut entries);
+    if res.incomplete || res.total_matching != 0 {
+        mm::buddy_allocator::free_physical_pages_batch(&[dst_frame]);
+        return MigrateOutcome::NotEligible;
+    }
+    let src_pfn = src_phys / mm::PAGE_SIZE as u64;
+    let dst_pfn = dst_phys / mm::PAGE_SIZE as u64;
+    if mm::PAGE_CACHE.migrate_clean_page_frame(src_pfn, dst_pfn) {
+        let src_frame = PhysFrame::containing_address(PhysAddr::new(src_phys));
+        mm::buddy_allocator::free_physical_pages_batch(&[src_frame]);
+        KCOMPACTD_FILE_PAGES_MIGRATED.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+        mm::reclaim::record_compact_file_migrated(1);
+        MigrateOutcome::Migrated
+    } else {
+        mm::buddy_allocator::free_physical_pages_batch(&[dst_frame]);
+        MigrateOutcome::NotEligible
+    }
 }
 
 /// Check whether `va` inside `mm` belongs to an eligible private anonymous VMA
@@ -858,12 +915,12 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
         }
 
         // Pre-screen: when the entire block's allocated order-0 set fits in `cands`,
-        // verify every frame is a movable sole-owner private anon 4 KiB page before
-        // migrating any of them, avoiding futile copies out of a kernel-pinned block.
+        // verify every frame is a movable sole-owner private anon 4 KiB page OR a
+        // clean unpinned PAGE_CACHE file page before migrating any of them.
         if scan.total_order0_in_block <= scan.candidate_count {
-            let all_movable = cands[..scan.candidate_count]
-                .iter()
-                .all(|&phys| rmap_sole_private_anon_4k(phys).is_some());
+            let all_movable = cands[..scan.candidate_count].iter().all(|&phys| {
+                rmap_sole_private_anon_4k(phys).is_some() || is_clean_migratable_file_page(phys)
+            });
             if !all_movable {
                 scan_window = 1;
                 continue;
@@ -879,7 +936,9 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
             {
                 break;
             }
-            if rmap_sole_private_anon_4k(src_phys).is_none() {
+            let is_anon = rmap_sole_private_anon_4k(src_phys).is_some();
+            let is_file = !is_anon && is_clean_migratable_file_page(src_phys);
+            if !is_anon && !is_file {
                 scan_window = 1;
                 break;
             }
@@ -892,7 +951,12 @@ pub fn run_kcompactd_pass(target_order: usize) -> CompactionPassOutcome {
             ) else {
                 break;
             };
-            match migrate_anon_page(src_phys, dst_frame) {
+            let outcome = if is_anon {
+                migrate_anon_page(src_phys, dst_frame)
+            } else {
+                migrate_file_page(src_phys, dst_frame)
+            };
+            match outcome {
                 MigrateOutcome::Migrated => {
                     total_migrated += 1;
                     block_migrated += 1;
