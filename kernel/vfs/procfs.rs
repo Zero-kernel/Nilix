@@ -6385,6 +6385,12 @@ impl ProcSysKernelDirInode {
                 content: "40\n",
                 _heap_charge: Some(charge),
             })?),
+            "tainted" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 79,
+                content: "0\n",
+                _heap_charge: Some(charge),
+            })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -6573,6 +6579,14 @@ impl Inode for ProcSysKernelDirInode {
                     name: crate::types::try_dirent_name("random")?,
                     ino: 42,
                     file_type: FileType::Directory,
+                },
+            ))),
+            17 => Ok(Some((
+                18,
+                DirEntry {
+                    name: crate::types::try_dirent_name("tainted")?,
+                    ino: 79,
+                    file_type: FileType::Regular,
                 },
             ))),
             _ => Ok(None),

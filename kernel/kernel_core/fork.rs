@@ -4830,12 +4830,13 @@ unsafe fn handle_shared_page_fault_locked(
     if mm_state.fork_in_progress || entry.has_transient() {
         return SharedFaultResult::Busy;
     }
+    let region_prot = region.prot();
     if !entry.is_shared()
         || entry.is_prot_none()
         || entry.len() != region.page_count * SHARED_FAULT_PAGE_SIZE as usize
-        || entry.prot_read() != (region.prot & 1 != 0)
-        || entry.prot_write() != (region.prot & 2 != 0)
-        || entry.prot_exec() != (region.prot & 4 != 0)
+        || entry.prot_read() != (region_prot & 1 != 0)
+        || entry.prot_write() != (region_prot & 2 != 0)
+        || entry.prot_exec() != (region_prot & 4 != 0)
     {
         return SharedFaultResult::NotShared;
     }
@@ -4862,8 +4863,8 @@ unsafe fn handle_shared_page_fault_locked(
             Some(Some((phys, flags))) => {
                 let matches = existing.is_some_and(|page| page.phys_addr == phys.as_u64() as usize)
                     && flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
-                    && flags.contains(PageTableFlags::WRITABLE) == (region.prot & 2 != 0)
-                    && flags.contains(PageTableFlags::NO_EXECUTE) == (region.prot & 4 == 0);
+                    && flags.contains(PageTableFlags::WRITABLE) == (region_prot & 2 != 0)
+                    && flags.contains(PageTableFlags::NO_EXECUTE) == (region_prot & 4 == 0);
                 if matches {
                     mm::tlb_shootdown::flush_page_local(virt);
                     return SharedFaultResult::Handled;
@@ -4903,10 +4904,10 @@ unsafe fn handle_shared_page_fault_locked(
 
         let flags = {
             let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-            if region.prot & 0x2 != 0 {
+            if region_prot & 0x2 != 0 {
                 flags.insert(PageTableFlags::WRITABLE);
             }
-            if region.prot & 0x4 == 0 {
+            if region_prot & 0x4 == 0 {
                 flags.insert(PageTableFlags::NO_EXECUTE);
             }
             flags
@@ -6410,13 +6411,44 @@ pub struct SharedAnonRegion {
     pub base: usize,
     pub page_count: usize,
     pub page_offset: usize,
-    pub prot: i32,
+    prot: core::sync::atomic::AtomicI32,
     backing: Arc<SharedAnonPages>,
     /// Set for SysV SHM attachments (`shmat`); `Drop` calls `shm_on_detach`.
     pub shm_id: Option<i32>,
 }
 
 impl SharedAnonRegion {
+    #[inline]
+    pub fn prot(&self) -> i32 {
+        self.prot.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_prot(&self, prot: i32) {
+        self.prot.store(prot, Ordering::Release);
+    }
+
+    /// Split a sub-slice of a non-SHM shared anonymous region, sharing the same
+    /// underlying [`SharedAnonPages`] backing.
+    pub fn try_slice(
+        &self,
+        base: usize,
+        rel_page_offset: usize,
+        page_count: usize,
+    ) -> Result<Arc<Self>, ()> {
+        if self.shm_id.is_some() {
+            return Err(());
+        }
+        let abs_offset = self.page_offset.checked_add(rel_page_offset).ok_or(())?;
+        Self::try_new_from_backing_slice(
+            base,
+            abs_offset,
+            page_count,
+            self.prot(),
+            Arc::clone(&self.backing),
+            None,
+        )
+    }
     pub fn try_new(base: usize, length: usize, prot: i32) -> Result<Arc<Self>, ()> {
         let backing = SharedAnonPages::try_new(length)?;
         Self::try_new_from_backing(base, prot, backing, None)
@@ -6451,7 +6483,7 @@ impl SharedAnonRegion {
             base,
             page_count,
             page_offset,
-            prot,
+            prot: core::sync::atomic::AtomicI32::new(prot),
             backing,
             shm_id,
         })
@@ -6466,7 +6498,7 @@ impl SharedAnonRegion {
             base: self.base,
             page_count: self.page_count,
             page_offset: self.page_offset,
-            prot: self.prot,
+            prot: core::sync::atomic::AtomicI32::new(self.prot()),
             backing: Arc::clone(&self.backing),
             shm_id: self.shm_id,
         })

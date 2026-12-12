@@ -7613,15 +7613,26 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 }
             }
             if entry.is_shared() {
-                if !entry.is_file() || is_target_prot_none {
-                    return Err(SyscallError::EOPNOTSUPP);
-                }
-                if (prot & PROT_WRITE) != 0 {
-                    let Some(fr) = mm.file_regions.get(&base) else {
-                        return Err(SyscallError::EACCES);
+                if entry.is_file() {
+                    if is_target_prot_none {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    if (prot & PROT_WRITE) != 0 {
+                        let Some(fr) = mm.file_regions.get(&base) else {
+                            return Err(SyscallError::EACCES);
+                        };
+                        if !fr.backing.is_writable() {
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
+                } else {
+                    let Some(sr) = mm.shared_regions.get(&base) else {
+                        return Err(SyscallError::EFAULT);
                     };
-                    if !fr.backing.is_writable() {
-                        return Err(SyscallError::EACCES);
+                    if sr.shm_id.is_some()
+                        && (base < addr || base.saturating_add(entry.len()) > end)
+                    {
+                        return Err(SyscallError::EOPNOTSUPP);
                     }
                 }
             }
@@ -7709,20 +7720,22 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             .ok_or(SyscallError::ENOMEM)?;
 
         // Support in-place `mprotect(PT_GNU_RELRO, PROT_READ)` on loaded
-        // ELF `PT_LOAD` segments (main executable + `PT_INTERP` dynamic linker).
-        // Only non-PROT_NONE permission updates are allowed here so ELF frame
-        // ownership and `elf_charged_bytes` remain completely invariant.
-        if overlapping_region_count == 0
-            && !is_target_prot_none
-            && mm
-                .elf_segments
-                .as_deref()
-                .is_some_and(|segs| elf_segments_cover(segs, addr, end))
-        {
-            // Loaded ELF segments always enforce W^X (returning EACCES under
-            // MDWE when !strict_wx, EPERM under strict W^X).
-            check_mprotect_wx_policy(strict_wx, mdwe_flags, prot, true, false)?;
-            let has_demand_elf = mm.elf_demand_segments.is_some();
+        // ELF `PT_LOAD` segments (main executable + `PT_INTERP` dynamic linker),
+        // as well as committed `brk` heap pages (`[brk_start_page, brk_aligned)`).
+        // Only non-PROT_NONE permission updates are allowed here so frame
+        // ownership and `elf_charged_bytes`/`brk` accounting stay invariant.
+        let brk_hi = (mm.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        let brk_lo = mm.brk_start & !(PAGE_SIZE - 1);
+        let covers_brk = mm.brk_start != 0 && brk_hi > brk_lo && addr >= brk_lo && end <= brk_hi;
+        let covers_elf = mm
+            .elf_segments
+            .as_deref()
+            .is_some_and(|segs| elf_segments_cover(segs, addr, end));
+        if overlapping_region_count == 0 && !is_target_prot_none && (covers_elf || covers_brk) {
+            // Loaded ELF segments / brk heap always enforce W^X (returning EACCES
+            // under MDWE when !strict_wx, EPERM under strict W^X).
+            check_mprotect_wx_policy(strict_wx, mdwe_flags, prot, covers_elf, covers_brk)?;
+            let has_demand_elf = covers_elf && mm.elf_demand_segments.is_some();
             drop(mm);
             drop(proc);
             if has_demand_elf {
@@ -7744,7 +7757,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // order) and re-read `mm.mdwe_flags` to close concurrent PR_SET_MDWE races.
             let mm_guard = mm_arc.lock();
             let live_mdwe_flags = mm_guard.mdwe_flags;
-            check_mprotect_wx_policy(strict_wx, live_mdwe_flags, prot, true, false)?;
+            check_mprotect_wx_policy(strict_wx, live_mdwe_flags, prot, covers_elf, covers_brk)?;
             let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
             let res: Result<(), SyscallError> = unsafe {
                 with_current_manager(VirtAddr::new(0), |manager| {
@@ -7799,9 +7812,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             .try_reserve(classification_capacity)
             .map_err(|_| SyscallError::ENOMEM)?;
 
-        // Reuse the unified boundary splitter so `mmap_regions` and
-        // `file_regions` stay strictly synchronized across partial `mprotect`.
-        split_mmap_boundaries(&mut mm, addr, end, true)?;
+        // Reuse the unified boundary splitter so `mmap_regions`, `file_regions`,
+        // and non-SHM `shared_regions` stay strictly synchronized across partial `mprotect`.
+        split_mmap_boundaries(&mut mm, addr, end, false)?;
         // Any split/flag transition below may add or remove lazy-anon VMAs.
         mm.invalidate_lazy_anon_cache();
 
@@ -8012,6 +8025,27 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     // still PROT_NONE, so it omitted this region).
                     mm.note_lazy_anon_inserted(region_base, region_len);
                     mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(region_len as u64);
+                    PathAPlan::LazyDone
+                } else if entry_copy.is_shared() && !entry_copy.is_file() {
+                    // Shared anonymous PROT_NONE -> real upgrade: demand-paged via
+                    // SharedAnonRegion (per-page cgroup charge occurs on fault).
+                    let Some(sr) = mm.shared_regions.get(&region_base).cloned() else {
+                        drop(mm);
+                        drop(proc);
+                        cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                        return Err(SyscallError::EFAULT);
+                    };
+                    let preserved = entry_copy.committed_flags_excluding_prot();
+                    let next_entry =
+                        MmapEntry::from_len_flags(region_len, preserved | new_prot_flags);
+                    debug_validate_mmap_entry(next_entry);
+                    sr.set_prot(prot);
+                    if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
+                        *slot = next_entry;
+                    }
+                    drop(mm);
+                    drop(proc);
+                    cgroup::uncharge_memory(cgroup_id, region_len as u64);
                     PathAPlan::LazyDone
                 } else {
                     // Eager path (file-backed, shared, mlocked, MCL_FUTURE, or
@@ -8270,7 +8304,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // Step 1: Claim the live entry under the lock, re-validating against
             // the Phase-0 snapshot (the lock was free since classification, so a
             // racing op may have demoted / removed / split it in between).
-            let claimed = {
+            let claimed_shared_anon: Option<bool> = {
                 let mut mm = mm_arc.lock();
                 if mm.fork_in_progress {
                     return Err(SyscallError::EAGAIN);
@@ -8279,25 +8313,73 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     Some(entry) => {
                         if entry.is_prot_none() {
                             // A concurrent mprotect already demoted + uncharged it.
-                            false
+                            None
                         } else if entry.has_transient() {
                             // Another in-flight op (munmap / mprotect) owns it and
                             // will account for it. POSIX permits partial success.
-                            false
+                            None
                         } else if entry.len() != region_len {
                             // Region was split/resized in the window;
                             // the stale Phase-0 length no longer matches the live
                             // entry. Skip rather than rewrite a mismatched length.
-                            false
+                            None
                         } else {
+                            let is_shared_anon = entry.is_shared() && !entry.is_file();
                             entry.set_pending_mprotect();
-                            true
+                            Some(is_shared_anon)
                         }
                     }
-                    None => false, // a concurrent munmap removed + uncharged it.
+                    None => None, // a concurrent munmap removed + uncharged it.
                 }
             };
-            if !claimed {
+            let Some(is_shared_anon) = claimed_shared_anon else {
+                continue;
+            };
+            if is_shared_anon {
+                // Shared anonymous real -> PROT_NONE: unmap present leaf PTEs
+                // WITHOUT freeing SharedAnonPages backing frames, flush TLB,
+                // and mark both VMA and SharedAnonRegion PROT_NONE.
+                let mut removed_any = false;
+                let mut chunk_off = 0usize;
+                while chunk_off < region_len {
+                    let chunk_base = region_base + chunk_off;
+                    let chunk_len = (region_len - chunk_off).min(mm::HUGE_PAGE_2M_SIZE);
+                    let chunk_removed = unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            let mut removed_count = 0usize;
+                            manager.unmap_user_range_no_flush(
+                                VirtAddr::new(chunk_base as u64),
+                                chunk_len,
+                                |_, _| {
+                                    removed_count += 1;
+                                },
+                            );
+                            removed_count
+                        })
+                    };
+                    if chunk_removed > 0 {
+                        removed_any = true;
+                    }
+                    chunk_off += chunk_len;
+                }
+                if removed_any {
+                    mm::flush_current_as_range(VirtAddr::new(region_base as u64), region_len);
+                }
+                let mut mm = mm_arc.lock();
+                if let Some(old) = mm.mmap_regions.get(&region_base).copied() {
+                    if old.is_pending_mprotect() {
+                        let live_len = old.len();
+                        if let Some(sr) = mm.shared_regions.get(&region_base) {
+                            sr.set_prot(PROT_NONE);
+                        }
+                        if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
+                            *slot = MmapEntry::from_len_flags(
+                                live_len,
+                                MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED,
+                            );
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -8923,6 +9005,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             debug_assert!(len_with_flags.is_pending_mprotect());
             len_with_flags.rewrite_prot_bits(new_prot_flags);
             len_with_flags.clear_pending_mprotect();
+        }
+        for (_, sr) in mm.shared_regions.range(addr..end) {
+            sr.set_prot(prot);
         }
         pte_reservation.armed = false;
     }
@@ -10814,12 +10899,82 @@ fn split_mmap_boundaries(
         }
     }
 
+    // Pre-build any SharedAnonRegion slices fallibly before mutating maps.
+    let mut prev_shared_slices: Option<(
+        Arc<crate::fork::SharedAnonRegion>,
+        Arc<crate::fork::SharedAnonRegion>,
+        Option<Arc<crate::fork::SharedAnonRegion>>,
+    )> = None;
+    if let Some((prev_base, prev_lf)) = preceding {
+        if prev_needs_split && prev_lf.is_shared() && !prev_lf.is_file() {
+            let orig = mm
+                .shared_regions
+                .get(&prev_base)
+                .ok_or(SyscallError::EFAULT)?;
+            if orig.shm_id.is_some() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let prev_len = mmap_region_len(prev_lf);
+            let prev_end = prev_base.saturating_add(prev_len);
+            let left_len = addr - prev_base;
+            let tail_end = prev_end.min(end);
+            let tail_len = tail_end - addr;
+            let left_sr = orig
+                .try_slice(prev_base, 0, left_len / PAGE_SIZE)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mid_sr = orig
+                .try_slice(addr, left_len / PAGE_SIZE, tail_len / PAGE_SIZE)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let right_sr = if prev_end > end {
+                let right_len = prev_end - end;
+                Some(
+                    orig.try_slice(end, (end - prev_base) / PAGE_SIZE, right_len / PAGE_SIZE)
+                        .map_err(|_| SyscallError::ENOMEM)?,
+                )
+            } else {
+                None
+            };
+            prev_shared_slices = Some((left_sr, mid_sr, right_sr));
+        }
+    }
+    let mut tail_shared_slices: Option<(
+        Arc<crate::fork::SharedAnonRegion>,
+        Arc<crate::fork::SharedAnonRegion>,
+    )> = None;
+    if let Some((last_base, last_lf)) = trailing {
+        if tail_needs_split && last_lf.is_shared() && !last_lf.is_file() {
+            let orig = mm
+                .shared_regions
+                .get(&last_base)
+                .ok_or(SyscallError::EFAULT)?;
+            if orig.shm_id.is_some() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let last_len = mmap_region_len(last_lf);
+            let last_end = last_base.saturating_add(last_len);
+            let in_range_len = end - last_base;
+            let right_len = last_end - end;
+            let left_sr = orig
+                .try_slice(last_base, 0, in_range_len / PAGE_SIZE)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let right_sr = orig
+                .try_slice(end, in_range_len / PAGE_SIZE, right_len / PAGE_SIZE)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            tail_shared_slices = Some((left_sr, right_sr));
+        }
+    }
+
     if mm.mmap_regions.len() + 2 >= MAX_MAP_COUNT {
         return Err(SyscallError::ENOMEM);
     }
     mm.mmap_regions
         .try_reserve(2)
         .map_err(|_| SyscallError::ENOMEM)?;
+    if prev_shared_slices.is_some() || tail_shared_slices.is_some() {
+        mm.shared_regions
+            .try_reserve(2)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
     let any_file_split = preceding.is_some_and(|(_, lf)| prev_needs_split && lf.is_file())
         || trailing.is_some_and(|(_, lf)| tail_needs_split && lf.is_file());
     if any_file_split {
@@ -10878,6 +11033,13 @@ fn split_mmap_boundaries(
                     }
                 }
             }
+            if let Some((left_sr, mid_sr, right_sr)) = prev_shared_slices.take() {
+                let _ = mm.shared_regions.try_insert(prev_base, left_sr);
+                let _ = mm.shared_regions.try_insert(addr, mid_sr);
+                if let Some(right_sr) = right_sr {
+                    let _ = mm.shared_regions.try_insert(end, right_sr);
+                }
+            }
         }
     }
 
@@ -10912,6 +11074,10 @@ fn split_mmap_boundaries(
                     right_fr.len = right_len;
                     let _ = mm.file_regions.try_insert(end, right_fr);
                 }
+            }
+            if let Some((left_sr, right_sr)) = tail_shared_slices.take() {
+                let _ = mm.shared_regions.try_insert(last_base, left_sr);
+                let _ = mm.shared_regions.try_insert(end, right_sr);
             }
         }
     }
