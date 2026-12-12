@@ -9662,7 +9662,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
                 .map_err(|_| FsError::NoMem)?,
             state_char,
             process.priority,
-            process.generation,
+            process.created_at,
         )
     };
 
@@ -9700,7 +9700,8 @@ struct StatLine<'a> {
     session: usize,
     priority: u8,
     num_threads: usize,
-    /// Monotonic kernel process generation emitted as proc(5) field 22 (`starttime`).
+    /// Process creation timestamp in ticks since boot (`created_at` ms at 1000 Hz)
+    /// emitted as proc(5) field 22 (`starttime`).
     starttime: u64,
 }
 

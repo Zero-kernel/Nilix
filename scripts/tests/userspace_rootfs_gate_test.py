@@ -16,6 +16,7 @@ HYBRID-INIT-IPC-OK
 lo       UP,RUNNING addr=127.0.0.1       netmask=255.0.0.0       mtu=65536
 eth0     UP,RUNNING addr=10.0.2.15       netmask=255.255.255.0   mtu=1500
 HYBRID-NET-STATUS-OK
+REDIRECTED: MUSL-DYN-HELLO-OK tag=hybrid-rootfs host=nilix sys=Zero-OS cgroup=/ pid=11
 HYBRID-DYN-C-OK
 MUSL-DYN-HELLO-OK tag=direct host=nilix sys=Zero-OS cgroup=/ pid=12
 [nilix-run] cgroup_host_view=/nilix-oci-demo pid=15
@@ -82,6 +83,12 @@ class UserspaceRootfsGateTest(unittest.TestCase):
     def test_rejects_nonzero_pid1_exit(self):
         ev = evaluate_boot_log(GOOD_LOG.replace("exit code 0", "exit code 1"))
         self.assertFalse(ev.ok)
+
+    def test_rejects_missing_redirected_probe_output(self):
+        broken = GOOD_LOG.replace("REDIRECTED: MUSL-DYN-HELLO-OK tag=hybrid-rootfs", "REDIRECTED: ")
+        ev = evaluate_boot_log(broken)
+        self.assertFalse(ev.ok)
+        self.assertTrue(any("hybrid-rootfs" in e for e in ev.errors))
 
 
 if __name__ == "__main__":

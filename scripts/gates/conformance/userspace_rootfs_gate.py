@@ -79,7 +79,9 @@ echo "HYBRID-NET-STATUS-OK"
 echo "=== [3/5] nilix-sh variables, redirections & dynamic musl C binary ==="
 TAG=hybrid-rootfs
 musl-dyn-hello "$TAG" > /tmp/musl_hello.out
-test -f /tmp/musl_hello.out
+test -s /tmp/musl_hello.out
+read REDIR_LINE < /tmp/musl_hello.out
+echo "REDIRECTED: $REDIR_LINE"
 echo "HYBRID-DYN-C-OK"
 musl-dyn-hello direct
 
@@ -117,6 +119,7 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         "heartbeat\tsimple\trunning",
         "HYBRID-INIT-IPC-OK",
         "HYBRID-NET-STATUS-OK",
+        "REDIRECTED: MUSL-DYN-HELLO-OK tag=hybrid-rootfs",
         "HYBRID-DYN-C-OK",
         "MUSL-DYN-HELLO-OK tag=direct",
         "MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo",
