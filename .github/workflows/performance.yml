@@ -34,7 +34,7 @@ jobs:
       # Cache only immutable, checksum-pinned source inputs. Do not cache compiled
       # BusyBox output: that must be rebuilt with the current runner/toolchain.
       - name: Cache conformance source dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             target/conformance/downloads
