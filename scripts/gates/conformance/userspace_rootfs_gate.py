@@ -45,8 +45,12 @@ PERSIST_TOKEN = "NILIX-HYBRID-PERSIST-OK"
 PERSIST_GUEST_PATH = "/var/log/nilix/boot-verified.txt"
 TEARDOWN_MARKER = "CI-EXIT pid=1 code=0 stage=teardown-complete"
 CI_EXIT_LINE_RE = re.compile(r"^CI-EXIT pid=1 [^\r\n]*\r?\n", re.MULTILINE)
+OCI_HOST_CGROUP_RE = re.compile(
+    r"^\[nilix-run\] cgroup_host_view=/nilix-oci-demo pid=\d+\b",
+    re.MULTILINE,
+)
 OCI_CGROUP_RE = re.compile(
-    r"^MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo\b.*\bcgroup=/nilix-oci-demo\b",
+    r"^MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo\b.*\bcgroup=/\s",
     re.MULTILINE,
 )
 FATAL_RE = re.compile(
@@ -129,8 +133,10 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         errors.append("missing lo UP,RUNNING addr=127.0.0.1 status record")
     if not ETH0_UP_RE.search(log_text):
         errors.append("missing eth0 UP,RUNNING addr=10.0.2.15 status record")
+    if not OCI_HOST_CGROUP_RE.search(log_text):
+        errors.append("missing launcher host-view cgroup=/nilix-oci-demo record")
     if not OCI_CGROUP_RE.search(log_text):
-        errors.append("missing OCI container cgroup=/nilix-oci-demo membership record")
+        errors.append("missing container-view cgroup=/ namespace-root record")
 
     return GateEval(ok=not errors, errors=tuple(errors))
 
