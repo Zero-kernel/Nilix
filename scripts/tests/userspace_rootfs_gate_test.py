@@ -147,6 +147,32 @@ class UserspaceRootfsGateTest(unittest.TestCase):
         self.assertFalse(ev3.ok)
         self.assertTrue(any("replacement PID" in e for e in ev3.errors))
 
+    def test_selfhost_profile_markers(self):
+        tcc_extra = (
+            "\nbusybox-FOUND-42\nBUSYBOX-CLI-OK\n"
+            "SELFHOST-C-OK mode=tcc-dyn sum=100 pid=19 sys=Zero-OS\n"
+            "SELFHOST-C-OK mode=tcc-run sum=100 pid=20 sys=Zero-OS\n"
+            "MAKE-C-OK fib10=55\nSELFHOST-TCC-SUITE-OK\n"
+        )
+        gcc_extra = (
+            "GCC-SELFHOST-OK mode=gcc-O2-dyn fact10=3628800 pid=26 sys=Zero-OS\n"
+            "GCC-SELFHOST-OK mode=gcc-O2-static fact10=3628800 pid=32 sys=Zero-OS\n"
+            "GCC-MAKE-AR-OK sq12=144\nSELFHOST-GCC-SUITE-OK\n"
+        )
+        rust_extra = (
+            "RUSTC-SELFHOST-OK sum_sq=55 pid=40\n"
+            "CARGO-SELFHOST-OK sum10=55 pid=50\n"
+            "SELFHOST-RUST-SUITE-OK\n"
+        )
+        self.assertFalse(evaluate_boot_log(GOOD_LOG, profile="tcc").ok)
+        self.assertTrue(evaluate_boot_log(GOOD_LOG + tcc_extra, profile="tcc").ok)
+        self.assertFalse(evaluate_boot_log(GOOD_LOG + tcc_extra, profile="gcc").ok)
+        self.assertTrue(evaluate_boot_log(GOOD_LOG + tcc_extra + gcc_extra, profile="gcc").ok)
+        self.assertFalse(evaluate_boot_log(GOOD_LOG + tcc_extra + gcc_extra, profile="rust").ok)
+        self.assertTrue(
+            evaluate_boot_log(GOOD_LOG + tcc_extra + gcc_extra + rust_extra, profile="rust").ok
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

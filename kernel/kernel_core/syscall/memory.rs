@@ -5145,13 +5145,17 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
         }
         let entry = match mm.mmap_regions.get(&addr).copied() {
             Some(e) => e,
-            None => return Some(Err(SyscallError::EINVAL)),
+            // May overlap the interior/tail of a larger VMA; fall back to the
+            // full multi/partial-VMA munmap path instead of rejecting with EINVAL.
+            None => return None,
         };
         if entry.has_transient() {
             return Some(Err(SyscallError::EBUSY));
         }
         if mmap_region_len(entry) != LENGTH {
-            return Some(Err(SyscallError::EINVAL));
+            // Trimming the leading 4 KiB of a larger VMA requires VMA splitting
+            // in the full munmap path.
+            return None;
         }
         let committed_flags = entry.flags();
         if (committed_flags
