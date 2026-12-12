@@ -53,6 +53,18 @@ OCI_CGROUP_RE = re.compile(
     r"^MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo\b.*\bcgroup=/\s",
     re.MULTILINE,
 )
+HEARTBEAT_BEFORE_RE = re.compile(
+    r"^--- heartbeat-before-stop ---\r?\nrunning\r?\nname: heartbeat\r?\n(?:description: [^\r\n]*\r?\n)?type: simple\r?\nstate: running\r?\npid: ([1-9]\d*)\b",
+    re.MULTILINE,
+)
+HEARTBEAT_AFTER_STOP_RE = re.compile(
+    r"^--- heartbeat-after-stop ---\r?\nstopped\r?\nname: heartbeat\r?\n(?:description: [^\r\n]*\r?\n)?type: simple\r?\nstate: stopped\r?\npid: -\s*$",
+    re.MULTILINE,
+)
+HEARTBEAT_AFTER_START_RE = re.compile(
+    r"^--- heartbeat-after-start ---\r?\nrunning\r?\nname: heartbeat\r?\n(?:description: [^\r\n]*\r?\n)?type: simple\r?\nstate: running\r?\npid: ([1-9]\d*)\b",
+    re.MULTILINE,
+)
 FATAL_RE = re.compile(
     r"\bKERNEL PANIC\b|\bpanicked at\b|\bPANIC:|\btriple fault\b",
     re.MULTILINE,
@@ -65,9 +77,13 @@ echo "=== [1/5] nilixctl AF_UNIX IPC & service supervision ==="
 nilixctl ping
 nilixctl list
 nilixctl status network
+echo "--- heartbeat-before-stop ---"
 nilixctl status heartbeat
 nilixctl stop heartbeat
+echo "--- heartbeat-after-stop ---"
+nilixctl status heartbeat
 nilixctl start heartbeat
+echo "--- heartbeat-after-start ---"
 nilixctl status heartbeat
 nilixctl sysinfo
 echo "HYBRID-INIT-IPC-OK"
@@ -140,6 +156,23 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         errors.append("missing launcher host-view cgroup=/nilix-oci-demo record")
     if not OCI_CGROUP_RE.search(log_text):
         errors.append("missing container-view cgroup=/ namespace-root record")
+
+    m_before = HEARTBEAT_BEFORE_RE.search(log_text)
+    m_stopped = HEARTBEAT_AFTER_STOP_RE.search(log_text)
+    m_after = HEARTBEAT_AFTER_START_RE.search(log_text)
+    if not m_before:
+        errors.append("missing initial running heartbeat status before stop")
+    if not m_stopped:
+        errors.append("missing stopped heartbeat status after stop")
+    if not m_after:
+        errors.append("missing running heartbeat status after start")
+    if m_before and m_stopped and m_after:
+        if not (m_before.start() < m_stopped.start() < m_after.start()):
+            errors.append("heartbeat lifecycle transitions appeared out of order")
+        if m_before.group(1) == m_after.group(1):
+            errors.append(
+                f"heartbeat restart did not spawn a replacement PID (still {m_after.group(1)})"
+            )
 
     return GateEval(ok=not errors, errors=tuple(errors))
 

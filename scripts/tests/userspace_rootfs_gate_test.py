@@ -12,6 +12,27 @@ pid=1
 2 service(s)
 network\toneshot\texited\tpid=-\texit=0\trestarts=0
 heartbeat\tsimple\trunning\tpid=4\texit=-\trestarts=0
+--- heartbeat-before-stop ---
+running
+name: heartbeat
+description: Lightweight supervised heartbeat daemon demonstrating nilix-init lifecycle
+type: simple
+state: running
+pid: 4
+--- heartbeat-after-stop ---
+stopped
+name: heartbeat
+description: Lightweight supervised heartbeat daemon demonstrating nilix-init lifecycle
+type: simple
+state: stopped
+pid: -
+--- heartbeat-after-start ---
+running
+name: heartbeat
+description: Lightweight supervised heartbeat daemon demonstrating nilix-init lifecycle
+type: simple
+state: running
+pid: 9
 HYBRID-INIT-IPC-OK
 lo       UP,RUNNING addr=127.0.0.1       netmask=255.0.0.0       mtu=65536
 eth0     UP,RUNNING addr=10.0.2.15       netmask=255.255.255.0   mtu=1500
@@ -89,6 +110,35 @@ class UserspaceRootfsGateTest(unittest.TestCase):
         ev = evaluate_boot_log(broken)
         self.assertFalse(ev.ok)
         self.assertTrue(any("hybrid-rootfs" in e for e in ev.errors))
+
+    def test_rejects_failed_or_missing_heartbeat_restart_transitions(self):
+        desc = "description: Lightweight supervised heartbeat daemon demonstrating nilix-init lifecycle"
+        # Missing stopped observation after stop must fail.
+        no_stop = GOOD_LOG.replace(
+            f"--- heartbeat-after-stop ---\nstopped\nname: heartbeat\n{desc}\ntype: simple\nstate: stopped\npid: -",
+            f"--- heartbeat-after-stop ---\nrunning\nname: heartbeat\n{desc}\ntype: simple\nstate: running\npid: 4",
+        )
+        ev1 = evaluate_boot_log(no_stop)
+        self.assertFalse(ev1.ok)
+        self.assertTrue(any("stopped heartbeat" in e for e in ev1.errors))
+
+        # Replacement exiting immediately (state=failed) must fail.
+        failed_restart = GOOD_LOG.replace(
+            f"--- heartbeat-after-start ---\nrunning\nname: heartbeat\n{desc}\ntype: simple\nstate: running\npid: 9",
+            f"--- heartbeat-after-start ---\nfailed\nname: heartbeat\n{desc}\ntype: simple\nstate: failed\npid: -",
+        )
+        ev2 = evaluate_boot_log(failed_restart)
+        self.assertFalse(ev2.ok)
+        self.assertTrue(any("running heartbeat status after start" in e for e in ev2.errors))
+
+        # Unchanged PID after stop+start must fail.
+        same_pid = GOOD_LOG.replace(
+            f"--- heartbeat-after-start ---\nrunning\nname: heartbeat\n{desc}\ntype: simple\nstate: running\npid: 9",
+            f"--- heartbeat-after-start ---\nrunning\nname: heartbeat\n{desc}\ntype: simple\nstate: running\npid: 4",
+        )
+        ev3 = evaluate_boot_log(same_pid)
+        self.assertFalse(ev3.ok)
+        self.assertTrue(any("replacement PID" in e for e in ev3.errors))
 
 
 if __name__ == "__main__":
