@@ -87,6 +87,7 @@
 "area: userspace":
   - changed-files:
       - any-glob-to-any-file:
+          - "userspace"
           - "userspace/**"
 
 "area: observability":

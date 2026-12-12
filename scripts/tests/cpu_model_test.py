@@ -32,6 +32,7 @@ LAUNCHERS = {
     'scripts/gates/conformance/nginx_gate.py': 1,
     'scripts/gates/conformance/oci_container_gate.py': 1,
     'scripts/gates/conformance/tcc_gate.py': 1,
+    'scripts/gates/conformance/userspace_rootfs_gate.py': 1,
     'scripts/gates/performance/perf_baseline.py': 1,
     'scripts/gates/qemu/fuzz_runner_test.sh': 1,
     'scripts/gates/qemu/iommu_device_probe.py': 1,

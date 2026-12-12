@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Synthetic evidence fixtures; these tests do not execute a guest."""
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.gates.qemu.qemu_fuzz_smoke import check_guest_evidence, sha256
+from scripts.gates.qemu.qemu_fuzz_smoke import check_guest_evidence, sha256, source_identity
 
 
 class GuestEvidenceTests(unittest.TestCase):
@@ -113,6 +115,71 @@ class GuestEvidenceTests(unittest.TestCase):
         path.write_text(f"before={'0' * 64}\nafter={after}\n")
         with self.assertRaises(RuntimeError):
             check_guest_evidence(self.root, self.output)
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class SourceIdentitySubmoduleTests(unittest.TestCase):
+    def test_source_identity_hashes_checked_out_submodule_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sub = base / "sub-origin"
+            parent = base / "parent"
+            sub.mkdir()
+            parent.mkdir()
+            git_env = {"GIT_CONFIG_NOSYSTEM": "1"}
+            for repo, fname, content in ((sub, "executor.rs", "v1\n"), (parent, "root.rs", "main\n")):
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                (repo / fname).write_text(content)
+                subprocess.run(["git", "-C", str(repo), "add", fname], check=True)
+                subprocess.run(
+                    ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+                    check=True,
+                )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(parent),
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    str(sub),
+                    "userspace",
+                ],
+                check=True,
+                env={**git_env, "PATH": shutil.which("git").rsplit("/", 1)[0] + ":/usr/bin:/bin"},
+            )
+            subprocess.run(
+                ["git", "-C", str(parent), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add sub"],
+                check=True,
+            )
+
+            ident1 = source_identity(parent.resolve(), None, None)
+            self.assertIn("userspace/executor.rs", ident1["files"])
+            (parent / "userspace/executor.rs").write_text("v2-edited\n")
+            ident2 = source_identity(parent.resolve(), None, None)
+            self.assertNotEqual(
+                ident1["files"]["userspace/executor.rs"],
+                ident2["files"]["userspace/executor.rs"],
+            )
+
+            # Directory symlinks to other git repos or self must NOT be recursed into.
+            foreign = base / "foreign"
+            foreign.mkdir()
+            subprocess.run(["git", "init", "-q", str(foreign)], check=True)
+            (foreign / "secret.txt").write_text("secret\n")
+            subprocess.run(["git", "-C", str(foreign), "add", "secret.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(foreign), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+                check=True,
+            )
+            (parent / "link-foreign").symlink_to(foreign)
+            (parent / "link-self").symlink_to(parent)
+            ident3 = source_identity(parent.resolve(), None, None)
+            self.assertFalse(any(k.startswith("link-foreign/") for k in ident3["files"]))
+            self.assertFalse(any(k.startswith("link-self/") for k in ident3["files"]))
 
 
 if __name__ == "__main__":

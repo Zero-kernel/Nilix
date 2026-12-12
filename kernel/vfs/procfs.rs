@@ -9662,10 +9662,11 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
                 .map_err(|_| FsError::NoMem)?,
             state_char,
             process.priority,
+            process.created_at,
         )
     };
 
-    let (name, state_char, priority) = snapshot;
+    let (name, state_char, priority, starttime) = snapshot;
     // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
@@ -9682,6 +9683,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             session: group.ns_tgid,
             priority,
             num_threads: group.threads,
+            starttime,
         },
     )
     .map_err(|_| FsError::NoMem)?;
@@ -9698,18 +9700,22 @@ struct StatLine<'a> {
     session: usize,
     priority: u8,
     num_threads: usize,
+    /// Process creation timestamp in ticks since boot (`created_at` ms at 1000 Hz)
+    /// emitted as proc(5) field 22 (`starttime`).
+    starttime: u64,
 }
 
-/// Fields 21..=52 of proc(5) (itrealvalue .. exit_code); none is tracked.
-const STAT_UNTRACKED_TAIL_FIELDS: usize = 32;
+/// Fields 23..=52 of proc(5) (vsize .. exit_code); none is tracked.
+const STAT_UNTRACKED_TAIL_FIELDS: usize = 30;
 
 /// Write one 52-field Linux stat line. Untracked fields are 0 (tpgid -1).
-/// Fields 1-20: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
-/// cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads.
+/// Fields 1-22: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
+/// cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads
+/// itrealvalue starttime.
 fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Result {
     write!(
         out,
-        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 {} 0 {}",
+        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 {} 0 {} 0 {}",
         line.pid,
         line.comm,
         line.state,
@@ -9718,6 +9724,7 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
         line.session,
         line.priority,
         line.num_threads,
+        line.starttime,
     )?;
     for _ in 0..STAT_UNTRACKED_TAIL_FIELDS {
         out.write_str(" 0")?;
@@ -10659,6 +10666,7 @@ mod thread_listing_tests {
                 session: 5,
                 priority: 120,
                 num_threads: 3,
+                starttime: 42,
             },
         )
         .expect("stat line");
@@ -10675,6 +10683,8 @@ mod thread_listing_tests {
         assert_eq!(fields[17], "120", "field 18: priority");
         assert_eq!(fields[18], "0", "field 19: nice");
         assert_eq!(fields[19], "3", "field 20: num_threads");
+        assert_eq!(fields[20], "0", "field 21: itrealvalue");
+        assert_eq!(fields[21], "42", "field 22: starttime");
     }
 
     // lint-fallible-fn: INFALLIBLE-OK(hosted test helper; at most 512 bytes)

@@ -1,3 +1,6 @@
 [submodule "docs"]
 	path = docs
 	url = https://github.com/Zero-kernel/Nilix-docs.git
+[submodule "userspace"]
+	path = userspace
+	url = https://github.com/Zero-kernel/Nilix-userspace.git
