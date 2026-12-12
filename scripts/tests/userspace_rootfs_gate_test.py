@@ -17,8 +17,8 @@ lo       UP,RUNNING addr=127.0.0.1       netmask=255.0.0.0       mtu=65536
 eth0     UP,RUNNING addr=10.0.2.15       netmask=255.255.255.0   mtu=1500
 HYBRID-NET-STATUS-OK
 HYBRID-DYN-C-OK
-MUSL-DYN-HELLO-OK tag=direct host=nilix sys=Zero-OS pid=12
-MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo sys=Zero-OS pid=15
+MUSL-DYN-HELLO-OK tag=direct host=nilix sys=Zero-OS cgroup=/ pid=12
+MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo sys=Zero-OS cgroup=/nilix-oci-demo pid=15
 HYBRID-OCI-RUN-OK
 HYBRID-USERSPACE-GATE-SCRIPT-OK
 NILIX-INIT-SHUTDOWN-OK
@@ -61,6 +61,12 @@ class UserspaceRootfsGateTest(unittest.TestCase):
         ev = evaluate_boot_log(broken)
         self.assertFalse(ev.ok)
         self.assertTrue(any("lo UP,RUNNING" in e for e in ev.errors))
+
+    def test_rejects_missing_oci_cgroup_membership(self):
+        broken = GOOD_LOG.replace("cgroup=/nilix-oci-demo", "cgroup=/")
+        ev = evaluate_boot_log(broken)
+        self.assertFalse(ev.ok)
+        self.assertTrue(any("cgroup=/nilix-oci-demo" in e for e in ev.errors))
 
     def test_rejects_kernel_panic(self):
         ev = evaluate_boot_log(GOOD_LOG + "\nKERNEL PANIC: boom\n")

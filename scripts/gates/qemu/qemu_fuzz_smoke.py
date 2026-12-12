@@ -20,7 +20,20 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def gitlink_paths(root):
+    stage = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=root).decode()
+    links = set()
+    for entry in stage.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        if meta.startswith("160000 "):
+            links.add(path)
+    return links
+
+
 def list_source_files(root, include_untracked=True):
+    gitlinks = gitlink_paths(root)
     cmd = ["git", "ls-files", "-z"]
     if include_untracked:
         cmd.extend(["--cached", "--others", "--exclude-standard"])
@@ -30,11 +43,12 @@ def list_source_files(root, include_untracked=True):
         if not name:
             continue
         candidate = root / name
-        if candidate.is_file():
+        if name in gitlinks:
+            if not candidate.is_symlink() and candidate.is_dir() and (candidate / ".git").exists():
+                for sub in list_source_files(candidate, include_untracked=include_untracked):
+                    files.append(f"{name}/{sub}")
+        elif not candidate.is_symlink() and candidate.is_file():
             files.append(name)
-        elif candidate.is_dir() and (candidate / ".git").exists():
-            for sub in list_source_files(candidate, include_untracked=include_untracked):
-                files.append(f"{name}/{sub}")
     return files
 
 

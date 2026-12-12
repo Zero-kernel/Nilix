@@ -85,7 +85,20 @@ def campaign_command(private, target, seconds, *, seed=None, corpus=None):
     return command
 
 
+def gitlink_paths(root):
+    stage = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=root).decode()
+    links = set()
+    for entry in stage.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        if meta.startswith("160000 "):
+            links.add(path)
+    return links
+
+
 def collect_tracked_inputs(root):
+    gitlinks = gitlink_paths(root)
     tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
     inputs = {}
     submodules = []
@@ -93,19 +106,22 @@ def collect_tracked_inputs(root):
         if not name:
             continue
         candidate = root / name
-        if candidate.is_file():
+        if name in gitlinks:
+            if not candidate.is_symlink() and candidate.is_dir() and (candidate / ".git").exists():
+                submodules.append(name)
+                sub_inputs, _ = collect_tracked_inputs(candidate)
+                for sub_name, sub_hash in sub_inputs.items():
+                    inputs[f"{name}/{sub_name}"] = sub_hash
+        elif not candidate.is_symlink() and candidate.is_file():
             inputs[name] = digest(candidate)
-        elif candidate.is_dir() and (candidate / ".git").exists():
-            submodules.append(name)
-            sub_inputs, _ = collect_tracked_inputs(candidate)
-            for sub_name, sub_hash in sub_inputs.items():
-                inputs[f"{name}/{sub_name}"] = sub_hash
     return inputs, submodules
 
 
 def collect_source_patch(root, submodules):
+    # Use short gitlink format for the parent diff so dirty submodule hunks are
+    # emitted strictly once below (with full --binary support).
     patch = bytearray(
-        subprocess.check_output(["git", "diff", "--binary", "--submodule=diff", "HEAD"], cwd=root)
+        subprocess.check_output(["git", "diff", "--binary", "--submodule=short", "HEAD"], cwd=root)
     )
     for sub in submodules:
         sub_diff = subprocess.check_output(

@@ -44,6 +44,11 @@ ETH0_UP_RE = re.compile(r"^eth0\s+UP,RUNNING\s+addr=10\.0\.2\.15\b", re.MULTILIN
 PERSIST_TOKEN = "NILIX-HYBRID-PERSIST-OK"
 PERSIST_GUEST_PATH = "/var/log/nilix/boot-verified.txt"
 TEARDOWN_MARKER = "CI-EXIT pid=1 code=0 stage=teardown-complete"
+CI_EXIT_LINE_RE = re.compile(r"^CI-EXIT pid=1 [^\r\n]*\r?\n", re.MULTILINE)
+OCI_CGROUP_RE = re.compile(
+    r"^MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo\b.*\bcgroup=/nilix-oci-demo\b",
+    re.MULTILINE,
+)
 FATAL_RE = re.compile(
     r"\bKERNEL PANIC\b|\bpanicked at\b|\bPANIC:|\btriple fault\b",
     re.MULTILINE,
@@ -124,6 +129,8 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         errors.append("missing lo UP,RUNNING addr=127.0.0.1 status record")
     if not ETH0_UP_RE.search(log_text):
         errors.append("missing eth0 UP,RUNNING addr=10.0.2.15 status record")
+    if not OCI_CGROUP_RE.search(log_text):
+        errors.append("missing OCI container cgroup=/nilix-oci-demo membership record")
 
     return GateEval(ok=not errors, errors=tuple(errors))
 
@@ -237,11 +244,13 @@ def run_qemu_boot(
                     text = chunk.decode("utf-8", errors="replace")
                     buf += text
                     lines.append(text)
-                    if TEARDOWN_MARKER in buf or "CI-EXIT pid=1 " in buf:
-                        # Allow brief flush of any trailing serial bytes after teardown-complete.
-                        time.sleep(0.2)
-                        while True:
-                            r2, _, _ = select.select([fd], [], [], 0.1)
+                    if CI_EXIT_LINE_RE.search(buf):
+                        # Drain any remaining buffered serial bytes, bounded by both a short
+                        # window and the overall boot deadline so continuous output cannot hang.
+                        drain_deadline = min(deadline, time.monotonic() + 0.5)
+                        while time.monotonic() < drain_deadline:
+                            wait = min(0.1, max(0.0, drain_deadline - time.monotonic()))
+                            r2, _, _ = select.select([fd], [], [], wait)
                             if not r2:
                                 break
                             more = os.read(fd, 4096)

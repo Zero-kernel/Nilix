@@ -211,7 +211,7 @@ class SubmoduleEvidenceTests(unittest.TestCase):
 
             patch_bytes = evidence.collect_source_patch(parent, subs2)
             self.assertIn(b"a/userspace/executor.rs", patch_bytes)
-            self.assertIn(b"+edited-line", patch_bytes)
+            self.assertEqual(patch_bytes.count(b"+edited-line"), 1)
 
 
 if __name__ == "__main__":

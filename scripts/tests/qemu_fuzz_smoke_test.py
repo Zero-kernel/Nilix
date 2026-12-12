@@ -165,6 +165,22 @@ class SourceIdentitySubmoduleTests(unittest.TestCase):
                 ident2["files"]["userspace/executor.rs"],
             )
 
+            # Directory symlinks to other git repos or self must NOT be recursed into.
+            foreign = base / "foreign"
+            foreign.mkdir()
+            subprocess.run(["git", "init", "-q", str(foreign)], check=True)
+            (foreign / "secret.txt").write_text("secret\n")
+            subprocess.run(["git", "-C", str(foreign), "add", "secret.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(foreign), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+                check=True,
+            )
+            (parent / "link-foreign").symlink_to(foreign)
+            (parent / "link-self").symlink_to(parent)
+            ident3 = source_identity(parent.resolve(), None, None)
+            self.assertFalse(any(k.startswith("link-foreign/") for k in ident3["files"]))
+            self.assertFalse(any(k.startswith("link-self/") for k in ident3["files"]))
+
 
 if __name__ == "__main__":
     unittest.main()
