@@ -27,7 +27,9 @@ RULES = (
     ('Python harness', ('scripts/tests/*', 'scripts/fixtures/*', 'pytest.ini',
                         'requirements-ci.txt', '.coveragerc'), ('quality',)),
     # docs is the Nilix-docs submodule: a pointer bump lists the bare path.
-    ('documentation', ('*.md', 'docs', 'docs/*', '.gitmodules', 'assets/*', 'LICENSES/*',
+    # .gitmodules is intentionally excluded because changing submodule URLs
+    # must exercise the full build/test jobs that initialize submodules.
+    ('documentation', ('*.md', 'docs', 'docs/*', 'assets/*', 'LICENSES/*',
                        'LICENSE-*', 'COPYRIGHT', 'REUSE.toml', '.gitignore',
                        '.github/ISSUE_TEMPLATE/*', '.github/CODEOWNERS', '.validation/*'), ()),
     ('fuzz tools', ('fuzz/*', 'tools/*', 'userspace/fuzzer/*',

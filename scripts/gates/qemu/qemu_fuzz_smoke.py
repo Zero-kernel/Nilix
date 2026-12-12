@@ -20,6 +20,24 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def list_source_files(root, include_untracked=True):
+    cmd = ["git", "ls-files", "-z"]
+    if include_untracked:
+        cmd.extend(["--cached", "--others", "--exclude-standard"])
+    paths = subprocess.check_output(cmd, cwd=root).decode().split("\0")
+    files = []
+    for name in paths:
+        if not name:
+            continue
+        candidate = root / name
+        if candidate.is_file():
+            files.append(name)
+        elif candidate.is_dir() and (candidate / ".git").exists():
+            for sub in list_source_files(candidate, include_untracked=include_untracked):
+                files.append(f"{name}/{sub}")
+    return files
+
+
 def source_identity(root, manifest, revision):
     if manifest:
         entries = manifest.read_text().splitlines()
@@ -37,12 +55,10 @@ def source_identity(root, manifest, revision):
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, text=True
     ).strip()
-    paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root
-    ).decode().split("\0")
+    paths = list_source_files(root, include_untracked=True)
     return {
         "revision": revision,
-        "files": {name: sha256(root / name) for name in paths if name and (root / name).is_file()},
+        "files": {name: sha256(root / name) for name in paths},
     }
 
 

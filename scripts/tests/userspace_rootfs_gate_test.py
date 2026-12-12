@@ -22,7 +22,8 @@ MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo sys=Zero-OS pid=15
 HYBRID-OCI-RUN-OK
 HYBRID-USERSPACE-GATE-SCRIPT-OK
 NILIX-INIT-SHUTDOWN-OK
-Process 1 exited with code 0
+Process 1 terminated with exit code 0
+CI-EXIT pid=1 code=0 stage=teardown-complete
 """
 
 
@@ -37,13 +38,37 @@ class UserspaceRootfsGateTest(unittest.TestCase):
         self.assertFalse(ev.ok)
         self.assertTrue(any("HYBRID-OCI-RUN-OK" in e for e in ev.errors))
 
+    def test_rejects_missing_teardown_complete_marker(self):
+        broken = GOOD_LOG.replace("CI-EXIT pid=1 code=0 stage=teardown-complete", "")
+        ev = evaluate_boot_log(broken)
+        self.assertFalse(ev.ok)
+        self.assertTrue(any("teardown-complete" in e for e in ev.errors))
+
+    def test_rejects_unavailable_eth0(self):
+        broken = GOOD_LOG.replace(
+            "eth0     UP,RUNNING addr=10.0.2.15       netmask=255.255.255.0   mtu=1500",
+            "eth0     UNAVAILABLE (No such device)",
+        )
+        ev = evaluate_boot_log(broken)
+        self.assertFalse(ev.ok)
+        self.assertTrue(any("eth0" in e for e in ev.errors))
+
+    def test_rejects_missing_lo_up_status(self):
+        broken = GOOD_LOG.replace(
+            "lo       UP,RUNNING addr=127.0.0.1       netmask=255.0.0.0       mtu=65536",
+            "lo       DOWN addr=-",
+        )
+        ev = evaluate_boot_log(broken)
+        self.assertFalse(ev.ok)
+        self.assertTrue(any("lo UP,RUNNING" in e for e in ev.errors))
+
     def test_rejects_kernel_panic(self):
         ev = evaluate_boot_log(GOOD_LOG + "\nKERNEL PANIC: boom\n")
         self.assertFalse(ev.ok)
         self.assertTrue(any("fatal marker" in e for e in ev.errors))
 
     def test_rejects_nonzero_pid1_exit(self):
-        ev = evaluate_boot_log(GOOD_LOG.replace("code 0", "code 1"))
+        ev = evaluate_boot_log(GOOD_LOG.replace("exit code 0", "exit code 1"))
         self.assertFalse(ev.ok)
 
 

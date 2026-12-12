@@ -211,10 +211,21 @@ case "$group" in
         gate build -- make build
         python3 - "$out/inputs.sha256" <<'PY'
 import hashlib, pathlib, subprocess, sys
-names = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+def list_tracked(base, prefix=''):
+    names = subprocess.check_output(['git', 'ls-files', '-z'], cwd=base).decode().split('\0')
+    for name in names:
+        if not name:
+            continue
+        p = base / name
+        rel = f'{prefix}{name}'
+        if p.is_file():
+            yield rel, p
+        elif p.is_dir() and (p / '.git').exists():
+            yield from list_tracked(p, f'{rel}/')
+root = pathlib.Path('.')
 pathlib.Path(sys.argv[1]).write_text(''.join(
-    hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest() + '  ' + name + '\n'
-    for name in names if name and pathlib.Path(name).is_file()))
+    hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + rel + '\n'
+    for rel, path in list_tracked(root)))
 PY
         revision="$(git rev-parse HEAD)"
         check_guest activation --allow-qualified -- bash scripts/gates/qemu/iommu_q35_check.sh esp

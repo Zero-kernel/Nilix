@@ -21,8 +21,8 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(self.jobs('README.md', 'docs/roadmap.md', 'docs/assets/nilix.png',
                                    'kernel/README.md', 'COPYRIGHT', 'REUSE.toml',
                                    'LICENSES/MIT.txt', 'LICENSE-APACHE'), ['license'])
-        # The docs submodule pointer, its .gitmodules entry and the README images.
-        self.assertEqual(self.jobs('docs', '.gitmodules', 'assets/nilix.png'), ['license'])
+        # The docs submodule pointer and the README images.
+        self.assertEqual(self.jobs('docs', 'assets/nilix.png'), ['license'])
 
     def test_harness_changes_run_quality(self):
         self.assertEqual(self.jobs('scripts/tests/ci_select_test.py', 'requirements-ci.txt'),
@@ -36,7 +36,7 @@ class SelectTests(unittest.TestCase):
 
     def test_kernel_ci_and_unknown_paths_run_everything(self):
         for path in ('kernel/kernel_core/process.rs', 'bootloader/src/main.rs', 'userspace',
-                     'userspace/hello_musl.c', 'Makefile', 'Cargo.lock',
+                     '.gitmodules', 'userspace/hello_musl.c', 'Makefile', 'Cargo.lock',
                      '.github/workflows/ci.yml', 'scripts/ci/select_jobs.py',
                      'scripts/gates/boot/boot_check.sh', 'new-top-level-file'):
             with self.subTest(path=path):

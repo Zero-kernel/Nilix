@@ -39,6 +39,11 @@ PID1_EXIT_RE = re.compile(
     r"Process 1 (?:exited with code|terminated with exit code) (-?[0-9]+)\s*$",
     re.MULTILINE,
 )
+LO_UP_RE = re.compile(r"^lo\s+UP,RUNNING\s+addr=127\.0\.0\.1\b", re.MULTILINE)
+ETH0_UP_RE = re.compile(r"^eth0\s+UP,RUNNING\s+addr=10\.0\.2\.15\b", re.MULTILINE)
+PERSIST_TOKEN = "NILIX-HYBRID-PERSIST-OK"
+PERSIST_GUEST_PATH = "/var/log/nilix/boot-verified.txt"
+TEARDOWN_MARKER = "CI-EXIT pid=1 code=0 stage=teardown-complete"
 FATAL_RE = re.compile(
     r"\bKERNEL PANIC\b|\bpanicked at\b|\bPANIC:|\btriple fault\b",
     re.MULTILINE,
@@ -109,12 +114,33 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         "HYBRID-OCI-RUN-OK",
         "HYBRID-USERSPACE-GATE-SCRIPT-OK",
         "NILIX-INIT-SHUTDOWN-OK",
+        TEARDOWN_MARKER,
     )
     for marker in required_markers:
         if marker not in log_text:
             errors.append(f"missing required guest marker {marker!r}")
 
+    if not LO_UP_RE.search(log_text):
+        errors.append("missing lo UP,RUNNING addr=127.0.0.1 status record")
+    if not ETH0_UP_RE.search(log_text):
+        errors.append("missing eth0 UP,RUNNING addr=10.0.2.15 status record")
+
     return GateEval(ok=not errors, errors=tuple(errors))
+
+
+def read_persisted_token(image_path: Path) -> str:
+    """Read the persisted guest verification file directly from the stopped Ext3 image."""
+    res = subprocess.run(
+        ["debugfs", "-R", f"cat {PERSIST_GUEST_PATH}", str(image_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"debugfs failed reading {PERSIST_GUEST_PATH} (rc={res.returncode}): {res.stderr.strip()}"
+        )
+    return res.stdout.strip()
 
 
 def find_ovmf(override: str | None) -> Path:
@@ -211,9 +237,9 @@ def run_qemu_boot(
                     text = chunk.decode("utf-8", errors="replace")
                     buf += text
                     lines.append(text)
-                    if "Process 1 exited with code" in buf or "Process 1 terminated with exit code" in buf:
-                        # Allow brief flush of trailing serial lines before terminating QEMU.
-                        time.sleep(0.5)
+                    if TEARDOWN_MARKER in buf or "CI-EXIT pid=1 " in buf:
+                        # Allow brief flush of any trailing serial bytes after teardown-complete.
+                        time.sleep(0.2)
                         while True:
                             r2, _, _ = select.select([fd], [], [], 0.1)
                             if not r2:
@@ -264,12 +290,15 @@ def main(argv: list[str] | None = None) -> int:
         os.chmod(script_path, 0o755)
 
         disk_img = td_path / "nilix-rootfs.img"
+        dist_dir = td_path / "musl-dist"
         subprocess.run(
             [
                 sys.executable,
                 str(ROOT / "userspace/rootfs/build_rootfs.py"),
                 "--out",
                 str(disk_img),
+                "--dist",
+                str(dist_dir),
                 "--boot-script",
                 str(script_path),
             ],
@@ -300,6 +329,16 @@ def main(argv: list[str] | None = None) -> int:
             fsck = subprocess.run(["e2fsck", "-fn", str(fsck_copy)], capture_output=True, text=True)
             if fsck.returncode != 0:
                 fsck_err = f"e2fsck exited {fsck.returncode}:\n{fsck.stdout}\n{fsck.stderr}"
+            else:
+                try:
+                    persisted = read_persisted_token(fsck_copy)
+                    if persisted != PERSIST_TOKEN:
+                        fsck_err = (
+                            f"persisted token mismatch at {PERSIST_GUEST_PATH}: "
+                            f"expected {PERSIST_TOKEN!r}, observed {persisted!r}"
+                        )
+                except RuntimeError as exc:
+                    fsck_err = str(exc)
 
         if not ev.ok or fsck_err is not None:
             print("=== GUEST SERIAL LOG (tail) ===", file=sys.stderr)

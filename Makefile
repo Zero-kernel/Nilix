@@ -443,10 +443,12 @@ nginx-gate: build-busybox
 		--accel "$(NGINX_GATE_ACCEL)"
 
 # Hybrid Rust + musl FHS userspace end-to-end QEMU boot gate.
+# Prerequisites: x86_64-unknown-linux-musl Rust target (via rust-toolchain.toml or
+# `rustup target add x86_64-unknown-linux-musl`), musl-gcc, e2fsprogs, and OVMF.
 userspace-rootfs-gate: build
 	@echo "=== Running Nilix Hybrid Userspace FHS rootfs QEMU gate ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/userspace_rootfs_gate.py \
-		--esp "$(ESP_DIR)"
+		--esp esp
 
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm

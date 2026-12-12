@@ -164,5 +164,55 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("-timeout=1200", host)
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class SubmoduleEvidenceTests(unittest.TestCase):
+    def test_submodule_inputs_and_dirty_diff_are_retained(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sub = base / "sub-origin"
+            parent = base / "parent"
+            sub.mkdir()
+            parent.mkdir()
+            for repo, fname, content in ((sub, "executor.rs", "orig-line\n"), (parent, "root.rs", "main\n")):
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                (repo / fname).write_text(content)
+                subprocess.run(["git", "-C", str(repo), "add", fname], check=True)
+                subprocess.run(
+                    ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+                    check=True,
+                )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(parent),
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    str(sub),
+                    "userspace",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(parent), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add sub"],
+                check=True,
+            )
+
+            inputs1, subs = evidence.collect_tracked_inputs(parent)
+            self.assertEqual(subs, ["userspace"])
+            self.assertIn("userspace/executor.rs", inputs1)
+
+            (parent / "userspace/executor.rs").write_text("edited-line\n")
+            inputs2, subs2 = evidence.collect_tracked_inputs(parent)
+            self.assertNotEqual(inputs1["userspace/executor.rs"], inputs2["userspace/executor.rs"])
+
+            patch_bytes = evidence.collect_source_patch(parent, subs2)
+            self.assertIn(b"a/userspace/executor.rs", patch_bytes)
+            self.assertIn(b"+edited-line", patch_bytes)
+
+
 if __name__ == "__main__":
     unittest.main()
