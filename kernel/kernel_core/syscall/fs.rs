@@ -4438,8 +4438,13 @@ pub(super) fn copy_rename_paths(
     if oldp.is_null() || newp.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let old_bytes = crate::usercopy::copy_user_cstring(oldp).map_err(|_| SyscallError::EFAULT)?;
-    let new_bytes = crate::usercopy::copy_user_cstring(newp).map_err(|_| SyscallError::EFAULT)?;
+    let map_err = |e: crate::usercopy::CopyCstringError| match e {
+        crate::usercopy::CopyCstringError::Fault => SyscallError::EFAULT,
+        crate::usercopy::CopyCstringError::TooLong => SyscallError::ENAMETOOLONG,
+        crate::usercopy::CopyCstringError::NoMem => SyscallError::ENOMEM,
+    };
+    let old_bytes = crate::usercopy::copy_user_cstring_checked(oldp).map_err(map_err)?;
+    let new_bytes = crate::usercopy::copy_user_cstring_checked(newp).map_err(map_err)?;
     Ok((old_bytes, new_bytes))
 }
 

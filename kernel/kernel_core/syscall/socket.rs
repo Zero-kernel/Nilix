@@ -28,6 +28,10 @@ pub(super) struct SocketWaiterSlot {
     pub(super) pid: ProcessId,
     pub(super) generation: u64,
     pub(super) deadline: Option<u64>,
+    /// Optional nanosecond `CLOCK_MONOTONIC` deadline used when high-resolution
+    /// LAPIC TSC-deadline hrtimers are active (eliminates 1 ms tick oversleep on
+    /// `poll` / `epoll_wait` while never waking early).
+    pub(super) deadline_mono: Option<u64>,
     /// Monotonic insertion order, for FIFO wake within a queue.
     pub(super) seq: u64,
 }
@@ -39,6 +43,7 @@ impl SocketWaiterSlot {
         pid: 0,
         generation: 0,
         deadline: None,
+        deadline_mono: None,
         seq: 0,
     };
 }
@@ -94,12 +99,24 @@ impl SocketWaiters {
         generation: u64,
         deadline: Option<u64>,
     ) -> bool {
+        self.add_or_refresh_waiter_mono(queue_addr, pid, generation, deadline, None)
+    }
+
+    pub(super) fn add_or_refresh_waiter_mono(
+        &mut self,
+        queue_addr: usize,
+        pid: ProcessId,
+        generation: u64,
+        deadline: Option<u64>,
+        deadline_mono: Option<u64>,
+    ) -> bool {
         // REFRESH arm: an existing (queue,pid) slot keeps its FIFO seq; only gen +
         // deadline are updated. Never consumes a new slot.
         for slot in self.slots.iter_mut() {
             if slot.occupied && slot.queue_addr == queue_addr && slot.pid == pid {
                 slot.generation = generation;
                 slot.deadline = deadline;
+                slot.deadline_mono = deadline_mono;
                 return true;
             }
         }
@@ -114,6 +131,7 @@ impl SocketWaiters {
                     pid,
                     generation,
                     deadline,
+                    deadline_mono,
                     seq,
                 };
                 self.next_seq = self.next_seq.wrapping_add(1);
@@ -218,6 +236,7 @@ impl SocketWaiters {
         const MAX_TIMEOUTS_PER_TICK: usize = 16;
         let mut count = 0;
 
+        let now_mono = crate::time::monotonic_ns();
         for i in 0..self.slots.len() {
             if count >= MAX_TIMEOUTS_PER_TICK {
                 break; // remaining caught on the next tick
@@ -228,7 +247,12 @@ impl SocketWaiters {
             let pid = self.slots[i].pid;
             let generation = self.slots[i].generation;
             let deadline = self.slots[i].deadline;
-            let is_timeout = deadline.map(|dl| current_ticks >= dl).unwrap_or(false);
+            let deadline_mono = self.slots[i].deadline_mono;
+            let is_timeout = if let Some(dl_mono) = deadline_mono {
+                now_mono >= dl_mono
+            } else {
+                deadline.map(|dl| current_ticks >= dl).unwrap_or(false)
+            };
             // tri-state try_get_process — NEVER block PROCESS_TABLE in IRQ.
             // A contended table (None) is NOT "exited": leave the slot, retry next tick.
             let tri = try_get_process(pid);
@@ -332,11 +356,38 @@ impl KernelSocketWaitHooks {
         // huge timeout values (e.g. u64::MAX). The previous (ns + NS_PER_TICK - 1)
         // expression wraps around for ns > u64::MAX - NS_PER_TICK + 1.
         const NS_PER_TICK: u64 = 1_000_000;
+        let highres = crate::hrtimer::is_highres_active();
+        let deadline_mono = if highres {
+            timeout_ns.map(|ns| crate::time::monotonic_ns().saturating_add(ns))
+        } else {
+            None
+        };
         let deadline = timeout_ns.map(|ns| {
             let current = crate::get_ticks();
-            let ticks = ns.checked_add(NS_PER_TICK - 1).unwrap_or(u64::MAX) / NS_PER_TICK; // Round up (overflow-safe)
-            current.saturating_add(ticks)
+            // Round up and add 1 tick so a timeout started late inside the current
+            // 1ms tick window never expires earlier than `ns` on CLOCK_MONOTONIC.
+            let ticks = ns.checked_add(NS_PER_TICK - 1).unwrap_or(u64::MAX) / NS_PER_TICK;
+            current.saturating_add(ticks.max(1).saturating_add(1))
         });
+
+        struct SocketHrTimerGuard(Option<crate::hrtimer::HrTimerId>);
+        impl Drop for SocketHrTimerGuard {
+            fn drop(&mut self) {
+                if let Some(id) = self.0.take() {
+                    let _ = crate::hrtimer::hrtimer_cancel(id);
+                }
+            }
+        }
+        fn socket_wait_hrtimer_cb(
+            _id: crate::hrtimer::HrTimerId,
+            _cpu: usize,
+            _arg: u64,
+        ) -> crate::hrtimer::HrTimerRestart {
+            check_socket_timeouts();
+            crate::request_resched_from_irq();
+            crate::hrtimer::HrTimerRestart::NoRestart
+        }
+        let mut _hr_timer_guard = SocketHrTimerGuard(None);
 
         // Queue address as unique identifier
         let queue_addr = queue as *const _ as usize;
@@ -375,7 +426,13 @@ impl KernelSocketWaitHooks {
                 // spurious Woken is safe (every wait() caller re-checks its data and
                 // retries on Woken, exactly as wake_all produces; no Blocked was
                 // published). Unreachable while resident tasks <= SOCKET_WAITER_SLOTS.
-                if !waiters.add_or_refresh_waiter(queue_addr, pid, my_gen, deadline) {
+                if !waiters.add_or_refresh_waiter_mono(
+                    queue_addr,
+                    pid,
+                    my_gen,
+                    deadline,
+                    deadline_mono,
+                ) {
                     return (my_gen, None, true);
                 }
 
@@ -453,6 +510,25 @@ impl KernelSocketWaitHooks {
             return outcome;
         }
 
+        if let Some(dl_mono) = deadline_mono {
+            let now_mono = crate::time::monotonic_ns();
+            if now_mono < dl_mono {
+                let rem_ns = dl_mono - now_mono;
+                let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
+                let cpu = cpu_local::current_cpu_id();
+                if let Ok(id) = crate::hrtimer::hrtimer_start_on_cpu(
+                    cpu,
+                    dl_mono,
+                    slack_ns,
+                    socket_wait_hrtimer_cb,
+                    0,
+                    now_mono,
+                ) {
+                    _hr_timer_guard.0 = Some(id);
+                }
+            }
+        }
+
         // Phase 2: Yield CPU and wait for wakeup
         crate::force_reschedule();
 
@@ -502,7 +578,11 @@ impl KernelSocketWaitHooks {
                         if interruptible {
                             return false; // Woken up
                         }
-                        let timed_out_now = deadline.is_some_and(|dl| crate::get_ticks() >= dl);
+                        let timed_out_now = if let Some(dl_mono) = deadline_mono {
+                            crate::time::monotonic_ns() >= dl_mono
+                        } else {
+                            deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                        };
                         let genuine_wake = queue.is_closed()
                             || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
                             || timed_out_now
@@ -536,13 +616,24 @@ impl KernelSocketWaitHooks {
                         // Blocked -> Ready): re-arm waiter and re-enter Blocked so a
                         // higher-priority caller yields the CPU until notification or timeout.
                         let mut waiters = SOCKET_WAITERS.lock();
-                        if !waiters.add_or_refresh_waiter(queue_addr, pid, my_gen, deadline) {
+                        if !waiters.add_or_refresh_waiter_mono(
+                            queue_addr,
+                            pid,
+                            my_gen,
+                            deadline,
+                            deadline_mono,
+                        ) {
                             reblock_registry_full = true;
                             return false;
                         }
+                        let reblock_expired = if let Some(dl_mono) = deadline_mono {
+                            crate::time::monotonic_ns() >= dl_mono
+                        } else {
+                            deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                        };
                         if queue.is_closed()
                             || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
-                            || deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                            || reblock_expired
                         {
                             waiters.remove_waiter(queue_addr, pid, Some(my_gen));
                             return false;
@@ -585,36 +676,39 @@ impl KernelSocketWaitHooks {
                 }
 
                 // Check timeout
-                if let Some(dl) = deadline {
-                    if crate::get_ticks() >= dl {
-                        // Timeout expired - mark and remove.
-                        // Only record the timeout if we actually
-                        // removed OUR (pid, generation) entry, so we never stamp a
-                        // timeout over a concurrent wake/refresh of a newer wait.
-                        // Set the per-PCB marker IFF WE removed our exact
-                        // (pid, my_gen) membership — preserves the R165-9 gate (never
-                        // stamp a timeout over a concurrent wake/refresh of a newer
-                        // wait). Drop SOCKET_WAITERS before taking the proc lock
-                        // (strictly fewer locks than the old held-across form).
-                        let we_timed_out = {
-                            let mut waiters = SOCKET_WAITERS.lock();
-                            waiters.remove_waiter(queue_addr, pid, Some(my_gen))
-                        };
-                        if let Some(proc_arc) = get_process(pid) {
-                            let mut proc = proc_arc.lock();
-                            // Store the marker (Release) STRICTLY BEFORE state=Ready,
-                            // both under the proc lock — same marker-before-wake edge
-                            // as the IRQ path (replaces SocketWaiters::mark_timed_out).
-                            if we_timed_out {
-                                proc.socket_timeout_marker.store(
-                                    crate::process::pack_timeout_marker(my_gen),
-                                    core::sync::atomic::Ordering::Release,
-                                );
-                            }
-                            proc.enter_ready_at(crate::get_ticks());
+                let expired_now = if let Some(dl_mono) = deadline_mono {
+                    crate::time::monotonic_ns() >= dl_mono
+                } else {
+                    deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                };
+                if expired_now {
+                    // Timeout expired - mark and remove.
+                    // Only record the timeout if we actually
+                    // removed OUR (pid, generation) entry, so we never stamp a
+                    // timeout over a concurrent wake/refresh of a newer wait.
+                    // Set the per-PCB marker IFF WE removed our exact
+                    // (pid, my_gen) membership — preserves the R165-9 gate (never
+                    // stamp a timeout over a concurrent wake/refresh of a newer
+                    // wait). Drop SOCKET_WAITERS before taking the proc lock
+                    // (strictly fewer locks than the old held-across form).
+                    let we_timed_out = {
+                        let mut waiters = SOCKET_WAITERS.lock();
+                        waiters.remove_waiter(queue_addr, pid, Some(my_gen))
+                    };
+                    if let Some(proc_arc) = get_process(pid) {
+                        let mut proc = proc_arc.lock();
+                        // Store the marker (Release) STRICTLY BEFORE state=Ready,
+                        // both under the proc lock — same marker-before-wake edge
+                        // as the IRQ path (replaces SocketWaiters::mark_timed_out).
+                        if we_timed_out {
+                            proc.socket_timeout_marker.store(
+                                crate::process::pack_timeout_marker(my_gen),
+                                core::sync::atomic::Ordering::Release,
+                            );
                         }
-                        return false;
+                        proc.enter_ready_at(crate::get_ticks());
                     }
+                    return false;
                 }
 
                 true // Continue waiting
@@ -2676,6 +2770,17 @@ pub(super) fn sys_connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Sys
     sys_connect_inet_resolved(cap_id, &entry, &socket, nonblock, addr, addrlen)
 }
 
+/// Linux routes IPv4 `connect`/`sendto`/`sendmsg` targeting `0.0.0.0`
+/// (`INADDR_ANY`) to loopback (`127.0.0.1`).
+#[inline]
+fn normalize_v4_dst_ip(ip: net::Ipv4Addr) -> net::Ipv4Addr {
+    if ip.is_unspecified() {
+        net::Ipv4Addr::new(127, 0, 0, 1)
+    } else {
+        ip
+    }
+}
+
 fn sys_connect_inet_resolved(
     cap_id: cap::CapId,
     entry: &cap::CapEntry,
@@ -2686,8 +2791,8 @@ fn sys_connect_inet_resolved(
 ) -> SyscallResult {
     let is_tcp = socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
     let is_udp = socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
-    // Allow AF_INET6 UDP connect() in addition to TCP connect().
-    if !is_tcp && !(is_udp && socket.domain == net::SocketDomain::Inet6) {
+    // Allow AF_INET and AF_INET6 UDP connect() in addition to TCP connect().
+    if !is_tcp && !is_udp {
         return Err(SyscallError::EOPNOTSUPP);
     }
 
@@ -2744,7 +2849,7 @@ fn sys_connect_inet_resolved(
             if socket.ipv6_v6only() {
                 return Err(SyscallError::ENETUNREACH);
             }
-            (v4, dst_port)
+            (normalize_v4_dst_ip(v4), dst_port)
         } else {
             // Native IPv6 TCP connect (loopback ::1 or local link-local).
             super::uring_security::landlock_check_tcp(dst_port, 2)?;
@@ -2774,11 +2879,18 @@ fn sys_connect_inet_resolved(
         if dst_port == 0 {
             return Err(SyscallError::EINVAL);
         }
-        (net::Ipv4Addr(dest.ip_bytes()), dst_port)
+        (
+            normalize_v4_dst_ip(net::Ipv4Addr(dest.ip_bytes())),
+            dst_port,
+        )
     };
-    if !is_udp {
-        super::uring_security::landlock_check_tcp(dst_port, 2)?;
+    if is_udp {
+        net::socket_table()
+            .connect_udp_v4(socket, &ctx, cap_id, dst_ip, dst_port)
+            .map_err(socket_error_to_syscall)?;
+        return Ok(0);
     }
+    super::uring_security::landlock_check_tcp(dst_port, 2)?;
 
     // Source IP: resolve consistently with the IPv4 TX path (loopback -> 127.0.0.1,
     // external -> namespace our_ip) when unbound or bound to INADDR_ANY.
@@ -4351,6 +4463,22 @@ pub(super) fn sys_sendto_resolved(
                     .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &data)
                     .map_err(socket_error_to_syscall);
             }
+            if is_udp && socket.domain == net::SocketDomain::Inet4 {
+                let (Some(rip), Some(rport)) = (socket.remote_ip(), socket.remote_port()) else {
+                    return Err(SyscallError::EDESTADDRREQ);
+                };
+                if len > UDP_MAX_PAYLOAD {
+                    return Err(SyscallError::EMSGSIZE);
+                }
+                let dst_ip = normalize_v4_dst_ip(net::Ipv4Addr(rip));
+                if len == 0 {
+                    return send_udp_payload(&socket, &ctx, cap_id, dst_ip, rport, &[]);
+                }
+                validate_user_ptr(buf, len)?;
+                let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+                copy_from_user(&mut data, buf)?;
+                return send_udp_payload(&socket, &ctx, cap_id, dst_ip, rport, &data);
+            }
             if !is_tcp {
                 return Err(SyscallError::EDESTADDRREQ);
             }
@@ -4463,6 +4591,7 @@ pub(super) fn sys_sendto_resolved(
                 if socket.ipv6_v6only() {
                     return Err(SyscallError::ENETUNREACH);
                 }
+                let v4 = normalize_v4_dst_ip(v4);
                 if len == 0 {
                     return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &[]);
                 }
@@ -4512,7 +4641,7 @@ pub(super) fn sys_sendto_resolved(
         if dst_port == 0 {
             return Err(SyscallError::EINVAL);
         }
-        let dst_ip = net::Ipv4Addr(dest.ip_bytes());
+        let dst_ip = normalize_v4_dst_ip(net::Ipv4Addr(dest.ip_bytes()));
 
         if len == 0 {
             return send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &[]);
@@ -5618,7 +5747,7 @@ fn send_tcp_fastopen_to_addr(
             if socket.ipv6_v6only() {
                 return Err(SyscallError::ENETUNREACH);
             }
-            (v4, port)
+            (normalize_v4_dst_ip(v4), port)
         } else {
             return Err(SyscallError::ENETUNREACH);
         }
@@ -5631,7 +5760,7 @@ fn send_tcp_fastopen_to_addr(
         if port == 0 {
             return Err(SyscallError::EINVAL);
         }
-        (net::Ipv4Addr(dest.ip_bytes()), port)
+        (normalize_v4_dst_ip(net::Ipv4Addr(dest.ip_bytes())), port)
     };
     super::uring_security::landlock_check_tcp(dst_port, 2)?;
     if let Some(hooks) = net::bpf_net_hooks() {
@@ -5747,6 +5876,19 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
     let send_res: SyscallResult = (|| {
         let has_name = !hdr.msg_name.is_null() && hdr.msg_namelen != 0;
         if !has_name {
+            if is_udp && socket.domain == net::SocketDomain::Inet4 {
+                let (Some(rip), Some(rport)) = (socket.remote_ip(), socket.remote_port()) else {
+                    return Err(SyscallError::EDESTADDRREQ);
+                };
+                let dst_ip = normalize_v4_dst_ip(net::Ipv4Addr(rip));
+                let data = gather_iovecs_from_user(
+                    &iov_array,
+                    mm::HeapClass::SocketPayload,
+                    UDP_MAX_PAYLOAD,
+                    SyscallError::EMSGSIZE,
+                )?;
+                return send_udp_payload(&socket, &ctx, cap_id, dst_ip, rport, &data);
+            }
             if !is_tcp {
                 return Err(SyscallError::EDESTADDRREQ);
             }
@@ -5849,7 +5991,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
         if dst_port == 0 {
             return Err(SyscallError::EINVAL);
         }
-        let dst_ip = net::Ipv4Addr(dest.ip_bytes());
+        let dst_ip = normalize_v4_dst_ip(net::Ipv4Addr(dest.ip_bytes()));
 
         let data = gather_iovecs_from_user(
             &iov_array,

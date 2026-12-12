@@ -70,9 +70,10 @@ pub enum FutexRequest {
         expected: u32,
     },
     /// `futex_waitv(449)` — simultaneously register on `entries[..len]`
-    /// before sleeping and return the index of the woken waiter.
+    /// `(uaddr, expected, private)` before sleeping and return the index of
+    /// the woken waiter.
     WaitV {
-        entries: *const (usize, u32),
+        entries: *const (usize, u32, bool),
         len: usize,
         timeout_ns: Option<u64>,
     },
@@ -549,6 +550,7 @@ pub(super) fn sys_futex(
         }
     }
 
+    let is_private = (linux_op & 128) != 0;
     let is_blocking_wait = matches!(
         request,
         LinuxFutexOp::Wait { .. }
@@ -602,7 +604,7 @@ pub(super) fn sys_futex(
             },
         };
 
-        match futex_fn(uaddr, call) {
+        match futex_fn(uaddr, is_private, call) {
             Err(SyscallError::EINTR) if is_blocking_wait => {
                 if let Some(pid) = current_pid() {
                     let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
@@ -831,7 +833,7 @@ pub(super) fn sys_futex_waitv(
         return Ok(0);
     }
 
-    let mut entries: mm::AdmittedVec<(usize, u32)> =
+    let mut entries: mm::AdmittedVec<(usize, u32, bool)> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     entries.try_reserve(n).map_err(|_| SyscallError::ENOMEM)?;
     for i in 0..n {
@@ -842,7 +844,7 @@ pub(super) fn sys_futex_waitv(
         let f = decode_futex2_flags(w.flags)?;
         let addr = validate_futex2_addr_and_val(w.uaddr, w.val, f)?;
         entries
-            .try_push((addr, w.val as u32))
+            .try_push((addr, w.val as u32, f.private))
             .map_err(|_| SyscallError::ENOMEM)?;
     }
 
@@ -889,6 +891,7 @@ pub(super) fn sys_futex_waitv(
 
         match futex_fn(
             slice[0].0,
+            slice[0].2,
             FutexRequest::WaitV {
                 entries: slice.as_ptr(),
                 len: slice.len(),

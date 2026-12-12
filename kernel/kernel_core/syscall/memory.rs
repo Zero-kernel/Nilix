@@ -5413,7 +5413,7 @@ pub(super) fn sys_mmap(
     };
 
     let is_shared = shape.shared;
-    let is_file = !shape.anonymous;
+    let mut is_file = !shape.anonymous;
 
     // Enforce Linux PR_SET_MDWE + profile-aware W^X policy before allocating
     // any backing or modifying VMA/page-table state.
@@ -5571,20 +5571,29 @@ pub(super) fn sys_mmap(
             fd_ref.try_clone_box().map_err(|_| SyscallError::ENOMEM)?
         };
         let require_write = is_shared && (prot & PROT_WRITE != 0);
-        let backing = cloned_fd.mmap_backing(require_write)?;
-        if (prot & PROT_EXEC) != 0 && !backing.allows_exec() {
-            return Err(SyscallError::EPERM);
+        if cloned_fd.check_dev_zero_mmap(require_write, (prot & PROT_EXEC) != 0)? {
+            // Linux `/dev/zero` mmap semantics: map fresh anonymous zero-filled
+            // memory (MAP_PRIVATE or MAP_SHARED anonymous), independent of any
+            // file page-cache backing.
+            drop(cloned_fd);
+            is_file = false;
+            None
+        } else {
+            let backing = cloned_fd.mmap_backing(require_write)?;
+            if (prot & PROT_EXEC) != 0 && !backing.allows_exec() {
+                return Err(SyscallError::EPERM);
+            }
+            let file_size = backing.file_size()?;
+            drop(cloned_fd);
+            Some(crate::process::FileMmapRegion {
+                backing,
+                file_offset,
+                len: length_aligned,
+                shared: is_shared,
+                mapped_eof: file_size,
+                shared_pages: None,
+            })
         }
-        let file_size = backing.file_size()?;
-        drop(cloned_fd);
-        Some(crate::process::FileMmapRegion {
-            backing,
-            file_offset,
-            len: length_aligned,
-            shared: is_shared,
-            mapped_eof: file_size,
-            shared_pages: None,
-        })
     } else {
         #[cfg(feature = "kcov")]
         {
@@ -6431,7 +6440,7 @@ fn sys_munmap_impl(
     // Phase 2 (no Process lock): perform PT unmap via with_current_manager().
     // Phase 3 (Process lock): remove PCB record and uncharge cgroup.
     // Phase 1 operates on shared MmState via mm Arc.
-    let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys) = {
+    let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys, unmap_sfp) = {
         let mut proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
@@ -6473,7 +6482,9 @@ fn sys_munmap_impl(
                 .checked_add(usize::from(preceding_overlaps))
                 .ok_or(SyscallError::ENOMEM)?;
             if overlapping_count == 0 {
-                return Err(SyscallError::EINVAL);
+                // POSIX/Linux munmap(2): unmapping a valid user address range
+                // that contains no mappings is a no-op and succeeds with 0.
+                return Ok(0);
             }
             if preceding_overlaps && preceding.is_some_and(|(_, lf)| lf.has_transient()) {
                 return Err(SyscallError::EBUSY);
@@ -6585,6 +6596,15 @@ fn sys_munmap_impl(
         let has_huge_policy = mm.range_has_huge_policy(addr, addr.saturating_add(recorded_length))
             || (mm.thp_huge_pages_count > 0
                 && (recorded_length != 0x1000 || current_as_va_has_huge_2m(addr)));
+        let unmap_sfp = if (committed_flags & (MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
+            == (MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE)
+        {
+            mm.file_regions
+                .get(&addr)
+                .and_then(|fr| fr.shared_pages.as_ref().map(Arc::clone))
+        } else {
+            None
+        };
 
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
@@ -6596,8 +6616,22 @@ fn sys_munmap_impl(
             has_huge_policy,
             tgid,
             mm_root_phys,
+            unmap_sfp,
         )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
+
+    // Harvest hardware PTE `DIRTY` bits before tearing down leaf PTEs so
+    // `SharedFilePages::drop` writes back only modified pages.
+    if let Some(ref sfp) = unmap_sfp {
+        sfp.harvest_dirty_ptes_for_root(
+            mm_root_phys,
+            addr,
+            addr,
+            addr.saturating_add(recorded_length),
+            false,
+        );
+    }
+    drop(unmap_sfp);
 
     // P0-2 / Round-5 P0-3: Disarm and restore any uprobes in `[addr, addr + length_aligned)`
     // BEFORE unmapping PTEs or releasing/freeing physical frames so cross-CR3
@@ -9557,6 +9591,13 @@ fn sys_mremap_shared_file(
                     return Err(err);
                 }
             };
+            old_sfp.harvest_dirty_ptes_for_root(
+                mm_root_phys,
+                old_base,
+                old_base,
+                old_base.saturating_add(old_len),
+                false,
+            );
             crate::probes::cleanup_uprobes_for_range(
                 tgid,
                 mm_root_phys,
@@ -9579,6 +9620,13 @@ fn sys_mremap_shared_file(
             };
             let tail_start = old_base + new_len;
             let tail_len = old_len - new_len;
+            old_sfp.harvest_dirty_ptes_for_root(
+                mm_root_phys,
+                old_base,
+                tail_start,
+                tail_start.saturating_add(tail_len),
+                false,
+            );
             crate::probes::cleanup_uprobes_for_range(
                 tgid,
                 mm_root_phys,
@@ -14137,9 +14185,10 @@ fn populate_file_shared_pages(
                     shared_pages,
                 ));
             }
-            if writable {
-                mm::PAGE_CACHE.mark_dirty(&page_entry);
-            }
+            // Do NOT eagerly mark clean newly-mapped pages dirty; hardware sets
+            // `PageTableFlags::DIRTY` on actual Ring-3 stores, which `msync` and
+            // teardown harvest into `PAGE_CACHE.mark_dirty`.
+            let _ = writable;
             shared_pages.pages[page_idx] = Some(page_entry);
             staged_frames[staged_len] = PhysFrame::containing_address(PhysAddr::new(phys as u64));
             staged_vas[staged_len] = base + page_idx * 0x1000;
@@ -14322,101 +14371,129 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     // `MS_INVALIDATE` vs `mlock` (`EBUSY`).
     struct SyncSlice {
         shared_pages: Arc<crate::process::SharedFilePages>,
+        vma_base: usize,
+        va_start: usize,
+        va_end: usize,
         file_page_start: u64,
         file_page_end: u64,
     }
 
-    let slices: vec::Vec<SyncSlice> = crate::process::with_process_ref(pid, |process| {
-        let mm_arc = Arc::clone(&process.lock().mm);
-        let mm = mm_arc.lock();
-        if mm.fork_in_progress {
-            return Err(SyscallError::EAGAIN);
-        }
+    let (mm_root_phys, slices): (u64, vec::Vec<SyncSlice>) =
+        crate::process::with_process_ref(pid, |process| {
+            let (mm_root_phys, mm_arc) = {
+                let proc = process.lock();
+                (proc.memory_space as u64, Arc::clone(&proc.mm))
+            };
+            let mm = mm_arc.lock();
+            if mm.fork_in_progress {
+                return Err(SyscallError::EAGAIN);
+            }
 
-        let mut cursor = addr;
-        let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
+            let mut cursor = addr;
+            let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
 
-        // Check preceding VMA whose tail overlaps `addr`.
-        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
-            let plen = mmap_region_len(pe);
-            let pend = pb.saturating_add(plen);
-            if plen > 0 && pend > addr {
-                if pe.has_transient() {
+            // Check preceding VMA whose tail overlaps `addr`.
+            if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+                let plen = mmap_region_len(pe);
+                let pend = pb.saturating_add(plen);
+                if plen > 0 && pend > addr {
+                    if pe.has_transient() {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    if invalidate && pe.is_mlocked() {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    let clip_end = pend.min(end);
+                    if pe.is_shared() && pe.is_file() {
+                        if let Some(fr) = mm.file_regions.get(&pb) {
+                            if let Some(ref sp) = fr.shared_pages {
+                                let delta = (addr - pb) as u64;
+                                let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
+                                let fp_end =
+                                    fp_start.saturating_add(((clip_end - addr) / 0x1000) as u64);
+                                out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                                out.push(SyncSlice {
+                                    shared_pages: Arc::clone(sp),
+                                    vma_base: pb,
+                                    va_start: addr,
+                                    va_end: clip_end,
+                                    file_page_start: fp_start,
+                                    file_page_end: fp_end,
+                                });
+                            }
+                        }
+                    }
+                    cursor = clip_end;
+                }
+            }
+
+            for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+                let rlen = mmap_region_len(re);
+                if rlen == 0 {
+                    continue;
+                }
+                if rb > cursor {
+                    return Err(SyscallError::ENOMEM);
+                }
+                if re.has_transient() {
                     return Err(SyscallError::EBUSY);
                 }
-                if invalidate && pe.is_mlocked() {
+                if invalidate && re.is_mlocked() {
                     return Err(SyscallError::EBUSY);
                 }
-                let clip_end = pend.min(end);
-                if pe.is_shared() && pe.is_file() {
-                    if let Some(fr) = mm.file_regions.get(&pb) {
+                let clip_start = rb.max(addr);
+                let clip_end = rb.saturating_add(rlen).min(end);
+                if re.is_shared() && re.is_file() {
+                    if let Some(fr) = mm.file_regions.get(&rb) {
                         if let Some(ref sp) = fr.shared_pages {
-                            let delta = (addr - pb) as u64;
+                            let delta = (clip_start - rb) as u64;
                             let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
                             let fp_end =
-                                fp_start.saturating_add(((clip_end - addr) / 0x1000) as u64);
+                                fp_start.saturating_add(((clip_end - clip_start) / 0x1000) as u64);
                             out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
                             out.push(SyncSlice {
                                 shared_pages: Arc::clone(sp),
+                                vma_base: rb,
+                                va_start: clip_start,
+                                va_end: clip_end,
                                 file_page_start: fp_start,
                                 file_page_end: fp_end,
                             });
                         }
                     }
                 }
-                cursor = clip_end;
-            }
-        }
-
-        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
-            let rlen = mmap_region_len(re);
-            if rlen == 0 {
-                continue;
-            }
-            if rb > cursor {
-                return Err(SyscallError::ENOMEM);
-            }
-            if re.has_transient() {
-                return Err(SyscallError::EBUSY);
-            }
-            if invalidate && re.is_mlocked() {
-                return Err(SyscallError::EBUSY);
-            }
-            let clip_start = rb.max(addr);
-            let clip_end = rb.saturating_add(rlen).min(end);
-            if re.is_shared() && re.is_file() {
-                if let Some(fr) = mm.file_regions.get(&rb) {
-                    if let Some(ref sp) = fr.shared_pages {
-                        let delta = (clip_start - rb) as u64;
-                        let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
-                        let fp_end =
-                            fp_start.saturating_add(((clip_end - clip_start) / 0x1000) as u64);
-                        out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-                        out.push(SyncSlice {
-                            shared_pages: Arc::clone(sp),
-                            file_page_start: fp_start,
-                            file_page_end: fp_end,
-                        });
-                    }
+                if clip_end > cursor {
+                    cursor = clip_end;
                 }
             }
-            if clip_end > cursor {
-                cursor = clip_end;
-            }
-        }
 
-        if cursor < end {
-            return Err(SyscallError::ENOMEM);
-        }
-        Ok(out)
-    })
-    .ok_or(SyscallError::ESRCH)??;
+            if cursor < end {
+                return Err(SyscallError::ENOMEM);
+            }
+            Ok((mm_root_phys, out))
+        })
+        .ok_or(SyscallError::ESRCH)??;
 
     // Perform all file writeback and fsync strictly outside `Process`/`MmState`/`PT_LOCK` (IF=1).
+    // Harvest hardware PTE `DIRTY` bits first (clearing them so later clean unmaps
+    // skip redundant writeback). If another process shares the same `SharedFilePages`
+    // (`strong_count > 2`: 1 in our VMA + 1 in `SyncSlice`), sync all resident pages
+    // conservatively because the peer's CR3 may hold dirty PTEs.
     for slice in &slices {
-        slice
-            .shared_pages
-            .sync_range(slice.file_page_start, slice.file_page_end, sync_to_disk)?;
+        slice.shared_pages.harvest_dirty_ptes_for_root(
+            mm_root_phys,
+            slice.vma_base,
+            slice.va_start,
+            slice.va_end,
+            true,
+        );
+        let force_all = Arc::strong_count(&slice.shared_pages) > 2;
+        slice.shared_pages.sync_range(
+            slice.file_page_start,
+            slice.file_page_end,
+            false,
+            force_all,
+        )?;
         if sync_to_disk {
             slice.shared_pages.backing.sync_file()?;
         }

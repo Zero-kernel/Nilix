@@ -59,10 +59,12 @@ pub use pipe::{
 
 pub use futex::{
     active_futex_count, cleanup_process_futexes, exit_robust_futexes, futex_cmp_requeue_pi,
-    futex_drop_space, futex_lock_pi, futex_requeue, futex_unlock_pi, futex_wait,
-    futex_wait_requeue_pi, futex_waitv, futex_wake, futex_wake_bitset, futex_wake_op,
+    futex_cmp_requeue_pi_with_keys, futex_drop_space, futex_lock_pi, futex_lock_pi_with_key,
+    futex_requeue, futex_requeue_with_keys, futex_unlock_pi, futex_unlock_pi_with_key, futex_wait,
+    futex_wait_requeue_pi, futex_wait_requeue_pi_with_keys, futex_wait_with_key, futex_waitv,
+    futex_waitv_with_keys, futex_wake, futex_wake_bitset, futex_wake_op, futex_wake_op_with_keys,
     run_robust_futex_self_test, FutexError, FutexSpace, FutexTable, PiCaller,
-    FUTEX_BITSET_MATCH_ANY,
+    FUTEX_BITSET_MATCH_ANY, SHARED_FUTEX_SPACE_ID,
 };
 
 /// Reserve both unpublished pipe capability identities as one rollback-safe
@@ -940,8 +942,60 @@ fn fs_error_to_syscall(err: vfs::types::FsError) -> SyscallError {
 ///
 /// Validates that uaddr is properly aligned and points to a user-accessible page.
 /// This prevents using kernel addresses or unmapped memory as futex keys.
+/// Resolve a futex `(FutexSpace, key_addr)` for user virtual address `uaddr`.
+///
+/// - When `private` is true (`FUTEX_PRIVATE_FLAG`), always returns the caller's
+///   private `MmState` space and `uaddr` (fast path, zero VMA/page-table work).
+/// - When `private` is false, checks whether `uaddr` resides in a `MAP_SHARED`
+///   VMA (shared anonymous, shared file such as `/dev/shm`, or SysV SHM). If
+///   so, translates `uaddr` in the current page table to its stable physical
+///   address and keys on `(SHARED_FUTEX_SPACE_ID, phys_addr)` so processes
+///   sharing the backing page wake each other even across different virtual
+///   addresses. Non-shared VMAs fall back to the caller's private space.
+fn resolve_futex_key(
+    mm_arc: &alloc::sync::Arc<process::MmLock>,
+    private_space: &futex::FutexSpace,
+    uaddr: usize,
+    private: bool,
+) -> Result<(futex::FutexSpace, usize), SyscallError> {
+    if private {
+        return Ok((private_space.clone(), uaddr));
+    }
+    let is_shared_vma = {
+        let mm = mm_arc.lock();
+        let shared = mm
+            .mmap_regions
+            .range(..=uaddr)
+            .next_back()
+            .is_some_and(|(&base, &entry)| {
+                let len = entry.len();
+                len > 0 && uaddr < base.saturating_add(len) && entry.is_shared()
+            });
+        shared
+    };
+    if !is_shared_vma {
+        return Ok((private_space.clone(), uaddr));
+    }
+    kernel_core::usercopy::fault_in_user_page(kernel_core::usercopy::UserAddr::new(uaddr), false)
+        .map_err(|()| SyscallError::EFAULT)?;
+    let phys = unsafe {
+        mm::page_table::with_current_manager_opt_sync(
+            x86_64::VirtAddr::new(mm::page_table::PHYSICAL_MEMORY_OFFSET),
+            |mgr| {
+                (
+                    mgr.translate_addr(x86_64::VirtAddr::new(uaddr as u64)),
+                    false,
+                )
+            },
+        )
+    }
+    .ok_or(SyscallError::EFAULT)?;
+    Ok((futex::FutexSpace::shared(), phys.as_u64() as usize))
+}
+
 fn futex_callback(
     uaddr: usize,
+    private: bool,
     request: kernel_core::syscall::FutexRequest,
 ) -> Result<usize, SyscallError> {
     use kernel_core::syscall::FutexRequest;
@@ -969,10 +1023,10 @@ fn futex_callback(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
-    // futex parity: key futexes by the caller's address space (Linux
-    // keys private futexes by mm). CLONE_THREAD siblings still share keys
-    // A thread group has one address space), and so does a CLONE_VM
-    // child that is not a thread.
+    // futex parity: private futexes key by the caller's address space (`MmState`);
+    // shared futexes (`!private` on a `MAP_SHARED` VMA) key by physical address
+    // in `SHARED_FUTEX_SPACE_ID` so distinct processes sharing memory wake each
+    // other across `fork()` and independent `mmap()` calls.
     //
     // PI parity: a PI request also needs the caller's TID as user space
     // sees it (what `gettid` returns, which user space stores in the word) and
@@ -984,7 +1038,7 @@ fn futex_callback(
             | FutexRequest::WaitRequeuePi { .. }
             | FutexRequest::CmpRequeuePi { .. }
     );
-    let (space, pi_caller) = {
+    let (mm_arc, private_space, pi_caller) = {
         let proc_arc = process::get_process(pid).ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
         let pi_caller = if is_pi {
@@ -998,8 +1052,14 @@ fn futex_callback(
         } else {
             None
         };
-        (futex::FutexSpace::of_process(&proc), pi_caller)
+        (
+            alloc::sync::Arc::clone(&proc.mm),
+            futex::FutexSpace::of_process(&proc),
+            pi_caller,
+        )
     };
+
+    let (space, key_addr) = resolve_futex_key(&mm_arc, &private_space, uaddr, private)?;
 
     let result = match request {
         FutexRequest::Wait {
@@ -1007,46 +1067,58 @@ fn futex_callback(
             current,
             timeout_ns,
             bitset,
-        } => futex_wait(&space, uaddr, expected, current, timeout_ns, bitset),
+        } => futex_wait_with_key(
+            &space, key_addr, uaddr, expected, current, timeout_ns, bitset,
+        ),
         FutexRequest::Wake { count, bitset } => {
-            futex_wake_bitset(space.id(), uaddr, count as usize, bitset)
+            futex_wake_bitset(space.id(), key_addr, count as usize, bitset)
         }
         FutexRequest::Requeue {
             nr_wake,
             nr_requeue,
             uaddr2,
             compare,
-        } => futex_requeue(
-            &space,
-            uaddr,
-            uaddr2,
-            nr_wake as usize,
-            nr_requeue as usize,
-            compare,
-        ),
+        } => {
+            let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
+            futex_requeue_with_keys(
+                &space,
+                key_addr,
+                uaddr,
+                &space2,
+                key_addr2,
+                nr_wake as usize,
+                nr_requeue as usize,
+                compare,
+            )
+        }
         FutexRequest::WakeOp {
             nr_wake,
             nr_wake2,
             uaddr2,
             op,
-        } => futex_wake_op(
-            space.id(),
-            uaddr,
-            uaddr2,
-            nr_wake as usize,
-            nr_wake2 as usize,
-            op,
-        ),
+        } => {
+            let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
+            futex_wake_op_with_keys(
+                (space.id(), key_addr),
+                (space2.id(), key_addr2),
+                uaddr2,
+                nr_wake as usize,
+                nr_wake2 as usize,
+                op,
+            )
+        }
         // PI / GAP-5 PI parity: the Linux PI user-word protocol.
         FutexRequest::LockPi {
             timeout_ns,
             trylock,
         } => match pi_caller.as_ref() {
-            Some(caller) => futex_lock_pi(&space, uaddr, caller, timeout_ns, trylock),
+            Some(caller) => {
+                futex_lock_pi_with_key(&space, key_addr, uaddr, caller, timeout_ns, trylock)
+            }
             None => Err(FutexError::NoProcess),
         },
         FutexRequest::UnlockPi => match pi_caller.as_ref() {
-            Some(caller) => futex_unlock_pi(space.id(), uaddr, caller),
+            Some(caller) => futex_unlock_pi_with_key(space.id(), key_addr, uaddr, caller),
             None => Err(FutexError::NoProcess),
         },
         FutexRequest::WaitRequeuePi {
@@ -1054,30 +1126,78 @@ fn futex_callback(
             current,
             timeout_ns,
             uaddr2,
-        } => match pi_caller.as_ref() {
-            Some(caller) => {
-                futex_wait_requeue_pi(&space, uaddr, expected, current, timeout_ns, uaddr2, caller)
+        } => {
+            let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
+            if space.id() != space2.id() {
+                Err(FutexError::InvalidOperation)
+            } else {
+                match pi_caller.as_ref() {
+                    Some(caller) => futex_wait_requeue_pi_with_keys(
+                        &space, key_addr, uaddr, expected, current, timeout_ns, key_addr2, uaddr2,
+                        caller,
+                    ),
+                    None => Err(FutexError::NoProcess),
+                }
             }
-            None => Err(FutexError::NoProcess),
-        },
+        }
         FutexRequest::CmpRequeuePi {
             nr_requeue,
             uaddr2,
             expected,
-        } => match pi_caller.as_ref() {
-            Some(caller) => {
-                futex_cmp_requeue_pi(&space, uaddr, uaddr2, nr_requeue as usize, expected, caller)
+        } => {
+            let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
+            if space.id() != space2.id() {
+                Err(FutexError::InvalidOperation)
+            } else {
+                match pi_caller.as_ref() {
+                    Some(caller) => futex_cmp_requeue_pi_with_keys(
+                        &space,
+                        key_addr,
+                        uaddr,
+                        key_addr2,
+                        uaddr2,
+                        nr_requeue as usize,
+                        expected,
+                        caller,
+                    ),
+                    None => Err(FutexError::NoProcess),
+                }
             }
-            None => Err(FutexError::NoProcess),
-        },
+        }
         FutexRequest::WaitV {
             entries,
             len,
             timeout_ns,
         } => {
-            // lint-repr-c-copy: allow (caller-owned live slice of (usize, u32) for synchronous futex_op)
+            // lint-repr-c-copy: allow (caller-owned live slice of (usize, u32, bool) for synchronous futex_op)
             let slice = unsafe { core::slice::from_raw_parts(entries, len) };
-            futex_waitv(&space, slice, timeout_ns)
+            let mut resolved: mm::AdmittedVec<(futex::FutexSpace, usize, usize, u32)> =
+                mm::AdmittedVec::new(mm::HeapClass::Futex);
+            resolved
+                .try_reserve(len)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut origin_space_id: Option<usize> = None;
+            let mut mixed = false;
+            for &(entry_uaddr, expected, entry_private) in slice {
+                let (es, ek) =
+                    resolve_futex_key(&mm_arc, &private_space, entry_uaddr, entry_private)?;
+                if let Some(oid) = origin_space_id {
+                    if oid != es.id() {
+                        mixed = true;
+                        break;
+                    }
+                } else {
+                    origin_space_id = Some(es.id());
+                }
+                resolved
+                    .try_push((es, ek, entry_uaddr, expected))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            if mixed {
+                Err(FutexError::InvalidOperation)
+            } else {
+                futex_waitv_with_keys(resolved.as_slice(), timeout_ns)
+            }
         }
     };
     // The namespace reference the PI caller holds is dropped here, with no

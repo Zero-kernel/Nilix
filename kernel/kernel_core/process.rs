@@ -1157,6 +1157,20 @@ pub trait FileOps: Send + Sync {
         Err(SyscallError::ENODEV)
     }
 
+    /// Check whether this descriptor refers to `/dev/zero` (char 1:5) and
+    /// validate open/LSM permissions for mapping it as anonymous zeroed memory.
+    /// Returns `Ok(true)` for a permitted `/dev/zero` mapping, `Ok(false)` for
+    /// all other descriptors, or `Err(...)` if `/dev/zero` fails permission
+    /// checks (`EBADF`/`EACCES`/`EPERM`).
+    fn check_dev_zero_mmap(
+        &self,
+        require_write: bool,
+        require_exec: bool,
+    ) -> Result<bool, SyscallError> {
+        let _ = (require_write, require_exec);
+        Ok(false)
+    }
+
     /// Query file seals (`fcntl(F_GET_SEALS)`). Non-memfd descriptors return `EINVAL`.
     fn fcntl_get_seals(&self) -> Result<u32, SyscallError> {
         Err(SyscallError::EINVAL)
@@ -1410,12 +1424,74 @@ impl SharedFilePages {
         }
     }
 
-    /// Sync all resident pages intersecting `[file_page_start, file_page_end)`.
+    /// Harvest hardware PTE `DIRTY` bits for `[range_start, range_end)` of a
+    /// writable `MAP_SHARED` file VMA anchored at `vma_base` in address space
+    /// `root_phys`, transferring each dirty PTE into `PAGE_CACHE.mark_dirty`.
+    /// When `clear_dirty` is true (e.g. `msync`), clears `PageTableFlags::DIRTY`
+    /// on the harvested PTEs and flushes the local TLB so subsequent Ring-3
+    /// writes re-mark the page dirty.
+    pub fn harvest_dirty_ptes_for_root(
+        &self,
+        root_phys: u64,
+        vma_base: usize,
+        range_start: usize,
+        range_end: usize,
+        clear_dirty: bool,
+    ) {
+        if root_phys == 0 || !self.writable.load(Ordering::Acquire) || range_start >= range_end {
+            return;
+        }
+        let clipped_start = range_start.max(vma_base);
+        let clipped_end = range_end.min(vma_base.saturating_add(self.pages.len() * 0x1000));
+        if clipped_start >= clipped_end {
+            return;
+        }
+        let mut flushed_any = false;
+        let _ = unsafe {
+            mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                let mut va = clipped_start & !0xfff;
+                while va < clipped_end {
+                    let slot_idx = (va - vma_base) / 0x1000;
+                    if let Some(Some(ref page)) = self.pages.get(slot_idx) {
+                        let vaddr = x86_64::VirtAddr::new(va as u64);
+                        if let Some((_phys, flags)) = mgr.translate_with_flags(vaddr) {
+                            if flags.contains(x86_64::structures::paging::PageTableFlags::DIRTY) {
+                                mm::PAGE_CACHE.mark_dirty(page);
+                                if clear_dirty {
+                                    let p =
+                                        x86_64::structures::paging::Page::containing_address(vaddr);
+                                    let clean_flags =
+                                        flags & !x86_64::structures::paging::PageTableFlags::DIRTY;
+                                    if mgr.update_flags(p, clean_flags).is_ok() {
+                                        flushed_any = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    va = va.saturating_add(0x1000);
+                }
+            })
+        };
+        if flushed_any {
+            // Flush TLB on the current CPU (and peers if multithreaded) so the
+            // next Ring-3 store re-sets hardware `DIRTY` in the leaf PTE.
+            mm::tlb_shootdown::flush_current_as_range(
+                x86_64::VirtAddr::new(clipped_start as u64),
+                clipped_end - clipped_start,
+            );
+        }
+    }
+
+    /// Sync dirty resident pages intersecting `[file_page_start, file_page_end)`.
+    /// When `force_all` is true (e.g. multiple processes sharing the same
+    /// `SharedFilePages` during `msync`), syncs all resident pages in the range.
     pub fn sync_range(
         &self,
         file_page_start: u64,
         file_page_end: u64,
         sync_to_disk: bool,
+        force_all: bool,
     ) -> Result<(), SyscallError> {
         if !self.writable.load(Ordering::Acquire) {
             return Ok(());
@@ -1427,7 +1503,12 @@ impl SharedFilePages {
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
             if let Some(ref page) = self.pages[slot_idx] {
-                self.backing.sync_page(page_idx, page, sync_to_disk)?;
+                if force_all || page.is_dirty() {
+                    self.backing.sync_page(page_idx, page, sync_to_disk)?;
+                }
+            }
+            if slot_idx & 63 == 63 {
+                crate::scheduler_hook::cond_resched();
             }
         }
         Ok(())
@@ -1525,8 +1606,10 @@ impl Drop for SharedFilePages {
         if was_writable {
             for (idx, slot) in self.pages.iter().enumerate() {
                 if let Some(ref page) = slot {
-                    let page_idx = self.base_file_page.saturating_add(idx as u64);
-                    let _ = self.backing.sync_page(page_idx, page, false);
+                    if page.is_dirty() {
+                        let page_idx = self.base_file_page.saturating_add(idx as u64);
+                        let _ = self.backing.sync_page(page_idx, page, false);
+                    }
                 }
                 if idx & 63 == 63 {
                     crate::scheduler_hook::cond_resched();
@@ -26969,6 +27052,23 @@ impl DeferredProcessTeardown {
         allow_preempt: bool,
     ) -> AdmittedMap<i32, FileDescriptor> {
         if self.memory_space != 0 || self.user_memory_space != 0 {
+            if self.memory_space != 0 {
+                if let Some(ref file_regions) = self.file_regions {
+                    for (&base, fr) in file_regions.iter() {
+                        if fr.shared {
+                            if let Some(ref sfp) = fr.shared_pages {
+                                sfp.harvest_dirty_ptes_for_root(
+                                    self.memory_space as u64,
+                                    base,
+                                    base,
+                                    base.saturating_add(fr.len),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if allow_preempt {
                 free_address_space_with_kpti_preemptible(self.memory_space, self.user_memory_space);
             } else {

@@ -2130,6 +2130,21 @@ pub(super) fn exec_from_bytes(
     // against `cleanup_zombie` and `detach_vfork_child_shared_vm`) granted us
     // exclusive final ownership (`owns_old_space == true`).
     if owns_old_space {
+        if old_space != 0 {
+            for (&base, fr) in old_file_regions.iter() {
+                if fr.shared {
+                    if let Some(ref sfp) = fr.shared_pages {
+                        sfp.harvest_dirty_ptes_for_root(
+                            old_space as u64,
+                            base,
+                            base,
+                            base.saturating_add(fr.len),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
         if !via_handoff {
             crate::process::free_address_space_with_kpti_preemptible(old_space, old_user_space);
         } else {

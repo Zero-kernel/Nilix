@@ -1862,10 +1862,10 @@ pub type FdCloseCallback = fn(i32, Option<&ProcessArc>) -> Result<(), SyscallErr
 
 /// Futex 操作回调类型
 ///
-/// 由 ipc 模块注册。参数: (uaddr, request) -> result 或错误。
+/// 由 ipc 模块注册。参数: (uaddr, private, request) -> result 或错误。
 /// futex parity: `sys_futex` decodes the Linux op word into one
 /// [`FutexRequest`] (see the futex section below) and hands it over whole.
-pub type FutexCallback = fn(usize, FutexRequest) -> Result<usize, SyscallError>;
+pub type FutexCallback = fn(usize, bool, FutexRequest) -> Result<usize, SyscallError>;
 
 /// VFS 打开文件回调类型
 ///
@@ -2712,7 +2712,11 @@ pub(super) fn with_user_path_str<R>(
         }
         None => {
             let heap_bytes =
-                crate::usercopy::copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
+                crate::usercopy::copy_user_cstring_checked(path).map_err(|e| match e {
+                    crate::usercopy::CopyCstringError::Fault => SyscallError::EFAULT,
+                    crate::usercopy::CopyCstringError::TooLong => SyscallError::ENAMETOOLONG,
+                    crate::usercopy::CopyCstringError::NoMem => SyscallError::ENOMEM,
+                })?;
             let s = core::str::from_utf8(&heap_bytes).map_err(|_| SyscallError::EINVAL)?;
             f(s)
         }

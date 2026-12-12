@@ -553,7 +553,9 @@ impl WaitQueue {
         let _arming = ArmingGuard::enter(&self.arming);
         let deadline_tick = timeout_ns.map(|ns| {
             let ticks = ns.checked_add(NS_PER_MS - 1).unwrap_or(u64::MAX) / NS_PER_MS;
-            kernel_core::get_ticks().saturating_add(ticks.max(1))
+            // Add +1 tick to account for the partially elapsed current 1ms tick
+            // so timed WaitQueue sleeps never expire earlier than `ns`.
+            kernel_core::get_ticks().saturating_add(ticks.max(1).saturating_add(1))
         });
         let wait_seq = deadline_tick.map(|_| process::alloc_wait_seq());
         if wait_seq.is_some() && !WAITQUEUE_TIMER_INIT.load(Ordering::Acquire) {
