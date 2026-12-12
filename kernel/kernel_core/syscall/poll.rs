@@ -558,14 +558,14 @@ pub(super) enum PollWritePreflight {
 pub(super) fn poll_wait_loop(
     pid: ProcessId,
     entries: &mut [PollEntry],
-    timeout_ms: Option<u64>,
+    timeout_ns: Option<u64>,
     select_mode: bool,
     preflight_writable: Option<PollWritePreflight>,
 ) -> Result<usize, SyscallError> {
     // Fast path for non-blocking poll (timeout == 0): skip waiter registration
-    // and skip `get_ticks()` / page-table preflight (`poll_writeback_revents`
+    // and skip `monotonic_ns()` / page-table preflight (`poll_writeback_revents`
     // immediately validates writability on return).
-    if timeout_ms == Some(0) {
+    if timeout_ns == Some(0) {
         let n = poll_scan(pid, entries)?;
         if select_mode
             && entries
@@ -577,12 +577,11 @@ pub(super) fn poll_wait_loop(
         return Ok(n);
     }
 
-    let start = crate::time::get_ticks();
-    let deadline_tick: Option<u64> = timeout_ms.map(|t| {
-        if t == 0 {
+    let deadline_mono: Option<u64> = timeout_ns.map(|ns| {
+        if ns == 0 {
             0
         } else {
-            let fresh = start.saturating_add(t);
+            let fresh = crate::time::monotonic_ns().saturating_add(ns);
             super::ptrace::take_ptrace_restart_deadline(pid, 7)
                 .map_or(fresh, |saved| saved.min(fresh))
         }
@@ -637,7 +636,7 @@ pub(super) fn poll_wait_loop(
             super::ptrace::WaitPtraceAction::None => break,
             super::ptrace::WaitPtraceAction::ContinueWait => continue,
             super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                if let Some(dl) = deadline_mono.filter(|&d| d > 0) {
                     super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
                 }
                 return Err(SyscallError::EINTR);
@@ -684,7 +683,7 @@ pub(super) fn poll_wait_loop(
             super::ptrace::WaitPtraceAction::None => {}
             super::ptrace::WaitPtraceAction::ContinueWait => continue,
             super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                if let Some(dl) = deadline_mono.filter(|&d| d > 0) {
                     super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
                 }
                 return Err(SyscallError::EINTR);
@@ -693,14 +692,14 @@ pub(super) fn poll_wait_loop(
         if crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
-        let remaining_ns: Option<u64> = match deadline_tick {
+        let remaining_ns: Option<u64> = match deadline_mono {
             Some(0) => return Ok(0),
             Some(dl) => {
-                let now = crate::time::get_ticks();
+                let now = crate::time::monotonic_ns();
                 if now >= dl {
                     return Ok(0);
                 }
-                Some((dl - now).saturating_mul(1_000_000))
+                Some(dl - now)
             }
             None => None,
         };
@@ -739,7 +738,7 @@ pub(super) fn poll_wait_loop(
                         super::ptrace::WaitPtraceAction::None => {}
                         super::ptrace::WaitPtraceAction::ContinueWait => continue,
                         super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                            if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                            if let Some(dl) = deadline_mono.filter(|&d| d > 0) {
                                 super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
                             }
                             return Err(SyscallError::EINTR);
@@ -748,8 +747,8 @@ pub(super) fn poll_wait_loop(
                     if crate::signal::has_deliverable_signal(pid) {
                         return Err(SyscallError::EINTR);
                     }
-                    if let Some(dl) = deadline_tick {
-                        if dl == 0 || crate::time::get_ticks() >= dl {
+                    if let Some(dl) = deadline_mono {
+                        if dl == 0 || crate::time::monotonic_ns() >= dl {
                             return Ok(0);
                         }
                     }
@@ -764,7 +763,7 @@ pub(super) fn poll_wait_loop(
                         continue;
                     }
                     if matches!(act, super::ptrace::WaitPtraceAction::AbortToSyscallExit) {
-                        if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                        if let Some(dl) = deadline_mono.filter(|&d| d > 0) {
                             super::ptrace::save_ptrace_restart_deadline(pid, 7, dl);
                         }
                     }
@@ -774,11 +773,40 @@ pub(super) fn poll_wait_loop(
             }
         } else {
             // Empty fd set (sleep-via-poll/select) or all 64 `.bss` slots busy:
-            // safe bounded tick-wait fallback.
+            // honor exact `monotonic_ns()` deadline using hrtimer when active,
+            // otherwise halt until the next timer tick.
             debug_assert!(
                 x86_64::instructions::interrupts::are_enabled(),
                 "poll wait loop must hlt with IRQs enabled"
             );
+            if let (Some(dl), Some(rem_ns)) = (deadline_mono, remaining_ns) {
+                if crate::hrtimer::is_highres_active() {
+                    let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
+                    let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(Some(pid));
+                    hr_guard.arm_before_yield(dl, slack_ns);
+                    crate::scheduler_hook::force_reschedule();
+                    if crate::time::monotonic_ns() < dl
+                        && !wait_should_abort(pid)
+                        && !crate::signal::has_deliverable_signal(pid)
+                    {
+                        x86_64::instructions::interrupts::disable();
+                        if crate::time::monotonic_ns() < dl {
+                            hr_guard.ensure_armed_on_current_cpu_irq_disabled(dl, slack_ns);
+                            unsafe {
+                                core::arch::asm!(
+                                    "sti",
+                                    "hlt",
+                                    options(nomem, nostack, preserves_flags)
+                                );
+                            }
+                        } else {
+                            x86_64::instructions::interrupts::enable();
+                        }
+                    }
+                    drop(hr_guard);
+                    continue;
+                }
+            }
             unsafe {
                 core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
             }
@@ -1034,7 +1062,13 @@ pub(super) fn sys_poll(
             return Ok(n0);
         }
         let preflight = Some(PollWritePreflight::Poll { fds, bytes });
-        let r = poll_wait_loop(pid, &mut single, timeout_ms, false, preflight);
+        let r = poll_wait_loop(
+            pid,
+            &mut single,
+            timeout_ms.map(|ms| ms.saturating_mul(1_000_000)),
+            false,
+            preflight,
+        );
         return match r {
             Ok(n) => {
                 let rev = single[0].revents.to_ne_bytes();
@@ -1061,7 +1095,13 @@ pub(super) fn sys_poll(
     }
     let preflight =
         (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some(PollWritePreflight::Poll { fds, bytes });
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
+    let r = poll_wait_loop(
+        pid,
+        &mut entries,
+        timeout_ms.map(|ms| ms.saturating_mul(1_000_000)),
+        false,
+        preflight,
+    );
     match r {
         Ok(n) => {
             poll_writeback_revents(fds, &entries)?;
@@ -1096,12 +1136,15 @@ pub(super) fn sys_ppoll(
 
     // All fallible copy-ins BEFORE the mask swap (I6): EINVAL/EFAULT/ENOMEM on
     // arguments never need a restore.
-    let (timeout_ms, tmo_was_zero) = if tmo.is_null() {
-        (None, true)
+    let (timeout_ms, timeout_ns, tmo_was_zero) = if tmo.is_null() {
+        (None, None, true)
     } else {
         let (sec, nsec) = poll_copyin_timespec(tmo as *const u8)?;
         let ms = crate::poll::timespec_to_ms(sec, nsec).map_err(|_| SyscallError::EINVAL)?;
-        (ms, sec == 0 && nsec == 0)
+        let ns = (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64);
+        (ms, Some(ns), sec == 0 && nsec == 0)
     };
     let new_mask: Option<u64> = if sigmask != 0 {
         if sigsetsize as usize != LINUX_KERNEL_SIGSET_SIZE {
@@ -1143,7 +1186,7 @@ pub(super) fn sys_ppoll(
             0
         };
         let preflight = Some(PollWritePreflight::Poll { fds, bytes });
-        let r = poll_wait_loop(pid, &mut single, timeout_ms, false, preflight);
+        let r = poll_wait_loop(pid, &mut single, timeout_ns, false, preflight);
         if !tmo.is_null() && !tmo_was_zero {
             if let Some(total) = timeout_ms {
                 let elapsed = crate::time::get_ticks().saturating_sub(start);
@@ -1214,7 +1257,7 @@ pub(super) fn sys_ppoll(
     };
     let preflight =
         (nfds > 0 && nfds <= SMALL_POLL_INLINE).then_some(PollWritePreflight::Poll { fds, bytes });
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, false, preflight);
+    let r = poll_wait_loop(pid, &mut entries, timeout_ns, false, preflight);
 
     // Restore-or-stash the original mask, BEFORE any write-back.
     if let Some((proc_arc, old)) = mask_state {
@@ -1634,12 +1677,15 @@ pub(super) fn sys_select(
     // Clamp to MAX_FD (Linux clamps nfds to the fdtable size BEFORE sizing) — bits
     // in [MAX_FD, nfds) are never read or written (structural), matching Linux.
     let nb = core::cmp::min(nfds_raw as usize, crate::process::MAX_FD as usize);
-    let (timeout_ms, tv_was_zero) = if tv.is_null() {
-        (None, true)
+    let (timeout_ms, timeout_ns, tv_was_zero) = if tv.is_null() {
+        (None, None, true)
     } else {
         let (sec, usec) = poll_copyin_timeval(tv as *const u8)?;
         let ms = crate::poll::timeval_to_ms(sec, usec).map_err(|_| SyscallError::EINVAL)?;
-        (ms, sec == 0 && usec == 0)
+        let ns = (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add((usec as u64).saturating_mul(1_000));
+        (ms, Some(ns), sec == 0 && usec == 0)
     };
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1670,7 +1716,7 @@ pub(super) fn sys_select(
         exceptfds,
         bytes: words * 8,
     });
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, select_preflight);
+    let r = poll_wait_loop(pid, &mut entries, timeout_ns, true, select_preflight);
 
     // Remaining-time write-back on EVERY return path (raw-Linux; ignore fault).
     if !tv.is_null() && !tv_was_zero {
@@ -1708,12 +1754,15 @@ pub(super) fn sys_pselect6(
     let nb = core::cmp::min(nfds_raw as usize, crate::process::MAX_FD as usize);
 
     // All fallible copy-ins BEFORE the mask swap (I6).
-    let (timeout_ms, ts_was_zero) = if ts.is_null() {
-        (None, true)
+    let (timeout_ms, timeout_ns, ts_was_zero) = if ts.is_null() {
+        (None, None, true)
     } else {
         let (sec, nsec) = poll_copyin_timespec(ts as *const u8)?;
         let ms = crate::poll::timespec_to_ms(sec, nsec).map_err(|_| SyscallError::EINVAL)?;
-        (ms, sec == 0 && nsec == 0)
+        let ns = (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64);
+        (ms, Some(ns), sec == 0 && nsec == 0)
     };
     // sigpack: { ss: u64 ptr, ss_len: u64 }.
     let new_mask: Option<u64> = if sigpack != 0 {
@@ -1785,7 +1834,7 @@ pub(super) fn sys_pselect6(
         exceptfds,
         bytes: words * 8,
     });
-    let r = poll_wait_loop(pid, &mut entries, timeout_ms, true, select_preflight);
+    let r = poll_wait_loop(pid, &mut entries, timeout_ns, true, select_preflight);
 
     // Restore-or-stash the original mask (see sys_ppoll).
     if let Some((proc_arc, old)) = mask_state {

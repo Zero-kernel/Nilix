@@ -1106,7 +1106,7 @@ fn poke_tracee_word(
                                 {
                                     return None;
                                 }
-                                let writable = entry.prot_write() && (region.prot & 2 != 0);
+                                let writable = entry.prot_write() && (region.prot() & 2 != 0);
                                 Some((Arc::clone(region), index, writable))
                             });
                         if let Some((region, index, writable)) = shared_lookup {
@@ -5439,7 +5439,7 @@ fn write_remote_vm_chunk(
                             {
                                 return None;
                             }
-                            let writable = entry.prot_write() && (region.prot & 2 != 0);
+                            let writable = entry.prot_write() && (region.prot() & 2 != 0);
                             Some((Arc::clone(region), index, writable))
                         });
                     if let Some((region, index, writable)) = shared_lookup {

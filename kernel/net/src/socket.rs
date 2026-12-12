@@ -20399,6 +20399,38 @@ impl SocketTable {
         self.connect_udp_v6_scoped(sock, current, cap_id, dst_ip6, dst_port, 0)
     }
 
+    /// Set remote IPv4 peer on a connected UDP `AF_INET` socket.
+    pub fn connect_udp_v4(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> Result<(), SocketError> {
+        if sock.domain != SocketDomain::Inet4 || sock.proto != SocketProtocol::Udp {
+            return Err(SocketError::InvalidState);
+        }
+        let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
+        ctx.remote = u64::from(u32::from_be_bytes(dst_ip.0));
+        ctx.remote_port = dst_port;
+        ctx.cap = Some(cap_id);
+        hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
+        if sock.local_port().is_none() {
+            let _ = self.bind_udp(
+                sock,
+                current,
+                cap_id,
+                Ipv4Addr::UNSPECIFIED,
+                None,
+                false,
+                BindCharge::Ephemeral,
+            )?;
+        }
+        sock.set_remote(dst_ip, dst_port);
+        Ok(())
+    }
+
     /// Set remote IPv6 peer (with optional `sin6_scope_id`) on a connected UDP `AF_INET6` socket.
     pub fn connect_udp_v6_scoped(
         &self,
