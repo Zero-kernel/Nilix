@@ -441,6 +441,17 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         Err(()) => terminate_bad_signal_frame(pid),
     };
 
+    let sigmask_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_SIGMASK_FROM_UC)
+        .unwrap_or(0);
+    let mut sigmask_uninit = [core::mem::MaybeUninit::<u8>::uninit(); 8];
+    if crate::usercopy::copy_from_user_uninit(&mut sigmask_uninit, sigmask_va as *const u8).is_err()
+    {
+        terminate_bad_signal_frame(pid);
+    }
+    let sigmask_bytes: &[u8; 8] = unsafe { &*(sigmask_uninit.as_ptr() as *const [u8; 8]) };
+    let restored_sigmask = u64::from_ne_bytes(*sigmask_bytes);
+
     let fp_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_FPSTATE_FROM_UC)
         .unwrap_or(0);
@@ -501,7 +512,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }
-        proc.blocked = proc.saved_blocked & !crate::signal::uncatchable_mask();
+        proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
         crate::process::bump_syscall_slow_event_seq();
@@ -2152,6 +2163,21 @@ pub(super) fn sys_rt_sigreturn(
         }
     };
 
+    // Copy uc_sigmask from user ucontext so handlers that modify uc_sigmask
+    // (such as musl's SIGCANCEL handler during pthread_cancel) have their
+    // updated signal mask installed atomically on return (SIGKILL/SIGSTOP stripped).
+    let sigmask_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_SIGMASK_FROM_UC)
+        .unwrap_or(0);
+    let mut sigmask_uninit = [core::mem::MaybeUninit::<u8>::uninit(); 8];
+    if crate::usercopy::copy_from_user_uninit(&mut sigmask_uninit, sigmask_va as *const u8).is_err()
+    {
+        drop(proc_arc);
+        terminate_bad_signal_frame(pid);
+    }
+    let sigmask_bytes: &[u8; 8] = unsafe { &*(sigmask_uninit.as_ptr() as *const [u8; 8]) };
+    let restored_sigmask = u64::from_ne_bytes(*sigmask_bytes);
+
     // Copy fpstate directly into the live kernel syscall-stack FPU slot
     // (on fault we terminate with SIGSEGV and never return, so direct staging
     // eliminates both an 832B stack zero-fill and an 832B memcpy).
@@ -2220,7 +2246,7 @@ pub(super) fn sys_rt_sigreturn(
         } else {
             proc.ptrace_irq_rip_rflags.clear();
         }
-        proc.blocked = proc.saved_blocked & !crate::signal::uncatchable_mask();
+        proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         proc.saved_blocked = 0;
         proc.in_signal_handler = false;
         crate::process::bump_syscall_slow_event_seq();
