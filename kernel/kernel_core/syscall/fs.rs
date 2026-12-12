@@ -789,6 +789,58 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
     }
 
     // stack-inline <= 4 KiB (zero heap), admitted heap otherwise.
+    // Stream large positioned reads (> 64 KiB) in 32 KiB chunks so a single
+    // request never exceeds the per-thread-group BlockingIo scratch ceiling.
+    const PREAD_CHUNK_TRIGGER: usize = 64 * 1024;
+    const PREAD_CHUNK_BYTES: usize = 32 * 1024;
+    if count > PREAD_CHUNK_TRIGGER {
+        let mut tmp = IoScratchBuffer::try_zeroed(PREAD_CHUNK_BYTES)?;
+        let mut total_read = 0usize;
+        let mut cur_off = offset as u64;
+        while total_read < count {
+            let chunk = (count - total_read).min(PREAD_CHUNK_BYTES);
+            let res = match &target {
+                PositionedFd::Direct(direct) => {
+                    direct.pread(cur_off, &mut tmp.as_mut_slice()[..chunk])
+                }
+                PositionedFd::Fallback => match get_vfs_pread_callback() {
+                    Some(pread_fn) => pread_fn(fd, &mut tmp.as_mut_slice()[..chunk], cur_off),
+                    None => Err(SyscallError::ENOSYS),
+                },
+            };
+            match res {
+                Ok(0) => break,
+                Ok(n) => {
+                    let n = n.min(chunk);
+                    let dst = unsafe { buf.add(total_read) };
+                    if let Err(e) = copy_to_user(dst, &tmp.as_slice()[..n]) {
+                        if total_read > 0 {
+                            return Ok(total_read);
+                        }
+                        return Err(e);
+                    }
+                    total_read += n;
+                    cur_off = cur_off
+                        .checked_add(n as u64)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    if n < chunk {
+                        break;
+                    }
+                    if total_read < count {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_read > 0 {
+                        return Ok(total_read);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(total_read);
+    }
+
     let mut tmp = IoScratchBuffer::try_zeroed(count)?;
 
     // Call positioned read (does not mutate fd offset)
@@ -852,7 +904,61 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     }
 
     // stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
-    // admitted heap otherwise.
+    // admitted heap otherwise. Stream > 64 KiB in 32 KiB chunks to stay
+    // below the per-thread-group BlockingIo scratch ceiling.
+    const PWRITE_CHUNK_TRIGGER: usize = 64 * 1024;
+    const PWRITE_CHUNK_BYTES: usize = 32 * 1024;
+    if count > PWRITE_CHUNK_TRIGGER {
+        let mut tmp = IoScratchBuffer::try_zeroed(PWRITE_CHUNK_BYTES)?;
+        let mut total_written = 0usize;
+        let mut cur_off = offset as u64;
+        while total_written < count {
+            let chunk = (count - total_written).min(PWRITE_CHUNK_BYTES);
+            let src = unsafe { buf.add(total_written) };
+            if let Err(e) = copy_from_user(&mut tmp.as_mut_slice()[..chunk], src) {
+                if total_written > 0 {
+                    crate::bdi_flush::balance_dirty_pages();
+                    return Ok(total_written);
+                }
+                return Err(e);
+            }
+            let res = match &target {
+                PositionedFd::Direct(direct) => direct.pwrite(cur_off, &tmp.as_slice()[..chunk]),
+                PositionedFd::Fallback => match get_vfs_pwrite_callback() {
+                    Some(pwrite_fn) => pwrite_fn(fd, &tmp.as_slice()[..chunk], cur_off),
+                    None => Err(SyscallError::ENOSYS),
+                },
+            };
+            match res {
+                Ok(0) => break,
+                Ok(n) => {
+                    let n = n.min(chunk);
+                    total_written += n;
+                    cur_off = cur_off
+                        .checked_add(n as u64)
+                        .ok_or(SyscallError::EOVERFLOW)?;
+                    if n < chunk {
+                        break;
+                    }
+                    if total_written < count {
+                        crate::scheduler_hook::cond_resched();
+                    }
+                }
+                Err(e) => {
+                    if total_written > 0 {
+                        crate::bdi_flush::balance_dirty_pages();
+                        return Ok(total_written);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if total_written > 0 {
+            crate::bdi_flush::balance_dirty_pages();
+        }
+        return Ok(total_written);
+    }
+
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
 
     // Call positioned write (does not mutate fd offset)
@@ -1556,13 +1662,11 @@ fn sys_read_inner(
                 }
                 const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
                 const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
-                const POSIX_READ_CHUNK_MAX_REQUEST: usize = 512 * 1024;
-                let effective_count =
-                    if count > POSIX_READ_CHUNK_TRIGGER && count <= POSIX_READ_CHUNK_MAX_REQUEST {
-                        POSIX_READ_CHUNK_BYTES
-                    } else {
-                        count
-                    };
+                let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
+                    POSIX_READ_CHUNK_BYTES
+                } else {
+                    count
+                };
                 if effective_count <= 64 {
                     let mut small = [0u8; 64];
                     let n = direct
@@ -1774,13 +1878,11 @@ fn sys_read_inner(
 
     const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
-    const POSIX_READ_CHUNK_MAX_REQUEST: usize = 512 * 1024;
-    let effective_count =
-        if count > POSIX_READ_CHUNK_TRIGGER && count <= POSIX_READ_CHUNK_MAX_REQUEST {
-            POSIX_READ_CHUNK_BYTES
-        } else {
-            count
-        };
+    let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
+        POSIX_READ_CHUNK_BYTES
+    } else {
+        count
+    };
     if effective_count <= 64 {
         let mut small = [0u8; 64];
         let slice = &mut small[..effective_count];
@@ -1974,14 +2076,13 @@ fn sys_write_inner(
         RwFdLookup::Other { .. } => (None, None),
     };
 
-    // For large standard userspace writes (64 KiB < count <= 512 KiB,
-    // e.g. GNU coreutils 256 KiB IO_BUFSIZE), stream in 32 KiB chunks with
-    // cond_resched() between chunks so a single write stays well below the
-    // 128 KiB per-thread-group / 256 KiB per-UID BlockingIo ceiling.
+    // For large standard userspace writes (> 64 KiB, e.g. GNU coreutils
+    // 256 KiB IO_BUFSIZE or >512 KiB compiler/linker writes), stream in 32 KiB
+    // chunks with cond_resched() between chunks so a single write stays well
+    // below the 128 KiB per-thread-group / 256 KiB per-UID BlockingIo ceiling.
     const POSIX_WRITE_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_WRITE_CHUNK_BYTES: usize = 32 * 1024;
-    const POSIX_WRITE_CHUNK_MAX_REQUEST: usize = 512 * 1024;
-    if count > POSIX_WRITE_CHUNK_TRIGGER && count <= POSIX_WRITE_CHUNK_MAX_REQUEST {
+    if count > POSIX_WRITE_CHUNK_TRIGGER {
         drop(direct_rw);
         let mut total_written = 0usize;
         while total_written < count {
@@ -2857,13 +2958,11 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
 
     const POSIX_READV_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_READV_CHUNK_BYTES: usize = 32 * 1024;
-    const POSIX_READV_CHUNK_MAX_REQUEST: usize = 512 * 1024;
-    let effective_cap =
-        if read_cap > POSIX_READV_CHUNK_TRIGGER && read_cap <= POSIX_READV_CHUNK_MAX_REQUEST {
-            POSIX_READV_CHUNK_BYTES
-        } else {
-            read_cap
-        };
+    let effective_cap = if read_cap > POSIX_READV_CHUNK_TRIGGER {
+        POSIX_READV_CHUNK_BYTES
+    } else {
+        read_cap
+    };
     readv_buffered(fd, &iov_array, effective_cap, direct_rw)
 }
 

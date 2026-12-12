@@ -4511,41 +4511,77 @@ impl Inode for RamFsInode {
         }
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
         let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
-        let page = mm::page_cache::read_page(
+        let fill = |page_entry: &mm::PageCacheEntry| {
+            #[cfg(not(any(test, feature = "host_harness")))]
+            {
+                let virt = (page_entry.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                    as *mut u8;
+                unsafe {
+                    core::ptr::write_bytes(virt, 0, mm::PAGE_SIZE);
+                }
+                let state = state_lock.read();
+                if let Some(page_buf) = usize::try_from(page_index)
+                    .ok()
+                    .and_then(|idx| state.page_slice(idx))
+                {
+                    let copy_len = page_buf.len().min(mm::PAGE_SIZE);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(page_buf.as_ptr(), virt, copy_len);
+                    }
+                }
+            }
+            #[cfg(any(test, feature = "host_harness"))]
+            {
+                let _ = (page_entry, state_lock);
+            }
+            Ok(())
+        };
+
+        let mut page = mm::page_cache::read_page(
             self.cache_id,
             page_index,
             page_cache_owner,
             |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
             kernel_core::cgroup::uncharge_memory,
             alloc_pfn,
-            |page_entry: &mm::PageCacheEntry| {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                {
-                    let virt = (page_entry.physical_address()
-                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
-                        as *mut u8;
-                    unsafe {
-                        core::ptr::write_bytes(virt, 0, mm::PAGE_SIZE);
-                    }
-                    let state = state_lock.read();
-                    if let Some(page_buf) = usize::try_from(page_index)
-                        .ok()
-                        .and_then(|idx| state.page_slice(idx))
-                    {
-                        let copy_len = page_buf.len().min(mm::PAGE_SIZE);
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(page_buf.as_ptr(), virt, copy_len);
-                        }
-                    }
+            fill,
+        );
+        if page.is_none() {
+            for _ in 0..4 {
+                if mm::PAGE_CACHE.stats().nr_dirty == 0 {
+                    break;
                 }
-                #[cfg(any(test, feature = "host_harness"))]
-                {
-                    let _ = (page_entry, state_lock);
+                if kernel_core::bdi_flush::flush_dirty_for_reclaim() == 0 {
+                    break;
                 }
-                Ok(())
-            },
-        )
-        .ok_or(FsError::NoMem)?;
+                page = mm::page_cache::read_page(
+                    self.cache_id,
+                    page_index,
+                    page_cache_owner,
+                    |cgroup_id, bytes| {
+                        kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok()
+                    },
+                    kernel_core::cgroup::uncharge_memory,
+                    alloc_pfn,
+                    fill,
+                );
+                if page.is_some() {
+                    break;
+                }
+            }
+        }
+        if page.is_none() {
+            page = mm::page_cache::read_detached_page(
+                self.cache_id,
+                page_index,
+                page_cache_owner,
+                |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+                kernel_core::cgroup::uncharge_memory,
+                alloc_pfn,
+                fill,
+            );
+        }
+        let page = page.ok_or(FsError::NoMem)?;
         page.put();
         Ok(page)
     }

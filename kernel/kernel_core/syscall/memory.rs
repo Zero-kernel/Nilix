@@ -5594,9 +5594,10 @@ pub(super) fn sys_mmap(
     };
 
     let is_prot_none = prot == PROT_NONE;
-    if is_shared && is_prot_none {
-        // A shared PROT_NONE reservation needs the demand-fault region object
-        // from the full Phase-2 design; reject it until that object exists.
+    if is_shared && is_prot_none && is_file {
+        // Shared file PROT_NONE reservations are not yet supported; shared
+        // anonymous PROT_NONE (e.g. guard pages in stress-ng) is backed by
+        // a demand-fault SharedAnonRegion whose page-fault path rejects access.
         return Err(SyscallError::EOPNOTSUPP);
     }
 
@@ -5959,6 +5960,11 @@ pub(super) fn sys_mmap(
     if is_prot_none {
         let len_with_flags = if is_file {
             MmapEntry::prot_none_file(length_aligned)
+        } else if is_shared {
+            MmapEntry::from_len_flags(
+                length_aligned,
+                MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED,
+            )
         } else {
             // Virgin private-anonymous PROT_NONE reservation has never had any
             // PTE or intermediate PT frame built, so tagging UNFAULTED lets a
@@ -9184,6 +9190,437 @@ pub(super) fn stage_mremap_hold(
     Ok(stage)
 }
 
+/// Resize (grow, shrink, or relocate with `MREMAP_MAYMOVE`) a `MAP_SHARED`
+/// file-backed VMA (`SharedFilePages`), supporting e.g. `libwayland-server`'s
+/// `wl_shm_pool.resize()` over `memfd`/tmpfs/Ext3 shared buffers.
+fn sys_mremap_shared_file(
+    process: &ProcessArc,
+    old_base: usize,
+    old_len: usize,
+    new_len: usize,
+    flags: i32,
+) -> Result<usize, SyscallError> {
+    use x86_64::structures::paging::PhysFrame;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SharedFileMremapMode {
+        Relocate,
+        ShrinkInPlace,
+        GrowInPlace,
+    }
+
+    let range_is_free = |mm: &crate::process::MmState,
+                         base: usize,
+                         end: usize|
+     -> Result<bool, SyscallError> {
+        if base < crate::usercopy::MMAP_MIN_ADDR || end > USER_SPACE_TOP {
+            return Ok(false);
+        }
+        let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+        if base < win_end && end > win_start {
+            return Ok(false);
+        }
+        if mm.brk_grow_resv_lo < mm.brk_grow_resv_hi
+            && base < mm.brk_grow_resv_hi
+            && end > mm.brk_grow_resv_lo
+        {
+            return Ok(false);
+        }
+        if mm.has_elf_segment_overlap(base, end) {
+            return Ok(false);
+        }
+        if mm
+            .has_vma_overlap_checked(base, end)
+            .map_err(|()| SyscallError::EFAULT)?
+        {
+            return Ok(false);
+        }
+        if mm::page_table::first_occupied_user_page(base as u64, end.saturating_sub(base) as u64)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    };
+
+    // Phase 1: Validate and claim source (+ reserve destination) under Process -> MmLock.
+    let (
+        mm_arc,
+        tgid,
+        mm_root_phys,
+        mode,
+        new_base,
+        reserved_base,
+        committed_flags,
+        old_next_mmap_addr,
+        next_advanced,
+        backing,
+        file_offset,
+        old_sfp,
+    ) = {
+        let proc = process.lock();
+        let tgid = proc.tgid;
+        let mm_root_phys = proc.memory_space as u64;
+        let mm_arc = Arc::clone(&proc.mm);
+        let mm_arc_out = Arc::clone(&mm_arc);
+        let mut mm = mm_arc.lock();
+
+        if mm.fork_in_progress || mm.swap_out_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
+        let old_end = old_base.checked_add(old_len).ok_or(SyscallError::EINVAL)?;
+        if mm.is_range_sealed(old_base, old_end) {
+            return Err(SyscallError::EPERM);
+        }
+        let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
+        if entry.has_transient() {
+            return Err(SyscallError::EBUSY);
+        }
+        if !entry.is_shared() || !entry.is_file() || entry.is_prot_none() || entry.is_mlocked() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        if entry.len() != old_len {
+            return Err(SyscallError::EINVAL);
+        }
+        let Some(fr) = mm.file_regions.get(&old_base) else {
+            return Err(SyscallError::EOPNOTSUPP);
+        };
+        let Some(old_sfp_ref) = fr.shared_pages.as_ref() else {
+            return Err(SyscallError::EOPNOTSUPP);
+        };
+        if !fr.shared || fr.backing.mmio_phys_range().is_some() {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+
+        let committed_flags = entry.flags();
+        let ctx = lsm_process_ctx_from(&proc)?;
+        if lsm::hook_memory_munmap(&ctx, old_base as u64, old_len as u64).is_err() {
+            return Err(SyscallError::EPERM);
+        }
+        if new_len == old_len {
+            return Ok(old_base);
+        }
+
+        let old_next_mmap_addr = mm.next_mmap_addr;
+        let (mode, new_base, reserved_base, reserved_len) = if new_len < old_len {
+            (
+                SharedFileMremapMode::ShrinkInPlace,
+                old_base,
+                0usize,
+                0usize,
+            )
+        } else if (flags & MREMAP_MAYMOVE) != 0 {
+            let base = auto_mmap_base(&mm, new_len)?;
+            let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+            if !range_is_free(&mm, base, end)? {
+                return Err(SyscallError::ENOMEM);
+            }
+            (SharedFileMremapMode::Relocate, base, base, new_len)
+        } else {
+            let tail_len = new_len - old_len;
+            let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
+            if !range_is_free(&mm, old_end, tail_end)? {
+                return Err(SyscallError::ENOMEM);
+            }
+            (
+                SharedFileMremapMode::GrowInPlace,
+                old_base,
+                old_end,
+                tail_len,
+            )
+        };
+
+        let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+        if new_len > old_len {
+            check_mmap_wx_policy(
+                user_strict_wxorx(),
+                mm.mdwe_flags,
+                mmap_flags_to_prot(committed_flags) as i32,
+                true,
+            )?;
+            if lsm::hook_memory_mmap(
+                &ctx,
+                new_base as u64,
+                new_len as u64,
+                mmap_flags_to_prot(committed_flags),
+                MAP_SHARED as u32,
+            )
+            .is_err()
+            {
+                return Err(SyscallError::EPERM);
+            }
+            if mm.mmap_regions.len() + 1 >= MAX_MAP_COUNT {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+
+        let backing = Arc::clone(&fr.backing);
+        let file_offset = fr.file_offset;
+        let old_sfp = Arc::clone(old_sfp_ref);
+
+        if reserved_len > 0 {
+            if mm
+                .mmap_regions
+                .try_insert(
+                    reserved_base,
+                    MmapEntry::from_len_flags(
+                        reserved_len,
+                        MMAP_REGION_FLAG_PENDING_MAP
+                            | MMAP_REGION_FLAG_SHARED
+                            | MMAP_REGION_FLAG_FILE,
+                    ),
+                )
+                .is_err()
+            {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+        if mm
+            .mmap_regions
+            .try_insert(
+                old_base,
+                MmapEntry::from_len_flags(old_len, committed_flags).with_pending_unmap(),
+            )
+            .is_err()
+        {
+            if reserved_len > 0 {
+                mm.mmap_regions.remove(&reserved_base);
+            }
+            return Err(SyscallError::ENOMEM);
+        }
+
+        let mut next_advanced = false;
+        if mode == SharedFileMremapMode::Relocate
+            || (mode == SharedFileMremapMode::GrowInPlace && mm.next_mmap_addr < new_end)
+        {
+            mm.next_mmap_addr = new_end;
+            next_advanced = mm.next_mmap_addr != old_next_mmap_addr;
+        }
+
+        (
+            mm_arc_out,
+            tgid,
+            mm_root_phys,
+            mode,
+            new_base,
+            reserved_base,
+            committed_flags,
+            old_next_mmap_addr,
+            next_advanced,
+            backing,
+            file_offset,
+            old_sfp,
+        )
+    };
+
+    let rollback_phase1 = |mut rollback_tables: vec::Vec<PhysFrame>| {
+        {
+            let proc = process.lock();
+            let mut mm = mm_arc.lock();
+            if reserved_base != 0 {
+                mm.mmap_regions.remove(&reserved_base);
+            }
+            let _ = mm.mmap_regions.try_insert(
+                old_base,
+                MmapEntry::from_len_flags(old_len, committed_flags),
+            );
+            if next_advanced && mm.next_mmap_addr == new_base.saturating_add(new_len) {
+                mm.next_mmap_addr = old_next_mmap_addr;
+            }
+            if mm.pt_ledger_authoritative && !rollback_tables.is_empty() {
+                let pt_freed = mm
+                    .reclaim_pt_charges(rollback_tables.iter().map(|f| f.start_address().as_u64()));
+                if pt_freed > 0 {
+                    mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                    cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+                }
+            }
+        }
+        let mut fa = mm::memory::FrameAllocator::new();
+        for f in rollback_tables.drain(..) {
+            fa.deallocate_frame(f);
+        }
+    };
+
+    // Phase 2: Perform blocking VFS/page-cache population and PT updates outside locks.
+    let new_eof = match backing.file_size() {
+        Ok(sz) => sz,
+        Err(err) => {
+            rollback_phase1(vec::Vec::new());
+            return Err(err);
+        }
+    };
+    let page_flags = mremap_page_flags(committed_flags);
+
+    let (new_pt_frames, mut old_pt_frames, new_sfp): (
+        vec::Vec<PhysFrame>,
+        vec::Vec<PhysFrame>,
+        Arc<crate::process::SharedFilePages>,
+    ) = match mode {
+        SharedFileMremapMode::Relocate => {
+            let (new_pt, new_sfp) = match populate_file_shared_pages(
+                new_base,
+                new_len,
+                page_flags,
+                &backing,
+                file_offset,
+                new_eof,
+            ) {
+                Ok(res) => res,
+                Err((err, rollback_tables)) => {
+                    rollback_phase1(rollback_tables);
+                    return Err(err);
+                }
+            };
+            crate::probes::cleanup_uprobes_for_range(
+                tgid,
+                mm_root_phys,
+                old_base,
+                old_base.saturating_add(old_len),
+                true,
+            );
+            let old_pt = unmap_vma_pt_range(old_base, old_len, true)
+                .map(|(_, t)| t)
+                .unwrap_or_default();
+            (new_pt, old_pt, new_sfp)
+        }
+        SharedFileMremapMode::ShrinkInPlace => {
+            let new_sfp = match old_sfp.try_clone_prefix(new_len / 0x1000) {
+                Ok(s) => s,
+                Err(err) => {
+                    rollback_phase1(vec::Vec::new());
+                    return Err(err);
+                }
+            };
+            let tail_start = old_base + new_len;
+            let tail_len = old_len - new_len;
+            crate::probes::cleanup_uprobes_for_range(
+                tgid,
+                mm_root_phys,
+                tail_start,
+                tail_start.saturating_add(tail_len),
+                true,
+            );
+            let old_pt = unmap_vma_pt_range(tail_start, tail_len, true)
+                .map(|(_, t)| t)
+                .unwrap_or_default();
+            (vec::Vec::new(), old_pt, new_sfp)
+        }
+        SharedFileMremapMode::GrowInPlace => {
+            let tail_base = old_base + old_len;
+            let tail_len = new_len - old_len;
+            let tail_file_offset = file_offset.saturating_add(old_len as u64);
+            let (new_pt, tail_sfp) = match populate_file_shared_pages(
+                tail_base,
+                tail_len,
+                page_flags,
+                &backing,
+                tail_file_offset,
+                new_eof,
+            ) {
+                Ok(res) => res,
+                Err((err, rollback_tables)) => {
+                    rollback_phase1(rollback_tables);
+                    return Err(err);
+                }
+            };
+            let merged_sfp = match old_sfp.try_concat(&tail_sfp) {
+                Ok(m) => m,
+                Err(err) => {
+                    let unmap_pt = unmap_vma_pt_range(tail_base, tail_len, true)
+                        .map(|(_, t)| t)
+                        .unwrap_or_default();
+                    drop(tail_sfp);
+                    rollback_phase1(unmap_pt);
+                    return Err(err);
+                }
+            };
+            drop(tail_sfp);
+            (new_pt, vec::Vec::new(), merged_sfp)
+        }
+    };
+
+    drop(old_sfp);
+
+    // Phase 3: Commit VMA + FileMmapRegion swap and settle PT ledger atomically.
+    let new_pt_bytes = (new_pt_frames.len() as u64).saturating_mul(0x1000);
+    let old_fr = {
+        let proc = process.lock();
+        let mut mm = mm_arc.lock();
+        mm.mmap_regions.remove(&old_base);
+        if mode == SharedFileMremapMode::GrowInPlace && reserved_base != 0 {
+            mm.mmap_regions.remove(&reserved_base);
+        }
+        let old_fr = mm.file_regions.remove(&old_base);
+        let _ = mm.mmap_regions.try_insert(
+            new_base,
+            MmapEntry::from_len_flags(new_len, committed_flags),
+        );
+        let _ = mm.file_regions.try_insert(
+            new_base,
+            crate::process::FileMmapRegion {
+                backing,
+                file_offset,
+                len: new_len,
+                shared: true,
+                mapped_eof: new_eof,
+                shared_pages: Some(new_sfp),
+            },
+        );
+        if new_pt_bytes > 0 {
+            let ledgered = if mm
+                .pt_charged_frames
+                .try_reserve(new_pt_frames.len())
+                .is_ok()
+            {
+                let mut all_fresh = true;
+                for f in &new_pt_frames {
+                    if mm
+                        .pt_charged_frames
+                        .try_insert(f.start_address().as_u64(), ())
+                        .ok()
+                        != Some(None)
+                    {
+                        all_fresh = false;
+                    }
+                }
+                all_fresh
+            } else {
+                false
+            };
+            cgroup::charge_memory_forced(proc.cgroup_id, new_pt_bytes);
+            mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(new_pt_bytes);
+            if ledgered {
+                if !mm.pt_ledger_authoritative {
+                    mm.pt_ledger_authoritative = true;
+                }
+            } else {
+                mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(new_pt_bytes);
+            }
+        }
+        if mm.pt_ledger_authoritative && !old_pt_frames.is_empty() {
+            let pt_freed =
+                mm.reclaim_pt_charges(old_pt_frames.iter().map(|f| f.start_address().as_u64()));
+            if pt_freed > 0 {
+                mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+            }
+        }
+        old_fr
+    };
+
+    // Free pruned PT frames and drop old `FileMmapRegion` strictly outside locks.
+    {
+        let mut fa = mm::memory::FrameAllocator::new();
+        for f in old_pt_frames.drain(..) {
+            fa.deallocate_frame(f);
+        }
+    }
+    drop(old_fr);
+
+    Ok(new_base)
+}
+
 /// mremap(2) - remap a virtual memory address
 ///
 /// Resizes an anonymous private VMA, relocating it when
@@ -9278,9 +9715,14 @@ pub(super) fn sys_mremap(
             // mprotect Path A/B).  Fail closed rather than race it.
             return Err(SyscallError::EBUSY);
         }
+        if entry.is_shared() && entry.is_file() {
+            drop(mm);
+            drop(proc);
+            return sys_mremap_shared_file(&process, old_base, old_len, new_len, flags);
+        }
         if entry.is_shared() || entry.is_file() {
-            // A shared-anonymous or file-backed VMA carries side-table metadata
-            // keyed by VMA base; fail closed until file/shared mremap exists.
+            // A shared-anonymous or private file-backed VMA carries side-table
+            // metadata keyed by VMA base; fail closed until supported.
             #[cfg(feature = "kcov")]
             {
                 coverage::trace_pc(1132); // sys_mremap shared/file VMA unsupported
@@ -13307,6 +13749,9 @@ fn populate_file_private_pages(
 
         cursor += batch;
         mapped_prefix_bytes = cursor * 0x1000;
+        if cursor < total_pages {
+            crate::scheduler_hook::cond_resched();
+        }
     }
 
     Ok(all_pt_frames)
@@ -13577,6 +14022,9 @@ fn populate_file_shared_pages(
 
         cursor += batch;
         mapped_prefix_bytes = cursor * 0x1000;
+        if cursor < total_pages {
+            crate::scheduler_hook::cond_resched();
+        }
     }
 
     let arc = match Arc::try_new(shared_pages) {
