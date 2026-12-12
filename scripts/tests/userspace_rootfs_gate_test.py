@@ -39,7 +39,8 @@ eth0     UP,RUNNING addr=10.0.2.15       netmask=255.255.255.0   mtu=1500
 HYBRID-NET-STATUS-OK
 REDIRECTED: MUSL-DYN-HELLO-OK tag=hybrid-rootfs host=nilix sys=Zero-OS cgroup=/ pid=11
 HYBRID-DYN-C-OK
-MUSL-DYN-HELLO-OK tag=direct host=nilix sys=Zero-OS cgroup=/ pid=12
+PIPED: MUSL-DYN-HELLO-OK tag=pipe-check host=nilix sys=Zero-OS cgroup=/ pid=12
+MUSL-DYN-HELLO-OK tag=direct host=nilix sys=Zero-OS cgroup=/ pid=13
 [nilix-run] cgroup_host_view=/nilix-oci-demo pid=15
 MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo sys=Zero-OS cgroup=/ pid=15
 HYBRID-OCI-RUN-OK
@@ -110,6 +111,12 @@ class UserspaceRootfsGateTest(unittest.TestCase):
         ev = evaluate_boot_log(broken)
         self.assertFalse(ev.ok)
         self.assertTrue(any("hybrid-rootfs" in e for e in ev.errors))
+
+    def test_rejects_missing_piped_probe_output(self):
+        broken = GOOD_LOG.replace("PIPED: MUSL-DYN-HELLO-OK tag=pipe-check", "PIPED: ")
+        ev = evaluate_boot_log(broken)
+        self.assertFalse(ev.ok)
+        self.assertTrue(any("pipe-check" in e for e in ev.errors))
 
     def test_rejects_failed_or_missing_heartbeat_restart_transitions(self):
         desc = "description: Lightweight supervised heartbeat daemon demonstrating nilix-init lifecycle"

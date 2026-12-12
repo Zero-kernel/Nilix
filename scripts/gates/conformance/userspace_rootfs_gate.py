@@ -92,13 +92,14 @@ echo "=== [2/5] nilix-net interface verification ==="
 nilix-net status
 echo "HYBRID-NET-STATUS-OK"
 
-echo "=== [3/5] nilix-sh variables, redirections & dynamic musl C binary ==="
+echo "=== [3/5] nilix-sh variables, redirections, pipelines & dynamic musl C binary ==="
 TAG=hybrid-rootfs
 musl-dyn-hello "$TAG" > /tmp/musl_hello.out
 test -s /tmp/musl_hello.out
 read REDIR_LINE < /tmp/musl_hello.out
 echo "REDIRECTED: $REDIR_LINE"
 echo "HYBRID-DYN-C-OK"
+musl-dyn-hello pipe-check | nilix-sh -c 'set -e; read PIPE_LINE; echo "PIPED: $PIPE_LINE"'
 musl-dyn-hello direct
 
 echo "=== [4/5] nilix-run OCI container (overlayfs + namespaces + dynamic musl) ==="
@@ -137,6 +138,7 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         "HYBRID-NET-STATUS-OK",
         "REDIRECTED: MUSL-DYN-HELLO-OK tag=hybrid-rootfs",
         "HYBRID-DYN-C-OK",
+        "PIPED: MUSL-DYN-HELLO-OK tag=pipe-check",
         "MUSL-DYN-HELLO-OK tag=direct",
         "MUSL-DYN-HELLO-OK tag=oci-container host=nilix-oci-demo",
         "HYBRID-OCI-RUN-OK",
