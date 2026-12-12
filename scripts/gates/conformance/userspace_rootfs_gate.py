@@ -112,6 +112,250 @@ test -f /var/log/nilix/boot-verified.txt
 echo "HYBRID-USERSPACE-GATE-SCRIPT-OK"
 """
 
+SELFHOST_TCC_SNIPPET = r"""
+echo "=== [SELFHOST-1] BusyBox POSIX CLI & /bin/sh (ash) ==="
+uname -a
+echo "busybox-line-1" > /tmp/bb.txt
+echo "busybox-match-42" >> /tmp/bb.txt
+grep "match-42" /tmp/bb.txt | sed 's/match/FOUND/'
+wc -l < /tmp/bb.txt
+for n in 1 2 3; do
+  printf "loop=%s " "$n"
+done
+echo ""
+echo "BUSYBOX-CLI-OK"
+
+echo "=== [SELFHOST-2] In-place C compile & run via TCC (dynamic ELF + tcc -run + GNU make) ==="
+tcc -v
+mkdir -p /tmp/c_selfhost
+cat > /tmp/c_selfhost/hello.c << 'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/utsname.h>
+
+static int sum_va(int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        total += va_arg(ap, int);
+    }
+    va_end(ap);
+    return total;
+}
+
+int main(int argc, char **argv) {
+    struct utsname u;
+    memset(&u, 0, sizeof(u));
+    uname(&u);
+    int *buf = malloc(4 * sizeof(int));
+    if (!buf) return 2;
+    buf[0] = 10; buf[1] = 20; buf[2] = 30; buf[3] = 40;
+    int s = sum_va(4, buf[0], buf[1], buf[2], buf[3]);
+    free(buf);
+    printf("SELFHOST-C-OK mode=%s sum=%d pid=%d sys=%s\n",
+           argc > 1 ? argv[1] : "default", s, (int)getpid(), u.sysname);
+    return (s == 100) ? 0 : 1;
+}
+EOF
+
+tcc /tmp/c_selfhost/hello.c -o /tmp/c_selfhost/hello_dyn
+/tmp/c_selfhost/hello_dyn tcc-dyn
+tcc -run /tmp/c_selfhost/hello.c tcc-run
+
+cat > /tmp/c_selfhost/calc.h << 'EOF'
+#ifndef CALC_H
+#define CALC_H
+int fib(int n);
+#endif
+EOF
+cat > /tmp/c_selfhost/calc.c << 'EOF'
+#include "calc.h"
+int fib(int n) {
+    int a = 0, b = 1;
+    for (int i = 0; i < n; i++) {
+        int t = a + b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+EOF
+cat > /tmp/c_selfhost/app.c << 'EOF'
+#include <stdio.h>
+#include "calc.h"
+int main(void) {
+    printf("MAKE-C-OK fib10=%d\n", fib(10));
+    return fib(10) == 55 ? 0 : 1;
+}
+EOF
+cat > /tmp/c_selfhost/Makefile << 'EOF'
+CC ?= tcc
+CFLAGS ?= -Wall
+
+app: app.o calc.o
+	$(CC) -o $@ app.o calc.o
+
+app.o: app.c calc.h
+	$(CC) $(CFLAGS) -c app.c -o $@
+
+calc.o: calc.c calc.h
+	$(CC) $(CFLAGS) -c calc.c -o $@
+EOF
+
+make -C /tmp/c_selfhost CC=tcc
+/tmp/c_selfhost/app
+echo "SELFHOST-TCC-SUITE-OK"
+"""
+
+SELFHOST_GCC_SNIPPET = r"""
+echo "=== [SELFHOST-3] In-place C compile & run via GCC 14 + Binutils + GNU make ==="
+gcc --version | head -n 1
+as --version | head -n 1
+ld --version | head -n 1
+mkdir -p /tmp/gcc_selfhost
+cat > /tmp/gcc_selfhost/hello.c << 'EOF'
+#include <stdio.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <sys/utsname.h>
+
+static uint64_t fact(uint64_t n) {
+    uint64_t r = 1;
+    for (uint64_t i = 2; i <= n; i++) r *= i;
+    return r;
+}
+
+int main(int argc, char **argv) {
+    struct utsname u;
+    uname(&u);
+    printf("GCC-SELFHOST-OK mode=%s fact10=%llu pid=%d sys=%s\n",
+           argc > 1 ? argv[1] : "default",
+           (unsigned long long)fact(10),
+           (int)getpid(),
+           u.sysname);
+    return fact(10) == 3628800ULL ? 0 : 1;
+}
+EOF
+
+gcc -O2 -Wall -Wextra -Werror /tmp/gcc_selfhost/hello.c -o /tmp/gcc_selfhost/hello_dyn
+/tmp/gcc_selfhost/hello_dyn gcc-O2-dyn
+gcc -O2 -static /tmp/gcc_selfhost/hello.c -o /tmp/gcc_selfhost/hello_static
+/tmp/gcc_selfhost/hello_static gcc-O2-static
+
+cat > /tmp/gcc_selfhost/libmath.c << 'EOF'
+int square(int x) { return x * x; }
+EOF
+cat > /tmp/gcc_selfhost/main.c << 'EOF'
+#include <stdio.h>
+int square(int x);
+int main(void) {
+    printf("GCC-MAKE-AR-OK sq12=%d\n", square(12));
+    return square(12) == 144 ? 0 : 1;
+}
+EOF
+cat > /tmp/gcc_selfhost/Makefile << 'EOF'
+all: app
+libmath.a: libmath.o
+	ar rcs $@ $<
+libmath.o: libmath.c
+	gcc -O2 -c $< -o $@
+app: main.c libmath.a
+	gcc -O2 main.c libmath.a -o $@
+EOF
+
+make -C /tmp/gcc_selfhost
+/tmp/gcc_selfhost/app
+echo "SELFHOST-GCC-SUITE-OK"
+"""
+
+SELFHOST_RUST_SNIPPET = r"""
+echo "=== [SELFHOST-4] In-place Rust compile & run via rustc + cargo --offline ==="
+rustc --version
+cargo --version
+mkdir -p /tmp/rs_selfhost
+cat > /tmp/rs_selfhost/hello.rs << 'EOF'
+use std::collections::BTreeMap;
+use std::fs;
+
+fn main() {
+    let mut map = BTreeMap::new();
+    for i in 1..=5 {
+        map.insert(i, i * i);
+    }
+    let sum: i32 = map.values().sum();
+    let msg = format!("RUSTC-SELFHOST-OK sum_sq={} pid={}\n", sum, std::process::id());
+    fs::write("/tmp/rs_selfhost/out.txt", &msg).expect("write");
+    let read_back = fs::read_to_string("/tmp/rs_selfhost/out.txt").expect("read");
+    print!("{}", read_back);
+    assert_eq!(sum, 55);
+}
+EOF
+
+rustc -C opt-level=2 -C codegen-units=1 /tmp/rs_selfhost/hello.rs -o /tmp/rs_selfhost/hello_rs
+/tmp/rs_selfhost/hello_rs
+
+mkdir -p /tmp/rs_cargo/src
+cat > /tmp/rs_cargo/Cargo.toml << 'EOF'
+[package]
+name = "nilix_hello_rs"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > /tmp/rs_cargo/src/main.rs << 'EOF'
+fn main() {
+    let nums: Vec<u64> = (1..=10).collect();
+    let total: u64 = nums.iter().sum();
+    println!("CARGO-SELFHOST-OK sum10={} pid={}", total, std::process::id());
+    assert_eq!(total, 55);
+}
+EOF
+
+CARGO_HOME=/tmp/cargo-home CARGO_BUILD_JOBS=1 cargo build --offline --manifest-path /tmp/rs_cargo/Cargo.toml
+/tmp/rs_cargo/target/debug/nilix_hello_rs
+echo "SELFHOST-RUST-SUITE-OK"
+"""
+
+
+def build_boot_script(profile: str) -> str:
+    if profile == "minimal":
+        return BOOT_VERIFY_SH
+    # Run the standard Nilix hybrid verification script via nilix-sh first,
+    # then run the POSIX /bin/sh self-hosting compiler suite for this profile.
+    body = [
+        "#!/bin/sh",
+        "set -eu",
+        "cat > /tmp/nilix-hybrid-base.sh << 'NILIX_BASE_EOF'",
+        BOOT_VERIFY_SH.rstrip("\n"),
+        "NILIX_BASE_EOF",
+        "/usr/bin/nilix-sh /tmp/nilix-hybrid-base.sh",
+    ]
+    if profile in ("tcc", "gcc", "rust"):
+        body.append(SELFHOST_TCC_SNIPPET.strip("\n"))
+    if profile in ("gcc", "rust"):
+        body.append(SELFHOST_GCC_SNIPPET.strip("\n"))
+    if profile == "rust":
+        body.append(SELFHOST_RUST_SNIPPET.strip("\n"))
+    return "\n".join(body) + "\n"
+
+
+PROFILE_MEM_MB: dict[str, int] = {
+    "minimal": 1024,
+    "tcc": 1024,
+    "gcc": 1024,
+    "rust": 2048,
+}
+
+PROFILE_TIMEOUT_S: dict[str, int] = {
+    "minimal": 120,
+    "tcc": 120,
+    "gcc": 180,
+    "rust": 300,
+}
+
 
 @dataclass(frozen=True)
 class GateEval:
@@ -119,7 +363,7 @@ class GateEval:
     errors: tuple[str, ...]
 
 
-def evaluate_boot_log(log_text: str) -> GateEval:
+def evaluate_boot_log(log_text: str, profile: str = "minimal") -> GateEval:
     errors: list[str] = []
     m = FATAL_RE.search(log_text)
     if m:
@@ -129,7 +373,7 @@ def evaluate_boot_log(log_text: str) -> GateEval:
     if exits != [0]:
         errors.append(f"expected single PID 1 exit 0, observed {exits}")
 
-    required_markers = (
+    required_markers: list[str] = [
         "NILIX-INIT-READY",
         "PONG",
         "network\toneshot\texited",
@@ -145,7 +389,35 @@ def evaluate_boot_log(log_text: str) -> GateEval:
         "HYBRID-USERSPACE-GATE-SCRIPT-OK",
         "NILIX-INIT-SHUTDOWN-OK",
         TEARDOWN_MARKER,
-    )
+    ]
+    if profile in ("tcc", "gcc", "rust"):
+        required_markers.extend(
+            (
+                "busybox-FOUND-42",
+                "BUSYBOX-CLI-OK",
+                "SELFHOST-C-OK mode=tcc-dyn sum=100",
+                "SELFHOST-C-OK mode=tcc-run sum=100",
+                "MAKE-C-OK fib10=55",
+                "SELFHOST-TCC-SUITE-OK",
+            )
+        )
+    if profile in ("gcc", "rust"):
+        required_markers.extend(
+            (
+                "GCC-SELFHOST-OK mode=gcc-O2-dyn fact10=3628800",
+                "GCC-SELFHOST-OK mode=gcc-O2-static fact10=3628800",
+                "GCC-MAKE-AR-OK sq12=144",
+                "SELFHOST-GCC-SUITE-OK",
+            )
+        )
+    if profile == "rust":
+        required_markers.extend(
+            (
+                "RUSTC-SELFHOST-OK sum_sq=55",
+                "CARGO-SELFHOST-OK sum10=55",
+                "SELFHOST-RUST-SUITE-OK",
+            )
+        )
     for marker in required_markers:
         if marker not in log_text:
             errors.append(f"missing required guest marker {marker!r}")
@@ -215,6 +487,7 @@ def run_qemu_boot(
     timeout_s: int,
     cpus: int,
     use_kvm: bool,
+    mem_mb: int = 1024,
 ) -> str:
     qemu = shutil.which("qemu-system-x86_64")
     if not qemu:
@@ -238,7 +511,7 @@ def run_qemu_boot(
             "-smp",
             str(cpus),
             "-m",
-            "1024M",
+            f"{mem_mb}M",
             "-bios",
             str(ovmf),
             "-drive",
@@ -322,9 +595,18 @@ def run_qemu_boot(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--esp", type=Path, default=ROOT / "esp")
+    parser.add_argument(
+        "--profile",
+        choices=("minimal", "tcc", "gcc", "rust"),
+        default="minimal",
+        help="Rootfs profile: minimal (offline), tcc (BusyBox+TCC+Make), gcc (+GCC/binutils), rust (+rustc/cargo)",
+    )
+    parser.add_argument("--sysroot", type=Path, default=None)
+    parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--ovmf", default=None)
-    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--timeout", type=int, default=None)
     parser.add_argument("--cpus", type=int, default=2)
+    parser.add_argument("--mem-mb", type=int, default=None)
     parser.add_argument("--no-kvm", action="store_true")
     parser.add_argument("--log-out", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -335,42 +617,49 @@ def main(argv: list[str] | None = None) -> int:
 
     ovmf = find_ovmf(args.ovmf)
     use_kvm = (not args.no_kvm) and os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)
+    mem_mb = args.mem_mb if args.mem_mb is not None else PROFILE_MEM_MB[args.profile]
+    timeout_s = args.timeout if args.timeout is not None else PROFILE_TIMEOUT_S[args.profile]
 
     with tempfile.TemporaryDirectory(prefix="nilix-userspace-gate-") as td:
         td_path = Path(td)
         script_path = td_path / "boot-script.sh"
-        script_path.write_text(BOOT_VERIFY_SH, encoding="utf-8")
+        script_path.write_text(build_boot_script(args.profile), encoding="utf-8")
         os.chmod(script_path, 0o755)
 
         disk_img = td_path / "nilix-rootfs.img"
         dist_dir = td_path / "musl-dist"
-        subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "userspace/rootfs/build_rootfs.py"),
-                "--out",
-                str(disk_img),
-                "--dist",
-                str(dist_dir),
-                "--boot-script",
-                str(script_path),
-            ],
-            check=True,
-        )
+        build_cmd = [
+            sys.executable,
+            str(ROOT / "userspace/rootfs/build_rootfs.py"),
+            "--profile",
+            args.profile,
+            "--out",
+            str(disk_img),
+            "--dist",
+            str(dist_dir),
+            "--boot-script",
+            str(script_path),
+        ]
+        if args.sysroot is not None:
+            build_cmd.extend(["--sysroot", str(args.sysroot)])
+        if args.cache_dir is not None:
+            build_cmd.extend(["--cache-dir", str(args.cache_dir)])
+        subprocess.run(build_cmd, check=True)
 
         log_text = run_qemu_boot(
             esp_src=args.esp,
             disk_img=disk_img,
             ovmf=ovmf,
-            timeout_s=args.timeout,
+            timeout_s=timeout_s,
             cpus=args.cpus,
             use_kvm=use_kvm,
+            mem_mb=mem_mb,
         )
         if args.log_out is not None:
             args.log_out.parent.mkdir(parents=True, exist_ok=True)
             args.log_out.write_text(log_text, encoding="utf-8")
 
-        ev = evaluate_boot_log(log_text)
+        ev = evaluate_boot_log(log_text, profile=args.profile)
         fsck_err: str | None = None
         probe = stress_protocol.probe_journal(disk_img)
         if probe["journal_start"] != 0:
