@@ -443,10 +443,10 @@ impl Ext2Fs {
                 .any(|b| *b != 0)
             || !valid_name(&slot[8..8 + count])
             || slot[8..8 + count] == *old_name
-            || (slot[7] != 0 && slot[7] != self.disk_dirent_type(EXT2_FT_REG_FILE))
         {
             return Err(FsError::Invalid);
         }
+        let slot_ft = slot[7];
         let mut new_name = [0u8; 255];
         new_name[..count].copy_from_slice(&slot[8..8 + count]);
         let new_name = &new_name[..count];
@@ -460,7 +460,13 @@ impl Ext2Fs {
                     .cast::<Ext2InodeRaw>(),
             )
         };
-        if source_raw.mode & EXT2_S_IFMT != EXT2_S_IFREG
+        let expected_ft = match source_raw.mode & EXT2_S_IFMT {
+            EXT2_S_IFREG => self.disk_dirent_type(EXT2_FT_REG_FILE),
+            EXT2_S_IFDIR => self.disk_dirent_type(EXT2_FT_DIR),
+            EXT2_S_IFLNK => self.disk_dirent_type(EXT2_FT_SYMLINK),
+            _ => return Err(FsError::Invalid),
+        };
+        if (slot_ft != 0 && slot_ft != expected_ft)
             || source_raw.links_count == 0
             || source_raw.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
         {
