@@ -16,6 +16,7 @@ __pycache__
 /.claude
 /.codex
 /esp
+/build/
 .syz-triage
 /bootloader-target
 /kernel-target
@@ -32,8 +33,10 @@ userspace/clippy-userspace-target
 /fuzz/evidence/
 /fuzz/artifacts/*.log
 /hosted-subcrate-review-target/
-/esp-conformance/
-/esp-busybox/
+/esp
+/build/-conformance/
+/esp
+/build/-busybox/
 
 #no_need
 *.backup

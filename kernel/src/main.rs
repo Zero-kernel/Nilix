@@ -1191,6 +1191,58 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     mm::init_page_cache();
     klog_always!("      ✓ Global page cache initialized");
 
+    // Publish actual UEFI/bootloader command line to `/proc/cmdline`.
+    if let Some(info) = boot_info {
+        if let Some(raw) = info.cmdline.get(..info.cmdline_len) {
+            let raw = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+            if let Ok(text) = core::str::from_utf8(raw) {
+                vfs::procfs::set_boot_cmdline(text);
+            }
+        }
+    }
+
+    // Unpack bootloader-loaded CPIO initramfs archive into writable rootfs (`/`).
+    let initramfs_loaded = if let Some((phys_base, size)) = mm::boot_initramfs_region() {
+        let dm_limit = mm::page_table::direct_map_limit();
+        if phys_base
+            .checked_add(size as u64)
+            .is_some_and(|end| end <= dm_limit)
+        {
+            let virt = mm::page_table::phys_to_virt(x86_64::PhysAddr::new(phys_base));
+            let archive = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), size) };
+            match vfs::VFS.extract_initramfs_into_root(archive) {
+                Ok(entries) => {
+                    klog_always!(
+                        "      ✓ Extracted initramfs ({} bytes, {} entries) into rootfs",
+                        size,
+                        entries
+                    );
+                    true
+                }
+                Err(e) => {
+                    klog!(
+                        Error,
+                        "      ! Failed to extract initramfs ({} bytes): {:?}",
+                        size,
+                        e
+                    );
+                    false
+                }
+            }
+        } else {
+            klog!(
+                Error,
+                "      ! Initramfs range 0x{:x}..+{} exceeds direct map limit 0x{:x}",
+                phys_base,
+                size,
+                dm_limit
+            );
+            false
+        }
+    } else {
+        false
+    };
+
     // Initialize the IOMMU/VT-d
     // subsystem BEFORE probing DMA-capable PCI devices (net/block, below).
     // Previously `iommu::init()` had ZERO callers tree-wide, so the subsystem was
@@ -1507,12 +1559,29 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
 
-                // Phase C: Mount the requested `root=<dev>` (if specified on cmdline)
-                // or otherwise the first ext2-formatted partition / whole block device on /mnt.
-                if !*mnt_mounted {
+                // Phase C: Mount the requested `root=<dev|PARTUUID=...|live>` (if specified
+                // on cmdline) or otherwise the first ext2-formatted partition / whole block
+                // device on /mnt.
+                let skip_root_mount = matches!(
+                    preferred_root,
+                    Some(r) if r.eq_ignore_ascii_case("live") || r.eq_ignore_ascii_case("none")
+                );
+                let requested_partuuid = preferred_root.and_then(|r| {
+                    r.strip_prefix("PARTUUID=")
+                        .or_else(|| r.strip_prefix("partuuid="))
+                        .map(block::partition::parse_gpt_guid)
+                });
+                if !*mnt_mounted && !skip_root_mount {
                     let mut mounted_part = false;
                     for (part_name, part_dev) in &discovered_parts {
-                        if let Some(target_root) = preferred_root {
+                        if let Some(target_guid_opt) = requested_partuuid {
+                            let Some(target_guid) = target_guid_opt else {
+                                continue;
+                            };
+                            if part_dev.partition_uuid() != Some(target_guid) {
+                                continue;
+                            }
+                        } else if let Some(target_root) = preferred_root {
                             if part_name.as_str() != target_root {
                                 continue;
                             }
@@ -1529,9 +1598,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                         }
                     }
-                    let whole_allowed = match preferred_root {
-                        Some(target_root) => name == target_root,
-                        None => discovered_parts.is_empty(),
+                    let whole_allowed = if requested_partuuid.is_some() {
+                        false
+                    } else {
+                        match preferred_root {
+                            Some(target_root) => name == target_root,
+                            None => discovered_parts.is_empty(),
+                        }
                     };
                     if !mounted_part && whole_allowed {
                         match vfs::Ext2Fs::mount(device) {
@@ -1954,7 +2027,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             klog_always!("[8.5/9] Boot selftests skipped (cmdline selftest=0)");
         }
 
-        // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>` 从 VFS 直接启动，或回退到内嵌 ELF）
+        // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>`、initramfs `/init` / `/sbin/nilix-init`，或回退到内嵌 ELF）
         klog_always!("[9/9] Preparing Ring 3 user process...");
         let pending = if let Some(ref init_path) = boot_opts.init_path {
             let arg_refs: alloc::vec::Vec<&str> =
@@ -1964,6 +2037,21 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 shell::RING3_INIT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
             }
             proc_opt
+        } else if initramfs_loaded {
+            let auto_init = ["/init", "/sbin/nilix-init"]
+                .into_iter()
+                .find(|p| vfs::VFS.stat(p).is_ok());
+            if let Some(path) = auto_init {
+                let arg_refs: alloc::vec::Vec<&str> =
+                    boot_opts.init_args.iter().map(|s| s.as_str()).collect();
+                let proc_opt = usermode_test::prepare_usermode_from_vfs(path, &arg_refs);
+                if proc_opt.is_some() {
+                    shell::RING3_INIT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+                }
+                proc_opt
+            } else {
+                usermode_test::prepare_usermode_test()
+            }
         } else {
             usermode_test::prepare_usermode_test()
         };

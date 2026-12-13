@@ -952,6 +952,11 @@ pub trait BlockDevice: Send + Sync {
         None
     }
 
+    /// Raw 16-byte GPT unique partition GUID if this device is a GPT partition.
+    fn partition_uuid(&self) -> Option<[u8; 16]> {
+        None
+    }
+
     /// Submit a BIO for asynchronous processing.
     ///
     /// Implementations may complete synchronously. Every terminal path calls

@@ -813,3 +813,280 @@ impl Inode for InitramfsInode {
         self
     }
 }
+
+/// Write a full byte slice into an inode at offset 0.
+fn write_full_inode(inode: &Arc<dyn Inode>, data: &[u8]) -> Result<(), FsError> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = inode.write_at(written as u64, &data[written..])?;
+        if n == 0 {
+            return Err(FsError::Io);
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+/// Extract a CPIO `newc` (`070701`) archive directly into a writable [`RamFs`]
+/// (analogous to Linux `populate_rootfs()`).
+///
+/// Existing mount-point directories (such as `/dev`, `/proc`, `/sys`, `/mnt`)
+/// are preserved in place; regular files, directories, symlinks, and multi-link
+/// regular-file hardlinks are created with their archive permission bits.
+/// Returns the number of extracted entries.
+pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Result<usize, FsError> {
+    let topology = crate::topology::write();
+    let setup = topology.setup(0, 0);
+    let root = target.root_inode();
+
+    let mut regular_by_key: FallibleOrderedMap<(u32, u32, u64), Arc<dyn Inode>> =
+        FallibleOrderedMap::new();
+    let mut offset = 0usize;
+    let mut extracted = 0usize;
+
+    while offset + CPIO_HEADER_LEN <= buf.len() {
+        let header = parse_header(&buf[offset..offset + CPIO_HEADER_LEN])?;
+        offset += CPIO_HEADER_LEN;
+
+        let name_len = usize::try_from(header.namesize).map_err(|_| FsError::Invalid)?;
+        let name_end = offset.checked_add(name_len).ok_or(FsError::Invalid)?;
+        if name_len == 0 || name_end > buf.len() {
+            return Err(FsError::Invalid);
+        }
+
+        let name_bytes = &buf[offset..name_end];
+        offset = align4(name_end);
+
+        let trimmed = match name_bytes.split_last() {
+            Some((&0, rest)) => rest,
+            _ => name_bytes,
+        };
+        let mut name = core::str::from_utf8(trimmed).map_err(|_| FsError::Invalid)?;
+        while let Some(stripped) = name.strip_prefix("./") {
+            name = stripped;
+        }
+        let name = name.trim_matches('/');
+
+        if name == "TRAILER!!!" {
+            break;
+        }
+
+        let data_len = usize::try_from(header.filesize).map_err(|_| FsError::Invalid)?;
+        if data_len > MAX_INITRAMFS_FILE_SIZE {
+            return Err(FsError::Invalid);
+        }
+        let data_end = offset.checked_add(data_len).ok_or(FsError::Invalid)?;
+        if data_end > buf.len() {
+            return Err(FsError::Invalid);
+        }
+        let data = &buf[offset..data_end];
+        offset = align4(data_end);
+
+        if name.is_empty() || name == "." {
+            continue;
+        }
+
+        let file_type = file_type_from_mode(header.mode).ok_or(FsError::Invalid)?;
+        if !matches!(
+            file_type,
+            FileType::Regular | FileType::Directory | FileType::Symlink
+        ) {
+            continue;
+        }
+
+        // Split and validate path components; reject `..` traversal.
+        let mut components: Vec<&str> = Vec::new();
+        for comp in name.split('/') {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                return Err(FsError::Invalid);
+            }
+            components.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            components.push(comp);
+        }
+        if components.is_empty() {
+            continue;
+        }
+
+        // Ensure all parent directories exist.
+        let mut parent = root.clone();
+        for &dir_name in &components[..components.len() - 1] {
+            parent = match target.lookup(&parent, dir_name) {
+                Ok(existing) => {
+                    if !existing.stat()?.mode.is_dir() {
+                        return Err(FsError::NotDir);
+                    }
+                    existing
+                }
+                Err(FsError::NotFound) => {
+                    target.create(&parent, dir_name, FileMode::directory(0o755), &setup)?
+                }
+                Err(e) => return Err(e),
+            };
+        }
+
+        let leaf = components[components.len() - 1];
+        let perm = (header.mode & 0o7777) as u16;
+        match file_type {
+            FileType::Directory => match target.lookup(&parent, leaf) {
+                Ok(existing) => {
+                    if !existing.stat()?.mode.is_dir() {
+                        return Err(FsError::Exists);
+                    }
+                }
+                Err(FsError::NotFound) => {
+                    let _ = target.create(&parent, leaf, FileMode::directory(perm), &setup)?;
+                    extracted += 1;
+                }
+                Err(e) => return Err(e),
+            },
+            FileType::Regular => {
+                if let Ok(existing) = target.lookup(&parent, leaf) {
+                    if existing.stat()?.mode.is_dir() {
+                        return Err(FsError::IsDir);
+                    }
+                    target.unlink(&parent, leaf, existing.ino(), Some(false), &setup)?;
+                }
+                let key = (header.devmajor, header.devminor, header.ino);
+                if header.nlink > 1 {
+                    if let Some(existing) = regular_by_key.get(&key).cloned() {
+                        target.link(&parent, leaf, &existing, &setup)?;
+                        if !data.is_empty() {
+                            write_full_inode(&existing, data)?;
+                        }
+                        extracted += 1;
+                        continue;
+                    }
+                }
+                let inode = target.create(&parent, leaf, FileMode::regular(perm), &setup)?;
+                if !data.is_empty() {
+                    write_full_inode(&inode, data)?;
+                }
+                if header.nlink > 1 {
+                    regular_by_key
+                        .try_insert(key, inode)
+                        .map_err(|_| FsError::NoSpace)?;
+                }
+                extracted += 1;
+            }
+            FileType::Symlink => {
+                if let Ok(existing) = target.lookup(&parent, leaf) {
+                    if existing.stat()?.mode.is_dir() {
+                        return Err(FsError::IsDir);
+                    }
+                    target.unlink(&parent, leaf, existing.ino(), Some(false), &setup)?;
+                }
+                let link_target = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+                if link_target.is_empty() {
+                    return Err(FsError::Invalid);
+                }
+                let _ = target.symlink(&parent, leaf, link_target, &setup)?;
+                extracted += 1;
+            }
+            _ => {}
+        }
+    }
+
+    crate::cache::invalidate_fs(target.fs_id());
+    Ok(extracted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ramfs::RamFs;
+    use alloc::format;
+
+    // lint-fallible-fn: INFALLIBLE-OK(test fixture builder)
+    fn append_cpio_entry(
+        out: &mut Vec<u8>,
+        ino: u32,
+        mode: u32,
+        nlink: u32,
+        name: &str,
+        data: &[u8],
+    ) {
+        let name_with_nul = name.len() + 1;
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            mode,
+            0u32,
+            0u32,
+            nlink,
+            0u32,
+            data.len(),
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            name_with_nul,
+            0u32
+        );
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    #[test]
+    fn extract_into_ramfs_populates_files_dirs_symlinks_and_rejects_dotdot() {
+        let ramfs = RamFs::try_new().expect("ramfs");
+        {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            ramfs
+                .create(
+                    &ramfs.root_inode(),
+                    "dev",
+                    FileMode::directory(0o755),
+                    &setup,
+                )
+                .expect("preexisting dev dir");
+        }
+
+        let mut archive = Vec::new();
+        append_cpio_entry(&mut archive, 1, 0o040755, 2, "dev", &[]);
+        append_cpio_entry(&mut archive, 2, 0o040755, 2, "sbin", &[]);
+        append_cpio_entry(&mut archive, 3, 0o100755, 1, "sbin/init", b"#!/bin/sh\n");
+        append_cpio_entry(&mut archive, 4, 0o120777, 1, "init", b"sbin/init");
+        append_cpio_entry(&mut archive, 5, 0o100644, 2, "etc/a.conf", &[]);
+        append_cpio_entry(&mut archive, 5, 0o100644, 2, "etc/b.conf", b"ok=1\n");
+        append_cpio_entry(&mut archive, 0, 0, 1, "TRAILER!!!", &[]);
+
+        let count = extract_into_ramfs(&archive, &ramfs).expect("extract_into_ramfs");
+        assert!(count >= 5);
+
+        let root = ramfs.root_inode();
+        let sbin = ramfs.lookup(&root, "sbin").expect("sbin");
+        let init_bin = ramfs.lookup(&sbin, "init").expect("sbin/init");
+        assert_eq!(init_bin.stat().unwrap().mode.perm, 0o755);
+        let mut buf = [0u8; 16];
+        let n = init_bin.read_at(0, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"#!/bin/sh\n");
+
+        let link = ramfs.lookup(&root, "init").expect("init symlink");
+        assert!(link.is_symlink());
+
+        let etc = ramfs.lookup(&root, "etc").expect("etc");
+        let a = ramfs.lookup(&etc, "a.conf").expect("a.conf");
+        let b = ramfs.lookup(&etc, "b.conf").expect("b.conf");
+        assert_eq!(a.ino(), b.ino(), "hardlinked CPIO files must share inode");
+        let n = a.read_at(0, &mut buf).expect("read hardlink");
+        assert_eq!(&buf[..n], b"ok=1\n");
+
+        // Reject path traversal outside root.
+        let mut bad = Vec::new();
+        append_cpio_entry(&mut bad, 9, 0o100644, 1, "../escape", b"nope");
+        append_cpio_entry(&mut bad, 0, 0, 1, "TRAILER!!!", &[]);
+        assert_eq!(extract_into_ramfs(&bad, &ramfs), Err(FsError::Invalid));
+    }
+}
