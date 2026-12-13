@@ -4087,6 +4087,8 @@ impl FileOps for FileHandle {
             2
         } else if self.is_dir_cached() {
             1
+        } else if self.fsync_is_noop_ramfs_cached() {
+            3
         } else {
             0
         };

@@ -607,6 +607,11 @@ impl CapTable {
 
     /// Atomically decrement a capability's refcount and revoke it under ONE
     /// `CapTable` lock acquisition if the refcount reaches zero.
+    ///
+    /// Retains bounded default-sized backing (`<= DEFAULT_CAP_SLOTS`) so tight
+    /// `open`/`eventfd`/`epoll`/`timerfd`/`signalfd`/`pipe`/`socket` + `close`
+    /// loops do not churn `Vec` allocations and heap charges on every `0 -> 1 -> 0`
+    /// transition, while still reclaiming overgrown tables once they drain empty.
     #[inline]
     pub fn decrement_refcount_or_revoke(
         &self,
@@ -618,7 +623,13 @@ impl CapTable {
             entry.decrement_refcount()
         };
         if should_revoke {
-            inner.revoke(cap_id).map(Some)
+            let entry = inner.revoke_retaining_capacity(cap_id)?;
+            if inner.slots.capacity() > DEFAULT_CAP_SLOTS
+                || inner.free.capacity() > DEFAULT_CAP_SLOTS
+            {
+                inner.reclaim_if_unused();
+            }
+            Ok(Some(entry))
         } else {
             Ok(None)
         }
@@ -1755,6 +1766,37 @@ mod tests {
         inner.revoke(live).expect("release backing pin");
         assert_eq!(inner.reserved_allocations, 0);
         assert!(inner.slots.is_empty() && inner.free.is_empty());
+    }
+
+    #[test]
+    fn cap_backing_decrement_retains_default_and_reclaims_overgrown() {
+        let table = CapTable::new();
+        let cap_id = table
+            .allocate(CapEntry::new(CapObject::Process(1), CapRights::SIGNAL))
+            .expect("allocate within default backing");
+        let revoked = table
+            .decrement_refcount_or_revoke(cap_id)
+            .expect("decrement sole refcount");
+        assert!(revoked.is_some());
+        assert!(table.lookup(cap_id).is_err());
+        {
+            let inner = table.inner.lock();
+            assert_eq!(inner.slots.capacity(), DEFAULT_CAP_SLOTS);
+            assert_eq!(inner.free.capacity(), DEFAULT_CAP_SLOTS);
+        }
+
+        // An overgrown table (> DEFAULT_CAP_SLOTS) still reclaims backing once empty.
+        let big = CapTable::with_capacity(DEFAULT_CAP_SLOTS + 1);
+        let big_cap = big
+            .allocate(CapEntry::new(CapObject::Process(2), CapRights::SIGNAL))
+            .expect("allocate within overgrown backing");
+        assert!(big
+            .decrement_refcount_or_revoke(big_cap)
+            .expect("decrement overgrown sole refcount")
+            .is_some());
+        let inner = big.inner.lock();
+        assert!(inner.slots.is_empty() && inner.free.is_empty());
+        assert_eq!((inner.slots.capacity(), inner.free.capacity()), (0, 0));
     }
 
     #[test]

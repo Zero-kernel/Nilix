@@ -203,13 +203,13 @@ run_suite seccomp 23 0 \
 # test that is invalid in a hosted process. Keep the security-relevant RF186
 # allocator lifecycle pair executable and count-pinned until that legacy test
 # receives an explicit host-harness conversion.
-run_suite cap-backing 3 10 \
+run_suite cap-backing 4 10 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked -- cap_backing_
 
-run_suite cap-cloexec 1 12 \
+run_suite cap-cloexec 1 13 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
