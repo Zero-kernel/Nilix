@@ -20625,8 +20625,10 @@ impl Ext2Inode {
             let preserve_mapped_cache = self.shared_mmap_count.load(Ordering::Acquire) > 0;
 
             // Batched 4 KiB Ext3 writeback (already-mapped overwrite coalescing +
-            // multi-block JBD2 allocation batching) for non-extent, non-truncate flushes.
-            if fs.block_size as usize == PAGE_SIZE
+            // multi-block JBD2 allocation batching) for non-extent, non-truncate
+            // flushes without live `MAP_SHARED` mappings.
+            if !preserve_mapped_cache
+                && fs.block_size as usize == PAGE_SIZE
                 && (raw_guard.flags & EXT4_EXTENTS_FL) == 0
                 && truncate_limit.is_none()
                 && (raw_guard.flags
@@ -20647,7 +20649,6 @@ impl Ext2Inode {
                         &mut pages[page_idx..],
                         saved_logical_size,
                         flush_ts,
-                        preserve_mapped_cache,
                     ),
                     Ok(None) => self.try_flush_alloc_batch_locked(
                         fs,
@@ -20658,7 +20659,6 @@ impl Ext2Inode {
                         &mut pages[page_idx..],
                         saved_logical_size,
                         flush_ts,
-                        preserve_mapped_cache,
                     ),
                     Err(e) => Err(e),
                 };
@@ -21492,8 +21492,9 @@ impl Ext2Inode {
 
     /// Batched Ext3 data-block free for `truncate_mutation_inner` / `unlink`:
     /// frees all contiguous-in-group allocated blocks within the current leaf
-    /// indirect block (up to 1,024 blocks = 4 MiB) or direct pointers (up to 12)
-    /// in a single 4- or 5-home `BatchBlock` JBD2 transaction.
+    /// indirect block (up to `EXT3_BATCH_FREE_MAX` = 512 blocks = 2 MiB) or
+    /// direct pointers (up to 12) in a single 4- or 5-home `BatchBlock` JBD2
+    /// transaction.
     #[allow(clippy::too_many_arguments)]
     fn try_batch_free_blocks_locked(
         &self,
@@ -21833,7 +21834,6 @@ impl Ext2Inode {
         pages: &mut [Ext2DirtyPage],
         saved_logical_size: u64,
         flush_ts: u32,
-        preserve_mapped_cache: bool,
     ) -> Result<BatchFlushStep, FsError> {
         if !fs.dev.supports_coalesced_write() || fs.block_size as usize != PAGE_SIZE {
             return Ok(BatchFlushStep::NotEligible);
@@ -21888,10 +21888,6 @@ impl Ext2Inode {
         let mut written = 0usize;
         let mut deferred_nomem = false;
         for i in 0..batch_len {
-            let p_off = u64::from(pages[i].block_index) * PAGE_SIZE as u64;
-            if preserve_mapped_cache {
-                self.overlay_resident_page_cache_locked(p_off, pages[i].frame.as_mut_slice());
-            }
             match fs.write_block(phys_blocks[i], pages[i].frame.as_slice()) {
                 Ok(()) => {
                     written = i + 1;
@@ -21920,11 +21916,9 @@ impl Ext2Inode {
             return Err(error);
         }
 
-        if !preserve_mapped_cache {
-            for page in pages.iter().take(written) {
-                let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
-                self.publish_cached_write_inner(p_off, page.frame.as_slice(), false, true);
-            }
+        for page in pages.iter().take(written) {
+            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+            self.publish_cached_write_inner(p_off, page.frame.as_slice(), false, true);
         }
         if deferred_nomem {
             return Ok(BatchFlushStep::CommittedThenFailed {
@@ -21950,7 +21944,6 @@ impl Ext2Inode {
         pages: &mut [Ext2DirtyPage],
         saved_logical_size: u64,
         flush_ts: u32,
-        preserve_mapped_cache: bool,
     ) -> Result<BatchFlushStep, FsError> {
         let bs = fs.block_size as usize;
         if bs != PAGE_SIZE || pages.len() < 2 {
@@ -22189,12 +22182,6 @@ impl Ext2Inode {
         for i in 0..alloc_count {
             let p_off = u64::from(pages[i].block_index) * PAGE_SIZE as u64;
             let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
-            if preserve_mapped_cache {
-                self.overlay_resident_page_cache_locked(
-                    p_off,
-                    &mut pages[i].frame.as_mut_slice()[..p_len],
-                );
-            }
             let write_res = if p_len == PAGE_SIZE {
                 fs.write_block(alloc_phys[i], pages[i].frame.as_slice())
             } else {
@@ -22334,17 +22321,10 @@ impl Ext2Inode {
         *raw_guard = next_raw;
         let logical_size = self.size.load(Ordering::Acquire).max(published_size);
         self.size.store(logical_size, Ordering::Release);
-        if !preserve_mapped_cache {
-            for page in pages.iter().take(alloc_count) {
-                let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
-                let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
-                self.publish_cached_write_inner(
-                    p_off,
-                    &page.frame.as_slice()[..p_len],
-                    false,
-                    true,
-                );
-            }
+        for page in pages.iter().take(alloc_count) {
+            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+            self.publish_cached_write_inner(p_off, &page.frame.as_slice()[..p_len], false, true);
         }
         if let Some(failure) = tx_failure {
             if failure.poison {
