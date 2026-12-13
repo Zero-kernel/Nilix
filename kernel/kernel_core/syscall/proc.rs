@@ -2467,6 +2467,9 @@ fn sys_clone_with_extra(
             } else {
                 child.tgid = child_pid;
                 child.is_thread = false;
+                // POSIX/Linux clone(2) without CLONE_THREAD inherits parent's
+                // process group, session, and controlling terminal (same as fork).
+                child.thread_group.inherit_job_control(&parent_thread_group);
             }
             if parent.exec_in_progress
                 || parent.seccomp_installing
@@ -2514,6 +2517,9 @@ fn sys_clone_with_extra(
             } else {
                 child.tgid = child_pid;
                 child.is_thread = false;
+                // POSIX/Linux clone(2) without CLONE_THREAD inherits parent's
+                // process group, session, and controlling terminal (same as fork).
+                child.thread_group.inherit_job_control(&parent_thread_group);
             }
             child.memory_space = child_space;
             (overlay, child)

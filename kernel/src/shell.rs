@@ -677,9 +677,6 @@ impl Shell {
 }
 
 /// Set by `kernel_main` when a Ring-3 `init=<path>` process owns the console.
-pub static RING3_INIT_ACTIVE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 /// Global shell instance (lazy initialization)
 static SHELL: spin::Once<Shell> = spin::Once::new();
 
@@ -687,7 +684,7 @@ static SHELL: spin::Once<Shell> = spin::Once::new();
 pub fn init_and_run() -> ! {
     if compliance::policy().debug_interfaces_enabled
         && !cfg!(feature = "busybox_gate")
-        && !RING3_INIT_ACTIVE.load(Ordering::Acquire)
+        && !kernel_core::process::ring3_init_active()
     {
         let shell = SHELL.call_once(|| Shell::new());
         shell.run();

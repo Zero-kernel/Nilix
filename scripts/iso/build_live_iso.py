@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -32,6 +33,7 @@ SYSTEM_DIR = USERSPACE_ROOT / "system"
 
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_VOLUME_ID = "NILIX_LIVE"
+DEFAULT_VERSION = "1.0.0"
 # Matches kernel RamFS base per-file limit on 512 MiB guests (16 MiB) and
 # bootloader initramfs upper bound (128 MiB).
 MAX_INITRAMFS_ENTRY_BYTES = 16 * 1024 * 1024
@@ -69,12 +71,27 @@ def find_musl_loader() -> Path:
         "/lib64/ld-musl-x86_64.so.1",
         "/usr/lib/ld-musl-x86_64.so.1",
         "/usr/lib64/ld-musl-x86_64.so.1",
+        "/lib/x86_64-linux-musl/libc.so",
+        "/usr/lib/x86_64-linux-musl/libc.so",
         "/usr/x86_64-linux-musl/lib64/libc.so",
     ):
         p = Path(candidate)
         if p.is_file():
             return p.resolve()
     raise RuntimeError("ld-musl-x86_64.so.1 not found on host")
+
+
+VERSION_RE = re.compile(r"^[A-Za-z0-9.+_-]{1,64}$")
+
+
+def validate_release_version(version: str) -> str:
+    clean = version.strip()
+    if not VERSION_RE.fullmatch(clean):
+        raise ValueError(
+            f"invalid release version string {version!r}: "
+            "must be 1-64 ASCII letters, digits, or . + _ -"
+        )
+    return clean
 
 
 def compile_dyn_c_probe(out_bin: Path) -> None:
@@ -230,6 +247,7 @@ def stage_live_rootfs(
     kernel_elf: Path,
     boot_script: Path | None,
     extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
+    version: str = DEFAULT_VERSION,
 ) -> None:
     """Populate a self-contained FHS Live rootfs directory tree."""
     for rel in (
@@ -319,13 +337,14 @@ def stage_live_rootfs(
     _copy_file_mode(kernel_elf, staging / "boot/kernel.elf", 0o644)
 
     # Standard system configuration files (explicit modes independent of host umask).
+    ver = validate_release_version(version)
     write_text_mode(
         staging / "etc/os-release",
         'NAME="Nilix OS"\n'
         'ID=nilix\n'
-        'VERSION="0.1.0 (Live ISO)"\n'
-        'VERSION_ID="0.1.0"\n'
-        'PRETTY_NAME="Nilix OS 0.1.0 Live x86_64"\n',
+        f'VERSION="{ver} (Live ISO)"\n'
+        f'VERSION_ID="{ver}"\n'
+        f'PRETTY_NAME="Nilix OS {ver} Live x86_64"\n',
     )
     write_text_mode(staging / "etc/hostname", "nilix-live\n")
     write_text_mode(staging / "etc/passwd", "root:x:0:0:root:/root:/bin/sh\n")
@@ -734,7 +753,9 @@ def build_live_iso(
     extra_iso_dir: Path | None = None,
     reuse_prebuilt_dist: bool = False,
     extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
+    version: str = DEFAULT_VERSION,
 ) -> dict[str, object]:
+    ver = validate_release_version(version)
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"
     for req in (efi_bin, kernel_elf):
@@ -765,6 +786,7 @@ def build_live_iso(
             staged_kernel,
             boot_script,
             extra_rootfs_files=extra_rootfs_files,
+            version=ver,
         )
 
         initramfs_cpio = td_path / "initramfs.cpio"
@@ -780,7 +802,7 @@ def build_live_iso(
         (iso_root / "loader").mkdir()
         shutil.copyfile(cfg_file, iso_root / "loader/nilix.cfg")
         (iso_root / "README.txt").write_text(
-            "Nilix OS x86_64 UEFI Live ISO\n"
+            f"Nilix OS {ver} x86_64 UEFI Live ISO\n"
             "Boot under UEFI firmware (OVMF / physical UEFI x86_64).\n",
             encoding="utf-8",
         )
@@ -800,6 +822,7 @@ def build_live_iso(
 
         sha256 = hashlib.sha256(out_iso.read_bytes()).hexdigest()
         return {
+            "version": ver,
             "iso": str(out_iso),
             "iso_bytes": out_iso.stat().st_size,
             "initramfs_bytes": initramfs_cpio.stat().st_size,
@@ -825,7 +848,19 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=3)
     parser.add_argument("--extra-cmdline", type=str, default="")
     parser.add_argument("--volume-id", type=str, default=DEFAULT_VOLUME_ID)
+    parser.add_argument(
+        "--version",
+        type=str,
+        default=os.environ.get("NILIX_VERSION", DEFAULT_VERSION),
+        help="Release version string embedded in /etc/os-release and README.txt",
+    )
     parser.add_argument("--extra-iso-dir", type=Path, default=None)
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional path to write JSON build metadata manifest",
+    )
     args = parser.parse_args()
 
     dist_dir = args.dist if args.dist is not None else (REPO_ROOT / "target/userspace-dist")
@@ -839,9 +874,13 @@ def main() -> int:
         volume_id=args.volume_id,
         extra_iso_dir=args.extra_iso_dir,
         reuse_prebuilt_dist=args.dist is not None,
+        version=args.version,
     )
+    if args.manifest is not None:
+        args.manifest.parent.mkdir(parents=True, exist_ok=True)
+        args.manifest.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[nilix-iso] built {info['iso']} "
+        f"[nilix-iso] built {info['iso']} v{info['version']} "
         f"({info['iso_bytes'] / (1024 * 1024):.1f} MiB, "
         f"initramfs={info['initramfs_bytes'] / (1024 * 1024):.2f} MiB / "
         f"{info['initramfs_entries']} entries, sha256={str(info['sha256'])[:16]}...)"

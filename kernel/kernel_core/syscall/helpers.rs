@@ -241,6 +241,40 @@ pub(super) fn stdin_finish_wait() -> bool {
     false
 }
 
+/// Wake all currently blocked console stdin waiters after a controlling
+/// terminal or foreground process group handoff (`TIOCSCTTY`, `TIOCNOTTY`,
+/// `TIOCSPGRP`) so stale waiters re-validate `console_input_allowed()` and
+/// vacate the wait queue for the new foreground group.
+///
+/// Called from syscall context with NO `Process`, `PROCESS_TABLE`, or
+/// `STDIN_WAITERS` lock held.
+pub(super) fn wake_all_stdin_waiters_on_handoff() {
+    crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
+    let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
+
+    let mut pids = [0usize; WAITER_REGISTRY_MAX_ENTRIES];
+    let mut count = 0usize;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut waiters = STDIN_WAITERS.lock();
+        while let Some(pid) = waiters.pop_front() {
+            if count < pids.len() {
+                pids[count] = pid;
+                count += 1;
+            }
+        }
+    });
+
+    let now = crate::get_ticks();
+    for &pid in &pids[..count] {
+        if let Some(proc_arc) = get_process(pid) {
+            let mut proc = proc_arc.lock();
+            if proc.state == ProcessState::Blocked {
+                proc.enter_ready_at(now);
+            }
+        }
+    }
+}
+
 /// 唤醒一个等待 stdin 的进程 (IRQ-safe fast path).
 ///
 /// 由键盘/串口中断处理器调用。

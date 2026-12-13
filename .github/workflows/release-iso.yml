@@ -1,0 +1,410 @@
+name: Release ISO
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (e.g. 1.0.0)
+        required: true
+        default: '1.0.0'
+        type: string
+      publish_release:
+        description: Publish or update a GitHub Release for this version
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_DATE_EPOCH: '1700000000'
+
+jobs:
+  build-and-verify-iso:
+    name: Build & Verify UEFI Live ISO
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      iso_name: ${{ steps.meta.outputs.iso_name }}
+      sha256: ${{ steps.build_iso.outputs.sha256 }}
+      iso_bytes: ${{ steps.build_iso.outputs.iso_bytes }}
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust kernel toolchain & QEMU
+        uses: ./.github/actions/setup-kernel
+        with:
+          qemu: 'true'
+          cache-key: release-iso
+
+      - name: Install musl target and ISO build tools
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y mtools xorriso
+
+      - name: Resolve release version and metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            raw_ver="${GITHUB_REF_NAME#v}"
+            tag_name="$GITHUB_REF_NAME"
+          else
+            raw_ver="${INPUT_VERSION#v}"
+            tag_name="v${raw_ver}"
+          fi
+          if [[ ! "$raw_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: invalid release version '$raw_ver'" >&2
+            exit 2
+          fi
+          vol_suffix="$(printf '%s' "$raw_ver" | tr '[:lower:].-' '[:upper:]__' | cut -c1-24)"
+          iso_name="nilix-${raw_ver}-x86_64.iso"
+          {
+            echo "version=${raw_ver}"
+            echo "tag=${tag_name}"
+            echo "volume_id=NILIX_${vol_suffix}"
+            echo "iso_name=${iso_name}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building Nilix OS ${raw_ver} (tag=${tag_name}, iso=${iso_name})"
+
+      - name: Build UEFI bootloader and kernel
+        run: make build
+
+      - name: Build reproducible UEFI Live ISO and verify determinism
+        id: build_iso
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          VOLUME_ID: ${{ steps.meta.outputs.volume_id }}
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          mkdir -p dist
+
+          python3 scripts/iso/build_live_iso.py \
+            --esp esp \
+            --version "$RELEASE_VERSION" \
+            --volume-id "$VOLUME_ID" \
+            --output "dist/${ISO_NAME}" \
+            --manifest "dist/RELEASE_MANIFEST.json"
+
+          # Verify byte-for-byte reproducibility against a clean bootloader + kernel
+          # rebuild in isolated target directories and a second independent ISO build.
+          repro_dir="$(mktemp -d --tmpdir nilix-repro-XXXXXX)"
+          trap 'rm -rf -- "$repro_dir"' EXIT
+
+          (
+            cd bootloader
+            CARGO_TARGET_DIR="${repro_dir}/bootloader-target" \
+              cargo build --release --target x86_64-unknown-uefi --features kaslr
+          )
+          kernel_ld="$(pwd)/kernel/kernel.ld"
+          (
+            cd kernel
+            CARGO_TARGET_DIR="${repro_dir}/kernel-target" \
+              RUSTFLAGS="-C link-arg=-T${kernel_ld} -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort" \
+              cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+          )
+          mkdir -p "${repro_dir}/esp/EFI/BOOT"
+          cp "${repro_dir}/bootloader-target/x86_64-unknown-uefi/release/bootloader.efi" \
+            "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI"
+          cp "${repro_dir}/kernel-target/x86_64-unknown-none/release/kernel" \
+            "${repro_dir}/esp/kernel.elf"
+
+          bl_sha1="$(sha256sum esp/EFI/BOOT/BOOTX64.EFI | awk '{print $1}')"
+          bl_sha2="$(sha256sum "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI" | awk '{print $1}')"
+          if [[ "$bl_sha1" != "$bl_sha2" ]]; then
+            echo "ERROR: BOOTX64.EFI build is not reproducible (${bl_sha1} != ${bl_sha2})" >&2
+            exit 1
+          fi
+
+          kern_sha1="$(sha256sum esp/kernel.elf | awk '{print $1}')"
+          kern_sha2="$(sha256sum "${repro_dir}/esp/kernel.elf" | awk '{print $1}')"
+          if [[ "$kern_sha1" != "$kern_sha2" ]]; then
+            echo "ERROR: kernel.elf build is not reproducible (${kern_sha1} != ${kern_sha2})" >&2
+            exit 1
+          fi
+
+          python3 scripts/iso/build_live_iso.py \
+            --esp "${repro_dir}/esp" \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --volume-id "$VOLUME_ID" \
+            --output "${repro_dir}/repro.iso"
+
+          sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
+          sha2="$(sha256sum "${repro_dir}/repro.iso" | awk '{print $1}')"
+          if [[ "$sha1" != "$sha2" ]]; then
+            echo "ERROR: ISO build is not reproducible (${sha1} != ${sha2})" >&2
+            exit 1
+          fi
+
+          (cd dist && sha256sum "${ISO_NAME}" > SHA256SUMS.txt)
+          iso_bytes="$(stat -c%s "dist/${ISO_NAME}")"
+          python3 - "dist/RELEASE_MANIFEST.json" "$GIT_COMMIT" "$ISO_NAME" <<'PY'
+          import json, sys
+          path, commit, iso_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          data = json.loads(open(path, encoding="utf-8").read())
+          data["commit"] = commit
+          data["iso"] = iso_name
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+
+          {
+            echo "sha256=${sha1}"
+            echo "iso_bytes=${iso_bytes}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verified reproducible ISO: dist/${ISO_NAME} (${iso_bytes} bytes, sha256=${sha1})"
+
+      - name: Enable KVM device access if available
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm || true
+            ls -l /dev/kvm
+          else
+            echo "KVM not available on runner; ISO QEMU gates will run under TCG."
+          fi
+
+      - name: Smoke-boot release ISO artifact (3s UEFI menu and interactive shell)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+        run: |
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --iso "dist/${ISO_NAME}" \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+
+      - name: Verify Phase 1 UEFI Live ISO boot gate
+        run: |
+          python3 scripts/gates/conformance/iso_live_gate.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --timeout 300
+
+      - name: Verify Phase 2 Live ISO -> Blank Disk Install -> Cold Reboot gate
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 scripts/gates/conformance/iso_install_gate.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+
+      - name: Verify Phase 3 CD-ROM AHCI ATAPI -> ISO9660 -> SquashFS + OverlayFS gate
+        run: |
+          python3 scripts/gates/conformance/iso_cdrom_gate.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --timeout 300
+
+      - name: Upload ISO release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: nilix-iso-${{ steps.meta.outputs.version }}
+          path: dist/
+          retention-days: 90
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-verify-iso
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified ISO release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: nilix-iso-${{ needs.build-and-verify-iso.outputs.version }}
+          path: dist
+
+      - name: Verify downloaded artifact checksums
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build-and-verify-iso.outputs.version }}
+          TAG_NAME: ${{ needs.build-and-verify-iso.outputs.tag }}
+          ISO_NAME: ${{ needs.build-and-verify-iso.outputs.iso_name }}
+          ISO_SHA256: ${{ needs.build-and-verify-iso.outputs.sha256 }}
+          ISO_BYTES: ${{ needs.build-and-verify-iso.outputs.iso_bytes }}
+          GIT_COMMIT: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          notes_file="$(mktemp --tmpdir nilix-release-notes-XXXXXX.md)"
+          api_err="$(mktemp --tmpdir nilix-api-err-XXXXXX.txt)"
+          trap 'rm -f -- "$notes_file" "$api_err"' EXIT
+
+          resolve_tag_commit() {
+            local ref_json obj_type obj_sha obj_json
+            ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" 2>"$api_err")" || return 1
+            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+            while [[ "$obj_type" == "tag" ]]; do
+              obj_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
+              obj_type="$(jq -r '.object.type' <<<"$obj_json")"
+              obj_sha="$(jq -r '.object.sha' <<<"$obj_json")"
+            done
+            if [[ "$obj_type" != "commit" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' resolves to non-commit ${obj_type}:${obj_sha}" >&2
+              return 2
+            fi
+            printf '%s\n' "$obj_sha"
+          }
+
+          # Verify remote tag ref points to GIT_COMMIT. For tag pushes, abort if
+          # the tag was deleted mid-build. For manual branch dispatches, create
+          # and verify the missing tag ref at GIT_COMMIT before touching any
+          # draft or published release so a stale draft cannot bind another SHA.
+          if tag_commit_sha="$(resolve_tag_commit)"; then
+            if [[ "$tag_commit_sha" != "$GIT_COMMIT" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' already points to ${tag_commit_sha}, refusing to publish artifacts from ${GIT_COMMIT}" >&2
+              exit 1
+            fi
+          else
+            if ! grep -q "404" "$api_err"; then
+              echo "ERROR: failed to query remote tag '${TAG_NAME}':" >&2
+              cat "$api_err" >&2
+              exit 1
+            fi
+            if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+              echo "ERROR: tag '${TAG_NAME}' no longer exists on remote; refusing to recreate deleted tag" >&2
+              exit 1
+            fi
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG_NAME}" \
+              -f "sha=${GIT_COMMIT}" >/dev/null 2>"$api_err"; then
+              if ! grep -q "Reference already exists" "$api_err"; then
+                echo "ERROR: failed to bind remote tag '${TAG_NAME}' to ${GIT_COMMIT}:" >&2
+                cat "$api_err" >&2
+                exit 1
+              fi
+            fi
+            tag_commit_sha="$(resolve_tag_commit)"
+            if [[ "$tag_commit_sha" != "$GIT_COMMIT" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' resolved to ${tag_commit_sha} after creation, expected ${GIT_COMMIT}" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            prerelease_flag="--prerelease=true"
+          else
+            prerelease_flag="--prerelease=false"
+          fi
+
+          cat > "$notes_file" <<EOF
+          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Live & Installer ISO)
+
+          First Linux-distro-grade bootable UEFI Live & Installer ISO release of **Nilix OS** built directly from commit \`${GIT_COMMIT}\`.
+
+          ### Highlights
+          - **UEFI Boot Menu & Initramfs Boot Chain**: Interactive UEFI boot menu (\`\\loader\\nilix.cfg\`) with Default Live, Interactive Shell, and Recovery entries, \`BootInfo\` v4 initramfs handoff, CPIO \`newc\` root extraction, dynamic \`/proc/cmdline\`, and GPT \`PARTUUID\` root discovery.
+          - **Self-Contained Hybrid Musl Userspace**: Static musl PID 1 (\`nilix-init\`) with AF_UNIX IPC supervision (\`nilixctl\`), dynamic ET_DYN PIE \`nilix-net\`, \`nilix-sh\`, OCI container runtime (\`nilix-run\`), and native installer (\`nilix-install\`).
+          - **Native Bare-Disk UEFI Installer (\`nilix-install\`)**: Formats GPT (primary + backup CRC32), FAT32 ESP, and Ext3 (with 4 MiB internal JBD2 journal) root partition with whole-disk \`O_EXCL\` exclusivity, \`BLKRRPART\` atomic partition rescan, and \`fsync(2)\` durability barriers.
+          - **Optical & Removable Media Stack**: Read-only ISO 9660 / Rock Ridge / Joliet VFS (\`0x9660\`), multi-port AHCI SATA/ATAPI optical driver (\`/dev/sr0\`, \`11:0\`, 2048-byte sectors), USB Mass Storage BOT block driver, and SquashFS v4 + OverlayFS live mounting.
+          - **Reproducible & CI-Verified**: Byte-for-byte deterministic ISO build verified in CI across all three end-to-end QEMU gates (\`iso-live-gate\`, \`iso-install-gate\`, \`iso-cdrom-gate\`).
+
+          ### Release Artifacts
+          - \`${ISO_NAME}\` (${ISO_BYTES} bytes)
+          - \`SHA256SUMS.txt\` (\`${ISO_SHA256}\`)
+          - \`RELEASE_MANIFEST.json\`
+
+          ### Quick Start (QEMU UEFI)
+          \`\`\`bash
+          # Verify checksum
+          sha256sum -c SHA256SUMS.txt
+
+          # Boot Live ISO under OVMF UEFI
+          qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
+            -smp 2 -m 512M -nographic -no-reboot \\
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \\
+            -cdrom ${ISO_NAME} \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+          \`\`\`
+          EOF
+
+          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
+            # Preserve already-published assets on retries: compare SHA-256 digests,
+            # skip matching files, upload only missing files, and never --clobber
+            # a differing published asset.
+            missing_assets=()
+            for asset_path in "dist/${ISO_NAME}" "dist/SHA256SUMS.txt" "dist/RELEASE_MANIFEST.json"; do
+              asset_name="$(basename "$asset_path")"
+              local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
+              existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
+              if [[ "$existing_count" -eq 0 ]]; then
+                missing_assets+=("$asset_path")
+              else
+                existing_digest="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release_json" | head -n 1)"
+                if [[ "$existing_digest" == "$local_digest" ]]; then
+                  echo "Asset ${asset_name} already published with matching digest (${local_digest}); skipping upload."
+                else
+                  echo "ERROR: existing release asset '${asset_name}' has digest '${existing_digest:-unknown}', expected '${local_digest}'; refusing destructive overwrite." >&2
+                  exit 1
+                fi
+              fi
+            done
+            if [[ "${#missing_assets[@]}" -gt 0 ]]; then
+              gh release upload "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                "${missing_assets[@]}"
+            fi
+            gh release edit "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Nilix OS ${RELEASE_VERSION}" \
+              --notes-file "$notes_file" \
+              --draft=false \
+              "$prerelease_flag"
+          elif grep -qi "release not found" "$api_err"; then
+            gh release create "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              "dist/${ISO_NAME}" \
+              "dist/SHA256SUMS.txt" \
+              "dist/RELEASE_MANIFEST.json" \
+              --title "Nilix OS ${RELEASE_VERSION}" \
+              --notes-file "$notes_file" \
+              --target "$GIT_COMMIT" \
+              "$prerelease_flag"
+          else
+            echo "ERROR: failed to query release '${TAG_NAME}':" >&2
+            cat "$api_err" >&2
+            exit 1
+          fi

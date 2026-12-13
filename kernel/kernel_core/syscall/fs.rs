@@ -1819,6 +1819,9 @@ fn sys_read_inner(
         // keyboard wait and transactional copyout.
         let mut tmp = try_admitted_zeroed_io_buffer(count)?;
         loop {
+            if !crate::process::console_input_allowed() {
+                return Err(SyscallError::EPERM);
+            }
             // 先尝试读取（经控制台 TTY 规范/原始行规程）
             match crate::tty::console_read_with_commit(&mut tmp, |bytes| copy_to_user(buf, bytes))?
             {
@@ -1854,6 +1857,9 @@ fn sys_read_inner(
             }
             let _wait_guard = StdinPreparedWaitGuard;
 
+            if !crate::process::console_input_allowed() {
+                return Err(SyscallError::EPERM);
+            }
             // 二次检查：入队后可能有新数据到达
             match crate::tty::console_read_with_commit(&mut tmp, |bytes| copy_to_user(buf, bytes))?
             {
@@ -2899,6 +2905,9 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
             }
             let mut tmp = try_admitted_zeroed_io_buffer(read_cap)?;
             loop {
+                if !crate::process::console_input_allowed() {
+                    return Err(SyscallError::EPERM);
+                }
                 match crate::tty::console_read_with_commit(&mut tmp, |bytes| {
                     copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
                 })? {
@@ -2921,6 +2930,9 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
                 }
                 let _wait_guard = StdinPreparedWaitGuard;
 
+                if !crate::process::console_input_allowed() {
+                    return Err(SyscallError::EPERM);
+                }
                 match crate::tty::console_read_with_commit(&mut tmp, |bytes| {
                     copy_slice_to_iovecs(&iov_array, bytes).map(|_| ())
                 })? {
@@ -4134,10 +4146,12 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             match claim {
                 Ok(()) => {
                     crate::tty::set_fg_pgid(pgid);
+                    wake_all_stdin_waiters_on_handoff();
                     Ok(0)
                 }
                 Err(existing) if existing == crate::process::ThreadGroup::CTTY_CONSOLE => {
                     crate::tty::set_fg_pgid(pgid);
+                    wake_all_stdin_waiters_on_handoff();
                     Ok(0)
                 }
                 Err(_) => {
@@ -4163,6 +4177,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             if tgid == sid {
                 if let Some(old_fg) = crate::process::console_tty_release_session(sid) {
                     crate::tty::set_fg_pgid(0);
+                    wake_all_stdin_waiters_on_handoff();
                     // POSIX: notify former foreground process group with SIGHUP + SIGCONT.
                     let _ = send_signal_to_pgid_kernel(old_fg, crate::signal::Signal::SIGHUP);
                     let _ = send_signal_to_pgid_kernel(old_fg, crate::signal::Signal::SIGCONT);
@@ -4226,6 +4241,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             }
             crate::process::console_tty_set_fg_pgid(sid, has_console_ctty, target_global_pgid)?;
             crate::tty::set_fg_pgid(target_global_pgid);
+            wake_all_stdin_waiters_on_handoff();
             Ok(0)
         }
         TIOCGSID if console.is_some() => {

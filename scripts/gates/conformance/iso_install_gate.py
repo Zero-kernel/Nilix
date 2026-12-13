@@ -276,6 +276,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Nilix ISO-to-disk install & cold reboot gate")
     parser.add_argument("--esp", type=Path, default=ROOT / "esp")
     parser.add_argument("--dist", type=Path, default=None)
+    parser.add_argument("--version", type=str, default=build_live_iso.DEFAULT_VERSION)
     parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
     parser.add_argument("--cpus", type=int, default=2)
     parser.add_argument("--mem", type=str, default="512M")
@@ -305,6 +306,7 @@ def main() -> int:
             esp_dir=args.esp,
             out_iso=iso_path,
             dist_dir=dist_dir,
+            version=args.version,
             boot_script=live_script,
             timeout_secs=0,
             extra_cmdline="nilix.install_gate=1",
@@ -439,7 +441,7 @@ def main() -> int:
             "INSTALLED-METADATA-OK",
             "state: running",
             "host=nilix-installed",
-            "Distro: Nilix OS 0.1.0 Installed x86_64",
+            f"Distro: Nilix OS {args.version} Installed x86_64",
             "INSTALLED-INIT-IPC-OK",
             "INSTALLED-NET-OK",
             "MUSL-DYN-HELLO-OK tag=installed-boot host=nilix-installed",

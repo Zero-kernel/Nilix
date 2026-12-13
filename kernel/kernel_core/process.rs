@@ -580,31 +580,101 @@ pub fn mutable_file_status_bits(flags: u32) -> Result<u32, SyscallError> {
     Ok(flags & FILE_STATUS_MUTABLE)
 }
 
-/// The single physical input queue has one boot-selected owner: the Ring-0
-/// shell when enabled, otherwise the global init thread group. Inherited or
-/// reopened descriptors do not transfer input ownership. A foreground/TTY
-/// handoff requires a separate explicit protocol; it is not implemented here.
-fn console_owner_allows(shell_enabled: bool, tgid: Option<ProcessId>) -> bool {
-    !shell_enabled && tgid == Some(1)
+/// Set when the kernel launches a Ring-3 init process from VFS/initramfs and
+/// hands the physical console over to userspace instead of starting the Ring-0
+/// debug shell.
+static RING3_INIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Record whether Ring-3 init owns the interactive console instead of the
+/// Ring-0 debug shell.
+pub fn set_ring3_init_active(active: bool) {
+    RING3_INIT_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Returns `true` once the kernel has delegated the console to a Ring-3 init.
+pub fn ring3_init_active() -> bool {
+    RING3_INIT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// The single physical input queue has one active owner:
+/// - When the Ring-0 debug shell owns the console, no Ring-3 task may read it.
+/// - Otherwise, processes in the console controlling terminal's active
+///   foreground process group (`has_console_ctty && sid == owner_sid &&
+///   pgid == fg_pgid`) own physical console input.
+/// - When no session is attached to `CONSOLE_TTY`, only global PID 1 may read.
+fn console_owner_allows(
+    shell_enabled: bool,
+    caller: Option<(ProcessId, ProcessId, ProcessId, bool)>,
+    tty_owner: (Option<ProcessId>, ProcessId),
+) -> bool {
+    if shell_enabled {
+        return false;
+    }
+    let Some((tgid, sid, pgid, has_console_ctty)) = caller else {
+        return false;
+    };
+    let (tty_sid, tty_fg_pgid) = tty_owner;
+    match tty_sid {
+        Some(owner_sid) => has_console_ctty && sid == owner_sid && pgid == tty_fg_pgid,
+        None => tgid == 1,
+    }
 }
 
 /// Called outside PCB and keyboard locks by both standard-fd and VFS paths.
 pub fn console_input_allowed() -> bool {
-    let tgid = current_pid()
-        .and_then(get_process)
-        .map(|proc| proc.lock().tgid);
-    let ring0_debug_shell_owns_console =
-        compliance::policy().debug_interfaces_enabled && !cfg!(feature = "busybox_gate");
-    console_owner_allows(ring0_debug_shell_owns_console, tgid)
+    let ring0_debug_shell_owns_console = compliance::policy().debug_interfaces_enabled
+        && !cfg!(feature = "busybox_gate")
+        && !ring3_init_active();
+    if ring0_debug_shell_owns_console {
+        return false;
+    }
+    let caller = current_pid().and_then(get_process).map(|proc| {
+        let p = proc.lock();
+        (
+            p.tgid,
+            p.thread_group.sid(),
+            p.thread_group.pgid(),
+            p.thread_group.has_console_ctty(),
+        )
+    });
+    let tty_owner = {
+        let tty = CONSOLE_TTY.lock();
+        (tty.session_sid, tty.fg_pgid)
+    };
+    console_owner_allows(false, caller, tty_owner)
 }
 
 #[cfg(test)]
 #[test]
 fn console_has_exactly_one_input_owner() {
-    for tgid in [None, Some(1), Some(2), Some(65535)] {
-        assert!(!console_owner_allows(true, tgid));
-        assert_eq!(console_owner_allows(false, tgid), tgid == Some(1));
+    let fg_init = Some((1, 1, 1, true));
+    let fg_shell = Some((42, 1, 1, true));
+    let bg_job = Some((43, 1, 43, true));
+    let other_session = Some((44, 44, 44, false));
+    let stale_ctty = Some((45, 1, 1, true));
+
+    // Ring-0 debug shell enabled rejects all Ring-3 callers.
+    for caller in [None, fg_init, fg_shell, bg_job, other_session] {
+        assert!(!console_owner_allows(true, caller, (Some(1), 1)));
+        assert!(!console_owner_allows(true, caller, (None, 0)));
     }
+
+    // Active console session grants input only to its foreground process group.
+    assert!(console_owner_allows(false, fg_init, (Some(1), 1)));
+    assert!(console_owner_allows(false, fg_shell, (Some(1), 1)));
+    assert!(!console_owner_allows(false, bg_job, (Some(1), 1)));
+    assert!(!console_owner_allows(false, other_session, (Some(1), 1)));
+    assert!(!console_owner_allows(false, stale_ctty, (Some(2), 2)));
+    assert!(!console_owner_allows(
+        false,
+        Some((42, 1, 1, false)),
+        (Some(1), 1)
+    ));
+    assert!(!console_owner_allows(false, None, (Some(1), 1)));
+
+    // Unattached console falls back to global PID 1 only.
+    assert!(console_owner_allows(false, fg_init, (None, 0)));
+    assert!(!console_owner_allows(false, fg_shell, (None, 0)));
 }
 
 #[derive(Clone, Copy)]

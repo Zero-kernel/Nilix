@@ -2050,7 +2050,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 boot_opts.init_args.iter().map(|s| s.as_str()).collect();
             let proc_opt = usermode_test::prepare_usermode_from_vfs(init_path.as_str(), &arg_refs);
             if proc_opt.is_some() {
-                shell::RING3_INIT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+                kernel_core::process::set_ring3_init_active(true);
             }
             proc_opt
         } else if initramfs_loaded {
@@ -2062,7 +2062,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     boot_opts.init_args.iter().map(|s| s.as_str()).collect();
                 let proc_opt = usermode_test::prepare_usermode_from_vfs(path, &arg_refs);
                 if proc_opt.is_some() {
-                    shell::RING3_INIT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+                    kernel_core::process::set_ring3_init_active(true);
                 }
                 proc_opt
             } else {
