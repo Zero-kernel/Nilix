@@ -151,8 +151,9 @@ struct LoopBacking {
     inode: Arc<dyn crate::traits::Inode>,
     /// Retained backing open-file description pinning the underlying mount
     /// (`FileLifetime::Mount`) and writer reservation (`writable_mount_guard`)
-    /// so `umount` and `mount -o remount,ro` fail with `EBUSY` while attached.
-    _backing_handle: Option<FileHandle>,
+    /// so `umount` and `mount -o remount,ro` fail with `EBUSY` while attached,
+    /// and routing raw loop `flush()` through `FileHandle::fsync()`.
+    backing_handle: Option<Arc<FileHandle>>,
     backing_writable: bool,
     lo_device: u64,
     lo_inode: u64,
@@ -432,9 +433,13 @@ impl LoopBlockDevice {
 
         let capacity_sectors = LoopBacking::compute_sectors(st.size, offset, sizelimit, block_size);
 
+        let backing_handle_arc = match backing_handle {
+            Some(h) => Some(Arc::try_new(h).map_err(|_| FsError::NoMem)?),
+            None => None,
+        };
         let backing = LoopBacking {
             inode: backing_inode,
-            _backing_handle: backing_handle,
+            backing_handle: backing_handle_arc,
             backing_writable,
             lo_device: st.dev,
             lo_inode: st.ino,
@@ -920,12 +925,17 @@ impl BlockDevice for LoopBlockDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        let inode = {
+        let (inode, backing_handle) = {
             let guard = self.state.read();
             let backing = guard.as_ref().ok_or(BlockError::Offline)?;
-            backing.inode.clone()
+            (backing.inode.clone(), backing.backing_handle.clone())
         };
-        match inode.flush_buffered() {
+        let res = if let Some(handle) = backing_handle {
+            handle.fsync()
+        } else {
+            inode.flush_buffered()
+        };
+        match res {
             Ok(()) => Ok(()),
             Err(FsError::NotSupported) => Err(BlockError::NotSupported),
             Err(FsError::NoMem) => Err(BlockError::NoMem),
@@ -1278,17 +1288,28 @@ fn dispatch_loop_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     }
 }
 
-static BLOCK_RESCAN_LOCK: Mutex<()> = Mutex::new(());
+/// Global lock serializing non-loop whole-disk `BLKRRPART` partition rescans
+/// and `O_EXCL` whole-disk opens.
+pub(crate) static BLOCK_RESCAN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Rescan GPT/MBR partitions on a non-loop whole-disk block device
 /// (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, etc.) for Linux `BLKRRPART`.
 ///
-/// Serializes against concurrent rescans and acquires a whole-disk
-/// [`BlockMountLease`] across the unregister/rescan/publish window so neither
-/// the whole disk nor any of its partitions can be mounted during the update.
+/// Serializes against concurrent rescans and acquires (or reuses an `O_EXCL`
+/// caller's) whole-disk [`BlockMountLease`] across the rescan window so neither
+/// the whole disk nor any of its partitions can be mounted or opened during
+/// replacement.
 pub(crate) fn rescan_block_device_partitions_in(
     vfs: &crate::manager::Vfs,
     blk_dev: &Arc<dyn BlockDevice>,
+) -> Result<usize, FsError> {
+    rescan_block_device_partitions_with_inode(vfs, blk_dev, None)
+}
+
+pub(crate) fn rescan_block_device_partitions_with_inode(
+    vfs: &crate::manager::Vfs,
+    blk_dev: &Arc<dyn BlockDevice>,
+    caller_inode: Option<&dyn crate::traits::Inode>,
 ) -> Result<usize, FsError> {
     if blk_dev.parent_name().is_some() {
         return Err(FsError::Invalid);
@@ -1303,10 +1324,25 @@ pub(crate) fn rescan_block_device_partitions_in(
     }
 
     let _rescan_guard = BLOCK_RESCAN_LOCK.lock();
+    if block::dm::GLOBAL_DM_REGISTRY
+        .lock()
+        .is_device_referenced(disk_name)
+    {
+        return Err(FsError::Busy);
+    }
+
     let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
-    // Holding the whole-disk mount lease atomically rejects any mounted whole
-    // disk or child partition with `Busy` and blocks new mounts until rescan finishes.
-    let _mount_lease = BlockMountLease::acquire(dev_key)?;
+    let excl_children =
+        caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_children(inode, dev_key));
+
+    // If the caller already holds an `O_EXCL` whole-disk descriptor for this
+    // exact device, reuse its unbroken lease and child-retirement claim;
+    // otherwise acquire a transient lease for this rescan.
+    let _transient_lease = if excl_children.is_none() {
+        Some(BlockMountLease::acquire(dev_key)?)
+    } else {
+        None
+    };
 
     let all_names = block::list_devices().map_err(|_| FsError::Io)?;
     let mut old_parts: Vec<(String, Arc<dyn BlockDevice>)> = Vec::new();
@@ -1320,34 +1356,43 @@ pub(crate) fn rescan_block_device_partitions_in(
         }
     }
 
-    // Atomically close admission on all existing child partitions, failing with
-    // `Busy` if any partition still has an open descriptor or mount holder.
-    for (idx, (_, dev)) in old_parts.iter().enumerate() {
-        if let Some(part) = dev.as_partition_device() {
-            if part.try_begin_retire().is_err() {
-                for (_, prev_dev) in &old_parts[..idx] {
-                    if let Some(prev_part) = prev_dev.as_partition_device() {
-                        prev_part.cancel_retire();
+    // For non-`O_EXCL` rescans, atomically close admission on all existing child
+    // partitions, failing with `Busy` if any partition still has an open
+    // descriptor, mount, or DM table holder. (`O_EXCL` already retired them.)
+    if excl_children.is_none() {
+        for (idx, (_, dev)) in old_parts.iter().enumerate() {
+            if let Some(part) = dev.as_partition_device() {
+                if part.try_begin_retire().is_err() {
+                    for (_, prev_dev) in &old_parts[..idx] {
+                        if let Some(prev_part) = prev_dev.as_partition_device() {
+                            prev_part.cancel_retire();
+                        }
                     }
+                    return Err(FsError::Busy);
                 }
-                return Err(FsError::Busy);
             }
         }
     }
 
+    let rollback_old_retire = |parts: &[(String, Arc<dyn BlockDevice>)]| {
+        if excl_children.is_none() {
+            for (_, dev) in parts {
+                if let Some(part) = dev.as_partition_device() {
+                    part.cancel_retire();
+                }
+            }
+        }
+    };
+
     // Stage strict partition discovery and staged device construction BEFORE
     // removing old nodes. Staged partitions start closed (`retired = true`) to
-    // opens, mounts, and I/O until every block + devfs registration commits.
+    // opens, mounts, and I/O until commit.
     let staged_new = match block::partition::scan_partitions_strict(blk_dev.as_ref())
         .and_then(|descs| block::partition::build_staged_partition_devices(blk_dev, descs))
     {
         Ok(parts) => parts,
         Err(e) => {
-            for (_, dev) in &old_parts {
-                if let Some(part) = dev.as_partition_device() {
-                    part.cancel_retire();
-                }
-            }
+            rollback_old_retire(&old_parts);
             return Err(match e {
                 BlockError::NoMem => FsError::NoMem,
                 BlockError::Invalid => FsError::Invalid,
@@ -1356,49 +1401,58 @@ pub(crate) fn rescan_block_device_partitions_in(
         }
     };
 
-    // Pre-allocate all replacement devfs entries and the removal-name slice BEFORE
-    // mutating either `block` or `devfs`, so rollback never depends on heap allocation.
+    // Pre-allocate all replacement devfs entries and slice views BEFORE mutating
+    // either `block::BLOCK_REGISTRY` or `devfs`.
     let prepared_devfs = match vfs.prepare_block_device_entries(&staged_new) {
         Ok(entries) => entries,
         Err(err) => {
-            for (_, dev) in &old_parts {
-                if let Some(part) = dev.as_partition_device() {
-                    part.cancel_retire();
-                }
-            }
+            rollback_old_retire(&old_parts);
             return Err(err);
         }
     };
+
     let mut old_name_refs: Vec<&str> = Vec::new();
-    if old_name_refs.try_reserve_exact(old_parts.len()).is_err() {
-        for (_, dev) in &old_parts {
-            if let Some(part) = dev.as_partition_device() {
-                part.cancel_retire();
-            }
-        }
+    let mut new_name_refs: Vec<&str> = Vec::new();
+    let mut new_devs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    if old_name_refs.try_reserve_exact(old_parts.len()).is_err()
+        || new_name_refs.try_reserve_exact(staged_new.len()).is_err()
+        || new_devs.try_reserve_exact(staged_new.len()).is_err()
+    {
+        rollback_old_retire(&old_parts);
         return Err(FsError::NoMem);
     }
     for (part_name, _) in &old_parts {
         // lint-fallible: PREALLOCATED(try_reserve_exact(old_parts.len()) above)
         old_name_refs.push(part_name.as_str());
     }
-
-    // Swap entries in `block::BLOCK_REGISTRY` while `staged_new` remain closed.
-    for (part_name, _) in &old_parts {
-        let _ = block::unregister_device(part_name.as_str());
+    for (part_name, part_dev) in &staged_new {
+        // lint-fallible: PREALLOCATED(try_reserve_exact(staged_new.len()) above)
+        new_name_refs.push(part_name.as_str());
+        // lint-fallible: PREALLOCATED(try_reserve_exact(staged_new.len()) above)
+        new_devs.push(Arc::clone(part_dev));
     }
-    let mut block_registered = 0usize;
-    for (_, part_dev) in &staged_new {
-        if let Err(e) = block::register_device(Arc::clone(part_dev)) {
-            for (done_name, _) in &staged_new[..block_registered] {
-                let _ = block::unregister_device(done_name.as_str());
-            }
-            for (_, old_dev) in &old_parts {
-                let _ = block::register_device(Arc::clone(old_dev));
-                if let Some(part) = old_dev.as_partition_device() {
-                    part.cancel_retire();
-                }
-            }
+
+    // If `O_EXCL`, pre-allocate replacement `held_children` vector before swap.
+    let mut excl_new_children: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    if excl_children.is_some() {
+        if excl_new_children
+            .try_reserve_exact(staged_new.len())
+            .is_err()
+        {
+            return Err(FsError::NoMem);
+        }
+        for (_, part_dev) in &staged_new {
+            // lint-fallible: PREALLOCATED(try_reserve_exact(staged_new.len()) above)
+            excl_new_children.push(Arc::clone(part_dev));
+        }
+    }
+
+    // Atomically swap entries in `block::BLOCK_REGISTRY` under a single write
+    // lock while `staged_new` remain closed.
+    let reg_backup = match block::replace_devices(&old_name_refs, &new_devs) {
+        Ok(b) => b,
+        Err(e) => {
+            rollback_old_retire(&old_parts);
             return Err(match e {
                 BlockError::NoMem => FsError::NoMem,
                 BlockError::Busy => FsError::Busy,
@@ -1406,28 +1460,26 @@ pub(crate) fn rescan_block_device_partitions_in(
                 _ => FsError::Io,
             });
         }
-        block_registered += 1;
-    }
+    };
 
     // Atomically swap `devfs` entries with zero allocations; on failure restore
-    // `block` registry entries and re-enable old partitions.
+    // `block` registry entries into their exact original slots and minors.
     if let Err(err) = vfs.commit_block_device_replacement(&old_name_refs, prepared_devfs) {
-        for (done_name, _) in &staged_new {
-            let _ = block::unregister_device(done_name.as_str());
-        }
-        for (_, old_dev) in &old_parts {
-            let _ = block::register_device(Arc::clone(old_dev));
-            if let Some(part) = old_dev.as_partition_device() {
-                part.cancel_retire();
-            }
-        }
+        block::restore_devices(&new_name_refs, reg_backup);
+        rollback_old_retire(&old_parts);
         return Err(err);
     }
 
-    // Commit point: both `block` and `devfs` succeeded; open admission on all new partitions.
-    for (_, part_dev) in &staged_new {
-        if let Some(part) = part_dev.as_partition_device() {
-            part.publish();
+    // Commit point: for `O_EXCL`, keep the new children tracked on the exclusive
+    // handle so they remain closed until the `O_EXCL` fd closes; otherwise open
+    // admission immediately.
+    if let Some(held) = excl_children {
+        *held.lock() = excl_new_children;
+    } else {
+        for (_, part_dev) in &staged_new {
+            if let Some(part) = part_dev.as_partition_device() {
+                part.publish();
+            }
         }
     }
 
@@ -1521,7 +1573,12 @@ fn dispatch_block_and_loop_ioctl(
                 LoopBlockDevice::rescan_partitions(&loop_dev).map_err(fs_error_to_syscall)?;
                 return Ok(0);
             }
-            rescan_block_device_partitions(blk_dev).map_err(fs_error_to_syscall)?;
+            rescan_block_device_partitions_with_inode(
+                &VFS,
+                blk_dev,
+                Some(dev_handle.inode().as_ref()),
+            )
+            .map_err(fs_error_to_syscall)?;
             return Ok(0);
         }
         _ => {}

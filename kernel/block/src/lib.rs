@@ -1234,6 +1234,11 @@ struct RegisteredDevice {
     minor: u32,
 }
 
+/// Saved registry entries returned by [`replace_devices`] for lossless rollback.
+pub struct ReplacedBlockDevices {
+    entries: Vec<(usize, RegisteredDevice)>,
+}
+
 /// Global block device registry.
 ///
 /// Provides device registration, lookup by name/minor number,
@@ -1290,6 +1295,119 @@ impl BlockDeviceRegistry {
         devices[slot] = Some(RegisteredDevice { device, minor });
 
         Ok(minor)
+    }
+
+    /// Atomically replace `remove_names` with `add_devices` under a single
+    /// registry write lock so concurrent device creation cannot steal freed
+    /// slots or collide during live `BLKRRPART` updates.
+    ///
+    /// Returns the removed entries with their original slots and minors so
+    /// [`Self::restore_devices`] can roll back losslessly if `devfs` fails.
+    pub fn replace_devices(
+        &self,
+        remove_names: &[&str],
+        add_devices: &[Arc<dyn BlockDevice>],
+    ) -> Result<ReplacedBlockDevices, BlockError> {
+        let mut backup: Vec<(usize, RegisteredDevice)> = Vec::new();
+        backup
+            .try_reserve_exact(remove_names.len())
+            .map_err(|_| BlockError::NoMem)?;
+        let mut minors: Vec<u32> = Vec::new();
+        minors
+            .try_reserve_exact(add_devices.len())
+            .map_err(|_| BlockError::NoMem)?;
+
+        let mut devices = self.devices.write();
+
+        // Check duplicate names among `add_devices` and collisions with surviving entries.
+        for (i, dev) in add_devices.iter().enumerate() {
+            let name = dev.name();
+            if add_devices[..i].iter().any(|prev| prev.name() == name) {
+                return Err(BlockError::Invalid);
+            }
+            if devices
+                .iter()
+                .flatten()
+                .any(|reg| reg.device.name() == name && !remove_names.contains(&reg.device.name()))
+            {
+                return Err(BlockError::Invalid);
+            }
+        }
+
+        let mut free_slots = 0usize;
+        let mut removing_slots = 0usize;
+        for slot in devices.iter() {
+            match slot {
+                None => free_slots += 1,
+                Some(reg) if remove_names.contains(&reg.device.name()) => removing_slots += 1,
+                Some(_) => {}
+            }
+        }
+        if free_slots + removing_slots < add_devices.len() {
+            return Err(BlockError::NoMem);
+        }
+
+        // Pre-allocate minor numbers atomically before mutating any slot.
+        for _ in 0..add_devices.len() {
+            let minor = self
+                .next_minor
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
+                    (id <= u32::MAX as u64).then(|| id + 1)
+                })
+                .map_err(|_| BlockError::NoMem)?;
+            let minor = u32::try_from(minor).map_err(|_| BlockError::NoMem)?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(add_devices.len()) above)
+            minors.push(minor);
+        }
+
+        // Remove old entries, capturing original slot index and minor.
+        for (idx, slot) in devices.iter_mut().enumerate() {
+            if let Some(reg) = slot.as_ref() {
+                if remove_names.contains(&reg.device.name()) {
+                    if let Some(taken) = slot.take() {
+                        // lint-fallible: PREALLOCATED(try_reserve_exact(remove_names.len()) above)
+                        backup.push((idx, taken));
+                    }
+                }
+            }
+        }
+
+        // Insert replacement entries into available slots.
+        let mut minor_iter = minors.into_iter();
+        for dev in add_devices {
+            let minor = minor_iter.next().ok_or(BlockError::NoMem)?;
+            let empty_slot = devices
+                .iter_mut()
+                .find(|s| s.is_none())
+                .ok_or(BlockError::NoMem)?;
+            *empty_slot = Some(RegisteredDevice {
+                device: Arc::clone(dev),
+                minor,
+            });
+        }
+
+        Ok(ReplacedBlockDevices { entries: backup })
+    }
+
+    /// Losslessly roll back a [`Self::replace_devices`] call under a single
+    /// registry write lock, removing `added_names` and restoring every original
+    /// entry to its saved slot and minor number.
+    pub fn restore_devices(&self, added_names: &[&str], backup: ReplacedBlockDevices) {
+        let mut devices = self.devices.write();
+        for slot in devices.iter_mut() {
+            if let Some(reg) = slot.as_ref() {
+                if added_names.contains(&reg.device.name()) {
+                    *slot = None;
+                }
+            }
+        }
+        for (orig_idx, reg) in backup.entries {
+            if orig_idx < devices.len() && devices[orig_idx].is_none() {
+                devices[orig_idx] = Some(reg);
+            } else if let Some(empty) = devices.iter_mut().find(|s| s.is_none()) {
+                *empty = Some(reg);
+            }
+        }
     }
 
     /// Unregister a block device by name.
@@ -1401,6 +1519,19 @@ pub fn register_device(device: Arc<dyn BlockDevice>) -> Result<u32, BlockError> 
         geometry.capacity_bytes() / (1024 * 1024)
     );
     Ok(minor)
+}
+
+/// Atomically replace `remove_names` with `add_devices` in [`BLOCK_REGISTRY`].
+pub fn replace_devices(
+    remove_names: &[&str],
+    add_devices: &[Arc<dyn BlockDevice>],
+) -> Result<ReplacedBlockDevices, BlockError> {
+    BLOCK_REGISTRY.replace_devices(remove_names, add_devices)
+}
+
+/// Losslessly roll back a [`replace_devices`] swap in [`BLOCK_REGISTRY`].
+pub fn restore_devices(added_names: &[&str], backup: ReplacedBlockDevices) {
+    BLOCK_REGISTRY.restore_devices(added_names, backup);
 }
 
 /// Unregister a block device.

@@ -3479,7 +3479,92 @@ pub(crate) fn block_device_from_inode(inode: &dyn Inode) -> Option<Arc<dyn Block
     if let Some(part_open) = inode.as_any().downcast_ref::<PartitionOpenBlockDevInode>() {
         return Some(part_open.inner.device.clone());
     }
+    if let Some(excl_open) = inode.as_any().downcast_ref::<ExclBlockDevInode>() {
+        return Some(excl_open.inner.device.clone());
+    }
     None
+}
+
+/// Return the exclusive-claim state if `inode` is an `O_EXCL` whole-disk handle
+/// matching `disk_key`.
+pub(crate) fn excl_whole_disk_children(
+    inode: &dyn Inode,
+    disk_key: usize,
+) -> Option<&Mutex<Vec<Arc<dyn BlockDevice>>>> {
+    let excl = inode.as_any().downcast_ref::<ExclBlockDevInode>()?;
+    if excl.whole_disk && excl.disk_key == disk_key {
+        Some(&excl.held_children)
+    } else {
+        None
+    }
+}
+
+/// Per-open `O_EXCL` block-device handle pinning an exclusive [`BlockMountLease`]
+/// (and, for whole disks, keeping child partitions closed to competing opens)
+/// across partition-table updates until the descriptor closes.
+struct ExclBlockDevInode {
+    inner: Arc<BlockDevInode>,
+    _mount_lease: crate::ext2::BlockMountLease,
+    disk_key: usize,
+    whole_disk: bool,
+    held_children: Mutex<Vec<Arc<dyn BlockDevice>>>,
+}
+
+impl Drop for ExclBlockDevInode {
+    fn drop(&mut self) {
+        if self.whole_disk {
+            // Re-open admission on all currently registered child partitions
+            // before dropping `_mount_lease`.
+            let held = self.held_children.lock();
+            for child in held.iter() {
+                if let Some(part) = child.as_partition_device() {
+                    if let Some(live) = block::get_device(child.name()) {
+                        if Arc::ptr_eq(&live, child) {
+                            part.publish();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Inode for ExclBlockDevInode {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.inner.fs_id()
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.inner.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Arc::clone(&self.inner).open(flags, prepared)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Per-open partition block handle tracking active open holders until `Drop`
@@ -3678,6 +3763,87 @@ impl Inode for BlockDevInode {
                 .map_err(|_| FsError::NoMem)?;
                 let inode: Arc<dyn Inode> = opened;
                 return Ok(prepared.finalize(inode, flags, true));
+            }
+            if flags.is_exclusive() {
+                if self.device.parent_name().is_none() {
+                    let disk_name = self.device.name();
+                    let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
+                    if !Arc::ptr_eq(&live, &self.device) {
+                        return Err(FsError::NoDevice);
+                    }
+                    let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                    if block::dm::GLOBAL_DM_REGISTRY
+                        .lock()
+                        .is_device_referenced(disk_name)
+                    {
+                        return Err(FsError::Busy);
+                    }
+                    let disk_key = Arc::as_ptr(&self.device) as *const () as usize;
+                    let mount_lease = crate::ext2::BlockMountLease::acquire(disk_key)?;
+
+                    let all_names = block::list_devices().map_err(|_| FsError::Io)?;
+                    let mut held_children: Vec<Arc<dyn BlockDevice>> = Vec::new();
+                    for name in all_names {
+                        if let Some(dev) = block::get_device(&name) {
+                            if dev.parent_name() == Some(disk_name) {
+                                if held_children.try_reserve(1).is_err() {
+                                    for prev in &held_children {
+                                        if let Some(p) = prev.as_partition_device() {
+                                            p.cancel_retire();
+                                        }
+                                    }
+                                    return Err(FsError::NoMem);
+                                }
+                                if let Some(part) = dev.as_partition_device() {
+                                    if part.try_begin_retire().is_err() {
+                                        for prev in &held_children {
+                                            if let Some(p) = prev.as_partition_device() {
+                                                p.cancel_retire();
+                                            }
+                                        }
+                                        return Err(FsError::Busy);
+                                    }
+                                }
+                                // lint-fallible: PREALLOCATED(try_reserve(1) above)
+                                held_children.push(dev);
+                            }
+                        }
+                    }
+
+                    let opened = Arc::try_new(ExclBlockDevInode {
+                        inner: Arc::clone(&self),
+                        _mount_lease: mount_lease,
+                        disk_key,
+                        whole_disk: true,
+                        held_children: Mutex::new(held_children),
+                    })
+                    .map_err(|_| FsError::NoMem)?;
+                    let inode: Arc<dyn Inode> = opened;
+                    return Ok(prepared.finalize(inode, flags, true));
+                } else {
+                    let part_key = Arc::as_ptr(&self.device) as *const () as usize;
+                    let parent_key = self
+                        .device
+                        .parent_name()
+                        .and_then(block::get_device)
+                        .map(|p| Arc::as_ptr(&p) as *const () as usize)
+                        .unwrap_or(0);
+                    let mount_lease = crate::ext2::BlockMountLease::acquire_for_device(
+                        &self.device,
+                        part_key,
+                        parent_key,
+                    )?;
+                    let opened = Arc::try_new(ExclBlockDevInode {
+                        inner: Arc::clone(&self),
+                        _mount_lease: mount_lease,
+                        disk_key: part_key,
+                        whole_disk: false,
+                        held_children: Mutex::new(Vec::new()),
+                    })
+                    .map_err(|_| FsError::NoMem)?;
+                    let inode: Arc<dyn Inode> = opened;
+                    return Ok(prepared.finalize(inode, flags, true));
+                }
             }
             if let Some(part) = self.device.as_partition_device() {
                 part.inc_open_holders().map_err(|e| match e {

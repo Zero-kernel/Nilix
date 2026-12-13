@@ -1158,6 +1158,12 @@ impl DmControlRegistry {
             .any(|s| s.dev_name != dev_name && s.device.depends_on(dev_name, 0))
     }
 
+    /// Return `true` iff any device-mapper active or staged table depends directly
+    /// or transitively on `dev_name` (whole disk or partition).
+    pub fn is_device_referenced(&self, dev_name: &str) -> bool {
+        self.slots.iter().any(|s| s.device.depends_on(dev_name, 0))
+    }
+
     /// Stage an inactive table onto the existing persistent `Arc<DmDevice>` (`DM_TABLE_LOAD`).
     /// The staged table takes effect atomically when `DM_DEV_SUSPEND` resumes the device.
     /// Rejects incompatible sector-size changes while another mapped device is stacked on top.
