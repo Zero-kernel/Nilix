@@ -33,10 +33,8 @@ userspace/clippy-userspace-target
 /fuzz/evidence/
 /fuzz/artifacts/*.log
 /hosted-subcrate-review-target/
-/esp
-/build/-conformance/
-/esp
-/build/-busybox/
+/esp-conformance/
+/esp-busybox/
 
 #no_need
 *.backup
