@@ -1,15 +1,18 @@
-//! AHCI 1.3.1 / SATA storage driver (`PCI class 01:06:01`).
+//! AHCI 1.3.1 / SATA & ATAPI storage driver (`PCI class 01:06:01`).
 //!
 //! Discovers AHCI Host Bus Adapters via PCIe ECAM / legacy PCI configuration space,
 //! enforces fail-closed IOMMU attachment before BAR5 (ABAR) mapping and Bus Master
 //! activation, allocates IOMMU-backed DMA buffers (`clb`, `fb`, `ctba`, `io_bounce`),
-//! probes active SATA disk ports (`PxSIG == 0x0000_0101`), executes `IDENTIFY DEVICE`,
-//! `READ DMA EXT`, `WRITE DMA EXT`, and `FLUSH CACHE EXT`, and exposes `/dev/sda`
-//! through [`BlockDevice`] with RAII quiescence/quarantine rollback.
+//! probes active SATA disk ports (`PxSIG == 0x0000_0101` -> `/dev/sd*`) and ATAPI
+//! optical ports (`PxSIG == 0xEB14_0101` -> `/dev/sr*`), executes `IDENTIFY DEVICE`,
+//! `READ/WRITE DMA EXT`, `FLUSH CACHE EXT`, and SCSI-over-ATAPI `PACKET` commands
+//! (`TEST UNIT READY`, `REQUEST SENSE`, `INQUIRY`, `READ CAPACITY (10)`, `READ (10)`),
+//! and exposes them through [`BlockDevice`] with RAII quiescence/quarantine rollback.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ptr::{addr_of, read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use iommu::IommuError;
@@ -18,7 +21,7 @@ use mm::dma::{alloc_dma_buffer, DmaBuffer};
 use crate::pcie::{self, PciBdf};
 use crate::{
     Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee, MappedMmioWindow,
-    ProbedBlockDevice, BLOCK_DEV_MAJOR,
+    ProbedBlockDevice, BLOCK_DEV_MAJOR, SR_DEV_MAJOR,
 };
 
 // ============================================================================
@@ -85,21 +88,40 @@ const PORT_TFD_BSY: u32 = 1 << 7; // Interface Busy
 
 /// Standard SATA disk signature (`PxSIG`).
 pub const SATA_SIG_ATA: u32 = 0x0000_0101;
+/// Standard SATAPI / ATAPI optical drive signature (`PxSIG`).
+pub const SATA_SIG_ATAPI: u32 = 0xEB14_0101;
 const SSTS_DET_PRESENT: u32 = 0x03;
 const SSTS_IPM_ACTIVE: u32 = 0x01;
+
+/// Command Header ATAPI flag bit (`A`, bit 5).
+const CMD_HDR_ATAPI: u16 = 1 << 5;
 
 /// FIS & ATA commands.
 const FIS_TYPE_REG_H2D: u8 = 0x27;
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_CMD_PACKET: u8 = 0xA0;
 const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
 
+/// ATAPI SCSI opcodes sent via `ATA_CMD_PACKET` (12-byte CDB at `CTBA + 0x40`).
+const SCSI_CMD_TEST_UNIT_READY: u8 = 0x00;
+const SCSI_CMD_REQUEST_SENSE: u8 = 0x03;
+const SCSI_CMD_INQUIRY: u8 = 0x12;
+const SCSI_CMD_READ_CAPACITY_10: u8 = 0x25;
+const SCSI_CMD_READ_10: u8 = 0x28;
+
 const AHCI_SECTOR_SIZE: u32 = 512;
+const ATAPI_SECTOR_SIZE: u32 = 2048;
 const AHCI_PAGE_SIZE: usize = 4096;
-/// Bounce buffer size (16 KiB = 32 sectors per command; gentle on low-RAM buddy pools).
+/// Bounce buffer size (16 KiB = 32 SATA sectors or 8 ATAPI 2048-byte sectors).
 const AHCI_IO_BOUNCE_BYTES: usize = 16 * 1024;
 const AHCI_MAX_SECTORS_PER_CMD: u32 = (AHCI_IO_BOUNCE_BYTES / AHCI_SECTOR_SIZE as usize) as u32;
+const ATAPI_MAX_SECTORS_PER_CMD: u32 = (AHCI_IO_BOUNCE_BYTES / ATAPI_SECTOR_SIZE as usize) as u32;
+
+const MAX_PORTS_PER_HBA: usize = 8;
+const SATA_DEV_NAMES: [&str; 4] = ["sda", "sdb", "sdc", "sdd"];
+const ATAPI_DEV_NAMES: [&str; 4] = ["sr0", "sr1", "sr2", "sr3"];
 
 const PORT_STOP_MAX_POLLS: usize = 500_000;
 const HBA_RESET_MAX_POLLS: usize = 1_000_000;
@@ -262,6 +284,138 @@ pub fn parse_ata_identify_model(identify_bytes: &[u8]) -> ([u8; 40], usize) {
     (out, len)
 }
 
+/// Active AHCI port classification from `PxSIG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AhciPortKind {
+    Sata,
+    Atapi,
+}
+
+/// Classify a present, active AHCI port from its `PxSIG` register.
+#[inline]
+pub const fn classify_ahci_signature(sig: u32) -> Option<AhciPortKind> {
+    match sig {
+        SATA_SIG_ATA => Some(AhciPortKind::Sata),
+        SATA_SIG_ATAPI => Some(AhciPortKind::Atapi),
+        _ => None,
+    }
+}
+
+/// Build a 12-byte ATAPI `TEST UNIT READY` (0x00) CDB.
+#[inline]
+pub const fn build_atapi_test_unit_ready_cdb() -> [u8; 12] {
+    [SCSI_CMD_TEST_UNIT_READY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Build a 12-byte ATAPI `REQUEST SENSE` (0x03) CDB.
+#[inline]
+pub const fn build_atapi_request_sense_cdb(alloc_len: u8) -> [u8; 12] {
+    [
+        SCSI_CMD_REQUEST_SENSE,
+        0,
+        0,
+        0,
+        alloc_len,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Build a 12-byte ATAPI `INQUIRY` (0x12) CDB.
+#[inline]
+pub const fn build_atapi_inquiry_cdb(alloc_len: u8) -> [u8; 12] {
+    [SCSI_CMD_INQUIRY, 0, 0, 0, alloc_len, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Build a 12-byte ATAPI `READ CAPACITY (10)` (0x25) CDB.
+#[inline]
+pub const fn build_atapi_read_capacity10_cdb() -> [u8; 12] {
+    [SCSI_CMD_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Build a 12-byte ATAPI `READ (10)` (0x28) CDB for 2048-byte CD-ROM logical blocks.
+#[inline]
+pub const fn build_atapi_read10_cdb(lba: u32, block_count: u16) -> [u8; 12] {
+    let l = lba.to_be_bytes();
+    let n = block_count.to_be_bytes();
+    [
+        SCSI_CMD_READ_10,
+        0,
+        l[0],
+        l[1],
+        l[2],
+        l[3],
+        0,
+        n[0],
+        n[1],
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Parse an 8-byte SCSI `READ CAPACITY (10)` response into `(total_sectors, block_size)`.
+///
+/// Rejects `last_lba == u32::MAX` (overflow sentinel requiring `READ CAPACITY (16)`)
+/// and non-2048-byte optical logical block sizes.
+pub fn parse_scsi_read_capacity10(raw: &[u8]) -> Option<(u64, u32)> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let last_lba = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let block_len = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if last_lba == u32::MAX || block_len != ATAPI_SECTOR_SIZE {
+        return None;
+    }
+    Some((u64::from(last_lba) + 1, block_len))
+}
+
+/// Parse a trimmed ASCII product string from a 36-byte SCSI `INQUIRY` response.
+pub fn parse_scsi_inquiry_model(raw: &[u8]) -> ([u8; 25], usize) {
+    let mut out = [b' '; 25];
+    if raw.len() < 32 {
+        return (out, 0);
+    }
+    let mut pos = 0usize;
+    let copy_trimmed = |src: &[u8], dst: &mut [u8], pos: &mut usize| {
+        let mut end = src.len();
+        while end > 0 && (src[end - 1] == b' ' || src[end - 1] == 0) {
+            end -= 1;
+        }
+        let mut start = 0usize;
+        while start < end && (src[start] == b' ' || src[start] == 0) {
+            start += 1;
+        }
+        for &b in &src[start..end] {
+            if *pos >= dst.len() {
+                break;
+            }
+            dst[*pos] = if b.is_ascii_graphic() || b == b' ' {
+                b
+            } else {
+                b' '
+            };
+            *pos += 1;
+        }
+    };
+    copy_trimmed(&raw[8..16], &mut out, &mut pos);
+    if pos > 0 && pos < out.len() {
+        out[pos] = b' ';
+        pos += 1;
+    }
+    let before_prod = pos;
+    copy_trimmed(&raw[16..32], &mut out, &mut pos);
+    if pos == before_prod && pos > 0 && out[pos - 1] == b' ' {
+        pos -= 1;
+    }
+    (out, pos)
+}
+
 // ============================================================================
 // Port Register & Command Helpers
 // ============================================================================
@@ -324,24 +478,88 @@ fn start_ahci_port(abar_virt: u64, port: usize) -> Result<(), BlockError> {
     Ok(())
 }
 
-/// Issue one synchronous ATA command on slot 0 of `port` and wait for completion.
+/// Recover a port from a non-fatal AHCI TFES / task-file error (e.g. ATAPI
+/// `TEST UNIT READY` returning `CHECK CONDITION` / `UNIT ATTENTION`) per
+/// AHCI 1.3.1 §6.2.2.1: clear `PxCMD.ST`, wait for `PxCMD.CR == 0`, clear
+/// error status, and restart `PxCMD.ST`.
+fn recover_ahci_port_after_tfes(abar_virt: u64, port: usize) -> Result<(), BlockError> {
+    let cmd_off = port_reg(port, PORT_REG_CMD);
+    let mut cmd = reg_read32(abar_virt, cmd_off);
+    cmd &= !PORT_CMD_ST;
+    reg_write32(abar_virt, cmd_off, cmd);
+    fence(Ordering::SeqCst);
+
+    let mut cr_cleared = false;
+    for _ in 0..PORT_STOP_MAX_POLLS {
+        if (reg_read32(abar_virt, cmd_off) & PORT_CMD_CR) == 0 {
+            cr_cleared = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !cr_cleared {
+        return Err(BlockError::Io);
+    }
+
+    reg_write32(abar_virt, port_reg(port, PORT_REG_IS), u32::MAX);
+    reg_write32(abar_virt, port_reg(port, PORT_REG_SERR), u32::MAX);
+
+    let tfd_off = port_reg(port, PORT_REG_TFD);
+    let mut idle = false;
+    for _ in 0..PORT_STOP_MAX_POLLS {
+        if (reg_read32(abar_virt, tfd_off) & (PORT_TFD_BSY | PORT_TFD_DRQ)) == 0 {
+            idle = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !idle {
+        return Err(BlockError::Io);
+    }
+
+    let mut cmd = reg_read32(abar_virt, cmd_off);
+    cmd |= PORT_CMD_FRE | PORT_CMD_ST;
+    reg_write32(abar_virt, cmd_off, cmd);
+    fence(Ordering::SeqCst);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Slot0Error {
+    err: BlockError,
+    /// True when the command terminated cleanly with a task-file error (e.g.
+    /// ATAPI `CHECK CONDITION`), rather than timing out in flight.
+    task_file_error: bool,
+}
+
+/// Issue one synchronous ATA or ATAPI PACKET command on slot 0 of `port` and
+/// wait for completion.
 #[allow(clippy::too_many_arguments)]
-fn execute_slot0_command(
+fn execute_slot0_raw(
     abar_virt: u64,
     port: usize,
     clb_dma: &DmaBuffer,
     ctba_dma: &DmaBuffer,
     fis: FisRegH2D,
+    atapi_cdb: Option<&[u8; 12]>,
     data_iova: Option<u64>,
     byte_len: usize,
+    min_expected_bytes: usize,
     is_write: bool,
-) -> Result<(), BlockError> {
+) -> Result<usize, Slot0Error> {
+    let fail = |err: BlockError| Slot0Error {
+        err,
+        task_file_error: false,
+    };
     if byte_len > 0 && (data_iova.is_none() || (byte_len & 1) != 0 || byte_len > 4 * 1024 * 1024) {
-        return Err(BlockError::Invalid);
+        return Err(fail(BlockError::Invalid));
+    }
+    if min_expected_bytes > byte_len {
+        return Err(fail(BlockError::Invalid));
     }
     if let Some(iova) = data_iova {
         if byte_len > 0 && (iova & 1) != 0 {
-            return Err(BlockError::Invalid);
+            return Err(fail(BlockError::Invalid));
         }
     }
 
@@ -349,7 +567,7 @@ fn execute_slot0_command(
     // live Command Header / Command Table while the HBA may still be reading it.
     let ci_off = port_reg(port, PORT_REG_CI);
     if (reg_read32(abar_virt, ci_off) & 1) != 0 {
-        return Err(BlockError::Io);
+        return Err(fail(BlockError::Io));
     }
 
     // Clear stale port interrupt/error bits.
@@ -367,13 +585,16 @@ fn execute_slot0_command(
         core::hint::spin_loop();
     }
     if !idle {
-        return Err(BlockError::Io);
+        return Err(fail(BlockError::Io));
     }
 
-    // Populate Command Table (CFIS at +0x00, PRDT[0] at +0x80).
+    // Populate Command Table (CFIS at +0x00, ACMD at +0x40, PRDT[0] at +0x80).
     unsafe {
         core::ptr::write_bytes(ctba_dma.virt_ptr(), 0, 256);
         write_volatile(ctba_dma.virt_ptr() as *mut FisRegH2D, fis);
+        if let Some(cdb) = atapi_cdb {
+            core::ptr::copy_nonoverlapping(cdb.as_ptr(), ctba_dma.virt_ptr().add(0x40), 12);
+        }
         if let Some(iova) = data_iova {
             if byte_len > 0 {
                 let prdt = AhciPrdtEntry {
@@ -389,6 +610,9 @@ fn execute_slot0_command(
         // Populate Command Header slot 0.
         let ctba_iova = ctba_dma.iova();
         let mut flags: u16 = 5; // CFL = 5 dwords (20-byte FIS)
+        if atapi_cdb.is_some() {
+            flags |= CMD_HDR_ATAPI;
+        }
         if is_write {
             flags |= 1 << 6; // W = Host-to-Device write
         }
@@ -409,11 +633,13 @@ fn execute_slot0_command(
 
     let is_off = port_reg(port, PORT_REG_IS);
     let mut completed = false;
+    let mut saw_tfes = false;
     for _ in 0..CMD_COMPLETE_MAX_POLLS {
         let is = reg_read32(abar_virt, is_off);
         if (is & PORT_IS_TFES) != 0 {
             reg_write32(abar_virt, is_off, is);
-            return Err(BlockError::Io);
+            saw_tfes = true;
+            break;
         }
         if (reg_read32(abar_virt, ci_off) & 1) == 0 {
             completed = true;
@@ -427,29 +653,167 @@ fn execute_slot0_command(
     if is != 0 {
         reg_write32(abar_virt, is_off, is);
     }
+    if saw_tfes {
+        return Err(Slot0Error {
+            err: BlockError::Io,
+            task_file_error: true,
+        });
+    }
     if !completed {
-        return Err(BlockError::Io);
+        return Err(fail(BlockError::Io));
     }
     let tfd = reg_read32(abar_virt, tfd_off);
     if (is & PORT_IS_TFES) != 0 || (tfd & (PORT_TFD_ERR | PORT_TFD_DF)) != 0 {
-        return Err(BlockError::Io);
+        return Err(Slot0Error {
+            err: BlockError::Io,
+            task_file_error: true,
+        });
     }
     if byte_len > 0 {
-        // Verify HBA's Physical Region Descriptor Byte Count covers the full
+        // Verify HBA's Physical Region Descriptor Byte Count covers the
         // requested transfer so short DMA completions cannot silently leak
         // uninitialized or stale bounce memory.
         let hdr_ptr = clb_dma.virt_ptr() as *const AhciCommandHeader;
         let transferred = unsafe { read_volatile(addr_of!((*hdr_ptr).prdbc)) } as usize;
-        if transferred < byte_len {
-            return Err(BlockError::Io);
+        if transferred < min_expected_bytes {
+            return Err(fail(BlockError::Io));
         }
+        Ok(transferred)
+    } else {
+        Ok(0)
     }
-    Ok(())
+}
+
+/// Issue one synchronous ATA command on slot 0 of `port` and wait for completion.
+#[allow(clippy::too_many_arguments)]
+fn execute_slot0_command(
+    abar_virt: u64,
+    port: usize,
+    clb_dma: &DmaBuffer,
+    ctba_dma: &DmaBuffer,
+    fis: FisRegH2D,
+    data_iova: Option<u64>,
+    byte_len: usize,
+    is_write: bool,
+) -> Result<(), BlockError> {
+    execute_slot0_raw(
+        abar_virt, port, clb_dma, ctba_dma, fis, None, data_iova, byte_len, byte_len, is_write,
+    )
+    .map(|_| ())
+    .map_err(|e| e.err)
+}
+
+/// Issue one synchronous ATAPI `PACKET` command (12-byte SCSI CDB) on slot 0.
+#[allow(clippy::too_many_arguments)]
+fn execute_slot0_atapi_packet(
+    abar_virt: u64,
+    port: usize,
+    clb_dma: &DmaBuffer,
+    ctba_dma: &DmaBuffer,
+    cdb: &[u8; 12],
+    data_iova: Option<u64>,
+    byte_len: usize,
+    min_expected_bytes: usize,
+) -> Result<usize, Slot0Error> {
+    let clamped = byte_len.min(0xFFFE);
+    let fis = FisRegH2D {
+        fis_type: FIS_TYPE_REG_H2D,
+        pmport_c: 1 << 7,
+        command: ATA_CMD_PACKET,
+        featurel: if byte_len > 0 { 1 } else { 0 }, // bit 0 = DMA
+        lba0: 0,
+        lba1: (clamped & 0xFF) as u8,
+        lba2: ((clamped >> 8) & 0xFF) as u8,
+        device: 0,
+        lba3: 0,
+        lba4: 0,
+        lba5: 0,
+        featureh: 0,
+        countl: 0,
+        counth: 0,
+        icc: 0,
+        control: 0,
+        reserved: [0; 4],
+    };
+    execute_slot0_raw(
+        abar_virt,
+        port,
+        clb_dma,
+        ctba_dma,
+        fis,
+        Some(cdb),
+        data_iova,
+        byte_len,
+        min_expected_bytes,
+        false,
+    )
 }
 
 // ============================================================================
-// AHCI BlockDevice Implementation
+// Shared AHCI HBA Ownership & Per-Port Quiescence
 // ============================================================================
+
+/// Shared ownership of an AHCI Host Bus Adapter's ABAR MMIO mapping, PCI
+/// bus-mastering state, and IOMMU attachment across all bound ports (e.g.
+/// `/dev/sda` SATA disk + `/dev/sr0` ATAPI optical drive on one ICH9 HBA).
+struct AhciHba {
+    bdf: PciBdf,
+    abar_virt: u64,
+    abar_mapping: Mutex<Option<MappedMmioWindow>>,
+    iommu_attached: bool,
+    ecam_pinned: AtomicBool,
+    quarantined: AtomicBool,
+    active_ports: AtomicUsize,
+    pci_disabled: AtomicBool,
+}
+
+// SAFETY: `abar_virt` is valid for the lifetime of `self.abar_mapping` (only
+// unmapped inside `Drop`), and hardware ports are disjoint per device.
+unsafe impl Send for AhciHba {}
+unsafe impl Sync for AhciHba {}
+
+impl AhciHba {
+    /// Disable PCI MSE/BME once when no active ports remain on this HBA.
+    fn disable_pci_once(&self) {
+        if !self.pci_disabled.swap(true, Ordering::AcqRel) {
+            if !pcie::disable_memory_and_bus_master(self.bdf) {
+                self.quarantined.store(true, Ordering::Release);
+            }
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Retire one configured port. When the last active port retires, shut down
+    /// PCI MSE/BME immediately even if the failing device's `Arc<AhciHba>` will
+    /// be deliberately leaked for DMA quarantine by `ProbedBlockDevice::drop`.
+    fn retire_port(&self) {
+        if self.active_ports.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.disable_pci_once();
+        }
+    }
+}
+
+impl Drop for AhciHba {
+    fn drop(&mut self) {
+        self.disable_pci_once();
+        let quiescent = !self.quarantined.load(Ordering::Acquire);
+
+        let mut abar_guard = self.abar_mapping.lock();
+        if quiescent {
+            abar_guard.take();
+            if self.iommu_attached {
+                let _ = iommu::detach_device(self.bdf.to_iommu_id());
+            }
+            if !self.ecam_pinned.load(Ordering::Acquire) {
+                pcie::release_unused_ecam_bus(self.bdf.segment, self.bdf.bus);
+            }
+        } else if let Some(mut m) = abar_guard.take() {
+            // Quarantine live MMIO VA & IOMMU mapping when any port or PCI
+            // teardown could not prove DMA quiescence.
+            m.commit();
+        }
+    }
+}
 
 struct AhciPortState {
     clb_dma: Option<DmaBuffer>,
@@ -457,17 +821,75 @@ struct AhciPortState {
     ctba_dma: Option<DmaBuffer>,
     io_bounce_dma: Option<DmaBuffer>,
     offline: bool,
+    retired: bool,
 }
+
+impl AhciPortState {
+    /// Fail-closed per-port hardware quiescence and DMA buffer teardown/quarantine.
+    ///
+    /// Stops only `port` (leaving sibling ports on the same HBA unaffected). If
+    /// `PxCMD.CR`/`PxCMD.FR` fail to clear, marks the shared HBA quarantined and
+    /// leaks this port's DMA buffers so they are never recycled while live DMA
+    /// could still reference them. When the last active port on the HBA retires,
+    /// PCI MSE/BME is disabled immediately regardless of quarantine leaks.
+    fn quiesce_or_quarantine(&mut self, hba: &AhciHba, port: usize) -> bool {
+        if self.offline
+            && self.retired
+            && self.clb_dma.is_none()
+            && self.fb_dma.is_none()
+            && self.ctba_dma.is_none()
+            && self.io_bounce_dma.is_none()
+        {
+            return true;
+        }
+        self.offline = true;
+        reg_write32(hba.abar_virt, port_reg(port, PORT_REG_IE), 0);
+        let port_stopped = stop_ahci_port(hba.abar_virt, port);
+        fence(Ordering::SeqCst);
+        if port_stopped {
+            if let Some(ref bounce) = self.io_bounce_dma {
+                unsafe {
+                    core::ptr::write_bytes(bounce.virt_ptr(), 0, bounce.size());
+                }
+            }
+            self.io_bounce_dma.take();
+            self.ctba_dma.take();
+            self.fb_dma.take();
+            self.clb_dma.take();
+        } else {
+            hba.quarantined.store(true, Ordering::Release);
+            if let Some(b) = self.io_bounce_dma.take() {
+                core::mem::forget(b);
+            }
+            if let Some(b) = self.ctba_dma.take() {
+                core::mem::forget(b);
+            }
+            if let Some(b) = self.fb_dma.take() {
+                core::mem::forget(b);
+            }
+            if let Some(b) = self.clb_dma.take() {
+                core::mem::forget(b);
+            }
+        }
+        if !self.retired {
+            self.retired = true;
+            hba.retire_port();
+        }
+        port_stopped
+    }
+}
+
+// ============================================================================
+// AHCI BlockDevice Implementations (SATA Disk & ATAPI Optical)
+// ============================================================================
 
 /// Published AHCI / SATA block device (e.g., `/dev/sda`).
 pub struct AhciBlockDevice {
     name: &'static str,
-    bdf: PciBdf,
-    abar_virt: u64,
+    hba: Arc<AhciHba>,
     port: usize,
     geometry: BlockGeometry,
     flush_ext_supported: bool,
-    iommu_attached: bool,
     published: AtomicBool,
     state: Mutex<AhciPortState>,
 }
@@ -477,56 +899,8 @@ unsafe impl Send for AhciBlockDevice {}
 unsafe impl Sync for AhciBlockDevice {}
 
 impl AhciBlockDevice {
-    /// Fail-closed hardware quiescence and DMA buffer teardown/quarantine.
-    ///
-    /// Called on unrecovered I/O error (timeout / TFES), `rollback_unpublished`,
-    /// and `Drop`. Marks the device permanently offline, attempts to stop the
-    /// port and disable PCI MSE/BME, and quarantines (`core::mem::forget`) all
-    /// DMA buffers if quiescence cannot be proven.
     fn quiesce_or_quarantine_locked(&self, state: &mut AhciPortState) -> bool {
-        if state.offline
-            && state.clb_dma.is_none()
-            && state.fb_dma.is_none()
-            && state.ctba_dma.is_none()
-            && state.io_bounce_dma.is_none()
-        {
-            return true;
-        }
-        state.offline = true;
-        reg_write32(self.abar_virt, port_reg(self.port, PORT_REG_IE), 0);
-        let port_stopped = stop_ahci_port(self.abar_virt, self.port);
-        let pci_stopped = pcie::disable_memory_and_bus_master(self.bdf);
-        fence(Ordering::SeqCst);
-        let quiescent = port_stopped && pci_stopped;
-        if quiescent {
-            if let Some(ref bounce) = state.io_bounce_dma {
-                unsafe {
-                    core::ptr::write_bytes(bounce.virt_ptr(), 0, bounce.size());
-                }
-            }
-            state.io_bounce_dma.take();
-            state.ctba_dma.take();
-            state.fb_dma.take();
-            state.clb_dma.take();
-            if self.iommu_attached {
-                let _ = iommu::detach_device(self.bdf.to_iommu_id());
-            }
-        } else {
-            // Leak DMA buffers to preserve quarantine if quiescence could not be proven.
-            if let Some(b) = state.io_bounce_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = state.ctba_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = state.fb_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = state.clb_dma.take() {
-                core::mem::forget(b);
-            }
-        }
-        quiescent
+        state.quiesce_or_quarantine(&self.hba, self.port)
     }
 
     fn check_range(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
@@ -574,7 +948,7 @@ impl AhciBlockDevice {
                     core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
                 }
                 execute_slot0_command(
-                    self.abar_virt,
+                    self.hba.abar_virt,
                     self.port,
                     clb,
                     ctba,
@@ -641,7 +1015,7 @@ impl AhciBlockDevice {
                     );
                 }
                 let res = execute_slot0_command(
-                    self.abar_virt,
+                    self.hba.abar_virt,
                     self.port,
                     clb,
                     ctba,
@@ -680,7 +1054,16 @@ impl AhciBlockDevice {
             let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
             let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
             let fis = FisRegH2D::build(ATA_CMD_FLUSH_CACHE_EXT, 0, 0, true);
-            execute_slot0_command(self.abar_virt, self.port, clb, ctba, fis, None, 0, false)
+            execute_slot0_command(
+                self.hba.abar_virt,
+                self.port,
+                clb,
+                ctba,
+                fis,
+                None,
+                0,
+                false,
+            )
         };
         if let Err(err) = cmd_res {
             let _ = self.quiesce_or_quarantine_locked(&mut state);
@@ -865,6 +1248,238 @@ impl BlockDevice for AhciBlockDevice {
     }
 }
 
+/// Published read-only AHCI / ATAPI optical drive (e.g., `/dev/sr0`, 2048-byte sectors).
+pub struct AhciAtapiDevice {
+    name: &'static str,
+    dev_minor: u32,
+    hba: Arc<AhciHba>,
+    port: usize,
+    geometry: BlockGeometry,
+    published: AtomicBool,
+    state: Mutex<AhciPortState>,
+}
+
+// SAFETY: All hardware port and DMA buffer mutations are serialized by `self.state`.
+unsafe impl Send for AhciAtapiDevice {}
+unsafe impl Sync for AhciAtapiDevice {}
+
+impl AhciAtapiDevice {
+    fn quiesce_or_quarantine_locked(&self, state: &mut AhciPortState) -> bool {
+        state.quiesce_or_quarantine(&self.hba, self.port)
+    }
+
+    fn check_range(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
+        if byte_len == 0 {
+            return Ok(0);
+        }
+        if byte_len % (ATAPI_SECTOR_SIZE as usize) != 0 {
+            return Err(BlockError::Invalid);
+        }
+        let sectors = (byte_len / (ATAPI_SECTOR_SIZE as usize)) as u64;
+        let end = sector.checked_add(sectors).ok_or(BlockError::Invalid)?;
+        if end > self.geometry.capacity_sectors() {
+            return Err(BlockError::Invalid);
+        }
+        Ok(sectors)
+    }
+
+    fn read_internal(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let total_sectors = self.check_range(sector, buf.len())?;
+        if total_sectors == 0 {
+            return Ok(0);
+        }
+        let mut state = self.state.lock();
+        if state.offline {
+            return Err(BlockError::Offline);
+        }
+
+        let mut done_sectors = 0u64;
+        while done_sectors < total_sectors {
+            let chunk_sectors =
+                (total_sectors - done_sectors).min(ATAPI_MAX_SECTORS_PER_CMD as u64) as u16;
+            let chunk_bytes = (chunk_sectors as usize) * (ATAPI_SECTOR_SIZE as usize);
+            let lba32 = u32::try_from(sector + done_sectors).map_err(|_| BlockError::Invalid)?;
+            let cdb = build_atapi_read10_cdb(lba32, chunk_sectors);
+            let cmd_res = {
+                let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
+                let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
+                let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
+                unsafe {
+                    core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
+                }
+                execute_slot0_atapi_packet(
+                    self.hba.abar_virt,
+                    self.port,
+                    clb,
+                    ctba,
+                    &cdb,
+                    Some(bounce.iova()),
+                    chunk_bytes,
+                    chunk_bytes,
+                )
+            };
+            if let Err(err) = cmd_res {
+                let _ = self.quiesce_or_quarantine_locked(&mut state);
+                return Err(err.err);
+            }
+            let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
+            let byte_off = (done_sectors as usize) * (ATAPI_SECTOR_SIZE as usize);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bounce.virt_ptr(),
+                    buf.as_mut_ptr().add(byte_off),
+                    chunk_bytes,
+                );
+                core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
+            }
+            done_sectors += chunk_sectors as u64;
+        }
+        Ok(buf.len())
+    }
+}
+
+impl Drop for AhciAtapiDevice {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        let _ = self.quiesce_or_quarantine_locked(&mut state);
+    }
+}
+
+impl BlockDevice for AhciAtapiDevice {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn dev_major(&self) -> u32 {
+        SR_DEV_MAJOR
+    }
+
+    fn dev_minor_override(&self) -> Option<u32> {
+        Some(self.dev_minor)
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.geometry.sector_size()
+    }
+
+    fn max_sectors_per_bio(&self) -> u32 {
+        ATAPI_MAX_SECTORS_PER_CMD
+    }
+
+    fn capacity_sectors(&self) -> u64 {
+        self.geometry.capacity_sectors()
+    }
+
+    fn geometry(&self) -> Result<BlockGeometry, BlockError> {
+        Ok(self.geometry)
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn durability(&self) -> DurabilityGuarantee {
+        DurabilityGuarantee::WriteThrough
+    }
+
+    fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
+        if let Err(error) = bio.validate(
+            self.sector_size(),
+            self.max_sectors_per_bio(),
+            self.capacity_sectors(),
+        ) {
+            bio.complete(Err(error));
+            return Err(error);
+        }
+        if let Some(tag) = bio.sec_tag {
+            let task = lsm::ProcessCtx::new(
+                tag.pid as usize,
+                tag.pid as usize,
+                tag.uid,
+                tag.uid,
+                tag.uid,
+                tag.uid,
+            );
+            let access_mask = match bio.op {
+                BioOp::Read => 0x04,
+                BioOp::Write | BioOp::Discard | BioOp::Flush => 0x02,
+            };
+            let file_ctx = lsm::FileCtx::new(tag.ino, tag.mode, tag.path_hash);
+            if lsm::hook_file_permission(&task, file_ctx.inode, access_mask).is_err() {
+                bio.complete(Err(BlockError::PermissionDenied));
+                return Err(BlockError::PermissionDenied);
+            }
+        }
+
+        let result = match bio.op {
+            BioOp::Read => {
+                let mut total = 0usize;
+                let mut cur_sector = bio.sector;
+                let sector_size = self.geometry.sector_size() as u64;
+                let mut err = None;
+                for vec in &mut bio.vecs {
+                    match self.read_sync(cur_sector, vec.as_mut_slice()) {
+                        Ok(n) => {
+                            total = match total.checked_add(n) {
+                                Some(v) => v,
+                                None => {
+                                    err = Some(BlockError::Invalid);
+                                    break;
+                                }
+                            };
+                            cur_sector = match cur_sector.checked_add((n as u64) / sector_size) {
+                                Some(v) => v,
+                                None => {
+                                    err = Some(BlockError::Invalid);
+                                    break;
+                                }
+                            };
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(total),
+                }
+            }
+            BioOp::Write => Err(BlockError::ReadOnly),
+            BioOp::Flush => Ok(0),
+            BioOp::Discard => Err(BlockError::NotSupported),
+        };
+        bio.complete(result);
+        Ok(())
+    }
+
+    fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        self.read_internal(sector, buf)
+    }
+
+    fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, BlockError> {
+        Err(BlockError::ReadOnly)
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        Ok(())
+    }
+
+    fn commit_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    fn rollback_unpublished(&self) -> Result<(), BlockError> {
+        let mut state = self.state.lock();
+        if self.quiesce_or_quarantine_locked(&mut state) {
+            Ok(())
+        } else {
+            Err(BlockError::Io)
+        }
+    }
+}
+
 // ============================================================================
 // PCI Discovery & Fail-Closed Bring-Up Guard
 // ============================================================================
@@ -959,72 +1574,379 @@ fn scan_ahci_controllers(out: &mut [PciBdf; 8]) -> usize {
     count
 }
 
-struct AhciInitGuard {
+struct AhciEarlyGuard {
     bdf: PciBdf,
     abar_mapping: Option<MappedMmioWindow>,
     iommu_attached: bool,
     pci_enabled: bool,
-    active_port: Option<usize>,
-    clb_dma: Option<DmaBuffer>,
-    fb_dma: Option<DmaBuffer>,
-    ctba_dma: Option<DmaBuffer>,
-    io_bounce_dma: Option<DmaBuffer>,
     disarmed: bool,
 }
 
-impl Drop for AhciInitGuard {
+impl Drop for AhciEarlyGuard {
     fn drop(&mut self) {
         if self.disarmed {
             return;
         }
         let mut quiescent = true;
-        if let (Some(port), Some(ref abar)) = (self.active_port, &self.abar_mapping) {
-            reg_write32(abar.virt_base(), port_reg(port, PORT_REG_IE), 0);
-            if !stop_ahci_port(abar.virt_base(), port) {
-                quiescent = false;
-            }
-        }
         if self.pci_enabled && !pcie::disable_memory_and_bus_master(self.bdf) {
             quiescent = false;
         }
         fence(Ordering::SeqCst);
 
         if quiescent {
-            self.io_bounce_dma.take();
-            self.ctba_dma.take();
-            self.fb_dma.take();
-            self.clb_dma.take();
             self.abar_mapping.take();
             if self.iommu_attached {
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
             }
             pcie::release_unused_ecam_bus(self.bdf.segment, self.bdf.bus);
-        } else {
-            // Quarantine live DMA/MMIO resources if quiescence could not be proven.
-            if let Some(b) = self.io_bounce_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = self.ctba_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = self.fb_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = self.clb_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(mut m) = self.abar_mapping.take() {
-                m.commit();
+        } else if let Some(mut m) = self.abar_mapping.take() {
+            m.commit();
+        }
+    }
+}
+
+struct PendingPort {
+    port: usize,
+    kind: AhciPortKind,
+    state: AhciPortState,
+}
+
+/// Owns candidate port DMA rings during multi-port HBA bring-up.
+/// Any port not moved into a published device is cleanly stopped (or
+/// quarantined) before `hba` drops.
+struct PendingPorts {
+    slots: [Option<PendingPort>; MAX_PORTS_PER_HBA],
+    hba: Arc<AhciHba>,
+}
+
+impl Drop for PendingPorts {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(mut p) = slot.take() {
+                let _ = p.state.quiesce_or_quarantine(&self.hba, p.port);
             }
         }
     }
 }
 
+fn alloc_port_dma_state(supports_64bit: bool) -> Result<AhciPortState, BlockError> {
+    let clb_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
+    let fb_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
+    let ctba_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
+    let io_bounce_dma = alloc_dma_buffer(AHCI_IO_BOUNCE_BYTES).map_err(|_| BlockError::NoMem)?;
+
+    for dma in [&clb_dma, &fb_dma, &ctba_dma, &io_bounce_dma] {
+        let base = dma.iova();
+        let size = dma.size() as u64;
+        if size == 0 || (base & 1) != 0 {
+            return Err(BlockError::Invalid);
+        }
+        let end = base.checked_add(size - 1).ok_or(BlockError::Invalid)?;
+        if !supports_64bit && (end >> 32) != 0 {
+            return Err(BlockError::NotSupported);
+        }
+    }
+
+    unsafe {
+        core::ptr::write_bytes(clb_dma.virt_ptr(), 0, AHCI_PAGE_SIZE);
+        core::ptr::write_bytes(fb_dma.virt_ptr(), 0, AHCI_PAGE_SIZE);
+        core::ptr::write_bytes(ctba_dma.virt_ptr(), 0, AHCI_PAGE_SIZE);
+        core::ptr::write_bytes(io_bounce_dma.virt_ptr(), 0, AHCI_IO_BOUNCE_BYTES);
+    }
+
+    Ok(AhciPortState {
+        clb_dma: Some(clb_dma),
+        fb_dma: Some(fb_dma),
+        ctba_dma: Some(ctba_dma),
+        io_bounce_dma: Some(io_bounce_dma),
+        offline: false,
+        retired: false,
+    })
+}
+
+fn probe_sata_port(
+    hba: &Arc<AhciHba>,
+    vs: u32,
+    dev_name: &'static str,
+    pending: &mut PendingPort,
+) -> Result<ProbedBlockDevice, BlockError> {
+    let abar_virt = hba.abar_virt;
+    let port = pending.port;
+    start_ahci_port(abar_virt, port)?;
+
+    let fis = FisRegH2D::build(ATA_CMD_IDENTIFY, 0, 0, false);
+    {
+        let clb = pending.state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
+        let ctba = pending.state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
+        let bounce = pending
+            .state
+            .io_bounce_dma
+            .as_ref()
+            .ok_or(BlockError::Offline)?;
+        execute_slot0_command(
+            abar_virt,
+            port,
+            clb,
+            ctba,
+            fis,
+            Some(bounce.iova()),
+            512,
+            false,
+        )?;
+    }
+
+    let mut identify_buf = [0u8; 512];
+    unsafe {
+        let bounce = pending
+            .state
+            .io_bounce_dma
+            .as_ref()
+            .ok_or(BlockError::Offline)?;
+        core::ptr::copy_nonoverlapping(bounce.virt_ptr(), identify_buf.as_mut_ptr(), 512);
+        core::ptr::write_bytes(bounce.virt_ptr(), 0, 512);
+    }
+    let capacity_sectors = parse_ata_identify_sectors(&identify_buf).ok_or(BlockError::Invalid)?;
+    let flush_ext_supported = parse_ata_identify_flush_ext(&identify_buf);
+    let geometry = BlockGeometry::from_logical(AHCI_SECTOR_SIZE, capacity_sectors)?;
+    let (model_buf, model_len) = parse_ata_identify_model(&identify_buf);
+    let model = core::str::from_utf8(&model_buf[..model_len]).unwrap_or("SATA");
+
+    // Initialize placeholder as offline+retired so an `Arc::try_new` OOM drop
+    // never retires `pending`'s active port slot a second time.
+    let device = Arc::try_new(AhciBlockDevice {
+        name: dev_name,
+        hba: Arc::clone(hba),
+        port,
+        geometry,
+        flush_ext_supported,
+        published: AtomicBool::new(false),
+        state: Mutex::new(AhciPortState {
+            clb_dma: None,
+            fb_dma: None,
+            ctba_dma: None,
+            io_bounce_dma: None,
+            offline: true,
+            retired: true,
+        }),
+    })
+    .map_err(|_| BlockError::NoMem)?;
+
+    {
+        let mut st = device.state.lock();
+        st.clb_dma = pending.state.clb_dma.take();
+        st.fb_dma = pending.state.fb_dma.take();
+        st.ctba_dma = pending.state.ctba_dma.take();
+        st.io_bounce_dma = pending.state.io_bounce_dma.take();
+        st.offline = false;
+        st.retired = false;
+        pending.state.offline = true;
+        pending.state.retired = true;
+    }
+
+    klog_always!(
+        "      ✓ AHCI {:04x}:{:02x}:{:02x}.{} v{}.{} port {} -> /dev/{} model=\"{}\" sectors={} ({} MiB)",
+        hba.bdf.segment,
+        hba.bdf.bus,
+        hba.bdf.device,
+        hba.bdf.function,
+        (vs >> 16) & 0xFFFF,
+        (vs >> 8) & 0xFF,
+        port,
+        dev_name,
+        model,
+        capacity_sectors,
+        (capacity_sectors * AHCI_SECTOR_SIZE as u64) / (1024 * 1024)
+    );
+
+    Ok(ProbedBlockDevice::new(
+        device as Arc<dyn BlockDevice>,
+        dev_name,
+    ))
+}
+
+fn probe_atapi_port(
+    hba: &Arc<AhciHba>,
+    vs: u32,
+    dev_name: &'static str,
+    dev_minor: u32,
+    pending: &mut PendingPort,
+) -> Result<ProbedBlockDevice, BlockError> {
+    let abar_virt = hba.abar_virt;
+    let port = pending.port;
+    start_ahci_port(abar_virt, port)?;
+
+    let clb = pending.state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
+    let ctba = pending.state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
+    let bounce = pending
+        .state
+        .io_bounce_dma
+        .as_ref()
+        .ok_or(BlockError::Offline)?;
+
+    // 1. Clear initial UNIT ATTENTION via TEST UNIT READY + REQUEST SENSE retries.
+    let mut ready = false;
+    for _ in 0..4 {
+        let tur = build_atapi_test_unit_ready_cdb();
+        match execute_slot0_atapi_packet(abar_virt, port, clb, ctba, &tur, None, 0, 0) {
+            Ok(_) => {
+                ready = true;
+                break;
+            }
+            Err(err) if err.task_file_error => {
+                recover_ahci_port_after_tfes(abar_virt, port)?;
+                let sense_cdb = build_atapi_request_sense_cdb(18);
+                unsafe {
+                    core::ptr::write_bytes(bounce.virt_ptr(), 0, 18);
+                }
+                let sense_res = execute_slot0_atapi_packet(
+                    abar_virt,
+                    port,
+                    clb,
+                    ctba,
+                    &sense_cdb,
+                    Some(bounce.iova()),
+                    18,
+                    18,
+                );
+                if let Err(serr) = sense_res {
+                    if serr.task_file_error {
+                        recover_ahci_port_after_tfes(abar_virt, port)?;
+                    } else {
+                        return Err(serr.err);
+                    }
+                }
+            }
+            Err(err) => return Err(err.err),
+        }
+    }
+    if !ready {
+        return Err(BlockError::NotFound);
+    }
+
+    // 2. Best-effort SCSI INQUIRY (36 bytes) for model identification.
+    let mut model_buf = [b' '; 25];
+    let mut model_len = 0usize;
+    {
+        let inq_cdb = build_atapi_inquiry_cdb(36);
+        unsafe {
+            core::ptr::write_bytes(bounce.virt_ptr(), 0, 36);
+        }
+        match execute_slot0_atapi_packet(
+            abar_virt,
+            port,
+            clb,
+            ctba,
+            &inq_cdb,
+            Some(bounce.iova()),
+            36,
+            36,
+        ) {
+            Ok(_) => {
+                let mut inq = [0u8; 36];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bounce.virt_ptr(), inq.as_mut_ptr(), 36);
+                    core::ptr::write_bytes(bounce.virt_ptr(), 0, 36);
+                }
+                (model_buf, model_len) = parse_scsi_inquiry_model(&inq);
+            }
+            Err(err) if err.task_file_error => {
+                recover_ahci_port_after_tfes(abar_virt, port)?;
+            }
+            Err(err) => return Err(err.err),
+        }
+    }
+
+    // 3. SCSI READ CAPACITY (10) (8 bytes) for exact 2048-byte sector geometry.
+    let cap_cdb = build_atapi_read_capacity10_cdb();
+    unsafe {
+        core::ptr::write_bytes(bounce.virt_ptr(), 0, 8);
+    }
+    execute_slot0_atapi_packet(
+        abar_virt,
+        port,
+        clb,
+        ctba,
+        &cap_cdb,
+        Some(bounce.iova()),
+        8,
+        8,
+    )
+    .map_err(|e| e.err)?;
+
+    let mut cap_buf = [0u8; 8];
+    unsafe {
+        core::ptr::copy_nonoverlapping(bounce.virt_ptr(), cap_buf.as_mut_ptr(), 8);
+        core::ptr::write_bytes(bounce.virt_ptr(), 0, 8);
+    }
+    let (capacity_sectors, sector_size) =
+        parse_scsi_read_capacity10(&cap_buf).ok_or(BlockError::Invalid)?;
+    let geometry = BlockGeometry::from_logical(sector_size, capacity_sectors)?;
+    let model = if model_len > 0 {
+        core::str::from_utf8(&model_buf[..model_len]).unwrap_or("ATAPI CD-ROM")
+    } else {
+        "ATAPI CD-ROM"
+    };
+
+    // Initialize placeholder as offline+retired so an `Arc::try_new` OOM drop
+    // never retires `pending`'s active port slot a second time.
+    let device = Arc::try_new(AhciAtapiDevice {
+        name: dev_name,
+        dev_minor,
+        hba: Arc::clone(hba),
+        port,
+        geometry,
+        published: AtomicBool::new(false),
+        state: Mutex::new(AhciPortState {
+            clb_dma: None,
+            fb_dma: None,
+            ctba_dma: None,
+            io_bounce_dma: None,
+            offline: true,
+            retired: true,
+        }),
+    })
+    .map_err(|_| BlockError::NoMem)?;
+
+    {
+        let mut st = device.state.lock();
+        st.clb_dma = pending.state.clb_dma.take();
+        st.fb_dma = pending.state.fb_dma.take();
+        st.ctba_dma = pending.state.ctba_dma.take();
+        st.io_bounce_dma = pending.state.io_bounce_dma.take();
+        st.offline = false;
+        st.retired = false;
+        pending.state.offline = true;
+        pending.state.retired = true;
+    }
+
+    klog_always!(
+        "      ✓ AHCI-ATAPI {:04x}:{:02x}:{:02x}.{} v{}.{} port {} -> /dev/{} model=\"{}\" sectors={}x{} ({} MiB)",
+        hba.bdf.segment,
+        hba.bdf.bus,
+        hba.bdf.device,
+        hba.bdf.function,
+        (vs >> 16) & 0xFFFF,
+        (vs >> 8) & 0xFF,
+        port,
+        dev_name,
+        model,
+        capacity_sectors,
+        sector_size,
+        (capacity_sectors * u64::from(sector_size)) / (1024 * 1024)
+    );
+
+    Ok(ProbedBlockDevice::new(
+        device as Arc<dyn BlockDevice>,
+        dev_name,
+    ))
+}
+
 fn init_ahci_controller(
     bdf: PciBdf,
-    dev_name: &'static str,
+    sata_idx: &mut usize,
+    sr_idx: &mut usize,
     iommu_required: bool,
-) -> Result<ProbedBlockDevice, BlockError> {
+) -> Result<Vec<ProbedBlockDevice>, BlockError> {
     // 1. Disable MSE/BME BEFORE IOMMU attach or BAR5 sizing.
     if !pcie::disable_memory_and_bus_master(bdf) {
         return Err(BlockError::PermissionDenied);
@@ -1048,16 +1970,11 @@ fn init_ahci_controller(
         }
     };
 
-    let mut guard = AhciInitGuard {
+    let mut early_guard = AhciEarlyGuard {
         bdf,
         abar_mapping: None,
         iommu_attached,
         pci_enabled: false,
-        active_port: None,
-        clb_dma: None,
-        fb_dma: None,
-        ctba_dma: None,
-        io_bounce_dma: None,
         disarmed: false,
     };
 
@@ -1069,12 +1986,12 @@ fn init_ahci_controller(
     let map_len = (abar.size as usize).min(AHCI_MAX_MAPPED_ABAR_BYTES);
     let abar_mapping = crate::map_single_mmio_window(abar.phys_base, map_len)?;
     let abar_virt = abar_mapping.virt_base();
-    guard.abar_mapping = Some(abar_mapping);
+    early_guard.abar_mapping = Some(abar_mapping);
 
-    guard.pci_enabled = true;
+    early_guard.pci_enabled = true;
     // Enable ONLY Memory Space Enable (MSE=1, BME=0) while resetting/stopping
     // all ports and programming fresh DMA addresses. Bus Master Enable is
-    // deferred until right before starting the bound port so no firmware-left
+    // deferred until right before starting bound ports so no firmware-left
     // DMA engine on any port can fire against stale physical addresses.
     if !pcie::enable_memory_space_only(bdf) {
         return Err(BlockError::Io);
@@ -1144,9 +2061,16 @@ fn init_ahci_controller(
     let vs = reg_read32(abar_virt, HBA_REG_VS);
     let supports_64bit = (cap & HBA_CAP_S64A) != 0;
 
-    // 5. Find the first active SATA disk port (`DET=3, IPM=1, PxSIG=SATA_SIG_ATA`).
-    let mut selected_port: Option<usize> = None;
+    // 5. Discover all active SATA disk and ATAPI optical ports on this HBA.
+    let mut candidates: [(usize, AhciPortKind); MAX_PORTS_PER_HBA] =
+        [(0, AhciPortKind::Sata); MAX_PORTS_PER_HBA];
+    let mut cand_count = 0usize;
+    let mut local_sata = *sata_idx;
+    let mut local_sr = *sr_idx;
     for port in 0..32usize {
+        if cand_count >= MAX_PORTS_PER_HBA {
+            break;
+        }
         if (pi & (1u32 << port)) == 0 {
             continue;
         }
@@ -1160,157 +2084,167 @@ fn init_ahci_controller(
             continue;
         }
         let sig = reg_read32(abar_virt, port_reg(port, PORT_REG_SIG));
-        if sig == SATA_SIG_ATA {
-            selected_port = Some(port);
-            break;
+        match classify_ahci_signature(sig) {
+            Some(AhciPortKind::Sata) if local_sata < SATA_DEV_NAMES.len() => {
+                candidates[cand_count] = (port, AhciPortKind::Sata);
+                cand_count += 1;
+                local_sata += 1;
+            }
+            Some(AhciPortKind::Atapi) if local_sr < ATAPI_DEV_NAMES.len() => {
+                candidates[cand_count] = (port, AhciPortKind::Atapi);
+                cand_count += 1;
+                local_sr += 1;
+            }
+            _ => {}
         }
     }
-    let port = selected_port.ok_or(BlockError::NotFound)?;
-    guard.active_port = Some(port);
-
-    // 6. Allocate IOMMU-backed DMA structures (4 KiB page alignment satisfies 1024B/256B/128B/2B).
-    let clb_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-    let fb_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-    let ctba_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-    let io_bounce_dma = alloc_dma_buffer(AHCI_IO_BOUNCE_BYTES).map_err(|_| BlockError::NoMem)?;
-
-    for dma in [&clb_dma, &fb_dma, &ctba_dma, &io_bounce_dma] {
-        let base = dma.iova();
-        let size = dma.size() as u64;
-        if size == 0 || (base & 1) != 0 {
-            return Err(BlockError::Invalid);
-        }
-        let end = base.checked_add(size - 1).ok_or(BlockError::Invalid)?;
-        if !supports_64bit && (end >> 32) != 0 {
-            return Err(BlockError::NotSupported);
-        }
+    if cand_count == 0 {
+        return Err(BlockError::NotFound);
     }
 
-    unsafe {
-        core::ptr::write_bytes(clb_dma.virt_ptr(), 0, AHCI_PAGE_SIZE);
-        core::ptr::write_bytes(fb_dma.virt_ptr(), 0, AHCI_PAGE_SIZE);
-        core::ptr::write_bytes(ctba_dma.virt_ptr(), 0, AHCI_PAGE_SIZE);
-        core::ptr::write_bytes(io_bounce_dma.virt_ptr(), 0, AHCI_IO_BOUNCE_BYTES);
-    }
-
-    guard.clb_dma = Some(clb_dma);
-    guard.fb_dma = Some(fb_dma);
-    guard.ctba_dma = Some(ctba_dma);
-    guard.io_bounce_dma = Some(io_bounce_dma);
-
-    // 7. Program `PxCLB`/`PxFB` while `BME == 0` and all ports are stopped.
-    let clb_iova = guard.clb_dma.as_ref().unwrap().iova();
-    let fb_iova = guard.fb_dma.as_ref().unwrap().iova();
-    reg_write32(abar_virt, port_reg(port, PORT_REG_CLB), clb_iova as u32);
-    reg_write32(
+    // Transfer ABAR & IOMMU ownership to shared `Arc<AhciHba>`.
+    let hba = Arc::try_new(AhciHba {
+        bdf,
         abar_virt,
-        port_reg(port, PORT_REG_CLBU),
-        (clb_iova >> 32) as u32,
-    );
-    reg_write32(abar_virt, port_reg(port, PORT_REG_FB), fb_iova as u32);
-    reg_write32(
-        abar_virt,
-        port_reg(port, PORT_REG_FBU),
-        (fb_iova >> 32) as u32,
-    );
-    reg_write32(abar_virt, port_reg(port, PORT_REG_IS), u32::MAX);
-    reg_write32(abar_virt, port_reg(port, PORT_REG_SERR), u32::MAX);
-    reg_write32(abar_virt, port_reg(port, PORT_REG_IE), 0);
+        abar_mapping: Mutex::new(None),
+        iommu_attached,
+        ecam_pinned: AtomicBool::new(false),
+        quarantined: AtomicBool::new(false),
+        active_ports: AtomicUsize::new(0),
+        pci_disabled: AtomicBool::new(false),
+    })
+    .map_err(|_| BlockError::NoMem)?;
+    *hba.abar_mapping.lock() = early_guard.abar_mapping.take();
+    early_guard.disarmed = true;
+
+    let mut pending = PendingPorts {
+        slots: [const { None }; MAX_PORTS_PER_HBA],
+        hba: Arc::clone(&hba),
+    };
+
+    // 6 & 7. Allocate DMA rings and program `PxCLB`/`PxFB` for every candidate
+    // port while `BME == 0` and all ports are stopped.
+    for (slot_idx, &(port, kind)) in candidates[..cand_count].iter().enumerate() {
+        let state = match alloc_port_dma_state(supports_64bit) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let clb_iova = state.clb_dma.as_ref().unwrap().iova();
+        let fb_iova = state.fb_dma.as_ref().unwrap().iova();
+        reg_write32(abar_virt, port_reg(port, PORT_REG_CLB), clb_iova as u32);
+        reg_write32(
+            abar_virt,
+            port_reg(port, PORT_REG_CLBU),
+            (clb_iova >> 32) as u32,
+        );
+        reg_write32(abar_virt, port_reg(port, PORT_REG_FB), fb_iova as u32);
+        reg_write32(
+            abar_virt,
+            port_reg(port, PORT_REG_FBU),
+            (fb_iova >> 32) as u32,
+        );
+        reg_write32(abar_virt, port_reg(port, PORT_REG_IS), u32::MAX);
+        reg_write32(abar_virt, port_reg(port, PORT_REG_SERR), u32::MAX);
+        reg_write32(abar_virt, port_reg(port, PORT_REG_IE), 0);
+        hba.active_ports.fetch_add(1, Ordering::AcqRel);
+        pending.slots[slot_idx] = Some(PendingPort { port, kind, state });
+    }
     reg_write32(abar_virt, HBA_REG_IS, u32::MAX);
     fence(Ordering::SeqCst);
 
-    // 8. Only NOW enable PCI Bus Master Enable, start the bound port, and run `IDENTIFY`.
+    // 8. Only NOW enable PCI Bus Master Enable and probe each configured port.
     if !pcie::enable_memory_and_bus_master(bdf) {
         return Err(BlockError::Io);
     }
-    start_ahci_port(abar_virt, port)?;
 
-    let fis = FisRegH2D::build(ATA_CMD_IDENTIFY, 0, 0, false);
-    execute_slot0_command(
-        abar_virt,
-        port,
-        guard.clb_dma.as_ref().unwrap(),
-        guard.ctba_dma.as_ref().unwrap(),
-        fis,
-        Some(guard.io_bounce_dma.as_ref().unwrap().iova()),
-        512,
-        false,
-    )?;
+    let mut probed = Vec::new();
+    probed
+        .try_reserve_exact(cand_count)
+        .map_err(|_| BlockError::NoMem)?;
 
-    let mut identify_buf = [0u8; 512];
-    unsafe {
-        let bounce = guard.io_bounce_dma.as_ref().unwrap();
-        core::ptr::copy_nonoverlapping(bounce.virt_ptr(), identify_buf.as_mut_ptr(), 512);
-        core::ptr::write_bytes(bounce.virt_ptr(), 0, 512);
+    for slot in &mut pending.slots {
+        let Some(mut p) = slot.take() else {
+            continue;
+        };
+        let dev_name = match p.kind {
+            AhciPortKind::Sata => {
+                if *sata_idx >= SATA_DEV_NAMES.len() {
+                    let _ = p.state.quiesce_or_quarantine(&hba, p.port);
+                    continue;
+                }
+                SATA_DEV_NAMES[*sata_idx]
+            }
+            AhciPortKind::Atapi => {
+                if *sr_idx >= ATAPI_DEV_NAMES.len() {
+                    let _ = p.state.quiesce_or_quarantine(&hba, p.port);
+                    continue;
+                }
+                ATAPI_DEV_NAMES[*sr_idx]
+            }
+        };
+        let res = match p.kind {
+            AhciPortKind::Sata => probe_sata_port(&hba, vs, dev_name, &mut p),
+            AhciPortKind::Atapi => probe_atapi_port(&hba, vs, dev_name, *sr_idx as u32, &mut p),
+        };
+        match res {
+            Ok(dev) => {
+                match p.kind {
+                    AhciPortKind::Sata => *sata_idx += 1,
+                    AhciPortKind::Atapi => *sr_idx += 1,
+                }
+                // lint-fallible: PREALLOCATED(try_reserve_exact(cand_count) above)
+                probed.push(dev);
+            }
+            Err(err) => {
+                let _ = p.state.quiesce_or_quarantine(&hba, p.port);
+                if err != BlockError::NotFound {
+                    klog!(
+                        Warn,
+                        "      ! AHCI {:04x}:{:02x}:{:02x}.{} port {} ({:?}) probe failed: {:?}",
+                        bdf.segment,
+                        bdf.bus,
+                        bdf.device,
+                        bdf.function,
+                        p.port,
+                        p.kind,
+                        err
+                    );
+                }
+            }
+        }
     }
-    let capacity_sectors = parse_ata_identify_sectors(&identify_buf).ok_or(BlockError::Invalid)?;
-    let flush_ext_supported = parse_ata_identify_flush_ext(&identify_buf);
-    let geometry = BlockGeometry::from_logical(AHCI_SECTOR_SIZE, capacity_sectors)?;
-    let (model_buf, model_len) = parse_ata_identify_model(&identify_buf);
-    let model = core::str::from_utf8(&model_buf[..model_len]).unwrap_or("SATA");
 
-    let device = Arc::try_new(AhciBlockDevice {
-        name: dev_name,
-        bdf,
-        abar_virt,
-        port,
-        geometry,
-        flush_ext_supported,
-        iommu_attached,
-        published: AtomicBool::new(false),
-        state: Mutex::new(AhciPortState {
-            clb_dma: None,
-            fb_dma: None,
-            ctba_dma: None,
-            io_bounce_dma: None,
-            offline: false,
-        }),
-    })
-    .map_err(|_| BlockError::NoMem)?;
-
-    {
-        let mut st = device.state.lock();
-        st.clb_dma = guard.clb_dma.take();
-        st.fb_dma = guard.fb_dma.take();
-        st.ctba_dma = guard.ctba_dma.take();
-        st.io_bounce_dma = guard.io_bounce_dma.take();
+    if probed.is_empty() {
+        return Err(BlockError::NotFound);
     }
-    // Pin ECAM bus only for a controller that actually bound a SATA disk.
+
+    // Pin ECAM bus only for a controller that actually bound at least one port.
     pcie::pin_ecam_bus(bdf.segment, bdf.bus);
-    let abar_mapping = guard.abar_mapping.take().expect("ABAR mapping present");
-    guard.disarmed = true;
-
-    klog_always!(
-        "      ✓ AHCI {:04x}:{:02x}:{:02x}.{} v{}.{} port {} -> /dev/{} model=\"{}\" sectors={} ({} MiB)",
-        bdf.segment,
-        bdf.bus,
-        bdf.device,
-        bdf.function,
-        (vs >> 16) & 0xFFFF,
-        (vs >> 8) & 0xFF,
-        port,
-        dev_name,
-        model,
-        capacity_sectors,
-        (capacity_sectors * AHCI_SECTOR_SIZE as u64) / (1024 * 1024)
-    );
-
-    Ok(ProbedBlockDevice::new_single_mmio(
-        device as Arc<dyn BlockDevice>,
-        dev_name,
-        abar_mapping,
-    ))
+    hba.ecam_pinned.store(true, Ordering::Release);
+    Ok(probed)
 }
 
-/// Probe PCIe / PCI buses for an AHCI/SATA controller and expose its active SATA disk as `/dev/sda`.
-pub fn probe_ahci_device(iommu_required: bool) -> Option<ProbedBlockDevice> {
+/// Probe PCIe / PCI buses for AHCI controllers and expose all active SATA disks
+/// (`/dev/sd*`) and ATAPI optical drives (`/dev/sr*`).
+pub fn probe_ahci_devices(iommu_required: bool) -> Vec<ProbedBlockDevice> {
     let mut bdfs = [PciBdf::new(0, 0, 0, 0); 8];
     let count = scan_ahci_controllers(&mut bdfs);
+    let mut results = Vec::new();
+    let mut sata_idx = 0usize;
+    let mut sr_idx = 0usize;
     for &bdf in &bdfs[..count] {
-        match init_ahci_controller(bdf, "sda", iommu_required) {
-            Ok(probed) => return Some(probed),
+        match init_ahci_controller(bdf, &mut sata_idx, &mut sr_idx, iommu_required) {
+            Ok(devs) => {
+                if results.try_reserve(devs.len()).is_err() {
+                    break;
+                }
+                for dev in devs {
+                    // lint-fallible: PREALLOCATED(try_reserve(devs.len()) above)
+                    results.push(dev);
+                }
+            }
             Err(BlockError::NotFound) => {
-                // Controller present (e.g. Q35 built-in ICH9 AHCI) with no attached SATA disk.
+                // Controller present (e.g. Q35 built-in ICH9 AHCI) with no attached media.
             }
             Err(err) => {
                 klog!(
@@ -1325,7 +2259,7 @@ pub fn probe_ahci_device(iommu_required: bool) -> Option<ProbedBlockDevice> {
             }
         }
     }
-    None
+    results
 }
 
 // ============================================================================
@@ -1378,5 +2312,84 @@ mod tests {
         // Non-zero word 103 (> 48-bit LBA space) must be rejected.
         id[103 * 2..103 * 2 + 2].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(parse_ata_identify_sectors(&id), None);
+    }
+
+    #[test]
+    fn ahci_atapi_cdb_builders_and_signature_classification() {
+        assert_eq!(
+            classify_ahci_signature(SATA_SIG_ATA),
+            Some(AhciPortKind::Sata)
+        );
+        assert_eq!(
+            classify_ahci_signature(SATA_SIG_ATAPI),
+            Some(AhciPortKind::Atapi)
+        );
+        assert_eq!(classify_ahci_signature(0xFFFF_FFFF), None);
+
+        assert_eq!(
+            build_atapi_test_unit_ready_cdb()[0],
+            SCSI_CMD_TEST_UNIT_READY
+        );
+        assert_eq!(
+            build_atapi_request_sense_cdb(18),
+            [SCSI_CMD_REQUEST_SENSE, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            build_atapi_inquiry_cdb(36),
+            [SCSI_CMD_INQUIRY, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            build_atapi_read_capacity10_cdb(),
+            [SCSI_CMD_READ_CAPACITY_10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            build_atapi_read10_cdb(0x0102_0304, 0x0008),
+            [
+                SCSI_CMD_READ_10,
+                0,
+                0x01,
+                0x02,
+                0x03,
+                0x04,
+                0,
+                0x00,
+                0x08,
+                0,
+                0,
+                0
+            ]
+        );
+    }
+
+    #[test]
+    fn ahci_atapi_read_capacity10_and_inquiry_parsing() {
+        // Valid 16 MiB CD-ROM: last_lba = 8191, block_len = 2048 -> 8192 sectors.
+        let mut cap = [0u8; 8];
+        cap[0..4].copy_from_slice(&8191u32.to_be_bytes());
+        cap[4..8].copy_from_slice(&2048u32.to_be_bytes());
+        assert_eq!(parse_scsi_read_capacity10(&cap), Some((8192, 2048)));
+
+        // Non-2048 optical sector size must be rejected.
+        cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+        assert_eq!(parse_scsi_read_capacity10(&cap), None);
+
+        // Overflow sentinel last_lba == u32::MAX must be rejected.
+        cap[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        cap[4..8].copy_from_slice(&2048u32.to_be_bytes());
+        assert_eq!(parse_scsi_read_capacity10(&cap), None);
+
+        // Short buffer rejected.
+        assert_eq!(parse_scsi_read_capacity10(&cap[..7]), None);
+
+        // SCSI INQUIRY vendor + product formatting.
+        let mut inq = [b' '; 36];
+        inq[0] = 0x05; // CD/DVD peripheral type
+        inq[8..12].copy_from_slice(b"QEMU");
+        inq[16..31].copy_from_slice(b"QEMU DVD-ROM   ");
+        let (buf, len) = parse_scsi_inquiry_model(&inq);
+        assert_eq!(
+            core::str::from_utf8(&buf[..len]).unwrap(),
+            "QEMU QEMU DVD-ROM"
+        );
     }
 }

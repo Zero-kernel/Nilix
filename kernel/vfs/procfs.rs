@@ -3952,7 +3952,8 @@ nodev\tfuse\n\
 \text3\n\
 \text4\n\
 \tvfat\n\
-\tsquashfs\n";
+\tsquashfs\n\
+\tiso9660\n";
         read_from_content(CONTENT, offset, buf)
     }
 

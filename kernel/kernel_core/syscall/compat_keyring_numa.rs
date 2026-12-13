@@ -253,9 +253,9 @@ pub(super) fn sys_ustat(dev: u32, ubuf: *mut u8) -> SyscallResult {
     Ok(0)
 }
 
-const REGISTERED_FS_NAMES: [&str; 11] = [
+const REGISTERED_FS_NAMES: [&str; 12] = [
     "ramfs", "tmpfs", "proc", "devfs", "devpts", "sysfs", "ext2", "ext4", "cgroup2", "overlay",
-    "squashfs",
+    "squashfs", "iso9660",
 ];
 
 /// sysfs(139) - query registered kernel filesystem types.

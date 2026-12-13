@@ -785,7 +785,12 @@ def build_live_iso(
             encoding="utf-8",
         )
         if extra_iso_dir is not None and extra_iso_dir.is_dir():
-            shutil.copytree(extra_iso_dir, iso_root, symlinks=False, dirs_exist_ok=True)
+            reserved_efi = extra_iso_dir / "efiboot.img"
+            if reserved_efi.exists() or reserved_efi.is_symlink():
+                raise ValueError(
+                    "extra_iso_dir must not contain reserved top-level entry 'efiboot.img'"
+                )
+            shutil.copytree(extra_iso_dir, iso_root, symlinks=True, dirs_exist_ok=True)
 
         efi_img = iso_root / "efiboot.img"
         build_efi_boot_image(

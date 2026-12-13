@@ -1509,36 +1509,41 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 klog_always!("      ✓ Registered /dev/{} in devfs", name);
 
                 // Discover GPT/MBR partitions on the whole disk and expose them in `/dev`.
-                let discovered_parts = match block::partition::discover_and_register_partitions(
-                    &device,
-                ) {
-                    Ok(parts) => {
-                        let mut published = alloc::vec::Vec::new();
-                        for (part_name, part_dev) in parts {
-                            if let Err(e) = vfs::register_block_device(&part_name, part_dev.clone())
-                            {
-                                let _ = block::unregister_device(&part_name);
-                                klog!(
+                // Optical drives (`/dev/sr*`, major 11) are whole-media devices in Linux
+                // and do not create child partition nodes.
+                let discovered_parts = if device.dev_major() == block::SR_DEV_MAJOR {
+                    alloc::vec::Vec::new()
+                } else {
+                    match block::partition::discover_and_register_partitions(&device) {
+                        Ok(parts) => {
+                            let mut published = alloc::vec::Vec::new();
+                            for (part_name, part_dev) in parts {
+                                if let Err(e) =
+                                    vfs::register_block_device(&part_name, part_dev.clone())
+                                {
+                                    let _ = block::unregister_device(&part_name);
+                                    klog!(
                                         Warn,
                                         "      ! Partition {} devfs publish failed ({:?}); rolled back block registry",
                                         part_name,
                                         e
                                     );
-                            } else {
-                                klog_always!("      ✓ Discovered partition /dev/{}", part_name);
-                                published.push((part_name, part_dev));
+                                } else {
+                                    klog_always!("      ✓ Discovered partition /dev/{}", part_name);
+                                    published.push((part_name, part_dev));
+                                }
                             }
+                            published
                         }
-                        published
-                    }
-                    Err(e) => {
-                        klog!(
-                            Warn,
-                            "      ! Partition scan on /dev/{} failed: {:?}",
-                            name,
-                            e
-                        );
-                        alloc::vec::Vec::new()
+                        Err(e) => {
+                            klog!(
+                                Warn,
+                                "      ! Partition scan on /dev/{} failed: {:?}",
+                                name,
+                                e
+                            );
+                            alloc::vec::Vec::new()
+                        }
                     }
                 };
 
@@ -1548,12 +1553,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 );
 
                 // Phase C: Test block write path (uses last sectors, outside filesystem;
-                // skip on partitioned disks so GPT backup header at the tail LBA is preserved,
-                // and skip on Live ISO / `selftest=0` boots so attached disks are never modified).
+                // restrict to primary virtual/NVMe block devices before root mount so
+                // AHCI SATA/fallback disks and read-only media like `sr0` are never modified).
                 if compliance::policy().debug_interfaces_enabled
                     && boot_opts.selftest
                     && !skip_root_mount
+                    && !*mnt_mounted
                     && discovered_parts.is_empty()
+                    && !device.is_read_only()
+                    && matches!(name, "vda" | "nvme0n1")
                 {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {
@@ -1604,7 +1612,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                         }
                     }
-                    let whole_allowed = if requested_partuuid.is_some() {
+                    let whole_allowed = if requested_partuuid.is_some()
+                        || device.dev_major() == block::SR_DEV_MAJOR
+                    {
                         false
                     } else {
                         match preferred_root {
@@ -1666,7 +1676,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(probed) = block::probe_nvme_devices(iommu_required) {
         publish_block_device(probed, &mut mnt_mounted);
     }
-    if let Some(probed) = block::probe_ahci_devices(iommu_required) {
+    for probed in block::probe_ahci_devices(iommu_required) {
         publish_block_device(probed, &mut mnt_mounted);
     }
 

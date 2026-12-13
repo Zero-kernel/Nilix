@@ -1,0 +1,1946 @@
+//! Read-only ISO 9660 (ECMA-119) filesystem with Rock Ridge (IEEE P1282 / SUSP)
+//! and Joliet (UCS-2 / UTF-16BE) extensions.
+//!
+//! Designed for optical media (`/dev/sr0` ATAPI CD-ROM with 2048-byte logical
+//! sectors) as well as 512-byte hybrid USB / loop ISO images:
+//! - Primary Volume Descriptor (PVD) at logical block 16 (`CD001`)
+//! - Optional Joliet Supplementary Volume Descriptor (SVD) fallback
+//! - Rock Ridge SUSP `NM` (long POSIX names), `PX` (mode/uid/gid/nlink),
+//!   `SL` (symbolic links), and bounded `CE` continuation areas
+//! - Strictly read-only, fail-closed bounds checking, fallible heap allocations,
+//!   and exclusive [`BlockMountLease`] integration.
+
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use block::{BlockDevice, BlockError};
+use core::any::Any;
+use kernel_core::FileDescriptor;
+use spin::Mutex;
+
+use crate::ext2::BlockMountLease;
+use crate::topology::MutationContext;
+use crate::traits::{DirectoryParent, FileSystem, Inode};
+use crate::types::{DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, Stat, TimeSpec};
+use crate::PreparedFileHandle;
+
+/// Linux `ISOFS_SUPER_MAGIC`.
+pub const ISO9660_MAGIC: u32 = 0x9660;
+
+const ISO_BLOCK_SIZE: usize = 2048;
+const PVD_START_SECTOR: u64 = 16;
+const MAX_VOLUME_DESCRIPTORS: usize = 64;
+const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUSP_CONTINUATIONS: usize = 8;
+const MAX_SUSP_AREA_BYTES: usize = 4096;
+const MAX_NAME_LEN: usize = 255;
+const MAX_SYMLINK_LEN: usize = 4096;
+const ROOT_INO: u64 = 1;
+
+// ISO 9660 Directory Record flags
+const ISO_FLAG_DIRECTORY: u8 = 0x02;
+const ISO_FLAG_ASSOCIATED: u8 = 0x04;
+const ISO_FLAG_MULTI_EXTENT: u8 = 0x80;
+
+// POSIX mode bits from Rock Ridge PX
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFIFO: u32 = 0o010000;
+const S_IFSOCK: u32 = 0o140000;
+
+#[inline]
+fn read_le_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn read_le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn alloc_zero_vec(len: usize) -> Result<Vec<u8>, FsError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
+fn map_block_err(err: BlockError) -> FsError {
+    match err {
+        BlockError::NoMem => FsError::NoMem,
+        BlockError::Invalid => FsError::Invalid,
+        BlockError::Busy => FsError::Busy,
+        BlockError::ReadOnly => FsError::ReadOnly,
+        BlockError::NotSupported => FsError::NotSupported,
+        _ => FsError::Io,
+    }
+}
+
+/// Read an arbitrary byte range `[offset, offset + out.len())` from `dev`,
+/// supporting any power-of-two logical sector size (512B, 2048B, 4096B) and
+/// respecting `dev.max_sectors_per_bio()`.
+fn read_device_bytes(dev: &dyn BlockDevice, offset: u64, out: &mut [u8]) -> Result<(), FsError> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let geom = dev.geometry().map_err(map_block_err)?;
+    let sector_size = usize::try_from(geom.sector_size()).map_err(|_| FsError::Invalid)?;
+    if sector_size < 512 || !sector_size.is_power_of_two() {
+        return Err(FsError::Invalid);
+    }
+    let cap_bytes = geom.capacity_bytes();
+    let end = offset
+        .checked_add(out.len() as u64)
+        .ok_or(FsError::Invalid)?;
+    if end > cap_bytes {
+        return Err(FsError::Io);
+    }
+
+    let max_bio_bytes = (dev.max_sectors_per_bio().max(1) as usize)
+        .checked_mul(sector_size)
+        .unwrap_or(sector_size);
+    let mut scratch = alloc_zero_vec(sector_size)?;
+    let mut done = 0usize;
+    let mut cur_off = offset;
+
+    while done < out.len() {
+        let sector = cur_off / (sector_size as u64);
+        let in_sec = (cur_off % (sector_size as u64)) as usize;
+        let rem = out.len() - done;
+
+        if in_sec == 0 && rem >= sector_size {
+            let chunk = (rem.min(max_bio_bytes) / sector_size) * sector_size;
+            dev.read_sync(sector, &mut out[done..done + chunk])
+                .map_err(map_block_err)?;
+            done += chunk;
+            cur_off += chunk as u64;
+        } else {
+            dev.read_sync(sector, &mut scratch).map_err(map_block_err)?;
+            let take = (sector_size - in_sec).min(rem);
+            out[done..done + take].copy_from_slice(&scratch[in_sec..in_sec + take]);
+            done += take;
+            cur_off += take as u64;
+        }
+    }
+    Ok(())
+}
+
+/// Convert a 7-byte ISO 9660 recording date/time into a coarse Unix epoch seconds
+/// timestamp (years since 1900, month 1..12, day 1..31, hour, min, sec, gmt_off).
+fn parse_iso_datetime(raw: &[u8]) -> i64 {
+    if raw.len() < 7 {
+        return 0;
+    }
+    let year = 1900i64 + i64::from(raw[0]);
+    let month = i64::from(raw[1]);
+    let day = i64::from(raw[2]);
+    let hour = i64::from(raw[3]);
+    let minute = i64::from(raw[4]);
+    let second = i64::from(raw[5]);
+    let tz_quarters = i64::from(raw[6] as i8);
+    if !(1970..=2155).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return 0;
+    }
+    // Howard Hinnant civil-from-days inverse formula (proleptic Gregorian).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    let secs = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    secs.saturating_sub(tz_quarters * 15 * 60)
+}
+
+#[derive(Clone)]
+struct RootDirRecord {
+    extent_lba: u32,
+    data_len: u32,
+    mtime: i64,
+}
+
+#[derive(Clone)]
+struct ParsedDirEntry {
+    name: String,
+    ino: u64,
+    extent_lba: u32,
+    data_len: u32,
+    mode: FileMode,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
+    symlink_target: Option<String>,
+    is_dot: bool,
+    is_dotdot: bool,
+}
+
+#[derive(Default)]
+struct RockRidgeAttrs {
+    name: Option<String>,
+    mode: Option<FileMode>,
+    nlink: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    symlink: Option<String>,
+    saw_rr: bool,
+}
+
+fn mode_from_posix(raw: u32) -> FileMode {
+    let perms = (raw & 0o7777) as u16;
+    let file_type = match raw & S_IFMT {
+        S_IFDIR => FileType::Directory,
+        S_IFLNK => FileType::Symlink,
+        S_IFCHR => FileType::CharDevice,
+        S_IFBLK => FileType::BlockDevice,
+        S_IFIFO => FileType::Fifo,
+        S_IFSOCK => FileType::Socket,
+        _ => FileType::Regular,
+    };
+    FileMode::new(file_type, perms)
+}
+
+fn validate_component_name(name: &str) -> Result<(), FsError> {
+    if name.is_empty()
+        || name.len() > MAX_NAME_LEN
+        || name == "."
+        || name == ".."
+        || name.bytes().any(|b| b == 0 || b == b'/')
+    {
+        return Err(FsError::Invalid);
+    }
+    Ok(())
+}
+
+fn decode_iso9660_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
+    // Strip only a terminal ";1" default file version suffix, preserving
+    // distinct non-;1 versions (e.g. "A.TXT;2") as separate addressable names.
+    let without_ver = raw.strip_suffix(b";1").unwrap_or(raw);
+    // Plain ISO9660 appends a trailing '.' on files with no extension ("KERNEL.").
+    let trimmed = if !is_dir && without_ver.ends_with(b".") {
+        &without_ver[..without_ver.len() - 1]
+    } else {
+        without_ver
+    };
+    let mut out = String::new();
+    out.try_reserve_exact(trimmed.len())
+        .map_err(|_| FsError::NoMem)?;
+    for &b in trimmed {
+        if b == 0 || b == b'/' {
+            return Err(FsError::Invalid);
+        }
+        let ch = if b.is_ascii_uppercase() {
+            b.to_ascii_lowercase() as char
+        } else if b.is_ascii() {
+            b as char
+        } else {
+            return Err(FsError::Invalid);
+        };
+        // lint-fallible: PREALLOCATED(try_reserve_exact(trimmed.len()) above)
+        out.push(ch);
+    }
+    validate_component_name(&out)?;
+    Ok(out)
+}
+
+fn decode_joliet_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
+    if raw.len() % 2 != 0 {
+        return Err(FsError::Invalid);
+    }
+    let unit_count = raw.len() / 2;
+    let mut units: Vec<u16> = Vec::new();
+    units
+        .try_reserve_exact(unit_count)
+        .map_err(|_| FsError::NoMem)?;
+    for i in 0..unit_count {
+        // lint-fallible: PREALLOCATED(try_reserve_exact(unit_count) above)
+        units.push(u16::from_be_bytes([raw[2 * i], raw[2 * i + 1]]));
+    }
+    let mut out = String::new();
+    out.try_reserve(unit_count * 3)
+        .map_err(|_| FsError::NoMem)?;
+    let mut idx = 0usize;
+    while idx < units.len() {
+        let u = units[idx];
+        idx += 1;
+        let ch = if (0xD800..=0xDBFF).contains(&u) {
+            if idx >= units.len() {
+                return Err(FsError::Invalid);
+            }
+            let low = units[idx];
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(FsError::Invalid);
+            }
+            idx += 1;
+            let cp = 0x10000 + (((u32::from(u) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+            char::from_u32(cp).ok_or(FsError::Invalid)?
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            return Err(FsError::Invalid);
+        } else {
+            char::from_u32(u32::from(u)).ok_or(FsError::Invalid)?
+        };
+        if out.len().saturating_add(ch.len_utf8()) > MAX_NAME_LEN + 8 {
+            return Err(FsError::Invalid);
+        }
+        // lint-fallible: PREALLOCATED(try_reserve(unit_count * 3) above)
+        out.push(ch);
+    }
+    if out.ends_with(";1") {
+        out.truncate(out.len() - 2);
+    }
+    if !is_dir && out.ends_with('.') && !out.ends_with("..") {
+        out.pop();
+    }
+    validate_component_name(&out)?;
+    Ok(out)
+}
+
+/// Detect a valid SUSP `SP` indicator at offset 0 or the 14-byte CD-ROM XA
+/// System Use prefix offset on the root `.` record.
+///
+/// Returns `(root_dot_skip, other_record_skip)` per SUSP §5.3:
+/// - `SP` at offset 0: root `.` starts at 0, all other records skip `LEN_SKP`.
+/// - `SP` at offset 14 (CD-ROM XA prefix on root `.`): root `.` skips 14, and
+///   all other records skip `LEN_SKP` (defaulting to 14 if 0).
+fn detect_susp_skip(dot_su: &[u8]) -> (usize, usize) {
+    for candidate in [0usize, 14usize] {
+        if dot_su.len() >= candidate + 7
+            && dot_su[candidate] == b'S'
+            && dot_su[candidate + 1] == b'P'
+            && dot_su[candidate + 2] >= 7
+            && dot_su[candidate + 4] == 0xBE
+            && dot_su[candidate + 5] == 0xEF
+        {
+            let len_skp = dot_su[candidate + 6] as usize;
+            let other_skip = if len_skp == 0 && candidate == 14 {
+                14
+            } else {
+                len_skp
+            };
+            return (candidate, other_skip);
+        }
+    }
+    (0, 0)
+}
+
+fn parse_susp_area(
+    dev: &dyn BlockDevice,
+    volume_bytes: u64,
+    initial_area: &[u8],
+    susp_skip: usize,
+) -> Result<RockRidgeAttrs, FsError> {
+    let mut attrs = RockRidgeAttrs::default();
+    let mut name_raw: Option<Vec<u8>> = None;
+    let mut name_done = false;
+    let mut name_continuing = false;
+    let mut symlink_raw: Option<Vec<u8>> = None;
+    let mut symlink_continuing = false;
+    let mut symlink_continue_component = false;
+    let mut current_owned: Option<Vec<u8>>;
+    let mut cur_slice: &[u8] = if susp_skip <= initial_area.len() {
+        &initial_area[susp_skip..]
+    } else {
+        &[]
+    };
+    let mut continuations = 0usize;
+
+    loop {
+        let mut pos = 0usize;
+        let mut next_ce: Option<(u64, usize)> = None;
+
+        while pos + 4 <= cur_slice.len() {
+            let sig = [cur_slice[pos], cur_slice[pos + 1]];
+            let len = cur_slice[pos + 2] as usize;
+            let _ver = cur_slice[pos + 3];
+            if len < 4 || pos + len > cur_slice.len() {
+                break;
+            }
+            let entry = &cur_slice[pos..pos + len];
+            pos += len;
+
+            match &sig {
+                b"ST" => break,
+                b"SP" => {
+                    // SUSP presence alone does not imply Rock Ridge (RRIP).
+                }
+                b"ER" => {
+                    // Only recognize RRIP extension identifiers in SUSP ER records.
+                    if len >= 8 {
+                        let id_len = entry[4] as usize;
+                        if 8 + id_len <= len {
+                            let ext_id = &entry[8..8 + id_len];
+                            if matches!(ext_id, b"RRIP_1991A" | b"IEEE_P1282" | b"IEEE_1282") {
+                                attrs.saw_rr = true;
+                            }
+                        }
+                    }
+                }
+                b"RR" | b"PN" | b"PL" | b"RE" | b"TF" => {
+                    attrs.saw_rr = true;
+                }
+                b"SF" | b"CL" => {
+                    // Reject Rock Ridge sparse files (RRIP §4.1.8) and relocated
+                    // directory placeholders (RRIP §4.1.5.1) fail-closed.
+                    return Err(FsError::NotSupported);
+                }
+                b"CE" => {
+                    if len >= 28 {
+                        let ce_block = u64::from(read_le_u32(entry, 4));
+                        let ce_off = u64::from(read_le_u32(entry, 12));
+                        let ce_len = read_le_u32(entry, 20) as usize;
+                        if ce_len > 0 && ce_len <= MAX_SUSP_AREA_BYTES {
+                            let abs_off = ce_block
+                                .checked_mul(ISO_BLOCK_SIZE as u64)
+                                .and_then(|b| b.checked_add(ce_off));
+                            if let Some(off) = abs_off {
+                                if off
+                                    .checked_add(ce_len as u64)
+                                    .is_some_and(|e| e <= volume_bytes)
+                                {
+                                    next_ce = Some((off, ce_len));
+                                } else {
+                                    return Err(FsError::Invalid);
+                                }
+                            } else {
+                                return Err(FsError::Invalid);
+                            }
+                        } else if ce_len > MAX_SUSP_AREA_BYTES {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                }
+                b"PX" => {
+                    attrs.saw_rr = true;
+                    if len >= 36 {
+                        let raw_mode = read_le_u32(entry, 4);
+                        let nlink = read_le_u32(entry, 12).max(1);
+                        let uid = read_le_u32(entry, 20);
+                        let gid = read_le_u32(entry, 28);
+                        attrs.mode = Some(mode_from_posix(raw_mode));
+                        attrs.nlink = Some(nlink);
+                        attrs.uid = Some(uid);
+                        attrs.gid = Some(gid);
+                    }
+                }
+                b"NM" => {
+                    attrs.saw_rr = true;
+                    if len >= 5 && !name_done {
+                        let nm_flags = entry[4];
+                        let name_bytes = &entry[5..len];
+                        // Ignore CURRENT (0x02) / PARENT (0x04) NM flags; caller tracks ./..
+                        if (nm_flags & 0x06) == 0 {
+                            let target = name_raw.get_or_insert_with(Vec::new);
+                            if target.len().saturating_add(name_bytes.len()) > MAX_NAME_LEN {
+                                return Err(FsError::Invalid);
+                            }
+                            target
+                                .try_reserve(name_bytes.len())
+                                .map_err(|_| FsError::NoMem)?;
+                            // lint-fallible: PREALLOCATED(try_reserve(name_bytes.len()) above)
+                            target.extend_from_slice(name_bytes);
+                        }
+                        if (nm_flags & 0x01) == 0 {
+                            name_done = true;
+                            name_continuing = false;
+                        } else {
+                            name_continuing = true;
+                        }
+                    }
+                }
+                b"SL" => {
+                    attrs.saw_rr = true;
+                    if len >= 5 {
+                        let sl_flags = entry[4];
+                        let mut cpos = 5usize;
+                        let target = symlink_raw.get_or_insert_with(Vec::new);
+                        while cpos + 2 <= len {
+                            let cflags = entry[cpos];
+                            let clen = entry[cpos + 1] as usize;
+                            cpos += 2;
+                            if cpos + clen > len {
+                                return Err(FsError::Invalid);
+                            }
+                            let cbytes = &entry[cpos..cpos + clen];
+                            cpos += clen;
+
+                            if (cflags & 0x08) != 0 {
+                                // ROOT component
+                                if target.len() + 1 > MAX_SYMLINK_LEN {
+                                    return Err(FsError::Invalid);
+                                }
+                                target.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                                // lint-fallible: PREALLOCATED(try_reserve(1) above)
+                                target.push(b'/');
+                                symlink_continue_component = false;
+                                continue;
+                            }
+                            if !symlink_continue_component
+                                && !target.is_empty()
+                                && !target.ends_with(b"/")
+                            {
+                                if target.len() + 1 > MAX_SYMLINK_LEN {
+                                    return Err(FsError::Invalid);
+                                }
+                                target.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                                // lint-fallible: PREALLOCATED(try_reserve(1) above)
+                                target.push(b'/');
+                            }
+                            let seg: &[u8] = if (cflags & 0x02) != 0 {
+                                b"."
+                            } else if (cflags & 0x04) != 0 {
+                                b".."
+                            } else {
+                                cbytes
+                            };
+                            if seg.contains(&0)
+                                || target.len().saturating_add(seg.len()) > MAX_SYMLINK_LEN
+                            {
+                                return Err(FsError::Invalid);
+                            }
+                            target.try_reserve(seg.len()).map_err(|_| FsError::NoMem)?;
+                            // lint-fallible: PREALLOCATED(try_reserve(seg.len()) above)
+                            target.extend_from_slice(seg);
+                            symlink_continue_component = (cflags & 0x01) != 0;
+                        }
+                        symlink_continuing = (sl_flags & 0x01) != 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some((ce_off, ce_len)) = next_ce else {
+            break;
+        };
+        if continuations >= MAX_SUSP_CONTINUATIONS {
+            return Err(FsError::Invalid);
+        }
+        continuations += 1;
+        let mut buf = alloc_zero_vec(ce_len)?;
+        read_device_bytes(dev, ce_off, &mut buf)?;
+        current_owned = Some(buf);
+        cur_slice = current_owned.as_deref().unwrap_or(&[]);
+    }
+
+    // Fail closed if any Rock Ridge NM or SL field promised continuation that
+    // never arrived (RRIP §§4.1.3-4.1.4).
+    if name_continuing || symlink_continuing || symlink_continue_component {
+        return Err(FsError::Invalid);
+    }
+
+    if let Some(raw) = name_raw {
+        let nm = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
+        validate_component_name(&nm)?;
+        attrs.name = Some(nm);
+    }
+    if let Some(raw) = symlink_raw {
+        let sl = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
+        attrs.symlink = Some(sl);
+    }
+    Ok(attrs)
+}
+
+fn parse_root_dir_record(rec: &[u8], volume_bytes: u64) -> Result<RootDirRecord, FsError> {
+    if rec.len() < 34 {
+        return Err(FsError::Invalid);
+    }
+    let rec_len = rec[0] as usize;
+    if rec_len < 34 || rec_len > rec.len() {
+        return Err(FsError::Invalid);
+    }
+    // Reject Extended Attribute Records (ECMA-119 §9.1.2) and interleaved
+    // files (ECMA-119 §9.1.7-8) fail-closed.
+    if rec[1] != 0 || rec[26] != 0 || rec[27] != 0 {
+        return Err(FsError::NotSupported);
+    }
+    let flags = rec[25];
+    if (flags & ISO_FLAG_DIRECTORY) == 0 {
+        return Err(FsError::Invalid);
+    }
+    let extent_lba = read_le_u32(rec, 2);
+    let data_len = read_le_u32(rec, 10);
+    if data_len == 0 || (data_len as usize) > MAX_DIR_BYTES {
+        return Err(FsError::Invalid);
+    }
+    let byte_off = u64::from(extent_lba)
+        .checked_mul(ISO_BLOCK_SIZE as u64)
+        .ok_or(FsError::Invalid)?;
+    let byte_end = byte_off
+        .checked_add(u64::from(data_len))
+        .ok_or(FsError::Invalid)?;
+    if byte_end > volume_bytes {
+        return Err(FsError::Invalid);
+    }
+    let mtime = parse_iso_datetime(&rec[18..25]);
+    Ok(RootDirRecord {
+        extent_lba,
+        data_len,
+        mtime,
+    })
+}
+
+fn is_joliet_escape(esc: &[u8]) -> bool {
+    esc.len() >= 3
+        && (esc[0..3] == [0x25, 0x2F, 0x40]
+            || esc[0..3] == [0x25, 0x2F, 0x43]
+            || esc[0..3] == [0x25, 0x2F, 0x45])
+}
+
+/// Read-only ISO 9660 filesystem instance.
+pub struct Iso9660Fs {
+    fs_id: u64,
+    dev: Arc<dyn BlockDevice>,
+    volume_blocks: u32,
+    volume_bytes: u64,
+    volume_seq: u16,
+    root_dot_susp_skip: usize,
+    susp_skip: usize,
+    root_extent_lba: u32,
+    root_data_len: u32,
+    use_joliet: bool,
+    root_inode: Mutex<Option<Arc<Iso9660Inode>>>,
+    _mount_lease: BlockMountLease,
+}
+
+#[derive(Clone)]
+struct Iso9660InodeMeta {
+    ino: u64,
+    parent_ino: u64,
+    parent_extent_lba: u32,
+    parent_data_len: u32,
+    extent_lba: u32,
+    data_len: u32,
+    mode: FileMode,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
+    symlink_target: Option<String>,
+}
+
+/// Inode backed by an ISO 9660 directory record.
+pub struct Iso9660Inode {
+    fs_id: u64,
+    fs: Weak<Iso9660Fs>,
+    meta: Iso9660InodeMeta,
+}
+
+impl Iso9660Fs {
+    /// Mount a read-only ISO 9660 volume from `dev`.
+    pub fn mount(dev: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FsError> {
+        let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+        let parent_key = dev
+            .parent_name()
+            .and_then(block::get_device)
+            .map(|p| Arc::as_ptr(&p) as *const () as usize)
+            .unwrap_or(0);
+        Self::mount_with_lease_keys(dev, lease_key, parent_key)
+    }
+
+    /// Mount a read-only ISO 9660 volume using explicit underlying device lease keys.
+    pub fn mount_with_lease_keys(
+        dev: Arc<dyn BlockDevice>,
+        lease_key: usize,
+        parent_lease_key: usize,
+    ) -> Result<Arc<Self>, FsError> {
+        let mount_lease = BlockMountLease::acquire_for_device(&dev, lease_key, parent_lease_key)?;
+        let geom = dev.geometry().map_err(map_block_err)?;
+        let dev_cap_bytes = geom.capacity_bytes();
+        if dev_cap_bytes < (PVD_START_SECTOR + 2) * (ISO_BLOCK_SIZE as u64) {
+            return Err(FsError::Invalid);
+        }
+
+        let mut vd = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut pvd_blocks: Option<u32> = None;
+        let mut pvd_vol_seq: u16 = 0;
+        let mut pvd_root: Option<RootDirRecord> = None;
+        let mut joliet_root: Option<(RootDirRecord, u16)> = None;
+
+        for idx in 0..MAX_VOLUME_DESCRIPTORS {
+            let off = (PVD_START_SECTOR + idx as u64) * (ISO_BLOCK_SIZE as u64);
+            if off + (ISO_BLOCK_SIZE as u64) > dev_cap_bytes {
+                break;
+            }
+            read_device_bytes(dev.as_ref(), off, &mut vd)?;
+            if &vd[1..6] != b"CD001" || vd[6] != 1 {
+                if idx == 0 {
+                    return Err(FsError::Invalid);
+                }
+                break;
+            }
+            match vd[0] {
+                1 => {
+                    // Reject unsupported multi-volume sets (ECMA-119 §8.4.10).
+                    let vol_set_size = read_le_u16(&vd, 120);
+                    let vol_seq = read_le_u16(&vd, 124);
+                    if vol_set_size > 1 || (vol_set_size == 1 && vol_seq != 1) {
+                        return Err(FsError::NotSupported);
+                    }
+                    let logical_bs = read_le_u16(&vd, 128) as usize;
+                    if logical_bs != ISO_BLOCK_SIZE {
+                        return Err(FsError::NotSupported);
+                    }
+                    let blocks = read_le_u32(&vd, 80);
+                    let vol_bytes = u64::from(blocks)
+                        .checked_mul(ISO_BLOCK_SIZE as u64)
+                        .ok_or(FsError::Invalid)?;
+                    if blocks < 17 || vol_bytes > dev_cap_bytes {
+                        return Err(FsError::Invalid);
+                    }
+                    let root = parse_root_dir_record(&vd[156..190], vol_bytes)?;
+                    pvd_blocks = Some(blocks);
+                    pvd_vol_seq = vol_seq;
+                    pvd_root = Some(root);
+                }
+                2 => {
+                    if is_joliet_escape(&vd[88..91]) && joliet_root.is_none() {
+                        let vol_set_size = read_le_u16(&vd, 120);
+                        let vol_seq = read_le_u16(&vd, 124);
+                        let logical_bs = read_le_u16(&vd, 128) as usize;
+                        let blocks = read_le_u32(&vd, 80);
+                        let vol_bytes = u64::from(blocks).saturating_mul(ISO_BLOCK_SIZE as u64);
+                        if vol_set_size <= 1
+                            && (vol_set_size == 0 || vol_seq == 1)
+                            && logical_bs == ISO_BLOCK_SIZE
+                            && blocks >= 17
+                            && vol_bytes <= dev_cap_bytes
+                        {
+                            if let Ok(jr) = parse_root_dir_record(&vd[156..190], vol_bytes) {
+                                joliet_root = Some((jr, vol_seq));
+                            }
+                        }
+                    }
+                }
+                255 => break,
+                _ => {}
+            }
+        }
+
+        let volume_blocks = pvd_blocks.ok_or(FsError::Invalid)?;
+        let volume_bytes = u64::from(volume_blocks) * (ISO_BLOCK_SIZE as u64);
+        let pvd_root = pvd_root.ok_or(FsError::Invalid)?;
+
+        // Prefer Rock Ridge (PVD) when RRIP markers are present on
+        // the PVD root directory; otherwise fall back to Joliet SVD if present.
+        let (pvd_has_rr, pvd_root_dot_skip, pvd_susp_skip, root_dot_rr) =
+            Self::probe_root_rock_ridge(
+                dev.as_ref(),
+                volume_bytes,
+                pvd_root.extent_lba,
+                pvd_root.data_len,
+            )?;
+        let (
+            chosen_root,
+            chosen_vol_seq,
+            chosen_root_dot_skip,
+            chosen_susp_skip,
+            use_joliet,
+            root_rr,
+        ) = if !pvd_has_rr {
+            if let Some((jr, jseq)) = joliet_root {
+                (jr, jseq, 0, 0, true, None)
+            } else {
+                (
+                    pvd_root,
+                    pvd_vol_seq,
+                    pvd_root_dot_skip,
+                    pvd_susp_skip,
+                    false,
+                    None,
+                )
+            }
+        } else {
+            (
+                pvd_root,
+                pvd_vol_seq,
+                pvd_root_dot_skip,
+                pvd_susp_skip,
+                false,
+                root_dot_rr,
+            )
+        };
+
+        let fs_id = crate::identity::allocate_fs_id()?;
+        let fs = Arc::try_new(Self {
+            fs_id,
+            dev,
+            volume_blocks,
+            volume_bytes,
+            volume_seq: chosen_vol_seq,
+            root_dot_susp_skip: chosen_root_dot_skip,
+            susp_skip: chosen_susp_skip,
+            root_extent_lba: chosen_root.extent_lba,
+            root_data_len: chosen_root.data_len,
+            use_joliet,
+            root_inode: Mutex::new(None),
+            _mount_lease: mount_lease,
+        })
+        .map_err(|_| FsError::NoMem)?;
+
+        let root_mode = root_rr
+            .as_ref()
+            .and_then(|rr| rr.mode)
+            .filter(|m| m.file_type == FileType::Directory)
+            .unwrap_or_else(|| FileMode::directory(0o555));
+        let root_nlink = root_rr.as_ref().and_then(|rr| rr.nlink).unwrap_or(2);
+        let root_uid = root_rr.as_ref().and_then(|rr| rr.uid).unwrap_or(0);
+        let root_gid = root_rr.as_ref().and_then(|rr| rr.gid).unwrap_or(0);
+
+        let root_inode = Arc::try_new(Iso9660Inode {
+            fs_id,
+            fs: Arc::downgrade(&fs),
+            meta: Iso9660InodeMeta {
+                ino: ROOT_INO,
+                parent_ino: ROOT_INO,
+                parent_extent_lba: chosen_root.extent_lba,
+                parent_data_len: chosen_root.data_len,
+                extent_lba: chosen_root.extent_lba,
+                data_len: chosen_root.data_len,
+                mode: root_mode,
+                nlink: root_nlink,
+                uid: root_uid,
+                gid: root_gid,
+                mtime: chosen_root.mtime,
+                symlink_target: None,
+            },
+        })
+        .map_err(|_| FsError::NoMem)?;
+        *fs.root_inode.lock() = Some(root_inode);
+        Ok(fs)
+    }
+
+    fn probe_root_rock_ridge(
+        dev: &dyn BlockDevice,
+        volume_bytes: u64,
+        extent_lba: u32,
+        data_len: u32,
+    ) -> Result<(bool, usize, usize, Option<RockRidgeAttrs>), FsError> {
+        let probe_len = (data_len as usize).min(ISO_BLOCK_SIZE);
+        let mut buf = alloc_zero_vec(probe_len)?;
+        read_device_bytes(
+            dev,
+            u64::from(extent_lba) * (ISO_BLOCK_SIZE as u64),
+            &mut buf,
+        )?;
+        let mut pos = 0usize;
+        let mut saw_rr = false;
+        let mut root_dot_skip = 0usize;
+        let mut susp_skip = 0usize;
+        let mut dot_rr: Option<RockRidgeAttrs> = None;
+        while pos < probe_len {
+            let rec_len = buf[pos] as usize;
+            if rec_len == 0 {
+                break;
+            }
+            if rec_len < 33 || pos + rec_len > probe_len {
+                return Err(FsError::Invalid);
+            }
+            let id_len = buf[pos + 32] as usize;
+            if 33 + id_len > rec_len || id_len == 0 {
+                return Err(FsError::Invalid);
+            }
+            let is_dot = &buf[pos + 33..pos + 33 + id_len] == [0x00];
+            let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
+            if su_off < rec_len {
+                let su_slice = &buf[pos + su_off..pos + rec_len];
+                let skip = if is_dot {
+                    let (d_skip, o_skip) = detect_susp_skip(su_slice);
+                    root_dot_skip = d_skip;
+                    susp_skip = o_skip;
+                    d_skip
+                } else {
+                    susp_skip
+                };
+                let rr = parse_susp_area(dev, volume_bytes, su_slice, skip)?;
+                if rr.saw_rr {
+                    saw_rr = true;
+                }
+                if is_dot {
+                    dot_rr = Some(rr);
+                }
+            }
+            if saw_rr && (!is_dot || dot_rr.is_some()) {
+                break;
+            }
+            pos += rec_len;
+        }
+        Ok((saw_rr, root_dot_skip, susp_skip, dot_rr))
+    }
+
+    fn parse_dir_record(
+        &self,
+        dir_extent_lba: u32,
+        rec_offset: usize,
+        rec: &[u8],
+    ) -> Result<ParsedDirEntry, FsError> {
+        let rec_len = rec.len();
+        if rec_len < 33 {
+            return Err(FsError::Invalid);
+        }
+        // Reject Extended Attribute Records (ECMA-119 §9.1.2) and interleaved
+        // files (ECMA-119 §9.1.7-8) fail-closed.
+        if rec[1] != 0 || rec[26] != 0 || rec[27] != 0 {
+            return Err(FsError::NotSupported);
+        }
+        // Reject extents referencing a different volume in a multi-volume set
+        // (ECMA-119 §10.1.10).
+        let rec_vol_seq = read_le_u16(rec, 28);
+        if self.volume_seq != 0 && rec_vol_seq != 0 && rec_vol_seq != self.volume_seq {
+            return Err(FsError::NotSupported);
+        }
+
+        let extent_lba = read_le_u32(rec, 2);
+        let data_len = read_le_u32(rec, 10);
+        let mtime = parse_iso_datetime(&rec[18..25]);
+        let flags = rec[25];
+        let id_len = rec[32] as usize;
+        if 33 + id_len > rec_len || id_len == 0 {
+            return Err(FsError::Invalid);
+        }
+        if (flags & ISO_FLAG_MULTI_EXTENT) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let id_bytes = &rec[33..33 + id_len];
+        let is_dir = (flags & ISO_FLAG_DIRECTORY) != 0;
+        let is_dot = id_bytes == [0x00];
+        let is_dotdot = id_bytes == [0x01];
+
+        let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
+        let skip = if is_dot && dir_extent_lba == self.root_extent_lba {
+            self.root_dot_susp_skip
+        } else {
+            self.susp_skip
+        };
+        let rr = if su_off < rec_len {
+            parse_susp_area(
+                self.dev.as_ref(),
+                self.volume_bytes,
+                &rec[su_off..rec_len],
+                skip,
+            )?
+        } else {
+            RockRidgeAttrs::default()
+        };
+
+        let name = if is_dot {
+            let mut s = String::new();
+            s.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(1) above)
+            s.push('.');
+            s
+        } else if is_dotdot {
+            let mut s = String::new();
+            s.try_reserve_exact(2).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(2) above)
+            s.push_str("..");
+            s
+        } else if let Some(nm) = rr.name {
+            nm
+        } else if self.use_joliet {
+            decode_joliet_name(id_bytes, is_dir)?
+        } else {
+            decode_iso9660_name(id_bytes, is_dir)?
+        };
+
+        let mode = match rr.mode {
+            Some(m) => m,
+            None if is_dir => FileMode::directory(0o555),
+            None => FileMode::regular(0o444),
+        };
+        let is_symlink = mode.file_type == FileType::Symlink;
+        if is_symlink && rr.symlink.is_none() {
+            return Err(FsError::Invalid);
+        }
+        // Validate extent bounds for directories and non-empty regular files.
+        if (mode.file_type == FileType::Directory || mode.file_type == FileType::Regular)
+            && data_len > 0
+        {
+            let e_off = u64::from(extent_lba)
+                .checked_mul(ISO_BLOCK_SIZE as u64)
+                .ok_or(FsError::Invalid)?;
+            if e_off
+                .checked_add(u64::from(data_len))
+                .is_none_or(|e| e > self.volume_bytes)
+            {
+                return Err(FsError::Invalid);
+            }
+        }
+
+        let ino = if mode.file_type == FileType::Directory {
+            if extent_lba == self.root_extent_lba {
+                ROOT_INO
+            } else {
+                (u64::from(extent_lba) << 12) | 1
+            }
+        } else {
+            (u64::from(dir_extent_lba) << 32) | (rec_offset as u64 + 2)
+        };
+
+        Ok(ParsedDirEntry {
+            name,
+            ino,
+            extent_lba,
+            data_len,
+            mode,
+            nlink: rr.nlink.unwrap_or(if is_dir { 2 } else { 1 }),
+            uid: rr.uid.unwrap_or(0),
+            gid: rr.gid.unwrap_or(0),
+            mtime,
+            symlink_target: if is_symlink { rr.symlink } else { None },
+            is_dot,
+            is_dotdot,
+        })
+    }
+
+    fn validate_dir_extent(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+    ) -> Result<(u64, usize), FsError> {
+        let len = dir_data_len as usize;
+        if len == 0 || len > MAX_DIR_BYTES {
+            return Err(FsError::Invalid);
+        }
+        let dir_off = u64::from(dir_extent_lba)
+            .checked_mul(ISO_BLOCK_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        if dir_off
+            .checked_add(len as u64)
+            .is_none_or(|e| e > self.volume_bytes)
+        {
+            return Err(FsError::Invalid);
+        }
+        Ok((dir_off, len))
+    }
+
+    /// Read and parse the single directory entry at byte-offset cookie `offset`,
+    /// reading only the 2048-byte logical block(s) needed to locate the next
+    /// non-padding record.
+    fn read_dir_entry_at_offset(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+        offset: usize,
+    ) -> Result<Option<(usize, ParsedDirEntry)>, FsError> {
+        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
+        if offset >= len {
+            return Ok(None);
+        }
+        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut loaded_sec: Option<usize> = None;
+        let mut pos = offset;
+
+        while pos < len {
+            let sec_base = (pos / ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE;
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            if loaded_sec != Some(sec_base) {
+                read_device_bytes(
+                    self.dev.as_ref(),
+                    dir_off + sec_base as u64,
+                    &mut sec_buf[..sec_bytes],
+                )?;
+                loaded_sec = Some(sec_base);
+            }
+            let in_sec = pos - sec_base;
+            let rec_len = sec_buf[in_sec] as usize;
+            if rec_len == 0 {
+                let next = sec_base + ISO_BLOCK_SIZE;
+                if next <= pos || next >= len {
+                    return Ok(None);
+                }
+                pos = next;
+                continue;
+            }
+            if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                return Err(FsError::Invalid);
+            }
+            // Skip ECMA-119 §10.3 associated files (flag bit 0x04) so they do
+            // not duplicate or shadow normal files with the same identifier.
+            if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                pos += rec_len;
+                continue;
+            }
+            let entry =
+                self.parse_dir_record(dir_extent_lba, pos, &sec_buf[in_sec..in_sec + rec_len])?;
+            return Ok(Some((pos + rec_len, entry)));
+        }
+        Ok(None)
+    }
+
+    /// Stream through directory records one 2048-byte sector at a time,
+    /// stopping immediately when `pred` returns `true`.
+    fn find_dir_entry<F>(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+        mut pred: F,
+    ) -> Result<Option<ParsedDirEntry>, FsError>
+    where
+        F: FnMut(&ParsedDirEntry) -> bool,
+    {
+        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
+        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut sec_base = 0usize;
+
+        while sec_base < len {
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            read_device_bytes(
+                self.dev.as_ref(),
+                dir_off + sec_base as u64,
+                &mut sec_buf[..sec_bytes],
+            )?;
+            let mut in_sec = 0usize;
+            while in_sec < sec_bytes {
+                let rec_len = sec_buf[in_sec] as usize;
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 33 || in_sec + rec_len > sec_bytes {
+                    return Err(FsError::Invalid);
+                }
+                if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                    in_sec += rec_len;
+                    continue;
+                }
+                let entry = self.parse_dir_record(
+                    dir_extent_lba,
+                    sec_base + in_sec,
+                    &sec_buf[in_sec..in_sec + rec_len],
+                )?;
+                if pred(&entry) {
+                    return Ok(Some(entry));
+                }
+                in_sec += rec_len;
+            }
+            sec_base += ISO_BLOCK_SIZE;
+        }
+        Ok(None)
+    }
+
+    fn require_dir<'a>(&self, inode: &'a Arc<dyn Inode>) -> Result<&'a Iso9660Inode, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let iso = inode
+            .as_any()
+            .downcast_ref::<Iso9660Inode>()
+            .ok_or(FsError::Invalid)?;
+        if iso.meta.mode.file_type != FileType::Directory {
+            return Err(FsError::NotDir);
+        }
+        Ok(iso)
+    }
+
+    fn make_inode(self: &Arc<Self>, meta: Iso9660InodeMeta) -> Result<Arc<dyn Inode>, FsError> {
+        let node = Arc::try_new(Iso9660Inode {
+            fs_id: self.fs_id,
+            fs: Arc::downgrade(self),
+            meta,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(node)
+    }
+}
+
+impl FileSystem for Iso9660Fs {
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn fs_type(&self) -> &'static str {
+        "iso9660"
+    }
+
+    fn is_inherently_readonly(&self) -> bool {
+        true
+    }
+
+    fn is_loop_backed(&self) -> bool {
+        self.dev.dev_major() == block::LOOP_DEV_MAJOR
+            || (self.dev.dev_major() == block::BLOCK_EXT_MAJOR
+                && self
+                    .dev
+                    .parent_name()
+                    .is_some_and(|p| p.starts_with("loop")))
+    }
+
+    fn root_inode(&self) -> Arc<dyn Inode> {
+        self.root_inode
+            .lock()
+            .as_ref()
+            .expect("iso9660: root inode missing")
+            .clone()
+    }
+
+    fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        let dir = self.require_dir(parent)?;
+        if name.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        if name == "." {
+            return Ok(Arc::clone(parent));
+        }
+        let fs = dir.fs.upgrade().ok_or(FsError::Io)?;
+        if name == ".." {
+            if dir.meta.ino == ROOT_INO || dir.meta.parent_ino == ROOT_INO {
+                return Ok(self.root_inode());
+            }
+            // Look up parent's `.` and `..` records so chained `..` works cleanly.
+            let mut parent_dot: Option<(FileMode, u32, u32, u32, i64)> = None;
+            let mut gp: Option<(u64, u32, u32)> = None;
+            let _ =
+                self.find_dir_entry(dir.meta.parent_extent_lba, dir.meta.parent_data_len, |e| {
+                    if e.is_dot && parent_dot.is_none() {
+                        parent_dot = Some((e.mode, e.nlink, e.uid, e.gid, e.mtime));
+                    } else if e.is_dotdot && gp.is_none() {
+                        gp = Some((e.ino, e.extent_lba, e.data_len));
+                    }
+                    parent_dot.is_some() && gp.is_some()
+                })?;
+            let (gp_ino, gp_lba, gp_len) =
+                gp.unwrap_or((ROOT_INO, self.root_extent_lba, self.root_data_len));
+            let (p_mode, p_nlink, p_uid, p_gid, p_mtime) =
+                parent_dot.unwrap_or((FileMode::directory(0o555), 2, 0, 0, 0));
+            return fs.make_inode(Iso9660InodeMeta {
+                ino: dir.meta.parent_ino,
+                parent_ino: gp_ino,
+                parent_extent_lba: gp_lba,
+                parent_data_len: gp_len,
+                extent_lba: dir.meta.parent_extent_lba,
+                data_len: dir.meta.parent_data_len,
+                mode: p_mode,
+                nlink: p_nlink,
+                uid: p_uid,
+                gid: p_gid,
+                mtime: p_mtime,
+                symlink_target: None,
+            });
+        }
+
+        let found = self
+            .find_dir_entry(dir.meta.extent_lba, dir.meta.data_len, |e| {
+                !e.is_dot && !e.is_dotdot && e.name == name
+            })?
+            .ok_or(FsError::NotFound)?;
+
+        fs.make_inode(Iso9660InodeMeta {
+            ino: found.ino,
+            parent_ino: dir.meta.ino,
+            parent_extent_lba: dir.meta.extent_lba,
+            parent_data_len: dir.meta.data_len,
+            extent_lba: found.extent_lba,
+            data_len: found.data_len,
+            mode: found.mode,
+            nlink: found.nlink,
+            uid: found.uid,
+            gid: found.gid,
+            mtime: found.mtime,
+            symlink_target: found.symlink_target,
+        })
+    }
+
+    fn directory_parent(&self, dir: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
+        let iso = self.require_dir(dir)?;
+        if iso.meta.ino == ROOT_INO {
+            return Ok(None);
+        }
+        let parent_inode = self.lookup(dir, "..")?;
+        let parent_iso = self.require_dir(&parent_inode)?;
+        let entry = self
+            .find_dir_entry(parent_iso.meta.extent_lba, parent_iso.meta.data_len, |e| {
+                !e.is_dot && !e.is_dotdot && e.extent_lba == iso.meta.extent_lba
+            })?
+            .ok_or(FsError::NotFound)?;
+        Ok(Some(DirectoryParent {
+            inode: parent_inode,
+            name: entry.name,
+            attached: true,
+        }))
+    }
+
+    fn create(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _mode: FileMode,
+        _context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn unlink(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _expected_ino: u64,
+        _must_be_dir: Option<bool>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rename(
+        &self,
+        _old_parent: &Arc<dyn Inode>,
+        _old_name: &str,
+        _new_parent: &Arc<dyn Inode>,
+        _new_name: &str,
+        _noreplace: bool,
+        _expected_src_ino: u64,
+        _expected_dest_ino: Option<u64>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn symlink(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _target: &str,
+        _context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn link(
+        &self,
+        _parent: &Arc<dyn Inode>,
+        _name: &str,
+        _target: &Arc<dyn Inode>,
+        _context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn statfs(&self) -> Result<FsStat, FsError> {
+        let id = self.fs_id;
+        Ok(FsStat {
+            f_type: i64::from(ISO9660_MAGIC),
+            f_bsize: ISO_BLOCK_SIZE as i64,
+            f_blocks: u64::from(self.volume_blocks),
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: [id as i32, (id >> 32) as i32],
+            f_namelen: MAX_NAME_LEN as i64,
+            f_frsize: ISO_BLOCK_SIZE as i64,
+            f_flags: 1, // ST_RDONLY
+        })
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn shutdown_sync(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+}
+
+impl Inode for Iso9660Inode {
+    fn ino(&self) -> u64 {
+        self.meta.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let size = if let Some(ref target) = self.meta.symlink_target {
+            target.len() as u64
+        } else {
+            u64::from(self.meta.data_len)
+        };
+        let ts = TimeSpec::new(self.meta.mtime, 0);
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.meta.ino,
+            mode: self.meta.mode,
+            nlink: self.meta.nlink,
+            uid: self.meta.uid,
+            gid: self.meta.gid,
+            rdev: 0,
+            size,
+            blksize: ISO_BLOCK_SIZE as u32,
+            blocks: size.div_ceil(512),
+            atime: ts,
+            mtime: ts,
+            ctime: ts,
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() || flags.is_truncate() {
+            return Err(FsError::ReadOnly);
+        }
+        let seekable = self.meta.mode.file_type == FileType::Regular;
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, seekable))
+    }
+
+    fn is_dir(&self) -> bool {
+        self.meta.mode.file_type == FileType::Directory
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.meta.mode.file_type == FileType::Symlink
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if self.meta.mode.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        if self.meta.mode.file_type == FileType::Symlink {
+            let target = self
+                .meta
+                .symlink_target
+                .as_deref()
+                .ok_or(FsError::Invalid)?
+                .as_bytes();
+            let off = usize::try_from(offset).unwrap_or(usize::MAX);
+            if off >= target.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let take = (target.len() - off).min(buf.len());
+            buf[..take].copy_from_slice(&target[off..off + take]);
+            return Ok(take);
+        }
+        if self.meta.mode.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
+        }
+        let size = u64::from(self.meta.data_len);
+        if offset >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let to_read = (buf.len() as u64).min(size - offset) as usize;
+        let abs_off = u64::from(self.meta.extent_lba)
+            .checked_mul(ISO_BLOCK_SIZE as u64)
+            .and_then(|base| base.checked_add(offset))
+            .ok_or(FsError::Invalid)?;
+        read_device_bytes(fs.dev.as_ref(), abs_off, &mut buf[..to_read])?;
+        Ok(to_read)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn truncate(&self, _size: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if self.meta.mode.file_type != FileType::Directory {
+            return Err(FsError::NotDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let Some((next_off, entry)) =
+            fs.read_dir_entry_at_offset(self.meta.extent_lba, self.meta.data_len, offset)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            next_off,
+            DirEntry {
+                name: entry.name,
+                ino: entry.ino,
+                file_type: entry.mode.file_type,
+            },
+        )))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use block::{Bio, BlockGeometry, DurabilityGuarantee};
+
+    struct MemOpticalDisk {
+        name: &'static str,
+        sector_size: u32,
+        data: Vec<u8>,
+    }
+
+    impl BlockDevice for MemOpticalDisk {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn sector_size(&self) -> u32 {
+            self.sector_size
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (self.data.len() / self.sector_size as usize) as u64
+        }
+        fn geometry(&self) -> Result<BlockGeometry, BlockError> {
+            BlockGeometry::from_logical(self.sector_size, self.capacity_sectors())
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn durability(&self) -> DurabilityGuarantee {
+            DurabilityGuarantee::WriteThrough
+        }
+        fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+            bio.complete(Err(BlockError::NotSupported));
+            Err(BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            let ss = self.sector_size as usize;
+            let off = (sector as usize)
+                .checked_mul(ss)
+                .ok_or(BlockError::Invalid)?;
+            if off
+                .checked_add(buf.len())
+                .is_none_or(|e| e > self.data.len())
+            {
+                return Err(BlockError::Invalid);
+            }
+            buf.copy_from_slice(&self.data[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, BlockError> {
+            Err(BlockError::ReadOnly)
+        }
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test ISO9660 image builder)
+    fn make_dir_record(
+        extent_lba: u32,
+        data_len: u32,
+        flags: u8,
+        file_id: &[u8],
+        su: &[u8],
+    ) -> Vec<u8> {
+        let pad = usize::from(file_id.len() % 2 == 0);
+        let mut rec_len = 33 + file_id.len() + pad + su.len();
+        if rec_len % 2 != 0 {
+            rec_len += 1;
+        }
+        let mut out = alloc::vec![0u8; rec_len];
+        out[0] = rec_len as u8;
+        out[2..6].copy_from_slice(&extent_lba.to_le_bytes());
+        out[6..10].copy_from_slice(&extent_lba.to_be_bytes());
+        out[10..14].copy_from_slice(&data_len.to_le_bytes());
+        out[14..18].copy_from_slice(&data_len.to_be_bytes());
+        out[18..25].copy_from_slice(&[126, 12, 13, 10, 20, 30, 0]); // 2026-12-13 10:20:30 UTC
+        out[25] = flags;
+        out[28..30].copy_from_slice(&1u16.to_le_bytes());
+        out[30..32].copy_from_slice(&1u16.to_be_bytes());
+        out[32] = file_id.len() as u8;
+        out[33..33 + file_id.len()].copy_from_slice(file_id);
+        let su_off = 33 + file_id.len() + pad;
+        out[su_off..su_off + su.len()].copy_from_slice(su);
+        out
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn rr_nm(name: &str) -> Vec<u8> {
+        let mut v = alloc::vec![b'N', b'M', (5 + name.len()) as u8, 1, 0];
+        v.extend_from_slice(name.as_bytes());
+        v
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn rr_px(mode: u32, nlink: u32, uid: u32, gid: u32) -> Vec<u8> {
+        let mut v = alloc::vec![0u8; 36];
+        v[0] = b'P';
+        v[1] = b'X';
+        v[2] = 36;
+        v[3] = 1;
+        v[4..8].copy_from_slice(&mode.to_le_bytes());
+        v[12..16].copy_from_slice(&nlink.to_le_bytes());
+        v[20..24].copy_from_slice(&uid.to_le_bytes());
+        v[28..32].copy_from_slice(&gid.to_le_bytes());
+        v
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn rr_sl(components: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut v = alloc::vec![b'S', b'L', 0, 1, 0];
+        for &(flags, seg) in components {
+            v.push(flags);
+            v.push(seg.len() as u8);
+            v.extend_from_slice(seg);
+        }
+        v[2] = v.len() as u8;
+        v
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn build_pvd(total_blocks: u32, root_lba: u32, root_len: u32) -> [u8; 2048] {
+        let mut vd = [0u8; 2048];
+        vd[0] = 1;
+        vd[1..6].copy_from_slice(b"CD001");
+        vd[6] = 1;
+        vd[80..84].copy_from_slice(&total_blocks.to_le_bytes());
+        vd[84..88].copy_from_slice(&total_blocks.to_be_bytes());
+        vd[128..130].copy_from_slice(&(ISO_BLOCK_SIZE as u16).to_le_bytes());
+        vd[130..132].copy_from_slice(&(ISO_BLOCK_SIZE as u16).to_be_bytes());
+        let root_rec = make_dir_record(root_lba, root_len, ISO_FLAG_DIRECTORY, &[0x00], &[]);
+        vd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
+        vd
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn build_term() -> [u8; 2048] {
+        let mut vd = [0u8; 2048];
+        vd[0] = 255;
+        vd[1..6].copy_from_slice(b"CD001");
+        vd[6] = 1;
+        vd
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn iso9660_rock_ridge_dirs_files_symlinks_and_2048b_sectors() {
+        let total_blocks = 24u32;
+        let mut img = alloc::vec![0u8; (total_blocks as usize) * ISO_BLOCK_SIZE];
+        // Sector 16: PVD, Sector 17: Terminator, Sector 18: Root dir, Sector 19: Subdir `live`,
+        // Sector 20: File payload (`hello-rock-ridge.txt`)
+        let pvd = build_pvd(total_blocks, 18, ISO_BLOCK_SIZE as u32);
+        img[16 * 2048..17 * 2048].copy_from_slice(&pvd);
+        img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+
+        let payload = b"Nilix Phase 3 ISO9660 Rock Ridge payload on 2048-byte optical sectors!\n";
+        img[20 * 2048..20 * 2048 + payload.len()].copy_from_slice(payload);
+
+        // Root dir (sector 18) with SP + PX (0750, 42:43) + `live` subdirectory
+        let mut root_dot_su = alloc::vec![b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
+        root_dot_su.extend_from_slice(&rr_px(S_IFDIR | 0o750, 3, 42, 43));
+        let mut root_dir = Vec::new();
+        root_dir.extend_from_slice(&make_dir_record(
+            18,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &root_dot_su,
+        ));
+        root_dir.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        let mut live_su = rr_nm("live");
+        live_su.extend_from_slice(&rr_px(S_IFDIR | 0o755, 2, 0, 0));
+        root_dir.extend_from_slice(&make_dir_record(
+            19,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            b"LIVE",
+            &live_su,
+        ));
+        img[18 * 2048..18 * 2048 + root_dir.len()].copy_from_slice(&root_dir);
+
+        // Subdir `live` (sector 19) with long Rock Ridge file + symlink + split UTF-8 NM file
+        let mut sub_dir = Vec::new();
+        sub_dir.extend_from_slice(&make_dir_record(19, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
+        sub_dir.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        let mut file_su = rr_nm("nilix-rock-ridge-long-filename.txt");
+        file_su.extend_from_slice(&rr_px(S_IFREG | 0o644, 1, 1000, 1000));
+        sub_dir.extend_from_slice(&make_dir_record(
+            20,
+            payload.len() as u32,
+            0,
+            b"NILIX_RO.TXT;1",
+            &file_su,
+        ));
+        let mut sym_su = rr_nm("latest.txt");
+        sym_su.extend_from_slice(&rr_px(S_IFLNK | 0o777, 1, 0, 0));
+        sym_su.extend_from_slice(&rr_sl(&[(0, b"nilix-rock-ridge-long-filename.txt")]));
+        sub_dir.extend_from_slice(&make_dir_record(0, 0, 0, b"LATEST.TXT;1", &sym_su));
+        // Split 2-byte UTF-8 'é' (0xC3, 0xA9) across two continued NM entries ("caf\xc3" + "\xa9.txt")
+        let mut utf8_su = Vec::new();
+        let part1 = b"caf\xC3";
+        let part2 = b"\xA9.txt";
+        utf8_su.extend_from_slice(&[b'N', b'M', (5 + part1.len()) as u8, 1, 0x01]);
+        utf8_su.extend_from_slice(part1);
+        utf8_su.extend_from_slice(&[b'N', b'M', (5 + part2.len()) as u8, 1, 0x00]);
+        utf8_su.extend_from_slice(part2);
+        utf8_su.extend_from_slice(&rr_px(S_IFREG | 0o644, 1, 0, 0));
+        sub_dir.extend_from_slice(&make_dir_record(
+            20,
+            payload.len() as u32,
+            0,
+            b"CAFE.TXT;1",
+            &utf8_su,
+        ));
+        img[19 * 2048..19 * 2048 + sub_dir.len()].copy_from_slice(&sub_dir);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_test0",
+            sector_size: 2048,
+            data: img,
+        });
+        let fs = Iso9660Fs::mount(dev).expect("mount iso9660");
+        assert_eq!(fs.fs_type(), "iso9660");
+        assert!(fs.is_inherently_readonly());
+        let stfs = fs.statfs().expect("statfs");
+        assert_eq!(stfs.f_type, i64::from(ISO9660_MAGIC));
+        assert_eq!(stfs.f_bsize, 2048);
+
+        let root = fs.root_inode();
+        let root_st = root.stat().expect("root stat");
+        assert_eq!(
+            (root_st.mode.perm, root_st.nlink, root_st.uid, root_st.gid),
+            (0o750, 3, 42, 43)
+        );
+        let live = fs.lookup(&root, "live").expect("lookup live");
+        assert!(live.is_dir());
+        let walked_root = fs.lookup(&live, "..").expect("lookup ..");
+        let walked_st = walked_root.stat().expect("walked root stat");
+        assert_eq!(
+            (
+                walked_st.mode.perm,
+                walked_st.nlink,
+                walked_st.uid,
+                walked_st.gid
+            ),
+            (0o750, 3, 42, 43)
+        );
+        let parent_info = fs
+            .directory_parent(&live)
+            .expect("dir parent")
+            .expect("some");
+        assert_eq!(parent_info.name, "live");
+        assert_eq!(parent_info.inode.ino(), root.ino());
+
+        // Byte-offset cookie readdir over `live`
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = live.readdir(off).expect("readdir") {
+            assert!(next > off);
+            names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(
+            names,
+            alloc::vec![
+                ".",
+                "..",
+                "nilix-rock-ridge-long-filename.txt",
+                "latest.txt",
+                "café.txt"
+            ]
+        );
+
+        let utf8_file = fs.lookup(&live, "café.txt").expect("split UTF-8 NM lookup");
+        assert_eq!(utf8_file.stat().expect("stat").size, payload.len() as u64);
+
+        let file = fs
+            .lookup(&live, "nilix-rock-ridge-long-filename.txt")
+            .expect("lookup rock ridge file");
+        let st = file.stat().expect("stat");
+        assert_eq!(st.size, payload.len() as u64);
+        assert_eq!((st.uid, st.gid), (1000, 1000));
+        let mut buf = alloc::vec![0u8; payload.len()];
+        assert_eq!(file.read_at(0, &mut buf).expect("read"), payload.len());
+        assert_eq!(&buf[..], payload);
+        assert_eq!(file.write_at(0, b"x"), Err(FsError::ReadOnly));
+
+        let sym = fs.lookup(&live, "latest.txt").expect("lookup symlink");
+        assert!(sym.is_symlink());
+        let mut link_buf = [0u8; 64];
+        let link_len = sym.read_at(0, &mut link_buf).expect("readlink");
+        assert_eq!(&link_buf[..link_len], b"nilix-rock-ridge-long-filename.txt");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn iso9660_joliet_utf16be_fallback_on_512b_sectors() {
+        let total_blocks = 24u32;
+        let mut img = alloc::vec![0u8; (total_blocks as usize) * ISO_BLOCK_SIZE];
+        // Sector 16: PVD (no Rock Ridge), Sector 17: Joliet SVD, Sector 18: Terminator
+        img[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(total_blocks, 19, 2048));
+        let mut svd = build_pvd(total_blocks, 20, 2048);
+        svd[0] = 2; // SVD
+        svd[88..91].copy_from_slice(&[0x25, 0x2F, 0x45]); // Joliet UCS-2 Level 3
+        img[17 * 2048..18 * 2048].copy_from_slice(&svd);
+        img[18 * 2048..19 * 2048].copy_from_slice(&build_term());
+
+        // PVD root (sector 19) with SUSP `SP` + non-RRIP `ER` must still fall back to Joliet.
+        let mut non_rr_su = alloc::vec![b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
+        non_rr_su.extend_from_slice(&[b'E', b'R', 13, 1, 5, 0, 0, 1, b'O', b'T', b'H', b'E', b'R']);
+        let mut pvd_root = Vec::new();
+        pvd_root.extend_from_slice(&make_dir_record(
+            19,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &non_rr_su,
+        ));
+        pvd_root.extend_from_slice(&make_dir_record(19, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        img[19 * 2048..19 * 2048 + pvd_root.len()].copy_from_slice(&pvd_root);
+
+        // Joliet root (sector 20) with associated record (skipped) + real `Joliet-File.txt;1`
+        let assoc_payload = b"assoc-bad";
+        let payload = b"joliet ok";
+        img[22 * 2048..22 * 2048 + assoc_payload.len()].copy_from_slice(assoc_payload);
+        img[21 * 2048..21 * 2048 + payload.len()].copy_from_slice(payload);
+        let jname_utf16: Vec<u8> = "Joliet-File.txt;1"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut j_root = Vec::new();
+        j_root.extend_from_slice(&make_dir_record(20, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
+        j_root.extend_from_slice(&make_dir_record(20, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        j_root.extend_from_slice(&make_dir_record(
+            22,
+            assoc_payload.len() as u32,
+            ISO_FLAG_ASSOCIATED,
+            &jname_utf16,
+            &[],
+        ));
+        j_root.extend_from_slice(&make_dir_record(
+            21,
+            payload.len() as u32,
+            0,
+            &jname_utf16,
+            &[],
+        ));
+        img[20 * 2048..20 * 2048 + j_root.len()].copy_from_slice(&j_root);
+
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "vd_iso_512",
+            sector_size: 512,
+            data: img,
+        });
+        let fs = Iso9660Fs::mount(dev).expect("mount joliet iso9660");
+        let root = fs.root_inode();
+        let mut j_names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = root.readdir(off).expect("readdir") {
+            j_names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(j_names, alloc::vec![".", "..", "Joliet-File.txt"]);
+        let f = fs.lookup(&root, "Joliet-File.txt").expect("joliet file");
+        let mut out = [0u8; 9];
+        assert_eq!(f.read_at(0, &mut out).expect("read"), 9);
+        assert_eq!(&out, payload);
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn iso9660_rejects_corrupt_pvd_and_oob_extents() {
+        // Missing CD001 signature
+        let bad_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad0",
+            sector_size: 2048,
+            data: alloc::vec![0u8; 20 * 2048],
+        });
+        assert_eq!(Iso9660Fs::mount(bad_dev).err(), Some(FsError::Invalid));
+
+        // Valid PVD header but root directory extent points out of bounds
+        let mut img = alloc::vec![0u8; 20 * 2048];
+        img[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(20, 99, 2048));
+        img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let oob_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad1",
+            sector_size: 2048,
+            data: img,
+        });
+        assert_eq!(Iso9660Fs::mount(oob_dev).err(), Some(FsError::Invalid));
+
+        // Non-zero extended attribute length (`rec[1] == 1`) on root record rejected.
+        let mut ear_img = alloc::vec![0u8; 20 * 2048];
+        let mut pvd_ear = build_pvd(20, 18, 2048);
+        pvd_ear[156 + 1] = 1;
+        ear_img[16 * 2048..17 * 2048].copy_from_slice(&pvd_ear);
+        ear_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let ear_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad2",
+            sector_size: 2048,
+            data: ear_img,
+        });
+        assert_eq!(Iso9660Fs::mount(ear_dev).err(), Some(FsError::NotSupported));
+
+        // Interleaved file (`rec[26] != 0`) rejected on lookup.
+        let mut il_img = alloc::vec![0u8; 20 * 2048];
+        il_img[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(20, 18, 2048));
+        il_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let mut il_root = Vec::new();
+        il_root.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
+        il_root.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        let mut bad_file = make_dir_record(19, 16, 0, b"IL.TXT;1", &[]);
+        bad_file[26] = 1; // non-zero file unit size (interleaved)
+        il_root.extend_from_slice(&bad_file);
+        il_img[18 * 2048..18 * 2048 + il_root.len()].copy_from_slice(&il_root);
+        let il_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad3",
+            sector_size: 2048,
+            data: il_img,
+        });
+        let il_fs = Iso9660Fs::mount(il_dev).expect("mount");
+        let il_root_ino = il_fs.root_inode();
+        assert_eq!(
+            il_fs.lookup(&il_root_ino, "il.txt").err(),
+            Some(FsError::NotSupported)
+        );
+
+        // Multi-volume set (`vol_set_size = 2`) rejected at mount.
+        let mut mv_img = alloc::vec![0u8; 20 * 2048];
+        let mut mv_pvd = build_pvd(20, 18, 2048);
+        mv_pvd[120..122].copy_from_slice(&2u16.to_le_bytes());
+        mv_pvd[124..126].copy_from_slice(&2u16.to_le_bytes());
+        mv_img[16 * 2048..17 * 2048].copy_from_slice(&mv_pvd);
+        mv_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let mv_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad4",
+            sector_size: 2048,
+            data: mv_img,
+        });
+        assert_eq!(Iso9660Fs::mount(mv_dev).err(), Some(FsError::NotSupported));
+
+        // Unterminated Rock Ridge `NM` continuation (`nm_flags = 0x01`) rejected.
+        let mut trunc_img = alloc::vec![0u8; 20 * 2048];
+        trunc_img[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(20, 18, 2048));
+        trunc_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let mut trunc_root = Vec::new();
+        trunc_root.extend_from_slice(&make_dir_record(
+            18,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &rr_px(S_IFDIR | 0o755, 2, 0, 0),
+        ));
+        trunc_root.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        let trunc_nm = [b'N', b'M', 9, 1, 0x01, b'p', b'a', b'r', b't'];
+        trunc_root.extend_from_slice(&make_dir_record(19, 0, 0, b"PART.TXT;1", &trunc_nm));
+        trunc_img[18 * 2048..18 * 2048 + trunc_root.len()].copy_from_slice(&trunc_root);
+        let trunc_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad5",
+            sector_size: 2048,
+            data: trunc_img,
+        });
+        let trunc_fs = Iso9660Fs::mount(trunc_dev).expect("mount");
+        let trunc_root_ino = trunc_fs.root_inode();
+        assert_eq!(
+            trunc_fs.lookup(&trunc_root_ino, "part").err(),
+            Some(FsError::Invalid)
+        );
+    }
+}
