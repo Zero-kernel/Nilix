@@ -2101,12 +2101,30 @@ impl Fat32Fs {
 
         let mut written = 0usize;
         let mut cur_off = offset as usize;
+        let max_batch = 256 * 1024usize;
         while written < data.len() {
             let ci = cur_off / cs;
             let in_c = cur_off % cs;
-            let take = (data.len() - written).min(cs - in_c);
-            let cluster = *chain.get(ci).ok_or(FsError::Io)?;
-            let disk_off = self.geom.cluster_byte_offset(cluster)? + in_c as u64;
+            let first_c = *chain.get(ci).ok_or(FsError::Io)?;
+            let mut take = (data.len() - written).min(cs - in_c);
+            // Coalesce contiguous clusters into a single block write when aligned.
+            if in_c == 0 && take == cs {
+                let mut next_ci = ci + 1;
+                let mut prev_c = first_c;
+                while written + take < data.len() && take + cs <= max_batch {
+                    let Some(&nc) = chain.get(next_ci) else {
+                        break;
+                    };
+                    if nc != prev_c + 1 {
+                        break;
+                    }
+                    let rem = data.len() - (written + take);
+                    take += rem.min(cs);
+                    prev_c = nc;
+                    next_ci += 1;
+                }
+            }
+            let disk_off = self.geom.cluster_byte_offset(first_c)? + in_c as u64;
             self.write_bytes(disk_off, &data[written..written + take])?;
             written += take;
             cur_off += take;

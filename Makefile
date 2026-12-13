@@ -475,6 +475,11 @@ iso-live-gate: build
 	@echo "=== Running Nilix UEFI Live ISO QEMU boot gate ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_live_gate.py --esp esp
 
+# End-to-end Live ISO -> Blank Disk UEFI GPT/FAT32/Ext2 Install -> Cold Reboot QEMU gate.
+iso-install-gate: build
+	@echo "=== Running Nilix Live ISO -> Disk Install -> Cold Reboot QEMU gate ==="
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_install_gate.py --esp esp
+
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm
 PERF_BASELINE_CPUS ?= 4

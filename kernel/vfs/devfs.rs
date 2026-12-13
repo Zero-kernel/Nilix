@@ -3616,7 +3616,9 @@ impl Inode for BlockDevInode {
                 && available == sector_size as usize
                 && (to_read - buf_pos) >= sector_size as usize
             {
-                let max_full = (to_read - buf_pos).min(bytes_until_eof);
+                let max_bio_bytes = (self.device.max_sectors_per_bio().max(1) as usize)
+                    .saturating_mul(sector_size as usize);
+                let max_full = (to_read - buf_pos).min(bytes_until_eof).min(max_bio_bytes);
                 let full_len = max_full - (max_full % sector_size as usize);
                 if full_len > 0 {
                     let aligned_buf = &mut buf[buf_pos..buf_pos + full_len];
@@ -3692,7 +3694,11 @@ impl Inode for BlockDevInode {
                 && available == sector_size as usize
                 && (to_write - data_pos) >= sector_size as usize
             {
-                let max_full = (to_write - data_pos).min(bytes_until_eof);
+                let max_bio_bytes = (self.device.max_sectors_per_bio().max(1) as usize)
+                    .saturating_mul(sector_size as usize);
+                let max_full = (to_write - data_pos)
+                    .min(bytes_until_eof)
+                    .min(max_bio_bytes);
                 let full_len = max_full - (max_full % sector_size as usize);
                 if full_len > 0 {
                     let aligned_data = &data[data_pos..data_pos + full_len];
@@ -3731,6 +3737,19 @@ impl Inode for BlockDevInode {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Issue a block-driver flush barrier for `fsync(2)` on a live `devfs` block
+/// device node. Returns `None` for non-`BlockDevInode` handles.
+pub(crate) fn fsync_block_dev_inode(inode: &dyn Inode) -> Option<Result<(), FsError>> {
+    let blk = inode.as_any().downcast_ref::<BlockDevInode>()?;
+    let res = match blk.device.flush() {
+        Ok(()) | Err(block::BlockError::NotSupported) => Ok(()),
+        Err(block::BlockError::NoMem) => Err(FsError::NoMem),
+        Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
+        Err(_) => Err(FsError::Io),
+    };
+    Some(res)
 }
 
 #[cfg(test)]

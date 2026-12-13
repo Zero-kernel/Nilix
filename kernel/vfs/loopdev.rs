@@ -1276,6 +1276,81 @@ fn dispatch_loop_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     }
 }
 
+static BLOCK_RESCAN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Rescan GPT/MBR partitions on a non-loop whole-disk block device
+/// (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, etc.) for Linux `BLKRRPART`.
+///
+/// Serializes against concurrent rescans and acquires a whole-disk
+/// [`BlockMountLease`] across the unregister/rescan/publish window so neither
+/// the whole disk nor any of its partitions can be mounted during the update.
+pub(crate) fn rescan_block_device_partitions_in(
+    vfs: &crate::manager::Vfs,
+    blk_dev: &Arc<dyn BlockDevice>,
+) -> Result<usize, FsError> {
+    if blk_dev.parent_name().is_some() {
+        return Err(FsError::Invalid);
+    }
+    let disk_name = blk_dev.name();
+    let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
+    if !Arc::ptr_eq(&live, blk_dev) {
+        return Err(FsError::NoDevice);
+    }
+
+    let _rescan_guard = BLOCK_RESCAN_LOCK.lock();
+    let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
+    // Holding the whole-disk mount lease atomically rejects any mounted whole
+    // disk or child partition with `Busy` and blocks new mounts until rescan finishes.
+    let _mount_lease = BlockMountLease::acquire(dev_key)?;
+
+    let all_names = block::list_devices().map_err(|_| FsError::Io)?;
+    let mut old_parts: Vec<String> = Vec::new();
+    for name in all_names {
+        if let Some(dev) = block::get_device(&name) {
+            if dev.parent_name() == Some(disk_name) {
+                old_parts.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                // lint-fallible: PREALLOCATED(try_reserve(1) above)
+                old_parts.push(name);
+            }
+        }
+    }
+
+    for part_name in &old_parts {
+        let _ = vfs.unregister_block_device(part_name.as_str());
+        let _ = block::unregister_device(part_name.as_str());
+    }
+
+    let discovered =
+        block::partition::discover_and_register_partitions(blk_dev).map_err(|e| match e {
+            BlockError::NoMem => FsError::NoMem,
+            BlockError::Invalid => FsError::Invalid,
+            _ => FsError::Io,
+        })?;
+
+    let mut published_count = 0usize;
+    for idx in 0..discovered.len() {
+        let (ref part_name, ref part_dev) = discovered[idx];
+        if let Err(err) = vfs.register_block_device(part_name.as_str(), part_dev.clone()) {
+            for (done_name, _) in &discovered[..published_count] {
+                let _ = vfs.unregister_block_device(done_name.as_str());
+                let _ = block::unregister_device(done_name.as_str());
+            }
+            for (rem_name, _) in &discovered[idx..] {
+                let _ = block::unregister_device(rem_name.as_str());
+            }
+            return Err(err);
+        }
+        published_count += 1;
+    }
+
+    Ok(published_count)
+}
+
+/// Rescan partitions on a whole-disk block device in the global [`VFS`].
+pub fn rescan_block_device_partitions(blk_dev: &Arc<dyn BlockDevice>) -> Result<usize, FsError> {
+    rescan_block_device_partitions_in(&VFS, blk_dev)
+}
+
 fn dispatch_block_and_loop_ioctl(
     dev_handle: &FileHandle,
     blk_dev: &Arc<dyn BlockDevice>,
@@ -1358,7 +1433,8 @@ fn dispatch_block_and_loop_ioctl(
                 LoopBlockDevice::rescan_partitions(&loop_dev).map_err(fs_error_to_syscall)?;
                 return Ok(0);
             }
-            return Err(SyscallError::EOPNOTSUPP);
+            rescan_block_device_partitions(blk_dev).map_err(fs_error_to_syscall)?;
+            return Ok(0);
         }
         _ => {}
     }
@@ -1704,5 +1780,109 @@ mod tests {
         drop(g2);
         assert_eq!(loop_dev.open_count(), 0);
         assert!(!loop_dev.is_bound());
+    }
+
+    struct MemDisk {
+        name: &'static str,
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl BlockDevice for MemDisk {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (self.data.lock().len() / 512) as u64
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+            bio.complete(Err(BlockError::NotSupported));
+            Err(BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize)
+                .checked_mul(512)
+                .ok_or(BlockError::Invalid)?;
+            let data = self.data.lock();
+            if off.checked_add(buf.len()).is_none_or(|e| e > data.len()) {
+                return Err(BlockError::Invalid);
+            }
+            buf.copy_from_slice(&data[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize)
+                .checked_mul(512)
+                .ok_or(BlockError::Invalid)?;
+            let mut data = self.data.lock();
+            if off.checked_add(buf.len()).is_none_or(|e| e > data.len()) {
+                return Err(BlockError::Invalid);
+            }
+            data[off..off + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn test_whole_disk_blkrrpart_rescan_and_busy_guard() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        vfs.init();
+
+        let disk: Arc<dyn BlockDevice> = Arc::new(MemDisk {
+            name: "vdtest0",
+            data: Mutex::new(alloc::vec![0u8; 4096 * 512]),
+        });
+        block::register_device(disk.clone()).expect("register vdtest0");
+        vfs.register_block_device("vdtest0", disk.clone())
+            .expect("devfs vdtest0");
+
+        // Initially blank disk has 0 partitions.
+        assert_eq!(rescan_block_device_partitions_in(&vfs, &disk), Ok(0));
+
+        // Write a valid single-partition MBR on LBA 0.
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0x83; // Linux
+        mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&1024u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        disk.write_sync(0, &mbr).expect("write mbr");
+
+        assert_eq!(rescan_block_device_partitions_in(&vfs, &disk), Ok(1));
+        let p1 = block::get_device("vdtest0p1").expect("vdtest0p1 registered");
+        assert_eq!(p1.capacity_sectors(), 1024);
+
+        // Rescan on a partition itself must fail with Invalid (EINVAL).
+        assert_eq!(
+            rescan_block_device_partitions_in(&vfs, &p1),
+            Err(FsError::Invalid)
+        );
+
+        // Rescan while a child partition holds a mount lease must fail with Busy (EBUSY).
+        let p1_key = Arc::as_ptr(&p1) as *const () as usize;
+        let disk_key = Arc::as_ptr(&disk) as *const () as usize;
+        let lease = BlockMountLease::acquire_with_parent(p1_key, disk_key).expect("mount lease");
+        assert_eq!(
+            rescan_block_device_partitions_in(&vfs, &disk),
+            Err(FsError::Busy)
+        );
+        drop(lease);
+
+        // Wipe MBR and rescan -> old partition removed cleanly.
+        disk.write_sync(0, &[0u8; 512]).expect("wipe mbr");
+        assert_eq!(rescan_block_device_partitions_in(&vfs, &disk), Ok(0));
+        assert!(block::get_device("vdtest0p1").is_none());
+
+        let _ = vfs.unregister_block_device("vdtest0");
+        let _ = block::unregister_device("vdtest0");
     }
 }
