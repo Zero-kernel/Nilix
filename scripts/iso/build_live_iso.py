@@ -785,7 +785,7 @@ def build_live_iso(
             encoding="utf-8",
         )
         if extra_iso_dir is not None and extra_iso_dir.is_dir():
-            shutil.copytree(extra_iso_dir, iso_root, symlinks=False, dirs_exist_ok=True)
+            shutil.copytree(extra_iso_dir, iso_root, symlinks=True, dirs_exist_ok=True)
 
         efi_img = iso_root / "efiboot.img"
         build_efi_boot_image(

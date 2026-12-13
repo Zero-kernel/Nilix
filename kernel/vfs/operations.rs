@@ -3395,6 +3395,44 @@ impl Vfs {
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?
             }
+            "iso9660" => {
+                // ISO 9660 is inherently read-only (Linux `isofs_fill_super` sets SB_RDONLY).
+                mount_flags |= MS_RDONLY;
+                if let Some(opts) = non_empty_data {
+                    for tok in opts.split(',').filter(|t| !t.is_empty()) {
+                        match tok {
+                            "ro" | "rock" | "joliet" | "utf8" => {}
+                            "nosuid" => mount_flags |= MS_NOSUID,
+                            "nodev" => mount_flags |= MS_NODEV,
+                            "noexec" => mount_flags |= MS_NOEXEC,
+                            _ => return Err(SyscallError::EINVAL),
+                        }
+                    }
+                }
+                let src_path = source
+                    .filter(|s| !s.is_empty())
+                    .ok_or(SyscallError::EINVAL)?;
+                let src_inode = self
+                    .lookup_path(src_path)
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let blk_dev = crate::devfs::block_device_from_inode(src_inode.as_ref())
+                    .ok_or(SyscallError::EINVAL)?;
+                let lease_key = Arc::as_ptr(&blk_dev) as *const () as usize;
+                let parent_lease_key = blk_dev
+                    .parent_name()
+                    .and_then(block::get_device)
+                    .map(|p| Arc::as_ptr(&p) as *const () as usize)
+                    .unwrap_or(0);
+                let mount_dev: Arc<dyn block::BlockDevice> =
+                    Arc::try_new(ReadOnlyBlockDevice { inner: blk_dev })
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                crate::iso9660::Iso9660Fs::mount_with_lease_keys(
+                    mount_dev,
+                    lease_key,
+                    parent_lease_key,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
+            }
             "squashfs" => {
                 // SquashFS is inherently read-only (Linux `squashfs_fill_super` sets SB_RDONLY).
                 mount_flags |= MS_RDONLY;
@@ -11893,6 +11931,7 @@ impl Vfs {
                                         "ext2" | "ext4" => 0xef53,
                                         "vfat" | "fat32" | "msdos" => 0x4d44,
                                         "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
+                                        "iso9660" => u64::from(crate::iso9660::ISO9660_MAGIC),
                                         "fuse" | "fuseblk" | "virtiofs" => 0x6573_5546,
                                         "proc" | "procfs" => 0x9fa0,
                                         "overlay" => 0x794c_7630,
@@ -12088,6 +12127,7 @@ impl Vfs {
                 "ext2" | "ext4" => 0xef53,
                 "vfat" | "fat32" | "msdos" => 0x4d44,
                 "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
+                "iso9660" => u64::from(crate::iso9660::ISO9660_MAGIC),
                 "fuse" | "fuseblk" => 0x6573_5546,
                 "proc" | "procfs" => 0x9fa0,
                 "overlay" => 0x794c_7630,

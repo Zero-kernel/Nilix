@@ -97,6 +97,7 @@ pub mod fuse;
 pub mod hugetlbfs;
 mod identity;
 pub mod initramfs;
+pub mod iso9660;
 pub mod lease;
 pub mod loopdev;
 pub mod manager;
@@ -126,6 +127,7 @@ pub use fat32::{Fat32Fs, Fat32Inode, Fat32MountOptions};
 pub use fuse::{FuseFs, FuseInode, FuseMountOptions};
 pub use hugetlbfs::HugeTlbFs;
 pub use initramfs::Initramfs;
+pub use iso9660::{Iso9660Fs, Iso9660Inode, ISO9660_MAGIC};
 pub use loopdev::LoopBlockDevice;
 pub use manager::{
     init, mount, normalize_path, open, readdir, register_block_device, split_path, stat, umount,

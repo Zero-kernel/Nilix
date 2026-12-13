@@ -60,6 +60,9 @@ pub const BLOCK_DEV_MAJOR: u32 = 8;
 /// Linux loop block device major number (`/dev/loopN`).
 pub const LOOP_DEV_MAJOR: u32 = 7;
 
+/// Linux SCSI/ATAPI CD-ROM block device major number (`/dev/srN`).
+pub const SR_DEV_MAJOR: u32 = 11;
+
 /// Linux extended block device major number (used for loop partitions `/dev/loopNpM`).
 pub const BLOCK_EXT_MAJOR: u32 = 259;
 
@@ -70,6 +73,7 @@ pub mod nvme;
 pub mod partition;
 pub mod pci;
 pub mod pcie;
+pub mod usb_msc;
 pub mod virtio;
 
 use alloc::boxed::Box;
@@ -1674,7 +1678,7 @@ pub struct ProbedBlockDevice {
 }
 
 impl ProbedBlockDevice {
-    fn new(device: Arc<dyn BlockDevice>, name: &'static str) -> Self {
+    pub(crate) fn new(device: Arc<dyn BlockDevice>, name: &'static str) -> Self {
         Self {
             pending: Some((device, name)),
             mmio_mapping: None,
@@ -1915,9 +1919,9 @@ pub fn probe_nvme_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     nvme::probe_nvme_device(iommu_required)
 }
 
-/// Probe PCIe / PCI buses for AHCI/SATA block devices (`01:06:01`).
-pub fn probe_ahci_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
-    ahci::probe_ahci_device(iommu_required)
+/// Probe PCIe / PCI buses for AHCI/SATA disk (`/dev/sd*`) and ATAPI optical (`/dev/sr*`) devices (`01:06:01`).
+pub fn probe_ahci_devices(iommu_required: bool) -> Vec<ProbedBlockDevice> {
+    ahci::probe_ahci_devices(iommu_required)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

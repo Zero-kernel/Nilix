@@ -480,6 +480,11 @@ iso-install-gate: build
 	@echo "=== Running Nilix Live ISO -> Disk Install -> Cold Reboot QEMU gate ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_install_gate.py --esp esp
 
+# End-to-end CD-ROM AHCI ATAPI (/dev/sr0) -> ISO9660 -> Loop SquashFS -> OverlayFS QEMU gate.
+iso-cdrom-gate: build
+	@echo "=== Running Nilix CD-ROM ISO9660 -> SquashFS + OverlayFS QEMU gate ==="
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_cdrom_gate.py --esp esp
+
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm
 PERF_BASELINE_CPUS ?= 4
