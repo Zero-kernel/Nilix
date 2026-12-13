@@ -3919,9 +3919,10 @@ impl Inode for OverlayInode {
             FileType::Fifo => {
                 // Open the backing FIFO channel endpoint and finalize on `self`
                 // (`OverlayInode`) so `prepared.owner.fs_id() == inode.fs_id()`.
+                let prepared = prepared.try_reserve_extra()?;
                 let end = self.open_fifo_end(flags)?;
                 let inode: Arc<dyn Inode> = self;
-                return Ok(prepared.finalize_fifo(inode, flags, end));
+                return prepared.finalize_fifo(inode, flags, end);
             }
             FileType::Regular => {
                 // Writable opens without `O_TRUNC` trigger full data copy-up here

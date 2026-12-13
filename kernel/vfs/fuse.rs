@@ -1068,6 +1068,7 @@ impl Inode for FuseInode {
         }
 
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let prepared = prepared.try_reserve_extra()?;
         // Strip O_TRUNC/O_CREAT/O_EXCL from the wire FUSE_OPEN flags so the daemon
         // never truncates before `finish_open_using` runs DAC, Landlock, and LSM
         // truncate authorization; `flags` itself is preserved on the new FileHandle.
@@ -1090,7 +1091,7 @@ impl Inode for FuseInode {
             is_dir,
         );
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_fuse_file(inode, flags, !is_dir, open_state))
+        prepared.finalize_fuse_file(inode, flags, !is_dir, open_state)
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {

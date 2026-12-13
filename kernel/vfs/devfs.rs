@@ -824,10 +824,11 @@ impl Inode for TtyDevInode {
                 return Err(FsError::NoDevice);
             }
             if ctty_raw >= 2 {
+                let prepared = prepared.try_reserve_extra()?;
                 let endpoint = kernel_core::pty::open_slave_by_generation(ctty_raw, caller_sid)
                     .map_err(crate::devpts::syscall_to_fs_error)?;
                 let inode: Arc<dyn Inode> = self;
-                return Ok(prepared.finalize_pty(inode, flags, endpoint));
+                return prepared.finalize_pty(inode, flags, endpoint);
             }
         }
         let inode: Arc<dyn Inode> = self;
@@ -1023,12 +1024,13 @@ impl Inode for PtmxDevInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let prepared = prepared.try_reserve_extra()?;
         let (uid, gid) =
             kernel_core::process::current_host_euid_egid().ok_or(FsError::PermDenied)?;
         let endpoint =
             kernel_core::pty::allocate_pty(uid, gid).map_err(crate::devpts::syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_pty(inode, flags, endpoint))
+        prepared.finalize_pty(inode, flags, endpoint)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1099,10 +1101,11 @@ impl Inode for TunDevInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let prepared = prepared.try_reserve_extra()?;
         let endpoint = kernel_core::tuntap::open_tuntap_endpoint()
             .map_err(crate::devpts::syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_tuntap(inode, flags, endpoint))
+        prepared.finalize_tuntap(inode, flags, endpoint)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1238,10 +1241,11 @@ impl Inode for FuseDevInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let prepared = prepared.try_reserve_extra()?;
         let endpoint = kernel_core::fuse_channel::FuseDevEndpoint::open_new()
             .map_err(crate::devpts::syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_fuse_dev(inode, flags, endpoint))
+        prepared.finalize_fuse_dev(inode, flags, endpoint)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1873,10 +1877,11 @@ impl Inode for MouseEvdevDevInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let prepared = prepared.try_reserve_extra()?;
         let endpoint = kernel_core::evdev::EvdevEndpoint::open_new_mouse()
             .map_err(crate::devpts::syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_evdev(inode, flags, endpoint))
+        prepared.finalize_evdev(inode, flags, endpoint)
     }
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         kernel_core::evdev::read_mouse_evdev(buf).map_err(crate::devpts::syscall_to_fs_error)
@@ -2672,10 +2677,11 @@ impl Inode for EvdevDevInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let prepared = prepared.try_reserve_extra()?;
         let endpoint = kernel_core::evdev::EvdevEndpoint::open_new()
             .map_err(crate::devpts::syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_evdev(inode, flags, endpoint))
+        prepared.finalize_evdev(inode, flags, endpoint)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
@@ -3291,7 +3297,7 @@ impl Inode for DevFdSpecialTargetInode {
             }
             // Finalize a fresh open file description with independent mutable status
             // flags (`O_NONBLOCK`, `F_SETFL`) while retaining `src_fh`'s endpoint.
-            return Ok(prepared.finalize_reopened_special(src_fh, flags));
+            return prepared.finalize_reopened_special(src_fh, flags);
         }
         if flags.is_directory() {
             return Err(FsError::NotDir);
@@ -3541,14 +3547,16 @@ impl Inode for BlockDevInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        let loop_guard = if !flags.is_path() {
-            crate::loopdev::acquire_loop_open_guard(&self.device)
+        let (prepared, loop_guard) = if !flags.is_path() {
+            let prepared = prepared.try_reserve_extra()?;
+            let guard = crate::loopdev::acquire_loop_open_guard(&self.device);
+            (prepared, guard)
         } else {
-            None
+            (prepared, None)
         };
         if let Some(guard) = loop_guard {
             let inode: Arc<dyn Inode> = self;
-            return Ok(prepared.finalize_loop_dev(inode, flags, guard));
+            return prepared.finalize_loop_dev(inode, flags, guard);
         }
         if !flags.is_path() {
             if let Some(dm) = self.device.as_dm_device() {

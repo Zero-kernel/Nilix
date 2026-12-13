@@ -4218,25 +4218,8 @@ impl Vfs {
             && name.len() <= OPEN_PATH_CACHE_MAX_LEN
             && !name.contains('\0');
         if cache_ok {
-            if let Ok(root) = view.root_path() {
-                if !root.mount.is_detached()
-                    && !root.mount.fs.is_userspace_blocking()
-                    && root.mount.fs.vfs_cache_mode() != crate::traits::VfsCacheMode::Disabled
-                    && root.mount.fs.is_cache_healthy()
-                {
-                    if let Ok(root_dac) = root.inode.dac_meta() {
-                        path::populate_rcu_root_cache(
-                            root.mount.owner_ns_id(),
-                            view.epoch,
-                            &root.mount,
-                            root.inode.ino(),
-                            root_dac,
-                        );
-                    }
-                }
+            if let Some((root_mnt_id, root_ino)) = view.root_mount_id_and_ino() {
                 let seq = topology::structural_sequence();
-                let root_mnt_id = root.mount.id;
-                let root_ino = root.inode.ino();
                 if let Some(hit) = probe_open_path_cache(
                     seq,
                     view.epoch,
@@ -4248,6 +4231,26 @@ impl Vfs {
                     name,
                 ) {
                     return Ok(Some(hit));
+                }
+                if view.transitions.is_empty() {
+                    if let Ok(root) = view.root_path() {
+                        if !root.mount.is_detached()
+                            && !root.mount.fs.is_userspace_blocking()
+                            && root.mount.fs.vfs_cache_mode()
+                                != crate::traits::VfsCacheMode::Disabled
+                            && root.mount.fs.is_cache_healthy()
+                        {
+                            if let Ok(root_dac) = root.inode.dac_meta() {
+                                path::populate_rcu_root_cache(
+                                    root.mount.owner_ns_id(),
+                                    view.epoch,
+                                    &root.mount,
+                                    root.inode.ino(),
+                                    root_dac,
+                                );
+                            }
+                        }
+                    }
                 }
                 let Some((resolved, all_static)) =
                     path::resolve_abs_root_fast_tracked(view, name, final_link, euid, egid)?
@@ -4367,6 +4370,81 @@ impl Vfs {
             .map(|opt| opt.map(|(resolved, _)| resolved))
     }
 
+    /// Lockless seqlock-validated `OPEN_PATH_CACHE` probe (zero `topology::read()`,
+    /// zero `table.view.read()`, zero failed RCU-walk overhead on mountpoint-crossing
+    /// hot paths like `/tmp/...`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn try_probe_open_path_cache_fast(
+        table: &path::NamespaceMountTable,
+        dir_fd: Option<&FileDescriptor>,
+        name: &str,
+        final_link: FinalLink,
+        euid: u32,
+        egid: u32,
+        event_seq: u64,
+    ) -> Option<ResolvedPath> {
+        if name.is_empty()
+            || name.ends_with('/')
+            || name.len() > OPEN_PATH_CACHE_MAX_LEN
+            || name.contains('\0')
+        {
+            return None;
+        }
+        if kernel_core::process::syscall_slow_event_seq() != event_seq {
+            return None;
+        }
+        let (topo_seq, _dir_meta_gen) = topology::try_begin_rcu_walk()?;
+        let struct_seq = topology::structural_sequence();
+        let epoch = table.rcu_epoch();
+        let (base_mnt_id, base_ino, dir_pinned) = if name.starts_with('/') {
+            let root_mnt_id = table.rcu_root_mount_id();
+            let root_ino = table.rcu_root_ino();
+            if root_mnt_id == 0 || root_ino == 0 {
+                return None;
+            }
+            (root_mnt_id, root_ino, None)
+        } else {
+            let desc = dir_fd?;
+            if desc.as_any().is::<kernel_core::syscall::MountTreeFile>() {
+                return None;
+            }
+            let handle = desc.as_any().downcast_ref::<FileHandle>()?;
+            if !handle.inode().is_dir() {
+                return None;
+            }
+            let pinned = handle.pinned_mount()?;
+            if pinned.is_detached()
+                || pinned.owner_ns_id() != table.ns_id()
+                || handle.inode().fs_id() != pinned.fs.fs_id()
+            {
+                return None;
+            }
+            (pinned.id, handle.inode().ino(), Some(pinned))
+        };
+        let follow = matches!(final_link, FinalLink::Follow);
+        let hit = probe_open_path_cache(
+            struct_seq,
+            epoch,
+            base_mnt_id,
+            base_ino,
+            euid,
+            egid,
+            follow,
+            name,
+        )?;
+        if !topology::validate_rcu_walk(topo_seq)
+            || table.rcu_epoch() != epoch
+            || kernel_core::process::syscall_slow_event_seq() != event_seq
+        {
+            return None;
+        }
+        if let Some(pinned) = dir_pinned {
+            pinned.clear_expire_mark();
+        }
+        Some(hit)
+    }
+
     #[inline]
     fn extract_fast_rcu_dir_base(
         table: &path::NamespaceMountTable,
@@ -4416,27 +4494,37 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        // Lockless RCU-walk attempt (zero `TOPOLOGY.read()`, zero `table.view.read()`).
-        let rcu_base = if name.starts_with('/') {
-            None
-        } else {
-            Self::extract_fast_rcu_dir_base(table, dir_fd)
-        };
-        let rcu_resolved = match path::try_resolve_rcu_walk_fast(
-            table,
-            rcu_base.as_ref(),
-            name,
-            final_link,
-            euid,
-            egid,
-            event_seq,
+        // Lockless seqlock-validated `OPEN_PATH_CACHE` probe first (handles
+        // mountpoint-crossing hot paths like `/tmp/...` with zero topology/view
+        // locks and zero failed RCU-walk overhead).
+        let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
+            table, dir_fd, name, final_link, euid, egid, event_seq,
         ) {
-            path::RcuWalkOutcome::Found(r) => Some(r),
-            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
-            path::RcuWalkOutcome::Err(err) => return Err(err),
-            path::RcuWalkOutcome::Fallback => None,
+            Some(r)
+        } else if !table.rcu_has_transitions() {
+            let rcu_base = if name.starts_with('/') {
+                None
+            } else {
+                Self::extract_fast_rcu_dir_base(table, dir_fd)
+            };
+            match path::try_resolve_rcu_walk_fast(
+                table,
+                rcu_base.as_ref(),
+                name,
+                final_link,
+                euid,
+                egid,
+                event_seq,
+            ) {
+                path::RcuWalkOutcome::Found(r) => Some(r),
+                path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+                path::RcuWalkOutcome::Err(err) => return Err(err),
+                path::RcuWalkOutcome::Fallback => None,
+            }
+        } else {
+            None
         };
-        let resolved = if let Some(r) = rcu_resolved {
+        let resolved = if let Some(r) = fast_resolved {
             r
         } else {
             let _topology = topology::read();
@@ -4496,26 +4584,34 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let rcu_base = if name.starts_with('/') {
-            None
-        } else {
-            Self::extract_fast_rcu_dir_base(table, dir_fd)
-        };
-        let rcu_resolved = match path::try_resolve_rcu_walk_fast(
-            table,
-            rcu_base.as_ref(),
-            name,
-            final_link,
-            euid,
-            egid,
-            event_seq,
+        let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
+            table, dir_fd, name, final_link, euid, egid, event_seq,
         ) {
-            path::RcuWalkOutcome::Found(r) => Some(r),
-            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
-            path::RcuWalkOutcome::Err(err) => return Err(err),
-            path::RcuWalkOutcome::Fallback => None,
+            Some(r)
+        } else if !table.rcu_has_transitions() {
+            let rcu_base = if name.starts_with('/') {
+                None
+            } else {
+                Self::extract_fast_rcu_dir_base(table, dir_fd)
+            };
+            match path::try_resolve_rcu_walk_fast(
+                table,
+                rcu_base.as_ref(),
+                name,
+                final_link,
+                euid,
+                egid,
+                event_seq,
+            ) {
+                path::RcuWalkOutcome::Found(r) => Some(r),
+                path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+                path::RcuWalkOutcome::Err(err) => return Err(err),
+                path::RcuWalkOutcome::Fallback => None,
+            }
+        } else {
+            None
         };
-        let resolved = if let Some(r) = rcu_resolved {
+        let resolved = if let Some(r) = fast_resolved {
             r
         } else {
             let _topology = topology::read();
@@ -4719,26 +4815,34 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let rcu_base = if name.starts_with('/') {
-            None
-        } else {
-            Self::extract_fast_rcu_dir_base(table, dir_fd)
-        };
-        let rcu_resolved = match path::try_resolve_rcu_walk_fast(
-            table,
-            rcu_base.as_ref(),
-            name,
-            final_link,
-            euid,
-            egid,
-            event_seq,
+        let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
+            table, dir_fd, name, final_link, euid, egid, event_seq,
         ) {
-            path::RcuWalkOutcome::Found(r) => Some(r),
-            path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
-            path::RcuWalkOutcome::Err(err) => return Err(err),
-            path::RcuWalkOutcome::Fallback => None,
+            Some(r)
+        } else if !table.rcu_has_transitions() {
+            let rcu_base = if name.starts_with('/') {
+                None
+            } else {
+                Self::extract_fast_rcu_dir_base(table, dir_fd)
+            };
+            match path::try_resolve_rcu_walk_fast(
+                table,
+                rcu_base.as_ref(),
+                name,
+                final_link,
+                euid,
+                egid,
+                event_seq,
+            ) {
+                path::RcuWalkOutcome::Found(r) => Some(r),
+                path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+                path::RcuWalkOutcome::Err(err) => return Err(err),
+                path::RcuWalkOutcome::Fallback => None,
+            }
+        } else {
+            None
         };
-        let resolved = if let Some(r) = rcu_resolved {
+        let resolved = if let Some(r) = fast_resolved {
             r
         } else {
             let _topology = topology::read();
@@ -6207,7 +6311,7 @@ impl Vfs {
                     };
                 let prepared = prepared
                     .with_writer_guard(writer_guard)
-                    .with_parent_dir(fast_parent_dir);
+                    .try_with_parent_dir(fast_parent_dir)?;
                 let need_open_context = (flags.is_truncate() && flags.is_writable())
                     || resolved
                         .inode
@@ -6394,6 +6498,15 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
             }
         }
+        // Pre-allocate `SharedFileExtra` before either `O_CREAT` branch creates
+        // the directory entry, so `try_with_parent_dir` cannot fail with `NoMem`
+        // after externally visible inode creation (which would turn a retried
+        // `O_CREAT | O_EXCL` into `EEXIST`).
+        let prepared = if matches!(&plan, Resolution::Missing { .. }) {
+            prepared.try_reserve_extra()?
+        } else {
+            prepared
+        };
         let (resolved, created, created_parent_info, writer_guard) = if let Resolution::Found(
             expected,
         ) = &plan
@@ -6682,7 +6795,7 @@ impl Vfs {
         let prepared = prepared
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)
-            .with_parent_dir(open_parent_dir);
+            .try_with_parent_dir(open_parent_dir)?;
         let need_open_context = (flags.is_truncate() && flags.is_writable())
             || resolved
                 .inode
@@ -9422,7 +9535,8 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)
-            .with_parent_dir(verified_parent);
+            .try_with_parent_dir(verified_parent)
+            .map_err(crate::manager::fs_error_to_syscall)?;
         // Defer `O_TRUNC` to `finish_syscall_open_by_handle` (inside `publish_prepared_open`,
         // after FD reservation succeeds) so EMFILE, active-swap, write-denial, Landlock, and
         // `hook_file_truncate` are all enforced before mutating the inode.
@@ -14519,6 +14633,7 @@ mod tests {
     #[test]
     fn outside_root_cwd_and_resolve_confinement_fail_closed() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
         let vfs = fixture();
         vfs.create_trusted("/jail", FileMode::directory(0o755))
             .unwrap();

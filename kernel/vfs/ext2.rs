@@ -220,6 +220,27 @@ const ZERO_INTENT_KIND_INODE_SETATTR: u8 = 20;
 /// Atomic ext4 extent-tree metadata mutation (1..=6 homes: optional bitmap, GD, SB,
 /// extent tree node(s), and inode table block as the final home).
 const ZERO_INTENT_KIND_EXTENT_MUTATION: u8 = 21;
+/// Batched multi-block Ext3 data-block allocation or deallocation (4 homes for
+/// direct blocks, 5 homes for a single indirect leaf block: bitmap, GD, SB,
+/// optional leaf mapping block, and inode table block as the final home).
+const ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION: u8 = 24;
+const _: () = assert!(
+    !namespace::is_kind(ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION)
+        && !tree::is_kind(ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION)
+);
+/// Maximum number of dirty pages coalesced into a single Ext3 batch data write
+/// or batch allocation transaction (128 * 4 KiB = 512 KiB per JBD2 commit).
+const EXT3_BATCH_DATA_MAX: usize = 128;
+/// Maximum number of blocks freed in a single 5-home indirect-leaf `BatchBlock`
+/// transaction so the authenticated commit block (4 KiB) carries the complete
+/// reversible `(slot_mask, old_phys)` delta with room to spare (512 * 4 KiB = 2 MiB).
+const EXT3_BATCH_FREE_MAX: usize = 512;
+const ZERO_INTENT_BATCH_SLOT_MASK_BYTES: usize = 128;
+const ZERO_INTENT_BATCH_FIRST_LOGICAL_OFFSET: usize = ZERO_INTENT_END;
+const ZERO_INTENT_BATCH_SLOT_MASK_OFFSET: usize = ZERO_INTENT_BATCH_FIRST_LOGICAL_OFFSET + 4;
+const ZERO_INTENT_BATCH_PHYS_OFFSET: usize =
+    ZERO_INTENT_BATCH_SLOT_MASK_OFFSET + ZERO_INTENT_BATCH_SLOT_MASK_BYTES;
+const _: () = assert!(ZERO_INTENT_BATCH_PHYS_OFFSET + EXT3_BATCH_FREE_MAX * 4 <= PAGE_SIZE);
 
 /// N4: Single source of truth for inode file types accepted by both
 /// `Ext2Inode::setattr_mutation` and `validate_intent_inode_transition` so
@@ -698,6 +719,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             start: 0,
             tail_logical: 0,
             pending_txs: 0,
+            clear_volatile: false,
             uuid: [0xA5; 16],
             feature_incompat: 0,
             superblock_image: Ext2BlockBuf::empty(),
@@ -750,6 +772,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             rename_old_name: [0; 255],
             namespace: NamespaceExtra::default(),
             tree_level: 0,
+            batch_first_logical: 0,
         };
         let writes_before_recovery_validation = device.writes.load(Ordering::Relaxed);
         assert!(fs
@@ -3774,6 +3797,7 @@ pub fn run_ext2_journal_transaction_self_test() {
             rename_old_name: [0; 255],
             namespace: NamespaceExtra::default(),
             tree_level: 0,
+            batch_first_logical: 0,
         };
         let mut valid = old;
         valid.blocks_lo = 2;
@@ -5043,6 +5067,40 @@ impl Ext2BlockBuf {
         }
     }
 
+    /// Like `try_new_zeroed`, but refuses to invoke the OOM killer on bare metal
+    /// so optional multi-block batch buffers can fall back cleanly to single-block
+    /// processing under memory pressure or fragmentation.
+    fn try_new_zeroed_no_oom(len: usize) -> Result<Self, FsError> {
+        if len == 0 {
+            return Ok(Self::empty());
+        }
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let pages = len.div_ceil(PAGE_SIZE);
+            let frame =
+                buddy_allocator::alloc_physical_pages_no_oom(pages).ok_or(FsError::NoMem)?;
+            let ptr = (frame.start_address().as_u64() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+            // SAFETY: freshly allocated exclusive contiguous `pages * PAGE_SIZE`
+            // physical buffer mapped in the kernel direct-map window (`len <= pages * PAGE_SIZE`).
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, len);
+            }
+            Ok(Self {
+                frame: Some(frame),
+                pages,
+                len,
+            })
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(exact try_reserve_exact on previous line)
+            buf.resize(len, 0u8);
+            Ok(Self { buf })
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         #[cfg(not(any(test, feature = "host_harness")))]
@@ -5248,6 +5306,10 @@ struct Ext2Journal {
     tail_logical: u32,
     /// Number of committed-but-uncheckpointed transactions in the current epoch.
     pending_txs: usize,
+    /// True when an eager checkpoint wrote `s_start = 0` without a trailing
+    /// flush barrier on a coalescing device, so `shutdown_sync()` / `Drop`
+    /// must flush once to guarantee a clean journal on media.
+    clear_volatile: bool,
     uuid: [u8; 16],
     feature_incompat: u32,
     /// Cached logical block 0 (JBD2 superblock) so `write_journal_state`
@@ -5278,6 +5340,7 @@ impl Ext2Journal {
             start: 0,
             tail_logical: 0,
             pending_txs: 0,
+            clear_volatile: false,
             uuid: [0; 16],
             feature_incompat: 0,
             superblock_image: Ext2BlockBuf::empty(),
@@ -5349,6 +5412,12 @@ enum RecoveryHomeKind {
     InodeTable(usize),
 }
 
+struct BatchBlockRecoveryDelta {
+    first_logical: u32,
+    slot_mask: [u8; ZERO_INTENT_BATCH_SLOT_MASK_BYTES],
+    old_phys: Vec<u32>,
+}
+
 struct JournalRecoveryPlan {
     next_sequence: u32,
     overlay: mm::AdmittedVec<JournalOverlayEntry>,
@@ -5357,6 +5426,7 @@ struct JournalRecoveryPlan {
     /// imposes zero heap pressure on the kernel heap admission budget.
     post_images: Ext2BlockBuf,
     intent: Option<JournalCommitIntent>,
+    batch_delta: Option<BatchBlockRecoveryDelta>,
 }
 
 #[derive(Clone, Copy)]
@@ -5382,6 +5452,10 @@ struct JournalCommitIntent {
     rename_old_name: [u8; 255],
     namespace: NamespaceExtra,
     tree_level: u8,
+    /// 5-home BatchBlock only: canonical logical file block of the lowest
+    /// modified slot in the indirect leaf, binding order-3 leaf home to the
+    /// target inode's mapping tree.
+    batch_first_logical: u32,
 }
 
 struct OwnershipWork {
@@ -5942,11 +6016,33 @@ pub(super) struct ExtentJournalPlan<'a> {
     pub(super) mapping_delta: i8,
 }
 
+enum BatchFlushStep {
+    NotEligible,
+    Completed(usize),
+    CommittedThenFailed { done: usize, error: FsError },
+}
+
+struct BatchBlockJournalPlan<'a> {
+    inode_number: u32,
+    old_inode: Ext2InodeRaw,
+    metadata_count: usize,
+    homes: [u32; JOURNAL_MAX_METADATA_BLOCKS],
+    post_images: &'a [u8],
+    pre_images: &'a [u8],
+    group: u32,
+    block_count: u32,
+    is_free: bool,
+    first_logical: u32,
+    slot_mask: [u8; ZERO_INTENT_BATCH_SLOT_MASK_BYTES],
+    old_phys: &'a [u32],
+}
+
 #[derive(Clone, Copy)]
 enum JournalMetadataPlan<'a> {
     Tree(&'a TreePlan<'a>),
     Namespace(&'a NamespacePlan),
     Extent(&'a ExtentJournalPlan<'a>),
+    BatchBlock(&'a BatchBlockJournalPlan<'a>),
     DirectAllocation(&'a DirectAllocationPlan),
     InodeUpdate {
         inode_number: u32,
@@ -5991,6 +6087,7 @@ impl JournalMetadataPlan<'_> {
             Self::Tree(plan) => plan.metadata_blocks(),
             Self::Namespace(plan) => usize::from(plan.intent.metadata_count),
             Self::Extent(plan) => plan.metadata_count,
+            Self::BatchBlock(plan) => plan.metadata_count,
             Self::DirectAllocation(_)
             | Self::DirectFree(_)
             | Self::IndirectRootAllocation(_)
@@ -8738,6 +8835,7 @@ impl Ext2Fs {
                     overlay: mm::AdmittedVec::new(HeapClass::FilesystemIo),
                     post_images: Ext2BlockBuf::empty(),
                     intent: None,
+                    batch_delta: None,
                 }
             } else {
                 let mut txs = txs;
@@ -8751,7 +8849,12 @@ impl Ext2Fs {
             let post_images: &[u8] = &plan.post_images;
             let intent = plan.intent.as_ref();
 
-            let pre_images = self.validate_recovery_grammar(overlay, post_images, intent)?;
+            let pre_images = self.validate_recovery_grammar_with_delta(
+                overlay,
+                post_images,
+                intent,
+                plan.batch_delta.as_ref(),
+            )?;
             if !pre_images.is_empty() {
                 self.validate_checkpoint_homes(
                     overlay,
@@ -8953,6 +9056,7 @@ impl Ext2Fs {
                 plan.overlay.as_slice(),
                 &plan.post_images,
                 plan.intent.as_ref(),
+                plan.batch_delta.as_ref(),
                 false,
             )?;
             for entry in plan.overlay.iter() {
@@ -9088,6 +9192,7 @@ impl Ext2Fs {
             overlay: merged_overlay,
             post_images: final_post_images,
             intent: None,
+            batch_delta: None,
         };
         self.apply_internal_journal_recovery(&merged_plan)?;
         self.reload_recovered_metadata(sb)?;
@@ -9568,6 +9673,7 @@ impl Ext2Fs {
             start,
             tail_logical: first,
             pending_txs: 0,
+            clear_volatile: false,
             uuid,
             feature_incompat,
             superblock_image,
@@ -10583,11 +10689,84 @@ impl Ext2Fs {
                 | ZERO_INTENT_KIND_INODE_SHRINK
                 | ZERO_INTENT_KIND_INDIRECT_ROOT_FREE
                 | ZERO_INTENT_KIND_INDIRECT_DATA_FREE
-        );
+        ) || (intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
+            && (intent.file_block & 1) != 0);
         if (new_size < old_size && !shrinking) || (shrinking && old.flags & EXT2_APPEND_FL != 0) {
             return Err(FsError::NotSupported);
         }
         let sectors = self.block_size / 512;
+        if intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION {
+            let block_count = intent.physical;
+            let delta_sectors = block_count.checked_mul(sectors).ok_or(FsError::Invalid)?;
+            let expected_blocks = if shrinking {
+                old.blocks_lo
+                    .checked_sub(delta_sectors)
+                    .ok_or(FsError::Invalid)?
+            } else {
+                old.blocks_lo
+                    .checked_add(delta_sectors)
+                    .ok_or(FsError::Invalid)?
+            };
+            if kind != EXT2_S_IFREG
+                || block_count == 0
+                || new.blocks_lo != expected_blocks
+                || (old.flags & EXT4_EXTENTS_FL) != 0
+                || (!shrinking && new_size < old_size)
+                || (shrinking && new_size > old_size)
+            {
+                return Err(FsError::NotSupported);
+            }
+            // Indirect pointers (12..15) never change in a leaf/direct data-block batch.
+            if old.block[EXT2_IND_BLOCK..] != new.block[EXT2_IND_BLOCK..] {
+                return Err(FsError::NotSupported);
+            }
+            if intent.metadata_count == 5 {
+                // Indirect leaf batch: direct pointers 0..12 must also stay unchanged.
+                if old.block[..EXT2_NDIR_BLOCKS] != new.block[..EXT2_NDIR_BLOCKS] {
+                    return Err(FsError::NotSupported);
+                }
+                if shrinking {
+                    let max_eof = u64::from(intent.batch_first_logical)
+                        .checked_mul(u64::from(self.block_size))
+                        .ok_or(FsError::Invalid)?;
+                    if new_size > max_eof {
+                        return Err(FsError::NotSupported);
+                    }
+                }
+            } else {
+                // Direct block batch: exactly `block_count` direct pointers transition 0 <-> non-zero.
+                let mut changed = 0u32;
+                let mut first_changed: Option<usize> = None;
+                for i in 0..EXT2_NDIR_BLOCKS {
+                    if old.block[i] != new.block[i] {
+                        if first_changed.is_none() {
+                            first_changed = Some(i);
+                        }
+                        if shrinking {
+                            if old.block[i] == 0 || new.block[i] != 0 {
+                                return Err(FsError::NotSupported);
+                            }
+                        } else if old.block[i] != 0 || new.block[i] == 0 {
+                            return Err(FsError::NotSupported);
+                        }
+                        changed += 1;
+                    }
+                }
+                if changed != block_count {
+                    return Err(FsError::NotSupported);
+                }
+                if shrinking {
+                    let first = first_changed.ok_or(FsError::NotSupported)?;
+                    let max_eof = (first as u64)
+                        .checked_mul(u64::from(self.block_size))
+                        .ok_or(FsError::Invalid)?;
+                    if new_size > max_eof {
+                        return Err(FsError::NotSupported);
+                    }
+                }
+            }
+            return Ok(());
+        }
         let others_unchanged = |skip: Option<usize>| {
             (0..old.block.len())
                 .all(|pointer| Some(pointer) == skip || old.block[pointer] == new.block[pointer])
@@ -10718,7 +10897,17 @@ impl Ext2Fs {
         post_images: &[u8],
         intent: Option<&JournalCommitIntent>,
     ) -> Result<Vec<u8>, FsError> {
-        self.validate_recovery_grammar_core(overlay, post_images, intent, true)
+        self.validate_recovery_grammar_core(overlay, post_images, intent, None, true)
+    }
+
+    fn validate_recovery_grammar_with_delta(
+        &self,
+        overlay: &[JournalOverlayEntry],
+        post_images: &[u8],
+        intent: Option<&JournalCommitIntent>,
+        batch_delta: Option<&BatchBlockRecoveryDelta>,
+    ) -> Result<Vec<u8>, FsError> {
+        self.validate_recovery_grammar_core(overlay, post_images, intent, batch_delta, true)
     }
 
     fn validate_recovery_grammar_core(
@@ -10726,6 +10915,7 @@ impl Ext2Fs {
         overlay: &[JournalOverlayEntry],
         post_images: &[u8],
         intent: Option<&JournalCommitIntent>,
+        batch_delta: Option<&BatchBlockRecoveryDelta>,
         validate_contents: bool,
     ) -> Result<Vec<u8>, FsError> {
         if overlay.is_empty() {
@@ -10835,6 +11025,309 @@ impl Ext2Fs {
                 ZERO_INTENT_KIND_INDIRECT_DATA_ALLOCATION | ZERO_INTENT_KIND_INDIRECT_DATA_FREE
             );
         match intent.kind {
+            ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION => {
+                // Strictly bind every overlay order to its exact metadata role
+                // (order 0 = group block bitmap, order 1 = group descriptor block,
+                // order 2 = superblock home, optional order 3 = indirect leaf
+                // proven reachable from `old_inode` at `batch_first_logical`,
+                // final order = inode table block) and deterministically
+                // reconstruct EVERY pre-image block, verifying its SHA-256 hash.
+                let bs = self.block_size as usize;
+                let freeing = (intent.file_block & 1) != 0;
+                let group =
+                    usize::try_from(intent.file_block >> 1).map_err(|_| FsError::Invalid)?;
+                let block_count = intent.physical;
+                let block_count_u16 = u16::try_from(block_count).map_err(|_| FsError::Invalid)?;
+                let sb = *self.superblock.read();
+                let desc = self
+                    .group_descs
+                    .read()
+                    .get(group)
+                    .copied()
+                    .ok_or(FsError::Invalid)?;
+                let desc_target = self.group_desc_write_target(group)?;
+                let (sb_home, sb_off) = self.superblock_home_target();
+                let group_offset = u32::try_from(group)
+                    .map_err(|_| FsError::Invalid)?
+                    .checked_mul(sb.blocks_per_group)
+                    .ok_or(FsError::Invalid)?;
+                let group_start = sb
+                    .first_data_block
+                    .checked_add(group_offset)
+                    .ok_or(FsError::Invalid)?;
+                let group_blocks = cmp::min(
+                    sb.blocks_per_group,
+                    sb.blocks_count
+                        .checked_sub(group_start)
+                        .ok_or(FsError::Invalid)?,
+                );
+                let group_end = group_start
+                    .checked_add(group_blocks)
+                    .ok_or(FsError::Invalid)?;
+
+                let find_order = |want: u32| -> Result<JournalOverlayEntry, FsError> {
+                    overlay
+                        .iter()
+                        .copied()
+                        .find(|e| e.order == want)
+                        .ok_or(FsError::Invalid)
+                };
+                let bitmap_entry = find_order(0)?;
+                let gd_entry = find_order(1)?;
+                let sb_entry = find_order(2)?;
+                if bitmap_entry.home != desc.block_bitmap
+                    || gd_entry.home != desc_target.block
+                    || sb_entry.home != sb_home
+                {
+                    return Err(FsError::NotSupported);
+                }
+
+                // Order 0 (block bitmap) and optional order 3 (indirect leaf):
+                // reconstruct exact pre-images purely from the authenticated
+                // commit delta + post-images so `validate_checkpoint_homes`
+                // verifies every sector of every home.
+                let bmp_end = bitmap_entry
+                    .image_offset
+                    .checked_add(bs)
+                    .ok_or(FsError::Invalid)?;
+                if intent.metadata_count == 5 {
+                    if bs != PAGE_SIZE {
+                        return Err(FsError::NotSupported);
+                    }
+                    let delta = batch_delta.ok_or(FsError::Invalid)?;
+                    if delta.first_logical != intent.batch_first_logical
+                        || delta.first_logical < EXT2_NDIR_BLOCKS as u32
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    let leaf_entry = find_order(3)?;
+                    let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
+                    let edge = self.tree_edge(
+                        &intent.old_inode,
+                        delta.first_logical,
+                        0,
+                        overlay,
+                        post_images,
+                        &mut scratch,
+                    )?;
+                    let Some((expected_leaf_home, expected_slot0)) = edge.parent else {
+                        return Err(FsError::NotSupported);
+                    };
+                    if leaf_entry.home != expected_leaf_home {
+                        return Err(FsError::NotSupported);
+                    }
+                    if (!freeing && !delta.old_phys.is_empty())
+                        || (freeing && delta.old_phys.len() != block_count as usize)
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    let leaf_end = leaf_entry
+                        .image_offset
+                        .checked_add(bs)
+                        .ok_or(FsError::Invalid)?;
+                    if leaf_entry.image_offset == bitmap_entry.image_offset
+                        || leaf_end > pre_images.len()
+                        || bmp_end > pre_images.len()
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    let mut seen_first = false;
+                    let mut count = 0usize;
+                    let ptrs_per_block = bs / 4;
+                    for slot in 0..ptrs_per_block {
+                        let byte = delta.slot_mask[slot / 8];
+                        if (byte & (1u8 << (slot % 8))) == 0 {
+                            continue;
+                        }
+                        if !seen_first {
+                            if slot != expected_slot0 {
+                                return Err(FsError::Invalid);
+                            }
+                            seen_first = true;
+                        }
+                        let p_off = leaf_entry.image_offset + slot * 4;
+                        let post_phys = u32::from_le_bytes(
+                            pre_images[p_off..p_off + 4]
+                                .try_into()
+                                .map_err(|_| FsError::Invalid)?,
+                        );
+                        let phys = if freeing {
+                            if post_phys != 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            let old_p = *delta.old_phys.get(count).ok_or(FsError::Invalid)?;
+                            pre_images[p_off..p_off + 4].copy_from_slice(&old_p.to_le_bytes());
+                            old_p
+                        } else {
+                            if post_phys == 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            pre_images[p_off..p_off + 4].fill(0);
+                            post_phys
+                        };
+                        if phys == 0
+                            || phys < group_start
+                            || phys >= group_end
+                            || phys >= self.blocks_count
+                            || self.is_structural_metadata_block(phys)?
+                        {
+                            return Err(FsError::Invalid);
+                        }
+                        let bit =
+                            usize::try_from(phys - group_start).map_err(|_| FsError::Invalid)?;
+                        let bmp_idx = bitmap_entry.image_offset + (bit / 8);
+                        let mask = 1u8 << (bit % 8);
+                        let b = pre_images.get_mut(bmp_idx).ok_or(FsError::Invalid)?;
+                        if freeing {
+                            if (*b & mask) != 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            *b |= mask;
+                        } else {
+                            if (*b & mask) == 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            *b &= !mask;
+                        }
+                        count += 1;
+                    }
+                    if count != block_count as usize {
+                        return Err(FsError::Invalid);
+                    }
+                } else {
+                    if batch_delta.is_some() {
+                        return Err(FsError::Invalid);
+                    }
+                    let mut count = 0u32;
+                    for i in 0..EXT2_NDIR_BLOCKS {
+                        let old_p = intent.old_inode.block[i];
+                        let new_p = new_inode.block[i];
+                        if old_p == new_p {
+                            continue;
+                        }
+                        let phys = if freeing {
+                            if old_p == 0 || new_p != 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            old_p
+                        } else {
+                            if old_p != 0 || new_p == 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            new_p
+                        };
+                        if phys < group_start
+                            || phys >= group_end
+                            || phys >= self.blocks_count
+                            || self.is_structural_metadata_block(phys)?
+                        {
+                            return Err(FsError::Invalid);
+                        }
+                        let bit =
+                            usize::try_from(phys - group_start).map_err(|_| FsError::Invalid)?;
+                        let bmp_idx = bitmap_entry.image_offset + (bit / 8);
+                        let mask = 1u8 << (bit % 8);
+                        let b = pre_images.get_mut(bmp_idx).ok_or(FsError::Invalid)?;
+                        if freeing {
+                            if (*b & mask) != 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            *b |= mask;
+                        } else {
+                            if (*b & mask) == 0 {
+                                return Err(FsError::Invalid);
+                            }
+                            *b &= !mask;
+                        }
+                        count += 1;
+                    }
+                    if count != block_count {
+                        return Err(FsError::Invalid);
+                    }
+                }
+
+                // Order 1 (group descriptor): reverse 2-byte free_blocks_count.
+                {
+                    let gd_end = gd_entry
+                        .image_offset
+                        .checked_add(bs)
+                        .ok_or(FsError::Invalid)?;
+                    let gd_pre = pre_images
+                        .get_mut(gd_entry.image_offset..gd_end)
+                        .ok_or(FsError::Invalid)?;
+                    let off = desc_target
+                        .offset
+                        .checked_add(core::mem::offset_of!(Ext2GroupDesc, free_blocks_count))
+                        .ok_or(FsError::Invalid)?;
+                    let after = u16::from_le_bytes(
+                        gd_pre
+                            .get(off..off + 2)
+                            .ok_or(FsError::Invalid)?
+                            .try_into()
+                            .map_err(|_| FsError::Invalid)?,
+                    );
+                    let before = if freeing {
+                        after.checked_sub(block_count_u16)
+                    } else {
+                        after.checked_add(block_count_u16)
+                    }
+                    .ok_or(FsError::Invalid)?;
+                    gd_pre[off..off + 2].copy_from_slice(&before.to_le_bytes());
+                }
+
+                // Order 2 (superblock): reverse 4-byte free_blocks_count.
+                {
+                    let sb_end = sb_entry
+                        .image_offset
+                        .checked_add(bs)
+                        .ok_or(FsError::Invalid)?;
+                    let sb_pre = pre_images
+                        .get_mut(sb_entry.image_offset..sb_end)
+                        .ok_or(FsError::Invalid)?;
+                    let off = sb_off
+                        .checked_add(core::mem::offset_of!(Ext2Superblock, free_blocks_count))
+                        .ok_or(FsError::Invalid)?;
+                    let after = u32::from_le_bytes(
+                        sb_pre
+                            .get(off..off + 4)
+                            .ok_or(FsError::Invalid)?
+                            .try_into()
+                            .map_err(|_| FsError::Invalid)?,
+                    );
+                    let before = if freeing {
+                        after.checked_sub(block_count)
+                    } else {
+                        after.checked_add(block_count)
+                    }
+                    .ok_or(FsError::Invalid)?;
+                    sb_pre[off..off + 4].copy_from_slice(&before.to_le_bytes());
+                }
+
+                // Final order (inode table block): restore `old_inode`.
+                {
+                    let inode_end = inode_entry
+                        .image_offset
+                        .checked_add(bs)
+                        .ok_or(FsError::Invalid)?;
+                    let inode_pre = pre_images
+                        .get_mut(inode_entry.image_offset..inode_end)
+                        .ok_or(FsError::Invalid)?;
+                    Self::replace_inode_in_block(inode_pre, inode_target, &intent.old_inode)?;
+                }
+
+                // Verify SHA-256 of EVERY reconstructed pre-image home.
+                for entry in overlay {
+                    let order = usize::try_from(entry.order).map_err(|_| FsError::Invalid)?;
+                    let image_end = entry.image_offset.checked_add(bs).ok_or(FsError::Invalid)?;
+                    let pre_slot = pre_images
+                        .get(entry.image_offset..image_end)
+                        .ok_or(FsError::Invalid)?;
+                    if Sha256::digest(pre_slot) != intent.preimage_hashes[order] {
+                        return Err(FsError::Invalid);
+                    }
+                }
+                return Ok(pre_images);
+            }
             ZERO_INTENT_KIND_EXTENT_MUTATION => {
                 // Inode table home is always the last overlay entry; reverse its
                 // inode slot and verify pre-image SHA-256.
@@ -11960,6 +12453,21 @@ impl Ext2Fs {
                         {
                             continue;
                         }
+                        if intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
+                            && intent.metadata_count == 5
+                        {
+                            let edge = self.tree_edge(
+                                &intent.old_inode,
+                                intent.batch_first_logical,
+                                0,
+                                state_overlay,
+                                post_images,
+                                &mut scratch.control,
+                            )?;
+                            if edge.parent.is_some_and(|(parent, _)| parent == entry.home) {
+                                continue;
+                            }
+                        }
                         if intent.kind == ZERO_INTENT_KIND_EXTENT_MUTATION
                             && entry.home >= self.superblock.read().first_data_block
                             && entry.home < self.blocks_count
@@ -12383,9 +12891,16 @@ impl Ext2Fs {
                         return Err(FsError::Invalid);
                     }
                     let freed_here = intent.is_some_and(|intent| {
-                        (intent.kind == ZERO_INTENT_KIND_DIRECT_FREE || intent.kind == tree::DETACH)
+                        ((intent.kind == ZERO_INTENT_KIND_DIRECT_FREE
+                            || intent.kind == tree::DETACH)
                             && intent.file_block as usize == index
-                            && physical == 0
+                            && physical == 0)
+                            || (intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
+                                && intent.metadata_count == 4
+                                && (intent.file_block & 1) != 0
+                                && intent.inode_number == inode_number
+                                && old_raw.block[index] != 0
+                                && physical == 0)
                     });
                     if changed
                         && !freed_here
@@ -12589,10 +13104,14 @@ impl Ext2Fs {
         }
         let kind = block[ZERO_INTENT_KIND_OFFSET];
         let metadata_count = block[ZERO_INTENT_COUNT_OFFSET];
+        let inode_number = read_be_u32(block, ZERO_INTENT_INODE_OFFSET)?;
+        let file_block = read_be_u32(block, ZERO_INTENT_FILE_BLOCK_OFFSET)?;
+        let physical = read_be_u32(block, ZERO_INTENT_PHYSICAL_OFFSET)?;
         // Kind-aware trailing-zero check.  FILE_CREATE stores new_ino/parent_ino
-        // in [ZERO_INTENT_END..ZERO_INTENT_FILE_CREATE_END); every other kind
-        // keeps the whole [ZERO_INTENT_END..] region zero, so its on-disk format
-        // is unchanged.
+        // in [ZERO_INTENT_END..ZERO_INTENT_FILE_CREATE_END); 5-home BatchBlock
+        // stores its reversible (first_logical, slot_mask, optional old_phys)
+        // delta in [ZERO_INTENT_END..end); every other kind keeps the whole
+        // [ZERO_INTENT_END..] region zero, so its on-disk format is unchanged.
         let trailing_ok = if tree::is_kind(kind) {
             block.len() >= tree::INTENT_END && block[tree::INTENT_END..].iter().all(|b| *b == 0)
         } else if namespace::is_kind(kind) {
@@ -12604,15 +13123,29 @@ impl Ext2Fs {
         } else if matches!(kind, ZERO_INTENT_KIND_FILE_RENAME | tree::RENAME) {
             block.len() >= ZERO_INTENT_FILE_RENAME_END
                 && block[ZERO_INTENT_FILE_RENAME_END..].iter().all(|b| *b == 0)
+        } else if kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION && metadata_count == 5 {
+            let freeing = (file_block & 1) != 0;
+            if block.len() != PAGE_SIZE || physical == 0 {
+                false
+            } else if freeing {
+                (physical as usize) <= EXT3_BATCH_FREE_MAX
+                    && ZERO_INTENT_BATCH_PHYS_OFFSET
+                        .checked_add((physical as usize) * 4)
+                        .is_some_and(|end| {
+                            end <= block.len() && block[end..].iter().all(|b| *b == 0)
+                        })
+            } else {
+                (physical as usize) <= PAGE_SIZE / 4
+                    && block[ZERO_INTENT_BATCH_PHYS_OFFSET..]
+                        .iter()
+                        .all(|b| *b == 0)
+            }
         } else {
             block[ZERO_INTENT_END..].iter().all(|b| *b == 0)
         };
         if !trailing_ok {
             return Err(FsError::Invalid);
         }
-        let inode_number = read_be_u32(block, ZERO_INTENT_INODE_OFFSET)?;
-        let file_block = read_be_u32(block, ZERO_INTENT_FILE_BLOCK_OFFSET)?;
-        let physical = read_be_u32(block, ZERO_INTENT_PHYSICAL_OFFSET)?;
         let new_ino = if kind == ZERO_INTENT_KIND_FILE_CREATE || namespace::is_kind(kind) {
             read_be_u32(block, ZERO_INTENT_NEW_INO_OFFSET)?
         } else {
@@ -12705,6 +13238,16 @@ impl Ext2Fs {
         let valid_extent = kind == ZERO_INTENT_KIND_EXTENT_MUTATION
             && (1..=JOURNAL_MAX_METADATA_BLOCKS as u8).contains(&metadata_count)
             && file_block <= 1;
+        let batch_first_logical =
+            if kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION && metadata_count == 5 {
+                read_be_u32(block, ZERO_INTENT_BATCH_FIRST_LOGICAL_OFFSET)?
+            } else {
+                0
+            };
+        let valid_batch_block = kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
+            && physical >= 1
+            && ((metadata_count == 4 && (physical as usize) <= EXT2_NDIR_BLOCKS)
+                || (metadata_count == 5 && batch_first_logical >= EXT2_NDIR_BLOCKS as u32));
         let valid_namespace = namespace::is_kind(kind)
             && (3..=6).contains(&metadata_count)
             && file_block == u32::MAX
@@ -12723,7 +13266,8 @@ impl Ext2Fs {
                 && !valid_file_rename
                 && !valid_namespace
                 && !valid_tree
-                && !valid_extent)
+                && !valid_extent
+                && !valid_batch_block)
         {
             return Err(FsError::Invalid);
         }
@@ -12763,7 +13307,55 @@ impl Ext2Fs {
             rename_old_name,
             namespace,
             tree_level,
+            batch_first_logical,
         })
+    }
+
+    fn decode_batch_block_delta(
+        block: &[u8],
+        intent: &JournalCommitIntent,
+    ) -> Result<Option<BatchBlockRecoveryDelta>, FsError> {
+        if intent.kind != ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION || intent.metadata_count != 5 {
+            return Ok(None);
+        }
+        if block.len() != PAGE_SIZE {
+            return Err(FsError::Invalid);
+        }
+        let first_logical = read_be_u32(block, ZERO_INTENT_BATCH_FIRST_LOGICAL_OFFSET)?;
+        if first_logical != intent.batch_first_logical || first_logical < EXT2_NDIR_BLOCKS as u32 {
+            return Err(FsError::Invalid);
+        }
+        let mut slot_mask = [0u8; ZERO_INTENT_BATCH_SLOT_MASK_BYTES];
+        slot_mask.copy_from_slice(
+            &block[ZERO_INTENT_BATCH_SLOT_MASK_OFFSET..ZERO_INTENT_BATCH_PHYS_OFFSET],
+        );
+        let mask_ones: u32 = slot_mask.iter().map(|b| b.count_ones()).sum();
+        if mask_ones != intent.physical {
+            return Err(FsError::Invalid);
+        }
+        let freeing = (intent.file_block & 1) != 0;
+        let mut old_phys = Vec::new();
+        if freeing {
+            let count = usize::try_from(intent.physical).map_err(|_| FsError::Invalid)?;
+            if count > EXT3_BATCH_FREE_MAX {
+                return Err(FsError::Invalid);
+            }
+            old_phys
+                .try_reserve_exact(count)
+                .map_err(|_| FsError::NoMem)?;
+            for k in 0..count {
+                let p = read_be_u32(block, ZERO_INTENT_BATCH_PHYS_OFFSET + k * 4)?;
+                if p == 0 {
+                    return Err(FsError::Invalid);
+                }
+                old_phys.push(p);
+            }
+        }
+        Ok(Some(BatchBlockRecoveryDelta {
+            first_logical,
+            slot_mask,
+            old_phys,
+        }))
     }
 
     fn plan_recovery_candidate(
@@ -12805,6 +13397,7 @@ impl Ext2Fs {
         if intent.metadata_count != expected_count {
             return Err(FsError::Invalid);
         }
+        let batch_delta = Self::decode_batch_block_delta(commit, &intent)?;
 
         let (overlay, post_images) = self.collect_linear_overlay(
             journal,
@@ -12819,6 +13412,7 @@ impl Ext2Fs {
             overlay,
             post_images,
             intent: Some(intent),
+            batch_delta,
         }))
     }
 
@@ -14045,6 +14639,12 @@ impl Ext2Fs {
                 }
                 Ok(plan.homes[index])
             }
+            JournalMetadataPlan::BatchBlock(plan) => {
+                if index >= plan.metadata_count || index >= JOURNAL_MAX_METADATA_BLOCKS {
+                    return Err(FsError::Invalid);
+                }
+                Ok(plan.homes[index])
+            }
             JournalMetadataPlan::IndirectData { plan, .. } => Ok(plan.mapping_block),
             JournalMetadataPlan::IndirectRootAllocation(_)
             | JournalMetadataPlan::IndirectRootFree(_) => Err(FsError::Invalid),
@@ -14110,6 +14710,17 @@ impl Ext2Fs {
             scratch.block_mut()[..bs].copy_from_slice(src);
             return Ok(plan.homes[index]);
         }
+        if let JournalMetadataPlan::BatchBlock(plan) = plan {
+            if index >= plan.metadata_count || index >= JOURNAL_MAX_METADATA_BLOCKS {
+                return Err(FsError::Invalid);
+            }
+            let bs = self.block_size as usize;
+            let start = index.checked_mul(bs).ok_or(FsError::Invalid)?;
+            let end = start.checked_add(bs).ok_or(FsError::Invalid)?;
+            let src = plan.post_images.get(start..end).ok_or(FsError::Invalid)?;
+            scratch.block_mut()[..bs].copy_from_slice(src);
+            return Ok(plan.homes[index]);
+        }
         let home = self.metadata_home_block(plan, index)?;
         self.read_physical_block(home, scratch.block_mut())?;
         let block = scratch.block_mut();
@@ -14132,9 +14743,9 @@ impl Ext2Fs {
                 };
                 block[pointer * 4..pointer * 4 + 4].copy_from_slice(&after.to_le_bytes());
             }
-            JournalMetadataPlan::Namespace(_) | JournalMetadataPlan::Extent(_) => {
-                return Err(FsError::Invalid)
-            }
+            JournalMetadataPlan::Namespace(_)
+            | JournalMetadataPlan::Extent(_)
+            | JournalMetadataPlan::BatchBlock(_) => return Err(FsError::Invalid),
             JournalMetadataPlan::IndirectData { plan, freeing } => {
                 let after = if freeing { 0 } else { plan.block.phys_block };
                 let end = plan.pointer_offset.checked_add(4).ok_or(FsError::Invalid)?;
@@ -14423,6 +15034,16 @@ impl Ext2Fs {
                 Ok(plan.intent.preimage_hashes[index])
             }
             JournalMetadataPlan::Extent(plan) => {
+                if index >= plan.metadata_count || index >= JOURNAL_MAX_METADATA_BLOCKS {
+                    return Err(FsError::Invalid);
+                }
+                let bs = self.block_size as usize;
+                let start = index.checked_mul(bs).ok_or(FsError::Invalid)?;
+                let end = start.checked_add(bs).ok_or(FsError::Invalid)?;
+                let pre = plan.pre_images.get(start..end).ok_or(FsError::Invalid)?;
+                Ok(Sha256::digest(pre))
+            }
+            JournalMetadataPlan::BatchBlock(plan) => {
                 if index >= plan.metadata_count || index >= JOURNAL_MAX_METADATA_BLOCKS {
                     return Err(FsError::Invalid);
                 }
@@ -14734,6 +15355,29 @@ impl Ext2Fs {
                 rename_old_name: [0; 255],
                 namespace: NamespaceExtra::default(),
                 tree_level: 0,
+                batch_first_logical: 0,
+            },
+            JournalMetadataPlan::BatchBlock(plan) => JournalCommitIntent {
+                kind: ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION,
+                metadata_count: plan.metadata_count as u8,
+                inode_number: plan.inode_number,
+                file_block: (plan.group << 1) | u32::from(plan.is_free),
+                physical: plan.block_count,
+                preimage_hashes,
+                old_inode: plan.old_inode,
+                new_ino: 0,
+                parent_ino: 0,
+                rename_dir_off: 0,
+                rename_rec_len: 0,
+                rename_old_name_len: 0,
+                rename_old_name: [0; 255],
+                namespace: NamespaceExtra::default(),
+                tree_level: 0,
+                batch_first_logical: if plan.metadata_count == 5 {
+                    plan.first_logical
+                } else {
+                    0
+                },
             },
             JournalMetadataPlan::DirectAllocation(plan) | JournalMetadataPlan::DirectFree(plan) => {
                 JournalCommitIntent {
@@ -14752,6 +15396,7 @@ impl Ext2Fs {
                     rename_old_name: [0; 255],
                     namespace: NamespaceExtra::default(),
                     tree_level: 0,
+                    batch_first_logical: 0,
                 }
             }
             JournalMetadataPlan::InodeUpdate {
@@ -14784,6 +15429,7 @@ impl Ext2Fs {
                 rename_old_name: [0; 255],
                 namespace: NamespaceExtra::default(),
                 tree_level: 0,
+                batch_first_logical: 0,
             },
             JournalMetadataPlan::FileCreate(plan) => JournalCommitIntent {
                 kind: ZERO_INTENT_KIND_FILE_CREATE,
@@ -14804,6 +15450,7 @@ impl Ext2Fs {
                 rename_old_name: [0; 255],
                 namespace: NamespaceExtra::default(),
                 tree_level: 0,
+                batch_first_logical: 0,
             },
             JournalMetadataPlan::IndirectRootAllocation(_)
             | JournalMetadataPlan::IndirectRootFree(_)
@@ -14835,11 +15482,16 @@ impl Ext2Fs {
                 rename_old_name: plan.old_name,
                 namespace: NamespaceExtra::default(),
                 tree_level: 0,
+                batch_first_logical: 0,
             },
         }
     }
 
-    fn encode_commit_intent(block: &mut [u8], intent: &JournalCommitIntent) -> Result<(), FsError> {
+    fn encode_commit_intent(
+        block: &mut [u8],
+        intent: &JournalCommitIntent,
+        batch_plan: Option<&BatchBlockJournalPlan<'_>>,
+    ) -> Result<(), FsError> {
         if block.len() < ZERO_INTENT_END {
             return Err(FsError::Invalid);
         }
@@ -14904,6 +15556,33 @@ impl Ext2Fs {
             block[ZERO_INTENT_RENAME_OLD_NAME_OFFSET..ZERO_INTENT_RENAME_OLD_NAME_OFFSET + 255]
                 .copy_from_slice(&intent.rename_old_name);
             block[ZERO_INTENT_FILE_RENAME_END..].fill(0);
+        } else if intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION && intent.metadata_count == 5
+        {
+            let bp = batch_plan.ok_or(FsError::Invalid)?;
+            if block.len() != PAGE_SIZE {
+                return Err(FsError::Invalid);
+            }
+            write_be_u32(
+                block,
+                ZERO_INTENT_BATCH_FIRST_LOGICAL_OFFSET,
+                bp.first_logical,
+            )?;
+            block[ZERO_INTENT_BATCH_SLOT_MASK_OFFSET..ZERO_INTENT_BATCH_PHYS_OFFSET]
+                .copy_from_slice(&bp.slot_mask);
+            let end = if bp.is_free {
+                if bp.old_phys.len() != bp.block_count as usize
+                    || bp.old_phys.len() > EXT3_BATCH_FREE_MAX
+                {
+                    return Err(FsError::Invalid);
+                }
+                for (k, &phys) in bp.old_phys.iter().enumerate() {
+                    write_be_u32(block, ZERO_INTENT_BATCH_PHYS_OFFSET + k * 4, phys)?;
+                }
+                ZERO_INTENT_BATCH_PHYS_OFFSET + bp.old_phys.len() * 4
+            } else {
+                ZERO_INTENT_BATCH_PHYS_OFFSET
+            };
+            block[end..].fill(0);
         } else {
             block[ZERO_INTENT_END..].fill(0);
         }
@@ -16014,7 +16693,11 @@ impl Ext2Fs {
             });
         }
         let intent = Self::intent_for_plan(plan, preimage_hashes);
-        if let Err(error) = Self::encode_commit_intent(commit, &intent) {
+        let batch_plan = match plan {
+            JournalMetadataPlan::BatchBlock(bp) => Some(bp),
+            _ => None,
+        };
+        if let Err(error) = Self::encode_commit_intent(commit, &intent, batch_plan) {
             return Err(JournalTxFailure {
                 error,
                 committed: false,
@@ -16207,7 +16890,18 @@ impl Ext2Fs {
                 poison: true,
             });
         }
-        if !coalesce_device {
+        // Flush the `s_start = 0` journal clear durably on non-coalescing devices
+        // AND whenever freeing a mapping block (`IndirectRootFree` or mapping-level
+        // `tree::DETACH`), because mount-time replay requires the freed mapping
+        // block to remain all-zero; flushing prevents a subsequent allocation from
+        // overwriting that block with nonzero data before `s_start = 0` is durable.
+        let must_flush_clear = !coalesce_device
+            || matches!(plan, JournalMetadataPlan::IndirectRootFree(_))
+            || matches!(
+                plan,
+                JournalMetadataPlan::Tree(t) if t.kind == tree::DETACH && t.edge.level != 0
+            );
+        if must_flush_clear {
             if let Err(error) = self.flush_device() {
                 return Err(JournalTxFailure {
                     error,
@@ -16215,6 +16909,9 @@ impl Ext2Fs {
                     poison: true,
                 });
             }
+            journal.clear_volatile = false;
+        } else {
+            journal.clear_volatile = true;
         }
         journal.next_sequence = next_sequence;
         journal.start = 0;
@@ -16486,6 +17183,23 @@ impl Ext2Fs {
         journal.start = 0;
         journal.tail_logical = journal.first;
         journal.pending_txs = 0;
+        journal.clear_volatile = false;
+        Ok(())
+    }
+
+    fn flush_volatile_journal_clear(&self) -> Result<(), FsError> {
+        if self.dev.is_read_only() {
+            return Ok(());
+        }
+        let mut guard = self.journal.lock();
+        let Some(journal) = guard.as_mut() else {
+            return Ok(());
+        };
+        if !journal.clear_volatile {
+            return Ok(());
+        }
+        self.flush_with_retry()?;
+        journal.clear_volatile = false;
         Ok(())
     }
 
@@ -16591,6 +17305,7 @@ impl Drop for Ext2Fs {
         if !self.io_faulted.load(Ordering::Acquire) && !self.dev.is_read_only() {
             let _ = self.flush_all_dirty_inodes();
             let _ = self.checkpoint_pending_journal_locked();
+            let _ = self.flush_volatile_journal_clear();
         }
         crate::cache::invalidate_fs(self.fs_id);
     }
@@ -17572,6 +18287,7 @@ impl FileSystem for Ext2Fs {
     fn shutdown_sync(&self) -> Result<(), FsError> {
         self.sync()?;
         self.checkpoint_pending_journal_locked()?;
+        self.flush_volatile_journal_clear()?;
         self.ensure_io_healthy()
     }
 
@@ -19588,6 +20304,29 @@ impl Ext2Inode {
                     continue;
                 }
             }
+            if edge.level == 0
+                && fs.block_size as usize == PAGE_SIZE
+                && (raw_guard.mode & EXT2_S_IFMT) == EXT2_S_IFREG
+            {
+                let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+                if let Some(step_size) = self.try_batch_free_blocks_locked(
+                    &fs,
+                    &mut raw_guard,
+                    journal,
+                    inode_target,
+                    edge,
+                    first_freed,
+                    disk_size,
+                    new_size,
+                    now.sec as u32,
+                    &mut scratch,
+                )? {
+                    disk_size = step_size;
+                    flushed_tx = true;
+                    cursor = TreeCursor::new(first_freed, fs.tree_block_limit(), true);
+                    continue;
+                }
+            }
             let committed_raw = *raw_guard;
             let current_size = disk_size;
             let step_size = current_size
@@ -19872,8 +20611,9 @@ impl Ext2Inode {
             }
         }
 
-        for page in &mut pages {
-            let page_offset = u64::from(page.block_index) * PAGE_SIZE as u64;
+        let mut page_idx = 0usize;
+        while page_idx < pages.len() {
+            let page_offset = u64::from(pages[page_idx].block_index) * PAGE_SIZE as u64;
             if page_offset >= saved_logical_size {
                 break;
             }
@@ -19882,6 +20622,126 @@ impl Ext2Inode {
                     break;
                 }
             }
+            let preserve_mapped_cache = self.shared_mmap_count.load(Ordering::Acquire) > 0;
+
+            // Batched 4 KiB Ext3 writeback (already-mapped overwrite coalescing +
+            // multi-block JBD2 allocation batching) for non-extent, non-truncate
+            // flushes without live `MAP_SHARED` mappings.
+            if !preserve_mapped_cache
+                && fs.block_size as usize == PAGE_SIZE
+                && (raw_guard.flags & EXT4_EXTENTS_FL) == 0
+                && truncate_limit.is_none()
+                && (raw_guard.flags
+                    & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL))
+                    == 0
+                && pages.len() - page_idx >= 2
+            {
+                let first_mapped = fs.map_file_block_with_scratch(
+                    &raw_guard,
+                    pages[page_idx].block_index,
+                    scratch,
+                );
+                let batch_res = match first_mapped {
+                    Ok(Some(_)) => self.try_flush_mapped_overwrite_batch_locked(
+                        fs,
+                        &raw_guard,
+                        scratch,
+                        &mut pages[page_idx..],
+                        saved_logical_size,
+                        flush_ts,
+                    ),
+                    Ok(None) => self.try_flush_alloc_batch_locked(
+                        fs,
+                        &mut raw_guard,
+                        &mut journal_guard,
+                        inode_target,
+                        scratch,
+                        &mut pages[page_idx..],
+                        saved_logical_size,
+                        flush_ts,
+                    ),
+                    Err(e) => Err(e),
+                };
+                match batch_res {
+                    Ok(BatchFlushStep::Completed(done)) => {
+                        flushed_tx = true;
+                        for j in 0..done {
+                            let p_off =
+                                u64::from(pages[page_idx + j].block_index) * PAGE_SIZE as u64;
+                            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+                            if let Some((track_end, committed_end)) = track_committed.as_mut() {
+                                let p_end = p_off.saturating_add(p_len as u64);
+                                if p_off <= **committed_end && p_end > **committed_end {
+                                    **committed_end = p_end.min(*track_end);
+                                }
+                            }
+                        }
+                        flushed_count += done;
+                        drain_count = flushed_count;
+                        completed_pages += done;
+                        page_idx += done;
+                        if let Err(error) = fs.ensure_io_healthy() {
+                            flush_err = Some(error);
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(BatchFlushStep::CommittedThenFailed { done, error }) => {
+                        flushed_tx = true;
+                        for j in 0..done {
+                            let p_off =
+                                u64::from(pages[page_idx + j].block_index) * PAGE_SIZE as u64;
+                            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+                            if let Some((track_end, committed_end)) = track_committed.as_mut() {
+                                let p_end = p_off.saturating_add(p_len as u64);
+                                if p_off <= **committed_end && p_end > **committed_end {
+                                    **committed_end = p_end.min(*track_end);
+                                }
+                            }
+                        }
+                        flushed_count += done;
+                        drain_count = flushed_count;
+                        completed_pages += done;
+                        if !fs.io_faulted.load(Ordering::Acquire)
+                            && matches!(
+                                error,
+                                FsError::NoSpace
+                                    | FsError::NoMem
+                                    | FsError::ReadOnly
+                                    | FsError::PermDenied
+                                    | FsError::NotSupported
+                            )
+                        {
+                            recoverable = true;
+                        } else {
+                            fs.io_faulted.store(true, Ordering::Release);
+                        }
+                        flush_err = Some(error);
+                        break;
+                    }
+                    Ok(BatchFlushStep::NotEligible) => {}
+                    Err(error) => {
+                        if !fs.io_faulted.load(Ordering::Acquire)
+                            && matches!(
+                                error,
+                                FsError::NoSpace
+                                    | FsError::NoMem
+                                    | FsError::ReadOnly
+                                    | FsError::PermDenied
+                                    | FsError::NotSupported
+                            )
+                        {
+                            recoverable = true;
+                        } else {
+                            fs.io_faulted.store(true, Ordering::Release);
+                        }
+                        flush_err = Some(error);
+                        break;
+                    }
+                }
+            }
+
+            let page = &mut pages[page_idx];
             let full_page_len = cmp::min(PAGE_SIZE, (saved_logical_size - page_offset) as usize);
             let page_len = match truncate_limit {
                 Some((limit, false, _)) => cmp::min(
@@ -19895,7 +20755,6 @@ impl Ext2Inode {
             // private `self.dirty` copy. Refresh `page.frame` from the resident
             // PAGE_CACHE frame before writeback and skip overwriting live
             // mapped cache bytes on completion so newer mapped writes survive.
-            let preserve_mapped_cache = self.shared_mmap_count.load(Ordering::Acquire) > 0;
             if preserve_mapped_cache {
                 self.overlay_resident_page_cache_locked(
                     page_offset,
@@ -19939,6 +20798,7 @@ impl Ext2Inode {
                         break;
                     }
                     completed_pages += 1;
+                    page_idx += 1;
                 }
                 Err(error) => {
                     if !fs.io_faulted.load(Ordering::Acquire)
@@ -20617,6 +21477,883 @@ impl Ext2Inode {
             None,
             false,
         )
+    }
+
+    fn homes_pairwise_distinct(homes: &[u32]) -> bool {
+        for i in 0..homes.len() {
+            for j in (i + 1)..homes.len() {
+                if homes[i] == homes[j] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Batched Ext3 data-block free for `truncate_mutation_inner` / `unlink`:
+    /// frees all contiguous-in-group allocated blocks within the current leaf
+    /// indirect block (up to `EXT3_BATCH_FREE_MAX` = 512 blocks = 2 MiB) or
+    /// direct pointers (up to 12) in a single 4- or 5-home `BatchBlock` JBD2
+    /// transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn try_batch_free_blocks_locked(
+        &self,
+        fs: &Ext2Fs,
+        raw_guard: &mut Ext2InodeRaw,
+        journal: &mut Ext2Journal,
+        inode_target: InodeWriteTarget,
+        edge: TreeEdge,
+        first_freed: u64,
+        disk_size: u64,
+        new_size: u64,
+        trunc_ts: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<Option<u64>, FsError> {
+        let bs = fs.block_size as usize;
+        if bs != PAGE_SIZE || edge.level != 0 || (raw_guard.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
+            return Ok(None);
+        }
+        let is_direct = edge.parent.is_none();
+        if is_direct && edge.root >= EXT2_NDIR_BLOCKS {
+            return Ok(None);
+        }
+        let sb = *fs.superblock.read();
+        let rel0 = edge
+            .physical
+            .checked_sub(sb.first_data_block)
+            .ok_or(FsError::Invalid)?;
+        let target_group =
+            usize::try_from(rel0 / sb.blocks_per_group).map_err(|_| FsError::Invalid)?;
+        let desc = *fs
+            .group_descs
+            .read()
+            .get(target_group)
+            .ok_or(FsError::Invalid)?;
+        if desc.block_bitmap == 0 || desc.block_bitmap >= fs.blocks_count {
+            return Err(FsError::Invalid);
+        }
+        let gd_target = fs.group_desc_write_target(target_group)?;
+        let (sb_home, sb_off) = fs.superblock_home_target();
+        let mapping_block = edge.parent.map(|(blk, _)| blk);
+        let metadata_count = if mapping_block.is_some() { 5 } else { 4 };
+        let tx_blocks = u32::try_from(metadata_count + 2).map_err(|_| FsError::Invalid)?;
+        if journal
+            .first
+            .checked_add(tx_blocks)
+            .is_none_or(|end| end > journal.max_len)
+        {
+            return Ok(None);
+        }
+        let mut homes = [0u32; JOURNAL_MAX_METADATA_BLOCKS];
+        homes[0] = desc.block_bitmap;
+        homes[1] = gd_target.block;
+        homes[2] = sb_home;
+        if let Some(mblk) = mapping_block {
+            homes[3] = mblk;
+            homes[4] = inode_target.block;
+        } else {
+            homes[3] = inode_target.block;
+        }
+        if !Self::homes_pairwise_distinct(&homes[..metadata_count]) {
+            return Ok(None);
+        }
+
+        let group_offset = u32::try_from(target_group)
+            .map_err(|_| FsError::Invalid)?
+            .checked_mul(sb.blocks_per_group)
+            .ok_or(FsError::Invalid)?;
+        let group_start = sb
+            .first_data_block
+            .checked_add(group_offset)
+            .ok_or(FsError::Invalid)?;
+        let group_blocks = cmp::min(
+            sb.blocks_per_group,
+            sb.blocks_count
+                .checked_sub(group_start)
+                .ok_or(FsError::Invalid)?,
+        );
+        let group_end = group_start
+            .checked_add(group_blocks)
+            .ok_or(FsError::Invalid)?;
+
+        // Avoid allocating optional multi-block batch buffers for 1-block direct
+        // truncations that have nothing to batch.
+        if is_direct {
+            let mut eligible = 0usize;
+            let mut slot = edge.root;
+            loop {
+                if (slot as u64) < first_freed {
+                    break;
+                }
+                let phys = raw_guard.block[slot];
+                if phys != 0 {
+                    if phys < group_start || phys >= group_end {
+                        break;
+                    }
+                    eligible += 1;
+                    if eligible >= 2 {
+                        break;
+                    }
+                }
+                if slot == 0 {
+                    break;
+                }
+                slot -= 1;
+            }
+            if eligible < 2 {
+                return Ok(None);
+            }
+        }
+
+        let mut pre_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
+            Ok(buf) => buf,
+            Err(FsError::NoMem) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut post_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
+            Ok(buf) => buf,
+            Err(FsError::NoMem) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        // Order 0: block bitmap
+        fs.read_physical_block(desc.block_bitmap, &mut pre_images[0..bs])?;
+        if Ext2Fs::bitmap_free_count(&pre_images[0..bs], group_blocks)?
+            != desc.free_blocks_count as u32
+        {
+            return Err(FsError::Invalid);
+        }
+        post_images[0..bs].copy_from_slice(&pre_images[0..bs]);
+
+        let committed_raw = *raw_guard;
+        let mut next_raw = committed_raw;
+        let mut freed_count: u32 = 0;
+        let mut lowest_logical = edge.logical;
+        let mut slot_mask = [0u8; ZERO_INTENT_BATCH_SLOT_MASK_BYTES];
+        let mut old_phys_buf = [0u32; EXT3_BATCH_FREE_MAX];
+
+        if let Some((mblk, start_slot)) = edge.parent {
+            // Order 3: indirect leaf mapping block
+            let map_off = 3 * bs;
+            fs.read_physical_block(mblk, &mut pre_images[map_off..map_off + bs])?;
+            post_images[map_off..map_off + bs].copy_from_slice(&pre_images[map_off..map_off + bs]);
+            let mut slot = start_slot;
+            loop {
+                if (freed_count as usize) >= EXT3_BATCH_FREE_MAX {
+                    break;
+                }
+                let delta = u32::try_from(start_slot - slot).map_err(|_| FsError::Invalid)?;
+                let logical = edge.logical.checked_sub(delta).ok_or(FsError::Invalid)?;
+                if u64::from(logical) < first_freed {
+                    break;
+                }
+                let p_off = map_off + slot * 4;
+                let phys = u32::from_le_bytes(
+                    post_images[p_off..p_off + 4]
+                        .try_into()
+                        .map_err(|_| FsError::Invalid)?,
+                );
+                if phys != 0 {
+                    if phys < group_start || phys >= group_end {
+                        break;
+                    }
+                    if phys >= fs.blocks_count
+                        || journal.contains_physical(phys)
+                        || fs.is_structural_metadata_block(phys)?
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    let bit = usize::try_from(phys - group_start).map_err(|_| FsError::Invalid)?;
+                    let byte_idx = bit / 8;
+                    let mask = 1u8 << (bit % 8);
+                    if (post_images[byte_idx] & mask) == 0 {
+                        return Err(FsError::Invalid);
+                    }
+                    post_images[byte_idx] &= !mask;
+                    post_images[p_off..p_off + 4].fill(0);
+                    slot_mask[slot / 8] |= 1u8 << (slot % 8);
+                    old_phys_buf[freed_count as usize] = phys;
+                    freed_count += 1;
+                    lowest_logical = logical;
+                }
+                if slot == 0 {
+                    break;
+                }
+                slot -= 1;
+            }
+            // Reverse collected physical block numbers so `old_phys` matches
+            // ascending leaf slot order in `slot_mask`.
+            old_phys_buf[..freed_count as usize].reverse();
+        } else {
+            let mut slot = edge.root;
+            loop {
+                if (slot as u64) < first_freed {
+                    break;
+                }
+                let phys = next_raw.block[slot];
+                if phys != 0 {
+                    if phys < group_start || phys >= group_end {
+                        break;
+                    }
+                    if phys >= fs.blocks_count
+                        || journal.contains_physical(phys)
+                        || fs.is_structural_metadata_block(phys)?
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    let bit = usize::try_from(phys - group_start).map_err(|_| FsError::Invalid)?;
+                    let byte_idx = bit / 8;
+                    let mask = 1u8 << (bit % 8);
+                    if (post_images[byte_idx] & mask) == 0 {
+                        return Err(FsError::Invalid);
+                    }
+                    post_images[byte_idx] &= !mask;
+                    next_raw.block[slot] = 0;
+                    freed_count += 1;
+                    lowest_logical = slot as u32;
+                }
+                if slot == 0 {
+                    break;
+                }
+                slot -= 1;
+            }
+        }
+
+        if freed_count < 2 {
+            return Ok(None);
+        }
+
+        let freed_u16 = u16::try_from(freed_count).map_err(|_| FsError::Invalid)?;
+        let sectors = fs.block_size / 512;
+        let delta_sectors = freed_count.checked_mul(sectors).ok_or(FsError::Invalid)?;
+        let step_size = disk_size
+            .min(u64::from(lowest_logical) * (bs as u64))
+            .max(new_size);
+        next_raw.blocks_lo = committed_raw
+            .blocks_lo
+            .checked_sub(delta_sectors)
+            .ok_or(FsError::Invalid)?;
+        next_raw.size_lo = step_size as u32;
+        next_raw.size_high_or_dir_acl = (step_size >> 32) as u32;
+        next_raw.mtime = trunc_ts;
+        next_raw.ctime = trunc_ts;
+
+        // Order 1: group descriptor (patch only the 2-byte free_blocks_count)
+        let new_gd_free = desc
+            .free_blocks_count
+            .checked_add(freed_u16)
+            .ok_or(FsError::Invalid)?;
+        fs.read_physical_block(gd_target.block, &mut pre_images[bs..2 * bs])?;
+        post_images[bs..2 * bs].copy_from_slice(&pre_images[bs..2 * bs]);
+        {
+            let off = bs
+                + gd_target
+                    .offset
+                    .checked_add(core::mem::offset_of!(Ext2GroupDesc, free_blocks_count))
+                    .ok_or(FsError::Invalid)?;
+            let slot = post_images.get_mut(off..off + 2).ok_or(FsError::Invalid)?;
+            if slot != desc.free_blocks_count.to_le_bytes() {
+                return Err(FsError::Invalid);
+            }
+            slot.copy_from_slice(&new_gd_free.to_le_bytes());
+        }
+
+        // Order 2: superblock (patch only the 4-byte free_blocks_count)
+        let new_sb_free = sb
+            .free_blocks_count
+            .checked_add(freed_count)
+            .ok_or(FsError::Invalid)?;
+        fs.read_physical_block(sb_home, &mut pre_images[2 * bs..3 * bs])?;
+        post_images[2 * bs..3 * bs].copy_from_slice(&pre_images[2 * bs..3 * bs]);
+        {
+            let off = 2 * bs
+                + sb_off
+                    .checked_add(core::mem::offset_of!(Ext2Superblock, free_blocks_count))
+                    .ok_or(FsError::Invalid)?;
+            let slot = post_images.get_mut(off..off + 4).ok_or(FsError::Invalid)?;
+            if slot != sb.free_blocks_count.to_le_bytes() {
+                return Err(FsError::Invalid);
+            }
+            slot.copy_from_slice(&new_sb_free.to_le_bytes());
+        }
+
+        // Final order: inode table block
+        let ino_off = (metadata_count - 1) * bs;
+        fs.read_physical_block(inode_target.block, &mut pre_images[ino_off..ino_off + bs])?;
+        post_images[ino_off..ino_off + bs].copy_from_slice(&pre_images[ino_off..ino_off + bs]);
+        Ext2Fs::replace_inode_in_block(
+            &mut post_images[ino_off..ino_off + bs],
+            inode_target,
+            &next_raw,
+        )?;
+
+        let plan = BatchBlockJournalPlan {
+            inode_number: self.ino,
+            old_inode: committed_raw,
+            metadata_count,
+            homes,
+            post_images: &post_images[..metadata_count * bs],
+            pre_images: &pre_images[..metadata_count * bs],
+            group: u32::try_from(target_group).map_err(|_| FsError::Invalid)?,
+            block_count: freed_count,
+            is_free: true,
+            first_logical: if mapping_block.is_some() {
+                lowest_logical
+            } else {
+                0
+            },
+            slot_mask,
+            old_phys: if mapping_block.is_some() {
+                &old_phys_buf[..freed_count as usize]
+            } else {
+                &[]
+            },
+        };
+        let result = fs.commit_metadata_transaction(
+            journal,
+            JournalMetadataPlan::BatchBlock(&plan),
+            scratch,
+        );
+        if !result.as_ref().is_err_and(|failure| !failure.committed) {
+            fs.superblock.write().free_blocks_count = new_sb_free;
+            fs.group_descs.write()[target_group].free_blocks_count = new_gd_free;
+        }
+        self.finish_truncate_step(fs, raw_guard, next_raw, disk_size, step_size, result)?;
+        Ok(Some(step_size))
+    }
+
+    /// Coalesced overwrite of `>= 2` consecutive already-mapped full dirty pages
+    /// when inode metadata (size/mtime/ctime) is already up-to-date: writes all
+    /// data blocks and issues a single durability barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flush_mapped_overwrite_batch_locked(
+        &self,
+        fs: &Ext2Fs,
+        raw_guard: &Ext2InodeRaw,
+        scratch: &mut Ext2MutationScratch,
+        pages: &mut [Ext2DirtyPage],
+        saved_logical_size: u64,
+        flush_ts: u32,
+    ) -> Result<BatchFlushStep, FsError> {
+        if !fs.dev.supports_coalesced_write() || fs.block_size as usize != PAGE_SIZE {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+        let committed_raw = *raw_guard;
+        let mut phys_blocks = [0u32; EXT3_BATCH_DATA_MAX];
+        let mut batch_len = 0usize;
+        let mut planned_max_end = 0u64;
+        let limit = cmp::min(pages.len(), EXT3_BATCH_DATA_MAX);
+        for page in pages.iter().take(limit) {
+            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+            if p_off >= saved_logical_size {
+                break;
+            }
+            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+            if p_len != PAGE_SIZE {
+                break;
+            }
+            let Some(phys) =
+                fs.map_file_block_with_scratch(&committed_raw, page.block_index, scratch)?
+            else {
+                break;
+            };
+            phys_blocks[batch_len] = phys;
+            planned_max_end = planned_max_end.max(p_off + PAGE_SIZE as u64);
+            batch_len += 1;
+        }
+        if batch_len < 2 {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+
+        // If inode metadata (size/mtime/ctime) needs updating, let the existing
+        // ordered single-page path commit the first page's `InodeUpdate` (which
+        // prepares metadata before submitting data so `NoMem` remains retryable).
+        // Subsequent mapped pages in the same flush share the updated inode
+        // metadata and coalesce here with a single durability barrier.
+        let on_disk_size = if committed_raw.mode & EXT2_S_IFMT == EXT2_S_IFREG {
+            ((committed_raw.size_high_or_dir_acl as u64) << 32) | u64::from(committed_raw.size_lo)
+        } else {
+            u64::from(committed_raw.size_lo)
+        };
+        let published_size = on_disk_size.max(planned_max_end);
+        let mut next_raw = committed_raw;
+        next_raw.size_lo = published_size as u32;
+        next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+        next_raw.mtime = flush_ts;
+        next_raw.ctime = flush_ts;
+        if Ext2Fs::inode_bytes(&next_raw) != Ext2Fs::inode_bytes(&committed_raw) {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+
+        let mut written = 0usize;
+        let mut deferred_nomem = false;
+        for i in 0..batch_len {
+            match fs.write_block(phys_blocks[i], pages[i].frame.as_slice()) {
+                Ok(()) => {
+                    written = i + 1;
+                }
+                Err(FsError::NoMem) if i == 0 => {
+                    // Pre-submission OOM before any block reached storage: keep
+                    // the filesystem healthy and all pages retryable.
+                    return Err(FsError::NoMem);
+                }
+                Err(FsError::NoMem) => {
+                    // Stabilize and publish the already-written prefix `0..written`
+                    // without faulting the filesystem so the unwritten suffix can
+                    // be restored to `self.dirty` for retry.
+                    deferred_nomem = true;
+                    break;
+                }
+                Err(error) => {
+                    fs.io_faulted.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+        }
+
+        if let Err(error) = fs.flush_device() {
+            fs.io_faulted.store(true, Ordering::Release);
+            return Err(error);
+        }
+
+        for page in pages.iter().take(written) {
+            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+            self.publish_cached_write_inner(p_off, page.frame.as_slice(), false, true);
+        }
+        if deferred_nomem {
+            return Ok(BatchFlushStep::CommittedThenFailed {
+                done: written,
+                error: FsError::NoMem,
+            });
+        }
+        Ok(BatchFlushStep::Completed(written))
+    }
+
+    /// Batched Ext3 multi-block allocation for `>= 2` consecutive unallocated dirty
+    /// pages sharing either direct slots (`0..12`) or a single indirect leaf block:
+    /// writes all ordered data blocks first, then commits one 4- or 5-home
+    /// `BatchBlock` JBD2 transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flush_alloc_batch_locked(
+        &self,
+        fs: &Ext2Fs,
+        raw_guard: &mut Ext2InodeRaw,
+        journal_guard: &mut Option<Ext2Journal>,
+        inode_target: InodeWriteTarget,
+        scratch: &mut Ext2MutationScratch,
+        pages: &mut [Ext2DirtyPage],
+        saved_logical_size: u64,
+        flush_ts: u32,
+    ) -> Result<BatchFlushStep, FsError> {
+        let bs = fs.block_size as usize;
+        if bs != PAGE_SIZE || pages.len() < 2 {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+        let first_fb = pages[0].block_index;
+        {
+            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+            fs.ensure_tree_path(self, raw_guard, first_fb, journal, scratch, Some(flush_ts))?;
+        }
+
+        let committed_raw = *raw_guard;
+        let ptrs_per_block = bs / 4;
+        let (mapping_block, first_slot, pre_map_opt) = if (first_fb as usize) < EXT2_NDIR_BLOCKS {
+            (None, first_fb as usize, None)
+        } else {
+            let edge = fs.tree_edge(&committed_raw, first_fb, 0, &[], &[], scratch)?;
+            let Some((mblk, slot)) = edge.parent else {
+                return Ok(BatchFlushStep::NotEligible);
+            };
+            let mut pre_map = match Ext2BlockBuf::try_new_zeroed_no_oom(bs) {
+                Ok(buf) => buf,
+                Err(FsError::NoMem) => return Ok(BatchFlushStep::NotEligible),
+                Err(err) => return Err(err),
+            };
+            fs.read_physical_block(mblk, &mut pre_map)?;
+            (Some(mblk), slot, Some(pre_map))
+        };
+
+        let mut cand_len = 0usize;
+        let max_cand = cmp::min(pages.len(), EXT3_BATCH_DATA_MAX);
+        for j in 0..max_cand {
+            let expected_fb = match first_fb.checked_add(j as u32) {
+                Some(fb) => fb,
+                None => break,
+            };
+            if pages[j].block_index != expected_fb {
+                break;
+            }
+            let p_off = u64::from(expected_fb) * PAGE_SIZE as u64;
+            if p_off >= saved_logical_size {
+                break;
+            }
+            if let Some(ref pre_map) = pre_map_opt {
+                let slot = first_slot + j;
+                if slot >= ptrs_per_block {
+                    break;
+                }
+                let existing = u32::from_le_bytes(
+                    pre_map[slot * 4..slot * 4 + 4]
+                        .try_into()
+                        .map_err(|_| FsError::Invalid)?,
+                );
+                if existing != 0 {
+                    break;
+                }
+            } else {
+                let slot = expected_fb as usize;
+                if slot >= EXT2_NDIR_BLOCKS || committed_raw.block[slot] != 0 {
+                    break;
+                }
+            }
+            cand_len += 1;
+        }
+        if cand_len < 2 {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+
+        let sb = *fs.superblock.read();
+        let groups_count = sb
+            .blocks_count
+            .checked_sub(sb.first_data_block)
+            .ok_or(FsError::Invalid)?
+            .checked_add(sb.blocks_per_group - 1)
+            .ok_or(FsError::Invalid)?
+            / sb.blocks_per_group;
+        let (sb_home, sb_off) = fs.superblock_home_target();
+        let metadata_count = if mapping_block.is_some() { 5 } else { 4 };
+        let tx_blocks = u32::try_from(metadata_count + 2).map_err(|_| FsError::Invalid)?;
+        {
+            let journal_ref = journal_guard.as_ref().ok_or(FsError::ReadOnly)?;
+            if journal_ref
+                .first
+                .checked_add(tx_blocks)
+                .is_none_or(|end| end > journal_ref.max_len)
+            {
+                return Ok(BatchFlushStep::NotEligible);
+            }
+            // When a delayed epoch is already active and can still absorb a
+            // direct allocation without forcing an eager checkpoint, fall back
+            // to the single-block `DirectAllocation` path so a pre-submission
+            // `NoMem` on an otherwise-unnecessary checkpoint cannot poison the
+            // mount and drop buffered writes.
+            if mapping_block.is_none()
+                && journal_ref.pending_txs > 0
+                && journal_ref.pending_txs < PENDING_CHECKPOINT_MAX_TXS
+                && journal_ref
+                    .tail_logical
+                    .checked_add(tx_blocks)
+                    .is_some_and(|end| end <= journal_ref.max_len)
+            {
+                return Ok(BatchFlushStep::NotEligible);
+            }
+        }
+
+        // Pick one block group with >= 2 free blocks and pairwise-distinct homes.
+        let mut chosen: Option<(
+            usize,
+            Ext2GroupDesc,
+            GroupDescWriteTarget,
+            [u32; JOURNAL_MAX_METADATA_BLOCKS],
+        )> = None;
+        {
+            let group_descs = fs.group_descs.read();
+            if groups_count as usize > group_descs.len() {
+                return Err(FsError::Invalid);
+            }
+            for g in 0..groups_count as usize {
+                let desc = group_descs[g];
+                if desc.free_blocks_count < 2 {
+                    continue;
+                }
+                if desc.block_bitmap == 0 || desc.block_bitmap >= fs.blocks_count {
+                    return Err(FsError::Invalid);
+                }
+                let gd_target = fs.group_desc_write_target(g)?;
+                let mut homes = [0u32; JOURNAL_MAX_METADATA_BLOCKS];
+                homes[0] = desc.block_bitmap;
+                homes[1] = gd_target.block;
+                homes[2] = sb_home;
+                if let Some(mblk) = mapping_block {
+                    homes[3] = mblk;
+                    homes[4] = inode_target.block;
+                } else {
+                    homes[3] = inode_target.block;
+                }
+                if Self::homes_pairwise_distinct(&homes[..metadata_count]) {
+                    chosen = Some((g, desc, gd_target, homes));
+                    break;
+                }
+            }
+        }
+        let Some((target_group, desc, gd_target, homes)) = chosen else {
+            return Ok(BatchFlushStep::NotEligible);
+        };
+
+        let group_offset = u32::try_from(target_group)
+            .map_err(|_| FsError::Invalid)?
+            .checked_mul(sb.blocks_per_group)
+            .ok_or(FsError::Invalid)?;
+        let group_start = sb
+            .first_data_block
+            .checked_add(group_offset)
+            .ok_or(FsError::Invalid)?;
+        let group_blocks = cmp::min(
+            sb.blocks_per_group,
+            sb.blocks_count
+                .checked_sub(group_start)
+                .ok_or(FsError::Invalid)?,
+        );
+
+        let mut pre_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
+            Ok(buf) => buf,
+            Err(FsError::NoMem) => return Ok(BatchFlushStep::NotEligible),
+            Err(err) => return Err(err),
+        };
+        let mut post_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
+            Ok(buf) => buf,
+            Err(FsError::NoMem) => return Ok(BatchFlushStep::NotEligible),
+            Err(err) => return Err(err),
+        };
+
+        // Order 0: block bitmap
+        fs.read_physical_block(desc.block_bitmap, &mut pre_images[0..bs])?;
+        if Ext2Fs::bitmap_free_count(&pre_images[0..bs], group_blocks)?
+            != desc.free_blocks_count as u32
+        {
+            return Err(FsError::Invalid);
+        }
+        post_images[0..bs].copy_from_slice(&pre_images[0..bs]);
+
+        let journal_ref = journal_guard.as_ref().ok_or(FsError::ReadOnly)?;
+        let mut alloc_phys = [0u32; EXT3_BATCH_DATA_MAX];
+        let mut alloc_count = 0usize;
+        let max_want = cmp::min(cand_len, desc.free_blocks_count as usize);
+        let bitmap_bytes = usize::try_from((group_blocks + 7) / 8).map_err(|_| FsError::Invalid)?;
+        for byte_idx in 0..bitmap_bytes {
+            if alloc_count >= max_want {
+                break;
+            }
+            let valid_bits = if byte_idx + 1 == bitmap_bytes && group_blocks % 8 != 0 {
+                group_blocks % 8
+            } else {
+                8
+            };
+            let valid_mask = if valid_bits == 8 {
+                u8::MAX
+            } else {
+                (1u8 << valid_bits) - 1
+            };
+            let mut free_bits = !post_images[byte_idx] & valid_mask;
+            while free_bits != 0 && alloc_count < max_want {
+                let bit_in_byte = free_bits.trailing_zeros();
+                let bit_mask = 1u8 << bit_in_byte;
+                free_bits &= !bit_mask;
+                let bit = u32::try_from(byte_idx)
+                    .ok()
+                    .and_then(|b| b.checked_mul(8))
+                    .and_then(|base| base.checked_add(bit_in_byte))
+                    .ok_or(FsError::Invalid)?;
+                let phys = group_start.checked_add(bit).ok_or(FsError::Invalid)?;
+                if phys == 0
+                    || phys >= fs.blocks_count
+                    || committed_raw.block.contains(&phys)
+                    || journal_ref.contains_physical(phys)
+                    || fs.is_structural_metadata_block(phys)?
+                {
+                    return Err(FsError::Invalid);
+                }
+                post_images[byte_idx] |= bit_mask;
+                alloc_phys[alloc_count] = phys;
+                alloc_count += 1;
+            }
+        }
+        if alloc_count < 2 {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+        // If a direct allocation batch only covers a prefix of the remaining
+        // direct dirty pages (for example, sparse direct pages `[0, 1, 3]` or
+        // a nearly full block group) and the delayed `DirectAllocation` path
+        // can still absorb a direct transaction without checkpointing, fall
+        // back so an eager batch checkpoint cannot poison the mount on a
+        // pre-submission `NoMem` and drop the remaining direct writes.
+        if mapping_block.is_none()
+            && alloc_count < pages.len()
+            && (pages[alloc_count].block_index as usize) < EXT2_NDIR_BLOCKS
+            && u64::from(pages[alloc_count].block_index) * (PAGE_SIZE as u64) < saved_logical_size
+            && journal_ref.pending_txs < PENDING_CHECKPOINT_MAX_TXS
+            && journal_ref
+                .tail_logical
+                .checked_add(tx_blocks)
+                .is_some_and(|end| end <= journal_ref.max_len)
+        {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+        let alloc_u32 = u32::try_from(alloc_count).map_err(|_| FsError::Invalid)?;
+        if fs.check_allocation_budget(alloc_u32).is_err() {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+
+        // Ordered-data rule: write all newly allocated data blocks BEFORE
+        // submitting the JBD2 metadata transaction.
+        let mut max_end = 0u64;
+        for i in 0..alloc_count {
+            let p_off = u64::from(pages[i].block_index) * PAGE_SIZE as u64;
+            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+            let write_res = if p_len == PAGE_SIZE {
+                fs.write_block(alloc_phys[i], pages[i].frame.as_slice())
+            } else {
+                let buf = scratch.block_mut();
+                buf.fill(0);
+                buf[..p_len].copy_from_slice(&pages[i].frame.as_slice()[..p_len]);
+                fs.write_block(alloc_phys[i], buf)
+            };
+            if let Err(error) = write_res {
+                if error != FsError::NoMem {
+                    fs.io_faulted.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
+            max_end = max_end.max(p_off + p_len as u64);
+        }
+
+        let on_disk_size = if committed_raw.mode & EXT2_S_IFMT == EXT2_S_IFREG {
+            ((committed_raw.size_high_or_dir_acl as u64) << 32) | u64::from(committed_raw.size_lo)
+        } else {
+            u64::from(committed_raw.size_lo)
+        };
+        let published_size = on_disk_size.max(max_end);
+        let sectors = fs.block_size / 512;
+        let delta_sectors = alloc_u32.checked_mul(sectors).ok_or(FsError::Invalid)?;
+        let mut next_raw = committed_raw;
+        next_raw.blocks_lo = committed_raw
+            .blocks_lo
+            .checked_add(delta_sectors)
+            .ok_or(FsError::Invalid)?;
+        next_raw.size_lo = published_size as u32;
+        next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+        next_raw.mtime = flush_ts;
+        next_raw.ctime = flush_ts;
+
+        let mut slot_mask = [0u8; ZERO_INTENT_BATCH_SLOT_MASK_BYTES];
+        if let Some(pre_map) = pre_map_opt {
+            let map_off = 3 * bs;
+            pre_images[map_off..map_off + bs].copy_from_slice(&pre_map);
+            post_images[map_off..map_off + bs].copy_from_slice(&pre_map);
+            for i in 0..alloc_count {
+                let slot = first_slot + i;
+                let p_off = map_off + slot * 4;
+                post_images[p_off..p_off + 4].copy_from_slice(&alloc_phys[i].to_le_bytes());
+                slot_mask[slot / 8] |= 1u8 << (slot % 8);
+            }
+        } else {
+            for i in 0..alloc_count {
+                let slot = (first_fb as usize) + i;
+                next_raw.block[slot] = alloc_phys[i];
+            }
+        }
+
+        // Order 1: group descriptor (patch only the 2-byte free_blocks_count)
+        let alloc_u16 = u16::try_from(alloc_count).map_err(|_| FsError::Invalid)?;
+        let new_gd_free = desc
+            .free_blocks_count
+            .checked_sub(alloc_u16)
+            .ok_or(FsError::Invalid)?;
+        fs.read_physical_block(gd_target.block, &mut pre_images[bs..2 * bs])?;
+        post_images[bs..2 * bs].copy_from_slice(&pre_images[bs..2 * bs]);
+        {
+            let off = bs
+                + gd_target
+                    .offset
+                    .checked_add(core::mem::offset_of!(Ext2GroupDesc, free_blocks_count))
+                    .ok_or(FsError::Invalid)?;
+            let slot = post_images.get_mut(off..off + 2).ok_or(FsError::Invalid)?;
+            if slot != desc.free_blocks_count.to_le_bytes() {
+                return Err(FsError::Invalid);
+            }
+            slot.copy_from_slice(&new_gd_free.to_le_bytes());
+        }
+
+        // Order 2: superblock (patch only the 4-byte free_blocks_count)
+        let new_sb_free = sb
+            .free_blocks_count
+            .checked_sub(alloc_u32)
+            .ok_or(FsError::Invalid)?;
+        fs.read_physical_block(sb_home, &mut pre_images[2 * bs..3 * bs])?;
+        post_images[2 * bs..3 * bs].copy_from_slice(&pre_images[2 * bs..3 * bs]);
+        {
+            let off = 2 * bs
+                + sb_off
+                    .checked_add(core::mem::offset_of!(Ext2Superblock, free_blocks_count))
+                    .ok_or(FsError::Invalid)?;
+            let slot = post_images.get_mut(off..off + 4).ok_or(FsError::Invalid)?;
+            if slot != sb.free_blocks_count.to_le_bytes() {
+                return Err(FsError::Invalid);
+            }
+            slot.copy_from_slice(&new_sb_free.to_le_bytes());
+        }
+
+        // Final order: inode table block
+        let ino_off = (metadata_count - 1) * bs;
+        fs.read_physical_block(inode_target.block, &mut pre_images[ino_off..ino_off + bs])?;
+        post_images[ino_off..ino_off + bs].copy_from_slice(&pre_images[ino_off..ino_off + bs]);
+        Ext2Fs::replace_inode_in_block(
+            &mut post_images[ino_off..ino_off + bs],
+            inode_target,
+            &next_raw,
+        )?;
+
+        let plan = BatchBlockJournalPlan {
+            inode_number: self.ino,
+            old_inode: committed_raw,
+            metadata_count,
+            homes,
+            post_images: &post_images[..metadata_count * bs],
+            pre_images: &pre_images[..metadata_count * bs],
+            group: u32::try_from(target_group).map_err(|_| FsError::Invalid)?,
+            block_count: alloc_u32,
+            is_free: false,
+            first_logical: if mapping_block.is_some() { first_fb } else { 0 },
+            slot_mask,
+            old_phys: &[],
+        };
+        let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+        let tx_res = fs.commit_metadata_transaction(
+            journal,
+            JournalMetadataPlan::BatchBlock(&plan),
+            scratch,
+        );
+        let tx_failure = match tx_res {
+            Ok(()) => None,
+            Err(failure) if failure.committed => Some(failure),
+            Err(failure) => {
+                if failure.poison {
+                    fs.io_faulted.store(true, Ordering::Release);
+                }
+                return Err(failure.error);
+            }
+        };
+
+        fs.superblock.write().free_blocks_count = new_sb_free;
+        fs.group_descs.write()[target_group].free_blocks_count = new_gd_free;
+        *raw_guard = next_raw;
+        let logical_size = self.size.load(Ordering::Acquire).max(published_size);
+        self.size.store(logical_size, Ordering::Release);
+        for page in pages.iter().take(alloc_count) {
+            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+            self.publish_cached_write_inner(p_off, &page.frame.as_slice()[..p_len], false, true);
+        }
+        if let Some(failure) = tx_failure {
+            if failure.poison {
+                fs.io_faulted.store(true, Ordering::Release);
+            }
+            return Ok(BatchFlushStep::CommittedThenFailed {
+                done: alloc_count,
+                error: failure.error,
+            });
+        }
+        Ok(BatchFlushStep::Completed(alloc_count))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21324,6 +23061,11 @@ impl Inode for Ext2Inode {
     }
 
     fn mmap_shared_attach(&self) {
+        // Serialize new MAP_SHARED attachment with buffered writeback so a
+        // mapping cannot attach and store into resident pages mid-flush while
+        // `flush_dirty_holding_write_lock_with_scratch` holds `write_lock`
+        // with a cached `shared_mmap_count == 0` snapshot.
+        let _write_guard = self.write_lock.lock();
         let _ = self
             .shared_mmap_count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
@@ -23724,5 +25466,247 @@ mod ext2_fastpath_tests {
         let final_dst = fs.lookup(&sub, "dest_overwrite").unwrap();
         assert_eq!(final_dst.ino(), alias_after.ino());
         assert_eq!(final_dst.stat().unwrap().nlink, 1);
+    }
+
+    #[test]
+    fn ext3_batched_alloc_overwrite_truncate_and_crash_recovery() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let creds = topology.setup(0, 0);
+
+        let initial_free = fs.superblock.read().free_blocks_count;
+        let file = fs
+            .create(&root, "batch.bin", FileMode::regular(0o644), &creds)
+            .unwrap();
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        let pre_direct_snap = dev.durable_snapshot();
+
+        // 1a) Write 12 direct pages in a single BatchBlock JBD2 transaction, then
+        // simulate a power loss AFTER commit (Flush #2) and BEFORE checkpoint (Flush #3)
+        // by combining the pre-alloc home blocks with the ordered data blocks and
+        // committed JBD2 journal region.
+        const PAGES: usize = 24;
+        let seq_before_alloc = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let mut page_buf = [0u8; PAGE_SIZE];
+        for i in 0..EXT2_NDIR_BLOCKS {
+            page_buf.fill((i as u8).wrapping_mul(17).wrapping_add(3));
+            assert_eq!(
+                file.write_buffered_at((i * PAGE_SIZE) as u64, &page_buf),
+                Ok(PAGE_SIZE)
+            );
+        }
+        fs.sync().unwrap();
+        let seq_after_direct = fs.journal.lock().as_ref().unwrap().next_sequence;
+        assert_eq!(
+            seq_after_direct.wrapping_sub(seq_before_alloc),
+            1,
+            "12 direct blocks must commit in exactly 1 BatchBlock JBD2 tx"
+        );
+        {
+            let post_direct = dev.durable_snapshot();
+            let mut crash_before_ckpt = pre_direct_snap.clone();
+            let data_start = FIRST_FREE_BLOCK as usize * BLK;
+            let data_end = (FIRST_FREE_BLOCK as usize + EXT2_NDIR_BLOCKS) * BLK;
+            crash_before_ckpt[data_start..data_end]
+                .copy_from_slice(&post_direct[data_start..data_end]);
+            let j_start = JOURNAL_FIRST_PHYS as usize * BLK;
+            let j_end = (JOURNAL_FIRST_PHYS + JOURNAL_LEN) as usize * BLK;
+            crash_before_ckpt[j_start..j_end].copy_from_slice(&post_direct[j_start..j_end]);
+            let rec =
+                Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(crash_before_ckpt)).unwrap())
+                    .unwrap();
+            let rroot = rec.root_inode();
+            let rfile = rec.lookup(&rroot, "batch.bin").unwrap();
+            assert_eq!(
+                rfile.stat().unwrap().size,
+                (EXT2_NDIR_BLOCKS * PAGE_SIZE) as u64
+            );
+            assert_eq!(
+                rec.superblock.read().free_blocks_count,
+                initial_free - EXT2_NDIR_BLOCKS as u32
+            );
+            let mut verify = [0u8; PAGE_SIZE];
+            for i in 0..EXT2_NDIR_BLOCKS {
+                assert_eq!(
+                    rfile.read_at((i * PAGE_SIZE) as u64, &mut verify),
+                    Ok(PAGE_SIZE)
+                );
+                let expected = (i as u8).wrapping_mul(17).wrapping_add(3);
+                assert!(verify.iter().all(|&b| b == expected));
+            }
+        }
+
+        // 1b) Write 12 more pages (indirect root + 12 indirect leaf blocks).
+        // Total for all 24 pages must be <= 4 JBD2 transactions (1 direct batch +
+        // 1 indirect root alloc + 1 indirect batch), NOT 25 single-block transactions.
+        for i in EXT2_NDIR_BLOCKS..PAGES {
+            page_buf.fill((i as u8).wrapping_mul(17).wrapping_add(3));
+            assert_eq!(
+                file.write_buffered_at((i * PAGE_SIZE) as u64, &page_buf),
+                Ok(PAGE_SIZE)
+            );
+        }
+        fs.sync().unwrap();
+        let seq_after_alloc = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let alloc_txs = seq_after_alloc.wrapping_sub(seq_before_alloc);
+        assert!(
+            alloc_txs <= 4,
+            "expected <= 4 JBD2 txs for 24-block batched alloc, got {alloc_txs}"
+        );
+        // 24 data blocks + 1 single-indirect block = 25 blocks consumed.
+        assert_eq!(
+            fs.superblock.read().free_blocks_count,
+            initial_free - (PAGES as u32 + 1)
+        );
+
+        // Verify byte-for-byte persistence after clean remount (which also replays
+        // the last committed 5-home BatchBlock transaction when s_start=1 is durable).
+        let snap1 = dev.durable_snapshot();
+        {
+            // Adversarial check: corrupting an unchanged byte in the on-disk block
+            // bitmap (block 2) must fail torn-sector checkpoint validation rather
+            // than silently overwriting a damaged home during BatchBlock replay.
+            let mut corrupted = snap1.clone();
+            corrupted[2 * BLK + BLK - 1] ^= 0x80;
+            assert!(
+                matches!(
+                    Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(corrupted)).unwrap()),
+                    Err(FsError::NotSupported)
+                ),
+                "BatchBlock replay must reject damaged on-disk bitmap sectors"
+            );
+
+            let remount =
+                Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap1)).unwrap()).unwrap();
+            let rroot = remount.root_inode();
+            let rfile = remount.lookup(&rroot, "batch.bin").unwrap();
+            assert_eq!(rfile.stat().unwrap().size, (PAGES * PAGE_SIZE) as u64);
+            let mut verify = [0u8; PAGE_SIZE];
+            for i in 0..PAGES {
+                assert_eq!(
+                    rfile.read_at((i * PAGE_SIZE) as u64, &mut verify),
+                    Ok(PAGE_SIZE)
+                );
+                let expected = (i as u8).wrapping_mul(17).wrapping_add(3);
+                assert!(verify.iter().all(|&b| b == expected));
+            }
+        }
+
+        // 2) Coalesced overwrite of all 24 already-mapped pages must issue <= 4 flushes
+        // (1 flush if timestamps unchanged, or 1 InodeUpdate tx <= 4 flushes), NOT 24 flushes.
+        let flushes_before_ow = dev.flushes.load(Ordering::Acquire);
+        for i in 0..PAGES {
+            page_buf.fill((i as u8).wrapping_mul(29).wrapping_add(5));
+            assert_eq!(
+                file.write_buffered_at((i * PAGE_SIZE) as u64, &page_buf),
+                Ok(PAGE_SIZE)
+            );
+        }
+        fs.sync().unwrap();
+        let ow_flushes = dev.flushes.load(Ordering::Acquire) - flushes_before_ow;
+        assert!(
+            ow_flushes <= 4,
+            "expected <= 4 flushes for 24-block coalesced overwrite, got {ow_flushes}"
+        );
+
+        let snap2 = dev.durable_snapshot();
+        {
+            let remount =
+                Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap2)).unwrap()).unwrap();
+            let rroot = remount.root_inode();
+            let rfile = remount.lookup(&rroot, "batch.bin").unwrap();
+            let mut verify = [0u8; PAGE_SIZE];
+            for i in 0..PAGES {
+                assert_eq!(
+                    rfile.read_at((i * PAGE_SIZE) as u64, &mut verify),
+                    Ok(PAGE_SIZE)
+                );
+                let expected = (i as u8).wrapping_mul(29).wrapping_add(5);
+                assert!(verify.iter().all(|&b| b == expected));
+            }
+        }
+
+        // 3a) Batched truncate from 24 pages down to 12 direct pages frees the 12
+        // indirect leaf blocks + 1 indirect root in <= 3 JBD2 txs.
+        let seq_before_trunc = fs.journal.lock().as_ref().unwrap().next_sequence;
+        file.truncate((EXT2_NDIR_BLOCKS * PAGE_SIZE) as u64)
+            .unwrap();
+        let seq_after_ind_trunc = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let ind_trunc_txs = seq_after_ind_trunc.wrapping_sub(seq_before_trunc);
+        assert!(
+            ind_trunc_txs <= 3,
+            "expected <= 3 JBD2 txs for 12-block indirect truncate, got {ind_trunc_txs}"
+        );
+        assert_eq!(
+            fs.superblock.read().free_blocks_count,
+            initial_free - EXT2_NDIR_BLOCKS as u32
+        );
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        let pre_direct_free_snap = dev.durable_snapshot();
+
+        // 3b) Batched truncate(0) frees all 12 direct blocks in a single 4-home
+        // BatchBlock free transaction. Capture the crash snapshot immediately
+        // after commit (before checkpoint) and verify mount-time replay clears
+        // all 12 direct pointers and restores `free_blocks_count == initial_free`.
+        let seq_before_dir_free = fs.journal.lock().as_ref().unwrap().next_sequence;
+        file.truncate(0).unwrap();
+        let seq_after_dir_free = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let dir_free_txs = seq_after_dir_free.wrapping_sub(seq_before_dir_free);
+        assert_eq!(
+            dir_free_txs, 1,
+            "expected 1 JBD2 tx for 12-block direct batch truncate(0), got {dir_free_txs}"
+        );
+        assert_eq!(fs.superblock.read().free_blocks_count, initial_free);
+        assert_eq!(file.stat().unwrap().size, 0);
+
+        let snap3 = dev.durable_snapshot();
+        {
+            // Simulate power loss after commit of the 4-home direct BatchBlock
+            // free and BEFORE its checkpoint writes hit the home blocks.
+            let mut crash_before_free_ckpt = pre_direct_free_snap.clone();
+            let j_start = JOURNAL_FIRST_PHYS as usize * BLK;
+            let j_end = (JOURNAL_FIRST_PHYS + JOURNAL_LEN) as usize * BLK;
+            crash_before_free_ckpt[j_start..j_end].copy_from_slice(&snap3[j_start..j_end]);
+            let rec = Ext2Fs::mount(
+                Arc::try_new(CoalescingCrashDevice::new(crash_before_free_ckpt)).unwrap(),
+            )
+            .unwrap();
+            let rroot = rec.root_inode();
+            let rfile = rec.lookup(&rroot, "batch.bin").unwrap();
+            assert_eq!(rfile.stat().unwrap().size, 0);
+            assert_eq!(rec.superblock.read().free_blocks_count, initial_free);
+
+            // Also verify already-checkpointed post-truncate remount consistency.
+            let remount =
+                Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap3)).unwrap()).unwrap();
+            let rroot = remount.root_inode();
+            let rfile = remount.lookup(&rroot, "batch.bin").unwrap();
+            assert_eq!(rfile.stat().unwrap().size, 0);
+            assert_eq!(remount.superblock.read().free_blocks_count, initial_free);
+        }
+
+        // 4) Writing two adjacent dirty pages to an empty file and calling
+        // `shutdown_sync()` directly (with no intervening `sync()`) must make
+        // the `s_start = 0` journal clear durable on coalescing devices.
+        for i in 0..2 {
+            page_buf.fill((i as u8).wrapping_mul(41).wrapping_add(11));
+            assert_eq!(
+                file.write_buffered_at((i * PAGE_SIZE) as u64, &page_buf),
+                Ok(PAGE_SIZE)
+            );
+        }
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        let snap_shutdown = dev.durable_snapshot();
+        let jsb_off = JOURNAL_FIRST_PHYS as usize * BLK;
+        let s_start_after_shutdown =
+            read_be_u32(&snap_shutdown[jsb_off..jsb_off + BLK], 28).unwrap();
+        assert_eq!(
+            s_start_after_shutdown, 0,
+            "shutdown_sync() must make s_start == 0 durable after batched direct alloc"
+        );
     }
 }
