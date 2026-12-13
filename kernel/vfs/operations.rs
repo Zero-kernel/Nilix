@@ -4276,7 +4276,7 @@ impl Vfs {
                 else {
                     return Ok(None);
                 };
-                if all_static {
+                if all_static && (!require_all_volatile || all_volatile) {
                     insert_open_path_cache(
                         seq,
                         view.epoch,
