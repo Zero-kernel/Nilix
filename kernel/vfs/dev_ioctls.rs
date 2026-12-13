@@ -1684,7 +1684,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     }
                     if let Some(parent) = target.parent_name().and_then(block::get_device) {
                         let parent_key = alloc::sync::Arc::as_ptr(&parent) as *const () as usize;
-                        if crate::ext2::BlockMountLease::is_tree_mounted(parent_key) {
+                        // Allow mapping an unmounted sibling partition while another
+                        // partition on the same disk is mounted, while still blocking
+                        // when the whole disk itself is mounted or exclusively claimed.
+                        if crate::ext2::BlockMountLease::is_device_mounted(parent_key) {
                             return Err(SyscallError::EBUSY);
                         }
                     }

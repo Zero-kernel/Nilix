@@ -8366,6 +8366,16 @@ impl BlockMountLease {
         Self::slots_contain_tree(&slots, key)
     }
 
+    /// Return `true` iff `key` itself holds a direct mount or `O_EXCL` lease
+    /// (ignoring leases held only on sibling child partitions whose `parent_key == key`).
+    pub(crate) fn is_device_mounted(key: usize) -> bool {
+        if key == 0 {
+            return false;
+        }
+        let slots = ACTIVE_BLOCK_MOUNTS.lock();
+        slots.iter().any(|&(ek, _)| ek == key)
+    }
+
     #[inline]
     pub(crate) fn slots_contain_tree(slots: &[(usize, usize); 64], key: usize) -> bool {
         key != 0 && slots.iter().any(|&(ek, ep)| ek == key || ep == key)

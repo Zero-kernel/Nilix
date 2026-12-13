@@ -3821,6 +3821,18 @@ impl Inode for BlockDevInode {
                     let inode: Arc<dyn Inode> = opened;
                     return Ok(prepared.finalize(inode, flags, true));
                 } else {
+                    let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                    {
+                        let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
+                        if dm_reg.is_device_referenced(self.device.name())
+                            || self
+                                .device
+                                .parent_name()
+                                .is_some_and(|p| dm_reg.is_device_referenced(p))
+                        {
+                            return Err(FsError::Busy);
+                        }
+                    }
                     let part_key = Arc::as_ptr(&self.device) as *const () as usize;
                     let parent_key = self
                         .device
