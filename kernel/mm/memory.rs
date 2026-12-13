@@ -2113,6 +2113,19 @@ pub(crate) fn with_test_anon_mapcount_zone<R>(
     backing: &[core::sync::atomic::AtomicU32],
     f: impl FnOnce() -> R,
 ) -> R {
+    static TEST_ANON_MAPCOUNT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+    struct ZoneResetGuard;
+    impl Drop for ZoneResetGuard {
+        fn drop(&mut self) {
+            ANON_MAPCOUNT_ZONE_COUNT.store(0, Ordering::Release);
+            ANON_MAPCOUNT_ZONES[0].virt.store(0, Ordering::Relaxed);
+            ANON_MAPCOUNT_ZONES[0].pages.store(0, Ordering::Relaxed);
+            ANON_MAPCOUNT_ZONES[0].base.store(0, Ordering::Relaxed);
+        }
+    }
+
+    let _lock = TEST_ANON_MAPCOUNT_LOCK.lock();
     // Only safe in tests when no real boot zone is published yet.
     assert_eq!(ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire), 0);
     for slot in backing {
@@ -2128,12 +2141,8 @@ pub(crate) fn with_test_anon_mapcount_zone<R>(
         .virt
         .store(backing.as_ptr() as usize, Ordering::Relaxed);
     ANON_MAPCOUNT_ZONE_COUNT.store(1, Ordering::Release);
-    let out = f();
-    ANON_MAPCOUNT_ZONE_COUNT.store(0, Ordering::Release);
-    ANON_MAPCOUNT_ZONES[0].virt.store(0, Ordering::Relaxed);
-    ANON_MAPCOUNT_ZONES[0].pages.store(0, Ordering::Relaxed);
-    ANON_MAPCOUNT_ZONES[0].base.store(0, Ordering::Relaxed);
-    out
+    let _reset = ZoneResetGuard;
+    f()
 }
 
 /// O(zones) lock-free lookup of the COW refcount slot for any
