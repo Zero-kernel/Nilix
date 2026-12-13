@@ -16882,7 +16882,18 @@ impl Ext2Fs {
                 poison: true,
             });
         }
-        if !coalesce_device {
+        // Flush the `s_start = 0` journal clear durably on non-coalescing devices
+        // AND whenever freeing a mapping block (`IndirectRootFree` or mapping-level
+        // `tree::DETACH`), because mount-time replay requires the freed mapping
+        // block to remain all-zero; flushing prevents a subsequent allocation from
+        // overwriting that block with nonzero data before `s_start = 0` is durable.
+        let must_flush_clear = !coalesce_device
+            || matches!(plan, JournalMetadataPlan::IndirectRootFree(_))
+            || matches!(
+                plan,
+                JournalMetadataPlan::Tree(t) if t.kind == tree::DETACH && t.edge.level != 0
+            );
+        if must_flush_clear {
             if let Err(error) = self.flush_device() {
                 return Err(JournalTxFailure {
                     error,
