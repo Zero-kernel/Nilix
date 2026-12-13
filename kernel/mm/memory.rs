@@ -2077,6 +2077,12 @@ pub fn cow_zone0_snapshot() -> Option<CowZone0Snapshot> {
     })
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+std::thread_local! {
+    static TEST_ANON_MAPCOUNT_ZONE: core::cell::Cell<Option<(u64, usize, usize)>> =
+        const { core::cell::Cell::new(None) };
+}
+
 /// O(zones) lock-free lookup of the per-frame anonymous mapcount metadata slot
 /// for any managed physical page address across all published zones. Survives
 /// bounded rmap-table saturation so `/proc/vmstat` anonymous residency stays
@@ -2084,6 +2090,18 @@ pub fn cow_zone0_snapshot() -> Option<CowZone0Snapshot> {
 #[inline]
 pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atomic::AtomicU32> {
     if phys & (PAGE_SIZE - 1) != 0 {
+        return None;
+    }
+    #[cfg(all(test, feature = "host_harness"))]
+    if let Some((zone_base, len, virt)) = TEST_ANON_MAPCOUNT_ZONE.with(|z| z.get()) {
+        if phys >= zone_base {
+            let idx = ((phys - zone_base) / PAGE_SIZE) as usize;
+            if idx < len && virt != 0 {
+                // SAFETY: `with_test_anon_mapcount_zone` clears this thread-local
+                // fixture via `Drop` before `backing` leaves scope on this thread.
+                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU32).add(idx) });
+            }
+        }
         return None;
     }
     let count = ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire);
@@ -2107,7 +2125,40 @@ pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::ato
 
 /// Register a test-only per-frame anonymous mapcount backing slice covering
 /// `[zone_base, zone_base + backing.len() * PAGE_SIZE)` for hosted unit tests.
-#[cfg(test)]
+///
+/// Under `host_harness`, the fixture is stored in a thread-local slot so
+/// parallel tests never observe torn global zone fields or interfere with each
+/// other's `anon_mapcount_slot_for_phys` lookups.
+#[cfg(all(test, feature = "host_harness"))]
+pub(crate) fn with_test_anon_mapcount_zone<R>(
+    zone_base: u64,
+    backing: &[core::sync::atomic::AtomicU32],
+    f: impl FnOnce() -> R,
+) -> R {
+    struct LocalZoneResetGuard;
+    impl Drop for LocalZoneResetGuard {
+        fn drop(&mut self) {
+            TEST_ANON_MAPCOUNT_ZONE.with(|z| z.set(None));
+        }
+    }
+
+    assert!(
+        TEST_ANON_MAPCOUNT_ZONE.with(|z| z.get().is_none()),
+        "nested with_test_anon_mapcount_zone on the same thread"
+    );
+    for slot in backing {
+        slot.store(0, Ordering::Relaxed);
+    }
+    TEST_ANON_MAPCOUNT_ZONE.with(|z| {
+        z.set(Some((zone_base, backing.len(), backing.as_ptr() as usize)));
+    });
+    let _reset = LocalZoneResetGuard;
+    f()
+}
+
+/// Register a test-only per-frame anonymous mapcount backing slice covering
+/// `[zone_base, zone_base + backing.len() * PAGE_SIZE)` for no-std unit tests.
+#[cfg(all(test, not(feature = "host_harness")))]
 pub(crate) fn with_test_anon_mapcount_zone<R>(
     zone_base: u64,
     backing: &[core::sync::atomic::AtomicU32],
