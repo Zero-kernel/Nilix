@@ -616,6 +616,23 @@ impl PartitionBlockDevice {
         parent: Arc<dyn BlockDevice>,
         desc: PartitionDescriptor,
     ) -> Result<Self, BlockError> {
+        Self::try_new_with_retired(parent, desc, false)
+    }
+
+    /// Construct a staged partition wrapper that starts closed (`retired = true`)
+    /// to opens, mounts, and I/O until [`Self::publish`] commits the full rescan.
+    pub fn try_new_staged(
+        parent: Arc<dyn BlockDevice>,
+        desc: PartitionDescriptor,
+    ) -> Result<Self, BlockError> {
+        Self::try_new_with_retired(parent, desc, true)
+    }
+
+    fn try_new_with_retired(
+        parent: Arc<dyn BlockDevice>,
+        desc: PartitionDescriptor,
+        initial_retired: bool,
+    ) -> Result<Self, BlockError> {
         let geom = parent.geometry()?;
         let end = desc
             .start_lba
@@ -647,9 +664,15 @@ impl PartitionBlockDevice {
             },
             holder_gate: spin::Mutex::new(PartitionHolderGate {
                 open_holders: 0,
-                retired: false,
+                retired: initial_retired,
             }),
         })
+    }
+
+    /// Commit a staged partition device, opening admission for opens, mounts, and I/O.
+    pub fn publish(&self) {
+        let mut g = self.holder_gate.lock();
+        g.retired = false;
     }
 
     /// Atomically claim an open/mount holder reference, failing closed once
@@ -882,10 +905,11 @@ impl BlockDevice for PartitionBlockDevice {
     }
 }
 
-/// Construct validated `(name, device)` pairs for `descs` without modifying
-/// [`crate::BLOCK_REGISTRY`], allowing callers to stage live rescans before
-/// removing old partition nodes.
-pub fn build_partition_devices(
+/// Construct validated staged `(name, device)` pairs for `descs` without modifying
+/// [`crate::BLOCK_REGISTRY`]. Each staged partition starts closed to opens, mounts,
+/// and I/O until [`PartitionBlockDevice::publish`] is called after all registrations
+/// succeed.
+pub fn build_staged_partition_devices(
     parent: &Arc<dyn BlockDevice>,
     descs: Vec<PartitionDescriptor>,
 ) -> Result<Vec<(String, Arc<dyn BlockDevice>)>, BlockError> {
@@ -895,7 +919,7 @@ pub fn build_partition_devices(
         .map_err(|_| BlockError::NoMem)?;
 
     for desc in descs {
-        let part_dev = PartitionBlockDevice::try_new(Arc::clone(parent), desc)?;
+        let part_dev = PartitionBlockDevice::try_new_staged(Arc::clone(parent), desc)?;
         let mut name = String::new();
         name.try_reserve_exact(part_dev.name().len())
             .map_err(|_| BlockError::NoMem)?;

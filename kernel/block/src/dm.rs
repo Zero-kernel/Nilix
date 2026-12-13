@@ -64,6 +64,20 @@ struct DmTable {
     entries: Vec<DmTableEntry>,
 }
 
+impl Drop for DmTable {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            if let DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } =
+                &entry.kind
+            {
+                if let Some(part) = target.as_partition_device() {
+                    part.dec_open_holders();
+                }
+            }
+        }
+    }
+}
+
 impl DmTable {
     fn try_new(
         sector_size: u32,
@@ -80,13 +94,33 @@ impl DmTable {
 
         let mut expected_logical = 0u64;
         let mut any_ro = read_only;
-        for entry in &entries {
+        let mut acquired_parts = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
             if entry.sector_count == 0 || entry.logical_start != expected_logical {
+                for prev in &entries[..acquired_parts] {
+                    if let DmTargetKind::Linear { target, .. }
+                    | DmTargetKind::Crypt { target, .. } = &prev.kind
+                    {
+                        if let Some(part) = target.as_partition_device() {
+                            part.dec_open_holders();
+                        }
+                    }
+                }
                 return Err(BlockError::Invalid);
             }
-            expected_logical = expected_logical
-                .checked_add(entry.sector_count)
-                .ok_or(BlockError::Invalid)?;
+            let Some(next_logical) = expected_logical.checked_add(entry.sector_count) else {
+                for prev in &entries[..acquired_parts] {
+                    if let DmTargetKind::Linear { target, .. }
+                    | DmTargetKind::Crypt { target, .. } = &prev.kind
+                    {
+                        if let Some(part) = target.as_partition_device() {
+                            part.dec_open_holders();
+                        }
+                    }
+                }
+                return Err(BlockError::Invalid);
+            };
+            expected_logical = next_logical;
             match &entry.kind {
                 DmTargetKind::Linear {
                     target,
@@ -97,14 +131,34 @@ impl DmTable {
                     start_sector,
                     ..
                 } => {
-                    if target.sector_size() != sector_size {
+                    let phys_end = start_sector.checked_add(entry.sector_count);
+                    if target.sector_size() != sector_size
+                        || phys_end.is_none_or(|e| e > target.capacity_sectors())
+                    {
+                        for prev in &entries[..acquired_parts] {
+                            if let DmTargetKind::Linear { target, .. }
+                            | DmTargetKind::Crypt { target, .. } = &prev.kind
+                            {
+                                if let Some(part) = target.as_partition_device() {
+                                    part.dec_open_holders();
+                                }
+                            }
+                        }
                         return Err(BlockError::Invalid);
                     }
-                    let phys_end = start_sector
-                        .checked_add(entry.sector_count)
-                        .ok_or(BlockError::Invalid)?;
-                    if phys_end > target.capacity_sectors() {
-                        return Err(BlockError::Invalid);
+                    if let Some(part) = target.as_partition_device() {
+                        if let Err(err) = part.inc_open_holders() {
+                            for prev in &entries[..acquired_parts] {
+                                if let DmTargetKind::Linear { target, .. }
+                                | DmTargetKind::Crypt { target, .. } = &prev.kind
+                                {
+                                    if let Some(p) = target.as_partition_device() {
+                                        p.dec_open_holders();
+                                    }
+                                }
+                            }
+                            return Err(err);
+                        }
                     }
                     if target.is_read_only() {
                         any_ro = true;
@@ -112,6 +166,7 @@ impl DmTable {
                 }
                 DmTargetKind::Zero | DmTargetKind::Error => {}
             }
+            acquired_parts = idx + 1;
         }
 
         Ok(Self {

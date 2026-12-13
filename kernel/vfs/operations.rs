@@ -13916,6 +13916,42 @@ impl Vfs {
         devfs
     }
 
+    pub(crate) fn prepare_block_device_entries(
+        &self,
+        devices: &[(String, Arc<dyn BlockDevice>)],
+    ) -> Result<Vec<crate::devfs::PreparedBlockDevEntry>, FsError> {
+        let devfs = self
+            .devfs
+            .read()
+            .as_ref()
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(devices.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (name, dev) in devices {
+            let entry = devfs.prepare_block_device_entry(name.as_str(), Arc::clone(dev))?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(devices.len()) above)
+            prepared.push(entry);
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn commit_block_device_replacement(
+        &self,
+        remove_names: &[&str],
+        prepared: Vec<crate::devfs::PreparedBlockDevEntry>,
+    ) -> Result<(), FsError> {
+        let devfs = self
+            .devfs
+            .read()
+            .as_ref()
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        devfs.commit_block_device_replacement(remove_names, prepared)
+    }
+
     pub fn register_block_device(
         &self,
         name: &str,

@@ -21,6 +21,13 @@ use mm::fallible_map::FallibleOrderedMap;
 use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
+/// Pre-allocated `devfs` block-device node prepared prior to committing an
+/// atomic partition replacement with zero heap allocations.
+pub(crate) struct PreparedBlockDevEntry {
+    key: String,
+    inode: Arc<dyn Inode>,
+}
+
 /// Device filesystem
 pub struct DevFs {
     fs_id: u64,
@@ -257,16 +264,13 @@ impl DevFs {
         Arc::new(Self { fs_id, root })
     }
 
-    /// Register a block device in devfs.
-    ///
-    /// Creates a device node at /dev/{name} for the given block device.
-    pub fn register_block_device(
+    /// Pre-allocate a `devfs` block-device entry so atomic replacements never
+    /// need to allocate during commit or rollback.
+    pub(crate) fn prepare_block_device_entry(
         &self,
         name: &str,
         device: Arc<dyn BlockDevice>,
-    ) -> Result<(), FsError> {
-        // Assign a unique inode number
-        // overflow-safe inode allocation
+    ) -> Result<PreparedBlockDevEntry, FsError> {
         static NEXT_BLOCK_INO: AtomicU64 = AtomicU64::new(100);
         let ino = NEXT_BLOCK_INO
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -284,9 +288,6 @@ impl DevFs {
         let mut reservation = try_reserve_heap(HeapClass::Device, estimated_heap_bytes)
             .map_err(|_| FsError::NoMem)?;
 
-        // Prepare every heap-backed publication object before
-        // mutating devfs. BlockDevInode embeds its RMW lock directly, so this is
-        // the sole inode allocation and can fail recoverably.
         let mut key = String::new();
         key.try_reserve(name.len()).map_err(|_| FsError::NoMem)?;
         key.push_str(name);
@@ -305,7 +306,7 @@ impl DevFs {
         let heap_charge = reservation.commit().map_err(|_| FsError::NoMem)?;
 
         let minor = block::get_device_minor(name).unwrap_or((ino - 100) as u32);
-        let inode = Arc::try_new(BlockDevInode::new(
+        let inode: Arc<dyn Inode> = Arc::try_new(BlockDevInode::new(
             self.fs_id,
             ino,
             minor,
@@ -313,13 +314,66 @@ impl DevFs {
             heap_charge,
         ))
         .map_err(|_| FsError::NoMem)?;
+        Ok(PreparedBlockDevEntry { key, inode })
+    }
 
+    /// Atomically replace `remove_names` with pre-allocated `prepared` entries
+    /// under a single `entries.write()` lock with zero heap allocations.
+    pub(crate) fn commit_block_device_replacement(
+        &self,
+        remove_names: &[&str],
+        prepared: Vec<PreparedBlockDevEntry>,
+    ) -> Result<(), FsError> {
         let mut entries = self.root.entries.write();
-        if entries.contains_key(name) {
+        // Verify capacity and absence of collisions against surviving entries
+        // BEFORE mutating `entries`, so any failure leaves devfs completely intact.
+        let mut removed_existing = 0usize;
+        for &rname in remove_names {
+            if entries.contains_key(rname) {
+                removed_existing += 1;
+            }
+        }
+        let final_len = entries
+            .len()
+            .saturating_sub(removed_existing)
+            .checked_add(prepared.len())
+            .ok_or(FsError::NoMem)?;
+        if final_len > entries.capacity() {
+            return Err(FsError::NoMem);
+        }
+        for (i, entry) in prepared.iter().enumerate() {
+            let key = entry.key.as_str();
+            if entries.contains_key(key) && !remove_names.contains(&key) {
+                return Err(FsError::Exists);
+            }
+            if prepared[..i].iter().any(|prev| prev.key.as_str() == key) {
+                return Err(FsError::Exists);
+            }
+        }
+        for &rname in remove_names {
+            let _ = entries.remove(rname);
+        }
+        for entry in prepared {
+            let _ = entries.insert_unique_reserved(entry.key, entry.inode);
+        }
+        Ok(())
+    }
+
+    /// Register a block device in devfs.
+    ///
+    /// Creates a device node at /dev/{name} for the given block device.
+    pub fn register_block_device(
+        &self,
+        name: &str,
+        device: Arc<dyn BlockDevice>,
+    ) -> Result<(), FsError> {
+        let prepared = self.prepare_block_device_entry(name, device)?;
+        let mut entries = self.root.entries.write();
+        if entries.contains_key(prepared.key.as_str()) {
             return Err(FsError::Exists);
         }
         entries
-            .insert_unique_reserved(key, inode)
+            .insert_unique_reserved(prepared.key, prepared.inode)
             .map_err(|_| FsError::NoMem)?;
 
         Ok(())

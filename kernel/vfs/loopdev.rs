@@ -926,7 +926,9 @@ impl BlockDevice for LoopBlockDevice {
             backing.inode.clone()
         };
         match inode.flush_buffered() {
-            Ok(()) | Err(FsError::NotSupported) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(FsError::NotSupported) => Err(BlockError::NotSupported),
+            Err(FsError::NoMem) => Err(BlockError::NoMem),
             Err(FsError::ReadOnly) => Err(BlockError::ReadOnly),
             Err(_) => Err(BlockError::Io),
         }
@@ -1333,10 +1335,11 @@ pub(crate) fn rescan_block_device_partitions_in(
         }
     }
 
-    // Stage strict partition discovery and device construction BEFORE removing
-    // old nodes so transient I/O or allocation errors preserve existing partitions.
+    // Stage strict partition discovery and staged device construction BEFORE
+    // removing old nodes. Staged partitions start closed (`retired = true`) to
+    // opens, mounts, and I/O until every block + devfs registration commits.
     let staged_new = match block::partition::scan_partitions_strict(blk_dev.as_ref())
-        .and_then(|descs| block::partition::build_partition_devices(blk_dev, descs))
+        .and_then(|descs| block::partition::build_staged_partition_devices(blk_dev, descs))
     {
         Ok(parts) => parts,
         Err(e) => {
@@ -1353,48 +1356,82 @@ pub(crate) fn rescan_block_device_partitions_in(
         }
     };
 
+    // Pre-allocate all replacement devfs entries and the removal-name slice BEFORE
+    // mutating either `block` or `devfs`, so rollback never depends on heap allocation.
+    let prepared_devfs = match vfs.prepare_block_device_entries(&staged_new) {
+        Ok(entries) => entries,
+        Err(err) => {
+            for (_, dev) in &old_parts {
+                if let Some(part) = dev.as_partition_device() {
+                    part.cancel_retire();
+                }
+            }
+            return Err(err);
+        }
+    };
+    let mut old_name_refs: Vec<&str> = Vec::new();
+    if old_name_refs.try_reserve_exact(old_parts.len()).is_err() {
+        for (_, dev) in &old_parts {
+            if let Some(part) = dev.as_partition_device() {
+                part.cancel_retire();
+            }
+        }
+        return Err(FsError::NoMem);
+    }
     for (part_name, _) in &old_parts {
-        let _ = vfs.unregister_block_device(part_name.as_str());
-        let _ = block::unregister_device(part_name.as_str());
+        // lint-fallible: PREALLOCATED(try_reserve_exact(old_parts.len()) above)
+        old_name_refs.push(part_name.as_str());
     }
 
-    let mut published_count = 0usize;
-    for (part_name, part_dev) in &staged_new {
-        let reg_res = block::register_device(Arc::clone(part_dev))
-            .map_err(|e| match e {
+    // Swap entries in `block::BLOCK_REGISTRY` while `staged_new` remain closed.
+    for (part_name, _) in &old_parts {
+        let _ = block::unregister_device(part_name.as_str());
+    }
+    let mut block_registered = 0usize;
+    for (_, part_dev) in &staged_new {
+        if let Err(e) = block::register_device(Arc::clone(part_dev)) {
+            for (done_name, _) in &staged_new[..block_registered] {
+                let _ = block::unregister_device(done_name.as_str());
+            }
+            for (_, old_dev) in &old_parts {
+                let _ = block::register_device(Arc::clone(old_dev));
+                if let Some(part) = old_dev.as_partition_device() {
+                    part.cancel_retire();
+                }
+            }
+            return Err(match e {
                 BlockError::NoMem => FsError::NoMem,
                 BlockError::Busy => FsError::Busy,
                 BlockError::Invalid => FsError::Invalid,
                 _ => FsError::Io,
-            })
-            .and_then(|_| {
-                if let Err(err) =
-                    vfs.register_block_device(part_name.as_str(), Arc::clone(part_dev))
-                {
-                    let _ = block::unregister_device(part_name.as_str());
-                    Err(err)
-                } else {
-                    Ok(())
-                }
             });
-        if let Err(err) = reg_res {
-            for (done_name, _) in &staged_new[..published_count] {
-                let _ = vfs.unregister_block_device(done_name.as_str());
-                let _ = block::unregister_device(done_name.as_str());
-            }
-            for (old_name, old_dev) in &old_parts {
-                if let Some(part) = old_dev.as_partition_device() {
-                    part.cancel_retire();
-                }
-                let _ = block::register_device(Arc::clone(old_dev));
-                let _ = vfs.register_block_device(old_name.as_str(), Arc::clone(old_dev));
-            }
-            return Err(err);
         }
-        published_count += 1;
+        block_registered += 1;
     }
 
-    Ok(published_count)
+    // Atomically swap `devfs` entries with zero allocations; on failure restore
+    // `block` registry entries and re-enable old partitions.
+    if let Err(err) = vfs.commit_block_device_replacement(&old_name_refs, prepared_devfs) {
+        for (done_name, _) in &staged_new {
+            let _ = block::unregister_device(done_name.as_str());
+        }
+        for (_, old_dev) in &old_parts {
+            let _ = block::register_device(Arc::clone(old_dev));
+            if let Some(part) = old_dev.as_partition_device() {
+                part.cancel_retire();
+            }
+        }
+        return Err(err);
+    }
+
+    // Commit point: both `block` and `devfs` succeeded; open admission on all new partitions.
+    for (_, part_dev) in &staged_new {
+        if let Some(part) = part_dev.as_partition_device() {
+            part.publish();
+        }
+    }
+
+    Ok(staged_new.len())
 }
 
 /// Rescan partitions on a whole-disk block device in the global [`VFS`].
