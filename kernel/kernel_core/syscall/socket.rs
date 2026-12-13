@@ -7311,6 +7311,247 @@ pub(super) fn sys_getpeername(
     Ok(0)
 }
 
+/// Fast Tier-1 `setsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
+/// common options) when LSM is in permissive no-op mode. Resolves the `SocketFile`
+/// and validates its capability in a single `with_files_and_cap_ptrs_locked` pass,
+/// avoiding the multi-lock Netlink/Packet/Vsock probes on the hot path.
+/// Returns `None` to fall back to `sys_setsockopt` for non-Inet sockets, active
+/// LSM mediation, or uncommon options.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_setsockopt_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *const u8,
+    optlen: u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || !lsm::is_permissive_noop() {
+        return None;
+    }
+    let is_fast_opt = matches!(
+        (level, optname),
+        (
+            SOL_SOCKET,
+            SO_REUSEADDR
+                | SO_REUSEPORT
+                | SO_KEEPALIVE
+                | SO_ZEROCOPY
+                | SO_RCVBUF
+                | SO_SNDBUF
+                | SO_RCVTIMEO
+                | SO_SNDTIMEO
+        ) | (
+            IPPROTO_TCP,
+            TCP_NODELAY
+                | TCP_CORK
+                | TCP_SYNCNT
+                | TCP_LINGER2
+                | TCP_DEFER_ACCEPT
+                | TCP_WINDOW_CLAMP
+                | TCP_QUICKACK
+                | TCP_USER_TIMEOUT
+                | TCP_FASTOPEN
+                | TCP_FASTOPEN_CONNECT
+        )
+    );
+    if !is_fast_opt {
+        return None;
+    }
+
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let Some(fd_obj) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            let any = fd_obj.as_any();
+            let Some(sock_file) = any.downcast_ref::<SocketFile>() else {
+                return None;
+            };
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let cap_ok = cap_table
+                .with_entry(cap_id, |entry| match &entry.object {
+                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(()),
+                    _ => Err(SyscallError::ENOTSOCK),
+                })
+                .map_err(cap_error_to_syscall);
+            match cap_ok {
+                Ok(Ok(())) => Some(Ok(socket_id)),
+                Ok(Err(e)) | Err(e) => Some(Err(e)),
+            }
+        })
+    }?;
+    let socket_id = match resolved {
+        Ok(id) => id,
+        Err(e) => return Some(Err(e)),
+    };
+    let Some(socket) = net::socket_table().get(socket_id) else {
+        return Some(Err(SyscallError::EBADF));
+    };
+    if socket.net_ns_id != net_ns_id {
+        return Some(Err(SyscallError::EACCES));
+    }
+    if (optlen as i32) < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+
+    let read_i32_opt = || -> Result<i32, SyscallError> {
+        if optval.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
+        if optlen < 4 {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut bytes = [0u8; 4];
+        crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut bytes, optval)
+            .map_err(|_| SyscallError::EFAULT)?;
+        Ok(i32::from_ne_bytes(bytes))
+    };
+
+    let read_timeval_us = || -> Result<u64, SyscallError> {
+        if optval.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
+        if optlen < 16 {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut bytes = [0u8; 16];
+        crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut bytes, optval)
+            .map_err(|_| SyscallError::EFAULT)?;
+        let tv_sec = i64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let tv_usec = i64::from_ne_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        if tv_sec < 0 || !(0..1_000_000).contains(&tv_usec) {
+            return Err(SyscallError::EINVAL);
+        }
+        Ok((tv_sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(tv_usec as u64))
+    };
+
+    let res = match (level, optname) {
+        (SOL_SOCKET, SO_REUSEADDR) => read_i32_opt().map(|val| {
+            socket.set_reuseaddr(val != 0);
+            0
+        }),
+        (SOL_SOCKET, SO_REUSEPORT) => read_i32_opt().map(|val| {
+            socket.set_reuseport(val != 0);
+            0
+        }),
+        (SOL_SOCKET, SO_KEEPALIVE) => read_i32_opt().map(|val| {
+            socket.set_keepalive(val != 0);
+            0
+        }),
+        (SOL_SOCKET, SO_ZEROCOPY) => {
+            let is_tcp =
+                socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp;
+            let is_udp =
+                socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp;
+            if !is_tcp && !is_udp {
+                Err(SyscallError::EOPNOTSUPP)
+            } else {
+                read_i32_opt().map(|val| {
+                    socket.set_zerocopy(val != 0);
+                    0
+                })
+            }
+        }
+        (SOL_SOCKET, SO_RCVBUF) => read_i32_opt().map(|val| {
+            socket.set_rcvbuf(if val < 0 { 0u32 } else { val as u32 });
+            0
+        }),
+        (SOL_SOCKET, SO_SNDBUF) => read_i32_opt().map(|val| {
+            socket.set_sndbuf(if val < 0 { 0u32 } else { val as u32 });
+            0
+        }),
+        (SOL_SOCKET, SO_RCVTIMEO) => read_timeval_us().map(|us| {
+            socket.set_rcvtimeo_us(us);
+            0
+        }),
+        (SOL_SOCKET, SO_SNDTIMEO) => read_timeval_us().map(|us| {
+            socket.set_sndtimeo_us(us);
+            0
+        }),
+        (IPPROTO_TCP, _) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                Err(SyscallError::ENOPROTOOPT)
+            } else {
+                match optname {
+                    TCP_NODELAY => read_i32_opt().map(|val| {
+                        socket.set_nodelay(val != 0);
+                        0
+                    }),
+                    TCP_CORK => read_i32_opt().map(|val| {
+                        socket.set_tcp_cork(val != 0);
+                        0
+                    }),
+                    TCP_SYNCNT => read_i32_opt().and_then(|val| {
+                        if !(1..=127).contains(&val) {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_syncnt(val as u8);
+                            Ok(0)
+                        }
+                    }),
+                    TCP_LINGER2 => read_i32_opt().map(|val| {
+                        let clamped = if val < 0 { -1 } else { val.min(120) };
+                        socket.set_tcp_linger2(clamped);
+                        0
+                    }),
+                    TCP_DEFER_ACCEPT => read_i32_opt().map(|val| {
+                        socket.set_tcp_defer_accept(if val < 0 { 0 } else { val as u32 });
+                        0
+                    }),
+                    TCP_WINDOW_CLAMP => read_i32_opt().and_then(|val| {
+                        if val < 0 {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_window_clamp(val as u32);
+                            Ok(0)
+                        }
+                    }),
+                    TCP_QUICKACK => read_i32_opt().map(|val| {
+                        socket.set_tcp_quickack(val != 0);
+                        0
+                    }),
+                    TCP_USER_TIMEOUT => read_i32_opt().and_then(|val| {
+                        if val < 0 {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_user_timeout(val as u32);
+                            Ok(0)
+                        }
+                    }),
+                    TCP_FASTOPEN => read_i32_opt().and_then(|val| {
+                        if val < 0 {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_fastopen_qlen(val as u32);
+                            Ok(0)
+                        }
+                    }),
+                    TCP_FASTOPEN_CONNECT => read_i32_opt().map(|val| {
+                        socket.set_tcp_fastopen_connect(val != 0);
+                        0
+                    }),
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(res)
+}
+
 /// sys_setsockopt - Set options on a socket (syscall 54).
 ///
 /// Mediated by `lsm::hook_net_setsockopt`. Supports:
@@ -7989,6 +8230,170 @@ pub(super) fn sys_setsockopt(
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
+}
+
+/// Fast Tier-1 `getsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
+/// pure-read options). Resolves the `SocketFile` and validates its capability in
+/// a single `with_files_and_cap_ptrs_locked` pass, and copies out `(optval, optlen)`
+/// in a single `copy_to_user_segs_on_cpu` scope.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_getsockopt_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    net_ns_id: cap::NamespaceId,
+    fd: i32,
+    level: i32,
+    optname: i32,
+    optval: *mut u8,
+    optlen: *mut u32,
+) -> Option<SyscallResult> {
+    if files_ptr == 0 || cap_ptr == 0 || fd < 0 || optlen.is_null() {
+        return None;
+    }
+    let is_fast_opt = matches!(
+        (level, optname),
+        (
+            SOL_SOCKET,
+            SO_REUSEADDR
+                | SO_REUSEPORT
+                | SO_KEEPALIVE
+                | SO_ZEROCOPY
+                | SO_RCVBUF
+                | SO_SNDBUF
+                | SO_TYPE
+                | SO_ACCEPTCONN
+                | SO_DOMAIN
+                | SO_PROTOCOL
+                | SO_RCVTIMEO
+                | SO_SNDTIMEO
+        ) | (
+            IPPROTO_TCP,
+            TCP_NODELAY | TCP_CORK | TCP_SYNCNT | TCP_LINGER2 | TCP_DEFER_ACCEPT | TCP_WINDOW_CLAMP
+        )
+    );
+    if !is_fast_opt {
+        return None;
+    }
+
+    let resolved = unsafe {
+        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
+            let Some(fd_obj) = files.get_fd_direct(fd) else {
+                return Some(Err(SyscallError::EBADF));
+            };
+            let any = fd_obj.as_any();
+            let Some(sock_file) = any.downcast_ref::<SocketFile>() else {
+                return None;
+            };
+            let cap_id = sock_file.cap_id_val();
+            let socket_id = sock_file.socket_id;
+            let cap_ok = cap_table
+                .with_entry(cap_id, |entry| match &entry.object {
+                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok(()),
+                    _ => Err(SyscallError::ENOTSOCK),
+                })
+                .map_err(cap_error_to_syscall);
+            match cap_ok {
+                Ok(Ok(())) => Some(Ok(socket_id)),
+                Ok(Err(e)) | Err(e) => Some(Err(e)),
+            }
+        })
+    }?;
+    let socket_id = match resolved {
+        Ok(id) => id,
+        Err(e) => return Some(Err(e)),
+    };
+    let Some(socket) = net::socket_table().get(socket_id) else {
+        return Some(Err(SyscallError::EBADF));
+    };
+    if socket.net_ns_id != net_ns_id {
+        return Some(Err(SyscallError::EACCES));
+    }
+
+    let mut len_bytes = [0u8; 4];
+    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut len_bytes, optlen as *const u8)
+        .is_err()
+    {
+        return Some(Err(SyscallError::EFAULT));
+    }
+    let provided_len = u32::from_ne_bytes(len_bytes);
+    if (provided_len as i32) < 0 {
+        return Some(Err(SyscallError::EINVAL));
+    }
+
+    let write_bytes = |data: &[u8]| -> SyscallResult {
+        let cur_cpu = cpu_local::current_cpu_id();
+        let write_len = core::cmp::min(provided_len as usize, data.len());
+        let out_len = (write_len as u32).to_ne_bytes();
+        if write_len > 0 {
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let segs: [(*mut u8, &[u8]); 2] =
+                [(optval, &data[..write_len]), (optlen as *mut u8, &out_len)];
+            crate::usercopy::copy_to_user_segs_on_cpu(cur_cpu, pid, &segs)
+                .map_err(|_| SyscallError::EFAULT)?;
+        } else {
+            crate::usercopy::copy_to_user_safe_on_cpu(cur_cpu, pid, optlen as *mut u8, &out_len)
+                .map_err(|_| SyscallError::EFAULT)?;
+        }
+        Ok(0)
+    };
+    let write_i32 = |v: i32| -> SyscallResult { write_bytes(&v.to_ne_bytes()) };
+
+    let res = match (level, optname) {
+        (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
+        (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
+        (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
+        (SOL_SOCKET, SO_ZEROCOPY) => write_i32(i32::from(socket.zerocopy())),
+        (SOL_SOCKET, SO_RCVBUF) => write_i32(socket.rcvbuf() as i32),
+        (SOL_SOCKET, SO_SNDBUF) => write_i32(socket.sndbuf() as i32),
+        (SOL_SOCKET, SO_TYPE) => write_i32(match socket.ty {
+            net::SocketType::Stream => 1,
+            net::SocketType::Dgram => 2,
+        }),
+        (SOL_SOCKET, SO_ACCEPTCONN) => write_i32(i32::from(socket.is_listening())),
+        (SOL_SOCKET, SO_DOMAIN) => write_i32(match socket.domain {
+            net::SocketDomain::Inet4 => AF_INET as i32,
+            net::SocketDomain::Inet6 => AF_INET6 as i32,
+        }),
+        (SOL_SOCKET, SO_PROTOCOL) => write_i32(match socket.proto {
+            net::SocketProtocol::Tcp => IPPROTO_TCP,
+            net::SocketProtocol::Udp => net::SocketProtocol::IPPROTO_UDP as i32,
+        }),
+        (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+            let us = if optname == SO_RCVTIMEO {
+                socket.rcvtimeo_us()
+            } else {
+                socket.sndtimeo_us()
+            };
+            let tv_sec = (us / 1_000_000) as i64;
+            let tv_usec = (us % 1_000_000) as i64;
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
+            buf[8..16].copy_from_slice(&tv_usec.to_ne_bytes());
+            write_bytes(&buf)
+        }
+        (IPPROTO_TCP, _) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                Err(SyscallError::ENOPROTOOPT)
+            } else {
+                match optname {
+                    TCP_NODELAY => write_i32(i32::from(socket.nodelay())),
+                    TCP_CORK => write_i32(i32::from(socket.tcp_cork())),
+                    TCP_SYNCNT => write_i32(socket.tcp_syncnt() as i32),
+                    TCP_LINGER2 => write_i32(socket.tcp_linger2()),
+                    TCP_DEFER_ACCEPT => write_i32(socket.tcp_defer_accept() as i32),
+                    TCP_WINDOW_CLAMP => write_i32(socket.tcp_window_clamp() as i32),
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(res)
 }
 
 /// sys_getsockopt - Get options on a socket (syscall 55).

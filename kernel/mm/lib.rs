@@ -129,11 +129,11 @@ pub use page_table::{
     MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
 };
 pub use rmap::{
-    rmap_add, rmap_collect_for_frame, rmap_collect_for_frame_checked, rmap_lookup_flags,
-    rmap_mapping_count, rmap_mapping_count_checked, rmap_remove, rmap_remove_all_for_frame,
-    rmap_remove_huge_2m, rmap_split_huge_2m, rmap_stats, RmapCollectResult, RmapCountResult,
-    RmapEntry, RmapStats, RmapTable, RMAP_FLAG_ANON, RMAP_FLAG_FILE, RMAP_FLAG_HUGE_2M,
-    RMAP_FLAG_SHARED,
+    rmap_add, rmap_clone_from_parent_batch, rmap_collect_for_frame, rmap_collect_for_frame_checked,
+    rmap_lookup_flags, rmap_mapping_count, rmap_mapping_count_checked, rmap_remove,
+    rmap_remove_all_for_frame, rmap_remove_batch_4k, rmap_remove_huge_2m, rmap_split_huge_2m,
+    rmap_stats, RmapCloneItem, RmapCollectResult, RmapCountResult, RmapEntry, RmapStats, RmapTable,
+    RMAP_FLAG_ANON, RMAP_FLAG_FILE, RMAP_FLAG_HUGE_2M, RMAP_FLAG_SHARED,
 };
 pub use slab::{SlabPerCpuStats, SlabStats};
 pub use thp::{

@@ -27726,10 +27726,12 @@ unsafe fn free_leaf_pt(
                 }
             }
         }
-        for i in 0..phys_len {
-            let p = phys_line[i];
-            let _ = mm::rmap::rmap_remove(p, as_id, va_line[i]);
-            free_leaf_frame(PhysAddr::new(p), data_batch, zone0);
+        if phys_len > 0 {
+            let _ =
+                mm::rmap::rmap_remove_batch_4k(as_id, &phys_line[..phys_len], &va_line[..phys_len]);
+            for &p in &phys_line[..phys_len] {
+                free_leaf_frame(PhysAddr::new(p), data_batch, zone0);
+            }
         }
         base_idx += 8;
     }
