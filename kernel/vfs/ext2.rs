@@ -8245,6 +8245,9 @@ pub(crate) struct BlockMountLease {
     /// Optional mounted `BlockDevice` handle whose DM mount-holder lease is
     /// released automatically when this `BlockMountLease` drops.
     dm_holder: Option<Arc<dyn BlockDevice>>,
+    /// Optional mounted partition `BlockDevice` handle whose open/mount holder
+    /// count prevents concurrent `BLKRRPART` retirement until unmount.
+    part_holder: Option<Arc<dyn BlockDevice>>,
 }
 
 static ACTIVE_BLOCK_MOUNTS: Mutex<[(usize, usize); 64]> = Mutex::new([(0usize, 0usize); 64]);
@@ -8255,23 +8258,47 @@ impl BlockMountLease {
     }
 
     pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
-        Self::acquire_inner(key, parent_key, None)
+        Self::acquire_inner(key, parent_key, None, None)
     }
 
     /// Acquire a mount lease for `dev`, additionally claiming a `DmDevice`
     /// mount-holder lease (preventing removal or logical sector-size changes
-    /// while mounted) when `dev` (or its parent whole disk) is a DM device.
+    /// while mounted) when `dev` (or its parent whole disk) is a DM device,
+    /// and a partition holder reference when `dev` is a [`PartitionBlockDevice`].
     pub(crate) fn acquire_for_device(
         dev: &Arc<dyn BlockDevice>,
         key: usize,
         parent_key: usize,
     ) -> Result<Self, FsError> {
+        let part_holder = if let Some(part) = dev.as_partition_device() {
+            part.inc_open_holders().map_err(|e| match e {
+                block::BlockError::Offline => FsError::NoDevice,
+                _ => FsError::Busy,
+            })?;
+            Some(Arc::clone(dev))
+        } else {
+            None
+        };
         let dm_holder = if let Some(dm) = dev.as_dm_device() {
-            dm.try_acquire_mount_holder().map_err(|_| FsError::Busy)?;
+            if dm.try_acquire_mount_holder().is_err() {
+                if let Some(ref p) = part_holder {
+                    if let Some(part) = p.as_partition_device() {
+                        part.dec_open_holders();
+                    }
+                }
+                return Err(FsError::Busy);
+            }
             Some(Arc::clone(dev))
         } else if let Some(parent_dev) = dev.parent_name().and_then(block::get_device) {
             if let Some(dm) = parent_dev.as_dm_device() {
-                dm.try_acquire_mount_holder().map_err(|_| FsError::Busy)?;
+                if dm.try_acquire_mount_holder().is_err() {
+                    if let Some(ref p) = part_holder {
+                        if let Some(part) = p.as_partition_device() {
+                            part.dec_open_holders();
+                        }
+                    }
+                    return Err(FsError::Busy);
+                }
                 Some(parent_dev)
             } else {
                 None
@@ -8279,9 +8306,22 @@ impl BlockMountLease {
         } else {
             None
         };
-        match Self::acquire_inner(key, parent_key, dm_holder) {
-            Ok(lease) => Ok(lease),
-            Err(e) => Err(e),
+        Self::acquire_inner(key, parent_key, dm_holder, part_holder)
+    }
+
+    fn release_holders(
+        dm_holder: &Option<Arc<dyn BlockDevice>>,
+        part_holder: &Option<Arc<dyn BlockDevice>>,
+    ) {
+        if let Some(ref d) = dm_holder {
+            if let Some(dm) = d.as_dm_device() {
+                dm.release_mount_holder();
+            }
+        }
+        if let Some(ref p) = part_holder {
+            if let Some(part) = p.as_partition_device() {
+                part.dec_open_holders();
+            }
         }
     }
 
@@ -8289,13 +8329,10 @@ impl BlockMountLease {
         key: usize,
         parent_key: usize,
         dm_holder: Option<Arc<dyn BlockDevice>>,
+        part_holder: Option<Arc<dyn BlockDevice>>,
     ) -> Result<Self, FsError> {
         if key == 0 {
-            if let Some(ref d) = dm_holder {
-                if let Some(dm) = d.as_dm_device() {
-                    dm.release_mount_holder();
-                }
-            }
+            Self::release_holders(&dm_holder, &part_holder);
             return Err(FsError::Invalid);
         }
         let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
@@ -8304,20 +8341,12 @@ impl BlockMountLease {
                 && (ek == key || (parent_key != 0 && ek == parent_key) || (ep != 0 && ep == key))
         }) {
             drop(slots);
-            if let Some(ref d) = dm_holder {
-                if let Some(dm) = d.as_dm_device() {
-                    dm.release_mount_holder();
-                }
-            }
+            Self::release_holders(&dm_holder, &part_holder);
             return Err(FsError::Busy);
         }
         let Some(empty) = slots.iter_mut().find(|slot| slot.0 == 0) else {
             drop(slots);
-            if let Some(ref d) = dm_holder {
-                if let Some(dm) = d.as_dm_device() {
-                    dm.release_mount_holder();
-                }
-            }
+            Self::release_holders(&dm_holder, &part_holder);
             return Err(FsError::NoMem);
         };
         *empty = (key, parent_key);
@@ -8325,6 +8354,7 @@ impl BlockMountLease {
             key,
             parent_key,
             dm_holder,
+            part_holder,
         })
     }
 
@@ -8361,11 +8391,7 @@ impl Drop for BlockMountLease {
             }
         }
         crate::loopdev::on_block_mount_released(self.key, self.parent_key);
-        if let Some(ref dev) = self.dm_holder {
-            if let Some(dm) = dev.as_dm_device() {
-                dm.release_mount_holder();
-            }
-        }
+        Self::release_holders(&self.dm_holder, &self.part_holder);
     }
 }
 
@@ -8470,7 +8496,12 @@ impl Ext2Fs {
     /// mount lease keyed by the device's `Arc` identity.
     pub fn mount(dev: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FsError> {
         let lease_key = Arc::as_ptr(&dev) as *const () as usize;
-        Self::mount_with_lease_key(dev, lease_key)
+        let parent_key = dev
+            .parent_name()
+            .and_then(block::get_device)
+            .map(|parent| Arc::as_ptr(&parent) as *const () as usize)
+            .unwrap_or(0);
+        Self::mount_with_lease_keys(dev, lease_key, parent_key)
     }
 
     /// Mount an ext2/ext4 filesystem using an explicit underlying-device lease

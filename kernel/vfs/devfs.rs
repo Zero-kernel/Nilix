@@ -3422,7 +3422,62 @@ pub(crate) fn block_device_from_inode(inode: &dyn Inode) -> Option<Arc<dyn Block
     if let Some(dm_open) = inode.as_any().downcast_ref::<DmOpenBlockDevInode>() {
         return Some(dm_open.inner.device.clone());
     }
+    if let Some(part_open) = inode.as_any().downcast_ref::<PartitionOpenBlockDevInode>() {
+        return Some(part_open.inner.device.clone());
+    }
     None
+}
+
+/// Per-open partition block handle tracking active open holders until `Drop`
+/// so live `BLKRRPART` cannot retire a partition while descriptors remain open.
+struct PartitionOpenBlockDevInode {
+    inner: Arc<BlockDevInode>,
+}
+
+impl Drop for PartitionOpenBlockDevInode {
+    fn drop(&mut self) {
+        if let Some(part) = self.inner.device.as_partition_device() {
+            part.dec_open_holders();
+        }
+    }
+}
+
+impl Inode for PartitionOpenBlockDevInode {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.inner.fs_id()
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.inner.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        Arc::clone(&self.inner).open(flags, prepared)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Per-open device-mapper block handle tracking active open holders until `Drop`.
@@ -3564,6 +3619,20 @@ impl Inode for BlockDevInode {
                 // On OOM, `Arc::try_new` drops `DmOpenBlockDevInode`, whose `Drop`
                 // releases the single acquired open-holder reference.
                 let opened = Arc::try_new(DmOpenBlockDevInode {
+                    inner: Arc::clone(&self),
+                })
+                .map_err(|_| FsError::NoMem)?;
+                let inode: Arc<dyn Inode> = opened;
+                return Ok(prepared.finalize(inode, flags, true));
+            }
+            if let Some(part) = self.device.as_partition_device() {
+                part.inc_open_holders().map_err(|e| match e {
+                    block::BlockError::Offline => FsError::NoDevice,
+                    _ => FsError::Busy,
+                })?;
+                // On OOM, `Arc::try_new` drops `PartitionOpenBlockDevInode`, whose
+                // `Drop` releases the single acquired open-holder reference.
+                let opened = Arc::try_new(PartitionOpenBlockDevInode {
                     inner: Arc::clone(&self),
                 })
                 .map_err(|_| FsError::NoMem)?;
@@ -3740,14 +3809,20 @@ impl Inode for BlockDevInode {
 }
 
 /// Issue a block-driver flush barrier for `fsync(2)` on a live `devfs` block
-/// device node. Returns `None` for non-`BlockDevInode` handles.
+/// device node, honoring [`block::DurabilityGuarantee`] just like `Fat32Fs::sync`.
+/// Returns `None` for non-block-device handles.
 pub(crate) fn fsync_block_dev_inode(inode: &dyn Inode) -> Option<Result<(), FsError>> {
-    let blk = inode.as_any().downcast_ref::<BlockDevInode>()?;
-    let res = match blk.device.flush() {
-        Ok(()) | Err(block::BlockError::NotSupported) => Ok(()),
-        Err(block::BlockError::NoMem) => Err(FsError::NoMem),
-        Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
-        Err(_) => Err(FsError::Io),
+    let device = block_device_from_inode(inode)?;
+    let res = match device.durability() {
+        block::DurabilityGuarantee::WriteThrough => Ok(()),
+        block::DurabilityGuarantee::FlushBarrier => match device.flush() {
+            Ok(()) => Ok(()),
+            Err(block::BlockError::NoMem) => Err(FsError::NoMem),
+            Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
+            Err(block::BlockError::NotSupported) => Err(FsError::NotSupported),
+            Err(_) => Err(FsError::Io),
+        },
+        block::DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
     };
     Some(res)
 }

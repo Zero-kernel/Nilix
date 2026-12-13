@@ -258,14 +258,15 @@ fn try_parse_gpt(
     device: &dyn BlockDevice,
     sector_size: usize,
     total_sectors: u64,
+    strict_io: bool,
 ) -> Result<Option<Vec<PartitionDescriptor>>, BlockError> {
     if total_sectors < 4 {
         return Ok(None);
     }
 
     let mut hdr_buf = try_alloc_zeroed_buf(sector_size)?;
-    if device.read_sync(1, &mut hdr_buf).is_err() {
-        return Ok(None);
+    if let Err(err) = device.read_sync(1, &mut hdr_buf) {
+        return if strict_io { Err(err) } else { Ok(None) };
     }
 
     if hdr_buf.len() < GPT_HEADER_MIN_SIZE || hdr_buf[0..8] != GPT_SIGNATURE {
@@ -338,8 +339,8 @@ fn try_parse_gpt(
         .map_err(|_| BlockError::NoMem)?;
 
     for s in 0..table_sectors {
-        if device.read_sync(entries_lba + s, &mut sector_buf).is_err() {
-            return Ok(None);
+        if let Err(err) = device.read_sync(entries_lba + s, &mut sector_buf) {
+            return if strict_io { Err(err) } else { Ok(None) };
         }
         let usable = remaining_table_bytes.min(sector_size);
         let chunk = &sector_buf[..usable];
@@ -406,6 +407,7 @@ fn parse_mbr(
     mbr_buf: &[u8],
     sector_size: usize,
     total_sectors: u64,
+    strict_io: bool,
 ) -> Result<Vec<PartitionDescriptor>, BlockError> {
     let mut out = Vec::new();
     out.try_reserve_exact(MAX_PARTITIONS_PER_DISK)
@@ -471,7 +473,10 @@ fn parse_mbr(
             visited[visited_len] = cur_ebr;
             visited_len += 1;
 
-            if device.read_sync(cur_ebr, &mut ebr_buf).is_err() {
+            if let Err(err) = device.read_sync(cur_ebr, &mut ebr_buf) {
+                if strict_io {
+                    return Err(err);
+                }
                 break;
             }
             if ebr_buf[510..512] != MBR_SIGNATURE {
@@ -537,7 +542,10 @@ fn parse_mbr(
 ///
 /// Never scans partition devices recursively. Returns an empty `Vec` if no
 /// valid partition table is found (e.g., raw ext2 superblock directly on disk).
-pub fn scan_partitions(device: &dyn BlockDevice) -> Result<Vec<PartitionDescriptor>, BlockError> {
+fn scan_partitions_inner(
+    device: &dyn BlockDevice,
+    strict_io: bool,
+) -> Result<Vec<PartitionDescriptor>, BlockError> {
     if device.parent_name().is_some() {
         return Ok(Vec::new());
     }
@@ -553,19 +561,39 @@ pub fn scan_partitions(device: &dyn BlockDevice) -> Result<Vec<PartitionDescript
     }
 
     let mut mbr_buf = try_alloc_zeroed_buf(sector_size)?;
-    if device.read_sync(0, &mut mbr_buf).is_err() {
-        return Ok(Vec::new());
+    if let Err(err) = device.read_sync(0, &mut mbr_buf) {
+        return if strict_io { Err(err) } else { Ok(Vec::new()) };
     }
 
     // Prefer validated GPT only when LBA 0 carries a protective/hybrid MBR (0xEE)
     // and LBA 1 carries a valid CRC32-verified GPT header and entry array.
     if has_protective_mbr(&mbr_buf) {
-        if let Some(gpt_parts) = try_parse_gpt(device, sector_size, total_sectors)? {
+        if let Some(gpt_parts) = try_parse_gpt(device, sector_size, total_sectors, strict_io)? {
             return Ok(gpt_parts);
         }
     }
 
-    parse_mbr(device, &mbr_buf, sector_size, total_sectors)
+    parse_mbr(device, &mbr_buf, sector_size, total_sectors, strict_io)
+}
+
+pub fn scan_partitions(device: &dyn BlockDevice) -> Result<Vec<PartitionDescriptor>, BlockError> {
+    scan_partitions_inner(device, false)
+}
+
+/// Strict partition scanner for live `BLKRRPART` rescans.
+///
+/// Propagates underlying block read errors instead of treating unreadable disks
+/// as empty, while still returning an empty `Vec` for a readable blank disk.
+pub fn scan_partitions_strict(
+    device: &dyn BlockDevice,
+) -> Result<Vec<PartitionDescriptor>, BlockError> {
+    scan_partitions_inner(device, true)
+}
+
+#[derive(Debug, Default)]
+struct PartitionHolderGate {
+    open_holders: u32,
+    retired: bool,
 }
 
 /// Block device wrapper representing a bounded slice `[start_lba, start_lba + sector_count)`
@@ -579,6 +607,7 @@ pub struct PartitionBlockDevice {
     sector_count: u64,
     sector_size: u32,
     gpt_unique_guid: Option<[u8; 16]>,
+    holder_gate: spin::Mutex<PartitionHolderGate>,
 }
 
 impl PartitionBlockDevice {
@@ -616,13 +645,59 @@ impl PartitionBlockDevice {
             } else {
                 None
             },
+            holder_gate: spin::Mutex::new(PartitionHolderGate {
+                open_holders: 0,
+                retired: false,
+            }),
         })
+    }
+
+    /// Atomically claim an open/mount holder reference, failing closed once
+    /// retirement has started during a live partition rescan.
+    pub fn inc_open_holders(&self) -> Result<(), BlockError> {
+        let mut g = self.holder_gate.lock();
+        if g.retired {
+            return Err(BlockError::Offline);
+        }
+        g.open_holders = g.open_holders.checked_add(1).ok_or(BlockError::Busy)?;
+        Ok(())
+    }
+
+    /// Release a previously claimed open/mount holder reference.
+    pub fn dec_open_holders(&self) {
+        let mut g = self.holder_gate.lock();
+        g.open_holders = g.open_holders.saturating_sub(1);
+    }
+
+    /// Atomically mark this partition as retired when zero open/mount holders
+    /// exist, preventing subsequent opens, mounts, or I/O through stale handles.
+    pub fn try_begin_retire(&self) -> Result<(), BlockError> {
+        let mut g = self.holder_gate.lock();
+        if g.retired || g.open_holders > 0 {
+            return Err(BlockError::Busy);
+        }
+        g.retired = true;
+        Ok(())
+    }
+
+    /// Undo `try_begin_retire` when a staged rescan rolls back on error.
+    pub fn cancel_retire(&self) {
+        let mut g = self.holder_gate.lock();
+        g.retired = false;
+    }
+
+    /// Return `true` iff this partition has been retired by a live rescan.
+    pub fn is_retired(&self) -> bool {
+        self.holder_gate.lock().retired
     }
 
     /// Translate and bounds-check `[sector, sector + count)` within this partition,
     /// ensuring the parent device's logical sector size has not changed since discovery.
     #[inline]
     fn translate_range(&self, sector: u64, count: u64) -> Result<u64, BlockError> {
+        if self.is_retired() {
+            return Err(BlockError::Offline);
+        }
         if self.parent.sector_size() != self.sector_size {
             return Err(BlockError::Invalid);
         }
@@ -670,6 +745,10 @@ impl BlockDevice for PartitionBlockDevice {
         }
     }
 
+    fn as_partition_device(&self) -> Option<&PartitionBlockDevice> {
+        Some(self)
+    }
+
     fn parent_name(&self) -> Option<&str> {
         Some(&self.parent_name)
     }
@@ -688,7 +767,13 @@ impl BlockDevice for PartitionBlockDevice {
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
         match bio.op {
-            BioOp::Flush => return self.parent.submit_bio(bio),
+            BioOp::Flush => {
+                if self.is_retired() {
+                    bio.complete(Err(BlockError::Offline));
+                    return Err(BlockError::Offline);
+                }
+                return self.parent.submit_bio(bio);
+            }
             BioOp::Read | BioOp::Write => {
                 if bio.op == BioOp::Write && self.is_read_only() {
                     bio.complete(Err(BlockError::ReadOnly));
@@ -782,6 +867,9 @@ impl BlockDevice for PartitionBlockDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
+        if self.is_retired() {
+            return Err(BlockError::Offline);
+        }
         self.parent.flush()
     }
 
@@ -792,6 +880,32 @@ impl BlockDevice for PartitionBlockDevice {
     fn supports_coalesced_write(&self) -> bool {
         self.parent.supports_coalesced_write()
     }
+}
+
+/// Construct validated `(name, device)` pairs for `descs` without modifying
+/// [`crate::BLOCK_REGISTRY`], allowing callers to stage live rescans before
+/// removing old partition nodes.
+pub fn build_partition_devices(
+    parent: &Arc<dyn BlockDevice>,
+    descs: Vec<PartitionDescriptor>,
+) -> Result<Vec<(String, Arc<dyn BlockDevice>)>, BlockError> {
+    let mut built: Vec<(String, Arc<dyn BlockDevice>)> = Vec::new();
+    built
+        .try_reserve_exact(descs.len())
+        .map_err(|_| BlockError::NoMem)?;
+
+    for desc in descs {
+        let part_dev = PartitionBlockDevice::try_new(Arc::clone(parent), desc)?;
+        let mut name = String::new();
+        name.try_reserve_exact(part_dev.name().len())
+            .map_err(|_| BlockError::NoMem)?;
+        name.push_str(part_dev.name());
+        let arc_dev: Arc<dyn BlockDevice> =
+            Arc::try_new(part_dev).map_err(|_| BlockError::NoMem)?;
+        // lint-fallible: PREALLOCATED(try_reserve_exact(descs.len()) above)
+        built.push((name, arc_dev));
+    }
+    Ok(built)
 }
 
 /// Scan `parent` for GPT/MBR partitions, construct [`PartitionBlockDevice`]

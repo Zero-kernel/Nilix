@@ -1586,7 +1586,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                                 continue;
                             }
                         }
-                        if let Ok(fs) = vfs::Ext2Fs::mount(part_dev.clone()) {
+                        let part_key = alloc::sync::Arc::as_ptr(part_dev) as *const () as usize;
+                        let parent_key = alloc::sync::Arc::as_ptr(&device) as *const () as usize;
+                        if let Ok(fs) = vfs::Ext2Fs::mount_with_lease_keys(
+                            part_dev.clone(),
+                            part_key,
+                            parent_key,
+                        ) {
                             if vfs::VFS
                                 .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
                                 .is_ok()

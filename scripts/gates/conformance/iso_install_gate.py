@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts/iso"))
@@ -173,18 +174,77 @@ def run_qemu_until_exit(cmd: list[str], timeout_secs: int) -> str:
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _verify_gpt_header_and_table(
+    f,
+    *,
+    header_lba: int,
+    expected_alt_lba: int,
+    label: str,
+) -> tuple[bytes, int, int]:
+    f.seek(header_lba * 512)
+    hdr = f.read(512)
+    if len(hdr) < 92 or hdr[:8] != b"EFI PART":
+        raise AssertionError(f"target disk {label} GPT missing EFI PART signature")
+    header_size = struct.unpack_from("<I", hdr, 12)[0]
+    if header_size < 92 or header_size > 512:
+        raise AssertionError(f"target disk {label} GPT invalid header_size={header_size}")
+    stored_hdr_crc = struct.unpack_from("<I", hdr, 16)[0]
+    hdr_for_crc = bytearray(hdr[:header_size])
+    hdr_for_crc[16:20] = b"\x00\x00\x00\x00"
+    calc_hdr_crc = zlib.crc32(hdr_for_crc) & 0xFFFFFFFF
+    if calc_hdr_crc != stored_hdr_crc:
+        raise AssertionError(
+            f"target disk {label} GPT header CRC mismatch: "
+            f"calc=0x{calc_hdr_crc:08x} stored=0x{stored_hdr_crc:08x}"
+        )
+    my_lba, alt_lba = struct.unpack_from("<QQ", hdr, 24)
+    if my_lba != header_lba or alt_lba != expected_alt_lba:
+        raise AssertionError(
+            f"target disk {label} GPT LBA mismatch: my_lba={my_lba} alt_lba={alt_lba}"
+        )
+    entries_lba = struct.unpack_from("<Q", hdr, 72)[0]
+    num_entries = struct.unpack_from("<I", hdr, 80)[0]
+    entry_size = struct.unpack_from("<I", hdr, 84)[0]
+    stored_entries_crc = struct.unpack_from("<I", hdr, 88)[0]
+    if num_entries == 0 or entry_size < 128:
+        raise AssertionError(
+            f"target disk {label} GPT invalid table params: num={num_entries} size={entry_size}"
+        )
+    f.seek(entries_lba * 512)
+    table = f.read(num_entries * entry_size)
+    if len(table) != num_entries * entry_size:
+        raise AssertionError(f"target disk {label} GPT truncated entry array")
+    calc_entries_crc = zlib.crc32(table) & 0xFFFFFFFF
+    if calc_entries_crc != stored_entries_crc:
+        raise AssertionError(
+            f"target disk {label} GPT entries CRC mismatch: "
+            f"calc=0x{calc_entries_crc:08x} stored=0x{stored_entries_crc:08x}"
+        )
+    return table, num_entries, entry_size
+
+
 def parse_gpt_partitions(disk_path: Path) -> list[tuple[int, int, str]]:
-    """Return list of (start_lba, sector_count, unique_guid_str) from LBA 1..33."""
+    """Validate primary + backup GPT headers/CRCs and return (start_lba, sector_count, uuid)."""
+    disk_size = disk_path.stat().st_size
+    if disk_size < 68 * 512 or disk_size % 512 != 0:
+        raise AssertionError(f"invalid target disk size: {disk_size}")
+    last_lba = (disk_size // 512) - 1
     with disk_path.open("rb") as f:
-        f.seek(512)
-        hdr = f.read(512)
-        if hdr[:8] != b"EFI PART":
-            raise AssertionError("target disk missing EFI PART GPT signature")
-        entries_lba = struct.unpack_from("<Q", hdr, 72)[0]
-        num_entries = struct.unpack_from("<I", hdr, 80)[0]
-        entry_size = struct.unpack_from("<I", hdr, 84)[0]
-        f.seek(entries_lba * 512)
-        table = f.read(num_entries * entry_size)
+        primary_table, num_entries, entry_size = _verify_gpt_header_and_table(
+            f,
+            header_lba=1,
+            expected_alt_lba=last_lba,
+            label="primary",
+        )
+        backup_table, b_num, b_size = _verify_gpt_header_and_table(
+            f,
+            header_lba=last_lba,
+            expected_alt_lba=1,
+            label="backup",
+        )
+        if b_num != num_entries or b_size != entry_size or backup_table != primary_table:
+            raise AssertionError("target disk primary and backup GPT entry arrays diverge")
+        table = primary_table
 
     order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
     parts: list[tuple[int, int, str]] = []

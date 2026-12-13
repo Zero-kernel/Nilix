@@ -937,6 +937,11 @@ pub trait BlockDevice: Send + Sync {
         None
     }
 
+    /// Downcast helper for partition holder tracking and retirement during live `BLKRRPART`.
+    fn as_partition_device(&self) -> Option<&crate::partition::PartitionBlockDevice> {
+        None
+    }
+
     /// Parent whole-disk name if this device is a partition (e.g. `"vda"` for `"vda1"`).
     fn parent_name(&self) -> Option<&str> {
         None

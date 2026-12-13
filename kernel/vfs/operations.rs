@@ -57,6 +57,9 @@ impl block::BlockDevice for ReadOnlyBlockDevice {
     fn as_dm_device(&self) -> Option<&block::dm::DmDevice> {
         self.inner.as_dm_device()
     }
+    fn as_partition_device(&self) -> Option<&block::partition::PartitionBlockDevice> {
+        self.inner.as_partition_device()
+    }
     fn read_bytes_at(
         &self,
         offset: u64,
@@ -13904,6 +13907,13 @@ impl Vfs {
             }
         }
         Ok(filesystems)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_devfs(&self) -> Arc<DevFs> {
+        let devfs = DevFs::new();
+        *self.devfs.write() = Some(devfs.clone());
+        devfs
     }
 
     pub fn register_block_device(

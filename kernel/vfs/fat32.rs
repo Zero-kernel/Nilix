@@ -2107,19 +2107,20 @@ impl Fat32Fs {
             let in_c = cur_off % cs;
             let first_c = *chain.get(ci).ok_or(FsError::Io)?;
             let mut take = (data.len() - written).min(cs - in_c);
-            // Coalesce contiguous clusters into a single block write when aligned.
+            // Coalesce contiguous full clusters into a single block write when aligned,
+            // leaving any partial tail cluster for its own iteration so write_raw_bytes
+            // keeps the full aligned prefix on the batched sector write path.
             if in_c == 0 && take == cs {
                 let mut next_ci = ci + 1;
                 let mut prev_c = first_c;
-                while written + take < data.len() && take + cs <= max_batch {
+                while written + take + cs <= data.len() && take + cs <= max_batch {
                     let Some(&nc) = chain.get(next_ci) else {
                         break;
                     };
                     if nc != prev_c + 1 {
                         break;
                     }
-                    let rem = data.len() - (written + take);
-                    take += rem.min(cs);
+                    take += cs;
                     prev_c = nc;
                     next_ci += 1;
                 }
