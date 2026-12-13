@@ -16,6 +16,7 @@ __pycache__
 /.claude
 /.codex
 /esp
+/build/
 .syz-triage
 /bootloader-target
 /kernel-target

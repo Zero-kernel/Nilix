@@ -487,8 +487,12 @@ pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<
     let interp_bytes = match kernel_core::parse_elf_interp(&main_img) {
         Ok(None) => None,
         Ok(Some(interp_path)) => {
-            let interp_inode = match vfs::VFS.lookup_path(&interp_path) {
-                Ok(inode) => inode,
+            let interp_desc = match vfs::VFS.open_trusted(
+                &interp_path,
+                vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY),
+                0,
+            ) {
+                Ok(d) => d,
                 Err(e) => {
                     klog_always!(
                         "      ✗ Init '{}' PT_INTERP '{}' not found: {:?}",
@@ -499,35 +503,50 @@ pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<
                     return None;
                 }
             };
-            let interp_size = interp_inode.stat().map(|s| s.size as usize).unwrap_or(0);
-            if interp_size == 0 || interp_size > 16 * 1024 * 1024 {
-                klog_always!(
-                    "      ✗ Init '{}' PT_INTERP '{}' invalid size {}",
-                    init_path,
-                    interp_path,
-                    interp_size
-                );
-                return None;
-            }
+            let interp_file = match interp_desc.as_any().downcast_ref::<vfs::FileHandle>() {
+                Some(f) => f,
+                None => {
+                    klog_always!(
+                        "      ✗ Init '{}' PT_INTERP '{}' is not a regular VFS file",
+                        init_path,
+                        interp_path
+                    );
+                    return None;
+                }
+            };
+            const MAX_INTERP_ELF_BYTES: usize = 16 * 1024 * 1024;
             let mut ibuf = alloc::vec::Vec::new();
-            if ibuf.try_reserve_exact(interp_size).is_err() {
-                return None;
-            }
-            let mut off = 0u64;
-            let mut chunk = [0u8; 4096];
-            while (off as usize) < interp_size {
-                let to_read = (interp_size - off as usize).min(chunk.len());
-                match interp_inode.read_at(off, &mut chunk[..to_read]) {
+            let mut ichunk = [0u8; 4096];
+            loop {
+                match interp_file.read(&mut ichunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        ibuf.extend_from_slice(&chunk[..n]);
-                        off += n as u64;
+                        if ibuf.len().saturating_add(n) > MAX_INTERP_ELF_BYTES {
+                            klog_always!(
+                                "      ✗ Init '{}' PT_INTERP '{}' exceeds 16 MiB limit",
+                                init_path,
+                                interp_path
+                            );
+                            return None;
+                        }
+                        if ibuf.try_reserve(n).is_err() {
+                            return None;
+                        }
+                        ibuf.extend_from_slice(&ichunk[..n]);
                     }
                     Err(e) => {
                         klog_always!("      ✗ Error reading PT_INTERP '{}': {:?}", interp_path, e);
                         return None;
                     }
                 }
+            }
+            if ibuf.is_empty() {
+                klog_always!(
+                    "      ✗ Init '{}' PT_INTERP '{}' is empty",
+                    init_path,
+                    interp_path
+                );
+                return None;
             }
             Some(ibuf)
         }
@@ -544,7 +563,7 @@ pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<
         argv_refs.push(arg);
     }
     let envp = [
-        "PATH=/bin:/mnt:/mnt/bin",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/mnt:/mnt/bin",
         "HOME=/tmp",
         "TMPDIR=/tmp",
         "TERM=vt100",

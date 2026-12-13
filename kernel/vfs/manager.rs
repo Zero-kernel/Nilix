@@ -243,6 +243,9 @@ pub struct Vfs {
     /// Lock-free cached handle for the immortal root mount namespace (`id == 0`),
     /// avoiding `mount_tables.read()` + `BTreeMap` lookup on every root-ns open.
     root_mount_table: spin::Once<Arc<crate::path::NamespaceMountTable>>,
+    /// Writable root `RamFs` mounted at `/` during `Vfs::init()`, used to unpack
+    /// a bootloader-loaded initramfs archive directly into `/`.
+    root_ramfs: spin::Once<Arc<RamFs>>,
     devfs: RwLock<Option<Arc<DevFs>>>,
     /// Shared superblock-level write gate for the singleton `DevFs` instance
     /// mounted at `/dev` and any subsequent `devtmpfs`/`devfs` mounts.

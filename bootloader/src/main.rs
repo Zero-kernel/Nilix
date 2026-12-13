@@ -2,14 +2,19 @@
 #![no_main]
 
 extern crate alloc;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use log::info;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat as GopPixelFormat};
+use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
+use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::table::boot::{AllocateType, BootServices, MemoryType};
+use uefi::table::boot::{
+    AllocateType, BootServices, EventType, MemoryType, ScopedProtocol, TimerTrigger, Tpl,
+};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
 use uefi::CStr16;
 use uefi::Identify;
@@ -29,7 +34,7 @@ const KERNEL_VIRT_BASE: u64 = 0xffffffff80000000;
 
 /// BootInfo ABI version. MUST match `BOOT_INFO_VERSION` in
 /// `kernel/mm/memory.rs`. Bump on any change to the `BootInfo` layout.
-const BOOT_INFO_VERSION: u64 = 3;
+const BOOT_INFO_VERSION: u64 = 4;
 
 /// Dedicated high-half linear direct map (`PML4[273]`), decoupled
 /// from the 1 GiB kernel image window at `PML4[511]/PDPT[510]`.
@@ -67,6 +72,13 @@ const DIRECT_MAP_MAX_ADDRESS: u64 = KERNEL_PHYS_WINDOW_END - 1;
 /// untrusted input; refusing an absurd length keeps a corrupt directory entry
 /// from turning the bootloader's initial allocation into an unbounded request.
 const KERNEL_MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
+
+/// Maximum accepted `\loader\nilix.cfg` size (16 KiB).
+const MAX_BOOT_CFG_SIZE: usize = 16 * 1024;
+/// Maximum number of menu entries parsed from `\loader\nilix.cfg`.
+const MAX_BOOT_ENTRIES: usize = 8;
+/// Maximum accepted initramfs archive size (128 MiB).
+const INITRAMFS_MAX_FILE_SIZE: usize = 128 * 1024 * 1024;
 
 /// Maximum post-ExitBootServices memory-map snapshot.  The buffer is sized for
 /// a deliberately generous descriptor budget (2 MiB) and is checked against
@@ -683,28 +695,19 @@ fn find_rsdp_address(system_table: &SystemTable<Boot>) -> u64 {
     0
 }
 
-/// Read UEFI load options (boot command line) into a fixed-size ASCII buffer.
-///
-/// UEFI load options are UCS-2 (little-endian u16) encoded. This function
-/// down-converts ASCII-range code points to single bytes (non-ASCII → `?`)
-/// and rejects input over 256 bytes. Returns `(len, buffer)`.
-///
-/// Must be called **before** `exit_boot_services()` — the LoadedImage
-/// protocol becomes inaccessible after that point.
-fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize, [u8; 256]) {
+/// Read explicit UEFI LoadOptions (excluding `\cmdline.txt` fallback).
+fn read_uefi_load_options(handle: Handle, system_table: &SystemTable<Boot>) -> (usize, [u8; 256]) {
     let mut cmdline = [0u8; 256];
     let mut cmdline_len = 0usize;
 
     let boot_services = system_table.boot_services();
     if let Ok(loaded_image) = boot_services.open_protocol_exclusive::<LoadedImage>(handle) {
         if let Some(bytes) = loaded_image.load_options_as_bytes() {
-            // UCS-2 little-endian: each character is 2 bytes (lo, hi).
             let mut i = 0;
             while i + 1 < bytes.len() {
                 let lo = bytes[i];
                 let hi = bytes[i + 1];
                 i += 2;
-                // Stop at NUL terminator
                 if lo == 0 && hi == 0 {
                     break;
                 }
@@ -712,12 +715,21 @@ fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize
                     cmdline_len < cmdline.len(),
                     "boot command line exceeds 256 bytes"
                 );
-                // ASCII range: hi == 0 && lo <= 0x7F
                 cmdline[cmdline_len] = if hi == 0 && lo <= 0x7F { lo } else { b'?' };
                 cmdline_len += 1;
             }
         }
     }
+
+    (cmdline_len, cmdline)
+}
+
+/// Read UEFI load options (boot command line) into a fixed-size ASCII buffer,
+/// falling back to `\cmdline.txt` on the boot volume when no explicit options
+/// were provided.
+fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize, [u8; 256]) {
+    let (mut cmdline_len, mut cmdline) = read_uefi_load_options(handle, system_table);
+    let boot_services = system_table.boot_services();
 
     // Fallback: if UEFI LoadOptions is empty, check optional `\cmdline.txt` on ESP
     // so universal kernel images can pass `selftest=0 init=/mnt/doom ...` cleanly.
@@ -728,9 +740,7 @@ fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize
                 if let Ok(path) = CStr16::from_str_with_buf("cmdline.txt", &mut name_buf) {
                     if let Ok(file_handle) = root.open(path, FileMode::Read, FileAttribute::empty())
                     {
-                        if let Ok(uefi::proto::media::file::FileType::Regular(mut reg)) =
-                            file_handle.into_type()
-                        {
+                        if let Ok(FileType::Regular(mut reg)) = file_handle.into_type() {
                             if let Ok(n) = reg.read(&mut cmdline) {
                                 let mut len = n.min(cmdline.len());
                                 while len > 0
@@ -748,6 +758,509 @@ fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize
     }
 
     (cmdline_len, cmdline)
+}
+
+/// Open the SimpleFileSystem volume that `BOOTX64.EFI` was loaded from,
+/// falling back to the first enumerated filesystem handle only if the
+/// loaded-image device handle does not expose `SimpleFileSystem`.
+fn open_boot_fs(
+    handle: Handle,
+    boot_services: &BootServices,
+) -> ScopedProtocol<'_, SimpleFileSystem> {
+    if let Ok(fs) = boot_services.get_image_file_system(handle) {
+        return fs;
+    }
+    let fs_handles = boot_services
+        .locate_handle_buffer(uefi::table::boot::SearchType::ByProtocol(
+            &SimpleFileSystem::GUID,
+        ))
+        .expect("Failed to locate file system handles");
+    let fs_handle = fs_handles[0];
+    boot_services
+        .open_protocol_exclusive::<SimpleFileSystem>(fs_handle)
+        .expect("Failed to open file system protocol")
+}
+
+/// Normalize a boot configuration path into a UEFI relative backslash path
+/// (e.g. `/boot/kernel.elf` or `\kernel.elf` -> `boot\kernel.elf` / `kernel.elf`).
+fn normalize_uefi_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if !ch.is_ascii() || ch.is_ascii_control() {
+            return None;
+        }
+        if ch == '/' {
+            out.push('\\');
+        } else {
+            out.push(ch);
+        }
+    }
+    let stripped = out.trim_start_matches('\\');
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+struct BootEntry {
+    title: String,
+    kernel: String,
+    initramfs: Option<String>,
+    cmdline: String,
+}
+
+struct BootConfig {
+    timeout_secs: u32,
+    default_index: usize,
+    entries: Vec<BootEntry>,
+}
+
+fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
+    let text = core::str::from_utf8(raw).ok()?;
+    let mut timeout_secs: u32 = 0;
+    let mut default_index: usize = 0;
+    let mut entries: Vec<BootEntry> = Vec::new();
+    let mut active_entry: Option<usize> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace());
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("").trim();
+
+        match key {
+            "timeout" => {
+                if let Ok(secs) = val.parse::<u32>() {
+                    timeout_secs = secs.min(60);
+                }
+            }
+            "default" => {
+                if let Ok(idx) = val.parse::<usize>() {
+                    default_index = idx;
+                }
+            }
+            "entry" => {
+                if !val.is_empty() && entries.len() < MAX_BOOT_ENTRIES {
+                    let idx = entries.len();
+                    entries.push(BootEntry {
+                        title: val.to_string(),
+                        kernel: "kernel.elf".to_string(),
+                        initramfs: None,
+                        cmdline: String::new(),
+                    });
+                    active_entry = Some(idx);
+                } else {
+                    active_entry = None;
+                }
+            }
+            "kernel" => {
+                if let (Some(idx), Some(path)) = (active_entry, normalize_uefi_path(val)) {
+                    entries[idx].kernel = path;
+                }
+            }
+            "initramfs" | "initrd" => {
+                if let (Some(idx), Some(path)) = (active_entry, normalize_uefi_path(val)) {
+                    entries[idx].initramfs = Some(path);
+                }
+            }
+            "cmdline" | "options" => {
+                if let Some(idx) = active_entry {
+                    if !val.is_empty() {
+                        if !entries[idx].cmdline.is_empty() {
+                            entries[idx].cmdline.push(' ');
+                        }
+                        entries[idx].cmdline.push_str(val);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+    if default_index >= entries.len() {
+        default_index = 0;
+    }
+    Some(BootConfig {
+        timeout_secs,
+        default_index,
+        entries,
+    })
+}
+
+fn try_read_boot_config(root_dir: &mut Directory) -> Option<BootConfig> {
+    let mut name_buf = [0u16; 32];
+    let path = CStr16::from_str_with_buf("loader\\nilix.cfg", &mut name_buf)
+        .expect("invalid static loader\\nilix.cfg path");
+    let file_handle = match root_dir.open(path, FileMode::Read, FileAttribute::empty()) {
+        Ok(h) => h,
+        Err(err) if err.status() == Status::NOT_FOUND => return None,
+        Err(err) => panic!("failed to open \\loader\\nilix.cfg: {:?}", err.status()),
+    };
+    let mut reg = match file_handle
+        .into_type()
+        .expect("failed to inspect \\loader\\nilix.cfg type")
+    {
+        FileType::Regular(f) => f,
+        _ => panic!("\\loader\\nilix.cfg is not a regular file"),
+    };
+    let info = reg
+        .get_boxed_info::<FileInfo>()
+        .expect("failed to read \\loader\\nilix.cfg FileInfo");
+    let file_size =
+        usize::try_from(info.file_size()).expect("\\loader\\nilix.cfg size does not fit in usize");
+    if file_size == 0 || file_size > MAX_BOOT_CFG_SIZE {
+        panic!(
+            "\\loader\\nilix.cfg size {} outside supported bound 1..={}",
+            file_size, MAX_BOOT_CFG_SIZE
+        );
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(file_size)
+        .expect("failed to allocate buffer for \\loader\\nilix.cfg");
+    data.resize(file_size, 0);
+    let mut read_total = 0usize;
+    while read_total < file_size {
+        let n = reg
+            .read(&mut data[read_total..])
+            .expect("failed to read \\loader\\nilix.cfg");
+        if n == 0 {
+            panic!(
+                "\\loader\\nilix.cfg read truncated: expected {} bytes, got {} bytes",
+                file_size, read_total
+            );
+        }
+        read_total += n;
+    }
+    Some(
+        parse_boot_config(&data)
+            .expect("\\loader\\nilix.cfg is malformed or contains no valid boot entries"),
+    )
+}
+
+fn render_boot_menu(
+    system_table: &mut SystemTable<Boot>,
+    cfg: &BootConfig,
+    selected: usize,
+    cmdline: &str,
+    remaining_secs: Option<u32>,
+    editing: bool,
+) {
+    let stdout = system_table.stdout();
+    let _ = stdout.clear();
+    let _ = writeln!(
+        stdout,
+        "======================================================================"
+    );
+    let _ = writeln!(stdout, "  Nilix OS x86_64 UEFI Boot Manager");
+    let _ = writeln!(
+        stdout,
+        "======================================================================"
+    );
+    let _ = writeln!(stdout);
+    for (idx, entry) in cfg.entries.iter().enumerate() {
+        let marker = if idx == selected { ">" } else { " " };
+        let _ = writeln!(stdout, "  {} [{}] {}", marker, idx + 1, entry.title);
+    }
+    let _ = writeln!(stdout);
+    let _ = writeln!(stdout, "  Kernel   : \\{}", cfg.entries[selected].kernel);
+    if let Some(ref initrd) = cfg.entries[selected].initramfs {
+        let _ = writeln!(stdout, "  Initramfs: \\{}", initrd);
+    }
+    if editing {
+        let _ = writeln!(stdout, "  Cmdline  : {}_", cmdline);
+        let _ = writeln!(stdout);
+        let _ = writeln!(
+            stdout,
+            "  [EDIT MODE] Type ASCII | Backspace | Enter: Save | Esc: Cancel"
+        );
+    } else {
+        let _ = writeln!(stdout, "  Cmdline  : {}", cmdline);
+        let _ = writeln!(stdout);
+        let _ = writeln!(
+            stdout,
+            "  Up/Down or 1-{}: Select | Enter: Boot | e: Edit cmdline | Space: Pause",
+            cfg.entries.len()
+        );
+        match remaining_secs {
+            Some(secs) => {
+                let _ = writeln!(stdout, "  Auto-booting selected entry in {}s...", secs);
+            }
+            None => {
+                let _ = writeln!(stdout, "  Auto-boot countdown paused.");
+            }
+        }
+    }
+}
+
+fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usize, String) {
+    let mut selected = cfg.default_index;
+    let mut cmdline = cfg.entries[selected].cmdline.clone();
+
+    if cfg.timeout_secs == 0 {
+        return (selected, cmdline);
+    }
+
+    // Disable the default 5-minute UEFI boot watchdog while interactive menu
+    // input or a paused countdown is active so firmware does not reset mid-edit.
+    let _ = system_table
+        .boot_services()
+        .set_watchdog_timer(0, 0x10000, None);
+
+    let Some(key_event) = system_table.stdin().wait_for_key_event() else {
+        return (selected, cmdline);
+    };
+    let timer_event = match unsafe {
+        system_table
+            .boot_services()
+            .create_event(EventType::TIMER, Tpl::APPLICATION, None, None)
+    } {
+        Ok(ev) => ev,
+        Err(_) => return (selected, cmdline),
+    };
+    if system_table
+        .boot_services()
+        .set_timer(&timer_event, TimerTrigger::Periodic(10_000_000))
+        .is_err()
+    {
+        let _ = system_table.boot_services().close_event(timer_event);
+        return (selected, cmdline);
+    }
+
+    let mut remaining_secs: Option<u32> = Some(cfg.timeout_secs);
+    let mut editing = false;
+    let mut edit_backup = String::new();
+    let mut events = [key_event, timer_event];
+
+    render_boot_menu(
+        system_table,
+        cfg,
+        selected,
+        &cmdline,
+        remaining_secs,
+        editing,
+    );
+
+    loop {
+        let signalled = match system_table.boot_services().wait_for_event(&mut events) {
+            Ok(idx) => idx,
+            Err(_) => break,
+        };
+
+        if signalled == 1 {
+            if !editing {
+                if let Some(secs) = remaining_secs {
+                    if secs <= 1 {
+                        break;
+                    }
+                    remaining_secs = Some(secs - 1);
+                    render_boot_menu(
+                        system_table,
+                        cfg,
+                        selected,
+                        &cmdline,
+                        remaining_secs,
+                        editing,
+                    );
+                }
+            }
+            continue;
+        }
+
+        // Key pressed: drain pending keys from stdin.
+        let mut boot_now = false;
+        let mut dirty = false;
+        while let Ok(Some(key)) = system_table.stdin().read_key() {
+            if editing {
+                match key {
+                    Key::Special(ScanCode::ESCAPE) => {
+                        cmdline = edit_backup.clone();
+                        editing = false;
+                        dirty = true;
+                    }
+                    Key::Printable(ch) => {
+                        let raw = u16::from(ch);
+                        if raw == b'\r' as u16 || raw == b'\n' as u16 {
+                            editing = false;
+                            dirty = true;
+                        } else if raw == 0x08 {
+                            cmdline.pop();
+                            dirty = true;
+                        } else if (0x20..=0x7E).contains(&raw) && cmdline.len() < 250 {
+                            cmdline.push(raw as u8 as char);
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key {
+                    Key::Special(ScanCode::UP) => {
+                        remaining_secs = None;
+                        selected = if selected == 0 {
+                            cfg.entries.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                        cmdline = cfg.entries[selected].cmdline.clone();
+                        dirty = true;
+                    }
+                    Key::Special(ScanCode::DOWN) => {
+                        remaining_secs = None;
+                        selected = (selected + 1) % cfg.entries.len();
+                        cmdline = cfg.entries[selected].cmdline.clone();
+                        dirty = true;
+                    }
+                    Key::Printable(ch) => {
+                        let raw = u16::from(ch);
+                        if raw == b'\r' as u16 || raw == b'\n' as u16 {
+                            boot_now = true;
+                            break;
+                        } else if raw == b' ' as u16 {
+                            remaining_secs = None;
+                            dirty = true;
+                        } else if raw == b'e' as u16 || raw == b'E' as u16 {
+                            remaining_secs = None;
+                            edit_backup = cmdline.clone();
+                            editing = true;
+                            dirty = true;
+                        } else if (b'1' as u16..=b'8' as u16).contains(&raw) {
+                            let idx = (raw - b'1' as u16) as usize;
+                            if idx < cfg.entries.len() {
+                                remaining_secs = None;
+                                selected = idx;
+                                cmdline = cfg.entries[selected].cmdline.clone();
+                                dirty = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if boot_now {
+            break;
+        }
+        if dirty {
+            render_boot_menu(
+                system_table,
+                cfg,
+                selected,
+                &cmdline,
+                remaining_secs,
+                editing,
+            );
+        }
+    }
+
+    let [_key_ev, timer_ev] = events;
+    let _ = system_table
+        .boot_services()
+        .set_timer(&timer_ev, TimerTrigger::Cancel);
+    let _ = system_table.boot_services().close_event(timer_ev);
+    let _ = system_table.stdout().clear();
+    (selected, cmdline)
+}
+
+/// Merge an entry cmdline and optional UEFI LoadOptions into the 256-byte BootInfo buffer.
+fn compose_cmdline(base: &str, extra: &[u8]) -> (usize, [u8; 256]) {
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+
+    let base_bytes = base.trim().as_bytes();
+    assert!(
+        base_bytes.len() <= buf.len(),
+        "boot entry command line exceeds 256 bytes"
+    );
+    buf[..base_bytes.len()].copy_from_slice(base_bytes);
+    len += base_bytes.len();
+
+    let extra_str = core::str::from_utf8(extra).unwrap_or("").trim();
+    if !extra_str.is_empty() {
+        let extra_bytes = extra_str.as_bytes();
+        let sep = usize::from(len > 0);
+        assert!(
+            len + sep + extra_bytes.len() <= buf.len(),
+            "combined boot command line exceeds 256 bytes"
+        );
+        if sep > 0 {
+            buf[len] = b' ';
+            len += 1;
+        }
+        buf[len..len + extra_bytes.len()].copy_from_slice(extra_bytes);
+        len += extra_bytes.len();
+    }
+
+    (len, buf)
+}
+
+/// Load an initramfs CPIO archive directly into page-aligned `LOADER_DATA`
+/// below `DIRECT_MAP_MAX_ADDRESS` so the kernel can read it through `PML4[273]`.
+fn load_initramfs_from_volume(
+    root_dir: &mut Directory,
+    boot_services: &BootServices,
+    rel_path: &str,
+) -> (u64, u64) {
+    let mut path_buf = [0u16; 256];
+    let uefi_path =
+        CStr16::from_str_with_buf(rel_path, &mut path_buf).expect("Invalid UTF-16 initramfs path");
+    let mut initrd_file = root_dir
+        .open(uefi_path, FileMode::Read, FileAttribute::empty())
+        .expect("Failed to open initramfs file")
+        .into_regular_file()
+        .expect("initramfs path is not a regular file");
+
+    let info = initrd_file
+        .get_boxed_info::<FileInfo>()
+        .expect("Failed to get initramfs file info");
+    let file_size =
+        usize::try_from(info.file_size()).expect("initramfs file size does not fit in usize");
+    if file_size == 0 || file_size > INITRAMFS_MAX_FILE_SIZE {
+        panic!("initramfs size outside supported bootloader bound");
+    }
+
+    let pages = file_size.div_ceil(KERNEL_PAGE_SIZE as usize);
+    let phys_addr = boot_services
+        .allocate_pages(
+            AllocateType::MaxAddress(DIRECT_MAP_MAX_ADDRESS),
+            MemoryType::LOADER_DATA,
+            pages,
+        )
+        .expect("Failed to allocate low physical pages for initramfs");
+
+    let dst = unsafe { core::slice::from_raw_parts_mut(phys_addr as *mut u8, pages * 4096) };
+    dst.fill(0);
+
+    let mut total_read = 0usize;
+    while total_read < file_size {
+        let n = initrd_file
+            .read(&mut dst[total_read..file_size])
+            .expect("Failed to read initramfs file");
+        if n == 0 {
+            panic!(
+                "initramfs read truncated: expected {} bytes, got {} bytes",
+                file_size, total_read
+            );
+        }
+        total_read += n;
+    }
+
+    info!(
+        "Initramfs loaded: \\{} ({} bytes at phys 0x{:x})",
+        rel_path, file_size, phys_addr
+    );
+    (phys_addr, file_size as u64)
 }
 
 /// 内存映射信息，传递给内核
@@ -819,6 +1332,10 @@ pub struct BootInfo {
     /// Exclusive upper physical bound covered by `PML4[273]`
     /// (1 GiB multiple, `>= 1 GiB`, `<= DIRECT_MAP_MAX_PHYS_CAP`).
     pub direct_map_limit: u64,
+    /// Physical base of the bootloader-loaded initramfs CPIO archive (`0` if absent).
+    pub initramfs_phys_base: u64,
+    /// Exact byte size of the bootloader-loaded initramfs CPIO archive (`0` if absent).
+    pub initramfs_phys_size: u64,
 }
 
 /// Inspect the UEFI memory map before page-table construction so
@@ -921,11 +1438,34 @@ impl KernelPagePermissions {
 fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     uefi::helpers::init(&mut system_table).unwrap();
 
-    info!("Rust Microkernel Bootloader v0.1");
+    info!("Rust Microkernel Bootloader v0.2 (UEFI Boot Menu + Initramfs)");
     info!("Initializing...");
 
-    // Get entry, relocation slide, image size, and provenance.
-    // Codex Review Fix: kernel_size needed for accurate page table setup
+    // Discover optional `\loader\nilix.cfg` on the image's boot volume and,
+    // when present with a non-zero timeout, show the interactive boot menu.
+    let boot_cfg = {
+        let boot_services = system_table.boot_services();
+        let mut fs = open_boot_fs(handle, boot_services);
+        let mut root_dir = fs.open_volume().expect("Failed to open root directory");
+        try_read_boot_config(&mut root_dir)
+    };
+
+    let (selected_kernel_path, selected_initramfs_path, menu_cmdline, has_boot_cfg) =
+        if let Some(ref cfg) = boot_cfg {
+            let (idx, cmd) = run_boot_menu(&mut system_table, cfg);
+            let entry = &cfg.entries[idx];
+            info!("Selected boot entry [{}]: {}", idx + 1, entry.title);
+            (
+                entry.kernel.clone(),
+                entry.initramfs.clone(),
+                Some(cmd),
+                true,
+            )
+        } else {
+            ("kernel.elf".to_string(), None, None, false)
+        };
+
+    // Get entry, relocation slide, image size, provenance, and optional initramfs span.
     let (
         entry_point,
         kaslr_slide,
@@ -933,38 +1473,17 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         kaslr_randomized,
         actual_phys_base,
         kernel_permissions,
+        initramfs_phys_base,
+        initramfs_phys_size,
     ) = {
         let boot_services = system_table.boot_services();
-
-        let fs_handle = boot_services
-            .locate_handle_buffer(uefi::table::boot::SearchType::ByProtocol(
-                &SimpleFileSystem::GUID,
-            ))
-            .expect("Failed to locate file system handles");
-
-        let fs_handle = fs_handle[0];
-
-        let mut fs = boot_services
-            .open_protocol_exclusive::<SimpleFileSystem>(fs_handle)
-            .expect("Failed to open file system protocol");
-
+        let mut fs = open_boot_fs(handle, boot_services);
         let mut root_dir = fs.open_volume().expect("Failed to open root directory");
 
-        info!("Loading kernel...");
-        let kernel_path = CStr16::from_u16_with_nul(&[
-            b'k' as u16,
-            b'e' as u16,
-            b'r' as u16,
-            b'n' as u16,
-            b'e' as u16,
-            b'l' as u16,
-            b'.' as u16,
-            b'e' as u16,
-            b'l' as u16,
-            b'f' as u16,
-            0,
-        ])
-        .unwrap();
+        info!("Loading kernel \\{}...", selected_kernel_path);
+        let mut kernel_path_buf = [0u16; 256];
+        let kernel_path = CStr16::from_str_with_buf(&selected_kernel_path, &mut kernel_path_buf)
+            .expect("Invalid UTF-16 kernel path");
 
         let mut kernel_file = root_dir
             .open(kernel_path, FileMode::Read, FileAttribute::empty())
@@ -972,9 +1491,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             .into_regular_file()
             .expect("kernel.elf is not a regular file");
 
-        let mut info_buffer = [0u8; 512];
         let info = kernel_file
-            .get_info::<FileInfo>(&mut info_buffer)
+            .get_boxed_info::<FileInfo>()
             .expect("Failed to get file info");
 
         let file_size =
@@ -1338,6 +1856,13 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 "fixed placement"
             }
         );
+        let (initramfs_phys_base, initramfs_phys_size) =
+            if let Some(ref initrd_path) = selected_initramfs_path {
+                load_initramfs_from_volume(&mut root_dir, boot_services, initrd_path)
+            } else {
+                (0u64, 0u64)
+            };
+
         (
             adjusted_entry,
             kaslr_slide,
@@ -1345,6 +1870,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             kaslr_randomized,
             actual_phys_base,
             kernel_permissions,
+            initramfs_phys_base,
+            initramfs_phys_size,
         )
     };
 
@@ -1363,9 +1890,19 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // Find ACPI RSDP before exiting boot services (EFI config table won't be accessible after)
     let rsdp_address = find_rsdp_address(&system_table);
 
-    // Read UEFI load options (boot command line) before exiting boot services.
-    // The LoadedImage protocol is inaccessible after exit_boot_services().
-    let (cmdline_len, cmdline) = read_uefi_cmdline(handle, &system_table);
+    // Compose boot command line before exiting boot services.
+    // When `\loader\nilix.cfg` is active, combine the selected entry's cmdline
+    // with any explicit UEFI LoadOptions; otherwise keep the legacy fallback
+    // (`LoadOptions` -> `\cmdline.txt`).
+    let (cmdline_len, cmdline) = if has_boot_cfg {
+        let (extra_len, extra_buf) = read_uefi_load_options(handle, &system_table);
+        compose_cmdline(
+            menu_cmdline.as_deref().unwrap_or(""),
+            &extra_buf[..extra_len],
+        )
+    } else {
+        read_uefi_cmdline(handle, &system_table)
+    };
     if cmdline_len > 0 {
         info!(
             "Boot cmdline ({} bytes): {:?}",
@@ -1912,6 +2449,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             },
             direct_map_base: DIRECT_MAP_OFFSET,
             direct_map_limit,
+            initramfs_phys_base,
+            initramfs_phys_size,
         };
         // 阻止 memory_map 被释放，因为内核需要访问它
         core::mem::forget(memory_map);

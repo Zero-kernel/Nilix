@@ -621,6 +621,7 @@ impl Vfs {
         Self {
             mount_tables: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
             root_mount_table: spin::Once::new(),
+            root_ramfs: spin::Once::new(),
             devfs: RwLock::new(None),
             devfs_write_state: RwLock::new(None),
             devpts: RwLock::new(None),
@@ -1088,6 +1089,7 @@ impl Vfs {
     pub fn init(&self) {
         let ns = ROOT_MNT_NAMESPACE.clone();
         let ramfs = RamFs::try_new().expect("boot: RAMFS root allocation failed");
+        let _ = self.root_ramfs.call_once(|| ramfs.clone());
         self.mount_in_namespace(&ns, "/", ramfs.clone())
             .expect("boot: root mount failed");
         {
@@ -1156,6 +1158,13 @@ impl Vfs {
             .unwrap();
         kernel_core::fs_context::install_initial_directory(root);
         klog_always!("VFS initialized: ramfs at /, devfs at /dev, procfs at /proc, sysfs at /sys, cgroupfs at /sys/fs/cgroup");
+    }
+
+    /// Extract a bootloader-supplied CPIO `newc` initramfs archive directly
+    /// into the writable root `RamFs`.
+    pub fn extract_initramfs_into_root(&self, archive: &[u8]) -> Result<usize, FsError> {
+        let ramfs = self.root_ramfs.get().ok_or(FsError::NotFound)?;
+        crate::initramfs::extract_into_ramfs(archive, ramfs)
     }
 
     /// Explicit kernel setup entrypoint. Syscalls use mount(), with a complete

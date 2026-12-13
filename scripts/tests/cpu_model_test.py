@@ -29,6 +29,7 @@ LAUNCHERS = {
     'scripts/gates/conformance/conformance_gate.py': 1,
     'scripts/gates/conformance/dynamic_gate.py': 1,
     'scripts/gates/conformance/gcc_gate.py': 1,
+    'scripts/gates/conformance/iso_live_gate.py': 1,
     'scripts/gates/conformance/nginx_gate.py': 1,
     'scripts/gates/conformance/oci_container_gate.py': 1,
     'scripts/gates/conformance/tcc_gate.py': 1,

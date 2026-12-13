@@ -91,6 +91,10 @@ pub struct BootInfo {
     pub direct_map_base: u64,
     /// Exclusive upper physical bound covered by `PML4[273]`.
     pub direct_map_limit: u64,
+    /// Physical base of the bootloader-loaded initramfs CPIO archive (`0` if absent).
+    pub initramfs_phys_base: u64,
+    /// Exact byte size of the bootloader-loaded initramfs CPIO archive (`0` if absent).
+    pub initramfs_phys_size: u64,
 }
 
 /// Validate that a firmware-provided framebuffer range is wholly contained in
@@ -224,7 +228,7 @@ const EFI_CONVENTIONAL_MEMORY: u32 = 7;
 
 /// BootInfo ABI version shared with the bootloader mirror. Bump on any
 /// layout change to `BootInfo`.
-const BOOT_INFO_VERSION: u64 = 3;
+const BOOT_INFO_VERSION: u64 = 4;
 
 fn require_boot_info_version(version: u64) {
     assert_eq!(
@@ -574,6 +578,19 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
     // Record firmware ACPI RSDP physical address from UEFI configuration table
     // so kexec bzImage handoff can forward `boot_params.acpi_rsdp_addr`.
     BOOT_ACPI_RSDP_ADDR.store(boot_info.rsdp_address, Ordering::Release);
+    // Record bootloader-loaded initramfs physical span when present and wholly
+    // inside the linear direct map.
+    if boot_info.initramfs_phys_base != 0 && boot_info.initramfs_phys_size != 0 {
+        if let Some(end) = boot_info
+            .initramfs_phys_base
+            .checked_add(boot_info.initramfs_phys_size)
+        {
+            if end <= dm_limit {
+                BOOT_INITRAMFS_PHYS_BASE.store(boot_info.initramfs_phys_base, Ordering::Release);
+                BOOT_INITRAMFS_PHYS_SIZE.store(boot_info.initramfs_phys_size, Ordering::Release);
+            }
+        }
+    }
     // F9 (review D4): remember which physical ranges hold firmware tables, so
     // ACPI reads above the direct map are confined to them.
     record_firmware_ranges(boot_info);
@@ -1415,6 +1432,8 @@ pub fn copy_boot_e820_map(out: &mut [(u64, u64, u32)]) -> usize {
 }
 
 static BOOT_ACPI_RSDP_ADDR: AtomicU64 = AtomicU64::new(0);
+static BOOT_INITRAMFS_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
+static BOOT_INITRAMFS_PHYS_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// Return the firmware ACPI RSDP physical address recorded from `BootInfo`
 /// (`0` if unavailable). Used by `kexec_file_load` to populate Linux
@@ -1422,6 +1441,20 @@ static BOOT_ACPI_RSDP_ADDR: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn acpi_rsdp_address() -> u64 {
     BOOT_ACPI_RSDP_ADDR.load(Ordering::Acquire)
+}
+
+/// Return the physical `(base, size)` of the bootloader-loaded initramfs CPIO
+/// archive, or `None` if no initramfs was provided.
+#[inline]
+pub fn boot_initramfs_region() -> Option<(u64, usize)> {
+    let base = BOOT_INITRAMFS_PHYS_BASE.load(Ordering::Acquire);
+    let size = BOOT_INITRAMFS_PHYS_SIZE.load(Ordering::Acquire);
+    if base == 0 || size == 0 {
+        return None;
+    }
+    let size_usize = usize::try_from(size).ok()?;
+    base.checked_add(size)?;
+    Some((base, size_usize))
 }
 
 /// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
@@ -2316,6 +2349,10 @@ fn build_buddy_reservations(
         );
         // (3) The running kernel image must never enter the free-frame pool.
         builder.push(boot_info.kernel_phys_base, boot_info.kernel_phys_size);
+        // (3b) Bootloader-loaded initramfs archive must remain reserved until extracted.
+        if boot_info.initramfs_phys_base != 0 && boot_info.initramfs_phys_size != 0 {
+            builder.push(boot_info.initramfs_phys_base, boot_info.initramfs_phys_size);
+        }
         // (4) Every non-conventional UEFI range intersecting the window.
         add_non_conventional_uefi_reservations(&mut builder, &boot_info.memory_map);
 
@@ -2737,6 +2774,8 @@ mod tests {
             kaslr_flags: 0,
             direct_map_base: PHYSICAL_MEMORY_OFFSET,
             direct_map_limit: DEFAULT_DIRECT_MAP_LIMIT,
+            initramfs_phys_base: 0,
+            initramfs_phys_size: 0,
         };
 
         let heap_phys = BASE + 0x20_0000;
@@ -2919,6 +2958,8 @@ mod tests {
             kaslr_flags: 0,
             direct_map_base: PHYSICAL_MEMORY_OFFSET,
             direct_map_limit: 5 * gib,
+            initramfs_phys_base: 0,
+            initramfs_phys_size: 0,
         };
 
         let (regions, count) = select_regions_from_bootinfo(&boot_info, 5 * gib);
@@ -2968,6 +3009,8 @@ mod tests {
             kaslr_flags: 0,
             direct_map_base: PHYSICAL_MEMORY_OFFSET,
             direct_map_limit: 5 * gib,
+            initramfs_phys_base: 0,
+            initramfs_phys_size: 0,
         };
 
         record_usable_ram_ranges(&boot_info);
@@ -2981,5 +3024,56 @@ mod tests {
         assert!(!is_usable_ram_range(3 * gib - 0x1000, 3 * gib + 0x1000));
         // Address beyond installed 5 GiB RAM rejected.
         assert!(!is_usable_ram_range(5 * gib, 5 * gib + 0x1000));
+    }
+
+    #[test]
+    fn initramfs_region_is_reserved_in_buddy_reservations() {
+        const BASE: u64 = 0x0100_0000;
+        const SIZE: usize = 16 * 1024 * 1024;
+        let descriptors = [descriptor(
+            EFI_CONVENTIONAL_MEMORY,
+            BASE,
+            SIZE as u64 / PAGE_SIZE,
+        )];
+        let initramfs_base = BASE + 0x40_0000;
+        let initramfs_size = 0x2_3456;
+        let boot_info = BootInfo {
+            memory_map: MemoryMapInfo {
+                buffer: descriptors.as_ptr() as u64,
+                size: core::mem::size_of_val(&descriptors),
+                descriptor_size: core::mem::size_of::<EfiMemoryDescriptor>(),
+                descriptor_version: 1,
+            },
+            framebuffer: FramebufferInfo {
+                base: 0,
+                size: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                pixel_format: PixelFormat::Unknown,
+            },
+            kaslr_slide: 0,
+            rsdp_address: 0,
+            cmdline_len: 0,
+            cmdline: [0; 256],
+            kernel_phys_base: BASE + 0x10_0000,
+            kernel_phys_size: 0x1_0000,
+            version: BOOT_INFO_VERSION,
+            kaslr_flags: 0,
+            direct_map_base: PHYSICAL_MEMORY_OFFSET,
+            direct_map_limit: DEFAULT_DIRECT_MAP_LIMIT,
+            initramfs_phys_base: initramfs_base,
+            initramfs_phys_size: initramfs_size,
+        };
+
+        let mut reservations = [(0u64, 0u64); MAX_RESERVED_RANGES];
+        let count =
+            build_buddy_reservations(&boot_info, BASE, SIZE, BASE + 0x20_0000, &mut reservations);
+        assert!(
+            reservations[..count]
+                .iter()
+                .any(|&(s, l)| s == initramfs_base && l == initramfs_size),
+            "initramfs span must be explicitly reserved out of buddy pool"
+        );
     }
 }

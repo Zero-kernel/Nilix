@@ -91,6 +91,67 @@ fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// Format a raw 16-byte UEFI/GPT mixed-endian GUID into canonical lowercase
+/// RFC 4122 hyphenated form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn format_gpt_guid(raw: &[u8; 16]) -> Result<String, BlockError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::new();
+    out.try_reserve_exact(36).map_err(|_| BlockError::NoMem)?;
+    let order: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    for (pos, &idx) in order.iter().enumerate() {
+        if matches!(pos, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let b = raw[idx];
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Parse a canonical hyphenated (or `{...}`-wrapped) GUID string into its raw
+/// 16-byte UEFI/GPT mixed-endian representation.
+pub fn parse_gpt_guid(s: &str) -> Option<[u8; 16]> {
+    let trimmed = s.trim().trim_start_matches('{').trim_end_matches('}');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+    {
+        return None;
+    }
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut parsed = [0u8; 16];
+    let mut bi = 0usize;
+    let mut out_idx = 0usize;
+    while out_idx < 16 {
+        if matches!(bi, 8 | 13 | 18 | 23) {
+            bi += 1;
+        }
+        let hi = hex_val(bytes[bi])?;
+        let lo = hex_val(bytes[bi + 1])?;
+        parsed[out_idx] = (hi << 4) | lo;
+        bi += 2;
+        out_idx += 1;
+    }
+    // Convert RFC 4122 big-endian fields back into UEFI/GPT mixed-endian order.
+    let order: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut raw = [0u8; 16];
+    for (pos, &idx) in order.iter().enumerate() {
+        raw[idx] = parsed[pos];
+    }
+    Some(raw)
+}
+
 /// Format Linux-standard partition device name:
 /// - Parent ending in an ASCII digit (e.g. `nvme0n1`, `loop0`) -> `<parent>p<N>` (`nvme0n1p1`)
 /// - Otherwise (e.g. `vda`, `sda`) -> `<parent><N>` (`vda1`).
@@ -517,6 +578,7 @@ pub struct PartitionBlockDevice {
     start_lba: u64,
     sector_count: u64,
     sector_size: u32,
+    gpt_unique_guid: Option<[u8; 16]>,
 }
 
 impl PartitionBlockDevice {
@@ -549,6 +611,11 @@ impl PartitionBlockDevice {
             start_lba: desc.start_lba,
             sector_count: desc.sector_count,
             sector_size: geom.sector_size(),
+            gpt_unique_guid: if desc.scheme == PartitionScheme::Gpt {
+                Some(desc.gpt_unique_guid)
+            } else {
+                None
+            },
         })
     }
 
@@ -613,6 +680,10 @@ impl BlockDevice for PartitionBlockDevice {
 
     fn partition_start_lba(&self) -> Option<u64> {
         Some(self.start_lba)
+    }
+
+    fn partition_uuid(&self) -> Option<[u8; 16]> {
+        self.gpt_unique_guid
     }
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
@@ -1000,11 +1071,29 @@ mod tests {
 
         let p1 = PartitionBlockDevice::try_new(dev.clone(), parts[0]).expect("wrap nvme0n1p1");
         assert_eq!(p1.name(), "nvme0n1p1");
+        assert_eq!(p1.partition_uuid(), Some([0x11; 16]));
 
         // Corrupt 1 byte in entry array -> CRC32 must reject GPT completely.
         entries[50] ^= 0x01;
         dev.write_sector_raw(2, &entries);
         let rejected = scan_partitions(dev.as_ref()).expect("scan corrupted gpt");
         assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn gpt_guid_format_and_parse_roundtrip() {
+        // EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+        let raw: [u8; 16] = [
+            0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e,
+            0xc9, 0x3b,
+        ];
+        let formatted = format_gpt_guid(&raw).expect("format");
+        assert_eq!(formatted, "c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
+        assert_eq!(parse_gpt_guid(&formatted), Some(raw));
+        assert_eq!(
+            parse_gpt_guid("{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}"),
+            Some(raw)
+        );
+        assert_eq!(parse_gpt_guid("not-a-guid"), None);
     }
 }

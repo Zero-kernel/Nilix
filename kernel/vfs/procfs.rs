@@ -661,10 +661,9 @@ impl ProcRootInode {
                 content: "",
                 _heap_charge: Some(charge),
             })?),
-            "cmdline" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "cmdline" => Ok(try_new_procfs_arc(|charge| ProcCmdlineInode {
                 fs_id: self.fs_id,
                 ino: 32,
-                content: "console=ttyS0 root=/dev/vda rw\n",
                 _heap_charge: Some(charge),
             })?),
             "pressure" => Ok(try_new_procfs_arc(|charge| ProcPressureDirInode {
@@ -4445,6 +4444,89 @@ impl Inode for ProcPidOomScoreAdjInode {
 // ============================================================================
 // Static /proc helpers, /proc/sys/*, /proc/net/*, /proc/[pid]/{cwd,root,environ,attr}
 // ============================================================================
+
+const DEFAULT_BOOT_CMDLINE: &str = "console=ttyS0 root=/dev/vda rw\n";
+
+/// Stored kernel boot command line exported via `/proc/cmdline`.
+/// Fixed inline buffer avoids heap allocation and allows early-boot publication.
+static BOOT_CMDLINE_STORAGE: spin::RwLock<([u8; 257], usize)> = spin::RwLock::new(([0u8; 257], 0));
+
+/// Publish the active UEFI/bootloader command line so `/proc/cmdline` exposes
+/// the real boot parameters instead of a hardcoded fallback string.
+pub fn set_boot_cmdline(cmdline: &str) {
+    let trimmed = cmdline.trim_matches(|c: char| c == '\0' || c == '\r' || c == '\n' || c == ' ');
+    let mut guard = BOOT_CMDLINE_STORAGE.write();
+    if trimmed.is_empty() {
+        guard.1 = 0;
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    let copy_len = bytes.len().min(256);
+    guard.0[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    guard.0[copy_len] = b'\n';
+    guard.1 = copy_len + 1;
+}
+
+struct ProcCmdlineInode {
+    fs_id: u64,
+    ino: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcCmdlineInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let guard = BOOT_CMDLINE_STORAGE.read();
+        let content = if guard.1 == 0 {
+            DEFAULT_BOOT_CMDLINE
+        } else {
+            core::str::from_utf8(&guard.0[..guard.1]).unwrap_or(DEFAULT_BOOT_CMDLINE)
+        };
+        read_from_content(content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
 
 struct ProcStaticTextInode {
     fs_id: u64,

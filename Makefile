@@ -465,6 +465,16 @@ userspace-selfhost-rust-gate: build
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/userspace_rootfs_gate.py \
 		--esp esp --profile rust
 
+# Standalone bootable UEFI Live ISO image (`build/nilix-live-x86_64.iso`).
+iso: build
+	@echo "=== Building Nilix Bootable UEFI Live ISO ==="
+	python3 scripts/iso/build_live_iso.py --esp esp --output build/nilix-live-x86_64.iso
+
+# End-to-end UEFI El Torito CD-ROM Live ISO QEMU boot gate.
+iso-live-gate: build
+	@echo "=== Running Nilix UEFI Live ISO QEMU boot gate ==="
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_live_gate.py --esp esp
+
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm
 PERF_BASELINE_CPUS ?= 4
