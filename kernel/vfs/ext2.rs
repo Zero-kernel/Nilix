@@ -12828,9 +12828,16 @@ impl Ext2Fs {
                         return Err(FsError::Invalid);
                     }
                     let freed_here = intent.is_some_and(|intent| {
-                        (intent.kind == ZERO_INTENT_KIND_DIRECT_FREE || intent.kind == tree::DETACH)
+                        ((intent.kind == ZERO_INTENT_KIND_DIRECT_FREE
+                            || intent.kind == tree::DETACH)
                             && intent.file_block as usize == index
-                            && physical == 0
+                            && physical == 0)
+                            || (intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
+                                && intent.metadata_count == 4
+                                && (intent.file_block & 1) != 0
+                                && intent.inode_number == inode_number
+                                && old_raw.block[index] != 0
+                                && physical == 0)
                     });
                     if changed
                         && !freed_here
@@ -20216,6 +20223,7 @@ impl Ext2Inode {
                     &mut scratch,
                 )? {
                     disk_size = step_size;
+                    flushed_tx = true;
                     cursor = TreeCursor::new(first_freed, fs.tree_block_limit(), true);
                     continue;
                 }
@@ -20535,9 +20543,7 @@ impl Ext2Inode {
                 let batch_res = match first_mapped {
                     Ok(Some(_)) => self.try_flush_mapped_overwrite_batch_locked(
                         fs,
-                        &mut raw_guard,
-                        &mut journal_guard,
-                        inode_target,
+                        &raw_guard,
                         scratch,
                         &mut pages[page_idx..],
                         saved_logical_size,
@@ -21430,6 +21436,14 @@ impl Ext2Inode {
         let (sb_home, sb_off) = fs.superblock_home_target();
         let mapping_block = edge.parent.map(|(blk, _)| blk);
         let metadata_count = if mapping_block.is_some() { 5 } else { 4 };
+        let tx_blocks = u32::try_from(metadata_count + 2).map_err(|_| FsError::Invalid)?;
+        if journal
+            .first
+            .checked_add(tx_blocks)
+            .is_none_or(|end| end > journal.max_len)
+        {
+            return Ok(None);
+        }
         let mut homes = [0u32; JOURNAL_MAX_METADATA_BLOCKS];
         homes[0] = desc.block_bitmap;
         homes[1] = gd_target.block;
@@ -21708,16 +21722,14 @@ impl Ext2Inode {
         Ok(Some(step_size))
     }
 
-    /// Coalesced overwrite of `>= 2` consecutive already-mapped full dirty pages:
-    /// writes all data blocks first and issues a single durability barrier (or one
-    /// `InodeUpdate` JBD2 transaction if inode size/timestamps changed).
+    /// Coalesced overwrite of `>= 2` consecutive already-mapped full dirty pages
+    /// when inode metadata (size/mtime/ctime) is already up-to-date: writes all
+    /// data blocks and issues a single durability barrier.
     #[allow(clippy::too_many_arguments)]
     fn try_flush_mapped_overwrite_batch_locked(
         &self,
         fs: &Ext2Fs,
-        raw_guard: &mut Ext2InodeRaw,
-        journal_guard: &mut Option<Ext2Journal>,
-        inode_target: InodeWriteTarget,
+        raw_guard: &Ext2InodeRaw,
         scratch: &mut Ext2MutationScratch,
         pages: &mut [Ext2DirtyPage],
         saved_logical_size: u64,
@@ -21730,6 +21742,7 @@ impl Ext2Inode {
         let committed_raw = *raw_guard;
         let mut phys_blocks = [0u32; EXT3_BATCH_DATA_MAX];
         let mut batch_len = 0usize;
+        let mut planned_max_end = 0u64;
         let limit = cmp::min(pages.len(), EXT3_BATCH_DATA_MAX);
         for page in pages.iter().take(limit) {
             let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
@@ -21746,14 +21759,34 @@ impl Ext2Inode {
                 break;
             };
             phys_blocks[batch_len] = phys;
+            planned_max_end = planned_max_end.max(p_off + PAGE_SIZE as u64);
             batch_len += 1;
         }
         if batch_len < 2 {
             return Ok(BatchFlushStep::NotEligible);
         }
 
+        // If inode metadata (size/mtime/ctime) needs updating, let the existing
+        // ordered single-page path commit the first page's `InodeUpdate` (which
+        // prepares metadata before submitting data so `NoMem` remains retryable).
+        // Subsequent mapped pages in the same flush share the updated inode
+        // metadata and coalesce here with a single durability barrier.
+        let on_disk_size = if committed_raw.mode & EXT2_S_IFMT == EXT2_S_IFREG {
+            ((committed_raw.size_high_or_dir_acl as u64) << 32) | u64::from(committed_raw.size_lo)
+        } else {
+            u64::from(committed_raw.size_lo)
+        };
+        let published_size = on_disk_size.max(planned_max_end);
+        let mut next_raw = committed_raw;
+        next_raw.size_lo = published_size as u32;
+        next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
+        next_raw.mtime = flush_ts;
+        next_raw.ctime = flush_ts;
+        if Ext2Fs::inode_bytes(&next_raw) != Ext2Fs::inode_bytes(&committed_raw) {
+            return Ok(BatchFlushStep::NotEligible);
+        }
+
         let mut written = 0usize;
-        let mut max_end = 0u64;
         let mut deferred_nomem = false;
         for i in 0..batch_len {
             let p_off = u64::from(pages[i].block_index) * PAGE_SIZE as u64;
@@ -21763,7 +21796,6 @@ impl Ext2Inode {
             match fs.write_block(phys_blocks[i], pages[i].frame.as_slice()) {
                 Ok(()) => {
                     written = i + 1;
-                    max_end = max_end.max(p_off + PAGE_SIZE as u64);
                 }
                 Err(FsError::NoMem) if i == 0 => {
                     // Pre-submission OOM before any block reached storage: keep
@@ -21784,66 +21816,9 @@ impl Ext2Inode {
             }
         }
 
-        let on_disk_size = if committed_raw.mode & EXT2_S_IFMT == EXT2_S_IFREG {
-            ((committed_raw.size_high_or_dir_acl as u64) << 32) | u64::from(committed_raw.size_lo)
-        } else {
-            u64::from(committed_raw.size_lo)
-        };
-        let published_size = on_disk_size.max(max_end);
-        let mut next_raw = committed_raw;
-        next_raw.size_lo = published_size as u32;
-        next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
-        next_raw.mtime = flush_ts;
-        next_raw.ctime = flush_ts;
-
-        if Ext2Fs::inode_bytes(&next_raw) == Ext2Fs::inode_bytes(&committed_raw) {
-            if let Err(error) = fs.flush_device() {
-                fs.io_faulted.store(true, Ordering::Release);
-                return Err(error);
-            }
-        } else {
-            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
-            match fs.commit_metadata_transaction(
-                journal,
-                JournalMetadataPlan::InodeUpdate {
-                    inode_number: self.ino,
-                    inode_target,
-                    old_inode: committed_raw,
-                    new_inode: next_raw,
-                },
-                scratch,
-            ) {
-                Ok(()) => {
-                    *raw_guard = next_raw;
-                    let logical_size = self.size.load(Ordering::Acquire).max(published_size);
-                    self.size.store(logical_size, Ordering::Release);
-                }
-                Err(failure) if failure.committed => {
-                    *raw_guard = next_raw;
-                    let logical_size = self.size.load(Ordering::Acquire).max(published_size);
-                    self.size.store(logical_size, Ordering::Release);
-                    for page in pages.iter().take(written) {
-                        let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
-                        self.publish_cached_write_inner(
-                            p_off,
-                            page.frame.as_slice(),
-                            false,
-                            !preserve_mapped_cache,
-                        );
-                    }
-                    if failure.poison {
-                        fs.io_faulted.store(true, Ordering::Release);
-                    }
-                    return Ok(BatchFlushStep::CommittedThenFailed {
-                        done: written,
-                        error: failure.error,
-                    });
-                }
-                Err(failure) => {
-                    fs.io_faulted.store(true, Ordering::Release);
-                    return Err(failure.error);
-                }
-            }
+        if let Err(error) = fs.flush_device() {
+            fs.io_faulted.store(true, Ordering::Release);
+            return Err(error);
         }
 
         for page in pages.iter().take(written) {
@@ -21958,6 +21933,17 @@ impl Ext2Inode {
             / sb.blocks_per_group;
         let (sb_home, sb_off) = fs.superblock_home_target();
         let metadata_count = if mapping_block.is_some() { 5 } else { 4 };
+        let tx_blocks = u32::try_from(metadata_count + 2).map_err(|_| FsError::Invalid)?;
+        {
+            let journal_ref = journal_guard.as_ref().ok_or(FsError::ReadOnly)?;
+            if journal_ref
+                .first
+                .checked_add(tx_blocks)
+                .is_none_or(|end| end > journal_ref.max_len)
+            {
+                return Ok(BatchFlushStep::NotEligible);
+            }
+        }
 
         // Pick one block group with >= 2 free blocks and pairwise-distinct homes.
         let mut chosen: Option<(
@@ -25528,22 +25514,57 @@ mod ext2_fastpath_tests {
             }
         }
 
-        // 3) Batched truncate(0) must free all 24 data blocks + 1 indirect root in <= 4 JBD2 txs
-        // (1 indirect-leaf batch free + 1 indirect-root free + 1 direct batch free), NOT 25 txs.
+        // 3a) Batched truncate from 24 pages down to 12 direct pages frees the 12
+        // indirect leaf blocks + 1 indirect root in <= 3 JBD2 txs.
         let seq_before_trunc = fs.journal.lock().as_ref().unwrap().next_sequence;
-        file.truncate(0).unwrap();
-        let seq_after_trunc = fs.journal.lock().as_ref().unwrap().next_sequence;
-        let trunc_txs = seq_after_trunc.wrapping_sub(seq_before_trunc);
+        file.truncate((EXT2_NDIR_BLOCKS * PAGE_SIZE) as u64)
+            .unwrap();
+        let seq_after_ind_trunc = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let ind_trunc_txs = seq_after_ind_trunc.wrapping_sub(seq_before_trunc);
         assert!(
-            trunc_txs <= 4,
-            "expected <= 4 JBD2 txs for 24-block batched truncate(0), got {trunc_txs}"
+            ind_trunc_txs <= 3,
+            "expected <= 3 JBD2 txs for 12-block indirect truncate, got {ind_trunc_txs}"
+        );
+        assert_eq!(
+            fs.superblock.read().free_blocks_count,
+            initial_free - EXT2_NDIR_BLOCKS as u32
+        );
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        let pre_direct_free_snap = dev.durable_snapshot();
+
+        // 3b) Batched truncate(0) frees all 12 direct blocks in a single 4-home
+        // BatchBlock free transaction. Capture the crash snapshot immediately
+        // after commit (before checkpoint) and verify mount-time replay clears
+        // all 12 direct pointers and restores `free_blocks_count == initial_free`.
+        let seq_before_dir_free = fs.journal.lock().as_ref().unwrap().next_sequence;
+        file.truncate(0).unwrap();
+        let seq_after_dir_free = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let dir_free_txs = seq_after_dir_free.wrapping_sub(seq_before_dir_free);
+        assert_eq!(
+            dir_free_txs, 1,
+            "expected 1 JBD2 tx for 12-block direct batch truncate(0), got {dir_free_txs}"
         );
         assert_eq!(fs.superblock.read().free_blocks_count, initial_free);
         assert_eq!(file.stat().unwrap().size, 0);
 
-        // Verify post-truncate remount consistency.
         let snap3 = dev.durable_snapshot();
         {
+            // Simulate power loss after commit of the 4-home direct BatchBlock
+            // free and BEFORE its checkpoint writes hit the home blocks.
+            let mut crash_before_free_ckpt = pre_direct_free_snap.clone();
+            let j_start = JOURNAL_FIRST_PHYS as usize * BLK;
+            let j_end = (JOURNAL_FIRST_PHYS + JOURNAL_LEN) as usize * BLK;
+            crash_before_free_ckpt[j_start..j_end].copy_from_slice(&snap3[j_start..j_end]);
+            let rec = Ext2Fs::mount(
+                Arc::try_new(CoalescingCrashDevice::new(crash_before_free_ckpt)).unwrap(),
+            )
+            .unwrap();
+            let rroot = rec.root_inode();
+            let rfile = rec.lookup(&rroot, "batch.bin").unwrap();
+            assert_eq!(rfile.stat().unwrap().size, 0);
+            assert_eq!(rec.superblock.read().free_blocks_count, initial_free);
+
+            // Also verify already-checkpointed post-truncate remount consistency.
             let remount =
                 Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap3)).unwrap()).unwrap();
             let rroot = remount.root_inode();
