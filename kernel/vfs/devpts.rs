@@ -238,7 +238,7 @@ impl Inode for DevPtsSlaveInode {
         }
         let endpoint = pty::open_slave(self.index, self.generation).map_err(syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_pty(inode, flags, endpoint))
+        prepared.finalize_pty(inode, flags, endpoint)
     }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {

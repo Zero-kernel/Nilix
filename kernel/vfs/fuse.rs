@@ -1090,7 +1090,7 @@ impl Inode for FuseInode {
             is_dir,
         );
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize_fuse_file(inode, flags, !is_dir, open_state))
+        prepared.finalize_fuse_file(inode, flags, !is_dir, open_state)
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {

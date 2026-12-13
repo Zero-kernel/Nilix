@@ -877,6 +877,12 @@ impl MountView {
             .root(self.epoch))
     }
 
+    #[inline]
+    pub(crate) fn root_mount_id_and_ino(&self) -> Option<(u64, u64)> {
+        let mount = self.mounts.get(&self.root?)?;
+        Some((mount.id, mount.root.ino()))
+    }
+
     /// A removed mount still belongs to its saved handle. Only active IDs are
     /// canonicalized; used when transferring root/cwd bindings across a mount
     /// namespace clone.
@@ -1071,6 +1077,8 @@ pub(crate) struct NamespaceMountTable {
     pub view: RwLock<MountView>,
     ns_id: u64,
     rcu_epoch: AtomicU64,
+    rcu_root_mount_id: AtomicU64,
+    rcu_root_ino: AtomicU64,
     rcu_mount_count: AtomicUsize,
     rcu_covered_bloom: AtomicU64,
     rcu_has_transitions: AtomicBool,
@@ -1222,6 +1230,7 @@ impl NamespaceMountTable {
             view.recompute_covered_bloom();
         }
         let init_epoch = view.epoch;
+        let (init_root_mount_id, init_root_ino) = view.root_mount_id_and_ino().unwrap_or((0, 0));
         let init_mount_count = view.mounts.len();
         let init_covered_bloom = if view.covered_bloom_count == view.mounts.len() {
             view.covered_ino_bloom
@@ -1233,6 +1242,8 @@ impl NamespaceMountTable {
             view: RwLock::new(view),
             ns_id,
             rcu_epoch: AtomicU64::new(init_epoch),
+            rcu_root_mount_id: AtomicU64::new(init_root_mount_id),
+            rcu_root_ino: AtomicU64::new(init_root_ino),
             rcu_mount_count: AtomicUsize::new(init_mount_count),
             rcu_covered_bloom: AtomicU64::new(init_covered_bloom),
             rcu_has_transitions: AtomicBool::new(init_has_transitions),
@@ -1260,6 +1271,9 @@ impl NamespaceMountTable {
     /// Synchronize lockless RCU hints from a held `MountView` guard.
     #[inline]
     pub(crate) fn sync_rcu_hints(&self, view: &MountView) {
+        let (root_mnt_id, root_ino) = view.root_mount_id_and_ino().unwrap_or((0, 0));
+        self.rcu_root_mount_id.store(root_mnt_id, Ordering::Release);
+        self.rcu_root_ino.store(root_ino, Ordering::Release);
         self.rcu_epoch.store(view.epoch, Ordering::Release);
         self.rcu_mount_count
             .store(view.mounts.len(), Ordering::Release);
@@ -1281,6 +1295,16 @@ impl NamespaceMountTable {
     #[inline]
     pub(crate) fn rcu_epoch(&self) -> u64 {
         self.rcu_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn rcu_root_mount_id(&self) -> u64 {
+        self.rcu_root_mount_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn rcu_root_ino(&self) -> u64 {
+        self.rcu_root_ino.load(Ordering::Acquire)
     }
 
     #[inline]

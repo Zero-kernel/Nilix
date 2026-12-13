@@ -3422,7 +3422,7 @@ impl Inode for RamFsInode {
             }
             let end = FifoEnd::open(Arc::clone(channel), flags)?;
             let inode: Arc<dyn Inode> = self;
-            return Ok(prepared.finalize_fifo(inode, flags, end));
+            return prepared.finalize_fifo(inode, flags, end);
         }
 
         if matches!(self.kind, NodeKind::Socket { .. }) {
@@ -3462,7 +3462,7 @@ impl Inode for RamFsInode {
                             kernel_core::pty::open_slave_by_generation(ctty_raw, caller_sid)
                                 .map_err(crate::devpts::syscall_to_fs_error)?;
                         let inode: Arc<dyn Inode> = self;
-                        return Ok(prepared.finalize_pty(inode, flags, endpoint));
+                        return prepared.finalize_pty(inode, flags, endpoint);
                     }
                     let inode: Arc<dyn Inode> = self;
                     Ok(prepared.finalize(inode, flags, false))
@@ -3474,7 +3474,7 @@ impl Inode for RamFsInode {
                     let endpoint = kernel_core::pty::allocate_pty(uid, gid)
                         .map_err(crate::devpts::syscall_to_fs_error)?;
                     let inode: Arc<dyn Inode> = self;
-                    Ok(prepared.finalize_pty(inode, flags, endpoint))
+                    prepared.finalize_pty(inode, flags, endpoint)
                 }
                 // Unknown device numbers (including OverlayFS 0:0 whiteouts) fail closed with ENXIO.
                 _ => Err(FsError::NoDevice),
