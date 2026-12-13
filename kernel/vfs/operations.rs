@@ -4539,7 +4539,10 @@ impl Vfs {
         {
             return Err(FsError::ReadOnly);
         }
-        if (mode & 1 != 0) && stat.mode.is_file() && resolved.mount.is_noexec() {
+        if (mode & 1 != 0)
+            && stat.mode.is_file()
+            && (resolved.mount.is_noexec() || (stat.mode.perm & 0o111) == 0)
+        {
             return Err(FsError::PermDenied);
         }
         if !permission_bits_allow(
@@ -8236,7 +8239,10 @@ impl Vfs {
             {
                 return Err(FsError::ReadOnly);
             }
-            if (mode & 1 != 0) && stat.mode.is_file() && resolved.mount.is_noexec() {
+            if (mode & 1 != 0)
+                && stat.mode.is_file()
+                && (resolved.mount.is_noexec() || (stat.mode.perm & 0o111) == 0)
+            {
                 return Err(FsError::PermDenied);
             }
             if !context.permits(&stat, mode & 4 != 0, mode & 2 != 0, mode & 1 != 0) {
@@ -11048,6 +11054,9 @@ impl Vfs {
             } else {
                 (context.subject.uid, context.subject.gid)
             };
+            if (mode & 1 != 0) && stat.mode.is_file() && (stat.mode.perm & 0o111) == 0 {
+                return Err(FsError::PermDenied);
+            }
             if !permission_bits_allow(
                 check_uid,
                 check_gid,
@@ -11092,7 +11101,10 @@ impl Vfs {
             {
                 return Err(FsError::ReadOnly);
             }
-            if (mode & 1 != 0) && stat.mode.is_file() && resolved.mount.is_noexec() {
+            if (mode & 1 != 0)
+                && stat.mode.is_file()
+                && (resolved.mount.is_noexec() || (stat.mode.perm & 0o111) == 0)
+            {
                 return Err(FsError::PermDenied);
             }
             check_dac(&stat)?;

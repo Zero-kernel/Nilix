@@ -6385,6 +6385,12 @@ impl ProcSysKernelDirInode {
                 content: "40\n",
                 _heap_charge: Some(charge),
             })?),
+            "tainted" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 79,
+                content: "0\n",
+                _heap_charge: Some(charge),
+            })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -6573,6 +6579,14 @@ impl Inode for ProcSysKernelDirInode {
                     name: crate::types::try_dirent_name("random")?,
                     ino: 42,
                     file_type: FileType::Directory,
+                },
+            ))),
+            17 => Ok(Some((
+                18,
+                DirEntry {
+                    name: crate::types::try_dirent_name("tainted")?,
+                    ino: 79,
+                    file_type: FileType::Regular,
                 },
             ))),
             _ => Ok(None),
@@ -9661,12 +9675,13 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
             state_char,
+            process.cpu_time,
             process.priority,
             process.created_at,
         )
     };
 
-    let (name, state_char, priority, starttime) = snapshot;
+    let (name, state_char, utime, priority, starttime) = snapshot;
     // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
@@ -9681,6 +9696,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ppid: group.ns_ppid,
             pgrp: group.ns_tgid,
             session: group.ns_tgid,
+            utime,
             priority,
             num_threads: group.threads,
             starttime,
@@ -9698,6 +9714,9 @@ struct StatLine<'a> {
     ppid: usize,
     pgrp: usize,
     session: usize,
+    /// CPU time accumulated in clock ticks (`AT_CLKTCK = 1000` Hz),
+    /// emitted as proc(5) field 14 (`utime`).
+    utime: u64,
     priority: u8,
     num_threads: usize,
     /// Process creation timestamp in ticks since boot (`created_at` ms at 1000 Hz)
@@ -9715,13 +9734,14 @@ const STAT_UNTRACKED_TAIL_FIELDS: usize = 30;
 fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Result {
     write!(
         out,
-        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 {} 0 {} 0 {}",
+        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} 0 0 0 {} 0 {} 0 {}",
         line.pid,
         line.comm,
         line.state,
         line.ppid,
         line.pgrp,
         line.session,
+        line.utime,
         line.priority,
         line.num_threads,
         line.starttime,
@@ -10664,6 +10684,7 @@ mod thread_listing_tests {
                 ppid: 1,
                 pgrp: 5,
                 session: 5,
+                utime: 17,
                 priority: 120,
                 num_threads: 3,
                 starttime: 42,
@@ -10680,6 +10701,7 @@ mod thread_listing_tests {
         assert_eq!(fields[4], "5", "field 5: pgrp");
         assert_eq!(fields[5], "5", "field 6: session");
         assert_eq!(fields[7], "-1", "field 8: tpgid");
+        assert_eq!(fields[13], "17", "field 14: utime");
         assert_eq!(fields[17], "120", "field 18: priority");
         assert_eq!(fields[18], "0", "field 19: nice");
         assert_eq!(fields[19], "3", "field 20: num_threads");

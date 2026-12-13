@@ -3651,27 +3651,42 @@ fn copy_user_cstring_into_once(src: *const u8, dst: &mut [u8]) -> Result<Option<
     Ok(None)
 }
 
-pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
+/// Failure reason for [`copy_user_cstring_checked`], distinguishing bad
+/// user pointers (`EFAULT`) from strings exceeding `MAX_CSTRING_LEN`
+/// (`ENAMETOOLONG` for path syscalls) and OOM (`ENOMEM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyCstringError {
+    Fault,
+    TooLong,
+    NoMem,
+}
+
+pub fn copy_user_cstring_checked(src: *const u8) -> Result<alloc::vec::Vec<u8>, CopyCstringError> {
     for _ in 0..4 {
         match copy_user_cstring_once(src) {
             Ok(v) => return Ok(v),
-            Err(()) => {
+            Err(CopyCstringError::Fault) => {
                 let cpu_id = current_cpu_id();
                 let pid = current_pid_raw();
                 if !retry_last_usercopy_fault(cpu_id, pid, false) {
-                    return Err(());
+                    return Err(CopyCstringError::Fault);
                 }
             }
+            Err(other) => return Err(other),
         }
     }
-    Err(())
+    Err(CopyCstringError::Fault)
 }
 
-fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
+pub fn copy_user_cstring(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
+    copy_user_cstring_checked(src).map_err(|_| ())
+}
+
+fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, CopyCstringError> {
     use alloc::vec::Vec;
 
     if src.is_null() {
-        return Err(());
+        return Err(CopyCstringError::Fault);
     }
 
     // Validate that starting address is in user space
@@ -3679,13 +3694,13 @@ fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
     // Reject addresses below MMAP_MIN_ADDR, matching
     // validate_user_range. Prevents reads near address zero with SMAP bypassed.
     if start_addr < MMAP_MIN_ADDR || start_addr >= USER_SPACE_TOP {
-        return Err(());
+        return Err(CopyCstringError::Fault);
     }
 
     // Fallible allocation (with_capacity is infallible).
     let mut result = Vec::new();
     if result.try_reserve(256).is_err() {
-        return Err(());
+        return Err(CopyCstringError::NoMem);
     }
     let mut offset = 0usize;
 
@@ -3716,7 +3731,7 @@ fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
         let chunk_end = (offset + USERCOPY_STR_CHUNK_SIZE).min(MAX_CSTRING_LEN);
         let chunk_start = match start_addr.checked_add(offset) {
             Some(addr) if addr < USER_SPACE_TOP => addr,
-            _ => return Err(()),
+            _ => return Err(CopyCstringError::Fault),
         };
 
         let chunk_len = chunk_end - offset;
@@ -3727,7 +3742,8 @@ fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
         // Scoped: SMAP guard + fault-tracking state live only for this chunk.
         // No heap allocation occurs inside this block.
         {
-            let smap_guard = UserAccessGuard::try_new_for_usercopy().ok_or(())?;
+            let smap_guard =
+                UserAccessGuard::try_new_for_usercopy().ok_or(CopyCstringError::Fault)?;
             let _guard =
                 UserCopyGuard::new_on_cpu(smap_guard.cpu_id, chunk_start, chunk_len, false);
 
@@ -3735,12 +3751,13 @@ fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
                 // Validate each byte address is still in user space
                 let byte_addr = match start_addr.checked_add(i) {
                     Some(addr) if addr < USER_SPACE_TOP => addr,
-                    _ => return Err(()),
+                    _ => return Err(CopyCstringError::Fault),
                 };
 
                 // Read using exception-safe helper
                 let mut byte = 0u8;
-                unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }?;
+                unsafe { copy_byte_from_user(&mut byte as *mut u8, byte_addr as *const u8) }
+                    .map_err(|()| CopyCstringError::Fault)?;
 
                 // NUL terminator found - done
                 if byte == 0 {
@@ -3760,7 +3777,7 @@ fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
         // extend_from_slice, which panics under OOM.
         if chunk_count > 0 {
             if result.try_reserve(chunk_count).is_err() {
-                return Err(());
+                return Err(CopyCstringError::NoMem);
             }
             result.extend_from_slice(&chunk_buf[..chunk_count]);
         }
@@ -3773,7 +3790,7 @@ fn copy_user_cstring_once(src: *const u8) -> Result<alloc::vec::Vec<u8>, ()> {
     }
 
     // String too long (no NUL found within MAX_CSTRING_LEN)
-    Err(())
+    Err(CopyCstringError::TooLong)
 }
 
 // ============================================================================

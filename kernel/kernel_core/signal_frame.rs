@@ -82,6 +82,8 @@ const OFF_UC_STACK_SIZE: u64 = OFF_UC + 32; // ss_size within uc_stack
 const OFF_MCONTEXT: u64 = OFF_UC + 40; // 48
 /// uc_sigmask (8-byte kernel sigset_t) sits immediately after the 256-byte sigcontext.
 const OFF_UC_SIGMASK: u64 = OFF_MCONTEXT + 256; // 304 (OFF_UC + 296)
+/// Offset from `ucontext` (`rt_sigreturn` user RSP) to the 8-byte `uc_sigmask`.
+pub const SIGRETURN_SIGMASK_FROM_UC: u64 = OFF_UC_SIGMASK - OFF_UC; // 296
 const OFF_SIGINFO: u64 = OFF_UC + UC_SIZE; // 312
 const OFF_FPSTATE: u64 = OFF_SIGINFO + SIGINFO_SIZE; // 440
 
@@ -435,7 +437,7 @@ pub fn assemble_sigframe_full_with_fault(
     }
     // uc_mcontext.fpstate pointer is ABI shape only; rt_sigreturn re-derives the VA.
     put_u64(&mut buf, MC_FPSTATE_PTR, layout.fpstate_va);
-    // uc_sigmask (informative for handler; rt_sigreturn restores PCB saved_blocked).
+    // uc_sigmask (restored by rt_sigreturn per Linux/POSIX ucontext ABI).
     put_u64(&mut buf, OFF_UC_SIGMASK, uc_sigmask);
 
     // siginfo (128-byte Linux x86_64 siginfo_t layout).

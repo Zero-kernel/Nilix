@@ -4739,6 +4739,47 @@ impl FileOps for FileHandle {
         Ok(arc)
     }
 
+    fn check_dev_zero_mmap(
+        &self,
+        require_write: bool,
+        require_exec: bool,
+    ) -> Result<bool, SyscallError> {
+        if self.flags.is_path() {
+            return Err(SyscallError::EBADF);
+        }
+        if self.offset.fifo_end().is_some()
+            || self.offset.pty_end().is_some()
+            || self.offset.tuntap_end().is_some()
+            || self.offset.fuse_end().is_some()
+            || self.offset.evdev_end().is_some()
+        {
+            return Ok(false);
+        }
+        let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
+        if inode_stat.mode.file_type != crate::types::FileType::CharDevice
+            || inode_stat.rdev != crate::devfs::make_dev(1, 5)
+        {
+            return Ok(false);
+        }
+        let flags = self.flags();
+        if !flags.is_readable() {
+            return Err(SyscallError::EACCES);
+        }
+        if require_write && !flags.is_writable() {
+            return Err(SyscallError::EACCES);
+        }
+        if require_exec && self.pinned_mount().is_some_and(|m| m.is_noexec()) {
+            return Err(SyscallError::EPERM);
+        }
+        let task = lsm::ProcessCtx::current_task().map_err(|_| SyscallError::EACCES)?;
+        if let Some(task) = task {
+            let perm = if require_write { 0x6 } else { 0x4 };
+            lsm::hook_file_permission(&task, inode_stat.ino, perm)
+                .map_err(|_| SyscallError::EACCES)?;
+        }
+        Ok(true)
+    }
+
     fn fcntl_get_seals(&self) -> Result<u32, SyscallError> {
         if self.flags.is_path() {
             return Err(SyscallError::EBADF);

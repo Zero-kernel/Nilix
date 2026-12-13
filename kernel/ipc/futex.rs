@@ -467,6 +467,12 @@ impl FutexBucket {
 /// the address-space sharing checks read) from being freed while any bucket
 /// of the space exists. A live space's id therefore never equals the id of a
 /// bucket left over from a dead one.
+/// Global key-space ID for cross-process shared futexes (`MAP_SHARED` mappings
+/// accessed without `FUTEX_PRIVATE_FLAG`). The value `1` is odd and therefore
+/// guaranteed never to collide with any aligned `Arc<MmLock>` pointer used as a
+/// private [`FutexSpace`] ID.
+pub const SHARED_FUTEX_SPACE_ID: usize = 1;
+
 #[derive(Clone)]
 pub struct FutexSpace {
     id: usize,
@@ -480,6 +486,16 @@ impl FutexSpace {
         Self {
             id: Self::id_of_mm(mm),
             pin: Some(Arc::downgrade(mm)),
+        }
+    }
+
+    /// Global key space shared by all processes mapping the same physical page
+    /// via `MAP_SHARED` (including `MAP_SHARED | MAP_ANONYMOUS`, shared files
+    /// such as `/dev/shm`, and SysV SHM).
+    pub const fn shared() -> Self {
+        Self {
+            id: SHARED_FUTEX_SPACE_ID,
+            pin: None,
         }
     }
 
@@ -1785,7 +1801,7 @@ pub(crate) fn exit_robust_futexes_with_tid(
         Some(process) => process,
         None => return,
     };
-    let (memory_space, space, head_addr, head_len) = {
+    let (memory_space, space, mm_arc, head_addr, head_len) = {
         let proc = process.lock();
         if proc.generation != generation
             || proc.tgid != tgid
@@ -1797,6 +1813,7 @@ pub(crate) fn exit_robust_futexes_with_tid(
             proc.memory_space,
             // futex parity: the futex key space of the dying task.
             FutexSpace::id_of_mm(&proc.mm),
+            Arc::clone(&proc.mm),
             proc.robust_list_head as usize,
             proc.robust_list_len,
         )
@@ -1810,7 +1827,7 @@ pub(crate) fn exit_robust_futexes_with_tid(
         && head_addr != 0
         && head_len == ROBUST_LIST_HEAD_SIZE;
     if walkable {
-        walk_dying_robust_list(pid, memory_space, space, head_addr, owner_tid);
+        walk_dying_robust_list(pid, memory_space, space, &mm_arc, head_addr, owner_tid);
     }
 
     release_pi_states_of(pid);
@@ -1822,6 +1839,7 @@ fn walk_dying_robust_list(
     pid: ProcessId,
     memory_space: usize,
     space: usize,
+    mm_arc: &Arc<MmLock>,
     head_addr: usize,
     owner_tid: ProcessId,
 ) {
@@ -1879,8 +1897,33 @@ fn walk_dying_robust_list(
 
     // Wake the marked non-PI futexes' waiters now that interrupts are on and
     // the caller's address space is back (no futex lock was taken inside).
+    // For any robust futex residing in a `MAP_SHARED` VMA, also wake cross-process
+    // waiters keyed on `(SHARED_FUTEX_SPACE_ID, phys_addr)`.
     for &uaddr in releases.as_slice() {
         release_robust_futex(space, uaddr);
+        let is_shared = {
+            let mm = mm_arc.lock();
+            let shared =
+                mm.mmap_regions
+                    .range(..=uaddr)
+                    .next_back()
+                    .is_some_and(|(&base, &entry)| {
+                        let len = entry.len();
+                        len > 0 && uaddr < base.saturating_add(len) && entry.is_shared()
+                    });
+            shared
+        };
+        if is_shared {
+            let phys_opt = unsafe {
+                mm::page_table::with_user_root_manager(memory_space as u64, |mgr| {
+                    mgr.translate_addr(x86_64::VirtAddr::new(uaddr as u64))
+                })
+            }
+            .flatten();
+            if let Some(phys) = phys_opt {
+                release_robust_futex(SHARED_FUTEX_SPACE_ID, phys.as_u64() as usize);
+            }
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -1941,6 +1984,29 @@ pub fn futex_wait(
     timeout_ns: Option<u64>,
     bitset: u32,
 ) -> Result<usize, FutexError> {
+    futex_wait_with_key(
+        space,
+        uaddr,
+        uaddr,
+        expected,
+        current_value,
+        timeout_ns,
+        bitset,
+    )
+}
+
+/// [`futex_wait`] with separate bucket key address (`key_addr`, e.g. physical
+/// address for `MAP_SHARED` cross-process futexes) and caller user virtual
+/// address (`user_uaddr`) used for reading/faulting the futex word.
+pub fn futex_wait_with_key(
+    space: &FutexSpace,
+    key_addr: usize,
+    user_uaddr: usize,
+    expected: u32,
+    current_value: u32,
+    timeout_ns: Option<u64>,
+    bitset: u32,
+) -> Result<usize, FutexError> {
     if bitset == 0 {
         return Err(FutexError::InvalidOperation);
     }
@@ -1953,20 +2019,26 @@ pub fn futex_wait(
         return Err(FutexError::NoProcess);
     }
     let record = FutexWaiterRecord {
-        origin: uaddr,
+        origin: key_addr,
         pid: pid as u32,
         bitset,
     };
 
-    // futex parity: the key is scoped by the address space, so
-    // every task sharing it (CLONE_THREAD siblings and CLONE_VM children)
-    // can wake each other.
-    let key = (space.id, uaddr);
+    // futex parity: the key is scoped by `space` (private `MmState` or
+    // global `SHARED_FUTEX_SPACE_ID` for cross-process `MAP_SHARED` futexes).
+    let key = (space.id, key_addr);
 
     // A mark left by an earlier wait of this task must not end this one. It
     // is cleared before any waker can see the record published below.
     clear_wake_mark(pid);
-    let (bucket, queue) = publish_plain_waiter(key, space, record, expected)?;
+    let (bucket, queue) = publish_plain_waiter_with(
+        key,
+        space.pin.as_ref(),
+        record,
+        expected,
+        &LockedUserWord(user_uaddr),
+        || fault_in_word(user_uaddr, false),
+    )?;
 
     // Sleep on the origin queue unless a waker has already taken the record.
     // The mark is read under the queue's `waiters` lock, which a waker's
@@ -2047,6 +2119,24 @@ pub fn futex_waitv(
     entries: &[(usize, u32)],
     timeout_ns: Option<u64>,
 ) -> Result<usize, FutexError> {
+    let mut resolved: mm::AdmittedVec<(FutexSpace, usize, usize, u32)> =
+        mm::AdmittedVec::new(mm::HeapClass::Futex);
+    resolved
+        .try_reserve(entries.len())
+        .map_err(|_| FutexError::TooManyBuckets)?;
+    for &(uaddr, expected) in entries {
+        resolved
+            .try_push((space.clone(), uaddr, uaddr, expected))
+            .map_err(|_| FutexError::TooManyBuckets)?;
+    }
+    futex_waitv_with_keys(resolved.as_slice(), timeout_ns)
+}
+
+/// [`futex_waitv`] with per-entry `(space, key_addr, user_uaddr, expected)`.
+pub fn futex_waitv_with_keys(
+    entries: &[(FutexSpace, usize, usize, u32)],
+    timeout_ns: Option<u64>,
+) -> Result<usize, FutexError> {
     if entries.is_empty() {
         return Err(FutexError::InvalidOperation);
     }
@@ -2055,7 +2145,8 @@ pub fn futex_waitv(
         return Err(FutexError::NoProcess);
     }
     let record_pid = pid as u32;
-    let origin = entries[0].0;
+    let origin_space = &entries[0].0;
+    let origin = entries[0].1;
     let record = FutexWaiterRecord {
         origin,
         pid: record_pid,
@@ -2103,17 +2194,17 @@ pub fn futex_waitv(
     };
 
     let mut origin_queue: Option<FutexQueueRef> = None;
-    for (idx, &(uaddr, expected)) in entries.iter().enumerate() {
+    for (idx, (entry_space, key_addr, user_uaddr, expected)) in entries.iter().enumerate() {
         if wake_mark_is_set(pid) {
             let woken = unwind_published(published.as_slice(), origin_queue.as_ref());
             return Ok(woken.unwrap_or(0));
         }
-        let key: FutexKey = (space.id, uaddr);
-        // If duplicate uaddr appears in the waiter array, validate its expected
+        let key: FutexKey = (entry_space.id, *key_addr);
+        // If duplicate key appears in the waiter array, validate its expected
         // value without inserting a second record for the same PID in one bucket.
         if published.as_slice().iter().any(|(_, k, _)| *k == key) {
-            match LockedUserWord(uaddr).read() {
-                Ok(val) if val == expected => continue,
+            match LockedUserWord(*user_uaddr).read() {
+                Ok(val) if val == *expected => continue,
                 Ok(_) => {
                     let woken = unwind_published(published.as_slice(), origin_queue.as_ref());
                     if wake_mark_is_set(pid) {
@@ -2127,7 +2218,14 @@ pub fn futex_waitv(
                 }
             }
         }
-        match publish_plain_waiter(key, space, record, expected) {
+        match publish_plain_waiter_with(
+            key,
+            entry_space.pin.as_ref(),
+            record,
+            *expected,
+            &LockedUserWord(*user_uaddr),
+            || fault_in_word(*user_uaddr, false),
+        ) {
             Ok((bucket, queue)) => {
                 if origin_queue.is_none() {
                     origin_queue = Some(queue);
@@ -2160,7 +2258,7 @@ pub fn futex_waitv(
         }
     }) {
         Some(done) => Ok(done),
-        None => match FutexPreparePermit::acquire_unless(space.id, false, || {
+        None => match FutexPreparePermit::acquire_unless(origin_space.id, false, || {
             if wake_mark_is_set(pid) {
                 Some(Err(()))
             } else {
@@ -2563,17 +2661,38 @@ pub fn futex_requeue(
     nr_requeue: usize,
     compare: Option<u32>,
 ) -> Result<usize, FutexError> {
+    futex_requeue_with_keys(
+        space, uaddr1, uaddr1, space, uaddr2, nr_wake, nr_requeue, compare,
+    )
+}
+
+/// [`futex_requeue`] with separate bucket key addresses (`key_addr1`, `key_addr2`)
+/// and caller user virtual address (`user_uaddr1`) for optional compare validation.
+#[allow(clippy::too_many_arguments)]
+pub fn futex_requeue_with_keys(
+    space1: &FutexSpace,
+    key_addr1: usize,
+    user_uaddr1: usize,
+    space2: &FutexSpace,
+    key_addr2: usize,
+    nr_wake: usize,
+    nr_requeue: usize,
+    compare: Option<u32>,
+) -> Result<usize, FutexError> {
     enum Step {
         Done(Result<usize, FutexError>),
         NoSource,
         Retry,
     }
 
-    let key1: FutexKey = (space.id, uaddr1);
-    let key2: FutexKey = (space.id, uaddr2);
+    let key1: FutexKey = (space1.id, key_addr1);
+    let key2: FutexKey = (space2.id, key_addr2);
     if key1 == key2 {
-        return requeue_same_key(key1, nr_wake, nr_requeue, compare);
+        return requeue_same_key(key1, user_uaddr1, nr_wake, nr_requeue, compare);
     }
+    // Waiter records encode only their origin address within `key1.0`; do not
+    // move records across distinct key spaces (e.g., mixed shared/private).
+    let effective_requeue = if key1.0 == key2.0 { nr_requeue } else { 0 };
 
     let mut attempt = 0;
     let mut faults = 0;
@@ -2582,11 +2701,11 @@ pub fn futex_requeue(
         // waiters will move, make sure the target bucket and room for them
         // exist. Failure is not an error: unmoved waiters are woken instead.
         let queued = lookup_bucket(key1).map_or(0, |bucket| bucket.lock().waiters.len());
-        let wanted = nr_requeue
+        let wanted = effective_requeue
             .min(queued.saturating_sub(nr_wake))
             .min(MAX_FUTEX_WAITERS_PER_BUCKET);
         let (created, mut prepared) = if wanted > 0 {
-            prepare_requeue_target(space, key2, wanted)
+            prepare_requeue_target(space2, key2, wanted)
         } else {
             (None, None)
         };
@@ -2600,7 +2719,11 @@ pub fn futex_requeue(
         let step = {
             let table = FUTEX_TABLE.lock();
             source = table.get(&key1).cloned();
-            target = table.get(&key2).cloned();
+            target = if effective_requeue > 0 {
+                table.get(&key2).cloned()
+            } else {
+                None
+            };
             match source.as_ref() {
                 None => Step::NoSource,
                 // The target created above was reaped before the table lock
@@ -2608,11 +2731,12 @@ pub fn futex_requeue(
                 Some(_) if created.is_some() && target.is_none() => Step::Retry,
                 Some(source) => match requeue_pass(
                     key1,
+                    user_uaddr1,
                     key2,
                     source,
                     target.as_ref(),
                     nr_wake,
-                    nr_requeue,
+                    effective_requeue,
                     wanted,
                     compare,
                     &mut prepared,
@@ -2634,7 +2758,7 @@ pub fn futex_requeue(
                 continue;
             }
             Step::Retry => Err(FutexError::TooManyBuckets),
-            Step::NoSource => check_requeue_compare_unlocked(uaddr1, compare).map(|()| 0),
+            Step::NoSource => check_requeue_compare_unlocked(user_uaddr1, compare).map(|()| 0),
             // PI review D2-1: the compare faulted under the locks
             // (nothing moved). Fault the word in and start over.
             Step::Done(Err(FutexError::WordFault)) if faults < FUTEX_REVALIDATE_RETRIES => {
@@ -2645,13 +2769,13 @@ pub fn futex_requeue(
                 if let Some(target) = target.as_ref() {
                     cleanup_empty_bucket(key2, target);
                 }
-                fault_in_word(uaddr1, false)?;
+                fault_in_word(user_uaddr1, false)?;
                 continue;
             }
             Step::Done(Err(FutexError::WordFault)) => Err(FutexError::Fault),
             Step::Done(result) => result,
         };
-        deferred.run(space.id);
+        deferred.run(key1.0);
         if let Some(source) = source.as_ref() {
             cleanup_empty_bucket(key1, source);
         }
@@ -2694,6 +2818,7 @@ fn prepare_requeue_target(
 #[allow(clippy::too_many_arguments)]
 fn requeue_pass(
     key1: FutexKey,
+    user_uaddr1: usize,
     key2: FutexKey,
     source: &FutexBucketRef,
     target: Option<&FutexBucketRef>,
@@ -2716,7 +2841,7 @@ fn requeue_pass(
         }
         None => (source.lock(), None),
     };
-    check_requeue_compare(key1.1, compare)?;
+    check_requeue_compare(user_uaddr1, compare)?;
     if plain_op_refused(&src) {
         return Err(FutexError::InvalidOperation);
     }
@@ -2746,18 +2871,19 @@ fn requeue_pass(
 /// they stay queued where they are.
 fn requeue_same_key(
     key: FutexKey,
+    user_uaddr: usize,
     nr_wake: usize,
     nr_requeue: usize,
     compare: Option<u32>,
 ) -> Result<usize, FutexError> {
     for _ in 0..FUTEX_REVALIDATE_RETRIES {
         let Some(bucket) = lookup_bucket(key) else {
-            return check_requeue_compare_unlocked(key.1, compare).map(|()| 0);
+            return check_requeue_compare_unlocked(user_uaddr, compare).map(|()| 0);
         };
         let mut deferred = FutexDeferredWakes::new();
         let result = {
             let mut b = bucket.lock();
-            check_requeue_compare(key.1, compare).and_then(|()| {
+            check_requeue_compare(user_uaddr, compare).and_then(|()| {
                 if plain_op_refused(&b) {
                     return Err(FutexError::InvalidOperation);
                 }
@@ -2777,7 +2903,7 @@ fn requeue_same_key(
             return result;
         }
         // PI review D2-1: fault the word in with the lock dropped.
-        fault_in_word(key.1, false)?;
+        fault_in_word(user_uaddr, false)?;
     }
     Err(FutexError::Fault)
 }
@@ -2825,10 +2951,29 @@ pub fn futex_wake_op(
     nr_wake2: usize,
     op: FutexWakeOp,
 ) -> Result<usize, FutexError> {
-    let old = atomic_op_user_u32(uaddr2, op)?;
-    let mut woken = wake_key((space, uaddr1), nr_wake, FUTEX_BITSET_MATCH_ANY)?;
+    futex_wake_op_with_keys(
+        (space, uaddr1),
+        (space, uaddr2),
+        uaddr2,
+        nr_wake,
+        nr_wake2,
+        op,
+    )
+}
+
+/// [`futex_wake_op`] with explicit bucket keys and caller user address for `*uaddr2`.
+pub fn futex_wake_op_with_keys(
+    key1: FutexKey,
+    key2: FutexKey,
+    user_uaddr2: usize,
+    nr_wake: usize,
+    nr_wake2: usize,
+    op: FutexWakeOp,
+) -> Result<usize, FutexError> {
+    let old = atomic_op_user_u32(user_uaddr2, op)?;
+    let mut woken = wake_key(key1, nr_wake, FUTEX_BITSET_MATCH_ANY)?;
     if op.compare(old) {
-        woken += wake_key((space, uaddr2), nr_wake2, FUTEX_BITSET_MATCH_ANY)?;
+        woken += wake_key(key2, nr_wake2, FUTEX_BITSET_MATCH_ANY)?;
     }
     Ok(woken)
 }
@@ -3180,7 +3325,7 @@ enum PiOwnerLiveness {
 /// through another key and could never unlock through this state; attaching
 /// to it would only boost an unrelated task.
 fn pi_owner_in_space(memory_space: usize, owner_space: usize, space: usize) -> bool {
-    memory_space != 0 && owner_space == space
+    memory_space != 0 && (space == SHARED_FUTEX_SPACE_ID || owner_space == space)
 }
 
 /// Called under a bucket lock (bucket -> PROCESS_TABLE -> PCB), for a PI
@@ -3373,10 +3518,23 @@ pub fn futex_lock_pi(
     timeout_ns: Option<u64>,
     trylock: bool,
 ) -> Result<usize, FutexError> {
+    futex_lock_pi_with_key(space, uaddr, uaddr, caller, timeout_ns, trylock)
+}
+
+/// [`futex_lock_pi`] with separate bucket key address (`key_addr`) and caller
+/// user virtual address (`user_uaddr`).
+pub fn futex_lock_pi_with_key(
+    space: &FutexSpace,
+    key_addr: usize,
+    user_uaddr: usize,
+    caller: &PiCaller,
+    timeout_ns: Option<u64>,
+    trylock: bool,
+) -> Result<usize, FutexError> {
     if !caller.is_valid() {
         return Err(FutexError::NoProcess);
     }
-    let key: FutexKey = (space.id, uaddr);
+    let key: FutexKey = (space.id, key_addr);
     let deadline = futex_deadline(timeout_ns);
     let proc_arc = process::get_process(caller.pid).ok_or(FutexError::NoProcess)?;
     // Reserve the boost slot this task needs if it later owns the
@@ -3391,7 +3549,7 @@ pub fn futex_lock_pi(
         }
         proc.dynamic_priority
     };
-    let result = lock_pi_attempts(space, key, caller, priority, deadline, trylock);
+    let result = lock_pi_attempts(space, key, user_uaddr, caller, priority, deadline, trylock);
     if !trylock {
         let mut proc = proc_arc.lock();
         proc.set_waiting_on_futex(None);
@@ -3403,6 +3561,7 @@ pub fn futex_lock_pi(
 fn lock_pi_attempts(
     space: &FutexSpace,
     key: FutexKey,
+    user_uaddr: usize,
     caller: &PiCaller,
     priority: Priority,
     deadline: Option<u64>,
@@ -3410,29 +3569,30 @@ fn lock_pi_attempts(
 ) -> Result<usize, FutexError> {
     let mut round = 0usize;
     loop {
-        let sleep = match pi_lock_attempt(space, key, caller, priority, deadline, trylock)? {
-            PiLockAttempt::Acquired => return Ok(0),
-            PiLockAttempt::Queued(bucket, queue) => {
-                if pi_block(key, &bucket, &queue, caller, deadline)? {
-                    return Ok(0);
+        let sleep =
+            match pi_lock_attempt(space, key, user_uaddr, caller, priority, deadline, trylock)? {
+                PiLockAttempt::Acquired => return Ok(0),
+                PiLockAttempt::Queued(bucket, queue) => {
+                    if pi_block(key, user_uaddr, &bucket, &queue, caller, deadline)? {
+                        return Ok(0);
+                    }
+                    // The sleep ended without a hand-off, timeout or kill (a
+                    // handler signal or a spurious wake). Linux never returns
+                    // from LOCK_PI then: try again.
+                    false
                 }
-                // The sleep ended without a hand-off, timeout or kill (a
-                // handler signal or a spurious wake). Linux never returns
-                // from LOCK_PI then: try again.
-                false
-            }
-            PiLockAttempt::Retry => false,
-            PiLockAttempt::FaultIn => {
-                fault_in_word(key.1, true)?;
-                false
-            }
-            PiLockAttempt::OwnerExiting(owner, generation) => {
-                wait_for_pi_owner_exit(owner, generation, key.0, caller.pid, deadline)?;
-                false
-            }
-            // Past the per-futex waiter bound: poll for a slot once a tick.
-            PiLockAttempt::Full => true,
-        };
+                PiLockAttempt::Retry => false,
+                PiLockAttempt::FaultIn => {
+                    fault_in_word(user_uaddr, true)?;
+                    false
+                }
+                PiLockAttempt::OwnerExiting(owner, generation) => {
+                    wait_for_pi_owner_exit(owner, generation, key.0, caller.pid, deadline)?;
+                    false
+                }
+                // Past the per-futex waiter bound: poll for a slot once a tick.
+                PiLockAttempt::Full => true,
+            };
         pi_pause(caller.pid, deadline, &mut round, sleep)?;
     }
 }
@@ -3457,9 +3617,11 @@ enum PiLocked {
     Full,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pi_lock_attempt(
     space: &FutexSpace,
     key: FutexKey,
+    user_uaddr: usize,
     caller: &PiCaller,
     priority: Priority,
     deadline: Option<u64>,
@@ -3468,7 +3630,7 @@ fn pi_lock_attempt(
     // Resolve the owner the word names before taking any lock. The locked
     // step re-reads the word and retries if it changed. This read, made
     // with no lock held, also faults the word in.
-    let named = read_user_u32(key.1)? & FUTEX_TID_MASK;
+    let named = read_user_u32(user_uaddr)? & FUTEX_TID_MASK;
     let resolved = if named != 0 && named != caller.tid {
         caller.resolve(named)
     } else {
@@ -3548,7 +3710,7 @@ fn pi_lock_attempt(
         let outcome = pi_lock_locked(
             &mut b,
             key,
-            &LockedUserWord(key.1),
+            &LockedUserWord(user_uaddr),
             caller,
             priority,
             (named, resolved),
@@ -3672,6 +3834,7 @@ fn pi_lock_locked(
 /// Ok(false): the sleep ended with no hand-off, timeout or kill (retry).
 fn pi_block(
     key: FutexKey,
+    user_uaddr: usize,
     bucket: &FutexBucketRef,
     queue: &FutexQueueRef,
     caller: &PiCaller,
@@ -3703,7 +3866,7 @@ fn pi_block(
     };
     // A hand-off wins over a timeout or kill that also ended the sleep: the
     // lock is the caller's (Linux returns 0 then too).
-    if leave_pi_wait(key, bucket, queue, caller)? {
+    if leave_pi_wait(key, user_uaddr, bucket, queue, caller)? {
         return Ok(true);
     }
     match outcome {
@@ -3722,6 +3885,7 @@ fn pi_block(
 /// lock came from an owner's death.
 fn leave_pi_wait(
     key: FutexKey,
+    user_uaddr: usize,
     bucket: &FutexBucketRef,
     queue: &FutexQueueRef,
     caller: &PiCaller,
@@ -3745,7 +3909,7 @@ fn leave_pi_wait(
     };
     drop(retired);
     let fixed = if granted {
-        pi_fixup_owner(key, bucket, caller)
+        pi_fixup_owner(user_uaddr, bucket, caller)
     } else {
         Ok(())
     };
@@ -3762,11 +3926,11 @@ fn leave_pi_wait(
 /// pending; the
 /// caller's next FUTEX_LOCK_PI or FUTEX_UNLOCK_PI on the word finishes it.
 fn pi_fixup_owner(
-    key: FutexKey,
+    user_uaddr: usize,
     bucket: &FutexBucketRef,
     caller: &PiCaller,
 ) -> Result<(), FutexError> {
-    let word = LockedUserWord(key.1);
+    let word = LockedUserWord(user_uaddr);
     let mut round = 0usize;
     loop {
         let fixed = {
@@ -3776,7 +3940,7 @@ fn pi_fixup_owner(
         match fixed {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(FutexError::WordFault) => fault_in_word(key.1, true)?,
+            Err(FutexError::WordFault) => fault_in_word(user_uaddr, true)?,
             Err(error) => return Err(error),
         }
         pi_pause(caller.pid, None, &mut round, false)?;
@@ -3833,14 +3997,25 @@ fn pi_fixup_pending(bucket: &FutexBucketRef, pid: ProcessId) -> bool {
 /// keeps changing and a word to fault in are retried without a bound, as on
 /// Linux; only a kill or an exec handoff ends the call early.
 pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<usize, FutexError> {
+    futex_unlock_pi_with_key(space, uaddr, uaddr, caller)
+}
+
+/// [`futex_unlock_pi`] with separate bucket key address (`key_addr`) and caller
+/// user virtual address (`user_uaddr`).
+pub fn futex_unlock_pi_with_key(
+    space: usize,
+    key_addr: usize,
+    user_uaddr: usize,
+    caller: &PiCaller,
+) -> Result<usize, FutexError> {
     if !caller.is_valid() {
         return Err(FutexError::NoProcess);
     }
-    let key: FutexKey = (space, uaddr);
+    let key: FutexKey = (space, key_addr);
     let mut round = 0usize;
     loop {
         // No lock held: this read faults the word in.
-        let current = read_user_u32(uaddr)?;
+        let current = read_user_u32(user_uaddr)?;
         let bucket = lookup_bucket(key);
         if current & FUTEX_TID_MASK != caller.tid {
             // PI review D4: a lock handed to the caller after its owner
@@ -3848,7 +4023,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
             // caller's: finish the fixup, then unlock it.
             match bucket {
                 Some(bucket) if pi_fixup_pending(&bucket, caller.pid) => {
-                    let fixed = pi_fixup_owner(key, &bucket, caller);
+                    let fixed = pi_fixup_owner(user_uaddr, &bucket, caller);
                     cleanup_empty_bucket(key, &bucket);
                     fixed?;
                     continue;
@@ -3860,7 +4035,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
             // No kernel state. A waiter sets WAITERS only under a bucket it
             // created first, so if one raced in, this CAS fails and the next
             // round finds its bucket.
-            if cas_user_u32(uaddr, current, 0)? {
+            if cas_user_u32(user_uaddr, current, 0)? {
                 // PI review D3: a donation for this key that a refresh
                 // left behind goes with the lock.
                 drop_pi_boost(caller.pid, key);
@@ -3875,7 +4050,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
             // Never hand the lock to a dead waiter. Removal
             // retains backing and never allocates.
             prune_dead_pi_waiters_locked(&mut b);
-            let step = unlock_pi_locked(&mut b, &LockedUserWord(uaddr), caller, &mut deferred);
+            let step = unlock_pi_locked(&mut b, &LockedUserWord(user_uaddr), caller, &mut deferred);
             (step, b.pi_waiters.take_empty_capacity())
         };
         drop(retired);
@@ -3892,7 +4067,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
             // Nothing changed under the lock; fault the word in.
             Err(FutexError::WordFault) => {
                 cleanup_empty_bucket(key, &bucket);
-                fault_in_word(uaddr, true)?;
+                fault_in_word(user_uaddr, true)?;
             }
             Err(error) => {
                 cleanup_empty_bucket(key, &bucket);
@@ -3984,7 +4159,34 @@ pub fn futex_wait_requeue_pi(
     uaddr2: usize,
     caller: &PiCaller,
 ) -> Result<usize, FutexError> {
-    if uaddr == uaddr2 {
+    futex_wait_requeue_pi_with_keys(
+        space,
+        uaddr,
+        uaddr,
+        expected,
+        current_value,
+        timeout_ns,
+        uaddr2,
+        uaddr2,
+        caller,
+    )
+}
+
+/// [`futex_wait_requeue_pi`] with separate bucket key addresses and caller user
+/// virtual addresses.
+#[allow(clippy::too_many_arguments)]
+pub fn futex_wait_requeue_pi_with_keys(
+    space: &FutexSpace,
+    key_addr: usize,
+    user_uaddr: usize,
+    expected: u32,
+    current_value: u32,
+    timeout_ns: Option<u64>,
+    key_addr2: usize,
+    user_uaddr2: usize,
+    caller: &PiCaller,
+) -> Result<usize, FutexError> {
+    if key_addr == key_addr2 {
         return Err(FutexError::InvalidOperation);
     }
     if current_value != expected {
@@ -3993,8 +4195,8 @@ pub fn futex_wait_requeue_pi(
     if !caller.is_valid() {
         return Err(FutexError::NoProcess);
     }
-    let key: FutexKey = (space.id, uaddr);
-    let key2: FutexKey = (space.id, uaddr2);
+    let key: FutexKey = (space.id, key_addr);
+    let key2: FutexKey = (space.id, key_addr2);
     let deadline = futex_deadline(timeout_ns);
     let proc_arc = process::get_process(caller.pid).ok_or(FutexError::NoProcess)?;
     // The boost slot needed if this task later owns `uaddr2` with
@@ -4003,17 +4205,29 @@ pub fn futex_wait_requeue_pi(
         .lock()
         .try_reserve_pi_boost(key2)
         .map_err(|()| FutexError::TooManyBuckets)?;
-    let result = wait_requeue_pi_published(space, key, key2, expected, deadline, caller);
+    let result = wait_requeue_pi_published(
+        space,
+        key,
+        user_uaddr,
+        key2,
+        user_uaddr2,
+        expected,
+        deadline,
+        caller,
+    );
     let mut proc = proc_arc.lock();
     proc.set_waiting_on_futex(None);
     proc.cancel_pi_boost_reservation(&key2);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_requeue_pi_published(
     space: &FutexSpace,
     key: FutexKey,
+    user_uaddr: usize,
     key2: FutexKey,
+    user_uaddr2: usize,
     expected: u32,
     deadline: Option<u64>,
     caller: &PiCaller,
@@ -4021,7 +4235,14 @@ fn wait_requeue_pi_published(
     let pid = caller.pid;
     let record = FutexWaiterRecord::requeue_pi(key2.1, pid as u32);
     clear_wait_marks(pid);
-    let (bucket, queue) = publish_plain_waiter(key, space, record, expected)?;
+    let (bucket, queue) = publish_plain_waiter_with(
+        key,
+        space.pin.as_ref(),
+        record,
+        expected,
+        &LockedUserWord(user_uaddr),
+        || fault_in_word(user_uaddr, false),
+    )?;
 
     let mut result = Err(FutexError::WouldBlock);
     for attempt in 0..FUTEX_PI_ATTEMPTS {
@@ -4044,7 +4265,9 @@ fn wait_requeue_pi_published(
         let signal =
             outcome == WaitOutcome::Woken && kernel_core::signal::has_deliverable_signal(pid);
         let give_up = attempt + 1 == FUTEX_PI_ATTEMPTS;
-        if let Some(done) = requeue_pi_wait_state(&bucket, key2, caller, outcome, signal, give_up) {
+        if let Some(done) =
+            requeue_pi_wait_state(&bucket, key2, user_uaddr2, caller, outcome, signal, give_up)
+        {
             result = done;
             break;
         }
@@ -4079,6 +4302,7 @@ fn early_requeue_pi_error(outcome: WaitOutcome) -> FutexError {
 fn requeue_pi_wait_state(
     source: &FutexBucketRef,
     key2: FutexKey,
+    user_uaddr2: usize,
     caller: &PiCaller,
     outcome: WaitOutcome,
     signal: bool,
@@ -4155,10 +4379,14 @@ fn requeue_pi_wait_state(
 
     // A waker resolved the wait (its marks were set under the lock of the
     // bucket that held the waiter, before it dropped it).
-    Some(requeue_pi_resolved(key2, caller))
+    Some(requeue_pi_resolved(key2, user_uaddr2, caller))
 }
 
-fn requeue_pi_resolved(key2: FutexKey, caller: &PiCaller) -> Result<usize, FutexError> {
+fn requeue_pi_resolved(
+    key2: FutexKey,
+    user_uaddr2: usize,
+    caller: &PiCaller,
+) -> Result<usize, FutexError> {
     let pid = caller.pid;
     if PI_DEADLOCK_MARKS.is_set(pid) {
         return Err(FutexError::Deadlock);
@@ -4172,7 +4400,7 @@ fn requeue_pi_resolved(key2: FutexKey, caller: &PiCaller) -> Result<usize, Futex
     let Some(target) = lookup_bucket(key2) else {
         return Ok(0);
     };
-    let fixed = pi_fixup_owner(key2, &target, caller);
+    let fixed = pi_fixup_owner(user_uaddr2, &target, caller);
     refresh_pi_boosts(key2, &target, None);
     cleanup_empty_bucket(key2, &target);
     fixed.map(|()| 0)
@@ -4193,8 +4421,26 @@ pub fn futex_cmp_requeue_pi(
     expected: u32,
     caller: &PiCaller,
 ) -> Result<usize, FutexError> {
-    let key1: FutexKey = (space.id, uaddr1);
-    let key2: FutexKey = (space.id, uaddr2);
+    futex_cmp_requeue_pi_with_keys(
+        space, uaddr1, uaddr1, uaddr2, uaddr2, nr_requeue, expected, caller,
+    )
+}
+
+/// [`futex_cmp_requeue_pi`] with separate bucket key addresses and caller user
+/// virtual addresses.
+#[allow(clippy::too_many_arguments)]
+pub fn futex_cmp_requeue_pi_with_keys(
+    space: &FutexSpace,
+    key_addr1: usize,
+    user_uaddr1: usize,
+    key_addr2: usize,
+    user_uaddr2: usize,
+    nr_requeue: usize,
+    expected: u32,
+    caller: &PiCaller,
+) -> Result<usize, FutexError> {
+    let key1: FutexKey = (space.id, key_addr1);
+    let key2: FutexKey = (space.id, key_addr2);
     if key1 == key2 {
         return Err(FutexError::InvalidOperation);
     }
@@ -4205,7 +4451,7 @@ pub fn futex_cmp_requeue_pi(
         let wanted = queued
             .min(nr_requeue.saturating_add(1))
             .min(MAX_FUTEX_WAITERS_PER_BUCKET);
-        let named = read_user_u32(uaddr2)? & FUTEX_TID_MASK;
+        let named = read_user_u32(user_uaddr2)? & FUTEX_TID_MASK;
         let resolved = if named != 0 {
             caller.resolve(named)
         } else {
@@ -4228,12 +4474,12 @@ pub fn futex_cmp_requeue_pi(
             source = table.get(&key1).cloned();
             target = table.get(&key2).cloned();
             match source.as_ref() {
-                None => {
-                    RequeuePiStep::Done(check_requeue_compare(uaddr1, Some(expected)).map(|()| 0))
-                }
+                None => RequeuePiStep::Done(
+                    check_requeue_compare(user_uaddr1, Some(expected)).map(|()| 0),
+                ),
                 Some(source) => cmp_requeue_pi_pass(
-                    (key1, source),
-                    (key2, target.as_ref()),
+                    (key1, user_uaddr1, source),
+                    (key2, user_uaddr2, target.as_ref()),
                     nr_requeue,
                     expected,
                     (named, resolved),
@@ -4249,8 +4495,8 @@ pub fn futex_cmp_requeue_pi(
         let result = match step {
             // PI review D2-1: a word faulted under the locks before
             // anything moved. Fault both in with no lock held and retry.
-            RequeuePiStep::Done(Err(FutexError::WordFault)) => fault_in_word(uaddr1, false)
-                .and_then(|()| fault_in_word(uaddr2, true))
+            RequeuePiStep::Done(Err(FutexError::WordFault)) => fault_in_word(user_uaddr1, false)
+                .and_then(|()| fault_in_word(user_uaddr2, true))
                 .err()
                 .map(Err),
             RequeuePiStep::Done(result) => Some(result),
@@ -4334,8 +4580,8 @@ fn requeue_pi_waiter_info(
 /// the two bucket locks are taken in ascending key order.
 #[allow(clippy::too_many_arguments)]
 fn cmp_requeue_pi_pass(
-    (key1, source): (FutexKey, &FutexBucketRef),
-    (key2, target): (FutexKey, Option<&FutexBucketRef>),
+    (key1, user_uaddr1, source): (FutexKey, usize, &FutexBucketRef),
+    (key2, user_uaddr2, target): (FutexKey, usize, Option<&FutexBucketRef>),
     nr_requeue: usize,
     expected: u32,
     (named, resolved): (u32, Option<(ProcessId, u64)>),
@@ -4346,7 +4592,7 @@ fn cmp_requeue_pi_pass(
     let Some(target) = target else {
         // No target: fine only if there is nobody to requeue.
         let src = source.lock();
-        return match check_requeue_compare(key1.1, Some(expected)) {
+        return match check_requeue_compare(user_uaddr1, Some(expected)) {
             Err(error) => RequeuePiStep::Done(Err(error)),
             Ok(()) if src.waiters.is_empty() => RequeuePiStep::Done(Ok(0)),
             Ok(()) => RequeuePiStep::Retry,
@@ -4359,7 +4605,7 @@ fn cmp_requeue_pi_pass(
         let src = source.lock();
         (src, target.lock())
     };
-    if let Err(error) = check_requeue_compare(key1.1, Some(expected)) {
+    if let Err(error) = check_requeue_compare(user_uaddr1, Some(expected)) {
         return RequeuePiStep::Done(Err(error));
     }
     if tgt.unlinked {
@@ -4380,7 +4626,7 @@ fn cmp_requeue_pi_pass(
         &mut src,
         key1.1,
         &mut tgt,
-        (key2, &LockedUserWord(key2.1)),
+        (key2, &LockedUserWord(user_uaddr2)),
         nr_requeue,
         (named, resolved),
         &mut lookup,
@@ -6327,6 +6573,7 @@ mod tests {
         assert_eq!(
             requeue_pass(
                 SOURCE,
+                SOURCE.1,
                 TARGET,
                 &source,
                 None,
@@ -6350,6 +6597,7 @@ mod tests {
         assert_eq!(
             requeue_pass(
                 SOURCE,
+                SOURCE.1,
                 TARGET,
                 &source,
                 Some(&target),
@@ -7537,17 +7785,17 @@ mod tests {
         let key2: FutexKey = (0x7860_0000, 0xd300);
         clear_wait_marks(caller.pid);
         assert_eq!(
-            requeue_pi_resolved(key2, &caller),
+            requeue_pi_resolved(key2, key2.1, &caller),
             Err(FutexError::WouldBlock)
         );
         PI_DEADLOCK_MARKS.set(caller.pid);
         assert_eq!(
-            requeue_pi_resolved(key2, &caller),
+            requeue_pi_resolved(key2, key2.1, &caller),
             Err(FutexError::Deadlock)
         );
         clear_wait_marks(caller.pid);
         PI_GRANT_MARKS.set(caller.pid);
-        assert_eq!(requeue_pi_resolved(key2, &caller), Ok(0));
+        assert_eq!(requeue_pi_resolved(key2, key2.1, &caller), Ok(0));
         // A new wait starts with every outcome mark clear.
         clear_wait_marks(caller.pid);
         assert!(!PI_GRANT_MARKS.is_set(caller.pid));
@@ -7568,7 +7816,7 @@ mod tests {
         let source = new_test_bucket();
         let on_source = || source.lock().record_position(pid as u32).is_some();
         let wait_state = |outcome, signal, give_up| {
-            requeue_pi_wait_state(&source, key2, &caller, outcome, signal, give_up)
+            requeue_pi_wait_state(&source, key2, key2.1, &caller, outcome, signal, give_up)
         };
         clear_wait_marks(pid);
         let record = FutexWaiterRecord::requeue_pi(PI_WORD, pid as u32);

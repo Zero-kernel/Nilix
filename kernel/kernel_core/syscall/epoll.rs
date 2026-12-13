@@ -979,7 +979,15 @@ fn epoll_wait_core(
                         ep.collect_ready_events_with_commit(1, &mut one, |ready| {
                             write_epoll_events_to_user(events_ptr, ready)
                         })?;
-                    return Ok(final_count);
+                    if final_count > 0 {
+                        return Ok(final_count);
+                    }
+                    if let Some(d) = dl {
+                        if d > 0 && crate::time::monotonic_ns() < d {
+                            continue;
+                        }
+                    }
+                    return Ok(0);
                 }
                 net::WaitOutcome::Interrupted => {
                     let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
@@ -1089,7 +1097,15 @@ fn epoll_wait_core(
                     ep.collect_ready_events_with_commit(cap, ready_slice, |ready| {
                         write_epoll_events_to_user(events_ptr, ready)
                     })?;
-                return Ok(final_count);
+                if final_count > 0 {
+                    return Ok(final_count);
+                }
+                if let Some(d) = dl {
+                    if d > 0 && crate::time::monotonic_ns() < d {
+                        continue;
+                    }
+                }
+                return Ok(0);
             }
             net::WaitOutcome::Interrupted => {
                 let act = super::ptrace::maybe_handle_ptrace_stop_in_wait(pid);
