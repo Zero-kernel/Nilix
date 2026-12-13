@@ -30,6 +30,7 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
+  SOURCE_DATE_EPOCH: '1700000000'
 
 jobs:
   build-and-verify-iso:
@@ -106,7 +107,6 @@ jobs:
           GIT_COMMIT: ${{ github.sha }}
         run: |
           mkdir -p dist
-          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
 
           python3 scripts/iso/build_live_iso.py \
             --esp esp \
@@ -115,18 +115,37 @@ jobs:
             --output "dist/${ISO_NAME}" \
             --manifest "dist/RELEASE_MANIFEST.json"
 
-          # Verify byte-for-byte reproducibility against a second build.
-          repro_iso="$(mktemp --tmpdir nilix-repro-XXXXXX.iso)"
-          trap 'rm -f -- "$repro_iso"' EXIT
+          # Verify byte-for-byte reproducibility against a clean bootloader relink
+          # and a second independent ISO build.
+          repro_dir="$(mktemp -d --tmpdir nilix-repro-XXXXXX)"
+          trap 'rm -rf -- "$repro_dir"' EXIT
+
+          (
+            cd bootloader
+            CARGO_TARGET_DIR="${repro_dir}/bootloader-target" \
+              cargo build --release --target x86_64-unknown-uefi --features kaslr
+          )
+          mkdir -p "${repro_dir}/esp/EFI/BOOT"
+          cp "${repro_dir}/bootloader-target/x86_64-unknown-uefi/release/bootloader.efi" \
+            "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI"
+          cp esp/kernel.elf "${repro_dir}/esp/kernel.elf"
+
+          bl_sha1="$(sha256sum esp/EFI/BOOT/BOOTX64.EFI | awk '{print $1}')"
+          bl_sha2="$(sha256sum "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI" | awk '{print $1}')"
+          if [[ "$bl_sha1" != "$bl_sha2" ]]; then
+            echo "ERROR: BOOTX64.EFI build is not reproducible (${bl_sha1} != ${bl_sha2})" >&2
+            exit 1
+          fi
+
           python3 scripts/iso/build_live_iso.py \
-            --esp esp \
+            --esp "${repro_dir}/esp" \
             --dist target/userspace-dist \
             --version "$RELEASE_VERSION" \
             --volume-id "$VOLUME_ID" \
-            --output "$repro_iso"
+            --output "${repro_dir}/repro.iso"
 
           sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
-          sha2="$(sha256sum "$repro_iso" | awk '{print $1}')"
+          sha2="$(sha256sum "${repro_dir}/repro.iso" | awk '{print $1}')"
           if [[ "$sha1" != "$sha2" ]]; then
             echo "ERROR: ISO build is not reproducible (${sha1} != ${sha2})" >&2
             exit 1
@@ -160,6 +179,16 @@ jobs:
             echo "KVM not available on runner; ISO QEMU gates will run under TCG."
           fi
 
+      - name: Smoke-boot release ISO artifact (3s UEFI menu and interactive shell)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+        run: |
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --iso "dist/${ISO_NAME}" \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+
       - name: Verify Phase 1 UEFI Live ISO boot gate
         run: |
           python3 scripts/gates/conformance/iso_live_gate.py \
@@ -168,10 +197,13 @@ jobs:
             --timeout 300
 
       - name: Verify Phase 2 Live ISO -> Blank Disk Install -> Cold Reboot gate
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           python3 scripts/gates/conformance/iso_install_gate.py \
             --esp esp \
             --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
             --timeout 300
 
       - name: Verify Phase 3 CD-ROM AHCI ATAPI -> ISO9660 -> SquashFS + OverlayFS gate
@@ -192,7 +224,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: build-and-verify-iso
-    if: github.ref_type == 'tag' || inputs.publish_release
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -220,7 +252,35 @@ jobs:
           GIT_COMMIT: ${{ github.sha }}
         run: |
           notes_file="$(mktemp --tmpdir nilix-release-notes-XXXXXX.md)"
-          trap 'rm -f -- "$notes_file"' EXIT
+          tag_ref_err="$(mktemp --tmpdir nilix-tag-ref-err-XXXXXX.txt)"
+          trap 'rm -f -- "$notes_file" "$tag_ref_err"' EXIT
+
+          # Refuse to overwrite an existing tag's release with artifacts built
+          # from a different commit (for example via manual workflow_dispatch).
+          if tag_ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" 2>"$tag_ref_err")"; then
+            tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
+            tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
+            while [[ "$tag_obj_type" == "tag" ]]; do
+              tag_obj_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_obj_sha}")"
+              tag_obj_type="$(jq -r '.object.type' <<<"$tag_obj_json")"
+              tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_obj_json")"
+            done
+            if [[ "$tag_obj_type" != "commit" || "$tag_obj_sha" != "$GIT_COMMIT" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' resolves to ${tag_obj_type}:${tag_obj_sha}, refusing to publish artifacts from ${GIT_COMMIT}" >&2
+              exit 1
+            fi
+          elif ! grep -q "404" "$tag_ref_err"; then
+            echo "ERROR: failed to query remote tag '${TAG_NAME}':" >&2
+            cat "$tag_ref_err" >&2
+            exit 1
+          fi
+
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            prerelease_flag="--prerelease=true"
+          else
+            prerelease_flag="--prerelease=false"
+          fi
+
           cat > "$notes_file" <<EOF
           ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Live & Installer ISO)
 
@@ -263,7 +323,8 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
-              --draft=false
+              --draft=false \
+              "$prerelease_flag"
           else
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
@@ -272,5 +333,6 @@ jobs:
               "dist/RELEASE_MANIFEST.json" \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
-              --target "$GIT_COMMIT"
+              --target "$GIT_COMMIT" \
+              "$prerelease_flag"
           fi

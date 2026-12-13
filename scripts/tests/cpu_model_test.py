@@ -46,6 +46,7 @@ LAUNCHERS = {
     'scripts/gates/qemu/shared_fault_reentry_probe.py': 1,
     'scripts/gates/qemu/trace_phase_probe.py': 1,
     'scripts/gates/stress/stress_test.sh': 1,
+    'scripts/iso/smoke_boot_release_iso.py': 1,
     'userspace/nilix-syz-fuzzer/src/executor.rs': 1,
 }
 
