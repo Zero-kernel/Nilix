@@ -20584,18 +20584,14 @@ pub fn set_process_setgroups_denied(pid: ProcessId) -> Result<(), CredentialsErr
         let proc = process.lock();
         Arc::clone(&proc.credentials)
     };
-    let changed = credentials.mutate(|creds| {
+    credentials.mutate(|creds| {
         if creds.setgroups_denied {
-            Ok(CredentialMutation::Unchanged(false))
+            Ok(CredentialMutation::Unchanged(()))
         } else {
             creds.setgroups_denied = true;
-            Ok(CredentialMutation::Changed(true))
+            Ok(CredentialMutation::Changed(()))
         }
-    })?;
-    if changed {
-        bump_syscall_slow_event_seq();
-    }
-    Ok(())
+    })
 }
 
 pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), CredentialsError> {
