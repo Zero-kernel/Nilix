@@ -3420,6 +3420,7 @@ impl Inode for RamFsInode {
                 let inode: Arc<dyn Inode> = self;
                 return Ok(prepared.finalize(inode, flags, false));
             }
+            let prepared = prepared.try_reserve_extra()?;
             let end = FifoEnd::open(Arc::clone(channel), flags)?;
             let inode: Arc<dyn Inode> = self;
             return prepared.finalize_fifo(inode, flags, end);
@@ -3458,6 +3459,7 @@ impl Inode for RamFsInode {
                         return Err(FsError::NoDevice);
                     }
                     if ctty_raw >= 2 {
+                        let prepared = prepared.try_reserve_extra()?;
                         let endpoint =
                             kernel_core::pty::open_slave_by_generation(ctty_raw, caller_sid)
                                 .map_err(crate::devpts::syscall_to_fs_error)?;
@@ -3469,6 +3471,7 @@ impl Inode for RamFsInode {
                 }
                 // /dev/ptmx (5, 2): allocate a new PTY master endpoint.
                 (5, 2) => {
+                    let prepared = prepared.try_reserve_extra()?;
                     let (uid, gid) = kernel_core::process::current_host_euid_egid()
                         .ok_or(FsError::PermDenied)?;
                     let endpoint = kernel_core::pty::allocate_pty(uid, gid)

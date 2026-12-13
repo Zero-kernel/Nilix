@@ -1837,6 +1837,14 @@ impl PreparedFileHandle {
             .as_mut())
     }
 
+    /// Pre-allocate the cold `SharedFileExtra` storage before an open mutates
+    /// externally visible filesystem or device state (such as `O_CREAT` inode
+    /// creation, PTY slave open, FIFO open, or FUSE daemon open).
+    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+        let _ = self.ensure_extra()?;
+        Ok(self)
+    }
+
     pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
         self.landlock_allow_truncate = allow;
         self

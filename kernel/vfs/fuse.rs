@@ -1068,6 +1068,7 @@ impl Inode for FuseInode {
         }
 
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let prepared = prepared.try_reserve_extra()?;
         // Strip O_TRUNC/O_CREAT/O_EXCL from the wire FUSE_OPEN flags so the daemon
         // never truncates before `finish_open_using` runs DAC, Landlock, and LSM
         // truncate authorization; `flags` itself is preserved on the new FileHandle.

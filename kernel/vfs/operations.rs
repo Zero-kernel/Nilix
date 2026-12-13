@@ -6498,6 +6498,15 @@ impl Vfs {
                     .map_err(|_| FsError::PermDenied)?;
             }
         }
+        // Pre-allocate `SharedFileExtra` before either `O_CREAT` branch creates
+        // the directory entry, so `try_with_parent_dir` cannot fail with `NoMem`
+        // after externally visible inode creation (which would turn a retried
+        // `O_CREAT | O_EXCL` into `EEXIST`).
+        let prepared = if matches!(&plan, Resolution::Missing { .. }) {
+            prepared.try_reserve_extra()?
+        } else {
+            prepared
+        };
         let (resolved, created, created_parent_info, writer_guard) = if let Resolution::Found(
             expected,
         ) = &plan

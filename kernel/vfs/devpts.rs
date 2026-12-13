@@ -236,6 +236,7 @@ impl Inode for DevPtsSlaveInode {
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
         }
+        let prepared = prepared.try_reserve_extra()?;
         let endpoint = pty::open_slave(self.index, self.generation).map_err(syscall_to_fs_error)?;
         let inode: Arc<dyn Inode> = self;
         prepared.finalize_pty(inode, flags, endpoint)

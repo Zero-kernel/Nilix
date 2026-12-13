@@ -1648,6 +1648,7 @@ impl Ext2Fs {
             rename_old_name_len: name.len() as u8,
             rename_old_name: old_name,
             tree_level: 0,
+            batch_first_logical: 0,
             namespace: NamespaceExtra {
                 old_child: *child_raw,
                 old_head,
@@ -1878,6 +1879,7 @@ impl Ext2Fs {
             rename_old_name_len: old_name.len() as u8,
             rename_old_name: old_name_buf,
             tree_level: 0,
+            batch_first_logical: 0,
             namespace: NamespaceExtra {
                 old_child: *dest_raw,
                 old_head,
@@ -2037,6 +2039,7 @@ impl Ext2Fs {
             rename_old_name_len: name.len() as u8,
             rename_old_name: name_bytes,
             tree_level: 0,
+            batch_first_logical: 0,
             namespace: NamespaceExtra {
                 old_child: *child_raw,
                 old_head,
@@ -2161,6 +2164,7 @@ impl Ext2Fs {
                 rename_old_name_len: 0,
                 rename_old_name: [0; 255],
                 tree_level: 0,
+                batch_first_logical: 0,
                 namespace: NamespaceExtra {
                     old_child: *raw,
                     old_head: self.superblock.read().last_orphan,
@@ -2445,6 +2449,7 @@ impl Ext2Fs {
                 rename_old_name_len: 0,
                 rename_old_name: [0; 255],
                 tree_level: 0,
+                batch_first_logical: 0,
                 namespace: NamespaceExtra {
                     old_child,
                     old_head: sb.last_orphan,
@@ -2531,6 +2536,7 @@ impl Ext2Fs {
             rename_old_name_len: name.len() as u8,
             rename_old_name: name_bytes,
             tree_level: 0,
+            batch_first_logical: 0,
             namespace: NamespaceExtra {
                 old_child: *child_raw,
                 old_head: self.superblock.read().last_orphan,
