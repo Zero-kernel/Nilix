@@ -858,10 +858,14 @@ pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Resu
         let name_bytes = &buf[offset..name_end];
         offset = align4(name_end);
 
-        let trimmed = match name_bytes.split_last() {
-            Some((&0, rest)) => rest,
-            _ => name_bytes,
-        };
+        let nul_pos = name_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(FsError::Invalid)?;
+        if name_bytes[nul_pos + 1..].iter().any(|&b| b != 0) {
+            return Err(FsError::Invalid);
+        }
+        let trimmed = &name_bytes[..nul_pos];
         let mut name = core::str::from_utf8(trimmed).map_err(|_| FsError::Invalid)?;
         while let Some(stripped) = name.strip_prefix("./") {
             name = stripped;
@@ -1119,5 +1123,12 @@ mod tests {
         append_cpio_entry(&mut trunc, 10, 0o100644, 1, "etc/partial", b"abc");
         trunc.extend_from_slice(b"070701");
         assert_eq!(extract_into_ramfs(&trunc, &ramfs), Err(FsError::Invalid));
+
+        // Accept multi-NUL padded CPIO name field (Linux initramfs alignment rule).
+        let mut nul_padded = Vec::new();
+        append_cpio_entry(&mut nul_padded, 11, 0o100644, 1, "etc/padded\0", b"ok");
+        append_cpio_entry(&mut nul_padded, 0, 0, 1, "TRAILER!!!", &[]);
+        assert_eq!(extract_into_ramfs(&nul_padded, &ramfs), Ok(1));
+        assert!(ramfs.lookup(&etc, "padded").is_ok());
     }
 }

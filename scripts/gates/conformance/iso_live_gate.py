@@ -188,9 +188,14 @@ def main() -> int:
             sel = selectors.DefaultSelector()
             sel.register(fd, selectors.EVENT_READ)
             deadline = time.monotonic() + args.timeout
+            grace_deadline: float | None = None
             acc = b""
-            while time.monotonic() < deadline:
-                remaining = max(0.05, min(0.5, deadline - time.monotonic()))
+            while True:
+                now = time.monotonic()
+                stop_at = min(deadline, grace_deadline) if grace_deadline is not None else deadline
+                if now >= stop_at:
+                    break
+                remaining = max(0.02, min(0.5, stop_at - now))
                 events = sel.select(timeout=remaining)
                 if events:
                     data = os.read(fd, 4096)
@@ -198,8 +203,9 @@ def main() -> int:
                         break
                     chunks.append(data)
                     acc = (acc[-1024:] + data) if len(acc) > 1024 else (acc + data)
-                    if re.search(rb"CI-EXIT pid=1 [^\r\n]*\n", acc):
-                        break
+                    if grace_deadline is None and re.search(rb"CI-EXIT pid=1 [^\r\n]*\n", acc):
+                        # Keep reading briefly after CI-EXIT to catch any late shutdown fault/panic.
+                        grace_deadline = time.monotonic() + 0.35
                 elif proc.poll() is not None:
                     while True:
                         rest = os.read(fd, 4096)

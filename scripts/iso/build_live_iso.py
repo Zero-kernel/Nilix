@@ -32,6 +32,10 @@ SYSTEM_DIR = USERSPACE_ROOT / "system"
 
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_VOLUME_ID = "NILIX_LIVE"
+# Matches kernel RamFS base per-file limit on 512 MiB guests (16 MiB) and
+# bootloader initramfs upper bound (128 MiB).
+MAX_INITRAMFS_ENTRY_BYTES = 16 * 1024 * 1024
+MAX_INITRAMFS_ARCHIVE_BYTES = 128 * 1024 * 1024
 
 OCI_DEMO_CONFIG = {
     "ociVersion": "1.0.2",
@@ -194,11 +198,22 @@ def write_cpio_newc(root_dir: Path, out_cpio: Path, mtime: int = DEFAULT_BUILD_E
             elif stat.S_ISREG(st.st_mode):
                 perm = stat.S_IMODE(st.st_mode) or 0o644
                 data = path.read_bytes()
+                if len(data) > MAX_INITRAMFS_ENTRY_BYTES:
+                    raise ValueError(
+                        f"initramfs entry {rel!r} ({len(data)} bytes) exceeds "
+                        f"{MAX_INITRAMFS_ENTRY_BYTES}-byte RamFS per-file limit"
+                    )
                 emit(rel, 0o100000 | perm, data, nlink=1, entry_ino=ino)
             ino += 1
 
         emit("TRAILER!!!", 0, b"", nlink=1, entry_ino=0)
 
+    archive_size = out_cpio.stat().st_size
+    if archive_size > MAX_INITRAMFS_ARCHIVE_BYTES:
+        raise ValueError(
+            f"initramfs archive ({archive_size} bytes) exceeds "
+            f"{MAX_INITRAMFS_ARCHIVE_BYTES}-byte bootloader limit"
+        )
     return len(entries)
 
 

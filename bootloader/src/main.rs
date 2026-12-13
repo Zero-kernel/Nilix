@@ -900,32 +900,52 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
 
 fn try_read_boot_config(root_dir: &mut Directory) -> Option<BootConfig> {
     let mut name_buf = [0u16; 32];
-    let path = CStr16::from_str_with_buf("loader\\nilix.cfg", &mut name_buf).ok()?;
-    let file_handle = root_dir
-        .open(path, FileMode::Read, FileAttribute::empty())
-        .ok()?;
-    let mut reg = match file_handle.into_type().ok()? {
-        FileType::Regular(f) => f,
-        _ => return None,
+    let path = CStr16::from_str_with_buf("loader\\nilix.cfg", &mut name_buf)
+        .expect("invalid static loader\\nilix.cfg path");
+    let file_handle = match root_dir.open(path, FileMode::Read, FileAttribute::empty()) {
+        Ok(h) => h,
+        Err(err) if err.status() == Status::NOT_FOUND => return None,
+        Err(err) => panic!("failed to open \\loader\\nilix.cfg: {:?}", err.status()),
     };
-    let mut info_buf = [0u8; 512];
-    let info = reg.get_info::<FileInfo>(&mut info_buf).ok()?;
-    let file_size = usize::try_from(info.file_size()).ok()?;
+    let mut reg = match file_handle
+        .into_type()
+        .expect("failed to inspect \\loader\\nilix.cfg type")
+    {
+        FileType::Regular(f) => f,
+        _ => panic!("\\loader\\nilix.cfg is not a regular file"),
+    };
+    let info = reg
+        .get_boxed_info::<FileInfo>()
+        .expect("failed to read \\loader\\nilix.cfg FileInfo");
+    let file_size =
+        usize::try_from(info.file_size()).expect("\\loader\\nilix.cfg size does not fit in usize");
     if file_size == 0 || file_size > MAX_BOOT_CFG_SIZE {
-        return None;
+        panic!(
+            "\\loader\\nilix.cfg size {} outside supported bound 1..={}",
+            file_size, MAX_BOOT_CFG_SIZE
+        );
     }
     let mut data = Vec::new();
-    data.try_reserve_exact(file_size).ok()?;
+    data.try_reserve_exact(file_size)
+        .expect("failed to allocate buffer for \\loader\\nilix.cfg");
     data.resize(file_size, 0);
     let mut read_total = 0usize;
     while read_total < file_size {
-        let n = reg.read(&mut data[read_total..]).ok()?;
+        let n = reg
+            .read(&mut data[read_total..])
+            .expect("failed to read \\loader\\nilix.cfg");
         if n == 0 {
-            break;
+            panic!(
+                "\\loader\\nilix.cfg read truncated: expected {} bytes, got {} bytes",
+                file_size, read_total
+            );
         }
         read_total += n;
     }
-    parse_boot_config(&data[..read_total])
+    Some(
+        parse_boot_config(&data)
+            .expect("\\loader\\nilix.cfg is malformed or contains no valid boot entries"),
+    )
 }
 
 fn render_boot_menu(
@@ -990,6 +1010,12 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
     if cfg.timeout_secs == 0 {
         return (selected, cmdline);
     }
+
+    // Disable the default 5-minute UEFI boot watchdog while interactive menu
+    // input or a paused countdown is active so firmware does not reset mid-edit.
+    let _ = system_table
+        .boot_services()
+        .set_watchdog_timer(0, 0x10000, None);
 
     let Some(key_event) = system_table.stdin().wait_for_key_event() else {
         return (selected, cmdline);
@@ -1195,9 +1221,8 @@ fn load_initramfs_from_volume(
         .into_regular_file()
         .expect("initramfs path is not a regular file");
 
-    let mut info_buffer = [0u8; 512];
     let info = initrd_file
-        .get_info::<FileInfo>(&mut info_buffer)
+        .get_boxed_info::<FileInfo>()
         .expect("Failed to get initramfs file info");
     let file_size =
         usize::try_from(info.file_size()).expect("initramfs file size does not fit in usize");
@@ -1466,9 +1491,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             .into_regular_file()
             .expect("kernel.elf is not a regular file");
 
-        let mut info_buffer = [0u8; 512];
         let info = kernel_file
-            .get_info::<FileInfo>(&mut info_buffer)
+            .get_boxed_info::<FileInfo>()
             .expect("Failed to get file info");
 
         let file_size =
