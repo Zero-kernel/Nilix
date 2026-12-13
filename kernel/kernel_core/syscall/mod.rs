@@ -1835,22 +1835,66 @@ fn try_dispatch_tier1_leaf(
                 }
             }
         }
-        54 => sys_setsockopt(
-            arg0 as i32,
-            arg1 as i32,
-            arg2 as i32,
-            arg3 as *const u8,
-            arg4 as u32,
-            None,
-        ),
-        55 => sys_getsockopt(
-            arg0 as i32,
-            arg1 as i32,
-            arg2 as i32,
-            arg3 as *mut u8,
-            arg4 as *mut u32,
-            None,
-        ),
+        54 => {
+            let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let net_ns_id = cap::NamespaceId::new(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_setsockopt_fast_on_cpu(
+                cpu,
+                pid,
+                files_ptr,
+                cap_ptr,
+                net_ns_id,
+                arg0 as i32,
+                arg1 as i32,
+                arg2 as i32,
+                arg3 as *const u8,
+                arg4 as u32,
+            ) {
+                Some(r) => r,
+                None => sys_setsockopt(
+                    arg0 as i32,
+                    arg1 as i32,
+                    arg2 as i32,
+                    arg3 as *const u8,
+                    arg4 as u32,
+                    None,
+                ),
+            }
+        }
+        55 => {
+            let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
+            let net_ns_id = cap::NamespaceId::new(slot.net_ns_id());
+            if !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_getsockopt_fast_on_cpu(
+                cpu,
+                pid,
+                files_ptr,
+                cap_ptr,
+                net_ns_id,
+                arg0 as i32,
+                arg1 as i32,
+                arg2 as i32,
+                arg3 as *mut u8,
+                arg4 as *mut u32,
+            ) {
+                Some(r) => r,
+                None => sys_getsockopt(
+                    arg0 as i32,
+                    arg1 as i32,
+                    arg2 as i32,
+                    arg3 as *mut u8,
+                    arg4 as *mut u32,
+                    None,
+                ),
+            }
+        }
         286 => sys_timerfd_settime(arg0 as i32, arg1 as u32, arg2 as *const u8, arg3 as *mut u8),
         287 => sys_timerfd_gettime(arg0 as i32, arg1 as *mut u8),
         79 => match sys_getcwd_fast(arg0 as *mut u8, arg1 as usize) {
