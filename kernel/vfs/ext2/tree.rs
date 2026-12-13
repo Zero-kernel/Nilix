@@ -10,7 +10,7 @@ pub(super) const DIR_GROW: u8 = 17;
 pub(super) const RENAME: u8 = 18;
 pub(super) const INTENT_END: usize = ZERO_INTENT_END + 1;
 
-pub(super) fn is_kind(kind: u8) -> bool {
+pub(super) const fn is_kind(kind: u8) -> bool {
     matches!(kind, ATTACH | DETACH | DIR_GROW)
 }
 

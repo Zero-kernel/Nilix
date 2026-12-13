@@ -38,7 +38,7 @@ const MAX_ORPHANS: usize = 1024;
 const NO_PREVIOUS: u32 = u32::MAX;
 const _: () = assert!(INTENT_END <= 1024);
 
-pub(super) fn is_kind(kind: u8) -> bool {
+pub(super) const fn is_kind(kind: u8) -> bool {
     matches!(
         kind,
         UNLINK | INODE_FREE | ORPHAN_ALLOC | PUBLISH | UNLINK_FREE | RENAME_OVERWRITE | HARD_LINK
