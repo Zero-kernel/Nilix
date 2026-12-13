@@ -825,6 +825,7 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
     let mut timeout_secs: u32 = 0;
     let mut default_index: usize = 0;
     let mut entries: Vec<BootEntry> = Vec::new();
+    let mut active_entry: Option<usize> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -848,31 +849,35 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
             }
             "entry" => {
                 if !val.is_empty() && entries.len() < MAX_BOOT_ENTRIES {
+                    let idx = entries.len();
                     entries.push(BootEntry {
                         title: val.to_string(),
                         kernel: "kernel.elf".to_string(),
                         initramfs: None,
                         cmdline: String::new(),
                     });
+                    active_entry = Some(idx);
+                } else {
+                    active_entry = None;
                 }
             }
             "kernel" => {
-                if let (Some(entry), Some(path)) = (entries.last_mut(), normalize_uefi_path(val)) {
-                    entry.kernel = path;
+                if let (Some(idx), Some(path)) = (active_entry, normalize_uefi_path(val)) {
+                    entries[idx].kernel = path;
                 }
             }
             "initramfs" | "initrd" => {
-                if let (Some(entry), Some(path)) = (entries.last_mut(), normalize_uefi_path(val)) {
-                    entry.initramfs = Some(path);
+                if let (Some(idx), Some(path)) = (active_entry, normalize_uefi_path(val)) {
+                    entries[idx].initramfs = Some(path);
                 }
             }
             "cmdline" | "options" => {
-                if let Some(entry) = entries.last_mut() {
+                if let Some(idx) = active_entry {
                     if !val.is_empty() {
-                        if !entry.cmdline.is_empty() {
-                            entry.cmdline.push(' ');
+                        if !entries[idx].cmdline.is_empty() {
+                            entries[idx].cmdline.push(' ');
                         }
-                        entry.cmdline.push_str(val);
+                        entries[idx].cmdline.push_str(val);
                     }
                 }
             }

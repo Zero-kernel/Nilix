@@ -103,7 +103,7 @@ def choose_accel(requested: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Nilix UEFI Live ISO QEMU gate")
     parser.add_argument("--esp", type=Path, default=ROOT / "esp")
-    parser.add_argument("--dist", type=Path, default=ROOT / "target/userspace-dist")
+    parser.add_argument("--dist", type=Path, default=None)
     parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
     parser.add_argument("--cpus", type=int, default=2)
     parser.add_argument("--mem", type=str, default="512M")
@@ -123,14 +123,16 @@ def main() -> int:
         os.chmod(script_path, 0o755)
 
         iso_path = td_path / "nilix-live-gate.iso"
+        dist_dir = args.dist if args.dist is not None else (ROOT / "target/userspace-dist")
         info = build_live_iso.build_live_iso(
             esp_dir=args.esp,
             out_iso=iso_path,
-            dist_dir=args.dist,
+            dist_dir=dist_dir,
             boot_script=script_path,
             timeout_secs=0,
             extra_cmdline="nilix.live_gate=1",
             volume_id="NILIX_LIVE",
+            reuse_prebuilt_dist=args.dist is not None,
         )
         print(
             f"[iso-live-gate] built ISO ({info['iso_bytes'] / (1024 * 1024):.1f} MiB, "
@@ -172,33 +174,36 @@ def main() -> int:
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
+            bufsize=0,
         )
-        lines: list[str] = []
+        chunks: list[bytes] = []
         assert proc.stdout is not None
+        fd = proc.stdout.fileno()
         try:
             import selectors
             import time
 
             sel = selectors.DefaultSelector()
-            sel.register(proc.stdout, selectors.EVENT_READ)
+            sel.register(fd, selectors.EVENT_READ)
             deadline = time.monotonic() + args.timeout
-            saw_exit = False
+            acc = b""
             while time.monotonic() < deadline:
                 remaining = max(0.05, min(0.5, deadline - time.monotonic()))
                 events = sel.select(timeout=remaining)
                 if events:
-                    line = proc.stdout.readline()
-                    if not line:
+                    data = os.read(fd, 4096)
+                    if not data:
                         break
-                    lines.append(line)
-                    if "CI-EXIT pid=1" in line:
+                    chunks.append(data)
+                    acc = (acc[-1024:] + data) if len(acc) > 1024 else (acc + data)
+                    if re.search(rb"CI-EXIT pid=1 [^\r\n]*\n", acc):
                         break
                 elif proc.poll() is not None:
-                    rest = proc.stdout.read()
-                    if rest:
-                        lines.append(rest)
+                    while True:
+                        rest = os.read(fd, 4096)
+                        if not rest:
+                            break
+                        chunks.append(rest)
                     break
             sel.close()
         finally:
@@ -210,12 +215,13 @@ def main() -> int:
                     proc.kill()
                     proc.wait(timeout=5)
 
-        log = "".join(lines)
+        log = b"".join(chunks).decode("utf-8", errors="replace")
+        cmdline_match = re.search(r"^LIVE-CMDLINE:\s*(.+?)\r?$", log, re.MULTILINE)
+        cmdline_tokens = set(cmdline_match.group(1).split()) if cmdline_match else set()
+        cmdline_ok = {"root=live", "nilix.live_gate=1"}.issubset(cmdline_tokens)
+
         required_markers = [
             "Extracted initramfs",
-            "LIVE-CMDLINE:",
-            "root=live",
-            "nilix.live_gate=1",
             "LIVE-ROOTFS-OK",
             "state: running",
             "LIVE-INIT-IPC-OK",
@@ -228,6 +234,8 @@ def main() -> int:
             "CI-EXIT pid=1 code=0 stage=teardown-complete",
         ]
         missing = [m for m in required_markers if m not in log]
+        if not cmdline_ok:
+            missing.append("LIVE-CMDLINE tokens {root=live, nilix.live_gate=1}")
         fatal = FATAL_RE.search(log)
         exit_match = PID1_EXIT_RE.search(log)
         pid1_code = int(exit_match.group(1)) if exit_match else None

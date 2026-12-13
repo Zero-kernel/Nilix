@@ -1202,42 +1202,36 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     }
 
     // Unpack bootloader-loaded CPIO initramfs archive into writable rootfs (`/`).
+    // Fail closed if a supplied archive cannot be mapped or extracted cleanly,
+    // preventing PID 1 from starting against a partially populated rootfs.
     let initramfs_loaded = if let Some((phys_base, size)) = mm::boot_initramfs_region() {
         let dm_limit = mm::page_table::direct_map_limit();
-        if phys_base
+        if !phys_base
             .checked_add(size as u64)
             .is_some_and(|end| end <= dm_limit)
         {
-            let virt = mm::page_table::phys_to_virt(x86_64::PhysAddr::new(phys_base));
-            let archive = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), size) };
-            match vfs::VFS.extract_initramfs_into_root(archive) {
-                Ok(entries) => {
-                    klog_always!(
-                        "      ✓ Extracted initramfs ({} bytes, {} entries) into rootfs",
-                        size,
-                        entries
-                    );
-                    true
-                }
-                Err(e) => {
-                    klog!(
-                        Error,
-                        "      ! Failed to extract initramfs ({} bytes): {:?}",
-                        size,
-                        e
-                    );
-                    false
-                }
-            }
-        } else {
-            klog!(
-                Error,
-                "      ! Initramfs range 0x{:x}..+{} exceeds direct map limit 0x{:x}",
-                phys_base,
-                size,
-                dm_limit
+            panic!(
+                "initramfs range 0x{:x}..+{} exceeds direct map limit 0x{:x}",
+                phys_base, size, dm_limit
             );
-            false
+        }
+        let virt = mm::page_table::phys_to_virt(x86_64::PhysAddr::new(phys_base));
+        let archive = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), size) };
+        match vfs::VFS.extract_initramfs_into_root(archive) {
+            Ok(entries) => {
+                klog_always!(
+                    "      ✓ Extracted initramfs ({} bytes, {} entries) into rootfs",
+                    size,
+                    entries
+                );
+                true
+            }
+            Err(e) => {
+                panic!(
+                    "failed to extract bootloader-supplied initramfs ({} bytes): {:?}",
+                    size, e
+                );
+            }
         }
     } else {
         false
@@ -2040,7 +2034,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         } else if initramfs_loaded {
             let auto_init = ["/init", "/sbin/nilix-init"]
                 .into_iter()
-                .find(|p| vfs::VFS.stat(p).is_ok());
+                .find(|p| vfs::VFS.stat_trusted(p).is_ok());
             if let Some(path) = auto_init {
                 let arg_refs: alloc::vec::Vec<&str> =
                     boot_opts.init_args.iter().map(|s| s.as_str()).collect();

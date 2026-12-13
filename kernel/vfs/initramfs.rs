@@ -1039,6 +1039,7 @@ mod tests {
 
     #[test]
     fn extract_into_ramfs_populates_files_dirs_symlinks_and_rejects_dotdot() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
         let ramfs = RamFs::try_new().expect("ramfs");
         {
             let topology = crate::topology::write();

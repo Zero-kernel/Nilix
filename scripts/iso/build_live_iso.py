@@ -97,7 +97,7 @@ def compile_dyn_c_probe(out_bin: Path) -> None:
     )
 
 
-def ensure_system_dist(dist_dir: Path) -> None:
+def ensure_system_dist(dist_dir: Path, reuse_prebuilt: bool = False) -> None:
     required = (
         dist_dir / "sbin/nilix-init",
         dist_dir / "sbin/nilix-net",
@@ -105,7 +105,7 @@ def ensure_system_dist(dist_dir: Path) -> None:
         dist_dir / "usr/bin/nilix-sh",
         dist_dir / "usr/bin/nilix-run",
     )
-    if all(p.is_file() for p in required):
+    if reuse_prebuilt and all(p.is_file() for p in required):
         return
     subprocess.run(
         ["bash", str(SYSTEM_DIR / "build-musl.sh"), str(dist_dir)],
@@ -352,12 +352,189 @@ def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
     )
 
 
+def _set_tree_mtime(root: Path, epoch: int) -> None:
+    """Normalize timestamps across a staging tree for deterministic image builds."""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        for name in filenames:
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                os.utime(p, (epoch, epoch), follow_symlinks=False)
+            else:
+                os.utime(p, (epoch, epoch))
+        for name in dirnames:
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                os.utime(p, (epoch, epoch), follow_symlinks=False)
+            else:
+                os.utime(p, (epoch, epoch))
+    os.utime(root, (epoch, epoch))
+
+
+def _normalize_fat32_dir_timestamps(efi_img: Path, epoch: int) -> None:
+    """Clamp FAT directory timestamps (created by mmd/mformat) to `epoch` UTC."""
+    import time
+
+    tm = time.gmtime(epoch)
+    dos_time = ((tm.tm_hour & 0x1F) << 11) | ((tm.tm_min & 0x3F) << 5) | ((tm.tm_sec // 2) & 0x1F)
+    dos_date = (((max(tm.tm_year, 1980) - 1980) & 0x7F) << 9) | ((tm.tm_mon & 0x0F) << 5) | (tm.tm_mday & 0x1F)
+    t_bytes = dos_time.to_bytes(2, "little")
+    d_bytes = dos_date.to_bytes(2, "little")
+
+    data = bytearray(efi_img.read_bytes())
+    bps = int.from_bytes(data[11:13], "little")
+    spc = data[13]
+    reserved = int.from_bytes(data[14:16], "little")
+    num_fats = data[16]
+    fat_sz = int.from_bytes(data[36:40], "little")
+    root_cluster = int.from_bytes(data[44:48], "little")
+    fat_start = reserved * bps
+    data_start = (reserved + num_fats * fat_sz) * bps
+    cluster_bytes = bps * spc
+
+    def cluster_chain(start: int) -> list[int]:
+        chain: list[int] = []
+        seen: set[int] = set()
+        cur = start
+        while 2 <= cur < 0x0FFF_FFF8 and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            off = fat_start + cur * 4
+            if off + 4 > len(data):
+                break
+            cur = int.from_bytes(data[off : off + 4], "little") & 0x0FFF_FFFF
+        return chain
+
+    visited_dirs: set[int] = set()
+    queue: list[int] = [root_cluster]
+    while queue:
+        dir_cl = queue.pop(0)
+        if dir_cl in visited_dirs:
+            continue
+        visited_dirs.add(dir_cl)
+        for cl in cluster_chain(dir_cl):
+            base = data_start + (cl - 2) * cluster_bytes
+            for off in range(base, base + cluster_bytes, 32):
+                first = data[off]
+                if first == 0x00:
+                    break
+                if first == 0xE5:
+                    continue
+                attr = data[off + 11]
+                if attr == 0x0F:
+                    continue
+                # Creation time tenths, creation time/date, last access date, write time/date.
+                data[off + 13] = 0
+                data[off + 14 : off + 16] = t_bytes
+                data[off + 16 : off + 18] = d_bytes
+                data[off + 18 : off + 20] = d_bytes
+                data[off + 22 : off + 24] = t_bytes
+                data[off + 24 : off + 26] = d_bytes
+                if (attr & 0x10) and data[off : off + 11] not in (b".          ", b"..         "):
+                    hi = int.from_bytes(data[off + 20 : off + 22], "little")
+                    lo = int.from_bytes(data[off + 26 : off + 28], "little")
+                    child_cl = (hi << 16) | lo
+                    if child_cl >= 2:
+                        queue.append(child_cl)
+
+    efi_img.write_bytes(data)
+
+
+def _normalize_iso9660_timestamps(iso_path: Path, epoch: int) -> None:
+    """Normalize ISO9660 PVD/SVD, directory records, and Rock Ridge TF timestamps."""
+    import time
+
+    tm = time.gmtime(epoch)
+    iso_dt = (
+        f"{tm.tm_year:04d}{tm.tm_mon:02d}{tm.tm_mday:02d}"
+        f"{tm.tm_hour:02d}{tm.tm_min:02d}{tm.tm_sec:02d}00"
+    ).encode("ascii") + b"\x00"
+    rec_dt = bytes([
+        max(0, tm.tm_year - 1900),
+        tm.tm_mon,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        0,
+    ])
+
+    data = bytearray(iso_path.read_bytes())
+
+    def normalize_dir_tree(root_extent: int, root_size: int) -> None:
+        visited: set[int] = set()
+        queue: list[tuple[int, int]] = [(root_extent, root_size)]
+        while queue:
+            ext, size = queue.pop(0)
+            if ext in visited or ext == 0 or size == 0:
+                continue
+            visited.add(ext)
+            base = ext * 2048
+            end = min(len(data), base + size)
+            pos = base
+            while pos < end:
+                rec_len = data[pos]
+                if rec_len == 0:
+                    pos = ((pos // 2048) + 1) * 2048
+                    continue
+                if pos + rec_len > end or rec_len < 34:
+                    break
+                # 7-byte Recording Date and Time at offset 18..25
+                data[pos + 18 : pos + 25] = rec_dt
+                flags = data[pos + 25]
+                name_len = data[pos + 32]
+                file_id = data[pos + 33 : pos + 33 + name_len]
+                # System Use (Rock Ridge) area starts after File Identifier + optional pad byte
+                su_off = pos + 33 + name_len + (1 if (name_len % 2 == 0) else 0)
+                su_end = pos + rec_len
+                while su_off + 4 <= su_end:
+                    sig = bytes(data[su_off : su_off + 2])
+                    su_len = data[su_off + 2]
+                    if su_len < 4 or su_off + su_len > su_end:
+                        break
+                    if sig == b"TF" and su_len >= 5:
+                        tf_flags = data[su_off + 4]
+                        long_form = bool(tf_flags & 0x80)
+                        ts_size = 17 if long_form else 7
+                        ts_bytes = iso_dt if long_form else rec_dt
+                        t_off = su_off + 5
+                        while t_off + ts_size <= su_off + su_len:
+                            data[t_off : t_off + ts_size] = ts_bytes
+                            t_off += ts_size
+                    su_off += su_len
+                if (flags & 0x02) and file_id not in (b"\x00", b"\x01"):
+                    child_ext = int.from_bytes(data[pos + 2 : pos + 6], "little")
+                    child_size = int.from_bytes(data[pos + 10 : pos + 14], "little")
+                    queue.append((child_ext, child_size))
+                pos += rec_len
+
+    for sector in range(16, 24):
+        base = sector * 2048
+        if base + 2048 > len(data) or data[base + 1 : base + 6] != b"CD001":
+            break
+        vd_type = data[base]
+        if vd_type == 0xFF:
+            break
+        if vd_type in (1, 2):
+            # Root Directory Record recording timestamp at offset 156 + 18..25
+            data[base + 156 + 18 : base + 156 + 25] = rec_dt
+            # Volume Creation (813..830), Modification (830..847), Effective (864..881)
+            data[base + 813 : base + 830] = iso_dt
+            data[base + 830 : base + 847] = iso_dt
+            data[base + 864 : base + 881] = iso_dt
+            root_ext = int.from_bytes(data[base + 156 + 2 : base + 156 + 6], "little")
+            root_size = int.from_bytes(data[base + 156 + 10 : base + 156 + 14], "little")
+            normalize_dir_tree(root_ext, root_size)
+
+    iso_path.write_bytes(data)
+
+
 def build_efi_boot_image(
     efi_img: Path,
     efi_bin: Path,
     kernel_elf: Path,
     initramfs_cpio: Path,
     cfg_file: Path,
+    build_epoch: int,
 ) -> None:
     for tool in ("mformat", "mmd", "mcopy"):
         if not shutil.which(tool):
@@ -374,44 +551,57 @@ def build_efi_boot_image(
     with efi_img.open("wb") as f:
         f.truncate(size_mb * 1024 * 1024)
 
-    env = {**os.environ, "MTOOLS_SKIP_CHECK": "1", "TZ": "UTC"}
+    for src in (efi_bin, cfg_file, kernel_elf, initramfs_cpio):
+        os.utime(src, (build_epoch, build_epoch))
+
+    env = {
+        **os.environ,
+        "MTOOLS_SKIP_CHECK": "1",
+        "SOURCE_DATE_EPOCH": str(build_epoch),
+        "TZ": "UTC",
+    }
     subprocess.run(
-        ["mformat", "-i", str(efi_img), "-F", "-v", "NILIX_ESP", "::"],
+        ["mformat", "-i", str(efi_img), "-F", "-N", "4e696c78", "-v", "NILIX_ESP", "::"],
         check=True,
         env=env,
     )
     for d in ("::/EFI", "::/EFI/BOOT", "::/loader"):
         subprocess.run(["mmd", "-i", str(efi_img), d], check=True, env=env)
     subprocess.run(
-        ["mcopy", "-i", str(efi_img), str(efi_bin), "::/EFI/BOOT/BOOTX64.EFI"],
+        ["mcopy", "-m", "-i", str(efi_img), str(efi_bin), "::/EFI/BOOT/BOOTX64.EFI"],
         check=True,
         env=env,
     )
     subprocess.run(
-        ["mcopy", "-i", str(efi_img), str(cfg_file), "::/loader/nilix.cfg"],
+        ["mcopy", "-m", "-i", str(efi_img), str(cfg_file), "::/loader/nilix.cfg"],
         check=True,
         env=env,
     )
     subprocess.run(
-        ["mcopy", "-i", str(efi_img), str(kernel_elf), "::/kernel.elf"],
+        ["mcopy", "-m", "-i", str(efi_img), str(kernel_elf), "::/kernel.elf"],
         check=True,
         env=env,
     )
     subprocess.run(
-        ["mcopy", "-i", str(efi_img), str(initramfs_cpio), "::/initramfs.cpio"],
+        ["mcopy", "-m", "-i", str(efi_img), str(initramfs_cpio), "::/initramfs.cpio"],
         check=True,
         env=env,
     )
+    _normalize_fat32_dir_timestamps(efi_img, build_epoch)
+    os.utime(efi_img, (build_epoch, build_epoch))
 
 
 def build_iso_image(
     iso_root: Path,
     out_iso: Path,
     volume_id: str,
+    build_epoch: int,
 ) -> None:
     out_iso.parent.mkdir(parents=True, exist_ok=True)
+    _set_tree_mtime(iso_root, build_epoch)
     xorriso = shutil.which("xorriso")
     mkisofs = shutil.which("mkisofs") or shutil.which("genisoimage")
+    env = {**os.environ, "SOURCE_DATE_EPOCH": str(build_epoch), "TZ": "UTC"}
 
     if xorriso:
         cmd = [
@@ -449,8 +639,9 @@ def build_iso_image(
     else:
         raise RuntimeError("neither xorriso nor mkisofs/genisoimage found in PATH")
 
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=env)
     _fix_eltorito_efi_sector_count(out_iso, iso_root / "efiboot.img")
+    _normalize_iso9660_timestamps(out_iso, build_epoch)
 
 
 def _fix_eltorito_efi_sector_count(iso_path: Path, efi_img: Path) -> None:
@@ -488,6 +679,7 @@ def build_live_iso(
     extra_cmdline: str,
     volume_id: str,
     extra_iso_dir: Path | None = None,
+    reuse_prebuilt_dist: bool = False,
 ) -> dict[str, object]:
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"
@@ -497,10 +689,13 @@ def build_live_iso(
                 f"missing required build artifact {req} (run `make build` first)"
             )
 
-    ensure_system_dist(dist_dir)
+    build_epoch = int(os.environ.get("SOURCE_DATE_EPOCH", str(DEFAULT_BUILD_EPOCH)))
+    ensure_system_dist(dist_dir, reuse_prebuilt=reuse_prebuilt_dist)
 
     with tempfile.TemporaryDirectory(prefix="nilix-live-iso-") as td:
         td_path = Path(td)
+        staged_efi = td_path / "BOOTX64.EFI"
+        shutil.copyfile(efi_bin, staged_efi)
         staged_kernel = td_path / "kernel.elf"
         shutil.copyfile(kernel_elf, staged_kernel)
         strip_bin = shutil.which("strip")
@@ -509,10 +704,10 @@ def build_live_iso(
 
         rootfs_stage = td_path / "rootfs"
         rootfs_stage.mkdir()
-        stage_live_rootfs(rootfs_stage, dist_dir, efi_bin, staged_kernel, boot_script)
+        stage_live_rootfs(rootfs_stage, dist_dir, staged_efi, staged_kernel, boot_script)
 
         initramfs_cpio = td_path / "initramfs.cpio"
-        entry_count = write_cpio_newc(rootfs_stage, initramfs_cpio)
+        entry_count = write_cpio_newc(rootfs_stage, initramfs_cpio, mtime=build_epoch)
 
         cfg_file = td_path / "nilix.cfg"
         cfg_file.write_text(
@@ -532,8 +727,10 @@ def build_live_iso(
             shutil.copytree(extra_iso_dir, iso_root, symlinks=False, dirs_exist_ok=True)
 
         efi_img = iso_root / "efiboot.img"
-        build_efi_boot_image(efi_img, efi_bin, staged_kernel, initramfs_cpio, cfg_file)
-        build_iso_image(iso_root, out_iso, volume_id)
+        build_efi_boot_image(
+            efi_img, staged_efi, staged_kernel, initramfs_cpio, cfg_file, build_epoch
+        )
+        build_iso_image(iso_root, out_iso, volume_id, build_epoch)
 
         sha256 = hashlib.sha256(out_iso.read_bytes()).hexdigest()
         return {
@@ -553,7 +750,10 @@ def main() -> int:
         "--output", type=Path, default=REPO_ROOT / "build/nilix-live-x86_64.iso"
     )
     parser.add_argument(
-        "--dist", type=Path, default=REPO_ROOT / "target/userspace-dist"
+        "--dist",
+        type=Path,
+        default=None,
+        help="Explicit prebuilt userspace dist directory (reused if populated); defaults to incremental build in target/userspace-dist",
     )
     parser.add_argument("--boot-script", type=Path, default=None)
     parser.add_argument("--timeout", type=int, default=3)
@@ -562,15 +762,17 @@ def main() -> int:
     parser.add_argument("--extra-iso-dir", type=Path, default=None)
     args = parser.parse_args()
 
+    dist_dir = args.dist if args.dist is not None else (REPO_ROOT / "target/userspace-dist")
     info = build_live_iso(
         esp_dir=args.esp,
         out_iso=args.output,
-        dist_dir=args.dist,
+        dist_dir=dist_dir,
         boot_script=args.boot_script,
         timeout_secs=args.timeout,
         extra_cmdline=args.extra_cmdline,
         volume_id=args.volume_id,
         extra_iso_dir=args.extra_iso_dir,
+        reuse_prebuilt_dist=args.dist is not None,
     )
     print(
         f"[nilix-iso] built {info['iso']} "
