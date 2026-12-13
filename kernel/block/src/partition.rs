@@ -546,7 +546,7 @@ fn scan_partitions_inner(
     device: &dyn BlockDevice,
     strict_io: bool,
 ) -> Result<Vec<PartitionDescriptor>, BlockError> {
-    if device.parent_name().is_some() {
+    if device.parent_name().is_some() || device.dev_major() == crate::SR_DEV_MAJOR {
         return Ok(Vec::new());
     }
     let geom = device.geometry()?;

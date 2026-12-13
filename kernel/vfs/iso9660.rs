@@ -189,13 +189,11 @@ struct ParsedDirEntry {
 #[derive(Default)]
 struct RockRidgeAttrs {
     name: Option<String>,
-    name_done: bool,
     mode: Option<FileMode>,
     nlink: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
     symlink: Option<String>,
-    symlink_continue_component: bool,
     saw_rr: bool,
 }
 
@@ -316,6 +314,10 @@ fn parse_susp_area(
     initial_area: &[u8],
 ) -> Result<RockRidgeAttrs, FsError> {
     let mut attrs = RockRidgeAttrs::default();
+    let mut name_raw: Option<Vec<u8>> = None;
+    let mut name_done = false;
+    let mut symlink_raw: Option<Vec<u8>> = None;
+    let mut symlink_continue_component = false;
     let mut current_owned: Option<Vec<u8>>;
     let mut cur_slice: &[u8] = initial_area;
     let mut continuations = 0usize;
@@ -380,23 +382,23 @@ fn parse_susp_area(
                 }
                 b"NM" => {
                     attrs.saw_rr = true;
-                    if len >= 5 && !attrs.name_done {
+                    if len >= 5 && !name_done {
                         let nm_flags = entry[4];
                         let name_bytes = &entry[5..len];
                         // Ignore CURRENT (0x02) / PARENT (0x04) NM flags; caller tracks ./..
                         if (nm_flags & 0x06) == 0 {
-                            let part =
-                                core::str::from_utf8(name_bytes).map_err(|_| FsError::Invalid)?;
-                            let target = attrs.name.get_or_insert_with(String::new);
-                            if target.len().saturating_add(part.len()) > MAX_NAME_LEN {
+                            let target = name_raw.get_or_insert_with(Vec::new);
+                            if target.len().saturating_add(name_bytes.len()) > MAX_NAME_LEN {
                                 return Err(FsError::Invalid);
                             }
-                            target.try_reserve(part.len()).map_err(|_| FsError::NoMem)?;
-                            // lint-fallible: PREALLOCATED(try_reserve(part.len()) above)
-                            target.push_str(part);
+                            target
+                                .try_reserve(name_bytes.len())
+                                .map_err(|_| FsError::NoMem)?;
+                            // lint-fallible: PREALLOCATED(try_reserve(name_bytes.len()) above)
+                            target.extend_from_slice(name_bytes);
                         }
                         if (nm_flags & 0x01) == 0 {
-                            attrs.name_done = true;
+                            name_done = true;
                         }
                     }
                 }
@@ -405,7 +407,7 @@ fn parse_susp_area(
                     if len >= 5 {
                         let sl_flags = entry[4];
                         let mut cpos = 5usize;
-                        let target = attrs.symlink.get_or_insert_with(String::new);
+                        let target = symlink_raw.get_or_insert_with(Vec::new);
                         while cpos + 2 <= len {
                             let cflags = entry[cpos];
                             let clen = entry[cpos + 1] as usize;
@@ -423,40 +425,40 @@ fn parse_susp_area(
                                 }
                                 target.try_reserve(1).map_err(|_| FsError::NoMem)?;
                                 // lint-fallible: PREALLOCATED(try_reserve(1) above)
-                                target.push('/');
-                                attrs.symlink_continue_component = false;
+                                target.push(b'/');
+                                symlink_continue_component = false;
                                 continue;
                             }
-                            if !attrs.symlink_continue_component
+                            if !symlink_continue_component
                                 && !target.is_empty()
-                                && !target.ends_with('/')
+                                && !target.ends_with(b"/")
                             {
                                 if target.len() + 1 > MAX_SYMLINK_LEN {
                                     return Err(FsError::Invalid);
                                 }
                                 target.try_reserve(1).map_err(|_| FsError::NoMem)?;
                                 // lint-fallible: PREALLOCATED(try_reserve(1) above)
-                                target.push('/');
+                                target.push(b'/');
                             }
-                            let seg = if (cflags & 0x02) != 0 {
-                                "."
+                            let seg: &[u8] = if (cflags & 0x02) != 0 {
+                                b"."
                             } else if (cflags & 0x04) != 0 {
-                                ".."
+                                b".."
                             } else {
-                                core::str::from_utf8(cbytes).map_err(|_| FsError::Invalid)?
+                                cbytes
                             };
-                            if seg.bytes().any(|b| b == 0)
+                            if seg.contains(&0)
                                 || target.len().saturating_add(seg.len()) > MAX_SYMLINK_LEN
                             {
                                 return Err(FsError::Invalid);
                             }
                             target.try_reserve(seg.len()).map_err(|_| FsError::NoMem)?;
                             // lint-fallible: PREALLOCATED(try_reserve(seg.len()) above)
-                            target.push_str(seg);
-                            attrs.symlink_continue_component = (cflags & 0x01) != 0;
+                            target.extend_from_slice(seg);
+                            symlink_continue_component = (cflags & 0x01) != 0;
                         }
                         if (sl_flags & 0x01) == 0 {
-                            attrs.symlink_continue_component = false;
+                            symlink_continue_component = false;
                         }
                     }
                 }
@@ -477,8 +479,14 @@ fn parse_susp_area(
         cur_slice = current_owned.as_deref().unwrap_or(&[]);
     }
 
-    if let Some(ref nm) = attrs.name {
-        validate_component_name(nm)?;
+    if let Some(raw) = name_raw {
+        let nm = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
+        validate_component_name(&nm)?;
+        attrs.name = Some(nm);
+    }
+    if let Some(raw) = symlink_raw {
+        let sl = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
+        attrs.symlink = Some(sl);
     }
     Ok(attrs)
 }
@@ -490,6 +498,11 @@ fn parse_root_dir_record(rec: &[u8], volume_bytes: u64) -> Result<RootDirRecord,
     let rec_len = rec[0] as usize;
     if rec_len < 34 || rec_len > rec.len() {
         return Err(FsError::Invalid);
+    }
+    // Reject Extended Attribute Records (ECMA-119 §9.1.2) and interleaved
+    // files (ECMA-119 §9.1.7-8) fail-closed.
+    if rec[1] != 0 || rec[26] != 0 || rec[27] != 0 {
+        return Err(FsError::NotSupported);
     }
     let flags = rec[25];
     if (flags & ISO_FLAG_DIRECTORY) == 0 {
@@ -645,20 +658,20 @@ impl Iso9660Fs {
 
         // Prefer Rock Ridge (PVD) when SUSP/Rock Ridge markers are present on
         // the PVD root directory; otherwise fall back to Joliet SVD if present.
-        let pvd_has_rr = Self::directory_has_rock_ridge(
+        let (pvd_has_rr, root_dot_rr) = Self::probe_root_rock_ridge(
             dev.as_ref(),
             volume_bytes,
             pvd_root.extent_lba,
             pvd_root.data_len,
         )?;
-        let (chosen_root, use_joliet) = if !pvd_has_rr {
+        let (chosen_root, use_joliet, root_rr) = if !pvd_has_rr {
             if let Some(jr) = joliet_root {
-                (jr, true)
+                (jr, true, None)
             } else {
-                (pvd_root, false)
+                (pvd_root, false, None)
             }
         } else {
-            (pvd_root, false)
+            (pvd_root, false, root_dot_rr)
         };
 
         let fs_id = crate::identity::allocate_fs_id()?;
@@ -675,6 +688,15 @@ impl Iso9660Fs {
         })
         .map_err(|_| FsError::NoMem)?;
 
+        let root_mode = root_rr
+            .as_ref()
+            .and_then(|rr| rr.mode)
+            .filter(|m| m.file_type == FileType::Directory)
+            .unwrap_or_else(|| FileMode::directory(0o555));
+        let root_nlink = root_rr.as_ref().and_then(|rr| rr.nlink).unwrap_or(2);
+        let root_uid = root_rr.as_ref().and_then(|rr| rr.uid).unwrap_or(0);
+        let root_gid = root_rr.as_ref().and_then(|rr| rr.gid).unwrap_or(0);
+
         let root_inode = Arc::try_new(Iso9660Inode {
             fs_id,
             fs: Arc::downgrade(&fs),
@@ -685,10 +707,10 @@ impl Iso9660Fs {
                 parent_data_len: chosen_root.data_len,
                 extent_lba: chosen_root.extent_lba,
                 data_len: chosen_root.data_len,
-                mode: FileMode::directory(0o555),
-                nlink: 2,
-                uid: 0,
-                gid: 0,
+                mode: root_mode,
+                nlink: root_nlink,
+                uid: root_uid,
+                gid: root_gid,
                 mtime: chosen_root.mtime,
                 symlink_target: None,
             },
@@ -698,12 +720,12 @@ impl Iso9660Fs {
         Ok(fs)
     }
 
-    fn directory_has_rock_ridge(
+    fn probe_root_rock_ridge(
         dev: &dyn BlockDevice,
         volume_bytes: u64,
         extent_lba: u32,
         data_len: u32,
-    ) -> Result<bool, FsError> {
+    ) -> Result<(bool, Option<RockRidgeAttrs>), FsError> {
         let probe_len = (data_len as usize).min(ISO_BLOCK_SIZE);
         let mut buf = alloc_zero_vec(probe_len)?;
         read_device_bytes(
@@ -712,6 +734,8 @@ impl Iso9660Fs {
             &mut buf,
         )?;
         let mut pos = 0usize;
+        let mut saw_rr = false;
+        let mut dot_rr: Option<RockRidgeAttrs> = None;
         while pos < probe_len {
             let rec_len = buf[pos] as usize;
             if rec_len == 0 {
@@ -721,23 +745,142 @@ impl Iso9660Fs {
                 return Err(FsError::Invalid);
             }
             let id_len = buf[pos + 32] as usize;
+            if 33 + id_len > rec_len || id_len == 0 {
+                return Err(FsError::Invalid);
+            }
+            let is_dot = &buf[pos + 33..pos + 33 + id_len] == [0x00];
             let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
             if su_off < rec_len {
                 let rr = parse_susp_area(dev, volume_bytes, &buf[pos + su_off..pos + rec_len])?;
                 if rr.saw_rr {
-                    return Ok(true);
+                    saw_rr = true;
                 }
+                if is_dot {
+                    dot_rr = Some(rr);
+                }
+            }
+            if saw_rr && (!is_dot || dot_rr.is_some()) {
+                break;
             }
             pos += rec_len;
         }
-        Ok(false)
+        Ok((saw_rr, dot_rr))
     }
 
-    fn read_dir_entries(
+    fn parse_dir_record(
+        &self,
+        dir_extent_lba: u32,
+        rec_offset: usize,
+        rec: &[u8],
+    ) -> Result<ParsedDirEntry, FsError> {
+        let rec_len = rec.len();
+        if rec_len < 33 {
+            return Err(FsError::Invalid);
+        }
+        // Reject Extended Attribute Records (ECMA-119 §9.1.2) and interleaved
+        // files (ECMA-119 §9.1.7-8) fail-closed.
+        if rec[1] != 0 || rec[26] != 0 || rec[27] != 0 {
+            return Err(FsError::NotSupported);
+        }
+
+        let extent_lba = read_le_u32(rec, 2);
+        let data_len = read_le_u32(rec, 10);
+        let mtime = parse_iso_datetime(&rec[18..25]);
+        let flags = rec[25];
+        let id_len = rec[32] as usize;
+        if 33 + id_len > rec_len || id_len == 0 {
+            return Err(FsError::Invalid);
+        }
+        if (flags & ISO_FLAG_MULTI_EXTENT) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let id_bytes = &rec[33..33 + id_len];
+        let is_dir = (flags & ISO_FLAG_DIRECTORY) != 0;
+        let is_dot = id_bytes == [0x00];
+        let is_dotdot = id_bytes == [0x01];
+
+        let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
+        let rr = if su_off < rec_len {
+            parse_susp_area(self.dev.as_ref(), self.volume_bytes, &rec[su_off..rec_len])?
+        } else {
+            RockRidgeAttrs::default()
+        };
+
+        let name = if is_dot {
+            let mut s = String::new();
+            s.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(1) above)
+            s.push('.');
+            s
+        } else if is_dotdot {
+            let mut s = String::new();
+            s.try_reserve_exact(2).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(2) above)
+            s.push_str("..");
+            s
+        } else if let Some(nm) = rr.name {
+            nm
+        } else if self.use_joliet {
+            decode_joliet_name(id_bytes, is_dir)?
+        } else {
+            decode_iso9660_name(id_bytes, is_dir)?
+        };
+
+        let mode = match rr.mode {
+            Some(m) => m,
+            None if is_dir => FileMode::directory(0o555),
+            None => FileMode::regular(0o444),
+        };
+        let is_symlink = mode.file_type == FileType::Symlink;
+        if is_symlink && rr.symlink.is_none() {
+            return Err(FsError::Invalid);
+        }
+        // Validate extent bounds for directories and non-empty regular files.
+        if (mode.file_type == FileType::Directory || mode.file_type == FileType::Regular)
+            && data_len > 0
+        {
+            let e_off = u64::from(extent_lba)
+                .checked_mul(ISO_BLOCK_SIZE as u64)
+                .ok_or(FsError::Invalid)?;
+            if e_off
+                .checked_add(u64::from(data_len))
+                .is_none_or(|e| e > self.volume_bytes)
+            {
+                return Err(FsError::Invalid);
+            }
+        }
+
+        let ino = if mode.file_type == FileType::Directory {
+            if extent_lba == self.root_extent_lba {
+                ROOT_INO
+            } else {
+                (u64::from(extent_lba) << 12) | 1
+            }
+        } else {
+            (u64::from(dir_extent_lba) << 32) | (rec_offset as u64 + 2)
+        };
+
+        Ok(ParsedDirEntry {
+            name,
+            ino,
+            extent_lba,
+            data_len,
+            mode,
+            nlink: rr.nlink.unwrap_or(if is_dir { 2 } else { 1 }),
+            uid: rr.uid.unwrap_or(0),
+            gid: rr.gid.unwrap_or(0),
+            mtime,
+            symlink_target: if is_symlink { rr.symlink } else { None },
+            is_dot,
+            is_dotdot,
+        })
+    }
+
+    fn validate_dir_extent(
         &self,
         dir_extent_lba: u32,
         dir_data_len: u32,
-    ) -> Result<Vec<ParsedDirEntry>, FsError> {
+    ) -> Result<(u64, usize), FsError> {
         let len = dir_data_len as usize;
         if len == 0 || len > MAX_DIR_BYTES {
             return Err(FsError::Invalid);
@@ -751,128 +894,106 @@ impl Iso9660Fs {
         {
             return Err(FsError::Invalid);
         }
-        let mut buf = alloc_zero_vec(len)?;
-        read_device_bytes(self.dev.as_ref(), dir_off, &mut buf)?;
+        Ok((dir_off, len))
+    }
 
-        let mut entries: Vec<ParsedDirEntry> = Vec::new();
-        let mut pos = 0usize;
+    /// Read and parse the single directory entry at byte-offset cookie `offset`,
+    /// reading only the 2048-byte logical block(s) needed to locate the next
+    /// non-padding record.
+    fn read_dir_entry_at_offset(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+        offset: usize,
+    ) -> Result<Option<(usize, ParsedDirEntry)>, FsError> {
+        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
+        if offset >= len {
+            return Ok(None);
+        }
+        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut loaded_sec: Option<usize> = None;
+        let mut pos = offset;
+
         while pos < len {
-            let rec_len = buf[pos] as usize;
+            let sec_base = (pos / ISO_BLOCK_SIZE) * ISO_BLOCK_SIZE;
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            if loaded_sec != Some(sec_base) {
+                read_device_bytes(
+                    self.dev.as_ref(),
+                    dir_off + sec_base as u64,
+                    &mut sec_buf[..sec_bytes],
+                )?;
+                loaded_sec = Some(sec_base);
+            }
+            let in_sec = pos - sec_base;
+            let rec_len = sec_buf[in_sec] as usize;
             if rec_len == 0 {
-                // Advance to next 2048-byte sector boundary.
-                let next = ((pos / ISO_BLOCK_SIZE) + 1) * ISO_BLOCK_SIZE;
+                let next = sec_base + ISO_BLOCK_SIZE;
                 if next <= pos || next >= len {
-                    break;
+                    return Ok(None);
                 }
                 pos = next;
                 continue;
             }
-            let sec_end = ((pos / ISO_BLOCK_SIZE) + 1) * ISO_BLOCK_SIZE;
-            if rec_len < 33 || pos + rec_len > len || pos + rec_len > sec_end {
+            if rec_len < 33 || in_sec + rec_len > sec_bytes {
                 return Err(FsError::Invalid);
             }
-            let rec = &buf[pos..pos + rec_len];
-            let rec_offset = pos;
-            pos += rec_len;
+            let entry =
+                self.parse_dir_record(dir_extent_lba, pos, &sec_buf[in_sec..in_sec + rec_len])?;
+            return Ok(Some((pos + rec_len, entry)));
+        }
+        Ok(None)
+    }
 
-            let extent_lba = read_le_u32(rec, 2);
-            let data_len = read_le_u32(rec, 10);
-            let mtime = parse_iso_datetime(&rec[18..25]);
-            let flags = rec[25];
-            let id_len = rec[32] as usize;
-            if 33 + id_len > rec_len || id_len == 0 {
-                return Err(FsError::Invalid);
-            }
-            if (flags & ISO_FLAG_MULTI_EXTENT) != 0 {
-                return Err(FsError::NotSupported);
-            }
-            let id_bytes = &rec[33..33 + id_len];
-            let is_dir = (flags & ISO_FLAG_DIRECTORY) != 0;
-            let is_dot = id_bytes == [0x00];
-            let is_dotdot = id_bytes == [0x01];
+    /// Stream through directory records one 2048-byte sector at a time,
+    /// stopping immediately when `pred` returns `true`.
+    fn find_dir_entry<F>(
+        &self,
+        dir_extent_lba: u32,
+        dir_data_len: u32,
+        mut pred: F,
+    ) -> Result<Option<ParsedDirEntry>, FsError>
+    where
+        F: FnMut(&ParsedDirEntry) -> bool,
+    {
+        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
+        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
+        let mut seen = 0usize;
+        let mut sec_base = 0usize;
 
-            let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
-            let rr = if su_off < rec_len {
-                parse_susp_area(self.dev.as_ref(), self.volume_bytes, &rec[su_off..rec_len])?
-            } else {
-                RockRidgeAttrs::default()
-            };
-
-            let name = if is_dot {
-                let mut s = String::new();
-                s.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
-                // lint-fallible: PREALLOCATED(try_reserve_exact(1) above)
-                s.push('.');
-                s
-            } else if is_dotdot {
-                let mut s = String::new();
-                s.try_reserve_exact(2).map_err(|_| FsError::NoMem)?;
-                // lint-fallible: PREALLOCATED(try_reserve_exact(2) above)
-                s.push_str("..");
-                s
-            } else if let Some(nm) = rr.name {
-                nm
-            } else if self.use_joliet {
-                decode_joliet_name(id_bytes, is_dir)?
-            } else {
-                decode_iso9660_name(id_bytes, is_dir)?
-            };
-
-            let mode = match rr.mode {
-                Some(m) => m,
-                None if is_dir => FileMode::directory(0o555),
-                None => FileMode::regular(0o444),
-            };
-            let is_symlink = mode.file_type == FileType::Symlink;
-            if is_symlink && rr.symlink.is_none() {
-                return Err(FsError::Invalid);
-            }
-            // Validate extent bounds for directories and non-empty regular files.
-            if (mode.file_type == FileType::Directory || mode.file_type == FileType::Regular)
-                && data_len > 0
-            {
-                let e_off = u64::from(extent_lba)
-                    .checked_mul(ISO_BLOCK_SIZE as u64)
-                    .ok_or(FsError::Invalid)?;
-                if e_off
-                    .checked_add(u64::from(data_len))
-                    .is_none_or(|e| e > self.volume_bytes)
-                {
+        while sec_base < len {
+            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
+            read_device_bytes(
+                self.dev.as_ref(),
+                dir_off + sec_base as u64,
+                &mut sec_buf[..sec_bytes],
+            )?;
+            let mut in_sec = 0usize;
+            while in_sec < sec_bytes {
+                let rec_len = sec_buf[in_sec] as usize;
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 33 || in_sec + rec_len > sec_bytes {
                     return Err(FsError::Invalid);
                 }
-            }
-
-            let ino = if mode.file_type == FileType::Directory {
-                if extent_lba == self.root_extent_lba {
-                    ROOT_INO
-                } else {
-                    (u64::from(extent_lba) << 12) | 1
+                if seen >= MAX_DIR_ENTRIES {
+                    return Err(FsError::Invalid);
                 }
-            } else {
-                (u64::from(dir_extent_lba) << 32) | (rec_offset as u64 + 2)
-            };
-
-            if entries.len() >= MAX_DIR_ENTRIES {
-                return Err(FsError::Invalid);
+                seen += 1;
+                let entry = self.parse_dir_record(
+                    dir_extent_lba,
+                    sec_base + in_sec,
+                    &sec_buf[in_sec..in_sec + rec_len],
+                )?;
+                if pred(&entry) {
+                    return Ok(Some(entry));
+                }
+                in_sec += rec_len;
             }
-            entries.try_reserve(1).map_err(|_| FsError::NoMem)?;
-            // lint-fallible: PREALLOCATED(try_reserve(1) above)
-            entries.push(ParsedDirEntry {
-                name,
-                ino,
-                extent_lba,
-                data_len,
-                mode,
-                nlink: rr.nlink.unwrap_or(if is_dir { 2 } else { 1 }),
-                uid: rr.uid.unwrap_or(0),
-                gid: rr.gid.unwrap_or(0),
-                mtime,
-                symlink_target: if is_symlink { rr.symlink } else { None },
-                is_dot,
-                is_dotdot,
-            });
+            sec_base += ISO_BLOCK_SIZE;
         }
-        Ok(entries)
+        Ok(None)
     }
 
     fn require_dir<'a>(&self, inode: &'a Arc<dyn Inode>) -> Result<&'a Iso9660Inode, FsError> {
@@ -940,18 +1061,25 @@ impl FileSystem for Iso9660Fs {
         }
         let fs = dir.fs.upgrade().ok_or(FsError::Io)?;
         if name == ".." {
-            if dir.meta.ino == ROOT_INO {
+            if dir.meta.ino == ROOT_INO || dir.meta.parent_ino == ROOT_INO {
                 return Ok(self.root_inode());
             }
-            // Look up grandparent from parent's `..` record so chained `..` works.
-            let parent_entries =
-                self.read_dir_entries(dir.meta.parent_extent_lba, dir.meta.parent_data_len)?;
-            let gp = parent_entries.iter().find(|e| e.is_dotdot);
-            let (gp_ino, gp_lba, gp_len) = match gp {
-                Some(g) => (g.ino, g.extent_lba, g.data_len),
-                None => (ROOT_INO, self.root_extent_lba, self.root_data_len),
-            };
-            let parent_dot = parent_entries.iter().find(|e| e.is_dot);
+            // Look up parent's `.` and `..` records so chained `..` works cleanly.
+            let mut parent_dot: Option<(FileMode, u32, u32, u32, i64)> = None;
+            let mut gp: Option<(u64, u32, u32)> = None;
+            let _ =
+                self.find_dir_entry(dir.meta.parent_extent_lba, dir.meta.parent_data_len, |e| {
+                    if e.is_dot && parent_dot.is_none() {
+                        parent_dot = Some((e.mode, e.nlink, e.uid, e.gid, e.mtime));
+                    } else if e.is_dotdot && gp.is_none() {
+                        gp = Some((e.ino, e.extent_lba, e.data_len));
+                    }
+                    parent_dot.is_some() && gp.is_some()
+                })?;
+            let (gp_ino, gp_lba, gp_len) =
+                gp.unwrap_or((ROOT_INO, self.root_extent_lba, self.root_data_len));
+            let (p_mode, p_nlink, p_uid, p_gid, p_mtime) =
+                parent_dot.unwrap_or((FileMode::directory(0o555), 2, 0, 0, 0));
             return fs.make_inode(Iso9660InodeMeta {
                 ino: dir.meta.parent_ino,
                 parent_ino: gp_ino,
@@ -959,21 +1087,19 @@ impl FileSystem for Iso9660Fs {
                 parent_data_len: gp_len,
                 extent_lba: dir.meta.parent_extent_lba,
                 data_len: dir.meta.parent_data_len,
-                mode: parent_dot
-                    .map(|d| d.mode)
-                    .unwrap_or_else(|| FileMode::directory(0o555)),
-                nlink: parent_dot.map(|d| d.nlink).unwrap_or(2),
-                uid: parent_dot.map(|d| d.uid).unwrap_or(0),
-                gid: parent_dot.map(|d| d.gid).unwrap_or(0),
-                mtime: parent_dot.map(|d| d.mtime).unwrap_or(0),
+                mode: p_mode,
+                nlink: p_nlink,
+                uid: p_uid,
+                gid: p_gid,
+                mtime: p_mtime,
                 symlink_target: None,
             });
         }
 
-        let entries = self.read_dir_entries(dir.meta.extent_lba, dir.meta.data_len)?;
-        let found = entries
-            .into_iter()
-            .find(|e| !e.is_dot && !e.is_dotdot && e.name == name)
+        let found = self
+            .find_dir_entry(dir.meta.extent_lba, dir.meta.data_len, |e| {
+                !e.is_dot && !e.is_dotdot && e.name == name
+            })?
             .ok_or(FsError::NotFound)?;
 
         fs.make_inode(Iso9660InodeMeta {
@@ -999,11 +1125,10 @@ impl FileSystem for Iso9660Fs {
         }
         let parent_inode = self.lookup(dir, "..")?;
         let parent_iso = self.require_dir(&parent_inode)?;
-        let entries =
-            self.read_dir_entries(parent_iso.meta.extent_lba, parent_iso.meta.data_len)?;
-        let entry = entries
-            .into_iter()
-            .find(|e| !e.is_dot && !e.is_dotdot && e.extent_lba == iso.meta.extent_lba)
+        let entry = self
+            .find_dir_entry(parent_iso.meta.extent_lba, parent_iso.meta.data_len, |e| {
+                !e.is_dot && !e.is_dotdot && e.extent_lba == iso.meta.extent_lba
+            })?
             .ok_or(FsError::NotFound)?;
         Ok(Some(DirectoryParent {
             inode: parent_inode,
@@ -1197,12 +1322,13 @@ impl Inode for Iso9660Inode {
             return Err(FsError::NotDir);
         }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let entries = fs.read_dir_entries(self.meta.extent_lba, self.meta.data_len)?;
-        let Some(entry) = entries.into_iter().nth(offset) else {
+        let Some((next_off, entry)) =
+            fs.read_dir_entry_at_offset(self.meta.extent_lba, self.meta.data_len, offset)?
+        else {
             return Ok(None);
         };
         Ok(Some((
-            offset + 1,
+            next_off,
             DirEntry {
                 name: entry.name,
                 ino: entry.ino,
@@ -1374,10 +1500,17 @@ mod tests {
         let payload = b"Nilix Phase 3 ISO9660 Rock Ridge payload on 2048-byte optical sectors!\n";
         img[20 * 2048..20 * 2048 + payload.len()].copy_from_slice(payload);
 
-        // Root dir (sector 18) with SP marker + `live` subdirectory
-        let sp = [b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
+        // Root dir (sector 18) with SP + PX (0750, 42:43) + `live` subdirectory
+        let mut root_dot_su = alloc::vec![b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
+        root_dot_su.extend_from_slice(&rr_px(S_IFDIR | 0o750, 3, 42, 43));
         let mut root_dir = Vec::new();
-        root_dir.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x00], &sp));
+        root_dir.extend_from_slice(&make_dir_record(
+            18,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &root_dot_su,
+        ));
         root_dir.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
         let mut live_su = rr_nm("live");
         live_su.extend_from_slice(&rr_px(S_IFDIR | 0o755, 2, 0, 0));
@@ -1390,7 +1523,7 @@ mod tests {
         ));
         img[18 * 2048..18 * 2048 + root_dir.len()].copy_from_slice(&root_dir);
 
-        // Subdir `live` (sector 19) with long Rock Ridge file + symlink
+        // Subdir `live` (sector 19) with long Rock Ridge file + symlink + split UTF-8 NM file
         let mut sub_dir = Vec::new();
         sub_dir.extend_from_slice(&make_dir_record(19, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
         sub_dir.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
@@ -1407,6 +1540,22 @@ mod tests {
         sym_su.extend_from_slice(&rr_px(S_IFLNK | 0o777, 1, 0, 0));
         sym_su.extend_from_slice(&rr_sl(&[(0, b"nilix-rock-ridge-long-filename.txt")]));
         sub_dir.extend_from_slice(&make_dir_record(0, 0, 0, b"LATEST.TXT;1", &sym_su));
+        // Split 2-byte UTF-8 'é' (0xC3, 0xA9) across two continued NM entries ("caf\xc3" + "\xa9.txt")
+        let mut utf8_su = Vec::new();
+        let part1 = b"caf\xC3";
+        let part2 = b"\xA9.txt";
+        utf8_su.extend_from_slice(&[b'N', b'M', (5 + part1.len()) as u8, 1, 0x01]);
+        utf8_su.extend_from_slice(part1);
+        utf8_su.extend_from_slice(&[b'N', b'M', (5 + part2.len()) as u8, 1, 0x00]);
+        utf8_su.extend_from_slice(part2);
+        utf8_su.extend_from_slice(&rr_px(S_IFREG | 0o644, 1, 0, 0));
+        sub_dir.extend_from_slice(&make_dir_record(
+            20,
+            payload.len() as u32,
+            0,
+            b"CAFE.TXT;1",
+            &utf8_su,
+        ));
         img[19 * 2048..19 * 2048 + sub_dir.len()].copy_from_slice(&sub_dir);
 
         let dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
@@ -1422,14 +1571,52 @@ mod tests {
         assert_eq!(stfs.f_bsize, 2048);
 
         let root = fs.root_inode();
+        let root_st = root.stat().expect("root stat");
+        assert_eq!(
+            (root_st.mode.perm, root_st.nlink, root_st.uid, root_st.gid),
+            (0o750, 3, 42, 43)
+        );
         let live = fs.lookup(&root, "live").expect("lookup live");
         assert!(live.is_dir());
+        let walked_root = fs.lookup(&live, "..").expect("lookup ..");
+        let walked_st = walked_root.stat().expect("walked root stat");
+        assert_eq!(
+            (
+                walked_st.mode.perm,
+                walked_st.nlink,
+                walked_st.uid,
+                walked_st.gid
+            ),
+            (0o750, 3, 42, 43)
+        );
         let parent_info = fs
             .directory_parent(&live)
             .expect("dir parent")
             .expect("some");
         assert_eq!(parent_info.name, "live");
         assert_eq!(parent_info.inode.ino(), root.ino());
+
+        // Byte-offset cookie readdir over `live`
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = live.readdir(off).expect("readdir") {
+            assert!(next > off);
+            names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(
+            names,
+            alloc::vec![
+                ".",
+                "..",
+                "nilix-rock-ridge-long-filename.txt",
+                "latest.txt",
+                "café.txt"
+            ]
+        );
+
+        let utf8_file = fs.lookup(&live, "café.txt").expect("split UTF-8 NM lookup");
+        assert_eq!(utf8_file.stat().expect("stat").size, payload.len() as u64);
 
         let file = fs
             .lookup(&live, "nilix-rock-ridge-long-filename.txt")
@@ -1521,5 +1708,41 @@ mod tests {
             data: img,
         });
         assert_eq!(Iso9660Fs::mount(oob_dev).err(), Some(FsError::Invalid));
+
+        // Non-zero extended attribute length (`rec[1] == 1`) on root record rejected.
+        let mut ear_img = alloc::vec![0u8; 20 * 2048];
+        let mut pvd_ear = build_pvd(20, 18, 2048);
+        pvd_ear[156 + 1] = 1;
+        ear_img[16 * 2048..17 * 2048].copy_from_slice(&pvd_ear);
+        ear_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let ear_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad2",
+            sector_size: 2048,
+            data: ear_img,
+        });
+        assert_eq!(Iso9660Fs::mount(ear_dev).err(), Some(FsError::NotSupported));
+
+        // Interleaved file (`rec[26] != 0`) rejected on lookup.
+        let mut il_img = alloc::vec![0u8; 20 * 2048];
+        il_img[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(20, 18, 2048));
+        il_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let mut il_root = Vec::new();
+        il_root.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
+        il_root.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        let mut bad_file = make_dir_record(19, 16, 0, b"IL.TXT;1", &[]);
+        bad_file[26] = 1; // non-zero file unit size (interleaved)
+        il_root.extend_from_slice(&bad_file);
+        il_img[18 * 2048..18 * 2048 + il_root.len()].copy_from_slice(&il_root);
+        let il_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad3",
+            sector_size: 2048,
+            data: il_img,
+        });
+        let il_fs = Iso9660Fs::mount(il_dev).expect("mount");
+        let il_root_ino = il_fs.root_inode();
+        assert_eq!(
+            il_fs.lookup(&il_root_ino, "il.txt").err(),
+            Some(FsError::NotSupported)
+        );
     }
 }

@@ -74,6 +74,7 @@ enum BotError {
 struct UsbMscState<T: UsbBulkTransport> {
     transport: T,
     next_tag: u32,
+    needs_recovery: bool,
 }
 
 impl<T: UsbBulkTransport> UsbMscState<T> {
@@ -86,6 +87,13 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
         tag
     }
 
+    /// Attempt Bulk-Only Mass Storage Reset Recovery; if recovery fails, latch
+    /// `needs_recovery` so subsequent commands cannot issue CBWs against an
+    /// indeterminate transport state until recovery succeeds.
+    fn trigger_reset_recovery(&mut self) {
+        self.needs_recovery = self.transport.reset_recovery().is_err();
+    }
+
     /// Execute one complete BOT CBW -> optional Data -> CSW transaction.
     fn execute_bot(
         &mut self,
@@ -96,6 +104,12 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
         data_out: Option<&[u8]>,
         require_exact_data: bool,
     ) -> Result<usize, BotError> {
+        if self.needs_recovery {
+            if self.transport.reset_recovery().is_err() {
+                return Err(BotError::Block(BlockError::Offline));
+            }
+            self.needs_recovery = false;
+        }
         let transfer_len = match dir {
             BotDirection::None => 0usize,
             BotDirection::In => data.as_ref().map(|b| b.len()).unwrap_or(0),
@@ -110,7 +124,7 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
         match self.transport.bulk_out(&cbw) {
             Ok(n) if n == USB_MSC_CBW_LEN => {}
             _ => {
-                let _ = self.transport.reset_recovery();
+                self.trigger_reset_recovery();
                 return Err(BotError::Block(BlockError::Io));
             }
         }
@@ -126,7 +140,7 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                                 transferred = n;
                             }
                             _ => {
-                                let _ = self.transport.reset_recovery();
+                                self.trigger_reset_recovery();
                                 return Err(BotError::Block(BlockError::Io));
                             }
                         }
@@ -141,7 +155,7 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                                 transferred = n;
                             }
                             _ => {
-                                let _ = self.transport.reset_recovery();
+                                self.trigger_reset_recovery();
                                 return Err(BotError::Block(BlockError::Io));
                             }
                         }
@@ -154,17 +168,17 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
         match self.transport.bulk_in(&mut csw_raw) {
             Ok(n) if n == USB_MSC_CSW_LEN => {}
             _ => {
-                let _ = self.transport.reset_recovery();
+                self.trigger_reset_recovery();
                 return Err(BotError::Block(BlockError::Io));
             }
         }
 
         let Some(csw) = decode_msc_csw(&csw_raw) else {
-            let _ = self.transport.reset_recovery();
+            self.trigger_reset_recovery();
             return Err(BotError::Block(BlockError::Io));
         };
         if csw.tag != tag {
-            let _ = self.transport.reset_recovery();
+            self.trigger_reset_recovery();
             return Err(BotError::Block(BlockError::Io));
         }
 
@@ -172,7 +186,7 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
             CSW_STATUS_PASSED => {
                 let residue = csw.data_residue as usize;
                 if residue > transfer_len {
-                    let _ = self.transport.reset_recovery();
+                    self.trigger_reset_recovery();
                     return Err(BotError::Block(BlockError::Io));
                 }
                 let expected = transfer_len - residue;
@@ -186,11 +200,11 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
             }
             CSW_STATUS_FAILED => Err(BotError::CommandFailed),
             CSW_STATUS_PHASE_ERROR => {
-                let _ = self.transport.reset_recovery();
+                self.trigger_reset_recovery();
                 Err(BotError::Block(BlockError::Io))
             }
             _ => {
-                let _ = self.transport.reset_recovery();
+                self.trigger_reset_recovery();
                 Err(BotError::Block(BlockError::Io))
             }
         }
@@ -265,6 +279,7 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
         let mut st = UsbMscState {
             transport,
             next_tag: 1,
+            needs_recovery: false,
         };
 
         // 1. SCSI INQUIRY (36 bytes) to verify supported peripheral device type.
@@ -298,14 +313,17 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
                 }
                 Err(BotError::CommandFailed) => {
                     let mut sense = [0u8; 18];
-                    let _ = st.execute_bot(
+                    match st.execute_bot(
                         lun,
                         &sense_cdb,
                         BotDirection::In,
                         Some(&mut sense),
                         None,
                         false,
-                    );
+                    ) {
+                        Ok(_) | Err(BotError::CommandFailed) => {}
+                        Err(BotError::Block(err)) => return Err(err),
+                    }
                 }
                 Err(BotError::Block(err)) => return Err(err),
             }
@@ -618,6 +636,8 @@ mod tests {
         unit_attention: bool,
         sync_count: usize,
         reset_count: usize,
+        fail_reset: bool,
+        cbw_count: usize,
         fault: FaultMode,
         pending_write: Option<(u32, u16, u32)>,
         in_queue: Vec<Vec<u8>>,
@@ -648,6 +668,8 @@ mod tests {
                     unit_attention,
                     sync_count: 0,
                     reset_count: 0,
+                    fail_reset: false,
+                    cbw_count: 0,
                     fault: FaultMode::None,
                     pending_write: None,
                     in_queue: Vec::new(),
@@ -675,6 +697,7 @@ mod tests {
             }
 
             assert_eq!(data.len(), USB_MSC_CBW_LEN);
+            st.cbw_count += 1;
             assert_eq!(
                 u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
                 USB_MSC_CBW_SIGNATURE
@@ -771,6 +794,9 @@ mod tests {
         fn reset_recovery(&self) -> Result<(), BlockError> {
             let mut st = self.inner.lock();
             st.reset_count += 1;
+            if st.fail_reset {
+                return Err(BlockError::Io);
+            }
             st.in_queue.clear();
             st.pending_write = None;
             Ok(())
@@ -847,13 +873,23 @@ mod tests {
         state_ref.lock().fault = FaultMode::NonZeroResidue;
         assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Io));
 
-        // Phase Error (CSW status = 2) triggers reset_recovery.
+        // Phase Error (CSW status = 2) with failed reset_recovery latches
+        // recovery state and blocks further CBWs until reset succeeds.
         state_ref.lock().fault = FaultMode::PhaseError;
+        state_ref.lock().fail_reset = true;
         assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Io));
         assert_eq!(state_ref.lock().reset_count, 3);
+        let cbws_after_phase = state_ref.lock().cbw_count;
 
-        // Clear fault -> device works again cleanly after recovery.
+        // Next command must NOT send a CBW while reset still fails.
         state_ref.lock().fault = FaultMode::None;
+        assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Offline));
+        assert_eq!(state_ref.lock().cbw_count, cbws_after_phase);
+        assert_eq!(state_ref.lock().reset_count, 4);
+
+        // Once reset_recovery succeeds, transport resumes cleanly.
+        state_ref.lock().fail_reset = false;
         assert_eq!(dev.read_sync(0, &mut sec), Ok(512));
+        assert_eq!(state_ref.lock().reset_count, 5);
     }
 }

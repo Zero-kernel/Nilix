@@ -772,11 +772,9 @@ unsafe impl Sync for AhciHba {}
 
 impl Drop for AhciHba {
     fn drop(&mut self) {
-        let mut quiescent = !self.quarantined.load(Ordering::Acquire);
-        if quiescent && !pcie::disable_memory_and_bus_master(self.bdf) {
-            quiescent = false;
-        }
+        let pci_stopped = pcie::disable_memory_and_bus_master(self.bdf);
         fence(Ordering::SeqCst);
+        let quiescent = !self.quarantined.load(Ordering::Acquire) && pci_stopped;
 
         let mut abar_guard = self.abar_mapping.lock();
         if quiescent {
