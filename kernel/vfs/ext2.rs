@@ -23028,6 +23028,11 @@ impl Inode for Ext2Inode {
     }
 
     fn mmap_shared_attach(&self) {
+        // Serialize new MAP_SHARED attachment with buffered writeback so a
+        // mapping cannot attach and store into resident pages mid-flush while
+        // `flush_dirty_holding_write_lock_with_scratch` holds `write_lock`
+        // with a cached `shared_mmap_count == 0` snapshot.
+        let _write_guard = self.write_lock.lock();
         let _ = self
             .shared_mmap_count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
