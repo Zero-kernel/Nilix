@@ -10700,7 +10700,8 @@ impl Ext2Fs {
                     .checked_add(delta_sectors)
                     .ok_or(FsError::Invalid)?
             };
-            if block_count == 0
+            if kind != EXT2_S_IFREG
+                || block_count == 0
                 || new.blocks_lo != expected_blocks
                 || (old.flags & EXT4_EXTENTS_FL) != 0
                 || (!shrinking && new_size < old_size)
@@ -20274,7 +20275,10 @@ impl Ext2Inode {
                     continue;
                 }
             }
-            if edge.level == 0 && fs.block_size as usize == PAGE_SIZE {
+            if edge.level == 0
+                && fs.block_size as usize == PAGE_SIZE
+                && (raw_guard.mode & EXT2_S_IFMT) == EXT2_S_IFREG
+            {
                 let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
                 if let Some(step_size) = self.try_batch_free_blocks_locked(
                     &fs,
@@ -21476,7 +21480,7 @@ impl Ext2Inode {
         scratch: &mut Ext2MutationScratch,
     ) -> Result<Option<u64>, FsError> {
         let bs = fs.block_size as usize;
-        if bs != PAGE_SIZE || edge.level != 0 {
+        if bs != PAGE_SIZE || edge.level != 0 || (raw_guard.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
             return Ok(None);
         }
         let is_direct = edge.parent.is_none();
