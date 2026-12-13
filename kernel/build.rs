@@ -50,17 +50,21 @@ fn scan_test_files(manifest_dir: &str) -> Vec<PathBuf> {
         files.push(main_tests);
     }
 
-    // Add files in runtime_tests/
+    // Add files in runtime_tests/ in deterministic sorted order so generated
+    // registries never depend on filesystem directory iteration order.
+    let mut subdir_files = Vec::new();
     if runtime_tests_dir.exists() {
         if let Ok(entries) = fs::read_dir(&runtime_tests_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                    files.push(path);
+                    subdir_files.push(path);
                 }
             }
         }
     }
+    subdir_files.sort();
+    files.extend(subdir_files);
 
     files
 }

@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -80,10 +81,16 @@ def find_musl_loader() -> Path:
     raise RuntimeError("ld-musl-x86_64.so.1 not found on host")
 
 
+VERSION_RE = re.compile(r"^[A-Za-z0-9.+_-]{1,64}$")
+
+
 def validate_release_version(version: str) -> str:
     clean = version.strip()
-    if not clean or len(clean) > 64 or any(c in clean for c in ('"', "'", "\n", "\r", "\x00")):
-        raise ValueError(f"invalid release version string: {version!r}")
+    if not VERSION_RE.fullmatch(clean):
+        raise ValueError(
+            f"invalid release version string {version!r}: "
+            "must be 1-64 ASCII letters, digits, or . + _ -"
+        )
     return clean
 
 

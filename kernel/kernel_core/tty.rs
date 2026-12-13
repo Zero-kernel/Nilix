@@ -422,9 +422,13 @@ impl CanonState {
 }
 
 static CANON_STATE: Mutex<CanonState> = Mutex::new(CanonState::new());
+/// Serializes canonical console readers across peek -> copyout -> consume (and
+/// input flushes) so concurrent foreground readers cannot duplicate or drop bytes.
+static CANON_READ_LOCK: Mutex<()> = Mutex::new(());
 
 /// Clear both the raw keyboard buffer and any in-progress canonical line.
 pub fn flush_console_input() {
+    let _canon_reader = CANON_READ_LOCK.lock();
     drivers::keyboard::clear();
     CANON_STATE.lock().clear();
 }
@@ -471,6 +475,12 @@ where
             Ok(ConsoleReadOutcome::WouldBlock)
         };
     }
+
+    // Serialize canonical readers across peek -> commit -> consume so two
+    // concurrent foreground readers on separate CPUs cannot peek the same
+    // bytes and then double-consume the queue, while preserving rollback on
+    // commit failure.
+    let _canon_reader = CANON_READ_LOCK.lock();
 
     // Drain any newly arrived raw bytes into the canonical line buffer.
     let mut echo_buf = [0u8; 64];

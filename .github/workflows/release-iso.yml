@@ -115,8 +115,8 @@ jobs:
             --output "dist/${ISO_NAME}" \
             --manifest "dist/RELEASE_MANIFEST.json"
 
-          # Verify byte-for-byte reproducibility against a clean bootloader relink
-          # and a second independent ISO build.
+          # Verify byte-for-byte reproducibility against a clean bootloader + kernel
+          # rebuild in isolated target directories and a second independent ISO build.
           repro_dir="$(mktemp -d --tmpdir nilix-repro-XXXXXX)"
           trap 'rm -rf -- "$repro_dir"' EXIT
 
@@ -125,15 +125,30 @@ jobs:
             CARGO_TARGET_DIR="${repro_dir}/bootloader-target" \
               cargo build --release --target x86_64-unknown-uefi --features kaslr
           )
+          kernel_ld="$(pwd)/kernel/kernel.ld"
+          (
+            cd kernel
+            CARGO_TARGET_DIR="${repro_dir}/kernel-target" \
+              RUSTFLAGS="-C link-arg=-T${kernel_ld} -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort" \
+              cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+          )
           mkdir -p "${repro_dir}/esp/EFI/BOOT"
           cp "${repro_dir}/bootloader-target/x86_64-unknown-uefi/release/bootloader.efi" \
             "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI"
-          cp esp/kernel.elf "${repro_dir}/esp/kernel.elf"
+          cp "${repro_dir}/kernel-target/x86_64-unknown-none/release/kernel" \
+            "${repro_dir}/esp/kernel.elf"
 
           bl_sha1="$(sha256sum esp/EFI/BOOT/BOOTX64.EFI | awk '{print $1}')"
           bl_sha2="$(sha256sum "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI" | awk '{print $1}')"
           if [[ "$bl_sha1" != "$bl_sha2" ]]; then
             echo "ERROR: BOOTX64.EFI build is not reproducible (${bl_sha1} != ${bl_sha2})" >&2
+            exit 1
+          fi
+
+          kern_sha1="$(sha256sum esp/kernel.elf | awk '{print $1}')"
+          kern_sha2="$(sha256sum "${repro_dir}/esp/kernel.elf" | awk '{print $1}')"
+          if [[ "$kern_sha1" != "$kern_sha2" ]]; then
+            echo "ERROR: kernel.elf build is not reproducible (${kern_sha1} != ${kern_sha2})" >&2
             exit 1
           fi
 
@@ -250,29 +265,63 @@ jobs:
           ISO_SHA256: ${{ needs.build-and-verify-iso.outputs.sha256 }}
           ISO_BYTES: ${{ needs.build-and-verify-iso.outputs.iso_bytes }}
           GIT_COMMIT: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           notes_file="$(mktemp --tmpdir nilix-release-notes-XXXXXX.md)"
-          tag_ref_err="$(mktemp --tmpdir nilix-tag-ref-err-XXXXXX.txt)"
-          trap 'rm -f -- "$notes_file" "$tag_ref_err"' EXIT
+          api_err="$(mktemp --tmpdir nilix-api-err-XXXXXX.txt)"
+          trap 'rm -f -- "$notes_file" "$api_err"' EXIT
 
-          # Refuse to overwrite an existing tag's release with artifacts built
-          # from a different commit (for example via manual workflow_dispatch).
-          if tag_ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" 2>"$tag_ref_err")"; then
-            tag_obj_type="$(jq -r '.object.type' <<<"$tag_ref_json")"
-            tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_ref_json")"
-            while [[ "$tag_obj_type" == "tag" ]]; do
-              tag_obj_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_obj_sha}")"
-              tag_obj_type="$(jq -r '.object.type' <<<"$tag_obj_json")"
-              tag_obj_sha="$(jq -r '.object.sha' <<<"$tag_obj_json")"
+          resolve_tag_commit() {
+            local ref_json obj_type obj_sha obj_json
+            ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" 2>"$api_err")" || return 1
+            obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+            obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+            while [[ "$obj_type" == "tag" ]]; do
+              obj_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
+              obj_type="$(jq -r '.object.type' <<<"$obj_json")"
+              obj_sha="$(jq -r '.object.sha' <<<"$obj_json")"
             done
-            if [[ "$tag_obj_type" != "commit" || "$tag_obj_sha" != "$GIT_COMMIT" ]]; then
-              echo "ERROR: remote tag '${TAG_NAME}' resolves to ${tag_obj_type}:${tag_obj_sha}, refusing to publish artifacts from ${GIT_COMMIT}" >&2
+            if [[ "$obj_type" != "commit" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' resolves to non-commit ${obj_type}:${obj_sha}" >&2
+              return 2
+            fi
+            printf '%s\n' "$obj_sha"
+          }
+
+          # Verify remote tag ref points to GIT_COMMIT. For tag pushes, abort if
+          # the tag was deleted mid-build. For manual branch dispatches, create
+          # and verify the missing tag ref at GIT_COMMIT before touching any
+          # draft or published release so a stale draft cannot bind another SHA.
+          if tag_commit_sha="$(resolve_tag_commit)"; then
+            if [[ "$tag_commit_sha" != "$GIT_COMMIT" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' already points to ${tag_commit_sha}, refusing to publish artifacts from ${GIT_COMMIT}" >&2
               exit 1
             fi
-          elif ! grep -q "404" "$tag_ref_err"; then
-            echo "ERROR: failed to query remote tag '${TAG_NAME}':" >&2
-            cat "$tag_ref_err" >&2
-            exit 1
+          else
+            if ! grep -q "404" "$api_err"; then
+              echo "ERROR: failed to query remote tag '${TAG_NAME}':" >&2
+              cat "$api_err" >&2
+              exit 1
+            fi
+            if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+              echo "ERROR: tag '${TAG_NAME}' no longer exists on remote; refusing to recreate deleted tag" >&2
+              exit 1
+            fi
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG_NAME}" \
+              -f "sha=${GIT_COMMIT}" >/dev/null 2>"$api_err"; then
+              if ! grep -q "Reference already exists" "$api_err"; then
+                echo "ERROR: failed to bind remote tag '${TAG_NAME}' to ${GIT_COMMIT}:" >&2
+                cat "$api_err" >&2
+                exit 1
+              fi
+            fi
+            tag_commit_sha="$(resolve_tag_commit)"
+            if [[ "$tag_commit_sha" != "$GIT_COMMIT" ]]; then
+              echo "ERROR: remote tag '${TAG_NAME}' resolved to ${tag_commit_sha} after creation, expected ${GIT_COMMIT}" >&2
+              exit 1
+            fi
           fi
 
           if [[ "$RELEASE_VERSION" == *-* ]]; then
@@ -312,20 +361,39 @@ jobs:
           \`\`\`
           EOF
 
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              "dist/${ISO_NAME}" \
-              "dist/SHA256SUMS.txt" \
-              "dist/RELEASE_MANIFEST.json" \
-              --clobber
+          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
+            # Preserve already-published assets on retries: compare SHA-256 digests,
+            # skip matching files, upload only missing files, and never --clobber
+            # a differing published asset.
+            missing_assets=()
+            for asset_path in "dist/${ISO_NAME}" "dist/SHA256SUMS.txt" "dist/RELEASE_MANIFEST.json"; do
+              asset_name="$(basename "$asset_path")"
+              local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
+              existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
+              if [[ "$existing_count" -eq 0 ]]; then
+                missing_assets+=("$asset_path")
+              else
+                existing_digest="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release_json" | head -n 1)"
+                if [[ "$existing_digest" == "$local_digest" ]]; then
+                  echo "Asset ${asset_name} already published with matching digest (${local_digest}); skipping upload."
+                else
+                  echo "ERROR: existing release asset '${asset_name}' has digest '${existing_digest:-unknown}', expected '${local_digest}'; refusing destructive overwrite." >&2
+                  exit 1
+                fi
+              fi
+            done
+            if [[ "${#missing_assets[@]}" -gt 0 ]]; then
+              gh release upload "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                "${missing_assets[@]}"
+            fi
             gh release edit "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
               --draft=false \
               "$prerelease_flag"
-          else
+          elif grep -qi "release not found" "$api_err"; then
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               "dist/${ISO_NAME}" \
@@ -335,4 +403,8 @@ jobs:
               --notes-file "$notes_file" \
               --target "$GIT_COMMIT" \
               "$prerelease_flag"
+          else
+            echo "ERROR: failed to query release '${TAG_NAME}':" >&2
+            cat "$api_err" >&2
+            exit 1
           fi
