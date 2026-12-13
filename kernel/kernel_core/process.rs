@@ -900,7 +900,8 @@ pub trait FileOps: Send + Sync {
     }
 
     /// Cached descriptor kind for fast `fadvise64`/`readahead`:
-    /// `0` = regular readable/writable VFS file, `1` = directory, `2` = FIFO/pipe/socket.
+    /// `0` = disk/other regular VFS file, `1` = directory, `2` = FIFO/pipe/socket,
+    /// `3` = in-memory RamFS/tmpfs regular file (no-op `readahead`).
     fn try_fadvise_readahead_kind_fast(&self) -> Option<(u8, bool)> {
         None
     }
@@ -16239,6 +16240,8 @@ pub struct SyscallEntryFastCache {
     pub is_root_user_ns: bool,
     /// True iff `credentials.supplementary_groups.is_empty()`.
     pub groups_empty: bool,
+    /// True iff `!credentials.setgroups_denied`.
+    pub setgroups_allowed: bool,
     /// True iff `credentials.fsuid == credentials.euid`.
     pub fsuid_eq_euid: bool,
     /// True iff `credentials.fsgid == credentials.egid`.
@@ -16411,7 +16414,7 @@ fn populate_current_task_proc_cache(lifetime_seq: u64, pid: ProcessId, proc_mute
     });
 }
 
-const NS_SID_PACKED_SENTINEL: u64 = 0x3_ffff;
+const NS_SID_PACKED_SENTINEL: u64 = 0x1_ffff;
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -16421,6 +16424,7 @@ fn pack_meta_flags(
     all_sigactions_dfl: bool,
     is_root_user_ns: bool,
     ns_sid: u32,
+    setgroups_allowed: bool,
     fsuid_eq_euid: bool,
     fsgid_eq_egid: bool,
     root_abs_fast: bool,
@@ -16436,6 +16440,7 @@ fn pack_meta_flags(
         | ((all_sigactions_dfl as u64) << 40)
         | ((is_root_user_ns as u64) << 41)
         | (packed_sid << 42)
+        | ((setgroups_allowed as u64) << 59)
         | ((fsuid_eq_euid as u64) << 60)
         | ((fsgid_eq_egid as u64) << 61)
         | ((root_abs_fast as u64) << 62)
@@ -16443,7 +16448,8 @@ fn pack_meta_flags(
 }
 
 #[inline]
-fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool, bool, bool) {
+#[allow(clippy::type_complexity)]
+fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool, bool, bool, bool) {
     let altstack_flags = packed as u32;
     let nice = ((packed >> 32) as u8) as i8;
     let all_sigactions_dfl = ((packed >> 40) & 1) != 0;
@@ -16454,6 +16460,7 @@ fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool, bool
     } else {
         raw_sid as u32
     };
+    let setgroups_allowed = ((packed >> 59) & 1) != 0;
     let fsuid_eq_euid = ((packed >> 60) & 1) != 0;
     let fsgid_eq_egid = ((packed >> 61) & 1) != 0;
     let root_abs_fast = ((packed >> 62) & 1) != 0;
@@ -16464,6 +16471,7 @@ fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool, bool
         all_sigactions_dfl,
         is_root_user_ns,
         ns_sid,
+        setgroups_allowed,
         fsuid_eq_euid,
         fsgid_eq_egid,
         root_abs_fast,
@@ -16514,6 +16522,7 @@ fn try_read_syscall_entry_cache(
             all_sigactions_dfl,
             is_root_user_ns,
             ns_sid,
+            setgroups_allowed,
             fsuid_eq_euid,
             fsgid_eq_egid,
             root_abs_fast,
@@ -16533,6 +16542,7 @@ fn try_read_syscall_entry_cache(
             all_sigactions_dfl,
             is_root_user_ns,
             groups_empty,
+            setgroups_allowed,
             fsuid_eq_euid,
             fsgid_eq_egid,
             root_abs_fast,
@@ -16637,6 +16647,7 @@ fn populate_syscall_entry_cache(
                     ext.all_sigactions_dfl,
                     ext.is_root_user_ns,
                     ext.ns_sid,
+                    ext.setgroups_allowed,
                     ext.fsuid_eq_euid,
                     ext.fsgid_eq_egid,
                     ext.root_abs_fast,
@@ -16886,8 +16897,13 @@ impl FastLeafSlot {
 
     #[inline(always)]
     pub fn ns_sid(&self) -> u32 {
-        let (_, _, _, _, ns_sid, _, _, _, _) = unpack_meta_flags(self.meta_flags());
+        let (_, _, _, _, ns_sid, _, _, _, _, _) = unpack_meta_flags(self.meta_flags());
         ns_sid
+    }
+
+    #[inline(always)]
+    pub fn setgroups_allowed(&self) -> bool {
+        ((self.meta_flags() >> 59) & 1) != 0
     }
 
     #[inline(always)]
@@ -17289,6 +17305,7 @@ impl FastLeafSlot {
                 all_sigactions_dfl,
                 is_root_user_ns,
                 ns_sid,
+                setgroups_allowed,
                 fsuid_eq_euid,
                 fsgid_eq_egid,
                 root_abs_fast,
@@ -17308,6 +17325,7 @@ impl FastLeafSlot {
                 all_sigactions_dfl,
                 is_root_user_ns,
                 groups_empty,
+                setgroups_allowed,
                 fsuid_eq_euid,
                 fsgid_eq_egid,
                 root_abs_fast,
@@ -17332,6 +17350,7 @@ impl FastLeafSlot {
                 all_sigactions_dfl: false,
                 is_root_user_ns: false,
                 groups_empty: false,
+                setgroups_allowed: false,
                 fsuid_eq_euid: false,
                 fsgid_eq_egid: false,
                 root_abs_fast: false,
@@ -17757,6 +17776,7 @@ pub fn syscall_entry_prepare(
                 c.cap_permitted,
                 c.cap_inheritable,
                 c.supplementary_groups.is_empty(),
+                !c.setgroups_denied,
                 c.fsuid == c.euid,
                 c.fsgid == c.egid,
             )),
@@ -17820,6 +17840,7 @@ pub fn syscall_entry_prepare(
                     cap_permitted,
                     cap_inheritable,
                     groups_empty,
+                    setgroups_allowed,
                     fsuid_eq_euid,
                     fsgid_eq_egid,
                 )),
@@ -17912,6 +17933,7 @@ pub fn syscall_entry_prepare(
                     all_sigactions_dfl: !proc.sigactions.was_mutated(),
                     is_root_user_ns,
                     groups_empty,
+                    setgroups_allowed,
                     fsuid_eq_euid,
                     fsgid_eq_egid,
                     root_abs_fast,

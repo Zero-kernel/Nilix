@@ -1084,23 +1084,23 @@ fn tier1_futex_requeue_v2_fast(
 const TIER1_BITMAP: [u64; 8] = {
     const N: &[usize] = &[
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27,
-        28, 31, 32, 33, 36, 37, 38, 40, 41, 44, 45, 46, 47, 48, 50, 51, 52, 54, 55, 62, 63, 64, 65,
-        66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 90,
-        91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103, 105, 106, 109, 112, 113, 114, 116, 117,
-        118, 119, 120, 122, 123, 125, 126, 127, 128, 129, 131, 132, 134, 135, 136, 137, 138, 139,
-        141, 142, 143, 144, 145, 146, 147, 148, 151, 152, 153, 154, 155, 156, 157, 158, 160, 161,
-        163, 164, 165, 166, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182,
-        183, 184, 185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201,
-        202, 203, 204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221,
-        222, 223, 224, 225, 226, 227, 228, 229, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241,
-        242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 257, 258, 260, 261, 262, 263,
-        264, 265, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282,
-        283, 284, 285, 286, 287, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301,
-        302, 303, 304, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 320, 321,
-        323, 324, 326, 327, 328, 329, 330, 331, 332, 333, 334, 336, 424, 426, 427, 428, 429, 430,
-        431, 432, 433, 434, 436, 437, 438, 439, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450,
-        451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468,
-        469, 470, 471, 472,
+        28, 31, 32, 33, 35, 36, 37, 38, 40, 41, 44, 45, 46, 47, 48, 50, 51, 52, 54, 55, 62, 63, 64,
+        65, 66, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89,
+        90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103, 105, 106, 109, 112, 113, 114, 116,
+        117, 118, 119, 120, 122, 123, 125, 126, 127, 128, 129, 131, 132, 134, 135, 136, 137, 138,
+        139, 141, 142, 143, 144, 145, 146, 147, 148, 151, 152, 153, 154, 155, 156, 157, 158, 160,
+        161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179,
+        180, 181, 182, 183, 184, 185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
+        199, 200, 201, 202, 203, 204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218,
+        219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 232, 233, 234, 235, 236, 237,
+        238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 257, 258,
+        260, 261, 262, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278,
+        279, 280, 281, 282, 283, 284, 285, 286, 287, 289, 290, 291, 292, 293, 294, 295, 296, 297,
+        298, 299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316,
+        317, 318, 320, 321, 323, 324, 326, 327, 328, 329, 330, 331, 332, 333, 334, 336, 424, 426,
+        427, 428, 429, 430, 431, 432, 433, 434, 436, 437, 438, 439, 441, 442, 443, 444, 445, 446,
+        447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464,
+        465, 466, 467, 468, 469, 470, 471, 472,
     ];
     let mut bm = [0u64; 8];
     let mut i = 0;
@@ -4812,6 +4812,48 @@ fn try_dispatch_tier1_leaf(
             }
             sys_timer_delete_with_tgid(tgid, arg0 as i32)
         }
+        35 if arg1 == 0 && crate::process::active_ptrace_restart_deadlines() == 0 => {
+            if arg0 == 0 {
+                Err(SyscallError::EFAULT)
+            } else {
+                let mut raw = [0u8; 16];
+                if crate::usercopy::copy_from_user_no_fault(&mut raw, arg0 as *const u8).is_err() {
+                    return None;
+                }
+                let tv_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                let tv_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                    Err(SyscallError::EINVAL)
+                } else if tv_sec == 0 && tv_nsec == 0 {
+                    Ok(0)
+                } else {
+                    return None;
+                }
+            }
+        }
+        230 if arg1 == 0
+            && arg3 == 0
+            && matches!(arg0 as i32, 0 | 1 | 7)
+            && crate::process::active_ptrace_restart_deadlines() == 0 =>
+        {
+            if arg2 == 0 {
+                Err(SyscallError::EFAULT)
+            } else {
+                let mut raw = [0u8; 16];
+                if crate::usercopy::copy_from_user_no_fault(&mut raw, arg2 as *const u8).is_err() {
+                    return None;
+                }
+                let tv_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                let tv_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                    Err(SyscallError::EINVAL)
+                } else if tv_sec == 0 && tv_nsec == 0 {
+                    Ok(0)
+                } else {
+                    return None;
+                }
+            }
+        }
         247 if ((arg3 as i32) & 1) != 0 => {
             sys_waitid(arg0 as i32, arg1 as i32, arg2 as *mut u8, arg3 as i32)
         }
@@ -4826,14 +4868,15 @@ fn try_dispatch_tier1_leaf(
         // every `Ok` emits `emit_tier1_audit`, every security-relevant `Err` runs
         // `finish_fast_leaf_err` (100% audit parity with `syscall_dispatcher_full`).
         91 | 92 | 93 | 94 | 260 | 105 | 106 | 109 | 112 | 113 | 114 | 116 | 117 | 119 | 122
-        | 123 | 126 | 141 | 160 | 101 | 155 | 161 | 165 | 166 | 170 | 171 | 175 | 176 | 308
-        | 313 | 321 => {
+        | 123 | 126 | 141 | 160 | 101 | 155 | 161 | 165 | 166 | 167 | 168 | 170 | 171 | 175
+        | 176 | 308 | 313 | 321 => {
             let euid_egid = slot.euid_egid();
             let uid_gid = slot.uid_gid();
             let suid_sgid = slot.suid_sgid();
             let (cap_eff, _, _) = slot.caps();
             let root_ns = slot.is_root_user_ns();
             let groups_empty = slot.groups_empty();
+            let setgroups_allowed = slot.setgroups_allowed();
             let fsuid_eq_euid = slot.fsuid_eq_euid();
             let fsgid_eq_egid = slot.fsgid_eq_egid();
             let tgid = slot.tgid();
@@ -5019,7 +5062,17 @@ fn try_dispatch_tier1_leaf(
                         sys_setregid(r_g, e_g)
                     }
                 }
-                116 => sys_setgroups(arg0 as usize, arg1 as *const u32),
+                116 => {
+                    if arg0 == 0
+                        && groups_empty
+                        && setgroups_allowed
+                        && (cap_eff & (1u64 << 6)) != 0
+                    {
+                        Ok(0)
+                    } else {
+                        sys_setgroups(arg0 as usize, arg1 as *const u32)
+                    }
+                }
                 117 => {
                     let (r_u, e_u, s_u) = (arg0 as u32, arg1 as u32, arg2 as u32);
                     if (r_u == u32::MAX || r_u == ruid)
@@ -5214,6 +5267,55 @@ fn try_dispatch_tier1_leaf(
                         }
                     } else {
                         sys_umount2(target_ptr, flags)
+                    }
+                }
+                167 | 168 => {
+                    let path_ptr = arg0 as *const u8;
+                    if !root_ns || (cap_eff & (1u64 << 21)) == 0 {
+                        Err(SyscallError::EPERM)
+                    } else if syscall_num == 167
+                        && ((arg1 as i32) & !crate::swap::SWAP_VALID_FLAGS) != 0
+                    {
+                        Err(SyscallError::EINVAL)
+                    } else if path_ptr.is_null() {
+                        Err(SyscallError::EFAULT)
+                    } else if root_abs && crate::swap::has_callbacks() {
+                        let addr = path_ptr as usize;
+                        let probe_len = (4096 - (addr & 0xfff)).min(64);
+                        let mut buf = [0u8; 64];
+                        if crate::usercopy::copy_from_user_no_fault(&mut buf[..probe_len], path_ptr)
+                            .is_err()
+                        {
+                            return None;
+                        }
+                        let Some(nul) = buf[..probe_len].iter().position(|&b| b == 0) else {
+                            return None;
+                        };
+                        if nul == 0 {
+                            Err(SyscallError::ENOENT)
+                        } else if buf[0] == b'/' {
+                            let Ok(path_str) = core::str::from_utf8(&buf[..nul]) else {
+                                return None;
+                            };
+                            let Some(cb) = get_vfs_fast_abs_callbacks() else {
+                                return None;
+                            };
+                            match (cb.fast_stat_at)(
+                                None,
+                                path_str,
+                                true,
+                                euid,
+                                egid,
+                                slot.event_seq,
+                            ) {
+                                Err(e) => Err(e),
+                                Ok(_) => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
                     }
                 }
                 170 | 171 => {

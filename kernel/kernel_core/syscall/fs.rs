@@ -6576,12 +6576,13 @@ pub(super) fn sys_readahead_fast_on_cpu(
                 if !readable {
                     return Some(Err(SyscallError::EBADF));
                 }
-                return if kind == 0 {
-                    // Regular readable VFS file: fall through to `sys_readahead`
+                return match kind {
+                    // In-memory RamFS/tmpfs regular file: `readahead` is an infallible no-op.
+                    3 => Some(Ok(0)),
+                    // Disk/other regular readable VFS file: fall through to `sys_readahead`
                     // so disk readahead executes outside the `files_ptr` spinlock.
-                    None
-                } else {
-                    Some(Err(SyscallError::EINVAL))
+                    0 => None,
+                    _ => Some(Err(SyscallError::EINVAL)),
                 };
             }
             if let Ok(flags) = fd_obj.status_flags() {
@@ -7948,24 +7949,11 @@ pub(super) fn sys_close_fast_on_cpu(
         return Some(Err(SyscallError::EBADF));
     }
     let epoll_active = crate::epoll::has_active_watches();
-    if !epoll_active && files_ptr != 0 {
-        let no_cap = unsafe {
-            crate::process::with_files_ptr_locked(files_ptr, |files| {
-                files.remove_fd_no_cap_fast(fd)
-            })
-        };
-        if let Some(res) = no_cap {
-            return match res {
-                Ok(removed) => {
-                    release_posix_locks_for_closed_fd(tgid, &removed);
-                    drop(removed);
-                    Some(Ok(0))
-                }
-                Err(e) => Some(Err(e)),
-            };
-        }
-    }
     if files_ptr != 0 && cap_ptr != 0 {
+        // `with_files_and_cap_ptrs_locked` acquires ONLY `files_ptr` (borrowing
+        // `&CapTable` without locking it unless `desc.cap_id().is_some()`), so
+        // taking this branch first handles BOTH cap-free and cap-bearing FDs
+        // under a single `files_ptr` lock instead of locking `files_ptr` twice.
         let fast_res = unsafe {
             crate::process::with_files_and_cap_ptrs_locked(
                 files_ptr,
@@ -8002,6 +7990,23 @@ pub(super) fn sys_close_fast_on_cpu(
             }
             Err(e) => Some(Err(e)),
         };
+    }
+    if !epoll_active && files_ptr != 0 {
+        let no_cap = unsafe {
+            crate::process::with_files_ptr_locked(files_ptr, |files| {
+                files.remove_fd_no_cap_fast(fd)
+            })
+        };
+        if let Some(res) = no_cap {
+            return match res {
+                Ok(removed) => {
+                    release_posix_locks_for_closed_fd(tgid, &removed);
+                    drop(removed);
+                    Some(Ok(0))
+                }
+                Err(e) => Some(Err(e)),
+            };
+        }
     }
     let outcome = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let Some(removed) = proc.remove_fd(fd) else {

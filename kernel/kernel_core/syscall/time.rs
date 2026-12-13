@@ -38,6 +38,27 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64);
 
+    if total_ns == 0 {
+        if crate::process::active_ptrace_restart_deadlines() != 0 {
+            if let Some(pid) = current_pid() {
+                let _ = super::ptrace::take_ptrace_restart_deadline(pid, 35);
+            }
+        }
+        if !rem.is_null() {
+            let rem_ts = TimeSpec::default();
+            // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes; kernel→user)
+            let rem_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &rem_ts as *const TimeSpec as *const u8,
+                    core::mem::size_of::<TimeSpec>(),
+                )
+            };
+            crate::usercopy::copy_to_user_safe(rem as *mut u8, rem_bytes)
+                .map_err(|_| SyscallError::EFAULT)?;
+        }
+        return Ok(0);
+    }
+
     // Preserve original monotonic nanosecond deadline across ptrace restarts
     // consistently across both high-res and tick-fallback paths (syscall 35).
     let now_mono = crate::time::monotonic_ns();
@@ -49,6 +70,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     // RAII guard clearing `sleep_until_tick` on every return (deadline or EINTR).
     struct SleepDeadlineGuard {
         pid: Option<ProcessId>,
+        armed: core::cell::Cell<bool>,
     }
     impl SleepDeadlineGuard {
         fn arm(&self, deadline_tick: u64) {
@@ -59,11 +81,15 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                         .sleep_until_tick
                         .store(deadline_tick, core::sync::atomic::Ordering::Release);
                 });
+                self.armed.set(true);
                 crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), deadline_tick);
             }
         }
 
         fn disarm(&self) {
+            if !self.armed.replace(false) {
+                return;
+            }
             if let Some(pid) = self.pid {
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
                     proc_arc
@@ -80,7 +106,10 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         }
     }
 
-    let sleep_guard = SleepDeadlineGuard { pid: current_pid() };
+    let sleep_guard = SleepDeadlineGuard {
+        pid: current_pid(),
+        armed: core::cell::Cell::new(false),
+    };
     let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(current_pid());
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
@@ -645,6 +674,7 @@ pub(super) fn sys_clock_nanosleep(
 
     struct ClockSleepGuard {
         pid: Option<ProcessId>,
+        armed: core::cell::Cell<bool>,
     }
     impl ClockSleepGuard {
         fn arm(&self, wake_tick: u64) {
@@ -655,11 +685,15 @@ pub(super) fn sys_clock_nanosleep(
                         .sleep_until_tick
                         .store(wake_tick, core::sync::atomic::Ordering::Release);
                 });
+                self.armed.set(true);
                 crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
             }
         }
 
         fn disarm(&self) {
+            if !self.armed.replace(false) {
+                return;
+            }
             if let Some(pid) = self.pid {
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
                     proc_arc
@@ -675,7 +709,10 @@ pub(super) fn sys_clock_nanosleep(
             self.disarm();
         }
     }
-    let sleep_guard = ClockSleepGuard { pid: current_pid() };
+    let sleep_guard = ClockSleepGuard {
+        pid: current_pid(),
+        armed: core::cell::Cell::new(false),
+    };
     let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(current_pid());
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {

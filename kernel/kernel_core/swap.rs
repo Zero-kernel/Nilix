@@ -141,6 +141,11 @@ pub const fn decode_kernel_swap_key(key: u64) -> Option<(u8, u32)> {
 }
 
 #[inline]
+pub(crate) fn has_callbacks() -> bool {
+    VFS_SWAP_CALLBACKS.get().is_some()
+}
+
+#[inline]
 fn swap_callbacks() -> Result<&'static VfsSwapCallbacks, SyscallError> {
     VFS_SWAP_CALLBACKS.get().ok_or(SyscallError::EOPNOTSUPP)
 }
