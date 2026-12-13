@@ -42,6 +42,8 @@ PID1_EXIT_RE = re.compile(
     r"Process 1 (?:exited with code|terminated with exit code) (-?[0-9]+)\s*$",
     re.MULTILINE,
 )
+LO_UP_RE = re.compile(r"^lo\s+UP,RUNNING\s+addr=127\.0\.0\.1\b", re.MULTILINE)
+ETH0_UP_RE = re.compile(r"^eth0\s+UP,RUNNING\s+addr=10\.0\.2\.15\b", re.MULTILINE)
 
 LIVE_VERIFY_SCRIPT = """#!/usr/bin/nilix-sh
 set -e
@@ -236,6 +238,10 @@ def main() -> int:
         missing = [m for m in required_markers if m not in log]
         if not cmdline_ok:
             missing.append("LIVE-CMDLINE tokens {root=live, nilix.live_gate=1}")
+        if not LO_UP_RE.search(log):
+            missing.append("lo UP,RUNNING addr=127.0.0.1")
+        if not ETH0_UP_RE.search(log):
+            missing.append("eth0 UP,RUNNING addr=10.0.2.15")
         fatal = FATAL_RE.search(log)
         exit_match = PID1_EXIT_RE.search(log)
         pid1_code = int(exit_match.group(1)) if exit_match else None

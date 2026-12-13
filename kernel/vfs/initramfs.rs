@@ -15,7 +15,7 @@ use spin::RwLock;
 
 use crate::topology::{Edge, Retirement};
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
-use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
+use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, Stat, TimeSpec};
 use kernel_core::FileDescriptor;
 
 /// CPIO "newc" magic number
@@ -843,6 +843,7 @@ pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Resu
         FallibleOrderedMap::new();
     let mut offset = 0usize;
     let mut extracted = 0usize;
+    let mut saw_trailer = false;
 
     while offset + CPIO_HEADER_LEN <= buf.len() {
         let header = parse_header(&buf[offset..offset + CPIO_HEADER_LEN])?;
@@ -868,6 +869,7 @@ pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Resu
         let name = name.trim_matches('/');
 
         if name == "TRAILER!!!" {
+            saw_trailer = true;
             break;
         }
 
@@ -929,15 +931,31 @@ pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Resu
 
         let leaf = components[components.len() - 1];
         let perm = (header.mode & 0o7777) as u16;
+        let is_preexisting_mount_dir =
+            components.len() == 1 && matches!(leaf, "dev" | "proc" | "sys" | "mnt");
+        let entry_attr = SetAttr {
+            mode: Some(perm),
+            uid: Some(header.uid),
+            gid: Some(header.gid),
+            mtime: Some(TimeSpec::new(header.mtime as i64, 0)),
+            ..Default::default()
+        };
+        let owner_setup = topology.setup(header.uid, header.gid);
+
         match file_type {
             FileType::Directory => match target.lookup(&parent, leaf) {
                 Ok(existing) => {
                     if !existing.stat()?.mode.is_dir() {
                         return Err(FsError::Exists);
                     }
+                    if !is_preexisting_mount_dir {
+                        existing.setattr(&entry_attr, &owner_setup)?;
+                    }
                 }
                 Err(FsError::NotFound) => {
-                    let _ = target.create(&parent, leaf, FileMode::directory(perm), &setup)?;
+                    let dir =
+                        target.create(&parent, leaf, FileMode::directory(perm), &owner_setup)?;
+                    dir.setattr(&entry_attr, &owner_setup)?;
                     extracted += 1;
                 }
                 Err(e) => return Err(e),
@@ -952,18 +970,20 @@ pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Resu
                 let key = (header.devmajor, header.devminor, header.ino);
                 if header.nlink > 1 {
                     if let Some(existing) = regular_by_key.get(&key).cloned() {
-                        target.link(&parent, leaf, &existing, &setup)?;
+                        target.link(&parent, leaf, &existing, &owner_setup)?;
                         if !data.is_empty() {
                             write_full_inode(&existing, data)?;
                         }
+                        existing.setattr(&entry_attr, &owner_setup)?;
                         extracted += 1;
                         continue;
                     }
                 }
-                let inode = target.create(&parent, leaf, FileMode::regular(perm), &setup)?;
+                let inode = target.create(&parent, leaf, FileMode::regular(perm), &owner_setup)?;
                 if !data.is_empty() {
                     write_full_inode(&inode, data)?;
                 }
+                inode.setattr(&entry_attr, &owner_setup)?;
                 if header.nlink > 1 {
                     regular_by_key
                         .try_insert(key, inode)
@@ -982,11 +1002,15 @@ pub fn extract_into_ramfs(buf: &[u8], target: &Arc<crate::ramfs::RamFs>) -> Resu
                 if link_target.is_empty() {
                     return Err(FsError::Invalid);
                 }
-                let _ = target.symlink(&parent, leaf, link_target, &setup)?;
+                let _ = target.symlink(&parent, leaf, link_target, &owner_setup)?;
                 extracted += 1;
             }
             _ => {}
         }
+    }
+
+    if !saw_trailer {
+        return Err(FsError::Invalid);
     }
 
     crate::cache::invalidate_fs(target.fs_id());
@@ -1089,5 +1113,11 @@ mod tests {
         append_cpio_entry(&mut bad, 9, 0o100644, 1, "../escape", b"nope");
         append_cpio_entry(&mut bad, 0, 0, 1, "TRAILER!!!", &[]);
         assert_eq!(extract_into_ramfs(&bad, &ramfs), Err(FsError::Invalid));
+
+        // Reject truncated archive missing TRAILER!!! (including partial header tail).
+        let mut trunc = Vec::new();
+        append_cpio_entry(&mut trunc, 10, 0o100644, 1, "etc/partial", b"abc");
+        trunc.extend_from_slice(b"070701");
+        assert_eq!(extract_into_ramfs(&trunc, &ramfs), Err(FsError::Invalid));
     }
 }

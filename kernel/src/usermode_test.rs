@@ -563,7 +563,7 @@ pub fn prepare_usermode_from_vfs(init_path: &str, init_args: &[&str]) -> Option<
         argv_refs.push(arg);
     }
     let envp = [
-        "PATH=/bin:/mnt:/mnt/bin",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/mnt:/mnt/bin",
         "HOME=/tmp",
         "TMPDIR=/tmp",
         "TERM=vt100",

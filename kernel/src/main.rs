@@ -1542,9 +1542,19 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 };
 
+                let skip_root_mount = matches!(
+                    preferred_root,
+                    Some(r) if r.eq_ignore_ascii_case("live") || r.eq_ignore_ascii_case("none")
+                );
+
                 // Phase C: Test block write path (uses last sectors, outside filesystem;
-                // skip on partitioned disks so GPT backup header at the tail LBA is preserved).
-                if compliance::policy().debug_interfaces_enabled && discovered_parts.is_empty() {
+                // skip on partitioned disks so GPT backup header at the tail LBA is preserved,
+                // and skip on Live ISO / `selftest=0` boots so attached disks are never modified).
+                if compliance::policy().debug_interfaces_enabled
+                    && boot_opts.selftest
+                    && !skip_root_mount
+                    && discovered_parts.is_empty()
+                {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {
                         klog_always!("      ✓ Block write path verified");
@@ -1556,10 +1566,6 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // Phase C: Mount the requested `root=<dev|PARTUUID=...|live>` (if specified
                 // on cmdline) or otherwise the first ext2-formatted partition / whole block
                 // device on /mnt.
-                let skip_root_mount = matches!(
-                    preferred_root,
-                    Some(r) if r.eq_ignore_ascii_case("live") || r.eq_ignore_ascii_case("none")
-                );
                 let requested_partuuid = preferred_root.and_then(|r| {
                     r.strip_prefix("PARTUUID=")
                         .or_else(|| r.strip_prefix("partuuid="))

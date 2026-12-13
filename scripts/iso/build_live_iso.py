@@ -213,11 +213,16 @@ def stage_live_rootfs(
     for rel in (
         "bin",
         "sbin",
+        "usr",
         "usr/bin",
         "usr/sbin",
         "lib",
         "lib64",
+        "etc",
+        "etc/nilix",
         "etc/nilix/services",
+        "var",
+        "var/log",
         "var/log/nilix",
         "var/run",
         "run",
@@ -230,11 +235,16 @@ def stage_live_rootfs(
         "sys",
         "mnt",
         "target",
+        "opt",
+        "opt/oci-demo",
+        "opt/oci-demo/lower",
         "opt/oci-demo/lower/bin",
         "opt/oci-demo/lower/lib",
         "opt/oci-demo/lower/lib64",
     ):
-        (staging / rel).mkdir(parents=True, exist_ok=True)
+        d = staging / rel
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
     os.chmod(staging / "tmp", 0o1777)
 
     # Dynamic musl loader + libc.so
@@ -273,47 +283,51 @@ def stage_live_rootfs(
         staging / "opt/oci-demo/lower/lib64/ld-musl-x86_64.so.1",
         "../lib/ld-musl-x86_64.so.1",
     )
-    (staging / "opt/oci-demo/config.json").write_text(
-        json.dumps(OCI_DEMO_CONFIG, indent=2) + "\n", encoding="utf-8"
+    def write_text_mode(path: Path, text: str, mode: int = 0o644) -> None:
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, mode)
+
+    write_text_mode(
+        staging / "opt/oci-demo/config.json",
+        json.dumps(OCI_DEMO_CONFIG, indent=2) + "\n",
     )
 
     # Copy EFI bootloader & kernel into /boot so an in-guest installer can install them directly.
     _copy_file_mode(efi_bin, staging / "boot/BOOTX64.EFI", 0o644)
     _copy_file_mode(kernel_elf, staging / "boot/kernel.elf", 0o644)
 
-    # Standard system configuration files
-    (staging / "etc/os-release").write_text(
+    # Standard system configuration files (explicit modes independent of host umask).
+    write_text_mode(
+        staging / "etc/os-release",
         'NAME="Nilix OS"\n'
         'ID=nilix\n'
         'VERSION="0.1.0 (Live ISO)"\n'
         'VERSION_ID="0.1.0"\n'
         'PRETTY_NAME="Nilix OS 0.1.0 Live x86_64"\n',
-        encoding="utf-8",
     )
-    (staging / "etc/hostname").write_text("nilix-live\n", encoding="utf-8")
-    (staging / "etc/passwd").write_text(
-        "root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8"
-    )
-    (staging / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
-    (staging / "etc/nilix/network.conf").write_text(
+    write_text_mode(staging / "etc/hostname", "nilix-live\n")
+    write_text_mode(staging / "etc/passwd", "root:x:0:0:root:/root:/bin/sh\n")
+    write_text_mode(staging / "etc/group", "root:x:0:\n")
+    write_text_mode(
+        staging / "etc/nilix/network.conf",
         "# Nilix Live network configuration (QEMU SLIRP default)\n"
         "interface = eth0\n"
         "address = 10.0.2.15/24\n"
         "gateway = 10.0.2.2\n"
         "dns = 10.0.2.3\n"
         "hostname = nilix-live\n",
-        encoding="utf-8",
     )
-    (staging / "etc/nilix/services/00-network.conf").write_text(
+    write_text_mode(
+        staging / "etc/nilix/services/00-network.conf",
         "name = network\n"
         "description = Bring up loopback and primary Ethernet interface via nilix-net\n"
         "type = oneshot\n"
         "exec = /sbin/nilix-net up --config /etc/nilix/network.conf\n"
         "restart = no\n"
         "enabled = true\n",
-        encoding="utf-8",
     )
-    (staging / "etc/nilix/services/10-heartbeat.conf").write_text(
+    write_text_mode(
+        staging / "etc/nilix/services/10-heartbeat.conf",
         "name = heartbeat\n"
         "description = Lightweight supervised heartbeat daemon demonstrating nilix-init lifecycle\n"
         "type = simple\n"
@@ -321,7 +335,6 @@ def stage_live_rootfs(
         "after = network\n"
         "restart = on-failure\n"
         "enabled = true\n",
-        encoding="utf-8",
     )
 
     if boot_script is not None:
@@ -330,26 +343,41 @@ def stage_live_rootfs(
 
 def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
     extra = f" {extra_cmdline.strip()}" if extra_cmdline.strip() else ""
-    return (
-        "# Nilix OS UEFI Bootloader Configuration\n"
-        f"timeout {timeout_secs}\n"
-        "default 0\n"
-        "\n"
-        "entry Nilix OS Live (Default)\n"
-        "    kernel \\kernel.elf\n"
-        "    initramfs \\initramfs.cpio\n"
-        f"    cmdline console=ttyS0 selftest=0 root=live init=/sbin/nilix-init{extra}\n"
-        "\n"
-        "entry Nilix OS Live (Interactive Shell)\n"
-        "    kernel \\kernel.elf\n"
-        "    initramfs \\initramfs.cpio\n"
-        f"    cmdline console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}\n"
-        "\n"
-        "entry Nilix OS Live (Kernel Selftest Mode)\n"
-        "    kernel \\kernel.elf\n"
-        "    initramfs \\initramfs.cpio\n"
-        f"    cmdline console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}\n"
-    )
+    entries = [
+        (
+            "Nilix OS Live (Default)",
+            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init{extra}",
+        ),
+        (
+            "Nilix OS Live (Interactive Shell)",
+            f"console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}",
+        ),
+        (
+            "Nilix OS Live (Kernel Selftest Mode)",
+            f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+        ),
+    ]
+    for title, cmdline in entries:
+        if len(cmdline.encode("utf-8")) > 256:
+            raise ValueError(
+                f"boot entry {title!r} cmdline exceeds 256-byte BootInfo limit "
+                f"({len(cmdline.encode('utf-8'))} bytes)"
+            )
+    lines = [
+        "# Nilix OS UEFI Bootloader Configuration",
+        f"timeout {timeout_secs}",
+        "default 0",
+        "",
+    ]
+    for title, cmdline in entries:
+        lines.extend([
+            f"entry {title}",
+            "    kernel \\kernel.elf",
+            "    initramfs \\initramfs.cpio",
+            f"    cmdline {cmdline}",
+            "",
+        ])
+    return "\n".join(lines)
 
 
 def _set_tree_mtime(root: Path, epoch: int) -> None:
