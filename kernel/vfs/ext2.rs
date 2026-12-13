@@ -8339,7 +8339,8 @@ impl BlockMountLease {
         if slots.iter().any(|&(ek, ep)| {
             ek != 0
                 && (ek == key || (parent_key != 0 && ek == parent_key) || (ep != 0 && ep == key))
-        }) {
+        }) || crate::devfs::has_overlapping_raw_writer(key, parent_key)
+        {
             drop(slots);
             Self::release_holders(&dm_holder, &part_holder);
             return Err(FsError::Busy);

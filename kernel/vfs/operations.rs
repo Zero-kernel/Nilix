@@ -9439,10 +9439,12 @@ impl Vfs {
         let fs_id = resolved.inode.fs_id();
         let ino = stat.ino;
         let mnt_id = resolved.mount.id as i32;
+        let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
+            .unwrap_or_else(|| Arc::clone(&resolved.inode));
         crate::manager::register_exported_file_handle(
             fs_id,
             ino,
-            Arc::clone(&resolved.inode),
+            export_inode,
             Arc::clone(&resolved.mount),
             parent_dir,
         )?;

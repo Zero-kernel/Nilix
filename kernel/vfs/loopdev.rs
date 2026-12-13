@@ -1334,6 +1334,10 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
     let excl_state =
         caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_state(inode, dev_key));
+    // Serialize discovery through commit against concurrent `write_at` through a
+    // duplicated `O_EXCL` descriptor so `dirty_since_rescan` cannot be cleared
+    // over a concurrent GPT write.
+    let _excl_io_guard = excl_state.map(|(_, _, io_lock)| io_lock.lock());
 
     // If the caller already holds an `O_EXCL` whole-disk descriptor for this
     // exact device, reuse its unbroken lease and child-retirement claim;
@@ -1473,7 +1477,7 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     // Commit point: for `O_EXCL`, record the confirmed new children and clear
     // `dirty_since_rescan` so closing the handle publishes them safely;
     // otherwise open admission immediately.
-    if let Some((held, dirty_flag)) = excl_state {
+    if let Some((held, dirty_flag, _)) = excl_state {
         *held.lock() = excl_new_children;
         dirty_flag.store(false, Ordering::Release);
     } else {
