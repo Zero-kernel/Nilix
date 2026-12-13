@@ -1332,13 +1332,13 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     }
 
     let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
-    let excl_children =
-        caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_children(inode, dev_key));
+    let excl_state =
+        caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_state(inode, dev_key));
 
     // If the caller already holds an `O_EXCL` whole-disk descriptor for this
     // exact device, reuse its unbroken lease and child-retirement claim;
     // otherwise acquire a transient lease for this rescan.
-    let _transient_lease = if excl_children.is_none() {
+    let _transient_lease = if excl_state.is_none() {
         Some(BlockMountLease::acquire(dev_key)?)
     } else {
         None
@@ -1359,7 +1359,7 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     // For non-`O_EXCL` rescans, atomically close admission on all existing child
     // partitions, failing with `Busy` if any partition still has an open
     // descriptor, mount, or DM table holder. (`O_EXCL` already retired them.)
-    if excl_children.is_none() {
+    if excl_state.is_none() {
         for (idx, (_, dev)) in old_parts.iter().enumerate() {
             if let Some(part) = dev.as_partition_device() {
                 if part.try_begin_retire().is_err() {
@@ -1375,7 +1375,7 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     }
 
     let rollback_old_retire = |parts: &[(String, Arc<dyn BlockDevice>)]| {
-        if excl_children.is_none() {
+        if excl_state.is_none() {
             for (_, dev) in parts {
                 if let Some(part) = dev.as_partition_device() {
                     part.cancel_retire();
@@ -1434,7 +1434,7 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
 
     // If `O_EXCL`, pre-allocate replacement `held_children` vector before swap.
     let mut excl_new_children: Vec<Arc<dyn BlockDevice>> = Vec::new();
-    if excl_children.is_some() {
+    if excl_state.is_some() {
         if excl_new_children
             .try_reserve_exact(staged_new.len())
             .is_err()
@@ -1470,11 +1470,12 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
         return Err(err);
     }
 
-    // Commit point: for `O_EXCL`, keep the new children tracked on the exclusive
-    // handle so they remain closed until the `O_EXCL` fd closes; otherwise open
-    // admission immediately.
-    if let Some(held) = excl_children {
+    // Commit point: for `O_EXCL`, record the confirmed new children and clear
+    // `dirty_since_rescan` so closing the handle publishes them safely;
+    // otherwise open admission immediately.
+    if let Some((held, dirty_flag)) = excl_state {
         *held.lock() = excl_new_children;
+        dirty_flag.store(false, Ordering::Release);
     } else {
         for (_, part_dev) in &staged_new {
             if let Some(part) = part_dev.as_partition_device() {
