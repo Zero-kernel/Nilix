@@ -4736,7 +4736,7 @@ impl Vfs {
         egid: u32,
         event_seq: u64,
     ) -> Result<Option<crate::types::FsStat>, FsError> {
-        if !lsm::is_permissive_noop() {
+        if !lsm::is_permissive_noop() || Self::parse_dev_fd_number(name).is_some() {
             return Ok(None);
         }
         let Some(table) = self.root_mount_table.get() else {
@@ -4761,13 +4761,46 @@ impl Vfs {
                 }
             }
         }
-        let resolved = {
+        // Lockless seqlock-validated `OPEN_PATH_CACHE` probe first (handles
+        // mountpoint-crossing hot paths like `/tmp/...` with zero topology/view
+        // locks and zero path walk).
+        let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
+            table,
+            None,
+            name,
+            FinalLink::Follow,
+            euid,
+            egid,
+            event_seq,
+        ) {
+            Some(r)
+        } else if !table.rcu_has_transitions() {
+            match path::try_resolve_rcu_walk_fast(
+                table,
+                None,
+                name,
+                FinalLink::Follow,
+                euid,
+                egid,
+                event_seq,
+            ) {
+                path::RcuWalkOutcome::Found(r) => Some(r),
+                path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+                path::RcuWalkOutcome::Err(err) => return Err(err),
+                path::RcuWalkOutcome::Fallback => None,
+            }
+        } else {
+            None
+        };
+        let resolved = if let Some(r) = fast_resolved {
+            r
+        } else {
             let _topology = topology::read();
             let view = table.view.read();
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
             }
-            match path::resolve_abs_root_fast(&view, name, FinalLink::Follow, euid, egid)? {
+            match Self::resolve_fast_cached(&view, None, name, FinalLink::Follow, euid, egid)? {
                 Some(r) => r,
                 None => return Ok(None),
             }
