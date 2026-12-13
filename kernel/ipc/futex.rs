@@ -707,22 +707,28 @@ fn clear_wait_marks(pid: ProcessId) {
 /// grant, so the record bound covers a batch.
 const FUTEX_DEFERRED_WAKES: usize = MAX_FUTEX_RECORDS_PER_BUCKET;
 
-struct FutexDeferredWakes {
-    entries: [(usize, u32); FUTEX_DEFERRED_WAKES],
+struct FutexDeferredWakes<const N: usize = FUTEX_DEFERRED_WAKES> {
+    entries: [(usize, u32); N],
     len: usize,
     /// `(pid, generation)` pairs readied directly under the home bucket lock,
     /// carrying the exact identity captured at wake time so deferred placement
     /// rejects any recycled PID.
-    woken: [(u32, u64); FUTEX_DEFERRED_WAKES],
+    woken: [(u32, u64); N],
     woken_len: usize,
 }
 
 impl FutexDeferredWakes {
     const fn new() -> Self {
+        Self::new_bounded()
+    }
+}
+
+impl<const N: usize> FutexDeferredWakes<N> {
+    const fn new_bounded() -> Self {
         Self {
-            entries: [(0, 0); FUTEX_DEFERRED_WAKES],
+            entries: [(0, 0); N],
             len: 0,
-            woken: [(0, 0); FUTEX_DEFERRED_WAKES],
+            woken: [(0, 0); N],
             woken_len: 0,
         }
     }
@@ -805,11 +811,11 @@ fn lookup_bucket(key: FutexKey) -> Option<FutexBucketRef> {
 /// Complete a waker's removal of `record` from `bucket` (whose address is
 /// `home`): publish the wake mark, then ready the task on its origin queue,
 /// now if that is this bucket's queue, else after the lock is dropped.
-fn dequeue_record_locked(
+fn dequeue_record_locked<const N: usize>(
     bucket: &FutexBucket,
     home: usize,
     record: FutexWaiterRecord,
-    deferred: &mut FutexDeferredWakes,
+    deferred: &mut FutexDeferredWakes<N>,
 ) {
     set_wake_mark(record.pid as ProcessId);
     let origin = record.sleep_origin(home);
@@ -827,12 +833,12 @@ fn dequeue_record_locked(
 
 /// Under the bucket lock: take up to `max` records, oldest first, whose
 /// bitset intersects `mask`, and wake their tasks. Returns how many.
-fn take_waiters_locked(
+fn take_waiters_locked<const N: usize>(
     bucket: &mut FutexBucket,
     home: usize,
     max: usize,
     mask: u32,
-    deferred: &mut FutexDeferredWakes,
+    deferred: &mut FutexDeferredWakes<N>,
 ) -> usize {
     let mut taken = 0;
     let mut index = 0;
@@ -1491,6 +1497,7 @@ fn mark_robust_futex(uaddr: usize, owner_tids: [u32; 2]) -> Result<bool, ()> {
 /// skips them. Runs after the walk, with the caller's address space restored
 /// and interrupts enabled (see [`exit_robust_futexes_with_tid`]); it reads
 /// no user memory.
+#[inline(never)]
 fn release_robust_futex(space: usize, uaddr: usize) {
     let key = (space, uaddr);
     let bucket = {
@@ -1504,7 +1511,7 @@ fn release_robust_futex(space: usize, uaddr: usize) {
         return;
     };
 
-    let mut deferred = FutexDeferredWakes::new();
+    let mut deferred = FutexDeferredWakes::<4>::new_bounded();
     let retired = {
         let mut b = bucket.lock();
         if b.pi_owner.is_some() {
@@ -1810,6 +1817,7 @@ pub(crate) fn exit_robust_futexes_with_tid(
 }
 
 /// Walk the dying task's robust list in its own address space.
+#[inline(never)]
 fn walk_dying_robust_list(
     pid: ProcessId,
     memory_space: usize,
@@ -3071,12 +3079,12 @@ fn select_top_pi_waiter(
 /// owner, publish its grant and wake marks, and queue its wake. The wake
 /// runs after the caller has dropped the lock and given the new owner its
 /// donation, so the owner runs boosted.
-fn grant_pi_waiter_locked(
+fn grant_pi_waiter_locked<const N: usize>(
     bucket: &mut FutexBucket,
     pid: ProcessId,
     waiter: PiWaiter,
     fixup: bool,
-    deferred: &mut FutexDeferredWakes,
+    deferred: &mut FutexDeferredWakes<N>,
 ) {
     bucket.pi_owner = Some(PiOwner {
         pid,
@@ -3093,10 +3101,10 @@ fn grant_pi_waiter_locked(
 /// in the word when it runs ([`PiOwner::fixup`]), or drop the state when
 /// nobody waits. Returns None when `dead` is not the owner, else the new
 /// owner, if any.
-fn pi_owner_died_locked(
+fn pi_owner_died_locked<const N: usize>(
     bucket: &mut FutexBucket,
     dead: ProcessId,
-    deferred: &mut FutexDeferredWakes,
+    deferred: &mut FutexDeferredWakes<N>,
 ) -> Option<Option<ProcessId>> {
     if !bucket.pi_owner.is_some_and(|owner| owner.pid == dead) {
         return None;
@@ -3113,11 +3121,12 @@ fn pi_owner_died_locked(
 /// Hand every PI futex whose kernel PI state `dead` owns to its top waiter.
 /// Called from the exit callback right after the robust walk, and again,
 /// normally finding nothing, from the reap-time cleanup.
+#[inline(never)]
 fn release_pi_states_of(dead: ProcessId) {
     let mut after = None;
     while let Some((key, bucket)) = next_bucket(after) {
         after = Some(key);
-        let mut deferred = FutexDeferredWakes::new();
+        let mut deferred = FutexDeferredWakes::<4>::new_bounded();
         let (handled, retired) = {
             let mut b = bucket.lock();
             let handled = if b.pi_owner.is_some_and(|owner| owner.pid == dead) {
@@ -3860,7 +3869,7 @@ pub fn futex_unlock_pi(space: usize, uaddr: usize, caller: &PiCaller) -> Result<
             pi_pause(caller.pid, None, &mut round, false)?;
             continue;
         };
-        let mut deferred = FutexDeferredWakes::new();
+        let mut deferred = FutexDeferredWakes::<4>::new_bounded();
         let (step, retired) = {
             let mut b = bucket.lock();
             // Never hand the lock to a dead waiter. Removal
@@ -3902,11 +3911,11 @@ enum PiUnlocked {
 /// The locked part of FUTEX_UNLOCK_PI (Linux `wake_futex_pi`). The caller
 /// has pruned dead waiters. Nothing changes before a CAS succeeds, so a
 /// [`FutexError::WordFault`] leaves the state as it was.
-fn unlock_pi_locked(
+fn unlock_pi_locked<const N: usize>(
     b: &mut FutexBucket,
     word: &dyn LockedWord,
     caller: &PiCaller,
-    deferred: &mut FutexDeferredWakes,
+    deferred: &mut FutexDeferredWakes<N>,
 ) -> Result<PiUnlocked, FutexError> {
     if b.unlinked {
         return Ok(PiUnlocked::Retry);
@@ -5080,8 +5089,12 @@ fn refresh_pi_boosts(key: FutexKey, bucket: &FutexBucketRef, previous: Option<Pr
     // PI review D3-B: a task that lost its donation here may itself
     // wait on another PI futex (a waiter that timed out, or one requeued);
     // its lower priority is carried along its own wait edge too.
-    walk_pi_chain(owner_hop, &mut resched);
-    walk_pi_chain(previous_hop, &mut resched);
+    if matches!(owner_hop, PiHop::Next { .. }) {
+        walk_pi_chain(owner_hop, &mut resched);
+    }
+    if matches!(previous_hop, PiHop::Next { .. }) {
+        walk_pi_chain(previous_hop, &mut resched);
+    }
     if resched {
         request_resched_from_irq();
     }

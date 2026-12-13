@@ -197,6 +197,37 @@ fn balance_dirty_pages_slow() {
     }
 }
 
+/// Perform a bounded synchronous dirty-page writeback pass when `PAGE_CACHE`
+/// admission fails because slots are occupied by dirty pages.
+///
+/// MUST be invoked strictly outside all VFS, inode, and page-table locks with
+/// interrupts enabled (`IF=1`).
+pub fn flush_dirty_for_reclaim() -> usize {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if !x86_64::instructions::interrupts::are_enabled()
+            || mm::page_table::pt_lock_held_by_current_cpu()
+        {
+            return 0;
+        }
+    }
+
+    wakeup_bdi_flush();
+    for _ in 0..4 {
+        let now_ms = crate::time::current_timestamp_ms();
+        match mm::page_cache::run_writeback_batch(BDI_FLUSH_BATCH_PAGES, false, now_ms) {
+            Some(n) if n > 0 => return n,
+            Some(_) => return 0,
+            None => {
+                // Another writeback pass (e.g. `bdi-flush`) holds the active
+                // guard; yield once so it can complete and free clean slots.
+                crate::scheduler_hook::force_reschedule();
+            }
+        }
+    }
+    0
+}
+
 /// Execute one bounded `bdi-flush` writeback pass (up to
 /// `BDI_FLUSH_MAX_BATCHES_PER_WAKE` batches of `BDI_FLUSH_BATCH_PAGES` pages),
 /// yielding between batches so normal tasks are never starved.

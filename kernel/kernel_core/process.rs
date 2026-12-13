@@ -1457,6 +1457,66 @@ impl SharedFilePages {
         }
         Ok(())
     }
+
+    /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
+    /// (acquiring one extra `PAGE_REF_COUNT` owner pin per retained frame).
+    pub fn try_clone_prefix(&self, prefix_pages: usize) -> Result<Arc<Self>, SyscallError> {
+        let count = prefix_pages.min(self.pages.len());
+        let writable = self.writable.load(Ordering::Acquire);
+        let mut next = Self::try_new(
+            Arc::clone(&self.backing),
+            writable,
+            self.base_file_page,
+            count,
+        )?;
+        for idx in 0..count {
+            if let Some(ref page) = self.pages[idx] {
+                let phys = page.physical_address() as usize;
+                crate::fork::PAGE_REF_COUNT
+                    .acquire_shared_mapping(phys)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                next.pages[idx] = Some(Arc::clone(page));
+            }
+        }
+        Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+    }
+
+    /// Build a new `SharedFilePages` concatenating `self.pages` followed by
+    /// `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
+    pub fn try_concat(&self, tail: &Self) -> Result<Arc<Self>, SyscallError> {
+        let total = self
+            .pages
+            .len()
+            .checked_add(tail.pages.len())
+            .ok_or(SyscallError::ENOMEM)?;
+        let writable = self.writable.load(Ordering::Acquire);
+        let mut next = Self::try_new(
+            Arc::clone(&self.backing),
+            writable,
+            self.base_file_page,
+            total,
+        )?;
+        for (idx, slot) in self.pages.iter().enumerate() {
+            if let Some(ref page) = slot {
+                let phys = page.physical_address() as usize;
+                crate::fork::PAGE_REF_COUNT
+                    .acquire_shared_mapping(phys)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                next.pages[idx] = Some(Arc::clone(page));
+            }
+        }
+        let base_off = self.pages.len();
+        for (idx, slot) in tail.pages.iter().enumerate() {
+            if let Some(ref page) = slot {
+                let phys = page.physical_address() as usize;
+                crate::fork::PAGE_REF_COUNT
+                    .acquire_shared_mapping(phys)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                next.pages[base_off + idx] = Some(Arc::clone(page));
+            }
+        }
+        Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+    }
 }
 
 impl Drop for SharedFilePages {
@@ -1467,6 +1527,9 @@ impl Drop for SharedFilePages {
                 if let Some(ref page) = slot {
                     let page_idx = self.base_file_page.saturating_add(idx as u64);
                     let _ = self.backing.sync_page(page_idx, page, false);
+                }
+                if idx & 63 == 63 {
+                    crate::scheduler_hook::cond_resched();
                 }
             }
         }

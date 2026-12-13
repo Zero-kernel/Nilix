@@ -181,6 +181,10 @@ pub struct PageCacheEntry {
 
     /// Stored callback avoids an `mm -> kernel_core` dependency cycle.
     uncharge_cgroup: PageCacheUnchargeFn,
+
+    /// True when this entry backs a `MAP_SHARED` overflow page outside
+    /// `PAGE_CACHE.index`/LRU (owned directly by `SharedFilePages`).
+    detached: bool,
 }
 
 impl PageCacheEntry {
@@ -211,7 +215,40 @@ impl PageCacheEntry {
             owner_cgroup_id,
             cgroup_charge_bytes,
             uncharge_cgroup,
+            detached: false,
         }
+    }
+
+    fn new_detached(
+        pfn: u64,
+        inode_id: InodeId,
+        index: PageIndex,
+        owner_cgroup_id: u64,
+        cgroup_charge_bytes: u64,
+        uncharge_cgroup: PageCacheUnchargeFn,
+    ) -> Self {
+        Self {
+            pfn: AtomicU64::new(pfn),
+            inode_id,
+            index,
+            dirty: AtomicBool::new(false),
+            readahead: AtomicBool::new(false),
+            dirty_since_ms: AtomicU64::new(0),
+            refcount: AtomicU32::new(0),
+            state: AtomicU32::new(PageState::Invalid as u32),
+            io_lock: Mutex::new(()),
+            lru_index: AtomicU64::new(u64::MAX),
+            owner_cgroup_id,
+            cgroup_charge_bytes,
+            uncharge_cgroup,
+            detached: true,
+        }
+    }
+
+    /// Return whether this entry is detached from the global `PAGE_CACHE` index.
+    #[inline]
+    pub fn is_detached(&self) -> bool {
+        self.detached
     }
 
     /// Return the cgroup whose allocation populated this entry.
@@ -1137,6 +1174,23 @@ impl CacheCharge {
             self.uncharge_cgroup,
         )
     }
+
+    fn into_detached_entry(
+        mut self,
+        pfn: u64,
+        inode_id: InodeId,
+        index: PageIndex,
+    ) -> PageCacheEntry {
+        self.armed = false;
+        PageCacheEntry::new_detached(
+            pfn,
+            inode_id,
+            index,
+            self.owner_cgroup_id,
+            self.bytes,
+            self.uncharge_cgroup,
+        )
+    }
 }
 
 impl Drop for CacheCharge {
@@ -1622,6 +1676,12 @@ impl GlobalPageCache {
 
     /// Mark a page as dirty with an explicit monotonic timestamp (ms).
     pub fn mark_dirty_at(&self, page: &PageCacheEntry, now_ms: u64) {
+        if page.detached {
+            if !page.dirty.swap(true, Ordering::AcqRel) {
+                page.dirty_since_ms.store(now_ms, Ordering::Release);
+            }
+            return;
+        }
         // Swap, rather than a load followed by a store, so two writers cannot
         // both increment the global dirty count for the same page.
         if !page.dirty.swap(true, Ordering::AcqRel) {
@@ -1645,6 +1705,12 @@ impl GlobalPageCache {
 
     /// Clear dirty flag on a page
     pub fn clear_dirty(&self, page: &PageCacheEntry) {
+        if page.detached {
+            if page.dirty.swap(false, Ordering::AcqRel) {
+                page.dirty_since_ms.store(0, Ordering::Release);
+            }
+            return;
+        }
         if page.dirty.swap(false, Ordering::AcqRel) {
             page.dirty_since_ms.store(0, Ordering::Release);
             self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
@@ -2888,6 +2954,55 @@ where
     if success {
         Some(page)
     } else {
+        None
+    }
+}
+
+/// Allocate and populate a detached (non-indexed) `PageCacheEntry` backed by
+/// a buddy frame and charged to `owner_cgroup_id`.
+///
+/// Used as a `MAP_SHARED` overflow path when a file mapping exceeds the global
+/// `PAGE_CACHE` metadata-slot ceiling (e.g. a 20 MiB Go linker output binary
+/// mapped on a 15 MiB page cache) so `SharedFilePages` can still back the VMA
+/// cleanly from buddy RAM and sync/free every frame on `msync`/`munmap`/`Drop`.
+pub fn read_detached_page<F, C, A>(
+    inode_id: InodeId,
+    index: PageIndex,
+    owner_cgroup_id: u64,
+    mut try_charge_cgroup: C,
+    uncharge_cgroup: PageCacheUnchargeFn,
+    alloc_pfn: A,
+    read_from_disk: F,
+) -> Option<Arc<PageCacheEntry>>
+where
+    F: FnOnce(&PageCacheEntry) -> Result<(), ()>,
+    C: FnMut(u64, u64) -> bool,
+    A: FnOnce() -> Option<u64>,
+{
+    let mut owner_reclaims = 0u64;
+    while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
+        if owner_reclaims >= PAGE_CACHE.max_pages() {
+            return None;
+        }
+        if PAGE_CACHE.shrink_owner(owner_cgroup_id, 1) == 0 {
+            return None;
+        }
+        owner_reclaims += 1;
+    }
+    let charge = CacheCharge::new(owner_cgroup_id, uncharge_cgroup);
+    let Some(pfn) = alloc_pfn() else {
+        return None;
+    };
+    let entry = charge.into_detached_entry(pfn, inode_id, index);
+    let Ok(page) = Arc::try_new(entry) else {
+        return None;
+    };
+    page.set_state(PageState::Reading);
+    if read_from_disk(&page).is_ok() {
+        page.set_state(PageState::Uptodate);
+        Some(page)
+    } else {
+        page.set_state(PageState::Error);
         None
     }
 }

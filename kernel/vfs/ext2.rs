@@ -17742,21 +17742,29 @@ impl FileSystem for Ext2Fs {
         }
     }
 
-    /// Transactional same-directory rename for a regular file (POSIX `rename(2)`
+    fn link(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        target: &Arc<dyn Inode>,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        self.link_namespace(parent, name, target)
+    }
+
+    /// Transactional rename for regular files and symlinks (POSIX `rename(2)`
     /// and `renameat2(RENAME_NOREPLACE)`).
     ///
-    /// When `!noreplace` and `expected_dest_ino == Some(dest_ino)`:
-    /// - If `dest_ino == expected_src_ino`: validates both names resolve to that
-    ///   inode and returns `Ok(())` (POSIX same-inode no-op).
-    /// - Otherwise: flushes buffered source writes and commits a single atomic
-    ///   JBD2 `RENAME_OVERWRITE` (`kind 22`) transaction via
-    ///   `rename_overwrite_namespace` that rewrites the destination dirent's
-    ///   inode to `source_ino`, removes `old_name`'s dirent, and decrements
-    ///   `dest_ino.links_count` (chaining onto `sb.last_orphan` if it reaches 0).
-    ///
-    /// Scope: same-directory, regular-file source/dest. Cross-directory rename,
-    /// directory rename, and an absent-dest rename whose new name does not fit
-    /// in the source entry's `rec_len` return `NotSupported`.
+    /// - Same-directory regular-file overwrite (`dest_ino != source_ino`) commits
+    ///   in ONE single atomic JBD2 `RENAME_OVERWRITE` (`kind 22`) transaction.
+    /// - Same-directory regular-file absent-dest rename whose `new_name` fits
+    ///   cleanly in the source dirent uses the single-transaction in-place
+    ///   `RenamePlan` path.
+    /// - Same-directory absent-dest renames that require directory slot
+    ///   splitting/growth (e.g., `new_name` longer than `src_rec_len`), symlink
+    ///   renames, and cross-directory regular-file/symlink renames execute via
+    ///   journaled `link_namespace` + `unlink_namespace`.
+    /// - Directory renames return `NotSupported`.
     #[allow(clippy::too_many_arguments)]
     fn rename(
         &self,
@@ -17784,13 +17792,10 @@ impl FileSystem for Ext2Fs {
         if !old_parent_ext2.is_dir_inner() || !new_parent_ext2.is_dir_inner() {
             return Err(FsError::NotDir);
         }
-        // Same-directory only (cross-directory rename is out of scope).
-        if old_parent_ext2.ino != new_parent_ext2.ino
-            || old_parent_ext2.fs_id != new_parent_ext2.fs_id
-            || old_parent_ext2.fs_id != self.fs_id
-        {
-            return Err(FsError::NotSupported);
+        if old_parent_ext2.fs_id != new_parent_ext2.fs_id || old_parent_ext2.fs_id != self.fs_id {
+            return Err(FsError::CrossDev);
         }
+        let same_dir = old_parent_ext2.ino == new_parent_ext2.ino;
         if noreplace && expected_dest_ino.is_some() {
             return Err(FsError::Exists);
         }
@@ -17799,7 +17804,7 @@ impl FileSystem for Ext2Fs {
             return Err(FsError::ReadOnly);
         }
         let source_ino = u32::try_from(expected_src_ino).map_err(|_| FsError::Invalid)?;
-        if source_ino == old_parent_ext2.ino {
+        if source_ino == old_parent_ext2.ino || source_ino == new_parent_ext2.ino {
             return Err(FsError::NotSupported);
         }
         let src_inode = fs.load_inode(source_ino)?;
@@ -17810,15 +17815,24 @@ impl FileSystem for Ext2Fs {
         if src_inode.is_file_inner() {
             let _ = src_inode.flush_dirty_to_disk_with_fs(&fs)?;
         }
+        let src_mode = src_inode.raw.read().mode & EXT2_S_IFMT;
         let parent_ino = old_parent_ext2.ino;
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
         let block_size_us = fs.block_size as usize;
 
         // Handle POSIX `!noreplace` when an existing destination entry was
-        // resolved by VFS: same-inode no-op or journaled regular-file overwrite.
+        // resolved by VFS: same-inode no-op or overwrite rename.
         if let Some(dest_ino_u64) = expected_dest_ino {
             let dest_ino = u32::try_from(dest_ino_u64).map_err(|_| FsError::Invalid)?;
             if dest_ino == source_ino {
+                if !same_dir {
+                    let old_entry = old_parent_ext2.dir_lookup(old_name)?;
+                    let new_entry = new_parent_ext2.dir_lookup(new_name)?;
+                    if old_entry.ino() != expected_src_ino || new_entry.ino() != expected_src_ino {
+                        return Err(FsError::NotFound);
+                    }
+                    return Ok(());
+                }
                 // POSIX: renaming a file onto itself (or another link to the
                 // exact same inode) is a successful no-op after verifying both
                 // directory entries still resolve to `source_ino`.
@@ -17893,220 +17907,271 @@ impl FileSystem for Ext2Fs {
                 return Ok(());
             }
 
-            // Overwrite rename (`dest_ino != source_ino`): commit atomically in
-            // ONE single JBD2 `RENAME_OVERWRITE` transaction so `new_name` never
-            // disappears on crash or to concurrent readers, and any `new_name`
-            // length is supported.
-            return self
-                .rename_overwrite_namespace(old_parent, old_name, new_name, source_ino, dest_ino);
-        }
-
-        // Lock order mirrors create/write_mutation.
-        let _parent_guard = old_parent_ext2.write_lock.lock();
-        let mut raw_guard = old_parent_ext2.raw.write();
-        let source_raw = src_inode.raw.read();
-        let _meta = fs.meta_lock.lock();
-        fs.ensure_io_healthy()?;
-        let committed_parent = *raw_guard;
-        if committed_parent.links_count == 0 {
-            return Err(FsError::NotFound);
-        }
-        fs.check_directory_shape(&committed_parent)?;
-        if (committed_parent.flags | source_raw.flags) & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
-            return Err(FsError::PermDenied);
-        }
-        if committed_parent.flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+            let dest_inode = fs.load_inode(dest_ino)?;
+            let dest_mode = dest_inode.raw.read().mode & EXT2_S_IFMT;
+            if src_mode != EXT2_S_IFDIR && dest_mode == EXT2_S_IFDIR {
+                return Err(FsError::IsDir);
+            }
+            if src_mode == EXT2_S_IFDIR && dest_mode != EXT2_S_IFDIR {
+                return Err(FsError::NotDir);
+            }
+            if same_dir && src_mode == EXT2_S_IFREG && dest_mode == EXT2_S_IFREG {
+                // Overwrite rename (`dest_ino != source_ino`): commit atomically in
+                // ONE single JBD2 `RENAME_OVERWRITE` transaction so `new_name` never
+                // disappears on crash or to concurrent readers, and any `new_name`
+                // length is supported.
+                return self.rename_overwrite_namespace(
+                    old_parent, old_name, new_name, source_ino, dest_ino,
+                );
+            }
+            if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK)
+                && matches!(dest_mode, EXT2_S_IFREG | EXT2_S_IFLNK)
+            {
+                let old_entry = old_parent_ext2.dir_lookup(old_name)?;
+                if old_entry.ino() != expected_src_ino {
+                    return Err(FsError::Again);
+                }
+                let src_dyn: Arc<dyn Inode> = src_inode.clone();
+                self.unlink_namespace(new_parent, new_name, dest_ino_u64, Some(false))?;
+                self.link_namespace(new_parent, new_name, &src_dyn)?;
+                if let Err(err) =
+                    self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+                {
+                    let _ =
+                        self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+                    return Err(err);
+                }
+                return Ok(());
+            }
             return Err(FsError::NotSupported);
         }
-        let journal_inum = fs.superblock.read().journal_inum;
-        let mut journal_guard = fs.journal.lock();
-        let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
-        if parent_ino == journal_inum {
-            return Err(FsError::PermDenied);
-        }
 
-        // Under-lock revalidation via a MANUAL directory walk (dir_lookup would
-        // take raw.read() while we hold raw.write() → self-deadlock).  Walk all
-        // mapped blocks: find the source and verify that the destination name
-        // is globally absent (NOREPLACE). Kind 18 authenticates non-tail homes.
-        let dir_size = committed_parent.size_lo as u64;
-        if dir_size == 0 {
-            return Err(FsError::NotSupported);
-        }
-        let block_size = fs.block_size as u64;
-        let last_block_idx =
-            u32::try_from(dir_size.checked_sub(1).ok_or(FsError::Invalid)? / block_size)
-                .map_err(|_| FsError::Invalid)?;
-        let head_size = size_of::<Ext2DirEntryHead>();
-        let mut src_ino: u32 = 0;
-        let mut dir_off = 0usize;
-        let mut src_rec_len = 0u16;
-        let mut found_src = false;
-        let mut source_block = 0;
-        for block_idx in 0..=last_block_idx {
-            let dir_block_home =
-                match fs.map_file_block_with_scratch(&committed_parent, block_idx, &mut scratch)? {
+        // Absent-dest rename: try the fast single-transaction in-place rename
+        // when moving a regular file, symlink, or directory within the same
+        // directory and `new_name` fits cleanly inside the source dirent's `rec_len`.
+        if same_dir && matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK) {
+            // Lock order mirrors create/write_mutation.
+            let _parent_guard = old_parent_ext2.write_lock.lock();
+            let mut raw_guard = old_parent_ext2.raw.write();
+            let source_raw = src_inode.raw.read();
+            let _meta = fs.meta_lock.lock();
+            fs.ensure_io_healthy()?;
+            let committed_parent = *raw_guard;
+            if committed_parent.links_count == 0 {
+                return Err(FsError::NotFound);
+            }
+            fs.check_directory_shape(&committed_parent)?;
+            if (committed_parent.flags | source_raw.flags) & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
+                != 0
+            {
+                return Err(FsError::PermDenied);
+            }
+            if committed_parent.flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+                return Err(FsError::NotSupported);
+            }
+            let journal_inum = fs.superblock.read().journal_inum;
+            let mut journal_guard = fs.journal.lock();
+            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+            if parent_ino == journal_inum {
+                return Err(FsError::PermDenied);
+            }
+
+            // Under-lock revalidation via a MANUAL directory walk (dir_lookup would
+            // take raw.read() while we hold raw.write() → self-deadlock). Walk all
+            // mapped blocks: find the source and verify that the destination name
+            // is globally absent (NOREPLACE). Kind 18 authenticates non-tail homes.
+            let dir_size = committed_parent.size_lo as u64;
+            if dir_size == 0 {
+                return Err(FsError::NotSupported);
+            }
+            let block_size = fs.block_size as u64;
+            let last_block_idx =
+                u32::try_from(dir_size.checked_sub(1).ok_or(FsError::Invalid)? / block_size)
+                    .map_err(|_| FsError::Invalid)?;
+            let head_size = size_of::<Ext2DirEntryHead>();
+            let mut src_ino: u32 = 0;
+            let mut dir_off = 0usize;
+            let mut src_rec_len = 0u16;
+            let mut found_src = false;
+            let mut source_block = 0;
+            for block_idx in 0..=last_block_idx {
+                let dir_block_home = match fs.map_file_block_with_scratch(
+                    &committed_parent,
+                    block_idx,
+                    &mut scratch,
+                )? {
                     Some(phys) => phys,
                     None => return Err(FsError::NotSupported),
                 };
-            fs.read_block(dir_block_home, scratch.block_mut())?;
-            let dir_block = scratch.block();
-            let mut off = 0usize;
-            while off
-                .checked_add(head_size)
-                .map_or(false, |end| end <= block_size_us)
-            {
-                let head: Ext2DirEntryHead =
-                    unsafe { core::ptr::read_unaligned(dir_block[off..].as_ptr() as *const _) };
-                let rec_len = usize::from(head.rec_len);
-                if rec_len < head_size
-                    || rec_len % 4 != 0
-                    || off.checked_add(rec_len).map_or(true, |e| e > block_size_us)
+                fs.read_block(dir_block_home, scratch.block_mut())?;
+                let dir_block = scratch.block();
+                let mut off = 0usize;
+                while off
+                    .checked_add(head_size)
+                    .map_or(false, |end| end <= block_size_us)
                 {
-                    return Err(FsError::Invalid);
-                }
-                if head.inode != 0
-                    && head.name_len > 0
-                    && usize::from(head.name_len) <= rec_len - head_size
-                {
-                    let name_start = off.checked_add(head_size).ok_or(FsError::Invalid)?;
-                    let name_end = name_start
-                        .checked_add(usize::from(head.name_len))
-                        .ok_or(FsError::Invalid)?;
-                    let nb = &dir_block[name_start..name_end];
-                    if nb == new_name.as_bytes() {
-                        // NOREPLACE: dest must be absent.
-                        return Err(FsError::Exists);
+                    let head: Ext2DirEntryHead =
+                        unsafe { core::ptr::read_unaligned(dir_block[off..].as_ptr() as *const _) };
+                    let rec_len = usize::from(head.rec_len);
+                    if rec_len < head_size
+                        || rec_len % 4 != 0
+                        || off.checked_add(rec_len).map_or(true, |e| e > block_size_us)
+                    {
+                        return Err(FsError::Invalid);
                     }
-                    if nb == old_name.as_bytes() {
-                        if found_src {
-                            return Err(FsError::Invalid);
+                    if head.inode != 0
+                        && head.name_len > 0
+                        && usize::from(head.name_len) <= rec_len - head_size
+                    {
+                        let name_start = off.checked_add(head_size).ok_or(FsError::Invalid)?;
+                        let name_end = name_start
+                            .checked_add(usize::from(head.name_len))
+                            .ok_or(FsError::Invalid)?;
+                        let nb = &dir_block[name_start..name_end];
+                        if nb == new_name.as_bytes() {
+                            // NOREPLACE: dest must be absent.
+                            return Err(FsError::Exists);
                         }
-                        src_ino = head.inode;
-                        dir_off = off;
-                        src_rec_len = head.rec_len;
-                        found_src = true;
-                        source_block = block_idx;
+                        if nb == old_name.as_bytes() {
+                            if found_src {
+                                return Err(FsError::Invalid);
+                            }
+                            src_ino = head.inode;
+                            dir_off = off;
+                            src_rec_len = head.rec_len;
+                            found_src = true;
+                            source_block = block_idx;
+                        }
                     }
+                    off = off.checked_add(rec_len).ok_or(FsError::Invalid)?;
                 }
-                off = off.checked_add(rec_len).ok_or(FsError::Invalid)?;
             }
-        }
-        if !found_src {
-            return Err(FsError::NotSupported);
-        }
-        let rec_len = src_rec_len;
-        // Verify the source inode matches the caller's expectation and is a
-        // regular file. The source was pinned before the metadata gate; this
-        // avoids both recursive metadata locking and raw/meta lock inversion.
-        if src_ino as u64 != expected_src_ino {
-            return Err(FsError::PermDenied);
-        }
-        if source_raw.mode & EXT2_S_IFMT != EXT2_S_IFREG {
-            return Err(FsError::NotSupported);
-        }
-        // The dir-data home is the last block (re-derive it for the plan).
-        let dir_block_home =
-            match fs.map_file_block_with_scratch(&committed_parent, source_block, &mut scratch)? {
+            if !found_src {
+                return Err(FsError::NotFound);
+            }
+            let rec_len = src_rec_len;
+            if src_ino as u64 != expected_src_ino {
+                return Err(FsError::PermDenied);
+            }
+            if !matches!(
+                source_raw.mode & EXT2_S_IFMT,
+                EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK
+            ) {
+                return Err(FsError::NotSupported);
+            }
+            let dir_block_home = match fs.map_file_block_with_scratch(
+                &committed_parent,
+                source_block,
+                &mut scratch,
+            )? {
                 Some(phys) => phys,
                 None => return Err(FsError::NotSupported),
             };
 
-        // Dest name must fit in the source entry's rec_len (in-place rewrite).
-        let new_entry_min = (8usize + new_name.len() + 3) & !3;
-        if new_entry_min > usize::from(rec_len) {
-            return Err(FsError::NotSupported);
-        }
+            let new_entry_min = (8usize + new_name.len() + 3) & !3;
+            let parent_target = fs.inode_write_target(parent_ino)?;
+            if new_entry_min <= usize::from(rec_len) && dir_block_home != parent_target.block {
+                fs.read_block(dir_block_home, scratch.block_mut())?;
+                let old_end = dir_off + 8 + old_name.len();
+                let new_end = dir_off + 8 + new_name.len();
+                let tail_end = dir_off + usize::from(rec_len);
+                let clean_tail = scratch.block()[old_end..tail_end]
+                    .iter()
+                    .all(|byte| *byte == 0);
+                if new_end <= old_end
+                    || scratch.block()[old_end..new_end]
+                        .iter()
+                        .all(|byte| *byte == 0)
+                {
+                    // Parent transition: mtime/ctime bump; size/blocks unchanged.
+                    let now = TimeSpec::now();
+                    let mut new_parent_inode = committed_parent;
+                    new_parent_inode.mtime = now.sec as u32;
+                    new_parent_inode.ctime = now.sec as u32;
 
-        fs.read_block(dir_block_home, scratch.block_mut())?;
-        let old_end = dir_off + 8 + old_name.len();
-        let new_end = dir_off + 8 + new_name.len();
-        let tail_end = dir_off + usize::from(rec_len);
-        let clean_tail = scratch.block()[old_end..tail_end]
-            .iter()
-            .all(|byte| *byte == 0);
-        if new_end > old_end
-            && scratch.block()[old_end..new_end]
-                .iter()
-                .any(|byte| *byte != 0)
-        {
-            return Err(FsError::NotSupported);
-        }
+                    if journal.contains_physical(dir_block_home)
+                        || journal.contains_physical(parent_target.block)
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    if journal
+                        .first
+                        .checked_add(4)
+                        .map_or(true, |end| end > journal.max_len)
+                    {
+                        return Err(FsError::NotSupported);
+                    }
 
-        // Parent transition: mtime/ctime bump; size/blocks unchanged.
-        let now = TimeSpec::now();
-        let mut new_parent_inode = committed_parent;
-        new_parent_inode.mtime = now.sec as u32;
-        new_parent_inode.ctime = now.sec as u32;
-        let parent_target = fs.inode_write_target(parent_ino)?;
-
-        // Distinct-home invariant: dir data block != parent inode table block,
-        // and neither is journal-owned.
-        if dir_block_home == parent_target.block {
-            return Err(FsError::NotSupported);
-        }
-        if journal.contains_physical(dir_block_home)
-            || journal.contains_physical(parent_target.block)
-        {
-            return Err(FsError::Invalid);
-        }
-        // Journal capacity (2 metadata blocks → 4 transaction blocks).
-        if journal
-            .first
-            .checked_add(4)
-            .map_or(true, |end| end > journal.max_len)
-        {
-            return Err(FsError::NotSupported);
-        }
-
-        let mut old_name_buf = [0u8; 255];
-        old_name_buf[..old_name.len()].copy_from_slice(old_name.as_bytes());
-        let mut new_name_buf = [0u8; 255];
-        new_name_buf[..new_name.len()].copy_from_slice(new_name.as_bytes());
-        let plan = RenamePlan {
-            logical: if clean_tail
-                && source_block == last_block_idx
-                && source_block < 12
-                && (committed_parent.flags & EXT4_EXTENTS_FL) == 0
-            {
-                None
-            } else {
-                Some(source_block)
-            },
-            parent_ino,
-            parent_target,
-            old_parent_inode: committed_parent,
-            new_parent_inode,
-            dir_block: dir_block_home,
-            dir_off,
-            rec_len,
-            old_name_len: old_name.len() as u8,
-            old_name: old_name_buf,
-            new_name_len: new_name.len() as u8,
-            new_name: new_name_buf,
-        };
-        match fs.commit_metadata_transaction(
-            journal,
-            JournalMetadataPlan::Rename(&plan),
-            &mut scratch,
-        ) {
-            Ok(()) => {}
-            Err(failure) if failure.committed => {
-                *raw_guard = new_parent_inode;
-                if failure.poison {
-                    fs.io_faulted.store(true, Ordering::Release);
+                    let mut old_name_buf = [0u8; 255];
+                    old_name_buf[..old_name.len()].copy_from_slice(old_name.as_bytes());
+                    let mut new_name_buf = [0u8; 255];
+                    new_name_buf[..new_name.len()].copy_from_slice(new_name.as_bytes());
+                    let plan = RenamePlan {
+                        logical: if clean_tail
+                            && source_block == last_block_idx
+                            && source_block < 12
+                            && (committed_parent.flags & EXT4_EXTENTS_FL) == 0
+                        {
+                            None
+                        } else {
+                            Some(source_block)
+                        },
+                        parent_ino,
+                        parent_target,
+                        old_parent_inode: committed_parent,
+                        new_parent_inode,
+                        dir_block: dir_block_home,
+                        dir_off,
+                        rec_len,
+                        old_name_len: old_name.len() as u8,
+                        old_name: old_name_buf,
+                        new_name_len: new_name.len() as u8,
+                        new_name: new_name_buf,
+                    };
+                    match fs.commit_metadata_transaction(
+                        journal,
+                        JournalMetadataPlan::Rename(&plan),
+                        &mut scratch,
+                    ) {
+                        Ok(()) => {}
+                        Err(failure) if failure.committed => {
+                            *raw_guard = new_parent_inode;
+                            if failure.poison {
+                                fs.io_faulted.store(true, Ordering::Release);
+                            }
+                            return Err(failure.error);
+                        }
+                        Err(failure) => {
+                            if failure.poison {
+                                fs.io_faulted.store(true, Ordering::Release);
+                            }
+                            return Err(failure.error);
+                        }
+                    }
+                    // Publish the in-memory parent state recovery will reconstruct.
+                    *raw_guard = new_parent_inode;
+                    return Ok(());
                 }
-                return Err(failure.error);
-            }
-            Err(failure) => {
-                if failure.poison {
-                    fs.io_faulted.store(true, Ordering::Release);
-                }
-                return Err(failure.error);
             }
         }
-        // Publish the in-memory parent state recovery will reconstruct.
-        *raw_guard = new_parent_inode;
+
+        // General absent-dest rename via journaled link + unlink (handles long
+        // target names exceeding `src_rec_len`, dirty slack, symlinks, and
+        // cross-directory file/symlink moves).
+        if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK) {
+            return Err(FsError::NotSupported);
+        }
+        let old_entry = old_parent_ext2.dir_lookup(old_name)?;
+        if old_entry.ino() != expected_src_ino {
+            return Err(FsError::Again);
+        }
+        let src_dyn: Arc<dyn Inode> = src_inode.clone();
+        self.link_namespace(new_parent, new_name, &src_dyn)?;
+        if let Err(err) = self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+        {
+            let _ = self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -18333,8 +18398,12 @@ impl Ext2Inode {
             // Allocate physical frame for new page (preserves retryable Busy contention).
             let alloc_pfn = page_cache::alloc_page_cache_pfn;
 
-            // Read page from cache, or load from disk if not cached
-            let page = page_cache::read_page(
+            // Read page from cache, or load from disk if not cached. Track disk I/O
+            // failure separately from page-cache admission pressure (e.g. when a
+            // large MAP_SHARED mapping pins cache slots) so reads and ELF demand
+            // faults fall back cleanly to an uncached direct read instead of EIO.
+            let mut io_failed = false;
+            let page_opt = page_cache::read_page(
                 cache_inode_id,
                 page_index,
                 page_cache_owner,
@@ -18390,23 +18459,35 @@ impl Ext2Inode {
 
                         // Calculate which file block and offset within block
                         // Use try_from instead of truncating cast
-                        let file_block =
-                            u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
+                        let file_block = match u32::try_from(global_offset / block_size as u64) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                io_failed = true;
+                                return Err(());
+                            }
+                        };
                         let offset_in_block = (global_offset % block_size as u64) as usize;
 
                         // Fallible block buffer allocation inside page cache loader (up to 64 KiB),
                         // retrying with bounded clean-page reclaim under memory pressure.
                         let mut block_buf = Vec::new();
-                        page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)?;
+                        if page_cache::try_reserve_scratch_buf(&mut block_buf, block_size).is_err()
+                        {
+                            return Err(());
+                        }
                         block_buf.resize(block_size, 0u8);
                         let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
                             Ok(Some(b)) => Some(b),
                             Ok(None) => None, // Hole in file
-                            Err(_) => return Err(()),
+                            Err(_) => {
+                                io_failed = true;
+                                return Err(());
+                            }
                         };
 
                         if let Some(phys) = phys_block {
                             if fs_for_io.read_block(phys, &mut block_buf).is_err() {
+                                io_failed = true;
                                 return Err(());
                             }
                         }
@@ -18439,18 +18520,73 @@ impl Ext2Inode {
 
                     Ok(())
                 },
-            )
-            .ok_or(FsError::Io)?;
+            );
 
-            // Copy data from cached page to user buffer
-            let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *const u8;
-            let src =
-                unsafe { core::slice::from_raw_parts(page_virt.add(offset_in_page), copy_len) };
-            buf[bytes_read..bytes_read + copy_len].copy_from_slice(src);
+            if let Some(page) = page_opt {
+                // Copy data from cached page to user buffer
+                let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *const u8;
+                let src =
+                    unsafe { core::slice::from_raw_parts(page_virt.add(offset_in_page), copy_len) };
+                buf[bytes_read..bytes_read + copy_len].copy_from_slice(src);
 
-            // Balance the page cache refcount so shrink() can reclaim this page.
-            // find_get_page increments refcount, we must call put() when done using the page.
-            page.put();
+                // Balance the page cache refcount so shrink() can reclaim this page.
+                // find_get_page increments refcount, we must call put() when done using the page.
+                page.put();
+            } else if io_failed {
+                return Err(FsError::Io);
+            } else {
+                // Uncached fallback when PAGE_CACHE is temporarily saturated with
+                // pinned/dirty pages: read directly from pending dirty frame or disk.
+                let mut served_from_dirty = false;
+                if block_size == PAGE_SIZE {
+                    if let Ok(block_idx) = u32::try_from(page_index) {
+                        let dirty_guard = self.dirty.read();
+                        if let Some(dirty_page) = dirty_guard.find_page(block_idx) {
+                            buf[bytes_read..bytes_read + copy_len].copy_from_slice(
+                                &dirty_page.frame.as_slice()
+                                    [offset_in_page..offset_in_page + copy_len],
+                            );
+                            served_from_dirty = true;
+                        }
+                    }
+                }
+                if !served_from_dirty {
+                    let mut filled = 0usize;
+                    let mut block_buf = Vec::new();
+                    page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)
+                        .map_err(|_| FsError::NoMem)?;
+                    block_buf.resize(block_size, 0u8);
+                    while filled < copy_len {
+                        let global_offset = file_offset + filled as u64;
+                        if global_offset >= file_size {
+                            buf[bytes_read + filled..bytes_read + copy_len].fill(0);
+                            break;
+                        }
+                        let file_block = u32::try_from(global_offset / block_size as u64)
+                            .map_err(|_| FsError::Io)?;
+                        let offset_in_block = (global_offset % block_size as u64) as usize;
+                        let phys_block = fs.map_file_block(&raw_inode, file_block)?;
+                        if let Some(phys) = phys_block {
+                            fs.read_block(phys, &mut block_buf)?;
+                        } else {
+                            block_buf.fill(0);
+                        }
+                        let bytes_left_in_block = block_size.saturating_sub(offset_in_block);
+                        let bytes_left_in_req = copy_len - filled;
+                        let bytes_left_in_file = (file_size - global_offset) as usize;
+                        let chunk = cmp::min(
+                            cmp::min(bytes_left_in_block, bytes_left_in_req),
+                            bytes_left_in_file,
+                        );
+                        if chunk == 0 {
+                            break;
+                        }
+                        buf[bytes_read + filled..bytes_read + filled + chunk]
+                            .copy_from_slice(&block_buf[offset_in_block..offset_in_block + chunk]);
+                        filled += chunk;
+                    }
+                }
+            }
 
             bytes_read += copy_len;
         }
@@ -21209,24 +21345,20 @@ impl Inode for Ext2Inode {
         }
         let block_size = fs.block_size as usize;
         let cache_inode_id = self.cache_id;
-        let raw_guard = self.raw.read();
-        fs.ensure_io_healthy()?;
-        let raw_inode = *raw_guard;
-        if (raw_inode.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
-            return Err(FsError::Invalid);
-        }
-        let file_size = self.size.load(Ordering::Acquire);
         let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
-        let fs_for_io = fs.clone();
         let alloc_pfn = page_cache::alloc_page_cache_pfn;
-        let page = page_cache::read_page(
-            cache_inode_id,
-            page_index,
-            page_cache_owner,
-            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
-            kernel_core::cgroup::uncharge_memory,
-            alloc_pfn,
-            |page_entry: &PageCacheEntry| {
+
+        let try_fill = |detached: bool| -> Result<Option<Arc<PageCacheEntry>>, FsError> {
+            let raw_guard = self.raw.read();
+            fs.ensure_io_healthy()?;
+            let raw_inode = *raw_guard;
+            if (raw_inode.mode & EXT2_S_IFMT) != EXT2_S_IFREG {
+                return Err(FsError::Invalid);
+            }
+            let file_size = self.size.load(Ordering::Acquire);
+            let fs_for_io = fs.clone();
+            let mut io_failed = false;
+            let fill = |page_entry: &PageCacheEntry| -> Result<(), ()> {
                 #[cfg(not(any(test, feature = "host_harness")))]
                 {
                     let page_phys = page_entry.physical_address();
@@ -21259,19 +21391,31 @@ impl Inode for Ext2Inode {
                         if global_offset >= file_size {
                             break;
                         }
-                        let file_block =
-                            u32::try_from(global_offset / block_size as u64).map_err(|_| ())?;
+                        let file_block = match u32::try_from(global_offset / block_size as u64) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                io_failed = true;
+                                return Err(());
+                            }
+                        };
                         let offset_in_block = (global_offset % block_size as u64) as usize;
                         let mut block_buf = Vec::new();
-                        page_cache::try_reserve_scratch_buf(&mut block_buf, block_size)?;
+                        if page_cache::try_reserve_scratch_buf(&mut block_buf, block_size).is_err()
+                        {
+                            return Err(());
+                        }
                         block_buf.resize(block_size, 0u8);
                         let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
                             Ok(Some(b)) => Some(b),
                             Ok(None) => None,
-                            Err(_) => return Err(()),
+                            Err(_) => {
+                                io_failed = true;
+                                return Err(());
+                            }
                         };
                         if let Some(phys) = phys_block {
                             if fs_for_io.read_block(phys, &mut block_buf).is_err() {
+                                io_failed = true;
                                 return Err(());
                             }
                         }
@@ -21297,15 +21441,101 @@ impl Inode for Ext2Inode {
                 }
                 #[cfg(any(test, feature = "host_harness"))]
                 {
-                    let _ = (page_entry, &fs_for_io, block_size, file_size, &raw_inode);
+                    let _ = (
+                        page_entry,
+                        &fs_for_io,
+                        block_size,
+                        file_size,
+                        &raw_inode,
+                        &mut io_failed,
+                    );
                 }
                 Ok(())
-            },
-        )
-        .ok_or(FsError::Io)?;
-        page.put();
-        drop(raw_guard);
-        Ok(page)
+            };
+            let res = if detached {
+                page_cache::read_detached_page(
+                    cache_inode_id,
+                    page_index,
+                    page_cache_owner,
+                    |cgroup_id, bytes| {
+                        kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok()
+                    },
+                    kernel_core::cgroup::uncharge_memory,
+                    alloc_pfn,
+                    fill,
+                )
+            } else {
+                page_cache::read_page(
+                    cache_inode_id,
+                    page_index,
+                    page_cache_owner,
+                    |cgroup_id, bytes| {
+                        kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok()
+                    },
+                    kernel_core::cgroup::uncharge_memory,
+                    alloc_pfn,
+                    fill,
+                )
+            };
+            drop(raw_guard);
+            if let Some(page) = res {
+                page.put();
+                return Ok(Some(page));
+            }
+            if io_failed {
+                return Err(FsError::Io);
+            }
+            Ok(None)
+        };
+
+        // If this page is already resident and up-to-date in PAGE_CACHE, return
+        // the canonical shared entry immediately. Otherwise, preserve at least
+        // 25% of PAGE_CACHE headroom for normal reads/ELF demand paging by
+        // overflowing new MAP_SHARED allocations onto detached buddy frames
+        // once the cache has no clean evictable headroom left.
+        if let Some(existing) = PAGE_CACHE.find_get_page(cache_inode_id, page_index) {
+            if existing.is_uptodate() {
+                existing.put();
+                return Ok(existing);
+            }
+            existing.put();
+        }
+
+        let cache_stats = PAGE_CACHE.stats();
+        let max_pages = PAGE_CACHE.max_pages();
+        let reserve_headroom = max_pages / 4;
+        let prefer_detached = max_pages > 0
+            && cache_stats.nr_pages.saturating_add(reserve_headroom) >= max_pages
+            && PAGE_CACHE.shrink(1) == 0;
+
+        if !prefer_detached {
+            if let Some(page) = try_fill(false)? {
+                return Ok(page);
+            }
+
+            // Page cache admission may have failed because slots are occupied by
+            // dirty pages. Reclaim outside all inode locks and retry.
+            for _ in 0..4 {
+                if PAGE_CACHE.stats().nr_dirty == 0 {
+                    break;
+                }
+                if kernel_core::bdi_flush::flush_dirty_for_reclaim() == 0 {
+                    break;
+                }
+                if let Some(page) = try_fill(false)? {
+                    return Ok(page);
+                }
+            }
+        }
+
+        // Large `MAP_SHARED` mappings (e.g. a 20 MiB Go linker output binary)
+        // can exceed the global `PAGE_CACHE.max_pages()` ceiling even when the
+        // cache has no evictable clean entries. Overflow cleanly onto a
+        // buddy-backed detached `PageCacheEntry` owned by `SharedFilePages`.
+        if let Some(page) = try_fill(true)? {
+            return Ok(page);
+        }
+        Err(FsError::NoMem)
     }
 
     fn mmap_sync_page(
@@ -21334,8 +21564,9 @@ impl Inode for Ext2Inode {
                 mm::page_cache::record_pages_written(1);
             } else {
                 let _ = self.write_buffered_at(page_off, &tmp[..valid_len])?;
+                PAGE_CACHE.clear_dirty(page);
             }
-        } else if sync_to_disk {
+        } else {
             PAGE_CACHE.clear_dirty(page);
         }
         Ok(())
@@ -23371,5 +23602,127 @@ mod ext2_fastpath_tests {
         Ext2Inode::copy_eof_zeroed_page(&src_dirty_tail, PAGE_SIZE as u64 + 77, 1, &mut dst_page);
         assert_eq!(&dst_page[..77], &[0xABu8; 77]);
         assert!(dst_page[77..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ext2_link_long_rename_and_cross_dir_rename_with_crash_recovery() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let creds = topology.setup(0, 0);
+
+        // 1) Hard link creation + crash replay of HARD_LINK (kind 23).
+        let orig = fs
+            .create(&root, "orig.txt", FileMode::regular(0o644), &creds)
+            .unwrap();
+        assert_eq!(orig.write_at(0, b"hardlink-payload"), Ok(16));
+        fs.sync().unwrap();
+
+        fs.link(&root, "alias.txt", &orig, &creds).unwrap();
+        let alias = fs.lookup(&root, "alias.txt").unwrap();
+        assert_eq!(alias.ino(), orig.ino());
+        assert_eq!(orig.stat().unwrap().nlink, 2);
+
+        // Replay uncheckpointed HARD_LINK transaction from durable snapshot.
+        let snap = dev.durable_snapshot();
+        let remount =
+            Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap()).unwrap();
+        let rroot = remount.root_inode();
+        let rorig = remount.lookup(&rroot, "orig.txt").unwrap();
+        let ralias = remount.lookup(&rroot, "alias.txt").unwrap();
+        assert_eq!(rorig.ino(), ralias.ino());
+        assert_eq!(rorig.stat().unwrap().nlink, 2);
+        drop((rorig, ralias, rroot, remount));
+
+        // Unlinking original leaves alias intact with nlink == 1.
+        fs.unlink(&root, "orig.txt", orig.ino(), Some(false), &creds)
+            .unwrap();
+        assert!(matches!(
+            fs.lookup(&root, "orig.txt"),
+            Err(FsError::NotFound)
+        ));
+        let alias_after = fs.lookup(&root, "alias.txt").unwrap();
+        assert_eq!(alias_after.ino(), orig.ino());
+        assert_eq!(alias_after.stat().unwrap().nlink, 1);
+
+        // Hard linking a directory is rejected with PermDenied (EPERM).
+        let sub = fs
+            .create(&root, "subdir", FileMode::directory(0o755), &creds)
+            .unwrap();
+        assert_eq!(
+            fs.link(&root, "subdir_link", &sub, &creds),
+            Err(FsError::PermDenied)
+        );
+
+        // 2) Absent-dest rename where new_name exceeds src_rec_len (rustc .rmeta pattern).
+        // Create two files so the first entry's rec_len is tightly packed (12 bytes).
+        let short_tmp = fs
+            .create(&root, "a", FileMode::regular(0o644), &creds)
+            .unwrap();
+        let _blocker = fs
+            .create(&root, "blocker", FileMode::regular(0o644), &creds)
+            .unwrap();
+        assert_eq!(short_tmp.write_at(0, b"rmeta-data"), Ok(10));
+        let long_rmeta = "libunicode_ident-47693b04990eeb14.rmeta";
+        fs.rename(
+            &root,
+            "a",
+            &root,
+            long_rmeta,
+            false,
+            short_tmp.ino(),
+            None,
+            &creds,
+        )
+        .unwrap();
+        assert!(matches!(fs.lookup(&root, "a"), Err(FsError::NotFound)));
+        let renamed = fs.lookup(&root, long_rmeta).unwrap();
+        assert_eq!(renamed.ino(), short_tmp.ino());
+        assert_eq!(renamed.stat().unwrap().nlink, 1);
+
+        // 3) Cross-directory rename (absent dest + overwrite dest).
+        fs.rename(
+            &root,
+            long_rmeta,
+            &sub,
+            "moved_rmeta",
+            false,
+            short_tmp.ino(),
+            None,
+            &creds,
+        )
+        .unwrap();
+        assert!(matches!(
+            fs.lookup(&root, long_rmeta),
+            Err(FsError::NotFound)
+        ));
+        let moved = fs.lookup(&sub, "moved_rmeta").unwrap();
+        assert_eq!(moved.ino(), short_tmp.ino());
+
+        let existing = fs
+            .create(&sub, "dest_overwrite", FileMode::regular(0o644), &creds)
+            .unwrap();
+        assert_eq!(existing.write_at(0, b"old"), Ok(3));
+        fs.rename(
+            &root,
+            "alias.txt",
+            &sub,
+            "dest_overwrite",
+            false,
+            alias_after.ino(),
+            Some(existing.ino()),
+            &creds,
+        )
+        .unwrap();
+        assert!(matches!(
+            fs.lookup(&root, "alias.txt"),
+            Err(FsError::NotFound)
+        ));
+        let final_dst = fs.lookup(&sub, "dest_overwrite").unwrap();
+        assert_eq!(final_dst.ino(), alias_after.ino());
+        assert_eq!(final_dst.stat().unwrap().nlink, 1);
     }
 }

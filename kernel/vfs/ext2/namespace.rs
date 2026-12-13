@@ -21,6 +21,10 @@ pub(super) const UNLINK_FREE: u8 = 19;
 /// `sb.last_orphan` if it reaches 0), and updates parent/dest timestamps in one
 /// reversible JBD2 metadata transaction.
 pub(super) const RENAME_OVERWRITE: u8 = 22;
+/// Single-transaction journaled hard-link creation: inserts a new directory
+/// entry pointing to an existing non-directory inode, increments its
+/// `links_count`, and updates parent/child timestamps.
+pub(super) const HARD_LINK: u8 = 23;
 const RENAME_OVERWRITE_EXTRA_LEN: usize = 14;
 const CHILD_OFFSET: usize = ZERO_INTENT_FILE_RENAME_END;
 const HEAD_OFFSET: usize = CHILD_OFFSET + size_of::<Ext2InodeRaw>();
@@ -37,7 +41,7 @@ const _: () = assert!(INTENT_END <= 1024);
 pub(super) fn is_kind(kind: u8) -> bool {
     matches!(
         kind,
-        UNLINK | INODE_FREE | ORPHAN_ALLOC | PUBLISH | UNLINK_FREE | RENAME_OVERWRITE
+        UNLINK | INODE_FREE | ORPHAN_ALLOC | PUBLISH | UNLINK_FREE | RENAME_OVERWRITE | HARD_LINK
     )
 }
 
@@ -489,6 +493,11 @@ impl NamespacePlan {
                     parent.links_count =
                         parent.links_count.checked_sub(1).ok_or(FsError::Invalid)?;
                 }
+            } else if i.kind == HARD_LINK {
+                if dir || child.links_count == 0 || child.links_count >= 32000 || child.dtime != 0 {
+                    return Err(FsError::Invalid);
+                }
+                child.links_count += 1;
             } else {
                 if child.links_count != 0 || x.old_head != i.new_ino {
                     return Err(FsError::Invalid);
@@ -540,7 +549,8 @@ impl NamespacePlan {
                 || previous_len % 4 != 0
                 || previous >= off
                 || (removing && previous.checked_add(previous_len) != Some(off))
-                || (i.kind == PUBLISH && previous.checked_add(previous_len) != off.checked_add(len))
+                || (matches!(i.kind, PUBLISH | HARD_LINK)
+                    && previous.checked_add(previous_len) != off.checked_add(len))
             {
                 return Err(FsError::Invalid);
             }
@@ -563,7 +573,8 @@ impl NamespacePlan {
         } else {
             None
         };
-        let directory_home = (removing || i.kind == PUBLISH) && home == i.physical;
+        let directory_home =
+            (removing || matches!(i.kind, PUBLISH | HARD_LINK)) && home == i.physical;
         let dest_dir_home = ro_dest.is_some_and(|ro| home == ro.dest_dir_block);
         if directory_home {
             validate_dir_edit(self, bytes, !forward)?;
@@ -824,7 +835,7 @@ impl NamespacePlan {
 fn validate_dir_edit(plan: &NamespacePlan, bytes: &[u8], post: bool) -> Result<(), FsError> {
     let i = &plan.intent;
     let x = &i.namespace;
-    let present = post == (i.kind == PUBLISH);
+    let present = post == matches!(i.kind, PUBLISH | HARD_LINK);
     let mut offset = 0usize;
     let mut previous = NO_PREVIOUS;
     let mut previous_length = 0u16;
@@ -1913,6 +1924,152 @@ impl Ext2Fs {
             Err(failure) => Err(failure.error),
         }
     }
+
+    /// Single-transaction journaled hard-link creation (`link(2)` / `linkat(2)`):
+    /// inserts `name` in `parent` pointing to existing non-directory `target`,
+    /// increments `target.links_count`, and updates parent/target timestamps.
+    pub(super) fn link_namespace(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        target: &Arc<dyn Inode>,
+    ) -> Result<(), FsError> {
+        valid_name(name)?;
+        self.ensure_io_healthy()?;
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let parent = parent
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .ok_or(FsError::Invalid)?;
+        let target = target
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .ok_or(FsError::Invalid)?;
+        if parent.fs_id != self.fs_id || target.fs_id != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let sb_snap = *self.superblock.read();
+        if target.ino == parent.ino
+            || target.ino < sb_snap.first_ino
+            || target.ino == sb_snap.journal_inum
+            || parent.ino == sb_snap.journal_inum
+        {
+            return Err(FsError::PermDenied);
+        }
+        let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
+        let _orphan = fs.orphan_lock.lock();
+        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let _parent_write = parent.write_lock.lock();
+        let mut parent_raw = parent.raw.write();
+        if parent_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
+            return Err(FsError::NotDir);
+        }
+        let _child_write = target.write_lock.lock();
+        let mut child_raw = target.raw.write();
+        let _meta = self.meta_lock.lock();
+        self.ensure_io_healthy()?;
+        if parent_raw.links_count == 0 || child_raw.links_count == 0 || child_raw.dtime != 0 {
+            return Err(FsError::NotFound);
+        }
+        let child_type = child_raw.mode & EXT2_S_IFMT;
+        if child_type == EXT2_S_IFDIR {
+            return Err(FsError::PermDenied);
+        }
+        let dirent_ft = match child_type {
+            EXT2_S_IFREG => EXT2_FT_REG_FILE,
+            EXT2_S_IFLNK => EXT2_FT_SYMLINK,
+            _ => return Err(FsError::NotSupported),
+        };
+        self.check_directory_shape(&parent_raw)?;
+        if parent_raw.flags & EXT2_IMMUTABLE_FL != 0
+            || child_raw.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
+        {
+            return Err(FsError::PermDenied);
+        }
+        if parent_raw.flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        if child_raw.links_count >= 32000 {
+            return Err(FsError::NoSpace);
+        }
+        self.check_reclaim_layout(&child_raw)?;
+        self.namespace_tail_len()?;
+
+        let mut journal = self.journal.lock();
+        let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
+        let slot = match self.insertion_slot(&parent_raw, name, &mut scratch) {
+            Ok(slot) => slot,
+            Err(FsError::NoSpace) => {
+                self.grow_directory(parent, &mut parent_raw, journal, &mut scratch)?;
+                self.insertion_slot(&parent_raw, name, &mut scratch)?
+            }
+            Err(error) => return Err(error),
+        };
+
+        let old_head = self.superblock.read().last_orphan;
+        let now = TimeSpec::now().sec as u32;
+        let mut next_child = *child_raw;
+        next_child.links_count = next_child
+            .links_count
+            .checked_add(1)
+            .ok_or(FsError::NoSpace)?;
+        next_child.ctime = now;
+        let mut next_parent = *parent_raw;
+        next_parent.mtime = now;
+        next_parent.ctime = now;
+
+        let mut name_bytes = [0u8; 255];
+        name_bytes[..name.len()].copy_from_slice(name.as_bytes());
+        let intent = JournalCommitIntent {
+            kind: HARD_LINK,
+            metadata_count: 0,
+            inode_number: parent.ino,
+            file_block: u32::MAX,
+            physical: slot.home,
+            preimage_hashes: [[0; 32]; JOURNAL_MAX_METADATA_BLOCKS],
+            old_inode: *parent_raw,
+            new_ino: target.ino,
+            parent_ino: parent.ino,
+            rename_dir_off: slot.offset,
+            rename_rec_len: slot.length,
+            rename_old_name_len: name.len() as u8,
+            rename_old_name: name_bytes,
+            tree_level: 0,
+            namespace: NamespaceExtra {
+                old_child: *child_raw,
+                old_head,
+                predecessor: 0,
+                previous_offset: slot.previous,
+                previous_length: slot.previous_length,
+                file_type: self.disk_dirent_type(dirent_ft),
+                ..NamespaceExtra::default()
+            },
+        };
+        let mut plan = NamespacePlan::new(intent, next_child, next_parent);
+        plan.prepare(self, journal, &mut scratch)?;
+        let result = self.commit_metadata_transaction(
+            journal,
+            JournalMetadataPlan::Namespace(&plan),
+            &mut scratch,
+        );
+        if let Err(failure) = result {
+            if failure.poison {
+                self.io_faulted.store(true, Ordering::Release);
+            }
+            if !failure.committed {
+                return Err(failure.error);
+            }
+        }
+        *parent_raw = next_parent;
+        *child_raw = next_child;
+        target.sync_dirty_ts_after_metadata_change(next_child.ctime);
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => Err(failure.error),
+        }
+    }
 }
 
 impl Ext2Fs {
@@ -2443,7 +2600,8 @@ impl Ext2Fs {
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         let removing = matches!(intent.kind, UNLINK | UNLINK_FREE | RENAME_OVERWRITE);
-        if !removing && intent.kind != PUBLISH {
+        let inserting = matches!(intent.kind, PUBLISH | HARD_LINK);
+        if !removing && !inserting {
             return Ok(());
         }
         let ro_dest = if intent.kind == RENAME_OVERWRITE {
@@ -2473,7 +2631,7 @@ impl Ext2Fs {
         }
         for (is_post, images, expected) in [
             (false, pre, usize::from(removing)),
-            (true, post, usize::from(intent.kind == PUBLISH)),
+            (true, post, usize::from(inserting)),
         ] {
             let mut found = 0;
             let mut found_dest = 0;
