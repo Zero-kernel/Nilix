@@ -2121,6 +2121,18 @@ fn apply_home_node_range(
     home_node: i16,
 ) -> Result<(), SyscallError> {
     const MAX_MBIND_RANGES: usize = 64;
+    // Fast path: if `[start, end)` is already covered by a single existing
+    // policy range with the requested `home_node`, or matches an existing range
+    // identically, update in place with zero heap allocation.
+    for r in policies.as_mut_slice() {
+        if r.start == start && r.end == end {
+            r.home_node = home_node;
+            return Ok(());
+        }
+        if r.start <= start && r.end >= end && r.home_node == home_node {
+            return Ok(());
+        }
+    }
     let mut updated = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     let mut covered_spans = [(0usize, 0usize); MAX_MBIND_RANGES];
     let mut covered_cnt = 0usize;

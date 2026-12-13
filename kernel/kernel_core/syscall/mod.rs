@@ -485,8 +485,8 @@ fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
         92 | 93 | 94 | 117 | 119 | 129 | 141 | 175 | 234 | 313 | 317 | 321 => {
             [args[0], args[1], args[2], 0, 0, 0]
         }
-        // 4-arg: ptrace, reboot, rt_tgsigqueueinfo, pidfd_send_signal
-        101 | 169 | 297 | 424 => [args[0], args[1], args[2], args[3], 0, 0],
+        // 4-arg: ptrace, reboot, rt_tgsigqueueinfo, prlimit64, pidfd_send_signal
+        101 | 169 | 297 | 302 | 424 => [args[0], args[1], args[2], args[3], 0, 0],
         // 5-arg: mount, fchownat
         165 | 260 => [args[0], args[1], args[2], args[3], args[4], 0],
         _ => args,
@@ -2929,6 +2929,34 @@ fn try_dispatch_tier1_leaf(
                     None,
                     Some(&ext),
                 )
+            }
+        }
+        302 if arg0 == 0
+            && arg2 != 0
+            && arg3 == 0
+            && arg1 as u32 == crate::process::RLIMIT_NOFILE as u32 =>
+        {
+            let packed = slot.rlim_nofile_packed();
+            let cur_cached = packed as u32;
+            let max_cached = (packed >> 32) as u32;
+            let euid_egid = slot.euid_egid();
+            let tgid = slot.tgid();
+            if cur_cached == u32::MAX || max_cached == u32::MAX || !slot.verify_seqlock() {
+                return None;
+            }
+            let mut raw = [0u8; 16];
+            if crate::usercopy::copy_from_user_no_fault(&mut raw, arg2 as *const u8).is_err() {
+                return None;
+            }
+            let new_cur = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+            let new_max = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+            if new_cur == cur_cached as u64 && new_max == max_cached as u64 {
+                if audit::is_active() {
+                    emit_tier1_audit(cpu, 302, &args, tgid, euid_egid);
+                }
+                Ok(0)
+            } else {
+                return None;
             }
         }
         318 if arg1 <= 64 && arg2 == 0 => sys_getrandom(arg0 as *mut u8, arg1 as usize, 0),
