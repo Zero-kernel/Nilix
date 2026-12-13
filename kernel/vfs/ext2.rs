@@ -719,6 +719,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             start: 0,
             tail_logical: 0,
             pending_txs: 0,
+            clear_volatile: false,
             uuid: [0xA5; 16],
             feature_incompat: 0,
             superblock_image: Ext2BlockBuf::empty(),
@@ -5305,6 +5306,10 @@ struct Ext2Journal {
     tail_logical: u32,
     /// Number of committed-but-uncheckpointed transactions in the current epoch.
     pending_txs: usize,
+    /// True when an eager checkpoint wrote `s_start = 0` without a trailing
+    /// flush barrier on a coalescing device, so `shutdown_sync()` / `Drop`
+    /// must flush once to guarantee a clean journal on media.
+    clear_volatile: bool,
     uuid: [u8; 16],
     feature_incompat: u32,
     /// Cached logical block 0 (JBD2 superblock) so `write_journal_state`
@@ -5335,6 +5340,7 @@ impl Ext2Journal {
             start: 0,
             tail_logical: 0,
             pending_txs: 0,
+            clear_volatile: false,
             uuid: [0; 16],
             feature_incompat: 0,
             superblock_image: Ext2BlockBuf::empty(),
@@ -9667,6 +9673,7 @@ impl Ext2Fs {
             start,
             tail_logical: first,
             pending_txs: 0,
+            clear_volatile: false,
             uuid,
             feature_incompat,
             superblock_image,
@@ -16902,6 +16909,9 @@ impl Ext2Fs {
                     poison: true,
                 });
             }
+            journal.clear_volatile = false;
+        } else {
+            journal.clear_volatile = true;
         }
         journal.next_sequence = next_sequence;
         journal.start = 0;
@@ -17173,6 +17183,23 @@ impl Ext2Fs {
         journal.start = 0;
         journal.tail_logical = journal.first;
         journal.pending_txs = 0;
+        journal.clear_volatile = false;
+        Ok(())
+    }
+
+    fn flush_volatile_journal_clear(&self) -> Result<(), FsError> {
+        if self.dev.is_read_only() {
+            return Ok(());
+        }
+        let mut guard = self.journal.lock();
+        let Some(journal) = guard.as_mut() else {
+            return Ok(());
+        };
+        if !journal.clear_volatile {
+            return Ok(());
+        }
+        self.flush_with_retry()?;
+        journal.clear_volatile = false;
         Ok(())
     }
 
@@ -17278,6 +17305,7 @@ impl Drop for Ext2Fs {
         if !self.io_faulted.load(Ordering::Acquire) && !self.dev.is_read_only() {
             let _ = self.flush_all_dirty_inodes();
             let _ = self.checkpoint_pending_journal_locked();
+            let _ = self.flush_volatile_journal_clear();
         }
         crate::cache::invalidate_fs(self.fs_id);
     }
@@ -18259,14 +18287,7 @@ impl FileSystem for Ext2Fs {
     fn shutdown_sync(&self) -> Result<(), FsError> {
         self.sync()?;
         self.checkpoint_pending_journal_locked()?;
-        if !self.dev.is_read_only() {
-            // Ensure any un-barried `s_start = 0` journal superblock clear
-            // (such as an eager `BatchBlock` checkpoint whose clear write
-            // stayed un-flushed while active) is durable on coalescing
-            // devices before unmount/power-off so a subsequent read-only
-            // mount observes a clean journal.
-            self.flush_with_retry()?;
-        }
+        self.flush_volatile_journal_clear()?;
         self.ensure_io_healthy()
     }
 
@@ -21899,14 +21920,11 @@ impl Ext2Inode {
             return Err(error);
         }
 
-        for page in pages.iter().take(written) {
-            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
-            self.publish_cached_write_inner(
-                p_off,
-                page.frame.as_slice(),
-                false,
-                !preserve_mapped_cache,
-            );
+        if !preserve_mapped_cache {
+            for page in pages.iter().take(written) {
+                let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+                self.publish_cached_write_inner(p_off, page.frame.as_slice(), false, true);
+            }
         }
         if deferred_nomem {
             return Ok(BatchFlushStep::CommittedThenFailed {
@@ -22018,6 +22036,21 @@ impl Ext2Inode {
                 .first
                 .checked_add(tx_blocks)
                 .is_none_or(|end| end > journal_ref.max_len)
+            {
+                return Ok(BatchFlushStep::NotEligible);
+            }
+            // When a delayed epoch is already active and can still absorb a
+            // direct allocation without forcing an eager checkpoint, fall back
+            // to the single-block `DirectAllocation` path so a pre-submission
+            // `NoMem` on an otherwise-unnecessary checkpoint cannot poison the
+            // mount and drop buffered writes.
+            if mapping_block.is_none()
+                && journal_ref.pending_txs > 0
+                && journal_ref.pending_txs < PENDING_CHECKPOINT_MAX_TXS
+                && journal_ref
+                    .tail_logical
+                    .checked_add(tx_blocks)
+                    .is_some_and(|end| end <= journal_ref.max_len)
             {
                 return Ok(BatchFlushStep::NotEligible);
             }
@@ -22301,15 +22334,17 @@ impl Ext2Inode {
         *raw_guard = next_raw;
         let logical_size = self.size.load(Ordering::Acquire).max(published_size);
         self.size.store(logical_size, Ordering::Release);
-        for page in pages.iter().take(alloc_count) {
-            let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
-            let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
-            self.publish_cached_write_inner(
-                p_off,
-                &page.frame.as_slice()[..p_len],
-                false,
-                !preserve_mapped_cache,
-            );
+        if !preserve_mapped_cache {
+            for page in pages.iter().take(alloc_count) {
+                let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
+                let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
+                self.publish_cached_write_inner(
+                    p_off,
+                    &page.frame.as_slice()[..p_len],
+                    false,
+                    true,
+                );
+            }
         }
         if let Some(failure) = tx_failure {
             if failure.poison {
