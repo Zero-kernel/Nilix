@@ -4817,25 +4817,17 @@ fn try_dispatch_tier1_leaf(
                 Err(SyscallError::EFAULT)
             } else {
                 let mut raw = [0u8; 16];
-                if crate::usercopy::copy_from_user_safe_on_cpu(
-                    cpu,
-                    pid,
-                    &mut raw,
-                    arg0 as *const u8,
-                )
-                .is_err()
-                {
-                    Err(SyscallError::EFAULT)
+                if crate::usercopy::copy_from_user_no_fault(&mut raw, arg0 as *const u8).is_err() {
+                    return None;
+                }
+                let tv_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                let tv_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                    Err(SyscallError::EINVAL)
+                } else if tv_sec == 0 && tv_nsec == 0 {
+                    Ok(0)
                 } else {
-                    let tv_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
-                    let tv_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
-                    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
-                        Err(SyscallError::EINVAL)
-                    } else if tv_sec == 0 && tv_nsec == 0 {
-                        Ok(0)
-                    } else {
-                        return None;
-                    }
+                    return None;
                 }
             }
         }
@@ -4848,25 +4840,17 @@ fn try_dispatch_tier1_leaf(
                 Err(SyscallError::EFAULT)
             } else {
                 let mut raw = [0u8; 16];
-                if crate::usercopy::copy_from_user_safe_on_cpu(
-                    cpu,
-                    pid,
-                    &mut raw,
-                    arg2 as *const u8,
-                )
-                .is_err()
-                {
-                    Err(SyscallError::EFAULT)
+                if crate::usercopy::copy_from_user_no_fault(&mut raw, arg2 as *const u8).is_err() {
+                    return None;
+                }
+                let tv_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                let tv_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+                if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
+                    Err(SyscallError::EINVAL)
+                } else if tv_sec == 0 && tv_nsec == 0 {
+                    Ok(0)
                 } else {
-                    let tv_sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
-                    let tv_nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
-                    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
-                        Err(SyscallError::EINVAL)
-                    } else if tv_sec == 0 && tv_nsec == 0 {
-                        Ok(0)
-                    } else {
-                        return None;
-                    }
+                    return None;
                 }
             }
         }
@@ -5299,63 +5283,39 @@ fn try_dispatch_tier1_leaf(
                         let addr = path_ptr as usize;
                         let probe_len = (4096 - (addr & 0xfff)).min(64);
                         let mut buf = [0u8; 64];
-                        if crate::usercopy::copy_from_user_safe_on_cpu(
-                            cpu,
-                            pid,
-                            &mut buf[..probe_len],
-                            path_ptr,
-                        )
-                        .is_ok()
+                        if crate::usercopy::copy_from_user_no_fault(&mut buf[..probe_len], path_ptr)
+                            .is_err()
                         {
-                            if let Some(nul) = buf[..probe_len].iter().position(|&b| b == 0) {
-                                if nul == 0 {
-                                    Err(SyscallError::ENOENT)
-                                } else if buf[0] == b'/' {
-                                    if let Ok(path_str) = core::str::from_utf8(&buf[..nul]) {
-                                        if let Some(cb) = get_vfs_fast_abs_callbacks() {
-                                            match (cb.fast_stat_at)(
-                                                None,
-                                                path_str,
-                                                true,
-                                                euid,
-                                                egid,
-                                                slot.event_seq,
-                                            ) {
-                                                Err(e) => Err(e),
-                                                Ok(_) if syscall_num == 167 => {
-                                                    sys_swapon(path_ptr, arg1 as i32)
-                                                }
-                                                Ok(_) => sys_swapoff(path_ptr),
-                                            }
-                                        } else if syscall_num == 167 {
-                                            sys_swapon(path_ptr, arg1 as i32)
-                                        } else {
-                                            sys_swapoff(path_ptr)
-                                        }
-                                    } else if syscall_num == 167 {
-                                        sys_swapon(path_ptr, arg1 as i32)
-                                    } else {
-                                        sys_swapoff(path_ptr)
-                                    }
-                                } else if syscall_num == 167 {
-                                    sys_swapon(path_ptr, arg1 as i32)
-                                } else {
-                                    sys_swapoff(path_ptr)
-                                }
-                            } else if syscall_num == 167 {
-                                sys_swapon(path_ptr, arg1 as i32)
-                            } else {
-                                sys_swapoff(path_ptr)
-                            }
-                        } else if syscall_num == 167 {
-                            sys_swapon(path_ptr, arg1 as i32)
-                        } else {
-                            sys_swapoff(path_ptr)
+                            return None;
                         }
-                    } else if syscall_num == 167 {
-                        sys_swapon(path_ptr, arg1 as i32)
+                        let Some(nul) = buf[..probe_len].iter().position(|&b| b == 0) else {
+                            return None;
+                        };
+                        if nul == 0 {
+                            Err(SyscallError::ENOENT)
+                        } else if buf[0] == b'/' {
+                            let Ok(path_str) = core::str::from_utf8(&buf[..nul]) else {
+                                return None;
+                            };
+                            let Some(cb) = get_vfs_fast_abs_callbacks() else {
+                                return None;
+                            };
+                            match (cb.fast_stat_at)(
+                                None,
+                                path_str,
+                                true,
+                                euid,
+                                egid,
+                                slot.event_seq,
+                            ) {
+                                Err(e) => Err(e),
+                                Ok(_) => return None,
+                            }
+                        } else {
+                            return None;
+                        }
                     } else {
-                        sys_swapoff(path_ptr)
+                        return None;
                     }
                 }
                 170 | 171 => {
