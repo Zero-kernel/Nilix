@@ -22171,6 +22171,24 @@ impl Ext2Inode {
         if alloc_count < 2 {
             return Ok(BatchFlushStep::NotEligible);
         }
+        // If a direct allocation batch only covers a prefix of the remaining
+        // direct dirty pages (for example, sparse direct pages `[0, 1, 3]` or
+        // a nearly full block group) and the delayed `DirectAllocation` path
+        // can still absorb a direct transaction without checkpointing, fall
+        // back so an eager batch checkpoint cannot poison the mount on a
+        // pre-submission `NoMem` and drop the remaining direct writes.
+        if mapping_block.is_none()
+            && alloc_count < pages.len()
+            && (pages[alloc_count].block_index as usize) < EXT2_NDIR_BLOCKS
+            && u64::from(pages[alloc_count].block_index) * (PAGE_SIZE as u64) < saved_logical_size
+            && journal_ref.pending_txs < PENDING_CHECKPOINT_MAX_TXS
+            && journal_ref
+                .tail_logical
+                .checked_add(tx_blocks)
+                .is_some_and(|end| end <= journal_ref.max_len)
+        {
+            return Ok(BatchFlushStep::NotEligible);
+        }
         let alloc_u32 = u32::try_from(alloc_count).map_err(|_| FsError::Invalid)?;
         if fs.check_allocation_budget(alloc_u32).is_err() {
             return Ok(BatchFlushStep::NotEligible);
