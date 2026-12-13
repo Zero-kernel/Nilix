@@ -113,6 +113,7 @@ struct OpenPathCacheEntry {
     gid: u32,
     path_len: u8,
     follow: bool,
+    all_volatile: bool,
     path: [u8; OPEN_PATH_CACHE_MAX_LEN],
     mount: Arc<Mount>,
     inode: Arc<dyn Inode>,
@@ -502,6 +503,7 @@ pub(crate) fn clear_open_path_cache() {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn probe_open_path_cache(
     topology_seq: u64,
@@ -511,6 +513,7 @@ fn probe_open_path_cache(
     uid: u32,
     gid: u32,
     follow: bool,
+    require_all_volatile: bool,
     name: &str,
 ) -> Option<ResolvedPath> {
     let cpu = open_path_cache_cpu();
@@ -523,6 +526,7 @@ fn probe_open_path_cache(
     for entry in bank.slots.iter().flatten() {
         if entry.path_len as usize == len
             && entry.follow == follow
+            && (!require_all_volatile || entry.all_volatile)
             && entry.topology_seq == topology_seq
             && entry.view_epoch == view_epoch
             && entry.root_mount_id == root_mount_id
@@ -551,6 +555,7 @@ fn insert_open_path_cache(
     uid: u32,
     gid: u32,
     follow: bool,
+    all_volatile: bool,
     name: &str,
     resolved: &ResolvedPath,
 ) {
@@ -573,6 +578,7 @@ fn insert_open_path_cache(
         gid,
         path_len: bytes.len() as u8,
         follow,
+        all_volatile,
         path: path_buf,
         mount: Arc::clone(&resolved.mount),
         inode: Arc::clone(&resolved.inode),
@@ -4212,6 +4218,18 @@ impl Vfs {
         euid: u32,
         egid: u32,
     ) -> Result<Option<ResolvedPath>, FsError> {
+        Self::resolve_abs_root_cached_with_mode(view, name, final_link, euid, egid, false)
+    }
+
+    #[inline]
+    fn resolve_abs_root_cached_with_mode(
+        view: &MountView,
+        name: &str,
+        final_link: FinalLink,
+        euid: u32,
+        egid: u32,
+        require_all_volatile: bool,
+    ) -> Result<Option<ResolvedPath>, FsError> {
         let follow = matches!(final_link, FinalLink::Follow);
         let cache_ok = name.starts_with('/')
             && !name.ends_with('/')
@@ -4228,6 +4246,7 @@ impl Vfs {
                     euid,
                     egid,
                     follow,
+                    require_all_volatile,
                     name,
                 ) {
                     return Ok(Some(hit));
@@ -4252,7 +4271,7 @@ impl Vfs {
                         }
                     }
                 }
-                let Some((resolved, all_static)) =
+                let Some((resolved, all_static, all_volatile)) =
                     path::resolve_abs_root_fast_tracked(view, name, final_link, euid, egid)?
                 else {
                     return Ok(None);
@@ -4266,6 +4285,7 @@ impl Vfs {
                         euid,
                         egid,
                         follow,
+                        all_volatile,
                         name,
                         &resolved,
                     );
@@ -4331,6 +4351,7 @@ impl Vfs {
                 euid,
                 egid,
                 follow,
+                false,
                 name,
             ) {
                 active.clear_expire_mark();
@@ -4341,7 +4362,7 @@ impl Vfs {
                 inode: handle.inode().clone(),
                 epoch: view.epoch,
             };
-            let Some((resolved, all_static)) =
+            let Some((resolved, all_static, all_volatile)) =
                 path::resolve_rel_base_fast_tracked(view, base, name, final_link, euid, egid)?
             else {
                 return Ok(None);
@@ -4355,6 +4376,7 @@ impl Vfs {
                     euid,
                     egid,
                     follow,
+                    all_volatile,
                     name,
                     &resolved,
                 );
@@ -4367,7 +4389,7 @@ impl Vfs {
             epoch: view.epoch,
         };
         path::resolve_rel_base_fast_tracked(view, base, name, final_link, euid, egid)
-            .map(|opt| opt.map(|(resolved, _)| resolved))
+            .map(|opt| opt.map(|(resolved, _, _)| resolved))
     }
 
     /// Lockless seqlock-validated `OPEN_PATH_CACHE` probe (zero `topology::read()`,
@@ -4383,6 +4405,7 @@ impl Vfs {
         euid: u32,
         egid: u32,
         event_seq: u64,
+        require_all_volatile: bool,
     ) -> Option<ResolvedPath> {
         if name.is_empty()
             || name.ends_with('/')
@@ -4431,6 +4454,7 @@ impl Vfs {
             euid,
             egid,
             follow,
+            require_all_volatile,
             name,
         )?;
         if !topology::validate_rcu_walk(topo_seq)
@@ -4498,7 +4522,7 @@ impl Vfs {
         // mountpoint-crossing hot paths like `/tmp/...` with zero topology/view
         // locks and zero failed RCU-walk overhead).
         let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
-            table, dir_fd, name, final_link, euid, egid, event_seq,
+            table, dir_fd, name, final_link, euid, egid, event_seq, false,
         ) {
             Some(r)
         } else if !table.rcu_has_transitions() {
@@ -4585,7 +4609,7 @@ impl Vfs {
             FinalLink::Return
         };
         let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
-            table, dir_fd, name, final_link, euid, egid, event_seq,
+            table, dir_fd, name, final_link, euid, egid, event_seq, false,
         ) {
             Some(r)
         } else if !table.rcu_has_transitions() {
@@ -4761,9 +4785,9 @@ impl Vfs {
                 }
             }
         }
-        // Lockless seqlock-validated `OPEN_PATH_CACHE` probe first (handles
-        // mountpoint-crossing hot paths like `/tmp/...` with zero topology/view
-        // locks and zero path walk).
+        // Lockless seqlock-validated `OPEN_PATH_CACHE` probe first (only for
+        // all-volatile mount chains where persistent `io_faulted` cannot occur,
+        // preserving `EIO` from `lookup_cached` on unhealthy ext2/ext4 mounts).
         let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
             table,
             None,
@@ -4772,6 +4796,7 @@ impl Vfs {
             euid,
             egid,
             event_seq,
+            true,
         ) {
             Some(r)
         } else if !table.rcu_has_transitions() {
@@ -4784,7 +4809,8 @@ impl Vfs {
                 egid,
                 event_seq,
             ) {
-                path::RcuWalkOutcome::Found(r) => Some(r),
+                path::RcuWalkOutcome::Found(r) if r.mount.fs.is_volatile_noop_fsync() => Some(r),
+                path::RcuWalkOutcome::Found(_) => None,
                 path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
                 path::RcuWalkOutcome::Err(err) => return Err(err),
                 path::RcuWalkOutcome::Fallback => None,
@@ -4800,7 +4826,14 @@ impl Vfs {
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
                 return Ok(None);
             }
-            match Self::resolve_fast_cached(&view, None, name, FinalLink::Follow, euid, egid)? {
+            match Self::resolve_abs_root_cached_with_mode(
+                &view,
+                name,
+                FinalLink::Follow,
+                euid,
+                egid,
+                true,
+            )? {
                 Some(r) => r,
                 None => return Ok(None),
             }
@@ -4849,7 +4882,7 @@ impl Vfs {
             FinalLink::Follow
         };
         let fast_resolved = if let Some(r) = Self::try_probe_open_path_cache_fast(
-            table, dir_fd, name, final_link, euid, egid, event_seq,
+            table, dir_fd, name, final_link, euid, egid, event_seq, false,
         ) {
             Some(r)
         } else if !table.rcu_has_transitions() {
@@ -6269,6 +6302,7 @@ impl Vfs {
                                 context.uid,
                                 context.gid,
                                 matches!(final_link, FinalLink::Follow),
+                                false,
                                 name,
                             ) {
                                 let (st, g) = check_file(&hit)?;
@@ -6298,6 +6332,7 @@ impl Vfs {
                                         context.uid,
                                         context.gid,
                                         matches!(final_link, FinalLink::Follow),
+                                        false,
                                         name,
                                         &resolved_path,
                                     );

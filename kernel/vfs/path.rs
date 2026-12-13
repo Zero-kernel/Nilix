@@ -1444,6 +1444,7 @@ fn try_get_rcu_root_cached(
         && entry.epoch == epoch
         && entry.dir_meta_gen == dir_meta_gen
         && !entry.mount.is_detached()
+        && entry.mount.fs.is_cache_healthy()
     {
         Some((Arc::clone(&entry.mount), entry.root_ino, entry.root_dac))
     } else {
@@ -3084,20 +3085,24 @@ pub(crate) fn resolve_abs_root_fast(
     egid: u32,
 ) -> Result<Option<ResolvedPath>, FsError> {
     resolve_abs_root_fast_tracked(view, input, final_link, euid, egid)
-        .map(|opt| opt.map(|(resolved, _)| resolved))
+        .map(|opt| opt.map(|(resolved, _, _)| resolved))
 }
 
-/// Like [`resolve_abs_root_fast`], additionally returning `true` iff every
-/// visited mount (root and every mount crossing) belonged to a static
-/// VFS-serialized filesystem (`ramfs` / `ext2`) whose entries are safe to cache
-/// in `OPEN_PATH_CACHE`.
+/// Like [`resolve_abs_root_fast`], additionally returning `(all_static, all_volatile)`:
+/// - `all_static`: `true` iff every visited mount (root and every mount crossing)
+///   belonged to a static VFS-serialized filesystem (`ramfs` / `ext2` / `ext4`)
+///   whose entries are safe to cache in `OPEN_PATH_CACHE`.
+/// - `all_volatile`: `true` iff every visited mount along the path is a volatile
+///   in-memory filesystem (`is_volatile_noop_fsync()`) that cannot experience
+///   persistent I/O faults (`io_faulted`), making cached `statfs` lookups safe
+///   without re-walking traversed mounts.
 pub(crate) fn resolve_abs_root_fast_tracked(
     view: &MountView,
     input: &str,
     final_link: FinalLink,
     euid: u32,
     egid: u32,
-) -> Result<Option<(ResolvedPath, bool)>, FsError> {
+) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
     if !input.starts_with('/') {
         return Ok(None);
     }
@@ -3116,7 +3121,7 @@ pub(crate) fn resolve_rel_base_fast_tracked(
     final_link: FinalLink,
     euid: u32,
     egid: u32,
-) -> Result<Option<(ResolvedPath, bool)>, FsError> {
+) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
     if input.is_empty() || input.starts_with('/') {
         return Ok(None);
     }
@@ -3131,9 +3136,10 @@ fn resolve_from_start_fast_tracked(
     final_link: FinalLink,
     euid: u32,
     egid: u32,
-) -> Result<Option<(ResolvedPath, bool)>, FsError> {
+) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
     current.mount.clear_expire_mark();
     let mut all_static = is_static_topology_fs(&current.mount.fs);
+    let mut all_volatile = current.mount.fs.is_volatile_noop_fsync();
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut cursor = 0usize;
@@ -3151,7 +3157,7 @@ fn resolve_from_start_fast_tracked(
             if bytes[len - 1] == b'/' && !current.inode.is_dir() {
                 return Err(FsError::NotDir);
             }
-            return Ok(Some((current, all_static)));
+            return Ok(Some((current, all_static, all_volatile)));
         }
         if current.mount.fs.is_userspace_blocking() {
             return Ok(None);
@@ -3204,7 +3210,7 @@ fn resolve_from_start_fast_tracked(
             if is_last && !trailing_slash && matches!(final_link, FinalLink::Return) {
                 current.inode = inode;
                 current.epoch = view.epoch;
-                return Ok(Some((current, all_static)));
+                return Ok(Some((current, all_static, all_volatile)));
             }
             return Ok(None);
         }
@@ -3251,6 +3257,7 @@ fn resolve_from_start_fast_tracked(
                         return Ok(None);
                     }
                     all_static &= is_static_topology_fs(&current.mount.fs);
+                    all_volatile &= current.mount.fs.is_volatile_noop_fsync();
                 }
             }
         }
