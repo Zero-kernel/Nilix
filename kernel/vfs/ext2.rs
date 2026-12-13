@@ -18259,6 +18259,14 @@ impl FileSystem for Ext2Fs {
     fn shutdown_sync(&self) -> Result<(), FsError> {
         self.sync()?;
         self.checkpoint_pending_journal_locked()?;
+        if !self.dev.is_read_only() {
+            // Ensure any un-barried `s_start = 0` journal superblock clear
+            // (such as an eager `BatchBlock` checkpoint whose clear write
+            // stayed un-flushed while active) is durable on coalescing
+            // devices before unmount/power-off so a subsequent read-only
+            // mount observes a clean journal.
+            self.flush_with_retry()?;
+        }
         self.ensure_io_healthy()
     }
 
@@ -25642,5 +25650,25 @@ mod ext2_fastpath_tests {
             assert_eq!(rfile.stat().unwrap().size, 0);
             assert_eq!(remount.superblock.read().free_blocks_count, initial_free);
         }
+
+        // 4) Writing two adjacent dirty pages to an empty file and calling
+        // `shutdown_sync()` directly (with no intervening `sync()`) must make
+        // the `s_start = 0` journal clear durable on coalescing devices.
+        for i in 0..2 {
+            page_buf.fill((i as u8).wrapping_mul(41).wrapping_add(11));
+            assert_eq!(
+                file.write_buffered_at((i * PAGE_SIZE) as u64, &page_buf),
+                Ok(PAGE_SIZE)
+            );
+        }
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        let snap_shutdown = dev.durable_snapshot();
+        let jsb_off = JOURNAL_FIRST_PHYS as usize * BLK;
+        let s_start_after_shutdown =
+            read_be_u32(&snap_shutdown[jsb_off..jsb_off + BLK], 28).unwrap();
+        assert_eq!(
+            s_start_after_shutdown, 0,
+            "shutdown_sync() must make s_start == 0 durable after batched direct alloc"
+        );
     }
 }
