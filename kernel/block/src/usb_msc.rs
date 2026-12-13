@@ -47,13 +47,32 @@ const SCSI_PDT_CDROM: u8 = 0x05;
 /// Maximum single BOT data-stage transfer size (32 KiB).
 const USB_MSC_MAX_XFER_BYTES: usize = 32 * 1024;
 
+/// Outcome of a single USB Bulk-IN or Bulk-OUT transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbBulkError {
+    /// Endpoint returned a USB STALL handshake (recoverable via ClearFeature HALT).
+    Stalled,
+    /// Non-STALL transport error.
+    Other(BlockError),
+}
+
+impl From<BlockError> for UsbBulkError {
+    #[inline]
+    fn from(err: BlockError) -> Self {
+        Self::Other(err)
+    }
+}
+
 /// Low-level USB Bulk-IN / Bulk-OUT endpoint transport for a Mass Storage
 /// Bulk-Only Transport interface.
 pub trait UsbBulkTransport: Send + Sync {
     /// Transmit `data` over the Bulk-OUT endpoint, returning bytes transferred.
-    fn bulk_out(&self, data: &[u8]) -> Result<usize, BlockError>;
+    fn bulk_out(&self, data: &[u8]) -> Result<usize, UsbBulkError>;
     /// Receive into `buf` from the Bulk-IN endpoint, returning bytes transferred.
-    fn bulk_in(&self, buf: &mut [u8]) -> Result<usize, BlockError>;
+    fn bulk_in(&self, buf: &mut [u8]) -> Result<usize, UsbBulkError>;
+    /// Clear a USB STALL (endpoint HALT) condition on Bulk-IN (`dir_in == true`)
+    /// or Bulk-OUT (`dir_in == false`) per USB BOT §6.7.2.
+    fn clear_endpoint_halt(&self, dir_in: bool) -> Result<(), BlockError>;
     /// Execute USB BOT Bulk-Only Mass Storage Reset Recovery (BOMSR + ClearFeature HALT).
     fn reset_recovery(&self) -> Result<(), BlockError>;
 }
@@ -139,6 +158,13 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                             Ok(n) if n <= buf.len() => {
                                 transferred = n;
                             }
+                            Err(UsbBulkError::Stalled) => {
+                                // USB BOT §6.7.2: clear Bulk-IN halt and proceed to read CSW.
+                                if self.transport.clear_endpoint_halt(true).is_err() {
+                                    self.trigger_reset_recovery();
+                                    return Err(BotError::Block(BlockError::Io));
+                                }
+                            }
                             _ => {
                                 self.trigger_reset_recovery();
                                 return Err(BotError::Block(BlockError::Io));
@@ -154,6 +180,13 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                             Ok(n) if n <= src.len() => {
                                 transferred = n;
                             }
+                            Err(UsbBulkError::Stalled) => {
+                                // USB BOT §6.7.3: clear Bulk-OUT halt and proceed to read CSW.
+                                if self.transport.clear_endpoint_halt(false).is_err() {
+                                    self.trigger_reset_recovery();
+                                    return Err(BotError::Block(BlockError::Io));
+                                }
+                            }
                             _ => {
                                 self.trigger_reset_recovery();
                                 return Err(BotError::Block(BlockError::Io));
@@ -164,9 +197,24 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
             }
         }
 
+        // USB BOT §6.7.2: if the first CSW read returns STALL, clear Bulk-IN
+        // HALT and retry reading the CSW once before performing Reset Recovery.
         let mut csw_raw = [0u8; USB_MSC_CSW_LEN];
         match self.transport.bulk_in(&mut csw_raw) {
             Ok(n) if n == USB_MSC_CSW_LEN => {}
+            Err(UsbBulkError::Stalled) => {
+                if self.transport.clear_endpoint_halt(true).is_err() {
+                    self.trigger_reset_recovery();
+                    return Err(BotError::Block(BlockError::Io));
+                }
+                match self.transport.bulk_in(&mut csw_raw) {
+                    Ok(n) if n == USB_MSC_CSW_LEN => {}
+                    _ => {
+                        self.trigger_reset_recovery();
+                        return Err(BotError::Block(BlockError::Io));
+                    }
+                }
+            }
             _ => {
                 self.trigger_reset_recovery();
                 return Err(BotError::Block(BlockError::Io));
@@ -636,6 +684,8 @@ mod tests {
         unit_attention: bool,
         sync_count: usize,
         reset_count: usize,
+        clear_halt_count: usize,
+        stall_next_csw: bool,
         fail_reset: bool,
         cbw_count: usize,
         fault: FaultMode,
@@ -668,6 +718,8 @@ mod tests {
                     unit_attention,
                     sync_count: 0,
                     reset_count: 0,
+                    clear_halt_count: 0,
+                    stall_next_csw: false,
                     fail_reset: false,
                     cbw_count: 0,
                     fault: FaultMode::None,
@@ -680,7 +732,7 @@ mod tests {
 
     impl UsbBulkTransport for MockUsbBotTransport {
         // lint-fallible-fn: INFALLIBLE-OK(hosted unit test mock transport)
-        fn bulk_out(&self, data: &[u8]) -> Result<usize, BlockError> {
+        fn bulk_out(&self, data: &[u8]) -> Result<usize, UsbBulkError> {
             let mut st = self.inner.lock();
             if let Some((lba, cnt, tag)) = st.pending_write.take() {
                 let off = (lba as usize) * (st.sector_size as usize);
@@ -780,15 +832,25 @@ mod tests {
             Ok(data.len())
         }
 
-        fn bulk_in(&self, buf: &mut [u8]) -> Result<usize, BlockError> {
+        fn bulk_in(&self, buf: &mut [u8]) -> Result<usize, UsbBulkError> {
             let mut st = self.inner.lock();
+            if st.stall_next_csw && buf.len() == USB_MSC_CSW_LEN {
+                st.stall_next_csw = false;
+                return Err(UsbBulkError::Stalled);
+            }
             if st.in_queue.is_empty() {
-                return Err(BlockError::Io);
+                return Err(UsbBulkError::Other(BlockError::Io));
             }
             let pkt = st.in_queue.remove(0);
             let n = pkt.len().min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok(n)
+        }
+
+        fn clear_endpoint_halt(&self, _dir_in: bool) -> Result<(), BlockError> {
+            let mut st = self.inner.lock();
+            st.clear_halt_count += 1;
+            Ok(())
         }
 
         fn reset_recovery(&self) -> Result<(), BlockError> {
@@ -890,6 +952,13 @@ mod tests {
         // Once reset_recovery succeeds, transport resumes cleanly.
         state_ref.lock().fail_reset = false;
         assert_eq!(dev.read_sync(0, &mut sec), Ok(512));
+        assert_eq!(state_ref.lock().reset_count, 5);
+
+        // Recoverable Bulk-IN STALL on first CSW read clears halt and succeeds
+        // without triggering full Reset Recovery.
+        state_ref.lock().stall_next_csw = true;
+        assert_eq!(dev.read_sync(0, &mut sec), Ok(512));
+        assert_eq!(state_ref.lock().clear_halt_count, 1);
         assert_eq!(state_ref.lock().reset_count, 5);
     }
 }

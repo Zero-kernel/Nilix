@@ -12,7 +12,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{addr_of, read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use iommu::IommuError;
@@ -763,6 +763,8 @@ struct AhciHba {
     iommu_attached: bool,
     ecam_pinned: AtomicBool,
     quarantined: AtomicBool,
+    active_ports: AtomicUsize,
+    pci_disabled: AtomicBool,
 }
 
 // SAFETY: `abar_virt` is valid for the lifetime of `self.abar_mapping` (only
@@ -770,11 +772,31 @@ struct AhciHba {
 unsafe impl Send for AhciHba {}
 unsafe impl Sync for AhciHba {}
 
+impl AhciHba {
+    /// Disable PCI MSE/BME once when no active ports remain on this HBA.
+    fn disable_pci_once(&self) {
+        if !self.pci_disabled.swap(true, Ordering::AcqRel) {
+            if !pcie::disable_memory_and_bus_master(self.bdf) {
+                self.quarantined.store(true, Ordering::Release);
+            }
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Retire one configured port. When the last active port retires, shut down
+    /// PCI MSE/BME immediately even if the failing device's `Arc<AhciHba>` will
+    /// be deliberately leaked for DMA quarantine by `ProbedBlockDevice::drop`.
+    fn retire_port(&self) {
+        if self.active_ports.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.disable_pci_once();
+        }
+    }
+}
+
 impl Drop for AhciHba {
     fn drop(&mut self) {
-        let pci_stopped = pcie::disable_memory_and_bus_master(self.bdf);
-        fence(Ordering::SeqCst);
-        let quiescent = !self.quarantined.load(Ordering::Acquire) && pci_stopped;
+        self.disable_pci_once();
+        let quiescent = !self.quarantined.load(Ordering::Acquire);
 
         let mut abar_guard = self.abar_mapping.lock();
         if quiescent {
@@ -799,6 +821,7 @@ struct AhciPortState {
     ctba_dma: Option<DmaBuffer>,
     io_bounce_dma: Option<DmaBuffer>,
     offline: bool,
+    retired: bool,
 }
 
 impl AhciPortState {
@@ -807,9 +830,11 @@ impl AhciPortState {
     /// Stops only `port` (leaving sibling ports on the same HBA unaffected). If
     /// `PxCMD.CR`/`PxCMD.FR` fail to clear, marks the shared HBA quarantined and
     /// leaks this port's DMA buffers so they are never recycled while live DMA
-    /// could still reference them.
+    /// could still reference them. When the last active port on the HBA retires,
+    /// PCI MSE/BME is disabled immediately regardless of quarantine leaks.
     fn quiesce_or_quarantine(&mut self, hba: &AhciHba, port: usize) -> bool {
         if self.offline
+            && self.retired
             && self.clb_dma.is_none()
             && self.fb_dma.is_none()
             && self.ctba_dma.is_none()
@@ -845,6 +870,10 @@ impl AhciPortState {
             if let Some(b) = self.clb_dma.take() {
                 core::mem::forget(b);
             }
+        }
+        if !self.retired {
+            self.retired = true;
+            hba.retire_port();
         }
         port_stopped
     }
@@ -1626,6 +1655,7 @@ fn alloc_port_dma_state(supports_64bit: bool) -> Result<AhciPortState, BlockErro
         ctba_dma: Some(ctba_dma),
         io_bounce_dma: Some(io_bounce_dma),
         offline: false,
+        retired: false,
     })
 }
 
@@ -1689,6 +1719,7 @@ fn probe_sata_port(
             ctba_dma: None,
             io_bounce_dma: None,
             offline: false,
+            retired: false,
         }),
     })
     .map_err(|_| BlockError::NoMem)?;
@@ -1700,6 +1731,7 @@ fn probe_sata_port(
         st.ctba_dma = pending.state.ctba_dma.take();
         st.io_bounce_dma = pending.state.io_bounce_dma.take();
         pending.state.offline = true;
+        pending.state.retired = true;
     }
 
     klog_always!(
@@ -1857,6 +1889,7 @@ fn probe_atapi_port(
             ctba_dma: None,
             io_bounce_dma: None,
             offline: false,
+            retired: false,
         }),
     })
     .map_err(|_| BlockError::NoMem)?;
@@ -1868,6 +1901,7 @@ fn probe_atapi_port(
         st.ctba_dma = pending.state.ctba_dma.take();
         st.io_bounce_dma = pending.state.io_bounce_dma.take();
         pending.state.offline = true;
+        pending.state.retired = true;
     }
 
     klog_always!(
@@ -2061,6 +2095,8 @@ fn init_ahci_controller(
         iommu_attached,
         ecam_pinned: AtomicBool::new(false),
         quarantined: AtomicBool::new(false),
+        active_ports: AtomicUsize::new(0),
+        pci_disabled: AtomicBool::new(false),
     })
     .map_err(|_| BlockError::NoMem)?;
     *hba.abar_mapping.lock() = early_guard.abar_mapping.take();
@@ -2095,6 +2131,7 @@ fn init_ahci_controller(
         reg_write32(abar_virt, port_reg(port, PORT_REG_IS), u32::MAX);
         reg_write32(abar_virt, port_reg(port, PORT_REG_SERR), u32::MAX);
         reg_write32(abar_virt, port_reg(port, PORT_REG_IE), 0);
+        hba.active_ports.fetch_add(1, Ordering::AcqRel);
         pending.slots[slot_idx] = Some(PendingPort { port, kind, state });
     }
     reg_write32(abar_virt, HBA_REG_IS, u32::MAX);

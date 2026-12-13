@@ -1553,14 +1553,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 );
 
                 // Phase C: Test block write path (uses last sectors, outside filesystem;
-                // skip on partitioned disks so GPT backup header at the tail LBA is preserved,
-                // skip on read-only media like `/dev/sr0`, and skip on Live ISO / `selftest=0`
-                // boots so attached disks are never modified).
+                // restrict to primary unpartitioned writable devices before root mount so
+                // secondary disks like `sdb` and read-only media like `sr0` are never touched).
                 if compliance::policy().debug_interfaces_enabled
                     && boot_opts.selftest
                     && !skip_root_mount
+                    && !*mnt_mounted
                     && discovered_parts.is_empty()
                     && !device.is_read_only()
+                    && matches!(name, "vda" | "nvme0n1" | "sda")
                 {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {

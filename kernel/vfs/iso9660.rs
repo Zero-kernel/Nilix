@@ -31,7 +31,6 @@ const ISO_BLOCK_SIZE: usize = 2048;
 const PVD_START_SECTOR: u64 = 16;
 const MAX_VOLUME_DESCRIPTORS: usize = 64;
 const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
-const MAX_DIR_ENTRIES: usize = 65_536;
 const MAX_SUSP_CONTINUATIONS: usize = 8;
 const MAX_SUSP_AREA_BYTES: usize = 4096;
 const MAX_NAME_LEN: usize = 255;
@@ -40,6 +39,7 @@ const ROOT_INO: u64 = 1;
 
 // ISO 9660 Directory Record flags
 const ISO_FLAG_DIRECTORY: u8 = 0x02;
+const ISO_FLAG_ASSOCIATED: u8 = 0x04;
 const ISO_FLAG_MULTI_EXTENT: u8 = 0x80;
 
 // POSIX mode bits from Rock Ridge PX
@@ -316,7 +316,9 @@ fn parse_susp_area(
     let mut attrs = RockRidgeAttrs::default();
     let mut name_raw: Option<Vec<u8>> = None;
     let mut name_done = false;
+    let mut name_continuing = false;
     let mut symlink_raw: Option<Vec<u8>> = None;
+    let mut symlink_continuing = false;
     let mut symlink_continue_component = false;
     let mut current_owned: Option<Vec<u8>>;
     let mut cur_slice: &[u8] = initial_area;
@@ -338,7 +340,22 @@ fn parse_susp_area(
 
             match &sig {
                 b"ST" => break,
-                b"SP" | b"RR" | b"ER" => {
+                b"SP" => {
+                    // SUSP presence alone does not imply Rock Ridge (RRIP).
+                }
+                b"ER" => {
+                    // Only recognize RRIP extension identifiers in SUSP ER records.
+                    if len >= 8 {
+                        let id_len = entry[4] as usize;
+                        if 8 + id_len <= len {
+                            let ext_id = &entry[8..8 + id_len];
+                            if matches!(ext_id, b"RRIP_1991A" | b"IEEE_P1282" | b"IEEE_1282") {
+                                attrs.saw_rr = true;
+                            }
+                        }
+                    }
+                }
+                b"RR" | b"PN" | b"CL" | b"PL" | b"RE" | b"TF" | b"SF" => {
                     attrs.saw_rr = true;
                 }
                 b"CE" => {
@@ -399,6 +416,9 @@ fn parse_susp_area(
                         }
                         if (nm_flags & 0x01) == 0 {
                             name_done = true;
+                            name_continuing = false;
+                        } else {
+                            name_continuing = true;
                         }
                     }
                 }
@@ -457,9 +477,7 @@ fn parse_susp_area(
                             target.extend_from_slice(seg);
                             symlink_continue_component = (cflags & 0x01) != 0;
                         }
-                        if (sl_flags & 0x01) == 0 {
-                            symlink_continue_component = false;
-                        }
+                        symlink_continuing = (sl_flags & 0x01) != 0;
                     }
                 }
                 _ => {}
@@ -477,6 +495,12 @@ fn parse_susp_area(
         read_device_bytes(dev, ce_off, &mut buf)?;
         current_owned = Some(buf);
         cur_slice = current_owned.as_deref().unwrap_or(&[]);
+    }
+
+    // Fail closed if any Rock Ridge NM or SL field promised continuation that
+    // never arrived (RRIP §§4.1.3-4.1.4).
+    if name_continuing || symlink_continuing || symlink_continue_component {
+        return Err(FsError::Invalid);
     }
 
     if let Some(raw) = name_raw {
@@ -543,6 +567,7 @@ pub struct Iso9660Fs {
     dev: Arc<dyn BlockDevice>,
     volume_blocks: u32,
     volume_bytes: u64,
+    volume_seq: u16,
     root_extent_lba: u32,
     root_data_len: u32,
     use_joliet: bool,
@@ -600,8 +625,9 @@ impl Iso9660Fs {
 
         let mut vd = alloc_zero_vec(ISO_BLOCK_SIZE)?;
         let mut pvd_blocks: Option<u32> = None;
+        let mut pvd_vol_seq: u16 = 0;
         let mut pvd_root: Option<RootDirRecord> = None;
-        let mut joliet_root: Option<RootDirRecord> = None;
+        let mut joliet_root: Option<(RootDirRecord, u16)> = None;
 
         for idx in 0..MAX_VOLUME_DESCRIPTORS {
             let off = (PVD_START_SECTOR + idx as u64) * (ISO_BLOCK_SIZE as u64);
@@ -617,6 +643,12 @@ impl Iso9660Fs {
             }
             match vd[0] {
                 1 => {
+                    // Reject unsupported multi-volume sets (ECMA-119 §8.4.10).
+                    let vol_set_size = read_le_u16(&vd, 120);
+                    let vol_seq = read_le_u16(&vd, 124);
+                    if vol_set_size > 1 || (vol_set_size == 1 && vol_seq != 1) {
+                        return Err(FsError::NotSupported);
+                    }
                     let logical_bs = read_le_u16(&vd, 128) as usize;
                     if logical_bs != ISO_BLOCK_SIZE {
                         return Err(FsError::NotSupported);
@@ -630,19 +662,24 @@ impl Iso9660Fs {
                     }
                     let root = parse_root_dir_record(&vd[156..190], vol_bytes)?;
                     pvd_blocks = Some(blocks);
+                    pvd_vol_seq = vol_seq;
                     pvd_root = Some(root);
                 }
                 2 => {
                     if is_joliet_escape(&vd[88..91]) && joliet_root.is_none() {
+                        let vol_set_size = read_le_u16(&vd, 120);
+                        let vol_seq = read_le_u16(&vd, 124);
                         let logical_bs = read_le_u16(&vd, 128) as usize;
                         let blocks = read_le_u32(&vd, 80);
                         let vol_bytes = u64::from(blocks).saturating_mul(ISO_BLOCK_SIZE as u64);
-                        if logical_bs == ISO_BLOCK_SIZE
+                        if vol_set_size <= 1
+                            && (vol_set_size == 0 || vol_seq == 1)
+                            && logical_bs == ISO_BLOCK_SIZE
                             && blocks >= 17
                             && vol_bytes <= dev_cap_bytes
                         {
                             if let Ok(jr) = parse_root_dir_record(&vd[156..190], vol_bytes) {
-                                joliet_root = Some(jr);
+                                joliet_root = Some((jr, vol_seq));
                             }
                         }
                     }
@@ -656,7 +693,7 @@ impl Iso9660Fs {
         let volume_bytes = u64::from(volume_blocks) * (ISO_BLOCK_SIZE as u64);
         let pvd_root = pvd_root.ok_or(FsError::Invalid)?;
 
-        // Prefer Rock Ridge (PVD) when SUSP/Rock Ridge markers are present on
+        // Prefer Rock Ridge (PVD) when RRIP markers are present on
         // the PVD root directory; otherwise fall back to Joliet SVD if present.
         let (pvd_has_rr, root_dot_rr) = Self::probe_root_rock_ridge(
             dev.as_ref(),
@@ -664,14 +701,14 @@ impl Iso9660Fs {
             pvd_root.extent_lba,
             pvd_root.data_len,
         )?;
-        let (chosen_root, use_joliet, root_rr) = if !pvd_has_rr {
-            if let Some(jr) = joliet_root {
-                (jr, true, None)
+        let (chosen_root, chosen_vol_seq, use_joliet, root_rr) = if !pvd_has_rr {
+            if let Some((jr, jseq)) = joliet_root {
+                (jr, jseq, true, None)
             } else {
-                (pvd_root, false, None)
+                (pvd_root, pvd_vol_seq, false, None)
             }
         } else {
-            (pvd_root, false, root_dot_rr)
+            (pvd_root, pvd_vol_seq, false, root_dot_rr)
         };
 
         let fs_id = crate::identity::allocate_fs_id()?;
@@ -680,6 +717,7 @@ impl Iso9660Fs {
             dev,
             volume_blocks,
             volume_bytes,
+            volume_seq: chosen_vol_seq,
             root_extent_lba: chosen_root.extent_lba,
             root_data_len: chosen_root.data_len,
             use_joliet,
@@ -780,6 +818,12 @@ impl Iso9660Fs {
         // Reject Extended Attribute Records (ECMA-119 §9.1.2) and interleaved
         // files (ECMA-119 §9.1.7-8) fail-closed.
         if rec[1] != 0 || rec[26] != 0 || rec[27] != 0 {
+            return Err(FsError::NotSupported);
+        }
+        // Reject extents referencing a different volume in a multi-volume set
+        // (ECMA-119 §10.1.10).
+        let rec_vol_seq = read_le_u16(rec, 28);
+        if self.volume_seq != 0 && rec_vol_seq != 0 && rec_vol_seq != self.volume_seq {
             return Err(FsError::NotSupported);
         }
 
@@ -938,6 +982,12 @@ impl Iso9660Fs {
             if rec_len < 33 || in_sec + rec_len > sec_bytes {
                 return Err(FsError::Invalid);
             }
+            // Skip ECMA-119 §10.3 associated files (flag bit 0x04) so they do
+            // not duplicate or shadow normal files with the same identifier.
+            if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                pos += rec_len;
+                continue;
+            }
             let entry =
                 self.parse_dir_record(dir_extent_lba, pos, &sec_buf[in_sec..in_sec + rec_len])?;
             return Ok(Some((pos + rec_len, entry)));
@@ -958,7 +1008,6 @@ impl Iso9660Fs {
     {
         let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
         let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
-        let mut seen = 0usize;
         let mut sec_base = 0usize;
 
         while sec_base < len {
@@ -977,10 +1026,10 @@ impl Iso9660Fs {
                 if rec_len < 33 || in_sec + rec_len > sec_bytes {
                     return Err(FsError::Invalid);
                 }
-                if seen >= MAX_DIR_ENTRIES {
-                    return Err(FsError::Invalid);
+                if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
+                    in_sec += rec_len;
+                    continue;
                 }
-                seen += 1;
                 let entry = self.parse_dir_record(
                     dir_extent_lba,
                     sec_base + in_sec,
@@ -1649,14 +1698,24 @@ mod tests {
         img[17 * 2048..18 * 2048].copy_from_slice(&svd);
         img[18 * 2048..19 * 2048].copy_from_slice(&build_term());
 
-        // Plain PVD root (sector 19) without Rock Ridge
+        // PVD root (sector 19) with SUSP `SP` + non-RRIP `ER` must still fall back to Joliet.
+        let mut non_rr_su = alloc::vec![b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
+        non_rr_su.extend_from_slice(&[b'E', b'R', 13, 1, 5, 0, 0, 1, b'O', b'T', b'H', b'E', b'R']);
         let mut pvd_root = Vec::new();
-        pvd_root.extend_from_slice(&make_dir_record(19, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
+        pvd_root.extend_from_slice(&make_dir_record(
+            19,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &non_rr_su,
+        ));
         pvd_root.extend_from_slice(&make_dir_record(19, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
         img[19 * 2048..19 * 2048 + pvd_root.len()].copy_from_slice(&pvd_root);
 
-        // Joliet root (sector 20) with UTF-16BE filename `Joliet-File.txt;1`
+        // Joliet root (sector 20) with associated record (skipped) + real `Joliet-File.txt;1`
+        let assoc_payload = b"assoc-bad";
         let payload = b"joliet ok";
+        img[22 * 2048..22 * 2048 + assoc_payload.len()].copy_from_slice(assoc_payload);
         img[21 * 2048..21 * 2048 + payload.len()].copy_from_slice(payload);
         let jname_utf16: Vec<u8> = "Joliet-File.txt;1"
             .encode_utf16()
@@ -1665,6 +1724,13 @@ mod tests {
         let mut j_root = Vec::new();
         j_root.extend_from_slice(&make_dir_record(20, 2048, ISO_FLAG_DIRECTORY, &[0x00], &[]));
         j_root.extend_from_slice(&make_dir_record(20, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        j_root.extend_from_slice(&make_dir_record(
+            22,
+            assoc_payload.len() as u32,
+            ISO_FLAG_ASSOCIATED,
+            &jname_utf16,
+            &[],
+        ));
         j_root.extend_from_slice(&make_dir_record(
             21,
             payload.len() as u32,
@@ -1681,6 +1747,13 @@ mod tests {
         });
         let fs = Iso9660Fs::mount(dev).expect("mount joliet iso9660");
         let root = fs.root_inode();
+        let mut j_names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = root.readdir(off).expect("readdir") {
+            j_names.push(ent.name);
+            off = next;
+        }
+        assert_eq!(j_names, alloc::vec![".", "..", "Joliet-File.txt"]);
         let f = fs.lookup(&root, "Joliet-File.txt").expect("joliet file");
         let mut out = [0u8; 9];
         assert_eq!(f.read_at(0, &mut out).expect("read"), 9);
@@ -1743,6 +1816,48 @@ mod tests {
         assert_eq!(
             il_fs.lookup(&il_root_ino, "il.txt").err(),
             Some(FsError::NotSupported)
+        );
+
+        // Multi-volume set (`vol_set_size = 2`) rejected at mount.
+        let mut mv_img = alloc::vec![0u8; 20 * 2048];
+        let mut mv_pvd = build_pvd(20, 18, 2048);
+        mv_pvd[120..122].copy_from_slice(&2u16.to_le_bytes());
+        mv_pvd[124..126].copy_from_slice(&2u16.to_le_bytes());
+        mv_img[16 * 2048..17 * 2048].copy_from_slice(&mv_pvd);
+        mv_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let mv_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad4",
+            sector_size: 2048,
+            data: mv_img,
+        });
+        assert_eq!(Iso9660Fs::mount(mv_dev).err(), Some(FsError::NotSupported));
+
+        // Unterminated Rock Ridge `NM` continuation (`nm_flags = 0x01`) rejected.
+        let mut trunc_img = alloc::vec![0u8; 20 * 2048];
+        trunc_img[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(20, 18, 2048));
+        trunc_img[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        let mut trunc_root = Vec::new();
+        trunc_root.extend_from_slice(&make_dir_record(
+            18,
+            2048,
+            ISO_FLAG_DIRECTORY,
+            &[0x00],
+            &rr_px(S_IFDIR | 0o755, 2, 0, 0),
+        ));
+        trunc_root.extend_from_slice(&make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, &[0x01], &[]));
+        let trunc_nm = [b'N', b'M', 9, 1, 0x01, b'p', b'a', b'r', b't'];
+        trunc_root.extend_from_slice(&make_dir_record(19, 0, 0, b"PART.TXT;1", &trunc_nm));
+        trunc_img[18 * 2048..18 * 2048 + trunc_root.len()].copy_from_slice(&trunc_root);
+        let trunc_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
+            name: "sr_bad5",
+            sector_size: 2048,
+            data: trunc_img,
+        });
+        let trunc_fs = Iso9660Fs::mount(trunc_dev).expect("mount");
+        let trunc_root_ino = trunc_fs.root_inode();
+        assert_eq!(
+            trunc_fs.lookup(&trunc_root_ino, "part").err(),
+            Some(FsError::Invalid)
         );
     }
 }
