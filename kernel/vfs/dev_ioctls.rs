@@ -1671,6 +1671,29 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 });
             }
 
+            // Serialize with `O_EXCL` / `BLKRRPART` and reject binding a target
+            // whose device tree is currently mounted or exclusively claimed.
+            let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+            for entry in &entries {
+                if let block::dm::DmTargetKind::Linear { target, .. }
+                | block::dm::DmTargetKind::Crypt { target, .. } = &entry.kind
+                {
+                    let target_key = alloc::sync::Arc::as_ptr(target) as *const () as usize;
+                    if crate::ext2::BlockMountLease::is_tree_mounted(target_key) {
+                        return Err(SyscallError::EBUSY);
+                    }
+                    if let Some(parent) = target.parent_name().and_then(block::get_device) {
+                        let parent_key = alloc::sync::Arc::as_ptr(&parent) as *const () as usize;
+                        // Allow mapping an unmounted sibling partition while another
+                        // partition on the same disk is mounted, while still blocking
+                        // when the whole disk itself is mounted or exclusively claimed.
+                        if crate::ext2::BlockMountLease::is_device_mounted(parent_key) {
+                            return Err(SyscallError::EBUSY);
+                        }
+                    }
+                }
+            }
+
             // Stage inactive table on the existing persistent DmDevice; DM_DEV_SUSPEND
             // (resume) atomically promotes inactive -> active for all open handles.
             let info = block::dm::GLOBAL_DM_REGISTRY

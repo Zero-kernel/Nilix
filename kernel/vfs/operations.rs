@@ -57,6 +57,9 @@ impl block::BlockDevice for ReadOnlyBlockDevice {
     fn as_dm_device(&self) -> Option<&block::dm::DmDevice> {
         self.inner.as_dm_device()
     }
+    fn as_partition_device(&self) -> Option<&block::partition::PartitionBlockDevice> {
+        self.inner.as_partition_device()
+    }
     fn read_bytes_at(
         &self,
         offset: u64,
@@ -9436,10 +9439,12 @@ impl Vfs {
         let fs_id = resolved.inode.fs_id();
         let ino = stat.ino;
         let mnt_id = resolved.mount.id as i32;
+        let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
+            .unwrap_or_else(|| Arc::clone(&resolved.inode));
         crate::manager::register_exported_file_handle(
             fs_id,
             ino,
-            Arc::clone(&resolved.inode),
+            export_inode,
             Arc::clone(&resolved.mount),
             parent_dir,
         )?;
@@ -13904,6 +13909,49 @@ impl Vfs {
             }
         }
         Ok(filesystems)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_devfs(&self) -> Arc<DevFs> {
+        let devfs = DevFs::new();
+        *self.devfs.write() = Some(devfs.clone());
+        devfs
+    }
+
+    pub(crate) fn prepare_block_device_entries(
+        &self,
+        devices: &[(String, Arc<dyn BlockDevice>)],
+    ) -> Result<Vec<crate::devfs::PreparedBlockDevEntry>, FsError> {
+        let devfs = self
+            .devfs
+            .read()
+            .as_ref()
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(devices.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (name, dev) in devices {
+            let entry = devfs.prepare_block_device_entry(name.as_str(), Arc::clone(dev))?;
+            // lint-fallible: PREALLOCATED(try_reserve_exact(devices.len()) above)
+            prepared.push(entry);
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn commit_block_device_replacement(
+        &self,
+        remove_names: &[&str],
+        prepared: Vec<crate::devfs::PreparedBlockDevEntry>,
+    ) -> Result<(), FsError> {
+        let devfs = self
+            .devfs
+            .read()
+            .as_ref()
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        devfs.commit_block_device_replacement(remove_names, prepared)
     }
 
     pub fn register_block_device(

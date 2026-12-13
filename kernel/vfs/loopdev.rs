@@ -151,8 +151,9 @@ struct LoopBacking {
     inode: Arc<dyn crate::traits::Inode>,
     /// Retained backing open-file description pinning the underlying mount
     /// (`FileLifetime::Mount`) and writer reservation (`writable_mount_guard`)
-    /// so `umount` and `mount -o remount,ro` fail with `EBUSY` while attached.
-    _backing_handle: Option<FileHandle>,
+    /// so `umount` and `mount -o remount,ro` fail with `EBUSY` while attached,
+    /// and routing raw loop `flush()` through `FileHandle::fsync()`.
+    backing_handle: Option<Arc<FileHandle>>,
     backing_writable: bool,
     lo_device: u64,
     lo_inode: u64,
@@ -432,9 +433,13 @@ impl LoopBlockDevice {
 
         let capacity_sectors = LoopBacking::compute_sectors(st.size, offset, sizelimit, block_size);
 
+        let backing_handle_arc = match backing_handle {
+            Some(h) => Some(Arc::try_new(h).map_err(|_| FsError::NoMem)?),
+            None => None,
+        };
         let backing = LoopBacking {
             inode: backing_inode,
-            _backing_handle: backing_handle,
+            backing_handle: backing_handle_arc,
             backing_writable,
             lo_device: st.dev,
             lo_inode: st.ino,
@@ -920,13 +925,20 @@ impl BlockDevice for LoopBlockDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        let inode = {
+        let (inode, backing_handle) = {
             let guard = self.state.read();
             let backing = guard.as_ref().ok_or(BlockError::Offline)?;
-            backing.inode.clone()
+            (backing.inode.clone(), backing.backing_handle.clone())
         };
-        match inode.flush_buffered() {
-            Ok(()) | Err(FsError::NotSupported) => Ok(()),
+        let res = if let Some(handle) = backing_handle {
+            handle.fsync()
+        } else {
+            inode.flush_buffered()
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(FsError::NotSupported) => Err(BlockError::NotSupported),
+            Err(FsError::NoMem) => Err(BlockError::NoMem),
             Err(FsError::ReadOnly) => Err(BlockError::ReadOnly),
             Err(_) => Err(BlockError::Io),
         }
@@ -1276,6 +1288,220 @@ fn dispatch_loop_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     }
 }
 
+/// Global lock serializing non-loop whole-disk `BLKRRPART` partition rescans
+/// and `O_EXCL` whole-disk opens.
+pub(crate) static BLOCK_RESCAN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Rescan GPT/MBR partitions on a non-loop whole-disk block device
+/// (`/dev/vda`, `/dev/sda`, `/dev/nvme0n1`, etc.) for Linux `BLKRRPART`.
+///
+/// Serializes against concurrent rescans and acquires (or reuses an `O_EXCL`
+/// caller's) whole-disk [`BlockMountLease`] across the rescan window so neither
+/// the whole disk nor any of its partitions can be mounted or opened during
+/// replacement.
+pub(crate) fn rescan_block_device_partitions_in(
+    vfs: &crate::manager::Vfs,
+    blk_dev: &Arc<dyn BlockDevice>,
+) -> Result<usize, FsError> {
+    rescan_block_device_partitions_with_inode(vfs, blk_dev, None)
+}
+
+pub(crate) fn rescan_block_device_partitions_with_inode(
+    vfs: &crate::manager::Vfs,
+    blk_dev: &Arc<dyn BlockDevice>,
+    caller_inode: Option<&dyn crate::traits::Inode>,
+) -> Result<usize, FsError> {
+    if blk_dev.parent_name().is_some() {
+        return Err(FsError::Invalid);
+    }
+    if blk_dev.as_dm_device().is_some() {
+        return Err(FsError::NotSupported);
+    }
+    let disk_name = blk_dev.name();
+    let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
+    if !Arc::ptr_eq(&live, blk_dev) {
+        return Err(FsError::NoDevice);
+    }
+
+    let _rescan_guard = BLOCK_RESCAN_LOCK.lock();
+    if block::dm::GLOBAL_DM_REGISTRY
+        .lock()
+        .is_device_referenced(disk_name)
+    {
+        return Err(FsError::Busy);
+    }
+
+    let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
+    let excl_state =
+        caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_state(inode, dev_key));
+    let raw_writer_lock =
+        caller_inode.and_then(|inode| crate::devfs::raw_writer_whole_disk_lock(inode, dev_key));
+    // Serialize discovery through commit against concurrent `write_at` through a
+    // duplicated `O_EXCL` or sole `O_RDWR` descriptor.
+    let _excl_io_guard = excl_state.map(|(_, _, io_lock)| io_lock.lock());
+    let _raw_wr_io_guard = raw_writer_lock.map(|io_lock| io_lock.lock());
+
+    // If the caller already holds an `O_EXCL` whole-disk descriptor for this
+    // exact device, reuse its unbroken lease and child-retirement claim;
+    // otherwise acquire a transient lease (exempting only the caller's own sole
+    // `O_RDWR` raw writer slot if applicable).
+    let _transient_lease = if excl_state.is_none() {
+        Some(BlockMountLease::acquire_for_rescan(
+            dev_key,
+            raw_writer_lock.is_some(),
+        )?)
+    } else {
+        None
+    };
+
+    let all_names = block::list_devices().map_err(|_| FsError::Io)?;
+    let mut old_parts: Vec<(String, Arc<dyn BlockDevice>)> = Vec::new();
+    for name in all_names {
+        if let Some(dev) = block::get_device(&name) {
+            if dev.parent_name() == Some(disk_name) {
+                old_parts.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                // lint-fallible: PREALLOCATED(try_reserve(1) above)
+                old_parts.push((name, dev));
+            }
+        }
+    }
+
+    // For non-`O_EXCL` rescans, atomically close admission on all existing child
+    // partitions, failing with `Busy` if any partition still has an open
+    // descriptor, mount, or DM table holder. (`O_EXCL` already retired them.)
+    if excl_state.is_none() {
+        for (idx, (_, dev)) in old_parts.iter().enumerate() {
+            if let Some(part) = dev.as_partition_device() {
+                if part.try_begin_retire().is_err() {
+                    for (_, prev_dev) in &old_parts[..idx] {
+                        if let Some(prev_part) = prev_dev.as_partition_device() {
+                            prev_part.cancel_retire();
+                        }
+                    }
+                    return Err(FsError::Busy);
+                }
+            }
+        }
+    }
+
+    let rollback_old_retire = |parts: &[(String, Arc<dyn BlockDevice>)]| {
+        if excl_state.is_none() {
+            for (_, dev) in parts {
+                if let Some(part) = dev.as_partition_device() {
+                    part.cancel_retire();
+                }
+            }
+        }
+    };
+
+    // Stage strict partition discovery and staged device construction BEFORE
+    // removing old nodes. Staged partitions start closed (`retired = true`) to
+    // opens, mounts, and I/O until commit.
+    let staged_new = match block::partition::scan_partitions_strict(blk_dev.as_ref())
+        .and_then(|descs| block::partition::build_staged_partition_devices(blk_dev, descs))
+    {
+        Ok(parts) => parts,
+        Err(e) => {
+            rollback_old_retire(&old_parts);
+            return Err(match e {
+                BlockError::NoMem => FsError::NoMem,
+                BlockError::Invalid => FsError::Invalid,
+                _ => FsError::Io,
+            });
+        }
+    };
+
+    // Pre-allocate all replacement devfs entries and slice views BEFORE mutating
+    // either `block::BLOCK_REGISTRY` or `devfs`.
+    let prepared_devfs = match vfs.prepare_block_device_entries(&staged_new) {
+        Ok(entries) => entries,
+        Err(err) => {
+            rollback_old_retire(&old_parts);
+            return Err(err);
+        }
+    };
+
+    let mut old_name_refs: Vec<&str> = Vec::new();
+    let mut new_name_refs: Vec<&str> = Vec::new();
+    let mut new_devs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    if old_name_refs.try_reserve_exact(old_parts.len()).is_err()
+        || new_name_refs.try_reserve_exact(staged_new.len()).is_err()
+        || new_devs.try_reserve_exact(staged_new.len()).is_err()
+    {
+        rollback_old_retire(&old_parts);
+        return Err(FsError::NoMem);
+    }
+    for (part_name, _) in &old_parts {
+        // lint-fallible: PREALLOCATED(try_reserve_exact(old_parts.len()) above)
+        old_name_refs.push(part_name.as_str());
+    }
+    for (part_name, part_dev) in &staged_new {
+        // lint-fallible: PREALLOCATED(try_reserve_exact(staged_new.len()) above)
+        new_name_refs.push(part_name.as_str());
+        // lint-fallible: PREALLOCATED(try_reserve_exact(staged_new.len()) above)
+        new_devs.push(Arc::clone(part_dev));
+    }
+
+    // If `O_EXCL`, pre-allocate replacement `held_children` vector before swap.
+    let mut excl_new_children: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    if excl_state.is_some() {
+        if excl_new_children
+            .try_reserve_exact(staged_new.len())
+            .is_err()
+        {
+            return Err(FsError::NoMem);
+        }
+        for (_, part_dev) in &staged_new {
+            // lint-fallible: PREALLOCATED(try_reserve_exact(staged_new.len()) above)
+            excl_new_children.push(Arc::clone(part_dev));
+        }
+    }
+
+    // Atomically swap entries in `block::BLOCK_REGISTRY` under a single write
+    // lock while `staged_new` remain closed.
+    let reg_backup = match block::replace_devices(&old_name_refs, &new_devs) {
+        Ok(b) => b,
+        Err(e) => {
+            rollback_old_retire(&old_parts);
+            return Err(match e {
+                BlockError::NoMem => FsError::NoMem,
+                BlockError::Busy => FsError::Busy,
+                BlockError::Invalid => FsError::Invalid,
+                _ => FsError::Io,
+            });
+        }
+    };
+
+    // Atomically swap `devfs` entries with zero allocations; on failure restore
+    // `block` registry entries into their exact original slots and minors.
+    if let Err(err) = vfs.commit_block_device_replacement(&old_name_refs, prepared_devfs) {
+        block::restore_devices(&new_name_refs, reg_backup);
+        rollback_old_retire(&old_parts);
+        return Err(err);
+    }
+
+    // Commit point: for `O_EXCL`, record the confirmed new children and clear
+    // `dirty_since_rescan` so closing the handle publishes them safely;
+    // otherwise open admission immediately.
+    if let Some((held, dirty_flag, _)) = excl_state {
+        *held.lock() = excl_new_children;
+        dirty_flag.store(false, Ordering::Release);
+    } else {
+        for (_, part_dev) in &staged_new {
+            if let Some(part) = part_dev.as_partition_device() {
+                part.publish();
+            }
+        }
+    }
+
+    Ok(staged_new.len())
+}
+
+/// Rescan partitions on a whole-disk block device in the global [`VFS`].
+pub fn rescan_block_device_partitions(blk_dev: &Arc<dyn BlockDevice>) -> Result<usize, FsError> {
+    rescan_block_device_partitions_in(&VFS, blk_dev)
+}
+
 fn dispatch_block_and_loop_ioctl(
     dev_handle: &FileHandle,
     blk_dev: &Arc<dyn BlockDevice>,
@@ -1358,7 +1584,13 @@ fn dispatch_block_and_loop_ioctl(
                 LoopBlockDevice::rescan_partitions(&loop_dev).map_err(fs_error_to_syscall)?;
                 return Ok(0);
             }
-            return Err(SyscallError::EOPNOTSUPP);
+            rescan_block_device_partitions_with_inode(
+                &VFS,
+                blk_dev,
+                Some(dev_handle.inode().as_ref()),
+            )
+            .map_err(fs_error_to_syscall)?;
+            return Ok(0);
         }
         _ => {}
     }
@@ -1704,5 +1936,203 @@ mod tests {
         drop(g2);
         assert_eq!(loop_dev.open_count(), 0);
         assert!(!loop_dev.is_bound());
+    }
+
+    struct MemDisk {
+        name: &'static str,
+        data: Mutex<Vec<u8>>,
+        fail_reads: AtomicBool,
+        durability: DurabilityGuarantee,
+    }
+
+    impl BlockDevice for MemDisk {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (self.data.lock().len() / 512) as u64
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn durability(&self) -> DurabilityGuarantee {
+            self.durability
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            match self.durability {
+                DurabilityGuarantee::WriteThrough | DurabilityGuarantee::FlushBarrier => Ok(()),
+                DurabilityGuarantee::Unsupported => Err(BlockError::NotSupported),
+            }
+        }
+        fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+            bio.complete(Err(BlockError::NotSupported));
+            Err(BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(BlockError::Io);
+            }
+            let off = (sector as usize)
+                .checked_mul(512)
+                .ok_or(BlockError::Invalid)?;
+            let data = self.data.lock();
+            if off.checked_add(buf.len()).is_none_or(|e| e > data.len()) {
+                return Err(BlockError::Invalid);
+            }
+            buf.copy_from_slice(&data[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            let off = (sector as usize)
+                .checked_mul(512)
+                .ok_or(BlockError::Invalid)?;
+            let mut data = self.data.lock();
+            if off.checked_add(buf.len()).is_none_or(|e| e > data.len()) {
+                return Err(BlockError::Invalid);
+            }
+            data[off..off + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+    fn test_whole_disk_blkrrpart_rescan_and_busy_guard() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let devfs = vfs.install_test_devfs();
+
+        let mem = Arc::new(MemDisk {
+            name: "vdtest0",
+            data: Mutex::new(alloc::vec![0u8; 4096 * 512]),
+            fail_reads: AtomicBool::new(false),
+            durability: DurabilityGuarantee::FlushBarrier,
+        });
+        let disk: Arc<dyn BlockDevice> = mem.clone();
+        block::register_device(disk.clone()).expect("register vdtest0");
+        vfs.register_block_device("vdtest0", disk.clone())
+            .expect("devfs vdtest0");
+
+        // Initially blank disk has 0 partitions.
+        assert_eq!(rescan_block_device_partitions_in(&vfs, &disk), Ok(0));
+
+        // Write a valid single-partition MBR on LBA 0.
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0x83; // Linux
+        mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&1024u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        disk.write_sync(0, &mbr).expect("write mbr");
+
+        assert_eq!(rescan_block_device_partitions_in(&vfs, &disk), Ok(1));
+        let p1 = block::get_device("vdtest0p1").expect("vdtest0p1 registered");
+        assert_eq!(p1.capacity_sectors(), 1024);
+
+        // Rescan on a partition itself must fail with Invalid (EINVAL).
+        assert_eq!(
+            rescan_block_device_partitions_in(&vfs, &p1),
+            Err(FsError::Invalid)
+        );
+
+        // Rescan while a child partition has an open descriptor must fail with Busy (EBUSY).
+        let p1_inode = devfs
+            .lookup(&devfs.root_inode(), "vdtest0p1")
+            .expect("lookup vdtest0p1");
+        let p1_prepared = crate::PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(devfs.clone());
+        let p1_fd = p1_inode
+            .open(
+                crate::OpenFlags::new(crate::OpenFlags::O_RDONLY),
+                p1_prepared,
+            )
+            .expect("open vdtest0p1");
+        assert_eq!(
+            rescan_block_device_partitions_in(&vfs, &disk),
+            Err(FsError::Busy)
+        );
+        // fsync on live FlushBarrier partition succeeds.
+        assert_eq!(
+            p1_fd
+                .as_any()
+                .downcast_ref::<crate::FileHandle>()
+                .expect("FileHandle")
+                .fsync(),
+            Ok(())
+        );
+        drop(p1_fd);
+
+        // Transient I/O error during rescan fails with Io and preserves existing partitions.
+        mem.fail_reads.store(true, Ordering::Release);
+        assert_eq!(
+            rescan_block_device_partitions_in(&vfs, &disk),
+            Err(FsError::Io)
+        );
+        mem.fail_reads.store(false, Ordering::Release);
+        assert!(block::get_device("vdtest0p1").is_some());
+
+        // Rescan while a child partition holds a mount lease must fail with Busy (EBUSY).
+        let p1_key = Arc::as_ptr(&p1) as *const () as usize;
+        let disk_key = Arc::as_ptr(&disk) as *const () as usize;
+        let lease =
+            BlockMountLease::acquire_for_device(&p1, p1_key, disk_key).expect("mount lease");
+        assert_eq!(
+            rescan_block_device_partitions_in(&vfs, &disk),
+            Err(FsError::Busy)
+        );
+        drop(lease);
+
+        // Wipe MBR and rescan -> old partition removed and retired cleanly.
+        disk.write_sync(0, &[0u8; 512]).expect("wipe mbr");
+        assert_eq!(rescan_block_device_partitions_in(&vfs, &disk), Ok(0));
+        assert!(block::get_device("vdtest0p1").is_none());
+        // Retired partition handle rejects subsequent I/O and mount leases.
+        let mut scratch = [0u8; 512];
+        assert_eq!(p1.read_sync(0, &mut scratch), Err(BlockError::Offline));
+        assert_eq!(
+            BlockMountLease::acquire_for_device(&p1, p1_key, disk_key).err(),
+            Some(FsError::NoDevice)
+        );
+
+        // Unsupported durability fails raw fsync with NotSupported.
+        let unsup: Arc<dyn BlockDevice> = Arc::new(MemDisk {
+            name: "vdunsup0",
+            data: Mutex::new(alloc::vec![0u8; 64 * 512]),
+            fail_reads: AtomicBool::new(false),
+            durability: DurabilityGuarantee::Unsupported,
+        });
+        vfs.register_block_device("vdunsup0", unsup.clone())
+            .expect("devfs vdunsup0");
+        let unsup_inode = devfs
+            .lookup(&devfs.root_inode(), "vdunsup0")
+            .expect("lookup vdunsup0");
+        let unsup_prepared = crate::PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(devfs.clone());
+        let unsup_fd = unsup_inode
+            .open(
+                crate::OpenFlags::new(crate::OpenFlags::O_RDONLY),
+                unsup_prepared,
+            )
+            .expect("open vdunsup0");
+        assert_eq!(
+            unsup_fd
+                .as_any()
+                .downcast_ref::<crate::FileHandle>()
+                .expect("FileHandle")
+                .fsync(),
+            Err(FsError::NotSupported)
+        );
+        drop(unsup_fd);
+
+        let _ = vfs.unregister_block_device("vdunsup0");
+        let _ = vfs.unregister_block_device("vdtest0");
+        let _ = block::unregister_device("vdtest0");
     }
 }

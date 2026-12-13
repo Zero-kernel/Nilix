@@ -2424,8 +2424,14 @@ impl FileHandle {
                 }
                 self.offset.owner().filesystem().sync()
             }
-            // Linux has no fsync for these. Raw block nodes refuse because
-            // devfs has no route to the driver barrier.
+            FileType::BlockDevice => {
+                if let Some(res) = crate::devfs::fsync_block_dev_inode(self.inode.as_ref()) {
+                    res
+                } else {
+                    Err(FsError::Invalid)
+                }
+            }
+            // Linux has no fsync for character devices, pipes, or sockets.
             _ => Err(FsError::Invalid),
         }
     }

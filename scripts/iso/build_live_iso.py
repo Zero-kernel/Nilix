@@ -105,11 +105,17 @@ def ensure_system_dist(dist_dir: Path, reuse_prebuilt: bool = False) -> None:
     required = (
         dist_dir / "sbin/nilix-init",
         dist_dir / "sbin/nilix-net",
+        dist_dir / "sbin/nilix-install",
         dist_dir / "usr/bin/nilixctl",
         dist_dir / "usr/bin/nilix-sh",
         dist_dir / "usr/bin/nilix-run",
     )
-    if reuse_prebuilt and all(p.is_file() for p in required):
+    if reuse_prebuilt:
+        missing = [str(p) for p in required if not p.is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"explicit prebuilt --dist {dist_dir} is missing required binaries: {missing}"
+            )
         return
     subprocess.run(
         ["bash", str(SYSTEM_DIR / "build-musl.sh"), str(dist_dir)],
@@ -223,6 +229,7 @@ def stage_live_rootfs(
     efi_bin: Path,
     kernel_elf: Path,
     boot_script: Path | None,
+    extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
 ) -> None:
     """Populate a self-contained FHS Live rootfs directory tree."""
     for rel in (
@@ -354,6 +361,9 @@ def stage_live_rootfs(
 
     if boot_script is not None:
         _copy_file_mode(boot_script, staging / "etc/nilix/boot-script.sh", 0o755)
+    if extra_rootfs_files:
+        for rel_dst, (src_path, mode) in extra_rootfs_files.items():
+            _copy_file_mode(src_path, staging / rel_dst.lstrip("/"), mode)
 
 
 def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
@@ -723,6 +733,7 @@ def build_live_iso(
     volume_id: str,
     extra_iso_dir: Path | None = None,
     reuse_prebuilt_dist: bool = False,
+    extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
 ) -> dict[str, object]:
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"
@@ -747,7 +758,14 @@ def build_live_iso(
 
         rootfs_stage = td_path / "rootfs"
         rootfs_stage.mkdir()
-        stage_live_rootfs(rootfs_stage, dist_dir, staged_efi, staged_kernel, boot_script)
+        stage_live_rootfs(
+            rootfs_stage,
+            dist_dir,
+            staged_efi,
+            staged_kernel,
+            boot_script,
+            extra_rootfs_files=extra_rootfs_files,
+        )
 
         initramfs_cpio = td_path / "initramfs.cpio"
         entry_count = write_cpio_newc(rootfs_stage, initramfs_cpio, mtime=build_epoch)
