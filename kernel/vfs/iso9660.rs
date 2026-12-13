@@ -224,11 +224,9 @@ fn validate_component_name(name: &str) -> Result<(), FsError> {
 }
 
 fn decode_iso9660_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
-    // Strip optional ";version" suffix (e.g. "README.TXT;1").
-    let without_ver = match raw.iter().position(|&b| b == b';') {
-        Some(pos) => &raw[..pos],
-        None => raw,
-    };
+    // Strip only a terminal ";1" default file version suffix, preserving
+    // distinct non-;1 versions (e.g. "A.TXT;2") as separate addressable names.
+    let without_ver = raw.strip_suffix(b";1").unwrap_or(raw);
     // Plain ISO9660 appends a trailing '.' on files with no extension ("KERNEL.").
     let trimmed = if !is_dir && without_ver.ends_with(b".") {
         &without_ver[..without_ver.len() - 1]
@@ -298,8 +296,8 @@ fn decode_joliet_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
         // lint-fallible: PREALLOCATED(try_reserve(unit_count * 3) above)
         out.push(ch);
     }
-    if let Some(semi) = out.find(';') {
-        out.truncate(semi);
+    if out.ends_with(";1") {
+        out.truncate(out.len() - 2);
     }
     if !is_dir && out.ends_with('.') && !out.ends_with("..") {
         out.pop();
@@ -308,10 +306,39 @@ fn decode_joliet_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
     Ok(out)
 }
 
+/// Detect a valid SUSP `SP` indicator at offset 0 or the 14-byte CD-ROM XA
+/// System Use prefix offset on the root `.` record.
+///
+/// Returns `(root_dot_skip, other_record_skip)` per SUSP §5.3:
+/// - `SP` at offset 0: root `.` starts at 0, all other records skip `LEN_SKP`.
+/// - `SP` at offset 14 (CD-ROM XA prefix on root `.`): root `.` skips 14, and
+///   all other records skip `LEN_SKP` (defaulting to 14 if 0).
+fn detect_susp_skip(dot_su: &[u8]) -> (usize, usize) {
+    for candidate in [0usize, 14usize] {
+        if dot_su.len() >= candidate + 7
+            && dot_su[candidate] == b'S'
+            && dot_su[candidate + 1] == b'P'
+            && dot_su[candidate + 2] >= 7
+            && dot_su[candidate + 4] == 0xBE
+            && dot_su[candidate + 5] == 0xEF
+        {
+            let len_skp = dot_su[candidate + 6] as usize;
+            let other_skip = if len_skp == 0 && candidate == 14 {
+                14
+            } else {
+                len_skp
+            };
+            return (candidate, other_skip);
+        }
+    }
+    (0, 0)
+}
+
 fn parse_susp_area(
     dev: &dyn BlockDevice,
     volume_bytes: u64,
     initial_area: &[u8],
+    susp_skip: usize,
 ) -> Result<RockRidgeAttrs, FsError> {
     let mut attrs = RockRidgeAttrs::default();
     let mut name_raw: Option<Vec<u8>> = None;
@@ -321,7 +348,11 @@ fn parse_susp_area(
     let mut symlink_continuing = false;
     let mut symlink_continue_component = false;
     let mut current_owned: Option<Vec<u8>>;
-    let mut cur_slice: &[u8] = initial_area;
+    let mut cur_slice: &[u8] = if susp_skip <= initial_area.len() {
+        &initial_area[susp_skip..]
+    } else {
+        &[]
+    };
     let mut continuations = 0usize;
 
     loop {
@@ -355,8 +386,13 @@ fn parse_susp_area(
                         }
                     }
                 }
-                b"RR" | b"PN" | b"CL" | b"PL" | b"RE" | b"TF" | b"SF" => {
+                b"RR" | b"PN" | b"PL" | b"RE" | b"TF" => {
                     attrs.saw_rr = true;
+                }
+                b"SF" | b"CL" => {
+                    // Reject Rock Ridge sparse files (RRIP §4.1.8) and relocated
+                    // directory placeholders (RRIP §4.1.5.1) fail-closed.
+                    return Err(FsError::NotSupported);
                 }
                 b"CE" => {
                     if len >= 28 {
@@ -568,6 +604,8 @@ pub struct Iso9660Fs {
     volume_blocks: u32,
     volume_bytes: u64,
     volume_seq: u16,
+    root_dot_susp_skip: usize,
+    susp_skip: usize,
     root_extent_lba: u32,
     root_data_len: u32,
     use_joliet: bool,
@@ -695,20 +733,42 @@ impl Iso9660Fs {
 
         // Prefer Rock Ridge (PVD) when RRIP markers are present on
         // the PVD root directory; otherwise fall back to Joliet SVD if present.
-        let (pvd_has_rr, root_dot_rr) = Self::probe_root_rock_ridge(
-            dev.as_ref(),
-            volume_bytes,
-            pvd_root.extent_lba,
-            pvd_root.data_len,
-        )?;
-        let (chosen_root, chosen_vol_seq, use_joliet, root_rr) = if !pvd_has_rr {
+        let (pvd_has_rr, pvd_root_dot_skip, pvd_susp_skip, root_dot_rr) =
+            Self::probe_root_rock_ridge(
+                dev.as_ref(),
+                volume_bytes,
+                pvd_root.extent_lba,
+                pvd_root.data_len,
+            )?;
+        let (
+            chosen_root,
+            chosen_vol_seq,
+            chosen_root_dot_skip,
+            chosen_susp_skip,
+            use_joliet,
+            root_rr,
+        ) = if !pvd_has_rr {
             if let Some((jr, jseq)) = joliet_root {
-                (jr, jseq, true, None)
+                (jr, jseq, 0, 0, true, None)
             } else {
-                (pvd_root, pvd_vol_seq, false, None)
+                (
+                    pvd_root,
+                    pvd_vol_seq,
+                    pvd_root_dot_skip,
+                    pvd_susp_skip,
+                    false,
+                    None,
+                )
             }
         } else {
-            (pvd_root, pvd_vol_seq, false, root_dot_rr)
+            (
+                pvd_root,
+                pvd_vol_seq,
+                pvd_root_dot_skip,
+                pvd_susp_skip,
+                false,
+                root_dot_rr,
+            )
         };
 
         let fs_id = crate::identity::allocate_fs_id()?;
@@ -718,6 +778,8 @@ impl Iso9660Fs {
             volume_blocks,
             volume_bytes,
             volume_seq: chosen_vol_seq,
+            root_dot_susp_skip: chosen_root_dot_skip,
+            susp_skip: chosen_susp_skip,
             root_extent_lba: chosen_root.extent_lba,
             root_data_len: chosen_root.data_len,
             use_joliet,
@@ -763,7 +825,7 @@ impl Iso9660Fs {
         volume_bytes: u64,
         extent_lba: u32,
         data_len: u32,
-    ) -> Result<(bool, Option<RockRidgeAttrs>), FsError> {
+    ) -> Result<(bool, usize, usize, Option<RockRidgeAttrs>), FsError> {
         let probe_len = (data_len as usize).min(ISO_BLOCK_SIZE);
         let mut buf = alloc_zero_vec(probe_len)?;
         read_device_bytes(
@@ -773,6 +835,8 @@ impl Iso9660Fs {
         )?;
         let mut pos = 0usize;
         let mut saw_rr = false;
+        let mut root_dot_skip = 0usize;
+        let mut susp_skip = 0usize;
         let mut dot_rr: Option<RockRidgeAttrs> = None;
         while pos < probe_len {
             let rec_len = buf[pos] as usize;
@@ -789,7 +853,16 @@ impl Iso9660Fs {
             let is_dot = &buf[pos + 33..pos + 33 + id_len] == [0x00];
             let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
             if su_off < rec_len {
-                let rr = parse_susp_area(dev, volume_bytes, &buf[pos + su_off..pos + rec_len])?;
+                let su_slice = &buf[pos + su_off..pos + rec_len];
+                let skip = if is_dot {
+                    let (d_skip, o_skip) = detect_susp_skip(su_slice);
+                    root_dot_skip = d_skip;
+                    susp_skip = o_skip;
+                    d_skip
+                } else {
+                    susp_skip
+                };
+                let rr = parse_susp_area(dev, volume_bytes, su_slice, skip)?;
                 if rr.saw_rr {
                     saw_rr = true;
                 }
@@ -802,7 +875,7 @@ impl Iso9660Fs {
             }
             pos += rec_len;
         }
-        Ok((saw_rr, dot_rr))
+        Ok((saw_rr, root_dot_skip, susp_skip, dot_rr))
     }
 
     fn parse_dir_record(
@@ -844,8 +917,18 @@ impl Iso9660Fs {
         let is_dotdot = id_bytes == [0x01];
 
         let su_off = 33 + id_len + usize::from(id_len % 2 == 0);
+        let skip = if is_dot && dir_extent_lba == self.root_extent_lba {
+            self.root_dot_susp_skip
+        } else {
+            self.susp_skip
+        };
         let rr = if su_off < rec_len {
-            parse_susp_area(self.dev.as_ref(), self.volume_bytes, &rec[su_off..rec_len])?
+            parse_susp_area(
+                self.dev.as_ref(),
+                self.volume_bytes,
+                &rec[su_off..rec_len],
+                skip,
+            )?
         } else {
             RockRidgeAttrs::default()
         };

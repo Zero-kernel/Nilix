@@ -1251,6 +1251,7 @@ impl BlockDevice for AhciBlockDevice {
 /// Published read-only AHCI / ATAPI optical drive (e.g., `/dev/sr0`, 2048-byte sectors).
 pub struct AhciAtapiDevice {
     name: &'static str,
+    dev_minor: u32,
     hba: Arc<AhciHba>,
     port: usize,
     geometry: BlockGeometry,
@@ -1351,6 +1352,10 @@ impl BlockDevice for AhciAtapiDevice {
 
     fn dev_major(&self) -> u32 {
         SR_DEV_MAJOR
+    }
+
+    fn dev_minor_override(&self) -> Option<u32> {
+        Some(self.dev_minor)
     }
 
     fn sector_size(&self) -> u32 {
@@ -1706,6 +1711,8 @@ fn probe_sata_port(
     let (model_buf, model_len) = parse_ata_identify_model(&identify_buf);
     let model = core::str::from_utf8(&model_buf[..model_len]).unwrap_or("SATA");
 
+    // Initialize placeholder as offline+retired so an `Arc::try_new` OOM drop
+    // never retires `pending`'s active port slot a second time.
     let device = Arc::try_new(AhciBlockDevice {
         name: dev_name,
         hba: Arc::clone(hba),
@@ -1718,8 +1725,8 @@ fn probe_sata_port(
             fb_dma: None,
             ctba_dma: None,
             io_bounce_dma: None,
-            offline: false,
-            retired: false,
+            offline: true,
+            retired: true,
         }),
     })
     .map_err(|_| BlockError::NoMem)?;
@@ -1730,6 +1737,8 @@ fn probe_sata_port(
         st.fb_dma = pending.state.fb_dma.take();
         st.ctba_dma = pending.state.ctba_dma.take();
         st.io_bounce_dma = pending.state.io_bounce_dma.take();
+        st.offline = false;
+        st.retired = false;
         pending.state.offline = true;
         pending.state.retired = true;
     }
@@ -1759,6 +1768,7 @@ fn probe_atapi_port(
     hba: &Arc<AhciHba>,
     vs: u32,
     dev_name: &'static str,
+    dev_minor: u32,
     pending: &mut PendingPort,
 ) -> Result<ProbedBlockDevice, BlockError> {
     let abar_virt = hba.abar_virt;
@@ -1877,8 +1887,11 @@ fn probe_atapi_port(
         "ATAPI CD-ROM"
     };
 
+    // Initialize placeholder as offline+retired so an `Arc::try_new` OOM drop
+    // never retires `pending`'s active port slot a second time.
     let device = Arc::try_new(AhciAtapiDevice {
         name: dev_name,
+        dev_minor,
         hba: Arc::clone(hba),
         port,
         geometry,
@@ -1888,8 +1901,8 @@ fn probe_atapi_port(
             fb_dma: None,
             ctba_dma: None,
             io_bounce_dma: None,
-            offline: false,
-            retired: false,
+            offline: true,
+            retired: true,
         }),
     })
     .map_err(|_| BlockError::NoMem)?;
@@ -1900,6 +1913,8 @@ fn probe_atapi_port(
         st.fb_dma = pending.state.fb_dma.take();
         st.ctba_dma = pending.state.ctba_dma.take();
         st.io_bounce_dma = pending.state.io_bounce_dma.take();
+        st.offline = false;
+        st.retired = false;
         pending.state.offline = true;
         pending.state.retired = true;
     }
@@ -2169,7 +2184,7 @@ fn init_ahci_controller(
         };
         let res = match p.kind {
             AhciPortKind::Sata => probe_sata_port(&hba, vs, dev_name, &mut p),
-            AhciPortKind::Atapi => probe_atapi_port(&hba, vs, dev_name, &mut p),
+            AhciPortKind::Atapi => probe_atapi_port(&hba, vs, dev_name, *sr_idx as u32, &mut p),
         };
         match res {
             Ok(dev) => {

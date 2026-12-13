@@ -117,9 +117,9 @@ static void check_payload_bytes(const uint8_t *buf, size_t len, const char *labe
 int main(void) {
     struct stat st;
     if (stat("/dev/sr0", &st) != 0) die("stat(/dev/sr0)");
-    if (!S_ISBLK(st.st_mode) || major(st.st_rdev) != 11) {
-        fprintf(stderr, "ISO-CDROM-GATE-FAIL /dev/sr0 mode=0%o major=%u\n",
-                st.st_mode, major(st.st_rdev));
+    if (!S_ISBLK(st.st_mode) || major(st.st_rdev) != 11 || minor(st.st_rdev) != 0) {
+        fprintf(stderr, "ISO-CDROM-GATE-FAIL /dev/sr0 mode=0%o major=%u minor=%u\n",
+                st.st_mode, major(st.st_rdev), minor(st.st_rdev));
         return 1;
     }
 

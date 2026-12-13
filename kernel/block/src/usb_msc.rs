@@ -230,9 +230,9 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
             return Err(BotError::Block(BlockError::Io));
         }
 
+        let residue = csw.data_residue as usize;
         match csw.status {
             CSW_STATUS_PASSED => {
-                let residue = csw.data_residue as usize;
                 if residue > transfer_len {
                     self.trigger_reset_recovery();
                     return Err(BotError::Block(BlockError::Io));
@@ -246,7 +246,15 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                 }
                 Ok(expected)
             }
-            CSW_STATUS_FAILED => Err(BotError::CommandFailed),
+            CSW_STATUS_FAILED => {
+                // USB BOT §6.3.2 bounds data_residue by dCBWDataTransferLength
+                // for both Passed and Failed commands.
+                if residue > transfer_len {
+                    self.trigger_reset_recovery();
+                    return Err(BotError::Block(BlockError::Io));
+                }
+                Err(BotError::CommandFailed)
+            }
             CSW_STATUS_PHASE_ERROR => {
                 self.trigger_reset_recovery();
                 Err(BotError::Block(BlockError::Io))
@@ -305,6 +313,7 @@ pub struct UsbMscBlockDevice<T: UsbBulkTransport> {
     name: &'static str,
     lun: u8,
     dev_major: u32,
+    dev_minor_override: Option<u32>,
     geometry: BlockGeometry,
     max_sectors_per_cmd: u32,
     read_only: bool,
@@ -394,10 +403,19 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
         let geometry = BlockGeometry::from_logical(sector_size, capacity_sectors)?;
         let max_sectors_per_cmd = ((USB_MSC_MAX_XFER_BYTES / (sector_size as usize)).max(1)) as u32;
 
+        let dev_minor_override = if dev_major == SR_DEV_MAJOR {
+            name.strip_prefix("sr")
+                .and_then(|s| s.parse::<u32>().ok())
+                .or(Some(0))
+        } else {
+            None
+        };
+
         Ok(Self {
             name,
             lun,
             dev_major,
+            dev_minor_override,
             geometry,
             max_sectors_per_cmd,
             read_only,
@@ -430,6 +448,10 @@ impl<T: UsbBulkTransport + 'static> BlockDevice for UsbMscBlockDevice<T> {
 
     fn dev_major(&self) -> u32 {
         self.dev_major
+    }
+
+    fn dev_minor_override(&self) -> Option<u32> {
+        self.dev_minor_override
     }
 
     fn sector_size(&self) -> u32 {
@@ -902,6 +924,7 @@ mod tests {
         cd_transport.inner.lock().storage[2048..2053].copy_from_slice(b"CD001");
         let cd = UsbMscBlockDevice::probe(cd_transport, "sr1", 0, false).expect("probe usb cdrom");
         assert_eq!(cd.dev_major(), SR_DEV_MAJOR);
+        assert_eq!(cd.dev_minor_override(), Some(1));
         assert!(cd.is_read_only());
         assert_eq!(cd.sector_size(), 2048);
         assert_eq!(cd.write_sync(0, &[0u8; 2048]), Err(BlockError::ReadOnly));
