@@ -8257,15 +8257,45 @@ impl BlockMountLease {
         Self::acquire_with_parent(key, 0)
     }
 
-    pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
-        Self::acquire_inner(key, parent_key, None, None)
+    pub(crate) fn acquire_for_rescan(
+        key: usize,
+        exclude_single_self_writer: bool,
+    ) -> Result<Self, FsError> {
+        Self::acquire_inner(key, 0, None, None, exclude_single_self_writer)
     }
 
-    /// Acquire a mount lease for `dev`, additionally claiming a `DmDevice`
-    /// mount-holder lease (preventing removal or logical sector-size changes
-    /// while mounted) when `dev` (or its parent whole disk) is a DM device,
-    /// and a partition holder reference when `dev` is a [`PartitionBlockDevice`].
+    pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
+        Self::acquire_inner(key, parent_key, None, None, false)
+    }
+
+    /// Acquire a mount lease for `dev`, additionally serializing with
+    /// `BLOCK_RESCAN_LOCK` / `GLOBAL_DM_REGISTRY` to reject active or staged DM
+    /// mappings over a directly-mounted disk or partition, claiming a `DmDevice`
+    /// mount-holder lease when mounting a DM device, and acquiring a partition
+    /// holder reference when mounting a [`PartitionBlockDevice`].
     pub(crate) fn acquire_for_device(
+        dev: &Arc<dyn BlockDevice>,
+        key: usize,
+        parent_key: usize,
+    ) -> Result<Self, FsError> {
+        let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+        if dev.as_dm_device().is_none() {
+            let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
+            if dm_reg.is_device_referenced(dev.name())
+                || dev
+                    .parent_name()
+                    .is_some_and(|p| dm_reg.is_device_referenced(p))
+            {
+                return Err(FsError::Busy);
+            }
+        }
+        Self::acquire_for_device_locked(dev, key, parent_key)
+    }
+
+    /// Variant of [`Self::acquire_for_device`] for callers (such as partition
+    /// `O_EXCL` open) that already hold `BLOCK_RESCAN_LOCK` and have checked
+    /// `GLOBAL_DM_REGISTRY`.
+    pub(crate) fn acquire_for_device_locked(
         dev: &Arc<dyn BlockDevice>,
         key: usize,
         parent_key: usize,
@@ -8306,7 +8336,7 @@ impl BlockMountLease {
         } else {
             None
         };
-        Self::acquire_inner(key, parent_key, dm_holder, part_holder)
+        Self::acquire_inner(key, parent_key, dm_holder, part_holder, false)
     }
 
     fn release_holders(
@@ -8330,6 +8360,7 @@ impl BlockMountLease {
         parent_key: usize,
         dm_holder: Option<Arc<dyn BlockDevice>>,
         part_holder: Option<Arc<dyn BlockDevice>>,
+        exclude_single_self_writer: bool,
     ) -> Result<Self, FsError> {
         if key == 0 {
             Self::release_holders(&dm_holder, &part_holder);
@@ -8339,8 +8370,11 @@ impl BlockMountLease {
         if slots.iter().any(|&(ek, ep)| {
             ek != 0
                 && (ek == key || (parent_key != 0 && ek == parent_key) || (ep != 0 && ep == key))
-        }) || crate::devfs::has_overlapping_raw_writer(key, parent_key)
-        {
+        }) || crate::devfs::has_overlapping_raw_writer_excluding(
+            key,
+            parent_key,
+            exclude_single_self_writer,
+        ) {
             drop(slots);
             Self::release_holders(&dm_holder, &part_holder);
             return Err(FsError::Busy);

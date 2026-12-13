@@ -1334,16 +1334,22 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
     let excl_state =
         caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_state(inode, dev_key));
+    let raw_writer_lock =
+        caller_inode.and_then(|inode| crate::devfs::raw_writer_whole_disk_lock(inode, dev_key));
     // Serialize discovery through commit against concurrent `write_at` through a
-    // duplicated `O_EXCL` descriptor so `dirty_since_rescan` cannot be cleared
-    // over a concurrent GPT write.
+    // duplicated `O_EXCL` or sole `O_RDWR` descriptor.
     let _excl_io_guard = excl_state.map(|(_, _, io_lock)| io_lock.lock());
+    let _raw_wr_io_guard = raw_writer_lock.map(|io_lock| io_lock.lock());
 
     // If the caller already holds an `O_EXCL` whole-disk descriptor for this
     // exact device, reuse its unbroken lease and child-retirement claim;
-    // otherwise acquire a transient lease for this rescan.
+    // otherwise acquire a transient lease (exempting only the caller's own sole
+    // `O_RDWR` raw writer slot if applicable).
     let _transient_lease = if excl_state.is_none() {
-        Some(BlockMountLease::acquire(dev_key)?)
+        Some(BlockMountLease::acquire_for_rescan(
+            dev_key,
+            raw_writer_lock.is_some(),
+        )?)
     } else {
         None
     };

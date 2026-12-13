@@ -625,6 +625,12 @@ impl DmDevice {
             return Err(BlockError::Busy);
         }
         g.removing = true;
+        drop(g);
+        // Drop active and staged tables immediately so backing partition holders
+        // are released even if a file-handle cache still pins the `Arc<DmDevice>`.
+        let mut st = self.state.write();
+        st.active = None;
+        st.inactive = None;
         Ok(())
     }
 
