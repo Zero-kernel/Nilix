@@ -5066,6 +5066,40 @@ impl Ext2BlockBuf {
         }
     }
 
+    /// Like `try_new_zeroed`, but refuses to invoke the OOM killer on bare metal
+    /// so optional multi-block batch buffers can fall back cleanly to single-block
+    /// processing under memory pressure or fragmentation.
+    fn try_new_zeroed_no_oom(len: usize) -> Result<Self, FsError> {
+        if len == 0 {
+            return Ok(Self::empty());
+        }
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let pages = len.div_ceil(PAGE_SIZE);
+            let frame =
+                buddy_allocator::alloc_physical_pages_no_oom(pages).ok_or(FsError::NoMem)?;
+            let ptr = (frame.start_address().as_u64() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+            // SAFETY: freshly allocated exclusive contiguous `pages * PAGE_SIZE`
+            // physical buffer mapped in the kernel direct-map window (`len <= pages * PAGE_SIZE`).
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, len);
+            }
+            Ok(Self {
+                frame: Some(frame),
+                pages,
+                len,
+            })
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(exact try_reserve_exact on previous line)
+            buf.resize(len, 0u8);
+            Ok(Self { buf })
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         #[cfg(not(any(test, feature = "host_harness")))]
@@ -10683,11 +10717,23 @@ impl Ext2Fs {
                 if old.block[..EXT2_NDIR_BLOCKS] != new.block[..EXT2_NDIR_BLOCKS] {
                     return Err(FsError::NotSupported);
                 }
+                if shrinking {
+                    let max_eof = u64::from(intent.batch_first_logical)
+                        .checked_mul(u64::from(self.block_size))
+                        .ok_or(FsError::Invalid)?;
+                    if new_size > max_eof {
+                        return Err(FsError::NotSupported);
+                    }
+                }
             } else {
                 // Direct block batch: exactly `block_count` direct pointers transition 0 <-> non-zero.
                 let mut changed = 0u32;
+                let mut first_changed: Option<usize> = None;
                 for i in 0..EXT2_NDIR_BLOCKS {
                     if old.block[i] != new.block[i] {
+                        if first_changed.is_none() {
+                            first_changed = Some(i);
+                        }
                         if shrinking {
                             if old.block[i] == 0 || new.block[i] != 0 {
                                 return Err(FsError::NotSupported);
@@ -10700,6 +10746,15 @@ impl Ext2Fs {
                 }
                 if changed != block_count {
                     return Err(FsError::NotSupported);
+                }
+                if shrinking {
+                    let first = first_changed.ok_or(FsError::NotSupported)?;
+                    let max_eof = (first as u64)
+                        .checked_mul(u64::from(self.block_size))
+                        .ok_or(FsError::Invalid)?;
+                    if new_size > max_eof {
+                        return Err(FsError::NotSupported);
+                    }
                 }
             }
             return Ok(());
@@ -21505,12 +21560,12 @@ impl Ext2Inode {
             }
         }
 
-        let mut pre_images = match Ext2BlockBuf::try_new_zeroed(metadata_count * bs) {
+        let mut pre_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
             Ok(buf) => buf,
             Err(FsError::NoMem) => return Ok(None),
             Err(err) => return Err(err),
         };
-        let mut post_images = match Ext2BlockBuf::try_new_zeroed(metadata_count * bs) {
+        let mut post_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
             Ok(buf) => buf,
             Err(FsError::NoMem) => return Ok(None),
             Err(err) => return Err(err),
@@ -21875,7 +21930,7 @@ impl Ext2Inode {
             let Some((mblk, slot)) = edge.parent else {
                 return Ok(BatchFlushStep::NotEligible);
             };
-            let mut pre_map = match Ext2BlockBuf::try_new_zeroed(bs) {
+            let mut pre_map = match Ext2BlockBuf::try_new_zeroed_no_oom(bs) {
                 Ok(buf) => buf,
                 Err(FsError::NoMem) => return Ok(BatchFlushStep::NotEligible),
                 Err(err) => return Err(err),
@@ -22001,12 +22056,12 @@ impl Ext2Inode {
                 .ok_or(FsError::Invalid)?,
         );
 
-        let mut pre_images = match Ext2BlockBuf::try_new_zeroed(metadata_count * bs) {
+        let mut pre_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
             Ok(buf) => buf,
             Err(FsError::NoMem) => return Ok(BatchFlushStep::NotEligible),
             Err(err) => return Err(err),
         };
-        let mut post_images = match Ext2BlockBuf::try_new_zeroed(metadata_count * bs) {
+        let mut post_images = match Ext2BlockBuf::try_new_zeroed_no_oom(metadata_count * bs) {
             Ok(buf) => buf,
             Err(FsError::NoMem) => return Ok(BatchFlushStep::NotEligible),
             Err(err) => return Err(err),
