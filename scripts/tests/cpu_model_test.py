@@ -17,6 +17,7 @@ MODEL = re.compile(r'qemu64(?:,[+-][a-z0-9_.]+)+')
 # Each launcher that names the model, and how many times.
 LAUNCHERS = {
     '.github/ISSUE_TEMPLATE/bug_report.yml': 1,
+    '.github/workflows/release-iso.yml': 1,
     'Makefile': 1,
     'scripts/gates/boot/boot_check.sh': 1,
     'scripts/gates/boot/extended_smp_test.sh': 1,
