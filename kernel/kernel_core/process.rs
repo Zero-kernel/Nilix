@@ -1743,6 +1743,7 @@ impl FileMmapRegion {
         demand_paged: bool,
     ) -> Self {
         if demand_paged {
+            // lint-fetch-add: allow (bounded active demand-file region counter)
             ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         Self {
@@ -1767,6 +1768,7 @@ impl FileMmapRegion {
     pub fn set_demand_paged(&mut self, demand: bool) {
         if self.demand_paged != demand {
             if demand {
+                // lint-fetch-add: allow (bounded active demand-file region counter)
                 ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             } else {
                 ACTIVE_DEMAND_FILE_REGIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
@@ -1779,6 +1781,7 @@ impl FileMmapRegion {
 impl Clone for FileMmapRegion {
     fn clone(&self) -> Self {
         if self.demand_paged {
+            // lint-fetch-add: allow (bounded active demand-file region counter)
             ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         Self {
