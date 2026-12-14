@@ -50,7 +50,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(33 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(34 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -82,6 +82,11 @@ impl DevFs {
         devices
             .try_insert("tty0".into(), tty0_inode)
             .expect("devfs: boot /dev/tty0 registration OOM");
+
+        let tty1_inode = Arc::new(Tty0DevInode::new_vt1(fs_id));
+        devices
+            .try_insert("tty1".into(), tty1_inode)
+            .expect("devfs: boot /dev/tty1 registration OOM");
 
         let urandom_inode = Arc::new(UrandomDevInode::new_urandom(fs_id));
         devices
@@ -1408,15 +1413,29 @@ pub(crate) fn is_fb_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<FbDevInode>()
 }
 
-/// `/dev/tty0` (4:0) Linux active virtual terminal device (`KDGETMODE`/`KDSETMODE`/`VT_*`).
+/// `/dev/tty0` (4:0) and `/dev/tty1` (4:1) Linux virtual terminal devices
+/// (`KDGETMODE`/`KDSETMODE`/`KDGKBMODE`/`KDSKBMODE`/`VT_*`).
 struct Tty0DevInode {
     fs_id: u64,
     ino: u64,
+    minor: u32,
 }
 
 impl Tty0DevInode {
     fn new(fs_id: u64) -> Self {
-        Self { fs_id, ino: 31 }
+        Self {
+            fs_id,
+            ino: 31,
+            minor: 0,
+        }
+    }
+
+    fn new_vt1(fs_id: u64) -> Self {
+        Self {
+            fs_id,
+            ino: 33,
+            minor: 1,
+        }
     }
 }
 
@@ -1435,7 +1454,7 @@ impl Inode for Tty0DevInode {
             nlink: 1,
             uid: 0,
             gid: 0,
-            rdev: make_dev(4, 0),
+            rdev: make_dev(4, self.minor),
             size: 0,
             blksize: 4096,
             blocks: 0,
@@ -1610,12 +1629,17 @@ impl Inode for DrmCardInode {
         } else {
             false
         };
+        let events = Arc::try_new(DrmEventRing::new()).map_err(|_| {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
+            FsError::NoMem
+        })?;
         let client = Arc::try_new(DrmClientInode {
             fs_id: self.fs_id,
             ino: self.ino,
             owner_id,
             opener_tgid,
             was_master: core::sync::atomic::AtomicBool::new(claimed_master),
+            events,
         })
         .map_err(|_| {
             drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
@@ -1638,18 +1662,81 @@ impl Inode for DrmCardInode {
     }
 }
 
+/// Fixed-capacity ring of 32-byte `struct drm_event_vblank` records queued for
+/// one open `/dev/dri/card0` client (`DRM_MODE_PAGE_FLIP_EVENT`).
+struct DrmEventQueue {
+    buf: [[u8; 32]; 16],
+    head: usize,
+    len: usize,
+}
+
+struct DrmEventRing {
+    count: core::sync::atomic::AtomicU32,
+    queue: spin::Mutex<DrmEventQueue>,
+}
+
+impl DrmEventRing {
+    const fn new() -> Self {
+        Self {
+            count: core::sync::atomic::AtomicU32::new(0),
+            queue: spin::Mutex::new(DrmEventQueue {
+                buf: [[0u8; 32]; 16],
+                head: 0,
+                len: 0,
+            }),
+        }
+    }
+
+    fn enqueue(&self, ev: [u8; 32]) {
+        let mut q = self.queue.lock();
+        if q.len == q.buf.len() {
+            q.head = (q.head + 1) % q.buf.len();
+            q.len -= 1;
+        }
+        let tail = (q.head + q.len) % q.buf.len();
+        q.buf[tail] = ev;
+        q.len += 1;
+        self.count.store(q.len as u32, Ordering::Release);
+    }
+
+    fn pop_into(&self, dst: &mut [u8]) -> usize {
+        if dst.len() < 32 {
+            return 0;
+        }
+        let mut q = self.queue.lock();
+        let mut written = 0usize;
+        while q.len > 0 && written + 32 <= dst.len() {
+            let head = q.head;
+            dst[written..written + 32].copy_from_slice(&q.buf[head]);
+            q.head = (head + 1) % q.buf.len();
+            q.len -= 1;
+            written += 32;
+        }
+        self.count.store(q.len as u32, Ordering::Release);
+        written
+    }
+
+    fn has_events(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+    }
+}
+
 /// Per-open DRM client file handle instance scoping dumb buffers, framebuffers,
-/// former-master reacquisition state, and `mmap`/read/write access to one open description.
+/// former-master reacquisition state, queued vblank/flip events, and `mmap`/read/write access.
 struct DrmClientInode {
     fs_id: u64,
     ino: u64,
     owner_id: u64,
     opener_tgid: u64,
     was_master: core::sync::atomic::AtomicBool,
+    events: Arc<DrmEventRing>,
 }
 
 impl Drop for DrmClientInode {
     fn drop(&mut self) {
+        let wk = kernel_core::wait_key::WaitKey::DrmClient(self.owner_id);
+        kernel_core::wait_key::notify_wait_key(wk);
+        kernel_core::epoll::detach_watches_for_wait_key_end(wk, false);
         let (ranges, count) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
             drm.destroy_all_for_owner(self.owner_id)
         });
@@ -1768,6 +1855,19 @@ impl Inode for DrmClientInode {
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        // Regular `read(drm_fd, ...)` drains queued 32-byte DRM flip/vblank events,
+        // while `pread`/`mmap` at dumb-buffer offsets (`>= DRM_DUMB_MMAP_STRIDE`)
+        // accesses dumb-buffer backing memory.
+        let is_dumb_range = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.owns_mmap_offset(self.owner_id, offset)
+        });
+        if !is_dumb_range {
+            let popped = self.events.pop_into(buf);
+            if popped > 0 {
+                return Ok(popped);
+            }
+            return Err(FsError::Again);
+        }
         let n = drivers::drm_virtio_gpu::with_drm_device(|drm| {
             drm.read_dumb_at_owned(self.owner_id, offset, buf)
         })
@@ -1877,6 +1977,93 @@ pub(crate) fn drm_card_mark_was_master(inode: &dyn Inode) {
     if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
         client.was_master.store(true, Ordering::Release);
     }
+}
+
+pub(crate) fn drm_card_enqueue_event(inode: &dyn Inode, ev: [u8; 32]) {
+    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
+        client.events.enqueue(ev);
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
+            client.owner_id,
+        ));
+    }
+}
+
+pub(crate) fn drm_card_read_events(
+    inode: &dyn Inode,
+    buf: &mut [u8],
+    nonblock: bool,
+) -> Option<Result<usize, FsError>> {
+    let client = inode.as_any().downcast_ref::<DrmClientInode>()?;
+    if buf.len() < 32 {
+        return Some(Err(FsError::Invalid));
+    }
+    loop {
+        let popped = client.events.pop_into(buf);
+        if popped > 0 {
+            return Some(Ok(popped));
+        }
+        if nonblock {
+            return Some(Err(FsError::Again));
+        }
+        let wk = kernel_core::wait_key::WaitKey::DrmClient(client.owner_id);
+        if kernel_core::current_pid()
+            .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+        {
+            return Some(Err(FsError::Interrupted));
+        }
+        if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk]) {
+            wait_guard.prepare_scan();
+            if client.events.has_events() {
+                continue;
+            }
+            if kernel_core::current_pid()
+                .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+            {
+                return Some(Err(FsError::Interrupted));
+            }
+            let _ = wait_guard.wait_with_timeout(None);
+        } else {
+            return Some(Err(FsError::Again));
+        }
+    }
+}
+
+pub(crate) fn drm_client_poll_arm(inode: &dyn Inode) -> Option<kernel_core::poll::PollArm> {
+    let client = inode.as_any().downcast_ref::<DrmClientInode>()?;
+    unsafe fn probe_drm_events(ptr: *const ()) -> kernel_core::poll::PollStatus {
+        let ring = unsafe { &*(ptr as *const DrmEventRing) };
+        kernel_core::poll::PollStatus {
+            readable: ring.has_events(),
+            writable: false,
+            hup: false,
+            err: false,
+            rdhup: false,
+        }
+    }
+    unsafe fn clone_ring(ptr: *const ()) -> *const () {
+        let borrowed =
+            core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const DrmEventRing) });
+        Arc::into_raw(Arc::clone(&borrowed)) as *const ()
+    }
+    unsafe fn drop_ring(ptr: *const ()) {
+        unsafe {
+            drop(Arc::from_raw(ptr as *const DrmEventRing));
+        }
+    }
+    let raw = Arc::into_raw(Arc::clone(&client.events)) as *const ();
+    Some(kernel_core::poll::PollArm::Dyn {
+        probe: unsafe {
+            kernel_core::poll::OwnedPollProbe::from_raw_owned_lockfree(
+                raw,
+                probe_drm_events,
+                probe_drm_events,
+                clone_ring,
+                drop_ring,
+            )
+        },
+        write_end: false,
+        wait_key: Some(kernel_core::wait_key::WaitKey::DrmClient(client.owner_id)),
+    })
 }
 
 pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {

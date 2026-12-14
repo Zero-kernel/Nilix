@@ -12,7 +12,7 @@
 //! `EVIOCGPHYS`, `EVIOCGBIT`, `EVIOCGKEY`, `EVIOCGRAB`).
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use spin::{Mutex, RwLock};
 
 use crate::poll::PollStatus;
@@ -34,15 +34,21 @@ pub const BUS_I8042: u16 = 0x11;
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
+pub const EV_ABS: u16 = 0x03;
 pub const EV_MAX: u16 = 0x1F;
 
-/// Linux relative axis codes (`REL_*`) and mouse button codes (`BTN_*`).
+/// Linux relative axis codes (`REL_*`), absolute axis codes (`ABS_*`), and mouse button codes (`BTN_*`).
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const REL_WHEEL: u16 = 0x08;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+
+/// Maximum coordinate reported by QEMU USB HID absolute tablet (`0..=32767`).
+pub const ABS_TABLET_MAX: i32 = 32_767;
 
 /// Linux char device minor for `/dev/input/event1` (mouse) and `/dev/input/mice`.
 pub const EVDEV_MOUSE_MINOR: u32 = 65;
@@ -794,6 +800,14 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
             copy_to_user(arg as *mut u8, &raw)?;
             Ok(0)
         }
+        // EVIOCGREP: _IOR('E', 0x03, unsigned int[2]) — repeat [delay_ms, period_ms]
+        (IOC_READ, 0x03) if size == 8 => {
+            let mut rep = [0u8; 8];
+            rep[0..4].copy_from_slice(&400u32.to_le_bytes());
+            rep[4..8].copy_from_slice(&40u32.to_le_bytes());
+            copy_to_user(arg as *mut u8, &rep)?;
+            Ok(0)
+        }
         // EVIOCGNAME(len): _IOC(_IOC_READ, 'E', 0x06, len)
         (IOC_READ, 0x06) => {
             let name = b"AT Translated Set 2 keyboard\0";
@@ -812,10 +826,28 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
             }
             Ok(copy_len)
         }
+        // EVIOCGUNIQ(len): _IOC(_IOC_READ, 'E', 0x08, len)
+        (IOC_READ, 0x08) => {
+            let uniq = b"\0";
+            let copy_len = size.min(uniq.len());
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &uniq[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
+        // EVIOCGPROP(len): _IOC(_IOC_READ, 'E', 0x09, len)
+        (IOC_READ, 0x09) => {
+            let copy_len = size.min(32);
+            let zeros = [0u8; 32];
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &zeros[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
         // EVIOCGKEY(len): _IOC(_IOC_READ, 'E', 0x18, len)
         (IOC_READ, 0x18) => {
-            let copy_len = size.min(32);
-            let mut bits = [0u8; 32];
+            let copy_len = size.min(96);
+            let mut bits = [0u8; 96];
             for (i, word) in KEY_STATE_BITS.iter().enumerate() {
                 bits[i * 8..i * 8 + 8].copy_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
             }
@@ -824,11 +856,20 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
             }
             Ok(copy_len)
         }
+        // EVIOCGLED(len) / EVIOCGSND(len) / EVIOCGSW(len)
+        (IOC_READ, 0x19..=0x1B) => {
+            let copy_len = size.min(32);
+            let zeros = [0u8; 32];
+            if copy_len > 0 {
+                copy_to_user(arg as *mut u8, &zeros[..copy_len])?;
+            }
+            Ok(copy_len)
+        }
         // EVIOCGBIT(ev, len): _IOC(_IOC_READ, 'E', 0x20 + ev, len)
         (IOC_READ, 0x20..=0x3F) => {
             let ev = (nr - 0x20) as u16;
-            let copy_len = size.min(64);
-            let mut bits = [0u8; 64];
+            let copy_len = size.min(96);
+            let mut bits = [0u8; 96];
             match ev {
                 0 => {
                     bits[0] = (1u8 << EV_SYN) | (1u8 << EV_KEY);
@@ -843,6 +884,10 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
             }
             Ok(copy_len)
         }
+        // EVIOCREVOKE: _IOW('E', 0x91, int) — seatd/logind pass `arg == 0` (NULL).
+        (IOC_WRITE, 0x91) => Ok(0),
+        // EVIOCSCLOCKID: _IOW('E', 0xA0, int)
+        (IOC_WRITE, 0xA0) if size == 4 => Ok(0),
         // EVIOCGRAB: _IOW('E', 0x90, int) — Linux passes grab flag directly in `arg`
         // (`arg != 0` acquires exclusive grab, `arg == 0` releases).
         (IOC_WRITE, 0x90) if size == 4 => {
@@ -1154,6 +1199,91 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
     push_mouse_packet_for_source_irq(0, buttons, dx, dy, wheel);
 }
 
+static MOUSE_ABS_TABLET_ATTACHED: AtomicBool = AtomicBool::new(false);
+static MOUSE_LAST_ABS_X: AtomicI32 = AtomicI32::new(ABS_TABLET_MAX / 2);
+static MOUSE_LAST_ABS_Y: AtomicI32 = AtomicI32::new(ABS_TABLET_MAX / 2);
+
+/// Record whether an absolute USB HID tablet is currently attached to `/dev/input/event1`.
+pub fn set_abs_tablet_attached(attached: bool) {
+    MOUSE_ABS_TABLET_ATTACHED.store(attached, Ordering::Release);
+}
+
+/// IRQ-safe USB HID absolute tablet entry point (`ABS_X`/`ABS_Y` in `0..=32767`).
+pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
+    MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::Release);
+    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        return;
+    };
+    let now_ns = crate::time::realtime_ns();
+    let tv_sec = (now_ns / 1_000_000_000) as i64;
+    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
+    let agg_buttons = {
+        let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+            return;
+        };
+        if has_pending_mouse_disconnects() {
+            drain_pending_mouse_disconnects_locked(&mut table, false);
+        }
+        let clean_buttons = buttons & 0x07;
+        if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
+            entry.1 = clean_buttons;
+        } else if let Some(slot) = table.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((source_key, clean_buttons));
+        }
+        aggregate_mouse_buttons(&table)
+    };
+    let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
+    let ax = (x as i32).clamp(0, ABS_TABLET_MAX);
+    let ay = (y as i32).clamp(0, ABS_TABLET_MAX);
+    let prev_x = MOUSE_LAST_ABS_X.swap(ax, Ordering::AcqRel);
+    let prev_y = MOUSE_LAST_ABS_Y.swap(ay, Ordering::AcqRel);
+    if ax != prev_x {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_ABS,
+            code: ABS_X,
+            value: ax,
+        });
+        emitted = true;
+    }
+    if ay != prev_y {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_ABS,
+            code: ABS_Y,
+            value: ay,
+        });
+        emitted = true;
+    }
+    if wheel != 0 {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_REL,
+            code: REL_WHEEL,
+            value: wheel as i32,
+        });
+        emitted = true;
+    }
+    if emitted {
+        publish_mouse_event_locked(InputEvent {
+            tv_sec,
+            tv_usec,
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+    }
+}
+
 /// Remove every tracked USB HID mouse source belonging to disconnected xHCI
 /// `slot_id` and emit button-up transitions for any buttons no longer held by
 /// another attached pointer device (on both `/dev/input/event1` and `/dev/input/mice`).
@@ -1291,6 +1421,10 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
     if ty != b'E' {
         return Err(SyscallError::ENOTTY);
     }
+    // EVIOCREVOKE: _IOW('E', 0x91, int) — seatd/logind pass `arg == 0` (NULL).
+    if dir == 1 && nr == 0x91 {
+        return Ok(0);
+    }
     if arg == 0 {
         return Err(SyscallError::EFAULT);
     }
@@ -1322,17 +1456,52 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
             }
             Ok(n)
         }
+        (2, 0x07) => {
+            let phys = b"isa0060/serio1/input0\0";
+            let n = phys.len().min(size);
+            if n > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &phys[..n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(n)
+        }
+        (2, 0x08) => {
+            let uniq = b"\0";
+            let n = uniq.len().min(size);
+            if n > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &uniq[..n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(n)
+        }
+        (2, 0x09) | (2, 0x18..=0x1B) => {
+            let zeros = [0u8; 96];
+            let n = size.min(zeros.len());
+            if n > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &zeros[..n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(n)
+        }
         (2, 0x20..=0x3F) => {
             let ev_type = (nr - 0x20) as u16;
-            let mut bits = [0u8; 64];
+            let abs_attached = MOUSE_ABS_TABLET_ATTACHED.load(Ordering::Acquire);
+            let mut bits = [0u8; 96];
             match ev_type {
                 0 => {
-                    // EV_SYN | EV_KEY | EV_REL
                     bits[0] = (1 << EV_SYN) | (1 << EV_KEY) | (1 << EV_REL);
+                    if abs_attached {
+                        bits[0] |= 1 << EV_ABS;
+                    }
                 }
                 EV_REL => {
-                    bits[0] = (1 << REL_X) | (1 << REL_Y);
+                    if !abs_attached {
+                        bits[0] = (1 << REL_X) | (1 << REL_Y);
+                    }
                     bits[1] = 1 << (REL_WHEEL - 8);
+                }
+                EV_ABS if abs_attached => {
+                    bits[0] = (1 << ABS_X) | (1 << ABS_Y);
                 }
                 EV_KEY => {
                     for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
@@ -1351,6 +1520,28 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
             }
             Ok(copy_len)
         }
+        // EVIOCGABS(axis): _IOR('E', 0x40 + axis, struct input_absinfo) (24 bytes)
+        (2, 0x40..=0x7F) => {
+            let axis = (nr - 0x40) as u16;
+            let val = match axis {
+                ABS_X => MOUSE_LAST_ABS_X.load(Ordering::Acquire),
+                ABS_Y => MOUSE_LAST_ABS_Y.load(Ordering::Acquire),
+                _ => 0,
+            };
+            let mut raw = [0u8; 24];
+            raw[0..4].copy_from_slice(&val.to_le_bytes());
+            raw[4..8].copy_from_slice(&0i32.to_le_bytes()); // minimum
+            raw[8..12].copy_from_slice(&ABS_TABLET_MAX.to_le_bytes()); // maximum
+                                                                       // fuzz = 0, flat = 0, resolution = 0
+            let copy_len = size.min(raw.len());
+            if copy_len > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &raw[..copy_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(0)
+        }
+        // EVIOCSCLOCKID: _IOW('E', 0xA0, int)
+        (1, 0xA0) if size == 4 => Ok(0),
         _ => Err(SyscallError::ENOTTY),
     }
 }

@@ -675,64 +675,79 @@ pub fn init_ps2_mouse() {
     #[cfg(target_os = "none")]
     {
         use x86_64::instructions::port::Port;
-        let wait_input_clear = || {
-            for _ in 0..10_000 {
-                let status = unsafe { Port::<u8>::new(0x64).read() };
-                if (status & 0x02) == 0 {
-                    break;
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let wait_input_clear = || {
+                for _ in 0..10_000 {
+                    let status = unsafe { Port::<u8>::new(0x64).read() };
+                    if (status & 0x02) == 0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
                 }
-                core::hint::spin_loop();
-            }
-        };
-        let wait_output_full = || {
-            for _ in 0..10_000 {
-                let status = unsafe { Port::<u8>::new(0x64).read() };
-                if (status & 0x01) != 0 {
-                    return true;
+            };
+            let wait_output_full = || {
+                for _ in 0..10_000 {
+                    let status = unsafe { Port::<u8>::new(0x64).read() };
+                    if (status & 0x01) != 0 {
+                        return true;
+                    }
+                    core::hint::spin_loop();
                 }
-                core::hint::spin_loop();
-            }
-            false
-        };
-        let send_aux = |cmd: u8| {
+                false
+            };
+            let drain_output = || {
+                for _ in 0..64 {
+                    let status = unsafe { Port::<u8>::new(0x64).read() };
+                    if (status & 0x01) == 0 {
+                        break;
+                    }
+                    let _ = unsafe { Port::<u8>::new(0x60).read() };
+                }
+            };
+            let send_aux = |cmd: u8| {
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x64).write(0xD4);
+                }
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x60).write(cmd);
+                }
+                if wait_output_full() {
+                    let _ = unsafe { Port::<u8>::new(0x60).read() }; // consume ACK (0xFA)
+                }
+            };
+            // Drain any stale controller bytes before programming i8042.
+            drain_output();
+            // 1. Enable auxiliary (PS/2 mouse) device
             wait_input_clear();
             unsafe {
-                Port::<u8>::new(0x64).write(0xD4);
+                Port::<u8>::new(0x64).write(0xA8);
             }
+            // 2. Read Compaq status byte, enable IRQ12 (bit 1) & clear mouse clock disable (bit 5)
             wait_input_clear();
             unsafe {
-                Port::<u8>::new(0x60).write(cmd);
+                Port::<u8>::new(0x64).write(0x20);
             }
             if wait_output_full() {
-                let _ = unsafe { Port::<u8>::new(0x60).read() }; // consume ACK (0xFA)
+                let mut status = unsafe { Port::<u8>::new(0x60).read() };
+                status |= 0x02;
+                status &= !0x20;
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x64).write(0x60);
+                }
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x60).write(status);
+                }
             }
-        };
-        // 1. Enable auxiliary (PS/2 mouse) device
-        wait_input_clear();
-        unsafe {
-            Port::<u8>::new(0x64).write(0xA8);
-        }
-        // 2. Read Compaq status byte, enable IRQ12 (bit 1) & clear mouse clock disable (bit 5)
-        wait_input_clear();
-        unsafe {
-            Port::<u8>::new(0x64).write(0x20);
-        }
-        if wait_output_full() {
-            let mut status = unsafe { Port::<u8>::new(0x60).read() };
-            status |= 0x02;
-            status &= !0x20;
-            wait_input_clear();
-            unsafe {
-                Port::<u8>::new(0x64).write(0x60);
-            }
-            wait_input_clear();
-            unsafe {
-                Port::<u8>::new(0x60).write(status);
-            }
-        }
-        // 3. Set defaults (0xF6) and enable data reporting (0xF4)
-        send_aux(0xF6);
-        send_aux(0xF4);
+            // 3. Set defaults (0xF6) and enable data reporting (0xF4)
+            send_aux(0xF6);
+            send_aux(0xF4);
+            drain_output();
+            MOUSE_RING.lock().phase = 0;
+        });
     }
 }
 

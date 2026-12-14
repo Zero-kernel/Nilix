@@ -148,6 +148,7 @@ pub struct PtySlaveInfo {
     pub generation: u64,
     pub uid: u32,
     pub gid: u32,
+    pub mode: u16,
 }
 
 // ============================================================================
@@ -813,6 +814,7 @@ struct PtyState {
     winsize: WinSize,
     owner_uid: u32,
     owner_gid: u32,
+    mode: u16,
     discipline: NttyDiscipline,
 }
 
@@ -1633,6 +1635,7 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
         winsize: WinSize::DEFAULT,
         owner_uid,
         owner_gid,
+        mode: 0o600,
         discipline,
     };
 
@@ -1756,7 +1759,46 @@ pub fn lookup_active_pty(index: u32) -> Option<PtySlaveInfo> {
         generation: pair.generation,
         uid: st.owner_uid,
         gid: st.owner_gid,
+        mode: st.mode,
     })
+}
+
+/// Update ownership and/or permission mode on a live PTY slave node (`/dev/pts/<index>`).
+pub fn set_slave_attrs(
+    index: u32,
+    expected_generation: u64,
+    mode: Option<u16>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    clear_setid: bool,
+) -> Result<(), SyscallError> {
+    let pair = {
+        let reg = PTY_REGISTRY.lock();
+        reg.get(index as usize)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or(SyscallError::ENXIO)?
+    };
+    if pair.generation != expected_generation {
+        return Err(SyscallError::ENXIO);
+    }
+    let mut st = pair.inner.lock();
+    if st.master_open_count == 0 && st.slave_open_count == 0 {
+        return Err(SyscallError::ENXIO);
+    }
+    if let Some(m) = mode {
+        st.mode = m & 0o7777;
+    }
+    if let Some(u) = uid {
+        st.owner_uid = u;
+    }
+    if let Some(g) = gid {
+        st.owner_gid = g;
+    }
+    if clear_setid && (uid.is_some() || gid.is_some()) {
+        st.mode &= !0o6000;
+    }
+    Ok(())
 }
 
 /// Allocation-free snapshot of active PTY indices for `devpts` `readdir`.

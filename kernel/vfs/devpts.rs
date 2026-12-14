@@ -3,8 +3,9 @@
 //! Dynamically exposes live PTY slave character device nodes `/dev/pts/<N>`
 //! (major 136, minor `N`) backed by `kernel_core::pty`.
 
+use crate::topology::MutationContext;
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
-use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
+use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, Stat, TimeSpec};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::any::Any;
@@ -206,14 +207,14 @@ impl Inode for DevPtsSlaveInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        let (uid, gid) = match pty::lookup_active_pty(self.index) {
-            Some(info) if info.generation == self.generation => (info.uid, info.gid),
-            _ => (0, 0),
+        let (uid, gid, mode) = match pty::lookup_active_pty(self.index) {
+            Some(info) if info.generation == self.generation => (info.uid, info.gid, info.mode),
+            _ => (0, 0, 0o600),
         };
         Ok(Stat {
             dev: self.fs_id,
             ino: 2 + self.index as u64,
-            mode: FileMode::char_device(0o600),
+            mode: FileMode::char_device(mode),
             nlink: 1,
             uid,
             gid,
@@ -225,6 +226,18 @@ impl Inode for DevPtsSlaveInode {
             mtime: TimeSpec::now(),
             ctime: TimeSpec::now(),
         })
+    }
+
+    fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
+        pty::set_slave_attrs(
+            self.index,
+            self.generation,
+            attr.mode,
+            attr.uid,
+            attr.gid,
+            attr.clear_setid,
+        )
+        .map_err(syscall_to_fs_error)
     }
 
     fn open(

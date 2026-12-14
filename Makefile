@@ -470,6 +470,38 @@ iso: build
 	@echo "=== Building Nilix Bootable UEFI Live ISO ==="
 	python3 scripts/iso/build_live_iso.py --esp esp --output build/nilix-live-x86_64.iso
 
+# Arch-style multi-edition UEFI bootable GPT/QCOW2/rootfs distributions:
+#   - edition-base    : Minimal CLI (BusyBox + apk-tools + nilix-install)
+#   - edition-x11     : X.Org 21 + Openbox (Onyx) + Tint2 + XTerm
+#   - edition-wayland : Weston 14 (DRM/Pixman) + seatd + weston-terminal + Foot
+edition-base: build
+	@echo "=== Building Nilix OS Base Edition (BusyBox + apk) ==="
+	python3 scripts/iso/build_desktop_image.py --edition base --esp esp --out-dir build/edition-base
+
+edition-x11: build
+	@echo "=== Building Nilix OS X11 Desktop Edition (Xorg 21 + Openbox + Tint2 + XTerm) ==="
+	python3 scripts/iso/build_desktop_image.py --edition x11 --esp esp --out-dir build/edition-x11
+
+edition-wayland: build
+	@echo "=== Building Nilix OS Wayland Desktop Edition (Weston 14 + seatd + Foot) ==="
+	python3 scripts/iso/build_desktop_image.py --edition wayland --esp esp --out-dir build/edition-wayland
+
+editions-all: edition-base edition-x11 edition-wayland
+
+run-desktop-x11: edition-x11
+	@echo "=== Launching Nilix OS X11 Desktop Edition in KVM GTK ==="
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
+		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
+		-drive file="build/edition-x11/nilix-1.0.0-x11-x86_64.img",format=raw,if=virtio \
+		-device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
+
+run-desktop-wayland: edition-wayland
+	@echo "=== Launching Nilix OS Wayland Desktop Edition in KVM GTK ==="
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
+		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
+		-drive file="build/edition-wayland/nilix-1.0.0-wayland-x86_64.img",format=raw,if=virtio \
+		-device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
+
 # Full deterministic multi-format release artifact set (`dist/`):
 # ISO, raw GPT live USB (.img.xz), pre-installed persistent QCOW2/VMDK/VHD VM disks,
 # standalone UEFI ESP / virtual-FAT bundle, and FHS rootfs tarball.

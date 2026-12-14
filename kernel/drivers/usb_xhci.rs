@@ -378,12 +378,50 @@ pub fn xhci_controllers() -> Vec<XhciControllerInfo> {
     XHCI_CONTROLLERS.lock().clone()
 }
 
-/// Optional HID keyboard/mouse forwarder callbacks to bridge USB HID reports into `evdev`.
+/// Optional HID keyboard/mouse/tablet forwarder callbacks to bridge USB HID reports into `evdev`.
 pub type XhciHidKeyForwarder = fn(usage_id: u8, pressed: bool);
 pub type XhciHidMouseForwarder = fn(endpoint_key: u16, dx: i8, dy: i8, wheel: i8, buttons: u8);
+pub type XhciHidTabletForwarder = fn(endpoint_key: u16, x: u16, y: u16, wheel: i8, buttons: u8);
 
 static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
 static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
+static XHCI_HID_TABLET_FWD: Mutex<Option<XhciHidTabletForwarder>> = Mutex::new(None);
+
+/// Decoded QEMU USB HID absolute tablet report (`0627:0001`, 6-byte report).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidTabletReport {
+    pub buttons: u8,
+    pub x: u16,
+    pub y: u16,
+    pub wheel: i8,
+}
+
+/// Decode a 6-byte QEMU USB HID absolute tablet report:
+/// `[buttons, x_lo, x_hi, y_lo, y_hi, wheel]`.
+pub fn decode_hid_usb_tablet(report: &[u8]) -> Option<HidTabletReport> {
+    if report.len() < 5 {
+        return None;
+    }
+    let buttons = report[0] & 0x07;
+    let x = u16::from_le_bytes([report[1], report[2]]).min(32_767);
+    let y = u16::from_le_bytes([report[3], report[4]]).min(32_767);
+    let wheel = if report.len() >= 6 {
+        report[5] as i8
+    } else {
+        0
+    };
+    Some(HidTabletReport {
+        buttons,
+        x,
+        y,
+        wheel,
+    })
+}
+
+/// Register callback to forward USB HID absolute tablet reports into Linux `evdev`.
+pub fn register_hid_tablet_forwarder(tablet_fwd: XhciHidTabletForwarder) {
+    *XHCI_HID_TABLET_FWD.lock() = Some(tablet_fwd);
+}
 
 #[derive(Clone, Copy)]
 struct HidEndpointKbdState {
@@ -598,6 +636,22 @@ pub fn dispatch_hid_mouse_report_for(endpoint_key: u16, report: &[u8]) -> Option
 /// Convenience wrapper for single-mouse / default endpoint `0x0100`.
 pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
     dispatch_hid_mouse_report_for(0x0100, report)
+}
+
+/// Decode a USB HID absolute tablet report for a specific `(slot_id, dci)` endpoint
+/// and forward into the registered `evdev` aggregator.
+pub fn dispatch_hid_tablet_report_for(endpoint_key: u16, report: &[u8]) -> Option<HidTabletReport> {
+    let parsed = decode_hid_usb_tablet(report)?;
+    if let Some(fwd) = *XHCI_HID_TABLET_FWD.lock() {
+        fwd(
+            endpoint_key,
+            parsed.x,
+            parsed.y,
+            parsed.wheel,
+            parsed.buttons,
+        );
+    }
+    Some(parsed)
 }
 
 #[cfg(test)]

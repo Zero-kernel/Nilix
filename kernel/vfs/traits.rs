@@ -2656,6 +2656,15 @@ impl FileHandle {
                 .read(buf, self.flags().is_nonblock())
                 .map_err(crate::devpts::syscall_to_fs_error);
         }
+        if crate::devfs::is_drm_card_inode(self.inode.as_ref()) && *self.offset.lock() == 0 {
+            if let Some(res) = crate::devfs::drm_card_read_events(
+                self.inode.as_ref(),
+                buf,
+                self.flags().is_nonblock(),
+            ) {
+                return res;
+            }
+        }
 
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC.
         if let Some(fh) = self.fuse_open_fh() {
@@ -3664,6 +3673,7 @@ impl FileOps for FileHandle {
             || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
+            || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
         }
@@ -3766,6 +3776,9 @@ impl FileOps for FileHandle {
             return kernel_core::poll::PollArm::Evdev {
                 client_id: evdev.client_id(),
             };
+        }
+        if let Some(drm_arm) = crate::devfs::drm_client_poll_arm(self.inode.as_ref()) {
+            return drm_arm;
         }
         if self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
             || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
@@ -4151,6 +4164,7 @@ impl FileOps for FileHandle {
             || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
+            || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
         }
@@ -4579,6 +4593,7 @@ impl FileOps for FileHandle {
             || self.offset.evdev_end().is_some()
             || self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
             || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
+            || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
         }

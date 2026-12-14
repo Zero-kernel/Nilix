@@ -726,6 +726,14 @@ pub fn current_host_uid() -> Option<u32> {
     current_owner().and_then(|owner| owner.host_uid())
 }
 
+/// Remaining unreserved bytes in the current task's `OWNER_NON_EXEC_BYTES`
+/// budget (`None` when running without a per-process owner context).
+pub fn current_owner_non_exec_remaining() -> Option<usize> {
+    let owner = current_owner()?;
+    let snap = owner.non_exec.snapshot();
+    Some(snap.limit_bytes.saturating_sub(snap.used_bytes))
+}
+
 /// Stable pointer identity of the current task's `HeapOwner` (`0` for boot/IRQ
 /// context), avoiding an `Arc::clone` + `Arc::drop` on fast-path cache checks.
 #[inline]

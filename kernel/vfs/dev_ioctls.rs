@@ -79,20 +79,33 @@ fn require_rtc_time_admin() -> Result<(), SyscallError> {
 pub const FBIOGET_VSCREENINFO: u32 = 0x4600;
 pub const FBIOPUT_VSCREENINFO: u32 = 0x4601;
 pub const FBIOGET_FSCREENINFO: u32 = 0x4602;
+pub const FBIOGETCMAP: u32 = 0x4604;
+pub const FBIOPUTCMAP: u32 = 0x4605;
 pub const FBIOPAN_DISPLAY: u32 = 0x4606;
 pub const FBIOBLANK: u32 = 0x4611;
 pub const FBIO_WAITFORVSYNC: u32 = 0x4004_4620;
 
-// Linux Virtual Terminal (`/dev/tty0`) ioctl constants
+// Linux Virtual Terminal (`/dev/tty0`, `/dev/tty1`) ioctl constants
 pub const KDSETMODE: u32 = 0x4B3A;
 pub const KDGETMODE: u32 = 0x4B3B;
 pub const KDGKBMODE: u32 = 0x4B44;
 pub const KDSKBMODE: u32 = 0x4B45;
+pub const VT_OPENQRY: u32 = 0x5600;
+pub const VT_GETMODE: u32 = 0x5601;
+pub const VT_SETMODE: u32 = 0x5602;
 pub const VT_GETSTATE: u32 = 0x5603;
+pub const VT_RELDISP: u32 = 0x5605;
 pub const VT_ACTIVATE: u32 = 0x5606;
 pub const VT_WAITACTIVE: u32 = 0x5607;
 pub const KD_TEXT: i32 = 0;
 pub const KD_GRAPHICS: i32 = 1;
+pub const K_RAW: i32 = 0;
+pub const K_XLATE: i32 = 1;
+pub const K_MEDIUMRAW: i32 = 2;
+pub const K_UNICODE: i32 = 3;
+pub const K_OFF: i32 = 4;
+pub const VT_AUTO: u8 = 0;
+pub const VT_PROCESS: u8 = 1;
 
 // ============================================================================
 // Linux DRM/KMS (`/dev/dri/card0`) ioctl constants (x86-64)
@@ -100,19 +113,49 @@ pub const KD_GRAPHICS: i32 = 1;
 
 pub const DRM_IOCTL_VERSION: u32 = 0xC040_6400;
 pub const DRM_IOCTL_GET_CAP: u32 = 0xC010_640C;
+pub const DRM_IOCTL_SET_CLIENT_CAP: u32 = 0x4010_640D;
 pub const DRM_IOCTL_SET_MASTER: u32 = 0x0000_641E;
 pub const DRM_IOCTL_DROP_MASTER: u32 = 0x0000_641F;
+pub const DRM_IOCTL_WAIT_VBLANK: u32 = 0xC018_643A;
 pub const DRM_IOCTL_MODE_GETRESOURCES: u32 = 0xC040_64A0;
 pub const DRM_IOCTL_MODE_GETCRTC: u32 = 0xC068_64A1;
 pub const DRM_IOCTL_MODE_SETCRTC: u32 = 0xC068_64A2;
 pub const DRM_IOCTL_MODE_GETENCODER: u32 = 0xC014_64A6;
 pub const DRM_IOCTL_MODE_GETCONNECTOR: u32 = 0xC050_64A7;
+pub const DRM_IOCTL_MODE_GETPROPERTY: u32 = 0xC040_64AA;
+pub const DRM_IOCTL_MODE_SETPROPERTY: u32 = 0xC010_64AB;
+pub const DRM_IOCTL_MODE_GETPROPBLOB: u32 = 0xC010_64AC;
+pub const DRM_IOCTL_MODE_GETFB: u32 = 0xC01C_64AD;
 pub const DRM_IOCTL_MODE_ADDFB: u32 = 0xC01C_64AE;
 pub const DRM_IOCTL_MODE_RMFB: u32 = 0xC004_64AF;
 pub const DRM_IOCTL_MODE_PAGE_FLIP: u32 = 0xC018_64B0;
+pub const DRM_IOCTL_MODE_DIRTYFB: u32 = 0xC018_64B1;
 pub const DRM_IOCTL_MODE_CREATE_DUMB: u32 = 0xC020_64B2;
 pub const DRM_IOCTL_MODE_MAP_DUMB: u32 = 0xC010_64B3;
 pub const DRM_IOCTL_MODE_DESTROY_DUMB: u32 = 0xC004_64B4;
+pub const DRM_IOCTL_MODE_GETPLANERESOURCES: u32 = 0xC010_64B5;
+pub const DRM_IOCTL_MODE_GETPLANE: u32 = 0xC020_64B6;
+pub const DRM_IOCTL_MODE_ADDFB2: u32 = 0xC068_64B8;
+pub const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u32 = 0xC020_64B9;
+pub const DRM_IOCTL_MODE_OBJ_SETPROPERTY: u32 = 0xC018_64BA;
+
+const DRM_PRIMARY_PLANE_ID: u32 = 31;
+const DRM_PROP_PLANE_TYPE_ID: u32 = 100;
+const DRM_PROP_DPMS_ID: u32 = 101;
+const DRM_MODE_OBJECT_CRTC: u32 = 0xCCCC_CCCC;
+const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xC0C0_C0C0;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xEEEE_EEEE;
+const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
+const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x1;
+const DRM_EVENT_FLIP_COMPLETE: u32 = 0x2;
+
+const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+const DRM_VBLANK_EVENT: u32 = 0x0400_0000;
+const DRM_VBLANK_NEXTONMISS: u32 = 0x1000_0000;
+const DRM_VBLANK_RELATIVE: u32 = 0x0000_0001;
+const DRM_VBLANK_TYPE_MASK: u32 = 0x0000_0003;
+const DRM_DIRTYFB_MAX_CLIPS: u32 = 256;
 
 /// Top-level dispatcher called from `loopdev::handle_vfs_device_ioctl`.
 pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<SyscallResult> {
@@ -124,7 +167,8 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
         return Some(dispatch_vt_ioctl(cmd, arg));
     }
     if let Some((owner_id, opener_tgid, was_master)) = crate::devfs::drm_card_client_info(inode) {
-        let res = dispatch_drm_ioctl(
+        let res = dispatch_drm_ioctl_inner(
+            Some(inode),
             cmd,
             arg,
             owner_id,
@@ -290,6 +334,12 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
+        FBIOGETCMAP | FBIOPUTCMAP => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            Ok(0)
+        }
         FBIOPAN_DISPLAY => {
             drivers::framebuffer::flush_now();
             Ok(0)
@@ -299,6 +349,9 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         _ => Err(SyscallError::ENOTTY),
     }
 }
+
+static VT_KB_MODE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(K_XLATE);
+static VT_MODE_STATE: spin::Mutex<[u8; 8]> = spin::Mutex::new([VT_AUTO, 0, 0, 0, 0, 0, 0, 0]);
 
 pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     match cmd {
@@ -334,13 +387,60 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
-            // K_XLATE = 1
-            let mode: i32 = 1;
+            let mode: i32 = VT_KB_MODE.load(core::sync::atomic::Ordering::Acquire);
             copy_to_user_safe(arg as *mut u8, &mode.to_le_bytes())
                 .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
-        KDSKBMODE | VT_ACTIVATE | VT_WAITACTIVE => {
+        KDSKBMODE => {
+            require_dev_admin()?;
+            let mode = arg as i32;
+            match mode {
+                K_RAW | K_XLATE | K_MEDIUMRAW | K_UNICODE | K_OFF => {
+                    VT_KB_MODE.store(mode, core::sync::atomic::Ordering::Release);
+                    Ok(0)
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+        VT_OPENQRY => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let vt_num: i32 = 1;
+            copy_to_user_safe(arg as *mut u8, &vt_num.to_le_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        VT_GETMODE => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let raw = *VT_MODE_STATE.lock();
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        VT_SETMODE => {
+            require_dev_admin()?;
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 8];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            if raw[0] != VT_AUTO && raw[0] != VT_PROCESS {
+                return Err(SyscallError::EINVAL);
+            }
+            *VT_MODE_STATE.lock() = raw;
+            Ok(0)
+        }
+        VT_RELDISP => {
+            require_dev_admin()?;
+            match arg {
+                0..=2 => Ok(0),
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+        VT_ACTIVATE | VT_WAITACTIVE => {
             if cmd != VT_WAITACTIVE {
                 require_dev_admin()?;
             }
@@ -411,6 +511,18 @@ fn encode_drm_modeinfo(mode: drivers::drm_virtio_gpu::DrmModeInfo) -> [u8; 68] {
 }
 
 pub fn dispatch_drm_ioctl(
+    cmd: u32,
+    arg: u64,
+    owner_id: u64,
+    opener_tgid: u64,
+    was_master: bool,
+    writable: bool,
+) -> SyscallResult {
+    dispatch_drm_ioctl_inner(None, cmd, arg, owner_id, opener_tgid, was_master, writable)
+}
+
+fn dispatch_drm_ioctl_inner(
+    client_inode: Option<&dyn crate::traits::Inode>,
     cmd: u32,
     arg: u64,
     owner_id: u64,
@@ -492,6 +604,66 @@ pub fn dispatch_drm_ioctl(
                 _ => 0,
             };
             put_u64(&mut raw, 8, value);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_SET_CLIENT_CAP => {
+            // struct drm_set_client_cap { u64 capability; u64 value; }
+            let mut raw = [0u8; 16];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let cap = get_u64(&raw, 0);
+            let value = get_u64(&raw, 8);
+            match cap {
+                2 | 4 => {
+                    // UNIVERSAL_PLANES (2), ASPECT_RATIO (4)
+                    if value <= 1 {
+                        Ok(0)
+                    } else {
+                        Err(SyscallError::EINVAL)
+                    }
+                }
+                1 | 3 | 5 => {
+                    // STEREO_3D (1), ATOMIC (3), WRITEBACK_CONNECTORS (5)
+                    if value == 0 {
+                        Ok(0)
+                    } else {
+                        Err(SyscallError::EOPNOTSUPP)
+                    }
+                }
+                _ => Err(SyscallError::EINVAL),
+            }
+        }
+        DRM_IOCTL_WAIT_VBLANK => {
+            // union drm_wait_vblank (24 bytes):
+            //   request: type(u32@0), sequence(u32@4), signal(u64@8)
+            //   reply:   type(u32@0), sequence(u32@4), tval_sec(i64@8), tval_usec(i64@16)
+            let mut raw = [0u8; 24];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let req_type = get_u32(&raw, 0);
+            let req_seq = get_u32(&raw, 4);
+            if req_type & DRM_VBLANK_EVENT != 0 {
+                // Async vblank events over `/dev/dri/card0` read() are not supported yet.
+                return Err(SyscallError::EINVAL);
+            }
+            let base_type = req_type & DRM_VBLANK_TYPE_MASK;
+            if base_type != 0 && base_type != DRM_VBLANK_RELATIVE {
+                return Err(SyscallError::EINVAL);
+            }
+            let now_ns = kernel_core::time::monotonic_ns();
+            let current_seq = ((now_ns / 16_666_667) as u32).max(1);
+            let reply_seq = if base_type == DRM_VBLANK_RELATIVE {
+                current_seq.saturating_add(req_seq)
+            } else if req_type & DRM_VBLANK_NEXTONMISS != 0 && req_seq <= current_seq {
+                current_seq.saturating_add(1)
+            } else {
+                current_seq.max(req_seq)
+            };
+            let tval_sec = now_ns / 1_000_000_000;
+            let tval_usec = (now_ns % 1_000_000_000) / 1_000;
+            put_u32(&mut raw, 0, base_type);
+            put_u32(&mut raw, 4, reply_seq);
+            put_u64(&mut raw, 8, tval_sec);
+            put_u64(&mut raw, 16, tval_usec);
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -674,7 +846,10 @@ pub fn dispatch_drm_ioctl(
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let encoders_ptr = get_u64(&raw, 0);
             let modes_ptr = get_u64(&raw, 8);
+            let props_ptr = get_u64(&raw, 16);
+            let prop_values_ptr = get_u64(&raw, 24);
             let req_count_modes = get_u32(&raw, 32);
+            let req_count_props = get_u32(&raw, 36);
             let req_count_encoders = get_u32(&raw, 40);
             let mode = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.active_mode());
             if encoders_ptr != 0 && req_count_encoders >= 1 {
@@ -687,8 +862,18 @@ pub fn dispatch_drm_ioctl(
                 copy_to_user_safe(modes_ptr as *mut u8, &modeinfo)
                     .map_err(|_| SyscallError::EFAULT)?;
             }
+            if req_count_props >= 1 {
+                if props_ptr != 0 {
+                    copy_to_user_safe(props_ptr as *mut u8, &DRM_PROP_DPMS_ID.to_le_bytes())
+                        .map_err(|_| SyscallError::EFAULT)?;
+                }
+                if prop_values_ptr != 0 {
+                    copy_to_user_safe(prop_values_ptr as *mut u8, &0u64.to_le_bytes())
+                        .map_err(|_| SyscallError::EFAULT)?;
+                }
+            }
             put_u32(&mut raw, 32, 1); // count_modes
-            put_u32(&mut raw, 36, 0); // count_props
+            put_u32(&mut raw, 36, 1); // count_props (DPMS)
             put_u32(&mut raw, 40, 1); // count_encoders
             put_u32(
                 &mut raw,
@@ -767,6 +952,23 @@ pub fn dispatch_drm_ioctl(
             }
             Ok(0)
         }
+        DRM_IOCTL_MODE_GETFB => {
+            // struct drm_mode_fb_cmd (28 bytes): fb_id, width, height, pitch, bpp, depth, handle
+            let mut raw = [0u8; 28];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let fb_id = get_u32(&raw, 0);
+            let (width, height, pitch, bpp, depth, handle) =
+                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.get_fb_owned(owner_id, fb_id))
+                    .ok_or(SyscallError::ENOENT)?;
+            put_u32(&mut raw, 4, width);
+            put_u32(&mut raw, 8, height);
+            put_u32(&mut raw, 12, pitch);
+            put_u32(&mut raw, 16, bpp);
+            put_u32(&mut raw, 20, depth);
+            put_u32(&mut raw, 24, handle);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
         DRM_IOCTL_MODE_ADDFB => {
             // struct drm_mode_fb_cmd (28 bytes): fb_id, width, height, pitch, bpp, depth, handle
             let mut raw = [0u8; 28];
@@ -801,6 +1003,160 @@ pub fn dispatch_drm_ioctl(
             }
             Ok(0)
         }
+        DRM_IOCTL_MODE_GETPLANERESOURCES => {
+            // struct drm_mode_get_plane_res (16 bytes): plane_id_ptr(u64@0), count_planes(u32@8)
+            let mut raw = [0u8; 16];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let ptr = get_u64(&raw, 0);
+            let cap = get_u32(&raw, 8);
+            if ptr != 0 && cap >= 1 {
+                copy_to_user_safe(ptr as *mut u8, &DRM_PRIMARY_PLANE_ID.to_le_bytes())
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            put_u32(&mut raw, 8, 1);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_GETPLANE => {
+            // struct drm_mode_get_plane (32 bytes):
+            //   0: plane_id, 4: crtc_id, 8: fb_id, 12: possible_crtcs,
+            //  16: gamma_size, 20: count_format_types, 24: format_type_ptr
+            let mut raw = [0u8; 32];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let req_id = get_u32(&raw, 0);
+            if req_id != DRM_PRIMARY_PLANE_ID {
+                return Err(SyscallError::ENOENT);
+            }
+            let cap = get_u32(&raw, 20) as usize;
+            let fmt_ptr = get_u64(&raw, 24);
+            let (fb_id, enabled) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                (drm.active_fb_id_for_owner(owner_id), drm.is_crtc_enabled())
+            });
+            const FORMATS: [u32; 2] = [
+                drivers::drm_virtio_gpu::DRM_FORMAT_XRGB8888,
+                drivers::drm_virtio_gpu::DRM_FORMAT_ARGB8888,
+            ];
+            if fmt_ptr != 0 && cap > 0 {
+                let to_copy = cap.min(FORMATS.len());
+                for (i, &fmt) in FORMATS[..to_copy].iter().enumerate() {
+                    let dst = fmt_ptr
+                        .checked_add((i as u64) * 4)
+                        .ok_or(SyscallError::EFAULT)?;
+                    copy_to_user_safe(dst as *mut u8, &fmt.to_le_bytes())
+                        .map_err(|_| SyscallError::EFAULT)?;
+                }
+            }
+            put_u32(&mut raw, 0, DRM_PRIMARY_PLANE_ID);
+            put_u32(
+                &mut raw,
+                4,
+                if enabled {
+                    drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID
+                } else {
+                    0
+                },
+            );
+            put_u32(&mut raw, 8, if enabled { fb_id } else { 0 });
+            put_u32(&mut raw, 12, 1); // possible_crtcs bit 0 -> CRTC_ID
+            put_u32(&mut raw, 16, 0); // gamma_size
+            put_u32(&mut raw, 20, FORMATS.len() as u32);
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_OBJ_GETPROPERTIES => {
+            // struct drm_mode_obj_get_properties (32 bytes):
+            //   0: props_ptr(u64), 8: prop_values_ptr(u64), 16: count_props(u32),
+            //  20: obj_id(u32), 24: obj_type(u32)
+            let mut raw = [0u8; 32];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let props_ptr = get_u64(&raw, 0);
+            let vals_ptr = get_u64(&raw, 8);
+            let cap = get_u32(&raw, 16);
+            let obj_id = get_u32(&raw, 20);
+            let obj_type = get_u32(&raw, 24);
+            let prop_pair: Option<(u32, u64)> = if obj_id == DRM_PRIMARY_PLANE_ID
+                && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_PLANE)
+            {
+                Some((DRM_PROP_PLANE_TYPE_ID, 1)) // DRM_PLANE_TYPE_PRIMARY = 1
+            } else if obj_id == drivers::drm_virtio_gpu::DrmKmsDevice::CONNECTOR_ID
+                && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_CONNECTOR)
+            {
+                Some((DRM_PROP_DPMS_ID, 0)) // DRM_MODE_DPMS_ON = 0
+            } else if obj_id == drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID
+                && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_CRTC)
+            {
+                None
+            } else {
+                return Err(SyscallError::ENOENT);
+            };
+            if let Some((pid, val)) = prop_pair {
+                if cap >= 1 {
+                    if props_ptr != 0 {
+                        copy_to_user_safe(props_ptr as *mut u8, &pid.to_le_bytes())
+                            .map_err(|_| SyscallError::EFAULT)?;
+                    }
+                    if vals_ptr != 0 {
+                        copy_to_user_safe(vals_ptr as *mut u8, &val.to_le_bytes())
+                            .map_err(|_| SyscallError::EFAULT)?;
+                    }
+                }
+                put_u32(&mut raw, 16, 1);
+            } else {
+                put_u32(&mut raw, 16, 0);
+            }
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_GETPROPERTY => {
+            // struct drm_mode_get_property (64 bytes):
+            //   0: values_ptr(u64), 8: enum_blob_ptr(u64), 16: prop_id(u32), 20: flags(u32),
+            //  24..56: name([u8; 32]), 56: count_values(u32), 60: count_enum_blobs(u32)
+            let mut raw = [0u8; 64];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let enum_ptr = get_u64(&raw, 8);
+            let prop_id = get_u32(&raw, 16);
+            let cap_enums = get_u32(&raw, 60) as usize;
+            let (name, flags, enums): (&[u8], u32, &[(u64, &[u8])]) = match prop_id {
+                DRM_PROP_PLANE_TYPE_ID => (
+                    b"type",
+                    DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE,
+                    &[(0, b"Overlay"), (1, b"Primary"), (2, b"Cursor")],
+                ),
+                DRM_PROP_DPMS_ID => (
+                    b"DPMS",
+                    DRM_MODE_PROP_ENUM,
+                    &[(0, b"On"), (1, b"Standby"), (2, b"Suspend"), (3, b"Off")],
+                ),
+                _ => return Err(SyscallError::ENOENT),
+            };
+            put_u32(&mut raw, 20, flags);
+            raw[24..56].fill(0);
+            raw[24..24 + name.len()].copy_from_slice(name);
+            put_u32(&mut raw, 56, 0);
+            put_u32(&mut raw, 60, enums.len() as u32);
+            if enum_ptr != 0 && cap_enums > 0 {
+                let to_copy = cap_enums.min(enums.len());
+                for (i, &(val, ename)) in enums[..to_copy].iter().enumerate() {
+                    let mut entry = [0u8; 40];
+                    put_u64(&mut entry, 0, val);
+                    let n = ename.len().min(31);
+                    entry[8..8 + n].copy_from_slice(&ename[..n]);
+                    let dst = enum_ptr
+                        .checked_add((i as u64) * 40)
+                        .ok_or(SyscallError::EFAULT)?;
+                    copy_to_user_safe(dst as *mut u8, &entry).map_err(|_| SyscallError::EFAULT)?;
+                }
+            }
+            copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_SETPROPERTY | DRM_IOCTL_MODE_OBJ_SETPROPERTY => {
+            if !writable {
+                return Err(SyscallError::EACCES);
+            }
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_GETPROPBLOB => Err(SyscallError::ENOENT),
         DRM_IOCTL_MODE_PAGE_FLIP => {
             // Modesetting page flips require a writable card descriptor AND DRM master authority
             // (rechecked atomically under the DRM device lock during the flip).
@@ -816,10 +1172,8 @@ pub fn dispatch_drm_ioctl(
             }
             let fb_id = get_u32(&raw, 4);
             let flags = get_u32(&raw, 8);
-            // Reject unsupported page-flip flags (including DRM_MODE_PAGE_FLIP_EVENT = 0x1,
-            // since async vblank event delivery over `/dev/dri/card0` is not implemented)
-            // BEFORE performing the flip so clients do not block waiting on an undelivered event.
-            if flags != 0 {
+            let user_data = get_u64(&raw, 16);
+            if (flags & !DRM_MODE_PAGE_FLIP_EVENT) != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
@@ -829,6 +1183,115 @@ pub fn dispatch_drm_ioctl(
             crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
             drivers::drm_virtio_gpu::with_drm_device(|drm| {
                 drm.page_flip_master_owned(owner_id, fb_id)
+            })
+            .map_err(|e| match e {
+                drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
+                drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => SyscallError::EOPNOTSUPP,
+            })?;
+            if (flags & DRM_MODE_PAGE_FLIP_EVENT) != 0 {
+                if let Some(inode) = client_inode {
+                    let now_ns = kernel_core::time::monotonic_ns();
+                    let tv_sec = (now_ns / 1_000_000_000) as u32;
+                    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as u32;
+                    let seq = ((now_ns / 16_666_667) as u32).max(1);
+                    let mut ev = [0u8; 32];
+                    put_u32(&mut ev, 0, DRM_EVENT_FLIP_COMPLETE);
+                    put_u32(&mut ev, 4, 32);
+                    put_u64(&mut ev, 8, user_data);
+                    put_u32(&mut ev, 16, tv_sec);
+                    put_u32(&mut ev, 20, tv_usec);
+                    put_u32(&mut ev, 24, seq);
+                    put_u32(&mut ev, 28, crtc_id);
+                    crate::devfs::drm_card_enqueue_event(inode, ev);
+                }
+            }
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_ADDFB2 => {
+            // struct drm_mode_fb_cmd2 (104 bytes on x86-64):
+            //   0: fb_id, 4: width, 8: height, 12: pixel_format, 16: flags,
+            //  20: handles[4], 36: pitches[4], 52: offsets[4], 72: modifier[4]
+            let mut raw = [0u8; 104];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let width = get_u32(&raw, 4);
+            let height = get_u32(&raw, 8);
+            let pixel_format = get_u32(&raw, 12);
+            let flags = get_u32(&raw, 16);
+            if flags & !DRM_MODE_FB_MODIFIERS != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let handle = get_u32(&raw, 20);
+            let pitch = get_u32(&raw, 36);
+            // Single linear plane at offset 0 only.
+            for plane in 1..4 {
+                if get_u32(&raw, 20 + plane * 4) != 0
+                    || get_u32(&raw, 36 + plane * 4) != 0
+                    || get_u32(&raw, 52 + plane * 4) != 0
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            if get_u32(&raw, 52) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if flags & DRM_MODE_FB_MODIFIERS != 0 {
+                // Only DRM_FORMAT_MOD_LINEAR (0) is supported.
+                for plane in 0..4 {
+                    if get_u64(&raw, 72 + plane * 8) != 0 {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+            let fb_id = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.add_fb2_owned(owner_id, handle, width, height, pitch, pixel_format)
+            })
+            .map_err(|_| SyscallError::EINVAL)?;
+            put_u32(&mut raw, 0, fb_id);
+            if copy_to_user_safe(arg as *mut u8, &raw).is_err() {
+                let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                    drm.rm_fb_owned(owner_id, fb_id)
+                });
+                return Err(SyscallError::EFAULT);
+            }
+            Ok(0)
+        }
+        DRM_IOCTL_MODE_DIRTYFB => {
+            // struct drm_mode_fb_dirty_cmd (24 bytes):
+            //   0: fb_id, 4: flags, 8: color, 12: num_clips, 16: clips_ptr
+            if !writable {
+                return Err(SyscallError::EACCES);
+            }
+            let mut raw = [0u8; 24];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let fb_id = get_u32(&raw, 0);
+            let flags = get_u32(&raw, 4);
+            let num_clips = get_u32(&raw, 12);
+            let clips_ptr = get_u64(&raw, 16);
+            if flags & !0x3 != 0 || num_clips > DRM_DIRTYFB_MAX_CLIPS {
+                return Err(SyscallError::EINVAL);
+            }
+            if num_clips > 0 {
+                if clips_ptr == 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let mut clip_buf = [0u8; 8];
+                for i in 0..num_clips {
+                    let src = clips_ptr
+                        .checked_add((i as u64).saturating_mul(8))
+                        .ok_or(SyscallError::EFAULT)?;
+                    copy_from_user_safe(&mut clip_buf, src as *const u8)
+                        .map_err(|_| SyscallError::EFAULT)?;
+                }
+            }
+            let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.fb_mmap_range_owned(owner_id, fb_id)
+            })
+            .ok_or(SyscallError::ENOENT)?;
+            crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
+            drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.dirty_fb_master_owned(owner_id, fb_id)
             })
             .map_err(|e| match e {
                 drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
@@ -1886,12 +2349,17 @@ mod tests {
         assert_eq!(get_u64(&fix, 16), 0x8000_0000);
         assert_eq!(get_u32(&fix, 48), 1024 * 4);
 
-        // VT KD_GRAPHICS / KD_TEXT mode arbitration
+        // VT KD_GRAPHICS / KD_TEXT / KDSKBMODE / VT_RELDISP mode arbitration
         assert_eq!(dispatch_vt_ioctl(KDSETMODE, KD_GRAPHICS as u64), Ok(0));
         assert!(drivers::framebuffer::is_graphics_mode());
         assert_eq!(dispatch_vt_ioctl(KDSETMODE, KD_TEXT as u64), Ok(0));
         assert!(!drivers::framebuffer::is_graphics_mode());
         assert_eq!(dispatch_vt_ioctl(KDSETMODE, 99), Err(SyscallError::EINVAL));
+        assert_eq!(dispatch_vt_ioctl(KDSKBMODE, K_OFF as u64), Ok(0));
+        assert_eq!(dispatch_vt_ioctl(KDSKBMODE, K_XLATE as u64), Ok(0));
+        assert_eq!(dispatch_vt_ioctl(KDSKBMODE, 99), Err(SyscallError::EINVAL));
+        assert_eq!(dispatch_vt_ioctl(VT_RELDISP, 1), Ok(0));
+        assert_eq!(dispatch_vt_ioctl(VT_RELDISP, 9), Err(SyscallError::EINVAL));
 
         // Exact Linux x86-64 drm_mode_modeinfo offsets: hdisplay=4, vdisplay=14, vrefresh=24
         let mode = encode_drm_modeinfo(drivers::drm_virtio_gpu::DrmModeInfo {

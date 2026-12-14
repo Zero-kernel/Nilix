@@ -30,6 +30,11 @@ pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 /// VirtIO-GPU 2D pixel format: B8G8R8X8_UNORM.
 pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 
+/// DRM fourcc `XRGB8888` (`'X', 'R', '2', '4'`).
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+/// DRM fourcc `ARGB8888` (`'A', 'R', '2', '4'`).
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+
 /// 24-byte VirtIO-GPU control queue header (`struct virtio_gpu_ctrl_hdr`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -448,6 +453,36 @@ impl DrmKmsDevice {
             backing,
         });
         Ok(fb_id)
+    }
+
+    /// Register a DRM framebuffer ID using a Linux fourcc pixel format (`DRM_IOCTL_MODE_ADDFB2`).
+    pub fn add_fb2_owned(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        pixel_format: u32,
+    ) -> Result<u32, ()> {
+        if pixel_format != DRM_FORMAT_XRGB8888 && pixel_format != DRM_FORMAT_ARGB8888 {
+            return Err(());
+        }
+        self.add_fb_owned(owner_id, handle, width, height, pitch, 32)
+    }
+
+    /// Inspect a registered framebuffer owned by `owner_id` (`DRM_IOCTL_MODE_GETFB`).
+    /// Returns `(width, height, pitch, bpp, depth, handle)`.
+    pub fn get_fb_owned(
+        &self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Option<(u32, u32, u32, u32, u32, u32)> {
+        let fb = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
+        Some((fb.width, fb.height, fb.pitch, fb.bpp, 24, fb.handle))
     }
 
     pub fn rm_fb(&mut self, fb_id: u32) -> Result<(), ()> {
@@ -873,6 +908,41 @@ impl DrmKmsDevice {
         self.present_viewport(
             backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
         )
+        .map_err(|()| DrmScanoutError::Invalid)
+    }
+
+    /// Flush dirty damage on an owned framebuffer (`DRM_IOCTL_MODE_DIRTYFB`).
+    /// If `fb_id` is currently scanning out on CRTC 0, re-presents the active viewport
+    /// onto the hardware backend; otherwise validates ownership and returns `Ok(())`.
+    pub fn dirty_fb_master_owned(
+        &mut self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        let Some((backing, resolved_id, fb_width, fb_height, pitch, bpp)) =
+            self.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        if !self.crtc_enabled || self.active_fb_id != resolved_id {
+            return Ok(());
+        }
+        let (ax, ay) = (self.active_x, self.active_y);
+        self.present_viewport(
+            backing,
+            resolved_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            ax,
+            ay,
+            None,
+        )
+        .map(|_| ())
         .map_err(|()| DrmScanoutError::Invalid)
     }
 
@@ -1309,5 +1379,33 @@ mod tests {
             .unwrap()
             .expect("last ref invalidated");
         assert_eq!(rm_range.0, (c2.handle as u64) * DRM_DUMB_MMAP_STRIDE);
+
+        // ADDFB2 / GETFB / DIRTYFB coverage
+        let c3 = drm.create_dumb_owned(30, 640, 480, 32).unwrap();
+        assert!(drm
+            .add_fb2_owned(30, c3.handle, 640, 480, c3.pitch, 0x1234_5678)
+            .is_err());
+        let fb3 = drm
+            .add_fb2_owned(30, c3.handle, 640, 480, c3.pitch, DRM_FORMAT_XRGB8888)
+            .expect("ADDFB2 XRGB8888 succeeds");
+        assert_eq!(
+            drm.get_fb_owned(30, fb3),
+            Some((640, 480, c3.pitch, 32, 24, c3.handle))
+        );
+        assert_eq!(drm.get_fb_owned(20, fb3), None);
+        drm.set_master_authorized(30, true).unwrap();
+        drm.set_crtc_master_owned(30, fb3, 0, 0, Some((640, 480, 60)))
+            .unwrap();
+        let flips_before = drm.flip_count();
+        drm.dirty_fb_master_owned(30, fb3)
+            .expect("DIRTYFB on active FB re-presents viewport");
+        assert_eq!(drm.flip_count(), flips_before + 1);
+        assert_eq!(
+            drm.dirty_fb_master_owned(20, fb3),
+            Err(DrmScanoutError::AccessDenied)
+        );
+        let _ = drm.rm_fb_owned(30, fb3);
+        let _ = drm.destroy_dumb_owned(30, c3.handle);
+        drm.drop_master(30).unwrap();
     }
 }

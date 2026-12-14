@@ -1130,12 +1130,20 @@ pub(super) fn sys_unix_writev(
         return Err(SyscallError::EACCES);
     }
 
-    let staging = gather_iovecs_from_user(
-        iovs,
-        HeapClass::SocketPayload,
-        UNIX_MAX_MSG_BYTES,
-        SyscallError::EMSGSIZE,
-    )?;
+    let staging = if sock.ty == UnixSockType::Stream {
+        super::fs::gather_iovecs_from_user_clamped(
+            iovs,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+        )?
+    } else {
+        gather_iovecs_from_user(
+            iovs,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+            SyscallError::EMSGSIZE,
+        )?
+    };
     let data = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, staging.as_slice())
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
@@ -1203,9 +1211,13 @@ pub(super) fn sys_unix_sendto_resolved(
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
-    if len > UNIX_MAX_MSG_BYTES {
+    let len = if sock.ty == UnixSockType::Stream {
+        len.min(UNIX_MAX_MSG_BYTES)
+    } else if len > UNIX_MAX_MSG_BYTES {
         return Err(SyscallError::EMSGSIZE);
-    }
+    } else {
+        len
+    };
 
     let explicit_target = if !dest_addr.is_null() && addrlen != 0 {
         let parsed = read_sockaddr_un(dest_addr, addrlen)?;
@@ -1316,12 +1328,20 @@ pub(super) fn sys_unix_sendmsg(
         None
     };
 
-    let staging = gather_iovecs_from_user(
-        &iov_array,
-        HeapClass::SocketPayload,
-        UNIX_MAX_MSG_BYTES,
-        SyscallError::EMSGSIZE,
-    )?;
+    let staging = if sock.ty == UnixSockType::Stream {
+        super::fs::gather_iovecs_from_user_clamped(
+            &iov_array,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+        )?
+    } else {
+        gather_iovecs_from_user(
+            &iov_array,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+            SyscallError::EMSGSIZE,
+        )?
+    };
     let data = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, staging.as_slice())
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);

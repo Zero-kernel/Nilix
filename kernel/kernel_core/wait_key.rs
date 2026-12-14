@@ -105,6 +105,8 @@ pub enum WaitKey {
     Kthread(u64),
     /// Kernel workqueue pending-work / flush / cancel event (keyed by workqueue ID).
     Workqueue(u64),
+    /// DRM client `/dev/dri/card0` page-flip / vblank event queue readiness (keyed by `owner_id`).
+    DrmClient(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -147,6 +149,7 @@ impl WaitKey {
             Self::SeccompNotifAddfd(id) => (31, id),
             Self::Kthread(id) => (32, id),
             Self::Workqueue(id) => (33, id),
+            Self::DrmClient(id) => (34, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };

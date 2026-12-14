@@ -427,7 +427,7 @@ impl StagedUnixRecv {
 /// allowing 2× 64 KiB messages in flight concurrently for pipelined streaming).
 /// Allocated lazily on first plain stream write and admitted once under
 /// `HeapClass::SocketPayload` so subsequent writes/reads perform zero heap allocations.
-const UNIX_STREAM_RING_CAP: usize = 128 * 1024;
+const UNIX_STREAM_RING_CAP: usize = 64 * 1024;
 
 /// Fast-path atomic state flags on `UnixSocketState` (`fast_flags: AtomicU8`).
 ///
@@ -978,6 +978,16 @@ impl UnixSocketState {
     fn ensure_ring_initialized(&self) -> Result<&UnixRingStorage, SyscallError> {
         if let Some(ring) = self.ring.get() {
             return Ok(ring);
+        }
+        // Keep comfortable per-process `OWNER_NON_EXEC_BYTES` headroom so a
+        // compositor/daemon with many AF_UNIX clients does not pin its entire
+        // owner budget in optional fast-path rings; callers fall back to
+        // `send_unix_message` on `ENOMEM`.
+        const MIN_OWNER_NON_EXEC_HEADROOM: usize = 192 * 1024;
+        if let Some(rem) = mm::heap_admission::current_owner_non_exec_remaining() {
+            if rem < UNIX_STREAM_RING_CAP.saturating_add(MIN_OWNER_NON_EXEC_HEADROOM) {
+                return Err(SyscallError::ENOMEM);
+            }
         }
         let fresh = UnixRingStorage::try_new(UNIX_STREAM_RING_CAP)?;
         let ring = self.ring.call_once(|| fresh);
@@ -2501,9 +2511,7 @@ where
             }
         }
     }
-    if len > UNIX_MAX_MSG_BYTES {
-        return Err(SyscallError::EMSGSIZE);
-    }
+    let len = len.min(UNIX_MAX_MSG_BYTES);
 
     let sflags = sender.fast_flags.load(Ordering::Acquire);
     if (sflags & FAST_CLOSED) != 0 {
@@ -2557,7 +2565,11 @@ where
         if (tflags & FAST_RING_READY) != 0 {
             target.ring.get().expect("FAST_RING_READY implies ring")
         } else {
-            target.ensure_ring_initialized()?
+            match target.ensure_ring_initialized() {
+                Ok(ring) => ring,
+                Err(SyscallError::ENOMEM) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
     };
 
@@ -3007,7 +3019,11 @@ where
         if (tflags & FAST_RING_READY) != 0 {
             target.ring.get().expect("FAST_RING_READY implies ring")
         } else {
-            target.ensure_ring_initialized()?
+            match target.ensure_ring_initialized() {
+                Ok(ring) => ring,
+                Err(SyscallError::ENOMEM) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
     };
 

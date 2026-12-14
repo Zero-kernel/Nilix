@@ -4214,22 +4214,40 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
     // Track hardware interrupts in per-CPU observability counters
     increment_counter(TraceCounter::Interrupts, 1);
 
-    // 读取键盘扫描码
-    let scancode: u8;
-    unsafe {
-        core::arch::asm!("in al, 0x60", out("al") scancode, options(nostack, nomem));
+    // Drain pending i8042 bytes routed strictly by status bit 5 (AUX_OBF) so
+    // keyboard and PS/2 mouse IRQs can never steal bytes from each other.
+    let mut woke_kbd = false;
+    let mut woke_mouse = false;
+    for _ in 0..16 {
+        let status: u8;
+        unsafe {
+            core::arch::asm!("in al, 0x64", out("al") status, options(nostack, nomem));
+        }
+        if (status & 0x01) == 0 {
+            break;
+        }
+        let byte: u8;
+        unsafe {
+            core::arch::asm!("in al, 0x60", out("al") byte, options(nostack, nomem));
+        }
+        if (status & 0x20) != 0 {
+            if let Some(pkt) = drivers::keyboard::push_ps2_mouse_byte(byte) {
+                kernel_core::evdev::push_mouse_packet_irq(pkt.buttons, pkt.dx, pkt.dy, pkt.wheel);
+                woke_mouse = true;
+            }
+        } else {
+            drivers::push_scancode(byte);
+            kernel_core::evdev::push_ps2_scancode_irq(byte);
+            woke_kbd = true;
+        }
     }
 
-    // 将扫描码传递给键盘驱动和 Linux evdev 子系统进行处理
-    // 键盘驱动会解码扫描码并将字符放入输入缓冲区
-    drivers::push_scancode(scancode);
-    kernel_core::evdev::push_ps2_scancode_irq(scancode);
-
-    // 唤醒等待 stdin 输入的进程
-    kernel_core::wake_stdin_waiters();
-
-    // 输入到来后请求调度器检查待运行进程，确保shell能及时响应键盘输入
-    kernel_core::request_resched_from_irq();
+    if woke_kbd {
+        kernel_core::wake_stdin_waiters();
+    }
+    if woke_kbd || woke_mouse {
+        kernel_core::request_resched_from_irq();
+    }
 
     // 发送 EOI 到 PIC
     unsafe {
@@ -4257,13 +4275,36 @@ extern "C" fn mouse_interrupt_handler(_stack_frame: &mut InterruptStackFrameValu
 
     increment_counter(TraceCounter::Interrupts, 1);
 
-    let byte: u8;
-    unsafe {
-        core::arch::asm!("in al, 0x60", out("al") byte, options(nostack, nomem));
+    let mut woke_kbd = false;
+    let mut woke_mouse = false;
+    for _ in 0..16 {
+        let status: u8;
+        unsafe {
+            core::arch::asm!("in al, 0x64", out("al") status, options(nostack, nomem));
+        }
+        if (status & 0x01) == 0 {
+            break;
+        }
+        let byte: u8;
+        unsafe {
+            core::arch::asm!("in al, 0x60", out("al") byte, options(nostack, nomem));
+        }
+        if (status & 0x20) != 0 {
+            if let Some(pkt) = drivers::keyboard::push_ps2_mouse_byte(byte) {
+                kernel_core::evdev::push_mouse_packet_irq(pkt.buttons, pkt.dx, pkt.dy, pkt.wheel);
+                woke_mouse = true;
+            }
+        } else {
+            drivers::push_scancode(byte);
+            kernel_core::evdev::push_ps2_scancode_irq(byte);
+            woke_kbd = true;
+        }
     }
 
-    if let Some(pkt) = drivers::keyboard::push_ps2_mouse_byte(byte) {
-        kernel_core::evdev::push_mouse_packet_irq(pkt.buttons, pkt.dx, pkt.dy, pkt.wheel);
+    if woke_kbd {
+        kernel_core::wake_stdin_waiters();
+    }
+    if woke_kbd || woke_mouse {
         kernel_core::request_resched_from_irq();
     }
 
