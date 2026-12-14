@@ -28,7 +28,7 @@
 //! let bytes_read = keyboard::read_buf(&mut buffer);
 //! ```
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use spin::Mutex;
 
@@ -405,8 +405,28 @@ static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// # Arguments
 ///
 /// * `scancode` - Raw PS/2 Set 1 scancode from port 0x60
+/// Suppressed when the active VT keyboard mode is `K_OFF` (`KDSKBMODE`).
+/// Evdev input and serial console input remain active while PS/2 console
+/// scancode-to-ASCII translation is muted.
+static CONSOLE_TRANSLATION_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable PS/2 scancode-to-console ASCII translation (`K_OFF`).
+#[inline]
+pub fn set_console_translation_off(off: bool) {
+    CONSOLE_TRANSLATION_OFF.store(off, Ordering::Release);
+}
+
+/// Returns true when PS/2 scancode-to-console translation is muted (`K_OFF`).
+#[inline]
+pub fn is_console_translation_off() -> bool {
+    CONSOLE_TRANSLATION_OFF.load(Ordering::Acquire)
+}
+
 #[inline]
 pub fn push_scancode(scancode: u8) {
+    if CONSOLE_TRANSLATION_OFF.load(Ordering::Acquire) {
+        return;
+    }
     // IRQ exclusion stays explicit at the API boundary (in
     // `with_buffer`). Hardware enters with IF=0, but callers/tests may invoke
     // this helper from a soft-interrupt path where that is not guaranteed.

@@ -1668,56 +1668,115 @@ struct DrmEventQueue {
     buf: [[u8; 32]; 16],
     head: usize,
     len: usize,
+    reserved: usize,
 }
 
 struct DrmEventRing {
     count: core::sync::atomic::AtomicU32,
+    read_in_flight: core::sync::atomic::AtomicBool,
     queue: spin::Mutex<DrmEventQueue>,
+}
+
+struct DrmReadInFlightGuard<'a>(&'a core::sync::atomic::AtomicBool);
+
+impl Drop for DrmReadInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl DrmEventRing {
     const fn new() -> Self {
         Self {
             count: core::sync::atomic::AtomicU32::new(0),
+            read_in_flight: core::sync::atomic::AtomicBool::new(false),
             queue: spin::Mutex::new(DrmEventQueue {
                 buf: [[0u8; 32]; 16],
                 head: 0,
                 len: 0,
+                reserved: 0,
             }),
         }
     }
 
-    fn enqueue(&self, ev: [u8; 32]) {
+    fn try_reserve(&self) -> bool {
         let mut q = self.queue.lock();
-        if q.len == q.buf.len() {
-            q.head = (q.head + 1) % q.buf.len();
-            q.len -= 1;
+        if q.len.saturating_add(q.reserved) >= q.buf.len() {
+            return false;
         }
+        q.reserved += 1;
+        true
+    }
+
+    fn commit_reserved(&self, ev: [u8; 32]) {
+        let mut q = self.queue.lock();
+        debug_assert!(q.reserved > 0);
+        q.reserved = q.reserved.saturating_sub(1);
+        debug_assert!(q.len < q.buf.len());
         let tail = (q.head + q.len) % q.buf.len();
         q.buf[tail] = ev;
         q.len += 1;
         self.count.store(q.len as u32, Ordering::Release);
     }
 
-    fn pop_into(&self, dst: &mut [u8]) -> usize {
+    fn cancel_reserved(&self) {
+        let mut q = self.queue.lock();
+        q.reserved = q.reserved.saturating_sub(1);
+    }
+
+    fn peek_into(&self, dst: &mut [u8]) -> usize {
         if dst.len() < 32 {
             return 0;
         }
-        let mut q = self.queue.lock();
+        let q = self.queue.lock();
         let mut written = 0usize;
-        while q.len > 0 && written + 32 <= dst.len() {
-            let head = q.head;
-            dst[written..written + 32].copy_from_slice(&q.buf[head]);
-            q.head = (head + 1) % q.buf.len();
-            q.len -= 1;
+        let mut idx = 0usize;
+        while idx < q.len && written + 32 <= dst.len() {
+            let slot = (q.head + idx) % q.buf.len();
+            dst[written..written + 32].copy_from_slice(&q.buf[slot]);
             written += 32;
+            idx += 1;
         }
-        self.count.store(q.len as u32, Ordering::Release);
         written
+    }
+
+    fn consume(&self, event_count: usize) {
+        let mut q = self.queue.lock();
+        let drop_n = event_count.min(q.len);
+        q.head = (q.head + drop_n) % q.buf.len();
+        q.len -= drop_n;
+        self.count.store(q.len as u32, Ordering::Release);
     }
 
     fn has_events(&self) -> bool {
         self.count.load(Ordering::Acquire) > 0
+    }
+}
+
+/// RAII reservation of one slot in a [`DrmClientInode`]'s event ring so a page
+/// flip fails with `EBUSY` before mutating scanout if the queue is full and
+/// releases the slot automatically if the flip itself fails.
+pub(crate) struct DrmEventReservation {
+    owner_id: u64,
+    ring: Arc<DrmEventRing>,
+    committed: bool,
+}
+
+impl DrmEventReservation {
+    pub(crate) fn commit(mut self, ev: [u8; 32]) {
+        self.ring.commit_reserved(ev);
+        self.committed = true;
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
+            self.owner_id,
+        ));
+    }
+}
+
+impl Drop for DrmEventReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.ring.cancel_reserved();
+        }
     }
 }
 
@@ -1855,19 +1914,6 @@ impl Inode for DrmClientInode {
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Regular `read(drm_fd, ...)` drains queued 32-byte DRM flip/vblank events,
-        // while `pread`/`mmap` at dumb-buffer offsets (`>= DRM_DUMB_MMAP_STRIDE`)
-        // accesses dumb-buffer backing memory.
-        let is_dumb_range = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.owns_mmap_offset(self.owner_id, offset)
-        });
-        if !is_dumb_range {
-            let popped = self.events.pop_into(buf);
-            if popped > 0 {
-                return Ok(popped);
-            }
-            return Err(FsError::Again);
-        }
         let n = drivers::drm_virtio_gpu::with_drm_device(|drm| {
             drm.read_dumb_at_owned(self.owner_id, offset, buf)
         })
@@ -1979,51 +2025,90 @@ pub(crate) fn drm_card_mark_was_master(inode: &dyn Inode) {
     }
 }
 
-pub(crate) fn drm_card_enqueue_event(inode: &dyn Inode, ev: [u8; 32]) {
-    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
-        client.events.enqueue(ev);
-        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
-            client.owner_id,
-        ));
+pub(crate) fn drm_card_try_reserve_event(
+    inode: &dyn Inode,
+) -> Result<Option<DrmEventReservation>, kernel_core::syscall::SyscallError> {
+    let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() else {
+        return Ok(None);
+    };
+    if !client.events.try_reserve() {
+        return Err(kernel_core::syscall::SyscallError::EBUSY);
     }
+    Ok(Some(DrmEventReservation {
+        owner_id: client.owner_id,
+        ring: Arc::clone(&client.events),
+        committed: false,
+    }))
 }
 
-pub(crate) fn drm_card_read_events(
+/// Transactional `read`/`readv` for `/dev/dri/card0` DRM event queues:
+/// serializes concurrent readers on the same open file description, blocks on
+/// `WaitKey::DrmClient(owner_id)` unless `O_NONBLOCK`, runs `commit` strictly
+/// outside all locks, and dequeues events only after `commit` succeeds.
+pub(crate) fn drm_card_read_events_with_commit(
     inode: &dyn Inode,
     buf: &mut [u8],
     nonblock: bool,
-) -> Option<Result<usize, FsError>> {
-    let client = inode.as_any().downcast_ref::<DrmClientInode>()?;
+    commit: &mut dyn FnMut(&[u8]) -> Result<(), kernel_core::syscall::SyscallError>,
+) -> Result<usize, kernel_core::syscall::SyscallError> {
+    use kernel_core::syscall::SyscallError;
+
+    let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() else {
+        return Err(SyscallError::EACCES);
+    };
     if buf.len() < 32 {
-        return Some(Err(FsError::Invalid));
+        return Err(SyscallError::EINVAL);
     }
-    loop {
-        let popped = client.events.pop_into(buf);
-        if popped > 0 {
-            return Some(Ok(popped));
+    let has_sig = || {
+        kernel_core::current_pid().is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+    };
+
+    let _read_guard = loop {
+        if client
+            .events
+            .read_in_flight
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            break DrmReadInFlightGuard(&client.events.read_in_flight);
         }
         if nonblock {
-            return Some(Err(FsError::Again));
+            return Err(SyscallError::EAGAIN);
+        }
+        if has_sig() {
+            return Err(SyscallError::EINTR);
+        }
+        kernel_core::scheduler_hook::force_reschedule();
+    };
+
+    loop {
+        let peeked = client.events.peek_into(buf);
+        if peeked > 0 {
+            commit(&buf[..peeked])?;
+            client.events.consume(peeked / 32);
+            return Ok(peeked);
+        }
+        if nonblock {
+            return Err(SyscallError::EAGAIN);
+        }
+        if has_sig() {
+            return Err(SyscallError::EINTR);
         }
         let wk = kernel_core::wait_key::WaitKey::DrmClient(client.owner_id);
-        if kernel_core::current_pid()
-            .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
-        {
-            return Some(Err(FsError::Interrupted));
-        }
         if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk]) {
             wait_guard.prepare_scan();
             if client.events.has_events() {
                 continue;
             }
-            if kernel_core::current_pid()
-                .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
-            {
-                return Some(Err(FsError::Interrupted));
+            if has_sig() {
+                return Err(SyscallError::EINTR);
             }
             let _ = wait_guard.wait_with_timeout(None);
         } else {
-            return Some(Err(FsError::Again));
+            kernel_core::scheduler_hook::force_reschedule();
+        }
+        if has_sig() {
+            return Err(SyscallError::EINTR);
         }
     }
 }

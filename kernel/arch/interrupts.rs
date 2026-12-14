@@ -4236,9 +4236,11 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
                 woke_mouse = true;
             }
         } else {
-            drivers::push_scancode(byte);
+            if !drivers::keyboard::is_console_translation_off() {
+                drivers::push_scancode(byte);
+                woke_kbd = true;
+            }
             kernel_core::evdev::push_ps2_scancode_irq(byte);
-            woke_kbd = true;
         }
     }
 
@@ -4295,9 +4297,11 @@ extern "C" fn mouse_interrupt_handler(_stack_frame: &mut InterruptStackFrameValu
                 woke_mouse = true;
             }
         } else {
-            drivers::push_scancode(byte);
+            if !drivers::keyboard::is_console_translation_off() {
+                drivers::push_scancode(byte);
+                woke_kbd = true;
+            }
             kernel_core::evdev::push_ps2_scancode_irq(byte);
-            woke_kbd = true;
         }
     }
 

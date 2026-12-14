@@ -2243,6 +2243,8 @@ impl XhciRuntime {
             drivers::usb_xhci::disconnect_hid_keyboard_slot(slot_id);
             kernel_core::evdev::disconnect_mouse_slot_irq(slot_id);
         }
+        let has_tablet = self.hid_endpoints.iter().any(|ep| ep.iface_protocol == 3);
+        kernel_core::evdev::set_abs_tablet_attached(has_tablet);
     }
 
     unsafe fn process_transfer_events(&mut self, evs: &[drivers::usb_xhci::XhciTrb]) {

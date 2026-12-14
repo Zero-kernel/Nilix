@@ -185,6 +185,13 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
         return Some(Err(SyscallError::EBADF));
     }
     if crate::devfs::is_mouse_evdev_inode(inode) {
+        if let Some(client_id) =
+            <FileHandle as kernel_core::process::FileOps>::evdev_client_id(handle)
+        {
+            return Some(kernel_core::evdev::handle_evdev_ioctl(
+                client_id, cmd as u64, arg,
+            ));
+        }
         return Some(kernel_core::evdev::handle_mouse_evdev_ioctl(
             cmd as u64, arg,
         ));
@@ -398,6 +405,7 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             match mode {
                 K_RAW | K_XLATE | K_MEDIUMRAW | K_UNICODE | K_OFF => {
                     VT_KB_MODE.store(mode, core::sync::atomic::Ordering::Release);
+                    drivers::keyboard::set_console_translation_off(mode == K_OFF);
                     Ok(0)
                 }
                 _ => Err(SyscallError::EINVAL),
@@ -649,17 +657,52 @@ fn dispatch_drm_ioctl_inner(
             if base_type != 0 && base_type != DRM_VBLANK_RELATIVE {
                 return Err(SyscallError::EINVAL);
             }
+            const VBLANK_PERIOD_NS: u64 = 16_666_667;
             let now_ns = kernel_core::time::monotonic_ns();
-            let current_seq = ((now_ns / 16_666_667) as u32).max(1);
-            let reply_seq = if base_type == DRM_VBLANK_RELATIVE {
-                current_seq.saturating_add(req_seq)
+            let current_seq = ((now_ns / VBLANK_PERIOD_NS) as u32).max(1);
+            let target_seq = if base_type == DRM_VBLANK_RELATIVE {
+                current_seq
+                    .checked_add(req_seq)
+                    .ok_or(SyscallError::EINVAL)?
             } else if req_type & DRM_VBLANK_NEXTONMISS != 0 && req_seq <= current_seq {
                 current_seq.saturating_add(1)
             } else {
-                current_seq.max(req_seq)
+                req_seq
             };
-            let tval_sec = now_ns / 1_000_000_000;
-            let tval_usec = (now_ns % 1_000_000_000) / 1_000;
+            let mut reply_now_ns = now_ns;
+            if target_seq > current_seq {
+                let target_ns = (target_seq as u64).saturating_mul(VBLANK_PERIOD_NS);
+                let wk = kernel_core::wait_key::WaitKey::DrmClient(owner_id);
+                loop {
+                    let cur_ns = kernel_core::time::monotonic_ns();
+                    if cur_ns >= target_ns {
+                        reply_now_ns = cur_ns;
+                        break;
+                    }
+                    if kernel_core::current_pid()
+                        .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+                    {
+                        return Err(SyscallError::EINTR);
+                    }
+                    let rem_ns = target_ns.saturating_sub(cur_ns);
+                    if let Some(wait_guard) =
+                        kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk])
+                    {
+                        wait_guard.prepare_scan();
+                        let _ = wait_guard.wait_with_timeout(Some(rem_ns));
+                    } else {
+                        kernel_core::scheduler_hook::force_reschedule();
+                    }
+                    if kernel_core::current_pid()
+                        .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+                    {
+                        return Err(SyscallError::EINTR);
+                    }
+                }
+            }
+            let reply_seq = ((reply_now_ns / VBLANK_PERIOD_NS) as u32).max(target_seq.max(1));
+            let tval_sec = reply_now_ns / 1_000_000_000;
+            let tval_usec = (reply_now_ns % 1_000_000_000) / 1_000;
             put_u32(&mut raw, 0, base_type);
             put_u32(&mut raw, 4, reply_seq);
             put_u64(&mut raw, 8, tval_sec);
@@ -851,7 +894,9 @@ fn dispatch_drm_ioctl_inner(
             let req_count_modes = get_u32(&raw, 32);
             let req_count_props = get_u32(&raw, 36);
             let req_count_encoders = get_u32(&raw, 40);
-            let mode = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.active_mode());
+            let (mode, dpms_mode) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                (drm.active_mode(), drm.dpms_mode() as u64)
+            });
             if encoders_ptr != 0 && req_count_encoders >= 1 {
                 let enc = drivers::drm_virtio_gpu::DrmKmsDevice::ENCODER_ID.to_le_bytes();
                 copy_to_user_safe(encoders_ptr as *mut u8, &enc)
@@ -868,7 +913,7 @@ fn dispatch_drm_ioctl_inner(
                         .map_err(|_| SyscallError::EFAULT)?;
                 }
                 if prop_values_ptr != 0 {
-                    copy_to_user_safe(prop_values_ptr as *mut u8, &0u64.to_le_bytes())
+                    copy_to_user_safe(prop_values_ptr as *mut u8, &dpms_mode.to_le_bytes())
                         .map_err(|_| SyscallError::EFAULT)?;
                 }
             }
@@ -1081,7 +1126,8 @@ fn dispatch_drm_ioctl_inner(
             } else if obj_id == drivers::drm_virtio_gpu::DrmKmsDevice::CONNECTOR_ID
                 && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_CONNECTOR)
             {
-                Some((DRM_PROP_DPMS_ID, 0)) // DRM_MODE_DPMS_ON = 0
+                let dpms = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.dpms_mode() as u64);
+                Some((DRM_PROP_DPMS_ID, dpms))
             } else if obj_id == drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID
                 && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_CRTC)
             {
@@ -1150,11 +1196,73 @@ fn dispatch_drm_ioctl_inner(
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
-        DRM_IOCTL_MODE_SETPROPERTY | DRM_IOCTL_MODE_OBJ_SETPROPERTY => {
+        DRM_IOCTL_MODE_SETPROPERTY => {
+            // struct drm_mode_connector_set_property (16 bytes):
+            //   0: value(u64), 8: prop_id(u32), 12: connector_id(u32)
             if !writable {
                 return Err(SyscallError::EACCES);
             }
+            let mut raw = [0u8; 16];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let value = get_u64(&raw, 0);
+            let prop_id = get_u32(&raw, 8);
+            let connector_id = get_u32(&raw, 12);
+            if connector_id != drivers::drm_virtio_gpu::DrmKmsDevice::CONNECTOR_ID {
+                return Err(SyscallError::ENOENT);
+            }
+            if prop_id != DRM_PROP_DPMS_ID {
+                return Err(SyscallError::ENOENT);
+            }
+            let dpms = u32::try_from(value).map_err(|_| SyscallError::EINVAL)?;
+            drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.set_dpms_master_owned(owner_id, dpms)
+            })
+            .map_err(|e| match e {
+                drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
+                drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => SyscallError::EOPNOTSUPP,
+            })?;
             Ok(0)
+        }
+        DRM_IOCTL_MODE_OBJ_SETPROPERTY => {
+            // struct drm_mode_obj_set_property (24 bytes):
+            //   0: value(u64), 8: prop_id(u32), 12: obj_id(u32), 16: obj_type(u32)
+            if !writable {
+                return Err(SyscallError::EACCES);
+            }
+            let mut raw = [0u8; 24];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let value = get_u64(&raw, 0);
+            let prop_id = get_u32(&raw, 8);
+            let obj_id = get_u32(&raw, 12);
+            let obj_type = get_u32(&raw, 16);
+            if obj_id == DRM_PRIMARY_PLANE_ID
+                && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_PLANE)
+                && prop_id == DRM_PROP_PLANE_TYPE_ID
+            {
+                // Plane `type` property is immutable.
+                return Err(SyscallError::EINVAL);
+            }
+            if obj_id == drivers::drm_virtio_gpu::DrmKmsDevice::CONNECTOR_ID
+                && (obj_type == 0 || obj_type == DRM_MODE_OBJECT_CONNECTOR)
+                && prop_id == DRM_PROP_DPMS_ID
+            {
+                let dpms = u32::try_from(value).map_err(|_| SyscallError::EINVAL)?;
+                drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                    drm.set_dpms_master_owned(owner_id, dpms)
+                })
+                .map_err(|e| match e {
+                    drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
+                    drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                    drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                    drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+                        SyscallError::EOPNOTSUPP
+                    }
+                })?;
+                return Ok(0);
+            }
+            Err(SyscallError::ENOENT)
         }
         DRM_IOCTL_MODE_GETPROPBLOB => Err(SyscallError::ENOENT),
         DRM_IOCTL_MODE_PAGE_FLIP => {
@@ -1176,6 +1284,14 @@ fn dispatch_drm_ioctl_inner(
             if (flags & !DRM_MODE_PAGE_FLIP_EVENT) != 0 {
                 return Err(SyscallError::EINVAL);
             }
+            let event_reservation = if (flags & DRM_MODE_PAGE_FLIP_EVENT) != 0 {
+                match client_inode {
+                    Some(inode) => crate::devfs::drm_card_try_reserve_event(inode)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
             let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
                 drm.fb_mmap_range_owned(owner_id, fb_id)
             })
@@ -1190,22 +1306,20 @@ fn dispatch_drm_ioctl_inner(
                 drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
                 drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => SyscallError::EOPNOTSUPP,
             })?;
-            if (flags & DRM_MODE_PAGE_FLIP_EVENT) != 0 {
-                if let Some(inode) = client_inode {
-                    let now_ns = kernel_core::time::monotonic_ns();
-                    let tv_sec = (now_ns / 1_000_000_000) as u32;
-                    let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as u32;
-                    let seq = ((now_ns / 16_666_667) as u32).max(1);
-                    let mut ev = [0u8; 32];
-                    put_u32(&mut ev, 0, DRM_EVENT_FLIP_COMPLETE);
-                    put_u32(&mut ev, 4, 32);
-                    put_u64(&mut ev, 8, user_data);
-                    put_u32(&mut ev, 16, tv_sec);
-                    put_u32(&mut ev, 20, tv_usec);
-                    put_u32(&mut ev, 24, seq);
-                    put_u32(&mut ev, 28, crtc_id);
-                    crate::devfs::drm_card_enqueue_event(inode, ev);
-                }
+            if let Some(reservation) = event_reservation {
+                let now_ns = kernel_core::time::monotonic_ns();
+                let tv_sec = (now_ns / 1_000_000_000) as u32;
+                let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as u32;
+                let seq = ((now_ns / 16_666_667) as u32).max(1);
+                let mut ev = [0u8; 32];
+                put_u32(&mut ev, 0, DRM_EVENT_FLIP_COMPLETE);
+                put_u32(&mut ev, 4, 32);
+                put_u64(&mut ev, 8, user_data);
+                put_u32(&mut ev, 16, tv_sec);
+                put_u32(&mut ev, 20, tv_usec);
+                put_u32(&mut ev, 24, seq);
+                put_u32(&mut ev, 28, crtc_id);
+                reservation.commit(ev);
             }
             Ok(0)
         }

@@ -122,6 +122,8 @@ struct EvdevRingSlot {
     seq: AtomicU64,
     tv_sec: AtomicU64,
     tv_usec: AtomicU64,
+    /// Monotonic timestamp (ns) captured at event publication for `CLOCK_MONOTONIC` / `CLOCK_BOOTTIME` clients.
+    mono_ns: AtomicU64,
     /// Packed `(type_ as u64) | ((code as u64) << 16) | (((value as u32) as u64) << 32)`.
     meta: AtomicU64,
 }
@@ -132,12 +134,17 @@ enum SlotReadResult {
     Overwritten,
 }
 
+const EVDEV_CLOCK_REALTIME: i32 = 0;
+const EVDEV_CLOCK_MONOTONIC: i32 = 1;
+const EVDEV_CLOCK_BOOTTIME: i32 = 7;
+
 impl EvdevRingSlot {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
             tv_sec: AtomicU64::new(0),
             tv_usec: AtomicU64::new(0),
+            mono_ns: AtomicU64::new(0),
             meta: AtomicU64::new(0),
         }
     }
@@ -145,6 +152,7 @@ impl EvdevRingSlot {
     fn write(&self, ticket: u64, ev: InputEvent) {
         let odd_seq = ticket.wrapping_mul(2).wrapping_add(1);
         let even_seq = ticket.wrapping_mul(2).wrapping_add(2);
+        let mono_ns = crate::time::monotonic_ns();
         let packed =
             (ev.type_ as u64) | ((ev.code as u64) << 16) | (((ev.value as u32) as u64) << 32);
 
@@ -154,11 +162,12 @@ impl EvdevRingSlot {
         fence(Ordering::Release);
         self.tv_sec.store(ev.tv_sec as u64, Ordering::Relaxed);
         self.tv_usec.store(ev.tv_usec as u64, Ordering::Relaxed);
+        self.mono_ns.store(mono_ns, Ordering::Relaxed);
         self.meta.store(packed, Ordering::Relaxed);
         self.seq.store(even_seq, Ordering::Release);
     }
 
-    fn read(&self, ticket: u64) -> SlotReadResult {
+    fn read_with_clock(&self, ticket: u64, clock_id: i32) -> SlotReadResult {
         let expected_seq = ticket.wrapping_mul(2).wrapping_add(2);
         let s1 = self.seq.load(Ordering::Acquire);
         if s1 < expected_seq {
@@ -167,13 +176,18 @@ impl EvdevRingSlot {
         if s1 > expected_seq {
             return SlotReadResult::Overwritten;
         }
-        let tv_sec = self.tv_sec.load(Ordering::Relaxed) as i64;
-        let tv_usec = self.tv_usec.load(Ordering::Relaxed) as i64;
+        let mut tv_sec = self.tv_sec.load(Ordering::Relaxed) as i64;
+        let mut tv_usec = self.tv_usec.load(Ordering::Relaxed) as i64;
+        let mono_ns = self.mono_ns.load(Ordering::Relaxed);
         let packed = self.meta.load(Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = self.seq.load(Ordering::Acquire);
         if s2 != expected_seq {
             return SlotReadResult::Overwritten;
+        }
+        if clock_id == EVDEV_CLOCK_MONOTONIC || clock_id == EVDEV_CLOCK_BOOTTIME {
+            tv_sec = (mono_ns / 1_000_000_000) as i64;
+            tv_usec = ((mono_ns % 1_000_000_000) / 1_000) as i64;
         }
         SlotReadResult::Ready(InputEvent {
             tv_sec,
@@ -182,6 +196,10 @@ impl EvdevRingSlot {
             code: ((packed >> 16) & 0xFFFF) as u16,
             value: ((packed >> 32) as u32) as i32,
         })
+    }
+
+    fn read(&self, ticket: u64) -> SlotReadResult {
+        self.read_with_clock(ticket, EVDEV_CLOCK_REALTIME)
     }
 }
 
@@ -224,6 +242,10 @@ struct EvdevClientInner {
     client_id: u64,
     is_mouse: bool,
     cursor: AtomicU64,
+    /// Per-open clock domain selected via `EVIOCSCLOCKID` (default `CLOCK_REALTIME`).
+    clock_id: AtomicI32,
+    /// Set by `EVIOCREVOKE`; subsequent reads/writes/ioctls return `ENODEV` and polls report `HUP|ERR`.
+    revoked: AtomicBool,
     /// Serializes concurrent `read()` calls sharing the same open file
     /// description (`dup`/`fork`) without holding a spinlock across usercopy.
     read_in_flight: AtomicBool,
@@ -300,6 +322,8 @@ impl EvdevEndpoint {
             client_id,
             is_mouse,
             cursor: AtomicU64::new(head),
+            clock_id: AtomicI32::new(EVDEV_CLOCK_REALTIME),
+            revoked: AtomicBool::new(false),
             read_in_flight: AtomicBool::new(false),
         })
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -347,6 +371,9 @@ impl EvdevEndpoint {
         nonblock: bool,
         commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
+        if self.inner.revoked.load(Ordering::Acquire) {
+            return Err(SyscallError::ENODEV);
+        }
         if buf.len() < INPUT_EVENT_SIZE {
             return Err(SyscallError::EINVAL);
         }
@@ -385,8 +412,12 @@ impl EvdevEndpoint {
         };
 
         loop {
+            if self.inner.revoked.load(Ordering::Acquire) {
+                return Err(SyscallError::ENODEV);
+            }
             let grabbed_by = grab_atom.load(Ordering::Acquire);
             let blocked_by_grab = grabbed_by != 0 && grabbed_by != self.inner.client_id;
+            let clock_id = self.inner.clock_id.load(Ordering::Acquire);
 
             let head = head_atom.load(Ordering::Acquire);
             let start_cur = self.inner.cursor.load(Ordering::Acquire);
@@ -397,7 +428,7 @@ impl EvdevEndpoint {
             if !blocked_by_grab {
                 while written < max_events && cur < head {
                     let slot = &ring[(cur as usize) & EVDEV_RING_MASK];
-                    match slot.read(cur) {
+                    match slot.read_with_clock(cur, clock_id) {
                         SlotReadResult::Ready(ev) => {
                             let off = written * INPUT_EVENT_SIZE;
                             buf[off..off + INPUT_EVENT_SIZE].copy_from_slice(&ev.to_le_bytes());
@@ -435,6 +466,9 @@ impl EvdevEndpoint {
             }
             if let Some(wait_guard) = PollWaitGuard::try_acquire(&[WaitKey::Evdev(0)]) {
                 wait_guard.prepare_scan();
+                if self.inner.revoked.load(Ordering::Acquire) {
+                    return Err(SyscallError::ENODEV);
+                }
                 let cur_grab = grab_atom.load(Ordering::Acquire);
                 let can_read_now = (cur_grab == 0 || cur_grab == self.inner.client_id)
                     && self.inner.cursor.load(Ordering::Acquire)
@@ -462,6 +496,9 @@ impl EvdevEndpoint {
 
     /// Inject one or more 24-byte `struct input_event` records (matches Linux `evdev_write`).
     pub fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+        if self.inner.revoked.load(Ordering::Acquire) {
+            return Err(SyscallError::ENODEV);
+        }
         if self.inner.is_mouse {
             return write_mouse_evdev(data);
         }
@@ -512,6 +549,16 @@ pub fn poll_evdev_client(client_id: u64) -> PollStatus {
             rdhup: false,
         };
     };
+    if client.revoked.load(Ordering::Acquire) {
+        drop(client);
+        return PollStatus {
+            readable: false,
+            writable: false,
+            hup: true,
+            err: true,
+            rdhup: false,
+        };
+    }
     let (grab_atom, head_atom) = if client.is_mouse {
         (&MOUSE_EVDEV_GRABBED_BY, &MOUSE_EVDEV_HEAD)
     } else {
@@ -736,16 +783,21 @@ fn fill_supported_key_bits(out: &mut [u8]) {
 pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, SyscallError> {
     use crate::syscall::copy_to_user;
 
-    let is_mouse = {
+    let client = {
         let table = EVDEV_CLIENTS.read();
         table
             .iter()
             .flatten()
             .find(|(id, _)| *id == client_id)
             .and_then(|(_, w)| w.upgrade())
-            .is_some_and(|c| c.is_mouse)
-    };
+    }
+    .ok_or(SyscallError::ENODEV)?;
 
+    if client.revoked.load(Ordering::Acquire) {
+        return Err(SyscallError::ENODEV);
+    }
+
+    let is_mouse = client.is_mouse;
     let cmd32 = cmd as u32;
     let dir = (cmd32 >> 30) & 0x3;
     let size = ((cmd32 >> 16) & 0x3FFF) as usize;
@@ -756,19 +808,52 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
         return Err(SyscallError::ENOTTY);
     }
 
+    const IOC_WRITE: u32 = 1;
+    const IOC_READ: u32 = 2;
+
+    // EVIOCREVOKE: _IOW('E', 0x91, int) — Linux requires `arg == 0` (NULL).
+    // Revokes this shared open file description, releases any grab it holds,
+    // and wakes all blocked readers / pollers / epoll watches immediately.
+    if dir == IOC_WRITE && nr == 0x91 {
+        if arg != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        client.revoked.store(true, Ordering::Release);
+        let grab_atom = if is_mouse {
+            &MOUSE_EVDEV_GRABBED_BY
+        } else {
+            &EVDEV_GRABBED_BY
+        };
+        let _ = grab_atom.compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        notify_evdev_waiters_process_context();
+        return Ok(0);
+    }
+
+    // EVIOCSCLOCKID: _IOW('E', 0xA0, int) — per-client timestamp clock selection.
+    if dir == IOC_WRITE && nr == 0xA0 && size == 4 {
+        if arg == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        let mut raw = [0u8; 4];
+        crate::usercopy::copy_from_user_safe(&mut raw, arg as *const u8)
+            .map_err(|_| SyscallError::EFAULT)?;
+        let requested_clock = i32::from_le_bytes(raw);
+        match requested_clock {
+            EVDEV_CLOCK_REALTIME | EVDEV_CLOCK_MONOTONIC | EVDEV_CLOCK_BOOTTIME => {
+                client.clock_id.store(requested_clock, Ordering::Release);
+                return Ok(0);
+            }
+            _ => return Err(SyscallError::EINVAL),
+        }
+    }
+
     if is_mouse {
-        if dir == 1 && nr == 0x90 {
+        if dir == IOC_WRITE && nr == 0x90 && size == 4 {
             // EVIOCGRAB on `/dev/input/event1`
             if arg != 0 {
                 MOUSE_EVDEV_GRABBED_BY
                     .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
-                    .map_err(|cur| {
-                        if cur == client_id {
-                            SyscallError::EBUSY
-                        } else {
-                            SyscallError::EBUSY
-                        }
-                    })?;
+                    .map_err(|_| SyscallError::EBUSY)?;
                 return Ok(0);
             } else {
                 MOUSE_EVDEV_GRABBED_BY
@@ -780,9 +865,6 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
         }
         return handle_mouse_evdev_ioctl(cmd, arg);
     }
-
-    const IOC_WRITE: u32 = 1;
-    const IOC_READ: u32 = 2;
 
     match (dir, nr) {
         // EVIOCGVERSION: _IOR('E', 0x01, int) — exact 4-byte size.
@@ -884,10 +966,6 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
             }
             Ok(copy_len)
         }
-        // EVIOCREVOKE: _IOW('E', 0x91, int) — seatd/logind pass `arg == 0` (NULL).
-        (IOC_WRITE, 0x91) => Ok(0),
-        // EVIOCSCLOCKID: _IOW('E', 0xA0, int)
-        (IOC_WRITE, 0xA0) if size == 4 => Ok(0),
         // EVIOCGRAB: _IOW('E', 0x90, int) — Linux passes grab flag directly in `arg`
         // (`arg != 0` acquires exclusive grab, `arg == 0` releases).
         (IOC_WRITE, 0x90) if size == 4 => {
@@ -1421,10 +1499,6 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
     if ty != b'E' {
         return Err(SyscallError::ENOTTY);
     }
-    // EVIOCREVOKE: _IOW('E', 0x91, int) — seatd/logind pass `arg == 0` (NULL).
-    if dir == 1 && nr == 0x91 {
-        return Ok(0);
-    }
     if arg == 0 {
         return Err(SyscallError::EFAULT);
     }
@@ -1474,7 +1548,30 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
             }
             Ok(n)
         }
-        (2, 0x09) | (2, 0x18..=0x1B) => {
+        // EVIOCGKEY(len): live button bitmap from aggregate pointer button state.
+        (2, 0x18) => {
+            let mut bits = [0u8; 96];
+            let buttons = MOUSE_PREV_BUTTONS.load(Ordering::Acquire);
+            for (mask, code) in [
+                (1u32 << 0, BTN_LEFT),
+                (1u32 << 1, BTN_RIGHT),
+                (1u32 << 2, BTN_MIDDLE),
+            ] {
+                if (buttons & mask) != 0 {
+                    let byte_idx = (code / 8) as usize;
+                    if byte_idx < bits.len() {
+                        bits[byte_idx] |= 1u8 << (code % 8);
+                    }
+                }
+            }
+            let n = size.min(bits.len());
+            if n > 0 {
+                crate::usercopy::copy_to_user_safe(arg as *mut u8, &bits[..n])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(n)
+        }
+        (2, 0x09) | (2, 0x19..=0x1B) => {
             let zeros = [0u8; 96];
             let n = size.min(zeros.len());
             if n > 0 {
@@ -1540,8 +1637,6 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
             }
             Ok(0)
         }
-        // EVIOCSCLOCKID: _IOW('E', 0xA0, int)
-        (1, 0xA0) if size == 4 => Ok(0),
         _ => Err(SyscallError::ENOTTY),
     }
 }

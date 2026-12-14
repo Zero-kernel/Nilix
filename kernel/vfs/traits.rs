@@ -2563,6 +2563,26 @@ impl FileHandle {
         evdev.read_with_commit(buf, self.flags().is_nonblock(), commit)
     }
 
+    /// True if this open handle backs `/dev/dri/card0` (DRM client event stream).
+    pub fn is_drm_client(&self) -> bool {
+        crate::devfs::is_drm_card_inode(self.inode.as_ref())
+    }
+
+    /// Transactional event-stream read from `/dev/dri/card0` (honoring O_NONBLOCK,
+    /// dequeuing only after successful copyout, and leaving file offset untouched).
+    pub fn drm_read_with_commit(
+        &self,
+        buf: &mut [u8],
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        crate::devfs::drm_card_read_events_with_commit(
+            self.inode.as_ref(),
+            buf,
+            self.flags().is_nonblock(),
+            commit,
+        )
+    }
+
     /// Return the per-open FUSE file handle (`fh`) if this file was opened on a FUSE mount.
     pub fn fuse_open_fh(&self) -> Option<u64> {
         self.offset.fuse_open().map(|s| s.fh())
@@ -2656,14 +2676,11 @@ impl FileHandle {
                 .read(buf, self.flags().is_nonblock())
                 .map_err(crate::devpts::syscall_to_fs_error);
         }
-        if crate::devfs::is_drm_card_inode(self.inode.as_ref()) && *self.offset.lock() == 0 {
-            if let Some(res) = crate::devfs::drm_card_read_events(
-                self.inode.as_ref(),
-                buf,
-                self.flags().is_nonblock(),
-            ) {
-                return res;
-            }
+        if self.is_drm_client() {
+            let mut nop = |_: &[u8]| Ok(());
+            return self
+                .drm_read_with_commit(buf, &mut nop)
+                .map_err(crate::devpts::syscall_to_fs_error);
         }
 
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC.

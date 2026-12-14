@@ -284,6 +284,8 @@ pub struct DrmKmsDevice {
     active_x: u32,
     active_y: u32,
     crtc_enabled: bool,
+    /// Connector DPMS power state (`0 = On`, `1 = Standby`, `2 = Suspend`, `3 = Off`).
+    dpms_mode: u32,
     /// True if a final-close hardware scanout disable failed and must be retried
     /// before the next client relies on a blanked backend.
     pending_hw_disable: bool,
@@ -319,6 +321,7 @@ impl DrmKmsDevice {
             active_x: 0,
             active_y: 0,
             crtc_enabled: true,
+            dpms_mode: 0,
             pending_hw_disable: false,
             master_owner_id: None,
             buffers: Vec::new(),
@@ -472,7 +475,8 @@ impl DrmKmsDevice {
     }
 
     /// Inspect a registered framebuffer owned by `owner_id` (`DRM_IOCTL_MODE_GETFB`).
-    /// Returns `(width, height, pitch, bpp, depth, handle)`.
+    /// Returns `(width, height, pitch, bpp, depth, handle)` where `handle` is `0`
+    /// if the original dumb handle has already been destroyed via `DESTROY_DUMB`.
     pub fn get_fb_owned(
         &self,
         owner_id: u64,
@@ -482,7 +486,69 @@ impl DrmKmsDevice {
             .framebuffers
             .iter()
             .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
-        Some((fb.width, fb.height, fb.pitch, fb.bpp, 24, fb.handle))
+        let live_handle = self
+            .buffers
+            .iter()
+            .any(|b| {
+                b.owner_id == owner_id
+                    && b.backing.meta.handle == fb.handle
+                    && Arc::ptr_eq(&b.backing, &fb.backing)
+            })
+            .then_some(fb.handle)
+            .unwrap_or(0);
+        Some((fb.width, fb.height, fb.pitch, fb.bpp, 24, live_handle))
+    }
+
+    /// Current connector DPMS power state (`0 = On`, `1 = Standby`, `2 = Suspend`, `3 = Off`).
+    pub fn dpms_mode(&self) -> u32 {
+        self.dpms_mode
+    }
+
+    /// Update connector DPMS state under DRM master authority.
+    /// Non-On states blank scanout while preserving CRTC configuration; returning to
+    /// `On` (`0`) re-presents the active framebuffer when CRTC 0 is enabled.
+    pub fn set_dpms_master_owned(
+        &mut self,
+        owner_id: u64,
+        mode: u32,
+    ) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if mode > 3 {
+            return Err(DrmScanoutError::Invalid);
+        }
+        if mode != 0 {
+            if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+                if !hook() {
+                    return Err(DrmScanoutError::Unsupported);
+                }
+            } else if VIRTIO_GPU_SCANOUT_HOOK.lock().is_some() {
+                return Err(DrmScanoutError::Unsupported);
+            }
+            if crate::framebuffer::is_initialized() {
+                crate::framebuffer::clear_black();
+            }
+            self.dpms_mode = mode;
+            return Ok(());
+        }
+        self.dpms_mode = 0;
+        if self.crtc_enabled && self.active_fb_id != 0 {
+            if let Some(fb) = self
+                .framebuffers
+                .iter()
+                .find(|f| f.fb_id == self.active_fb_id)
+            {
+                let backing = Arc::clone(&fb.backing);
+                let (fb_id, fb_width, fb_height, pitch, bpp) =
+                    (fb.fb_id, fb.width, fb.height, fb.pitch, fb.bpp);
+                let (ax, ay) = (self.active_x, self.active_y);
+                let _ = self.present_viewport(
+                    backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn rm_fb(&mut self, fb_id: u32) -> Result<(), ()> {
@@ -874,6 +940,10 @@ impl DrmKmsDevice {
             y,
             requested_mode,
         )
+        .map(|res| {
+            self.dpms_mode = 0;
+            res
+        })
         .map_err(|()| DrmScanoutError::Invalid)
     }
 
@@ -896,7 +966,7 @@ impl DrmKmsDevice {
         if !self.is_master(owner_id) {
             return Err(DrmScanoutError::AccessDenied);
         }
-        if !self.crtc_enabled {
+        if !self.crtc_enabled || self.dpms_mode != 0 {
             return Err(DrmScanoutError::Invalid);
         }
         let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
@@ -927,7 +997,7 @@ impl DrmKmsDevice {
         else {
             return Err(DrmScanoutError::NotFound);
         };
-        if !self.crtc_enabled || self.active_fb_id != resolved_id {
+        if !self.crtc_enabled || self.active_fb_id != resolved_id || self.dpms_mode != 0 {
             return Ok(());
         }
         let (ax, ay) = (self.active_x, self.active_y);

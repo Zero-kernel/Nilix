@@ -1322,13 +1322,24 @@ impl UnixSocketState {
                 } else if let Some(pid) = peer_id {
                     if let Some(peer) = get_unix_socket(pid) {
                         let p = peer.inner.lock();
+                        let rcvbuf = peer.rcvbuf() as usize;
+                        let pflags = peer.fast_flags.load(Ordering::Acquire);
+                        let direct_ring_active = peer.ty == UnixSockType::Stream
+                            && (pflags & FAST_RING_READY) != 0
+                            && (pflags & FAST_SLOW_PATH) == 0
+                            && !peer.passcred();
+                        let eff_cap = if direct_ring_active {
+                            rcvbuf.min(UNIX_STREAM_RING_CAP)
+                        } else {
+                            rcvbuf
+                        };
                         p.state != UnixConnState::Closed
                             && p.rx_queue
                                 .len()
                                 .saturating_add(p.staged_slots)
                                 .saturating_add(peer.ring_msg_len())
                                 < UNIX_MAX_QUEUE_MSGS
-                            && peer.total_queued_bytes(&p) < peer.rcvbuf() as usize
+                            && peer.total_queued_bytes(&p) < eff_cap
                     } else {
                         true
                     }

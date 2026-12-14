@@ -331,8 +331,22 @@ def configure_edition_rootfs(
         "tmpfs /run tmpfs defaults 0 0\n",
     )
     _write_text(
-        rootfs / "etc/nilix/services/network.svc",
-        "name=network\ntype=oneshot\nexec=/sbin/nilix-net\n",
+        rootfs / "etc/nilix/network.conf",
+        "# Nilix network configuration (QEMU SLIRP default)\n"
+        "interface = eth0\n"
+        "address = 10.0.2.15/24\n"
+        "gateway = 10.0.2.2\n"
+        "dns = 10.0.2.3\n"
+        f"hostname = {hostname}\n",
+    )
+    _write_text(
+        rootfs / "etc/nilix/services/00-network.conf",
+        "name = network\n"
+        "description = Bring up loopback and primary Ethernet interface via nilix-net\n"
+        "type = oneshot\n"
+        "exec = /sbin/nilix-net up --config /etc/nilix/network.conf\n"
+        "restart = no\n"
+        "enabled = true\n",
     )
     if not (rootfs / "etc/passwd").is_file():
         _write_text(rootfs / "etc/passwd", "root:x:0:0:root:/root:/bin/sh\n")
