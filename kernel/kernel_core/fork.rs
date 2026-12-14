@@ -4173,22 +4173,25 @@ unsafe fn probe_elf_demand_fault_locked(
                 fr.is_demand_paged()
             };
         if demand_eligible {
-            let file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
-            if file_off >= fr.mapped_eof {
-                // Wholly past EOF -> fall through so SIGBUS classification handles it.
-                return SharedFaultResult::NotShared;
-            }
             match mm_state.mmap_regions.range(..=page_base).next_back() {
                 Some((&mb, &entry)) if page_base < mb.saturating_add(entry.len()) => {
                     if entry.has_transient() {
                         return SharedFaultResult::Busy;
                     }
+                    // Validate VMA permissions BEFORE checking EOF so write/exec
+                    // violations past EOF remain SIGSEGV rather than SIGBUS.
                     if entry.is_prot_none()
                         || (fr.shared && is_write)
                         || (!fr.shared && is_write && !entry.prot_write())
                         || (is_exec && !entry.prot_exec())
                         || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
                     {
+                        return SharedFaultResult::NotShared;
+                    }
+                    let file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
+                    let live_eof = fr.backing.try_file_size().unwrap_or(fr.mapped_eof);
+                    if file_off >= live_eof {
+                        // Wholly past live EOF -> fall through so SIGBUS classification handles it.
                         return SharedFaultResult::NotShared;
                     }
                     true
@@ -4322,7 +4325,6 @@ pub fn handle_elf_demand_page_fault(
                 )
             } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
                 let vma_end = vma_base.saturating_add(fr.len);
-                let page_file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
                 let demand_eligible = page_base < vma_end
                     && fr.backing.mmio_phys_range().is_none()
                     && if fr.shared {
@@ -4333,9 +4335,6 @@ pub fn handle_elf_demand_page_fault(
                 if !demand_eligible {
                     return Err(ElfDemandFaultError::Fatal);
                 }
-                if page_file_off >= fr.mapped_eof {
-                    return Err(ElfDemandFaultError::Bus);
-                }
                 let entry = mm
                     .mmap_regions
                     .range(..=page_base)
@@ -4345,6 +4344,8 @@ pub fn handle_elf_demand_page_fault(
                 if entry.has_transient() {
                     return Err(ElfDemandFaultError::Retry);
                 }
+                // Check VMA permissions before EOF so write/exec violations past
+                // EOF deliver SIGSEGV (`Fatal`) rather than SIGBUS (`Bus`).
                 if entry.is_prot_none()
                     || (fr.shared && is_write)
                     || (!fr.shared && is_write && !entry.prot_write())
@@ -4353,8 +4354,6 @@ pub fn handle_elf_demand_page_fault(
                 {
                     return Err(ElfDemandFaultError::Fatal);
                 }
-                let file_len = usize::try_from(fr.mapped_eof.saturating_sub(fr.file_offset))
-                    .unwrap_or(usize::MAX);
                 let source = if fr.shared {
                     DemandSource::SharedFile {
                         vma_base,
@@ -4371,7 +4370,7 @@ pub fn handle_elf_demand_page_fault(
                     Arc::clone(&fr.backing),
                     vma_base,
                     fr.file_offset,
-                    file_len.min(fr.len),
+                    fr.len,
                     !fr.shared && entry.prot_write(),
                     entry.prot_exec(),
                 )
@@ -4398,6 +4397,23 @@ pub fn handle_elf_demand_page_fault(
         )
     };
 
+    // For file-backed VMAs, resolve live EOF outside Process/MmState locks so
+    // files grown after `mmap` fault in cleanly and files truncated past
+    // `page_base` raise `SIGBUS` consistently with `is_file_mmap_sigbus_fault`.
+    let effective_filesz = match demand_source {
+        DemandSource::Elf => filesz,
+        DemandSource::SharedFile { .. } | DemandSource::PrivateFile { .. } => {
+            let live_eof = backing.file_size().map_err(|_| ElfDemandFaultError::Bus)?;
+            let page_file_off = file_offset.saturating_add((page_base - seg_vaddr) as u64);
+            if page_file_off >= live_eof {
+                return Err(ElfDemandFaultError::Bus);
+            }
+            usize::try_from(live_eof.saturating_sub(file_offset))
+                .unwrap_or(usize::MAX)
+                .min(filesz)
+        }
+    };
+
     // Step 2: Allocate one zeroed 4 KiB physical frame and populate file bytes
     // strictly outside all Process/MmState/PT locks.
     let mut frame_alloc = FrameAllocator::new();
@@ -4412,9 +4428,12 @@ pub fn handle_elf_demand_page_fault(
         core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
     }
 
-    if let Some((dst_off, file_off, copy_len)) =
-        crate::elf_loader::compute_elf_page_slice(seg_vaddr, file_offset, filesz, page_base)
-    {
+    if let Some((dst_off, file_off, copy_len)) = crate::elf_loader::compute_elf_page_slice(
+        seg_vaddr,
+        file_offset,
+        effective_filesz,
+        page_base,
+    ) {
         // SAFETY: `compute_elf_page_slice` guarantees `dst_off + copy_len <= 4096`,
         // and `frame` is freshly allocated and exclusively owned by this thread.
         let dst_slice = unsafe {
@@ -4783,7 +4802,9 @@ fn try_fault_in_elf_demand_range_inner(
                                     |(&vb, fr)| {
                                         va < vb.saturating_add(fr.len)
                                             && fr.file_offset.saturating_add((va - vb) as u64)
-                                                < fr.mapped_eof
+                                                < fr.backing
+                                                    .try_file_size()
+                                                    .unwrap_or(fr.mapped_eof)
                                             && fr.backing.mmio_phys_range().is_none()
                                             && if fr.shared {
                                                 !is_write && fr.shared_pages.is_none()
@@ -5185,7 +5206,12 @@ unsafe fn handle_shared_page_fault_locked(
 /// Returns `None` strictly on transient lock contention (`PROCESS_TABLE`, PCB,
 /// or `MmState`) so the `#PF` handler can retry via `IRETQ` instead of
 /// misclassifying a contended `SIGBUS` as `SIGSEGV`.
-pub fn is_file_mmap_sigbus_fault(pid: ProcessId, fault_addr: usize) -> Option<bool> {
+pub fn is_file_mmap_sigbus_fault(
+    pid: ProcessId,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> Option<bool> {
     let Some(maybe_proc) = crate::process::try_get_process(pid) else {
         return None;
     };
@@ -5205,7 +5231,13 @@ pub fn is_file_mmap_sigbus_fault(pid: ProcessId, fault_addr: usize) -> Option<bo
     if region_len == 0 || page_base >= region_base.saturating_add(region_len) {
         return Some(false);
     }
-    if !entry.is_file() || entry.is_prot_none() || entry.has_transient() {
+    if !entry.is_file()
+        || entry.is_prot_none()
+        || entry.has_transient()
+        || (is_write && !entry.prot_write())
+        || (is_exec && !entry.prot_exec())
+        || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
+    {
         return Some(false);
     }
     let Some(file_region) = mm_state.file_regions.get(&region_base) else {

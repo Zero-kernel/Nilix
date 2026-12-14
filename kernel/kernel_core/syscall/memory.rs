@@ -5837,6 +5837,16 @@ pub(super) fn sys_mmap(
                 .as_ref()
                 .is_some_and(|fr| fr.backing.mmio_phys_range().is_none());
         if is_lazy_private_file {
+            // Pre-reserve both VMA maps before cgroup charging and keep
+            // `file_region` alive in the outer scope until locks drop so an
+            // OOM rollback can never drop the last `Arc<Ext2Inode>` under
+            // `Process -> MmState` spinlocks.
+            mm.mmap_regions
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            mm.file_regions
+                .try_reserve(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
             mm.reserve_shared_fault_pt(Some((base, length_aligned)))
                 .map_err(|_| SyscallError::ENOMEM)?;
             if let Err(_charge_err) =
@@ -5868,7 +5878,7 @@ pub(super) fn sys_mmap(
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
-            let mut fr = file_region.unwrap();
+            let mut fr = file_region.as_ref().unwrap().clone();
             fr.set_demand_paged(true);
             if mm.file_regions.try_insert(base, fr).is_err() {
                 mm.mmap_regions.remove(&base);
@@ -5888,6 +5898,7 @@ pub(super) fn sys_mmap(
             }
             drop(mm);
             drop(proc);
+            drop(file_region);
             return Ok(base);
         }
 
@@ -11133,10 +11144,11 @@ fn split_mmap_boundaries(
             .try_reserve(2)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
-    if mm
-        .mmap_regions
-        .values()
-        .any(|e| e.is_lazy_anon() && !e.is_prot_none() && !e.is_shared())
+    if mm.has_demand_file_regions()
+        || mm
+            .mmap_regions
+            .values()
+            .any(|e| e.is_lazy_anon() && !e.is_prot_none() && !e.is_shared())
     {
         mm.reserve_shared_fault_pt_extra(None, 6)
             .map_err(|_| SyscallError::ENOMEM)?;
@@ -12431,6 +12443,131 @@ fn populate_absent_pages_in_range(
     Ok((newly_mapped, all_pt_frames))
 }
 
+/// Populate absent pages of a demand-paged `MAP_PRIVATE` file VMA `[base, base + len)`
+/// directly from `fr.backing`, returning newly allocated intermediate PT frames.
+/// Used by `mlock(2)` / `mlock2(2)` / `mlockall(MCL_CURRENT)` while the VMA holds
+/// `PENDING_MPROTECT` outside `Process`/`MmState` locks.
+fn populate_absent_file_pages_in_range(
+    base: usize,
+    len: usize,
+    fr: &crate::process::FileMmapRegion,
+    page_flags: x86_64::structures::paging::PageTableFlags,
+) -> Result<vec::Vec<x86_64::structures::paging::PhysFrame>, SyscallError> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{Page, PhysFrame};
+    use x86_64::VirtAddr;
+
+    const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
+    let total_pages = len / 0x1000;
+    let eof = fr.backing.file_size()?;
+    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < total_pages {
+        let batch = (total_pages - cursor).min(CHUNK);
+        let mut absent_vas = [0usize; CHUNK];
+        let mut absent_len = 0usize;
+
+        unsafe {
+            with_current_manager(VirtAddr::new(0), |manager| {
+                for i in 0..batch {
+                    let va = base + (cursor + i) * 0x1000;
+                    let virt = VirtAddr::new(va as u64);
+                    if manager.translate_with_flags(virt).is_none()
+                        && !manager
+                            .read_raw_user_pte(virt)
+                            .is_some_and(mm::page_table::is_swap_pte)
+                    {
+                        absent_vas[absent_len] = va;
+                        absent_len += 1;
+                    }
+                }
+            });
+        }
+
+        for &va in absent_vas.iter().take(absent_len) {
+            let page_file_off = fr.file_offset.saturating_add((va - base) as u64);
+            if page_file_off >= eof {
+                return Err(SyscallError::ENOMEM);
+            }
+            let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
+                return Err(SyscallError::ENOMEM);
+            };
+            let frame_virt = mm::phys_to_virt(frame.start_address());
+            unsafe {
+                core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 0x1000);
+            }
+            let copy_len = eof.saturating_sub(page_file_off).min(0x1000) as usize;
+            // lint-repr-c-copy: allow (raw byte slice over freshly allocated 4 KiB page frame)
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut(frame_virt.as_mut_ptr::<u8>(), copy_len) };
+            let mut done = 0usize;
+            while done < copy_len {
+                let read_off = match page_file_off.checked_add(done as u64) {
+                    Some(o) => o,
+                    None => {
+                        mm::buddy_allocator::free_physical_pages(frame, 1);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                };
+                match fr.backing.read_at(read_off, &mut dst[done..]) {
+                    Ok(0) => {
+                        if done > 0 {
+                            break;
+                        }
+                        mm::buddy_allocator::free_physical_pages(frame, 1);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    Ok(n) if n <= copy_len - done => {
+                        done += n;
+                    }
+                    _ => {
+                        mm::buddy_allocator::free_physical_pages(frame, 1);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+
+            let mut recorder = RecordingFrameAllocator::new();
+            let mut installed = false;
+            let map_res: Result<(), SyscallError> = unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| {
+                    let virt = VirtAddr::new(va as u64);
+                    if manager.translate_with_flags(virt).is_some()
+                        || manager
+                            .read_raw_user_pte(virt)
+                            .is_some_and(mm::page_table::is_swap_pte)
+                    {
+                        return Ok(());
+                    }
+                    let page = Page::containing_address(virt);
+                    manager
+                        .map_page(page, frame, page_flags, &mut recorder)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    installed = true;
+                    Ok(())
+                })
+            };
+            if !installed {
+                mm::buddy_allocator::free_physical_pages(frame, 1);
+            }
+            let chunk_pt = recorder.take_pt_frames();
+            if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
+                all_pt_frames.extend(chunk_pt);
+            }
+            map_res?;
+        }
+
+        cursor += batch;
+        if cursor < total_pages {
+            crate::scheduler_hook::cond_resched();
+        }
+    }
+
+    Ok(all_pt_frames)
+}
+
 /// Check that `[start, end)` is completely covered by `mmap_regions` with no gaps
 /// and no in-flight transient entries.
 fn verify_vma_coverage(
@@ -12878,8 +13015,37 @@ pub(super) fn sys_madvise_on_cpu(
             return Ok(0);
         }
 
-        // Only private anonymous VMAs that are not PROT_NONE and not already
-        // UNFAULTED have frames to discard.
+        // Reject `MADV_DONTNEED` on MMIO / PFNMAP file VMAs (`VM_IO | VM_PFNMAP`
+        // semantics): unmapping an MMIO private copy would leave an unrecoverable
+        // fault hole because MMIO VMAs are not demand-pageable.
+        let hits_mmio_file = {
+            let prev_mmio = mm
+                .mmap_regions
+                .range(..addr)
+                .next_back()
+                .is_some_and(|(&pb, &pe)| {
+                    pb.saturating_add(mmap_region_len(pe)) > addr
+                        && pe.is_file()
+                        && mm
+                            .file_regions
+                            .get(&pb)
+                            .is_some_and(|fr| fr.backing.mmio_phys_range().is_some())
+                });
+            prev_mmio
+                || mm.mmap_regions.range(addr..end).any(|(&rb, &re)| {
+                    re.is_file()
+                        && mm
+                            .file_regions
+                            .get(&rb)
+                            .is_some_and(|fr| fr.backing.mmio_phys_range().is_some())
+                })
+        };
+        if hits_mmio_file {
+            return Err(SyscallError::EINVAL);
+        }
+
+        // Only private anonymous or private file VMAs that are not PROT_NONE
+        // and not already UNFAULTED have frames to discard.
         let needs_discard = {
             let prev_hit = mm
                 .mmap_regions
@@ -13277,7 +13443,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    let (mm_arc, lazy_to_populate) = {
+    let (mm_arc, lazy_to_populate, file_to_populate) = {
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -13310,6 +13476,8 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
         check_mlock_limit(&proc, &mm, delta_bytes)?;
 
         let mut lazy_targets: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        let mut file_targets: vec::Vec<(usize, usize, usize, crate::process::FileMmapRegion)> =
+            vec::Vec::new();
         if !onfault {
             for (&rb, &re) in mm.mmap_regions.range(start..end) {
                 if re.is_lazy_anon() && !re.is_shared() {
@@ -13317,12 +13485,24 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                         .try_reserve(1)
                         .map_err(|_| SyscallError::ENOMEM)?;
                     lazy_targets.push((rb, mmap_region_len(re), re.flags()));
+                } else if re.is_file() && !re.is_shared() && !re.is_prot_none() {
+                    if let Some(fr) = mm.file_regions.get(&rb) {
+                        if !fr.shared
+                            && fr.is_demand_paged()
+                            && fr.backing.mmio_phys_range().is_none()
+                        {
+                            file_targets
+                                .try_reserve(1)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            file_targets.push((rb, mmap_region_len(re), re.flags(), fr.clone()));
+                        }
+                    }
                 }
             }
         }
 
         let need_swap_in = !onfault && crate::swap::has_active_swap();
-        if lazy_targets.is_empty() && !need_swap_in {
+        if lazy_targets.is_empty() && file_targets.is_empty() && !need_swap_in {
             for (_, slot) in mm.mmap_regions.range_mut(start..end) {
                 if !slot.is_mlocked() {
                     *slot = slot.with_mlocked();
@@ -13337,7 +13517,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             slot.set_pending_mprotect();
         }
         drop(mm);
-        (mm_arc, lazy_targets)
+        (mm_arc, lazy_targets, file_targets)
     };
 
     let mut populated_pages = 0usize;
@@ -13374,42 +13554,74 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
         }
     }
 
-    let proc = process.lock();
-    let mut mm = mm_arc.lock();
-    if populated_pages > 0 {
-        mm.lazy_anon_resident_bytes = mm
-            .lazy_anon_resident_bytes
-            .saturating_add((populated_pages as u64).saturating_mul(0x1000));
-    }
-    if !pt_frames_total.is_empty() {
-        let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
-        cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-        mm.record_pt_charge(&pt_frames_total);
-    }
-
-    if let Some(err) = pop_err {
-        for (_, slot) in mm.mmap_regions.range_mut(start..end) {
-            slot.clear_pending_mprotect();
-            if populated_pages > 0 && slot.is_lazy_anon() {
-                slot.clear_unfaulted();
+    if pop_err.is_none() {
+        for &(vma_base, vma_len, vma_flags, ref fr) in &file_to_populate {
+            let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                pflags |= PageTableFlags::WRITABLE;
+            }
+            if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                pflags |= PageTableFlags::NO_EXECUTE;
+            }
+            match populate_absent_file_pages_in_range(vma_base, vma_len, fr, pflags) {
+                Ok(pt_frames) => {
+                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
+                        pt_frames_total.extend(pt_frames);
+                    }
+                }
+                Err(e) => {
+                    pop_err = Some(e);
+                    break;
+                }
             }
         }
-        return Err(err);
     }
 
-    let mut newly_locked = 0u64;
-    for (_, slot) in mm.mmap_regions.range_mut(start..end) {
-        slot.clear_pending_mprotect();
-        if slot.is_lazy_anon() {
-            slot.clear_unfaulted();
+    let final_res = {
+        let proc = process.lock();
+        let mut mm = mm_arc.lock();
+        if populated_pages > 0 {
+            mm.lazy_anon_resident_bytes = mm
+                .lazy_anon_resident_bytes
+                .saturating_add((populated_pages as u64).saturating_mul(0x1000));
         }
-        if !slot.is_mlocked() {
-            newly_locked = newly_locked.saturating_add(slot.len() as u64);
-            *slot = slot.with_mlocked();
+        if !pt_frames_total.is_empty() {
+            let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
+            cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
+            mm.record_pt_charge(&pt_frames_total);
         }
-    }
-    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
-    Ok(0)
+
+        if let Some(err) = pop_err {
+            for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+                slot.clear_pending_mprotect();
+                if populated_pages > 0 && slot.is_lazy_anon() {
+                    slot.clear_unfaulted();
+                }
+            }
+            Err(err)
+        } else {
+            let mut newly_locked = 0u64;
+            for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+                slot.clear_pending_mprotect();
+                if slot.is_lazy_anon() {
+                    slot.clear_unfaulted();
+                }
+                if !slot.is_mlocked() {
+                    newly_locked = newly_locked.saturating_add(slot.len() as u64);
+                    *slot = slot.with_mlocked();
+                }
+            }
+            for &(vma_base, _, _, _) in &file_to_populate {
+                if let Some(live_fr) = mm.file_regions.get_mut(&vma_base) {
+                    live_fr.set_demand_paged(false);
+                }
+            }
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+            Ok(0)
+        }
+    };
+    drop(file_to_populate);
+    final_res
 }
 
 /// `mincore(27)` - determine whether pages in `[addr, addr + length)`
@@ -13730,7 +13942,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
     let lock_current = (flags & MCL_CURRENT) != 0;
     let lock_onfault = (flags & MCL_ONFAULT) != 0;
 
-    let (mm_arc, swap_targets, lazy_to_populate) = {
+    let (mm_arc, swap_targets, lazy_to_populate, file_to_populate) = {
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -13757,6 +13969,8 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         let need_swap_in = !lock_onfault && crate::swap::has_active_swap();
         let mut swap_targets: vec::Vec<(usize, usize)> = vec::Vec::new();
         let mut lazy_targets: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        let mut file_targets: vec::Vec<(usize, usize, usize, crate::process::FileMmapRegion)> =
+            vec::Vec::new();
         if !lock_onfault {
             for (&rb, &re) in mm.mmap_regions.iter() {
                 if !re.is_prot_none() && !re.is_shared() && !re.is_file() {
@@ -13772,11 +13986,23 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                             .map_err(|_| SyscallError::ENOMEM)?;
                         lazy_targets.push((rb, re.len(), re.flags()));
                     }
+                } else if !re.is_prot_none() && !re.is_shared() && re.is_file() {
+                    if let Some(fr) = mm.file_regions.get(&rb) {
+                        if !fr.shared
+                            && fr.is_demand_paged()
+                            && fr.backing.mmio_phys_range().is_none()
+                        {
+                            file_targets
+                                .try_reserve(1)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            file_targets.push((rb, re.len(), re.flags(), fr.clone()));
+                        }
+                    }
                 }
             }
         }
 
-        if lazy_targets.is_empty() && swap_targets.is_empty() {
+        if lazy_targets.is_empty() && swap_targets.is_empty() && file_targets.is_empty() {
             for (_, slot) in mm.mmap_regions.iter_mut() {
                 if !slot.is_prot_none() && !slot.is_mlocked() {
                     *slot = slot.with_mlocked();
@@ -13797,8 +14023,13 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 slot.set_pending_mprotect();
             }
         }
+        for &(rb, _, _, _) in &file_targets {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.set_pending_mprotect();
+            }
+        }
         drop(mm);
-        (mm_arc, swap_targets, lazy_targets)
+        (mm_arc, swap_targets, lazy_targets, file_targets)
     };
 
     let mut populated_pages = 0usize;
@@ -13836,47 +14067,84 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         }
     }
 
-    let proc = process.lock();
-    let mut mm = mm_arc.lock();
-    if populated_pages > 0 {
-        mm.lazy_anon_resident_bytes = mm
-            .lazy_anon_resident_bytes
-            .saturating_add((populated_pages as u64).saturating_mul(0x1000));
-    }
-    if !pt_frames_total.is_empty() {
-        let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
-        cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-        mm.record_pt_charge(&pt_frames_total);
-    }
-
-    for &(rb, _) in &swap_targets {
-        if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
-            slot.clear_pending_mprotect();
-        }
-    }
-    for &(rb, _, _) in &lazy_to_populate {
-        if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
-            slot.clear_pending_mprotect();
-            if populated_pages > 0 && slot.is_lazy_anon() {
-                slot.clear_unfaulted();
+    if pop_err.is_none() {
+        for &(vma_base, vma_len, vma_flags, ref fr) in &file_to_populate {
+            let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
+                pflags |= PageTableFlags::WRITABLE;
+            }
+            if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
+                pflags |= PageTableFlags::NO_EXECUTE;
+            }
+            match populate_absent_file_pages_in_range(vma_base, vma_len, fr, pflags) {
+                Ok(pt_frames) => {
+                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
+                        pt_frames_total.extend(pt_frames);
+                    }
+                }
+                Err(e) => {
+                    pop_err = Some(e);
+                    break;
+                }
             }
         }
     }
 
-    if let Some(err) = pop_err {
-        return Err(err);
-    }
-
-    let mut newly_locked = 0u64;
-    for (_, slot) in mm.mmap_regions.iter_mut() {
-        if !slot.is_prot_none() && !slot.is_mlocked() {
-            newly_locked = newly_locked.saturating_add(slot.len() as u64);
-            *slot = slot.with_mlocked();
+    let final_res = {
+        let proc = process.lock();
+        let mut mm = mm_arc.lock();
+        if populated_pages > 0 {
+            mm.lazy_anon_resident_bytes = mm
+                .lazy_anon_resident_bytes
+                .saturating_add((populated_pages as u64).saturating_mul(0x1000));
         }
-    }
-    mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
-    mm.mlockall_flags = flags as u32;
-    Ok(0)
+        if !pt_frames_total.is_empty() {
+            let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
+            cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
+            mm.record_pt_charge(&pt_frames_total);
+        }
+
+        for &(rb, _) in &swap_targets {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.clear_pending_mprotect();
+            }
+        }
+        for &(rb, _, _) in &lazy_to_populate {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.clear_pending_mprotect();
+                if populated_pages > 0 && slot.is_lazy_anon() {
+                    slot.clear_unfaulted();
+                }
+            }
+        }
+        for &(rb, _, _, _) in &file_to_populate {
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                slot.clear_pending_mprotect();
+            }
+        }
+
+        if let Some(err) = pop_err {
+            Err(err)
+        } else {
+            for &(rb, _, _, _) in &file_to_populate {
+                if let Some(live_fr) = mm.file_regions.get_mut(&rb) {
+                    live_fr.set_demand_paged(false);
+                }
+            }
+            let mut newly_locked = 0u64;
+            for (_, slot) in mm.mmap_regions.iter_mut() {
+                if !slot.is_prot_none() && !slot.is_mlocked() {
+                    newly_locked = newly_locked.saturating_add(slot.len() as u64);
+                    *slot = slot.with_mlocked();
+                }
+            }
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+            mm.mlockall_flags = flags as u32;
+            Ok(0)
+        }
+    };
+    drop(file_to_populate);
+    final_res
 }
 
 /// `munlockall(2)` - unlock all process mappings.

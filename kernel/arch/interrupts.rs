@@ -3041,7 +3041,12 @@ extern "C" fn page_fault_handler(
             // parent wait4 or sibling thread) may transiently hold
             // PROCESS_TABLE / PCB / MmState; retry via IRETQ (matching F14
             // stack-grow EAGAIN) instead of misclassifying SIGBUS as SIGSEGV.
-            match kernel_core::fork::is_file_mmap_sigbus_fault(pid, fault_addr) {
+            match kernel_core::fork::is_file_mmap_sigbus_fault(
+                pid,
+                fault_addr,
+                error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE),
+                error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
+            ) {
                 Some(is_bus) => user_file_sigbus = is_bus,
                 None => return,
             }

@@ -4943,6 +4943,18 @@ impl MmState {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn has_demand_file_regions(&self) -> bool {
+        self.file_regions.values().any(|fr| {
+            fr.backing.mmio_phys_range().is_none()
+                && if fr.shared {
+                    fr.shared_pages.is_none()
+                } else {
+                    fr.is_demand_paged()
+                }
+        })
+    }
+
     pub(crate) fn reserve_shared_fault_pt_extra(
         &mut self,
         new_region: Option<(usize, usize)>,
@@ -4957,6 +4969,19 @@ impl MmState {
             additional = additional
                 .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
                 .ok_or(())?;
+        }
+        for (&base, fr) in self.file_regions.iter() {
+            let demand_eligible = fr.backing.mmio_phys_range().is_none()
+                && if fr.shared {
+                    fr.shared_pages.is_none()
+                } else {
+                    fr.is_demand_paged()
+                };
+            if demand_eligible && fr.len > 0 {
+                additional = additional
+                    .checked_add(Self::shared_pt_bound(base, fr.len).ok_or(())?)
+                    .ok_or(())?;
+            }
         }
         if let Some((base, length)) = new_region {
             additional = additional
@@ -5012,7 +5037,7 @@ impl MmState {
     }
 
     pub(crate) fn reclaim_empty_shared_fault_pt_capacity(&mut self) {
-        if !self.shared_regions.is_empty() {
+        if !self.shared_regions.is_empty() || self.has_demand_file_regions() {
             return;
         }
         let no_lazy_regions = if self.lazy_anon_cache_valid {
@@ -29834,6 +29859,37 @@ mod process_hotpath_tests {
             assert_eq!(
                 ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
                 before
+            );
+
+            // Demand-paged file VMAs must reserve and retain shared_fault_pt_frames
+            // capacity across unrelated VMAs and fork(), then release it when gone.
+            let mut mm = MmState::new(0);
+            let demand_region =
+                FileMmapRegion::new(Arc::clone(&backing), 0, 8192, false, 8192, None, true);
+            mm.file_regions
+                .try_insert(0x4000_0000, demand_region)
+                .expect("insert demand file region");
+            assert!(mm.has_demand_file_regions());
+            mm.reserve_shared_fault_pt(None)
+                .expect("reserve PT slots for existing demand file VMA");
+            let cap_while_live = mm.shared_fault_pt_frames.capacity();
+            assert!(
+                cap_while_live >= MmState::shared_pt_bound(0x4000_0000, 8192).unwrap(),
+                "demand-file PT reservation must cover the VMA bound"
+            );
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            assert_eq!(
+                mm.shared_fault_pt_frames.capacity(),
+                cap_while_live,
+                "reclaim must retain PT slots while demand-paged file VMA is live"
+            );
+            mm.file_regions.remove(&0x4000_0000);
+            assert!(!mm.has_demand_file_regions());
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            assert_eq!(
+                mm.shared_fault_pt_frames.capacity(),
+                0,
+                "reclaim must release PT capacity once all demand regions are gone"
             );
         }
         assert_eq!(
