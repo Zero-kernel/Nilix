@@ -129,28 +129,44 @@ XTerm*color14: #56d4dd
 XTerm*color15: #ffffff
 """
 
-OPENBOX_MENU_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<openbox_menu xmlns="http://openbox.org/3.4/menu">
-<menu id="root-menu" label="Nilix OS">
-  <item label="Terminal (XTerm)">
-    <action name="Execute"><command>xterm -title "Nilix Terminal" -e /bin/sh -l</command></action>
-  </item>
-  <item label="System Monitor (top)">
-    <action name="Execute"><command>xterm -title "Nilix Top" -e top</command></action>
-  </item>
-  <item label="System Info">
-    <action name="Execute"><command>xterm -title "Nilix System Info" -e /bin/sh -c "/usr/bin/nilix-fetch; exec /bin/sh -l"</command></action>
-  </item>
-  <separator />
-  <item label="Reconfigure Openbox">
-    <action name="Reconfigure" />
-  </item>
-  <item label="Exit X11 Session">
-    <action name="Exit"><prompt>no</prompt></action>
-  </item>
-</menu>
-</openbox_menu>
-"""
+def render_openbox_menu_xml(has_firefox: bool, has_netsurf: bool) -> str:
+    browser_items = ""
+    if has_firefox:
+        browser_items += (
+            '  <item label="Firefox Browser">\n'
+            '    <action name="Execute"><command>/usr/bin/nilix-firefox</command></action>\n'
+            "  </item>\n"
+        )
+    if has_netsurf:
+        browser_items += (
+            '  <item label="NetSurf Browser">\n'
+            '    <action name="Execute"><command>netsurf</command></action>\n'
+            "  </item>\n"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<openbox_menu xmlns="http://openbox.org/3.4/menu">\n'
+        '<menu id="root-menu" label="Nilix OS">\n'
+        '  <item label="Terminal (XTerm)">\n'
+        '    <action name="Execute"><command>xterm -title "Nilix Terminal" -e /bin/sh -l</command></action>\n'
+        "  </item>\n"
+        f"{browser_items}"
+        '  <item label="System Monitor (top)">\n'
+        '    <action name="Execute"><command>xterm -title "Nilix Top" -e top</command></action>\n'
+        "  </item>\n"
+        '  <item label="System Info">\n'
+        '    <action name="Execute"><command>xterm -title "Nilix System Info" -e /bin/sh -c "/usr/bin/nilix-fetch; exec /bin/sh -l"</command></action>\n'
+        "  </item>\n"
+        "  <separator />\n"
+        '  <item label="Reconfigure Openbox">\n'
+        '    <action name="Reconfigure" />\n'
+        "  </item>\n"
+        '  <item label="Exit X11 Session">\n'
+        '    <action name="Exit"><prompt>no</prompt></action>\n'
+        "  </item>\n"
+        "</menu>\n"
+        "</openbox_menu>\n"
+    )
 
 TINT2RC = """# Nilix OS Arch-style Dark Panel
 rounded = 0
@@ -321,6 +337,9 @@ def configure_edition_rootfs(
     )
     _write_text(rootfs / "etc/hostname", f"{hostname}\n")
     _write_text(rootfs / "etc/hosts", f"127.0.0.1 localhost {hostname}\n::1 localhost\n")
+    machine_id = root_uuid.hex
+    _write_text(rootfs / "etc/machine-id", f"{machine_id}\n")
+    _write_text(rootfs / "var/lib/dbus/machine-id", f"{machine_id}\n")
     _write_text(
         rootfs / "etc/fstab",
         f"PARTUUID={root_uuid} / ext3 defaults,rw 0 1\n"
@@ -328,7 +347,8 @@ def configure_edition_rootfs(
         "proc /proc proc defaults 0 0\n"
         "sysfs /sys sysfs defaults 0 0\n"
         "tmpfs /tmp tmpfs defaults 0 0\n"
-        "tmpfs /run tmpfs defaults 0 0\n",
+        "tmpfs /run tmpfs defaults 0 0\n"
+        "tmpfs /dev/shm tmpfs defaults 0 0\n",
     )
     _write_text(
         rootfs / "etc/nilix/network.conf",
@@ -345,6 +365,28 @@ def configure_edition_rootfs(
         "description = Bring up loopback and primary Ethernet interface via nilix-net\n"
         "type = oneshot\n"
         "exec = /sbin/nilix-net up --config /etc/nilix/network.conf\n"
+        "restart = no\n"
+        "enabled = true\n",
+    )
+    _write_text(
+        rootfs / "usr/sbin/nilix-firewall-client",
+        "#!/bin/sh\n"
+        "set -e\n"
+        "[ -w /proc/net/firewall ] || exit 0\n"
+        "printf 'allow udp dport 53\\n' > /proc/net/firewall\n"
+        "printf 'allow tcp dport 53\\n' > /proc/net/firewall\n"
+        "printf 'allow tcp dport 80\\n' > /proc/net/firewall\n"
+        "printf 'allow tcp dport 443\\n' > /proc/net/firewall\n"
+        "printf 'allow udp dport 443\\n' > /proc/net/firewall\n"
+        "printf 'allow icmp\\n' > /proc/net/firewall\n",
+        0o755,
+    )
+    _write_text(
+        rootfs / "etc/nilix/services/01-firewall.conf",
+        "name = firewall\n"
+        "description = Open standard client outbound ports (DNS, HTTP, HTTPS, ICMP)\n"
+        "type = oneshot\n"
+        "exec = /usr/sbin/nilix-firewall-client\n"
         "restart = no\n"
         "enabled = true\n",
     )
@@ -386,10 +428,105 @@ def configure_edition_rootfs(
         "[ -x /usr/bin/nilix-fetch ] && /usr/bin/nilix-fetch\n",
     )
 
+    if (rootfs / "usr/bin/firefox").exists() or (rootfs / "usr/lib/firefox/firefox").exists():
+        _write_text(
+            rootfs / "usr/share/nilix/welcome.html",
+            "<!doctype html>\n"
+            "<html lang=\"en\">\n"
+            "<head>\n"
+            "  <meta charset=\"utf-8\">\n"
+            "  <title>Welcome to Nilix OS</title>\n"
+            "  <style>\n"
+            "    body { margin: 0; font-family: 'DejaVu Sans', sans-serif; background: #0d1117; color: #e6edf3; }\n"
+            "    .wrap { max-width: 820px; margin: 48px auto; padding: 32px; background: #161b22; border: 1px solid #30363d; border-radius: 12px; }\n"
+            "    h1 { margin-top: 0; color: #58a6ff; }\n"
+            "    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #1f6feb; color: #fff; font-size: 13px; margin-right: 8px; }\n"
+            "    ul { line-height: 1.8; }\n"
+            "    code { background: #0d1117; padding: 2px 6px; border-radius: 4px; color: #79c0ff; }\n"
+            "  </style>\n"
+            "</head>\n"
+            "<body>\n"
+            "  <div class=\"wrap\">\n"
+            "    <h1>Nilix OS Workstation + Firefox 142</h1>\n"
+            "    <p><span class=\"badge\">x86_64 Rust Kernel</span><span class=\"badge\">X.Org 21 + Openbox</span><span class=\"badge\">Multi-Process Firefox 142</span></p>\n"
+            "    <p>Firefox 142 (WebRender Software) is running natively on Nilix OS with full multi-process IPC (<code>Socket Process</code>, <code>Web Content</code>, <code>WebExtensions</code>).</p>\n"
+            "    <ul>\n"
+            "      <li>Toolchains pre-installed: <code>gcc</code>, <code>g++</code>, <code>rustc</code>, <code>cargo</code>, <code>python3</code>, <code>git</code>, <code>make</code>, <code>vim</code>, <code>curl</code></li>\n"
+            "      <li>Try typing any URL in the address bar above (e.g. <code>https://example.com</code>).</li>\n"
+            "    </ul>\n"
+            "  </div>\n"
+            "</body>\n"
+            "</html>\n",
+        )
+        _write_text(
+            rootfs / "usr/lib/firefox/defaults/pref/nilix.js",
+            'pref("gfx.webrender.software", true);\n'
+            'pref("layers.acceleration.disabled", true);\n'
+            'pref("browser.shell.checkDefaultBrowser", false);\n'
+            'pref("browser.startup.homepage_override.mstone", "ignore");\n'
+            'pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+            'pref("toolkit.telemetry.reportingpolicy.firstRun", false);\n'
+            'pref("browser.aboutwelcome.enabled", false);\n'
+            'pref("security.sandbox.content.level", 0);\n'
+            'pref("security.sandbox.socket.process.level", 0);\n'
+            'pref("security.sandbox.rdd.process.level", 0);\n'
+            'pref("media.rdd-process.enabled", false);\n'
+            'pref("dom.ipc.forkserver.enable", false);\n'
+            'pref("dom.ipc.processPrelaunch.enabled", false);\n'
+            'pref("dom.ipc.processCount", 2);\n'
+            'pref("dom.ipc.processCount.webIsolated", 1);\n',
+        )
+        _write_text(
+            rootfs / "usr/bin/nilix-firefox",
+            "#!/bin/sh\n"
+            "export HOME=/root\n"
+            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            "export XDG_RUNTIME_DIR=/run/user/0\n"
+            "export NO_AT_BRIDGE=1\n"
+            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
+            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
+            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
+            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
+            "export MOZ_DISABLE_UTILITY_SANDBOX=1\n"
+            "export MOZ_ENABLE_WAYLAND=0\n"
+            "export LIBGL_ALWAYS_SOFTWARE=1\n"
+            "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
+            "chmod 1777 /dev/shm 2>/dev/null || true\n"
+            "mkdir -p /run/user/0 /root/.mozilla/nilix-profile /var/cache/fontconfig\n"
+            "chmod 0700 /run/user/0\n"
+            "if [ ! -f /root/.mozilla/nilix-profile/user.js ]; then\n"
+            "    cp /usr/lib/firefox/defaults/pref/nilix.js /root/.mozilla/nilix-profile/user.js 2>/dev/null || true\n"
+            "    sed -i 's/^pref(/user_pref(/' /root/.mozilla/nilix-profile/user.js 2>/dev/null || true\n"
+            "fi\n"
+            "if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ] && [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ]; then\n"
+            "    /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ ! -f /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache ]; then\n"
+            "    /usr/bin/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
+            "fi\n"
+            'if [ "$#" -eq 0 ]; then\n'
+            '    set -- file:///usr/share/nilix/welcome.html\n'
+            "fi\n"
+            "if [ -x /usr/bin/dbus-run-session ]; then\n"
+            '    exec /usr/bin/dbus-run-session -- /usr/bin/firefox --no-remote --profile /root/.mozilla/nilix-profile "$@"\n'
+            "fi\n"
+            'exec /usr/bin/firefox --no-remote --profile /root/.mozilla/nilix-profile "$@"\n',
+            0o755,
+        )
+
     if edition == "x11":
+        has_firefox = (rootfs / "usr/bin/firefox").exists() or (
+            rootfs / "usr/lib/firefox/firefox"
+        ).exists()
+        has_netsurf = (rootfs / "usr/bin/netsurf").exists() or (
+            rootfs / "usr/bin/netsurf-gtk3"
+        ).exists()
         _write_text(rootfs / "etc/X11/xorg.conf", XORG_CONF)
         _write_text(rootfs / "root/.Xresources", XRESOURCES)
-        _write_text(rootfs / "root/.config/openbox/menu.xml", OPENBOX_MENU_XML)
+        _write_text(
+            rootfs / "root/.config/openbox/menu.xml",
+            render_openbox_menu_xml(has_firefox=has_firefox, has_netsurf=has_netsurf),
+        )
         ob_sys_rc = rootfs / "etc/xdg/openbox/rc.xml"
         if ob_sys_rc.is_file():
             rc_txt = ob_sys_rc.read_text(encoding="utf-8")
@@ -443,6 +580,8 @@ def configure_edition_rootfs(
             "#!/bin/sh\n"
             "export HOME=/root\n"
             "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
+            "chmod 1777 /dev/shm 2>/dev/null || true\n"
             "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
             "    /usr/bin/startx-nilix\n"
             "fi\n"
@@ -553,7 +692,9 @@ APK_CONTROL_SCRIPTS = (
 )
 
 
-def initialize_apk_database(rootfs: Path, edition: str, build_epoch: int) -> None:
+def initialize_apk_database(
+    rootfs: Path, edition: str, build_epoch: int, extra_pkgs: tuple[str, ...] = ()
+) -> None:
     """Initialize `/etc/apk` and `/lib/apk/db/{installed,triggers,scripts.tar}` for staged Alpine packages."""
     cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
     mirror = fetch_alpine_sysroot.DEFAULT_MIRROR
@@ -561,7 +702,7 @@ def initialize_apk_database(rootfs: Path, edition: str, build_epoch: int) -> Non
     arch = fetch_alpine_sysroot.DEFAULT_ARCH
 
     pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
-    roots = list(fetch_alpine_sysroot.PROFILES[edition]) + list(APK_EXTRA_PKGS)
+    roots = list(fetch_alpine_sysroot.PROFILES[edition]) + list(APK_EXTRA_PKGS) + list(extra_pkgs)
     resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
 
     (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
@@ -702,6 +843,10 @@ def build_edition_images(
     reuse_prebuilt_dist: bool = False,
     compress_raw_xz: bool = False,
     keep_raw: bool = True,
+    extra_pkgs: tuple[str, ...] = (),
+    root_size_mb: int | None = None,
+    build_qcow2: bool = True,
+    build_tarball: bool = True,
 ) -> dict[str, object]:
     if not keep_raw and not compress_raw_xz:
         raise ValueError("keep_raw=False requires compress_raw_xz=True")
@@ -741,14 +886,14 @@ def build_edition_images(
             "--out",
             str(rootfs),
         ]
-        for extra in APK_EXTRA_PKGS:
+        for extra in (*APK_EXTRA_PKGS, *extra_pkgs):
             fetch_cmd.extend(["--extra-pkg", extra])
         subprocess.run(fetch_cmd, check=True)
         trim_sysroot(rootfs)
         configure_edition_rootfs(
             rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
         )
-        initialize_apk_database(rootfs, edition, build_epoch)
+        initialize_apk_database(rootfs, edition, build_epoch, extra_pkgs=extra_pkgs)
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
         # Build FAT32 ESP partition (48 MiB)
@@ -766,10 +911,11 @@ def build_edition_images(
 
         # Build deterministic Ext3 JBD2 rootfs partition
         root_img = td_p / "root.img"
+        eff_root_mb = root_size_mb if root_size_mb is not None else ROOT_SIZE_MB[edition]
         build_release_images.build_installed_ext3_image(
             root_img,
             rootfs,
-            ROOT_SIZE_MB[edition],
+            eff_root_mb,
             fs_uuid,
             hash_seed,
             build_epoch,
@@ -793,7 +939,7 @@ def build_edition_images(
             artifacts.append(raw_xz_path)
 
         qemu_img = shutil.which("qemu-img")
-        if qemu_img:
+        if build_qcow2 and qemu_img:
             qcow2_path = out_dir / f"{prefix}.qcow2"
             subprocess.run(
                 [
@@ -819,9 +965,10 @@ def build_edition_images(
         else:
             raw_path.unlink()
 
-        tgz_path = out_dir / f"{prefix}-rootfs.tar.gz"
-        build_release_images.write_deterministic_tar_gz(rootfs, tgz_path, build_epoch)
-        artifacts.append(tgz_path)
+        if build_tarball:
+            tgz_path = out_dir / f"{prefix}-rootfs.tar.gz"
+            build_release_images.write_deterministic_tar_gz(rootfs, tgz_path, build_epoch)
+            artifacts.append(tgz_path)
 
         sums_lines = []
         artifact_meta = []
@@ -859,9 +1006,25 @@ def main() -> int:
         action="store_true",
         help="Remove uncompressed raw .img after creating .img.xz and .qcow2 (requires --compress-raw-xz)",
     )
+    parser.add_argument(
+        "--extra-pkg",
+        action="append",
+        default=[],
+        help="Extra Alpine package to pre-install into the edition image (repeatable)",
+    )
+    parser.add_argument(
+        "--root-size-mb",
+        type=int,
+        default=None,
+        help="Override Ext3 rootfs partition size in MiB (useful with large --extra-pkg sets)",
+    )
+    parser.add_argument("--no-qcow2", action="store_true", help="Skip QCOW2 conversion")
+    parser.add_argument("--no-tarball", action="store_true", help="Skip rootfs .tar.gz creation")
     args = parser.parse_args()
     if args.drop_raw and not args.compress_raw_xz:
         parser.error("--drop-raw requires --compress-raw-xz")
+    if args.root_size_mb is not None and args.root_size_mb <= 0:
+        parser.error("--root-size-mb must be a positive integer")
 
     out_dir = args.out_dir if args.out_dir is not None else (REPO_ROOT / f"build/edition-{args.edition}")
     dist_dir = args.dist if args.dist is not None else (REPO_ROOT / "target/userspace-dist")
@@ -874,6 +1037,10 @@ def main() -> int:
         reuse_prebuilt_dist=args.dist is not None,
         compress_raw_xz=args.compress_raw_xz,
         keep_raw=not args.drop_raw,
+        extra_pkgs=tuple(args.extra_pkg),
+        root_size_mb=args.root_size_mb,
+        build_qcow2=not args.no_qcow2,
+        build_tarball=not args.no_tarball,
     )
     print(f"[nilix-edition] built edition={args.edition} v{manifest['version']} in {out_dir}")
     for item in manifest["artifacts"]:

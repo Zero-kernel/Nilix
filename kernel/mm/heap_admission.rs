@@ -606,10 +606,35 @@ impl HeapOwner {
     }
 
     fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
+        let scale = admission_scale();
+        let (total_limit, non_exec_limit, class_limit) = if scale >= 2 {
+            let non_exec = OWNER_NON_EXEC_BYTES
+                .saturating_mul(scale.min(8))
+                .min(runtime_admitted_heap_bytes() / 4);
+            let total = non_exec.saturating_add(crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES);
+            let cls = if class == HeapClass::Exec {
+                class.limit_bytes()
+            } else {
+                class.runtime_limit_bytes() / 4 * 3
+            };
+            (total, non_exec, cls)
+        } else {
+            let cls = if class == HeapClass::Exec {
+                class.limit_bytes()
+            } else {
+                class.limit_bytes() / 4 * 3
+            };
+            (OWNER_HEAP_BYTES, OWNER_NON_EXEC_BYTES, cls)
+        };
         self.total
-            .try_charge(bytes)
+            .try_charge_with_limit(bytes, total_limit)
             .map_err(|_| HeapAdmissionError::OwnerLimit)?;
-        if class != HeapClass::Exec && self.non_exec.try_charge(bytes).is_err() {
+        if class != HeapClass::Exec
+            && self
+                .non_exec
+                .try_charge_with_limit(bytes, non_exec_limit)
+                .is_err()
+        {
             self.total.release(bytes);
             return Err(HeapAdmissionError::OwnerLimit);
         }
@@ -617,11 +642,6 @@ impl HeapOwner {
         // budget on CoreProcess must not deny unrelated forks. Exec is already
         // serialized by its full-transaction class reservation; it remains
         // covered by the combined owner ceiling above.
-        let class_limit = if class == HeapClass::Exec {
-            class.limit_bytes()
-        } else {
-            class.limit_bytes() / 4 * 3
-        };
         if add_reserved(&self.classes[class.index()], bytes, class_limit).is_err() {
             self.release_total(class, bytes);
             return Err(HeapAdmissionError::OwnerClassLimit);
@@ -2135,13 +2155,23 @@ mod tests {
             HeapClass::CoreProcess.runtime_limit_bytes(),
             HeapClass::CoreProcess.limit_bytes() * 16
         );
-        // Per-principal anti-DoS ceilings remain pinned to their audited
-        // bounds while aggregate global & class capacity scales with RAM.
+        // Per-principal snapshot reports the 1x baseline while runtime
+        // `HeapOwner::reserve` scales `non_exec` & ordinary class ceilings with
+        // RAM (mirroring `heap_uid.rs`) and keeps `BlockingIo` tightly bounded.
         let owner = HeapOwner::try_new_for_uid(49999).expect("scaled owner");
         assert_eq!(owner.snapshot().limit_bytes, OWNER_HEAP_BYTES);
         assert_eq!(owner.uid_snapshot().unwrap().limit_bytes, UID_HEAP_BYTES);
         assert!(matches!(
             try_reserve_owned(HeapClass::BlockingIo, 1024 * 1024, Some(owner.clone())),
+            Err(HeapAdmissionError::BlockingIoOwnerLimit)
+        ));
+        let scaled_owner_non_exec = OWNER_NON_EXEC_BYTES.saturating_mul(8).min(admitted_16x / 4);
+        assert!(matches!(
+            try_reserve_owned(
+                HeapClass::CoreProcess,
+                scaled_owner_non_exec + 1,
+                Some(owner.clone()),
+            ),
             Err(HeapAdmissionError::OwnerLimit)
         ));
         drop(owner);
@@ -2154,6 +2184,37 @@ mod tests {
         // Run exhaustive boundary self-test at 16x scale!
         super::run_heap_admission_boundary_self_test();
 
+        super::configure_for_scale(restore_scale);
+    }
+
+    #[test]
+    fn scaled_owner_allows_multithreaded_core_process_above_1x_cap() {
+        let _guard = super::TEST_LEDGER_LOCK.lock();
+        let restore_scale = super::admission_scale();
+        super::configure_for_scale(8);
+        super::publish();
+
+        let owner = HeapOwner::try_new_for_uid(49998).expect("scaled owner");
+        // Multi-threaded workloads (e.g. Firefox Stylo/Rayon pools) exceed the
+        // 1x 512 KiB per-owner non-exec cap on multi-GiB systems.
+        let above_1x = OWNER_NON_EXEC_BYTES + 256 * 1024;
+        let reservation = try_reserve_owned(HeapClass::CoreProcess, above_1x, Some(owner.clone()))
+            .expect("CoreProcess reservation above 1x cap must succeed at 8x scale");
+        assert_eq!(owner.snapshot().used_bytes, above_1x);
+        drop(reservation);
+        assert_eq!(owner.snapshot().used_bytes, 0);
+
+        // BlockingIo stays pinned to its 1x anti-DoS per-owner ceiling.
+        assert!(matches!(
+            try_reserve_owned(
+                HeapClass::BlockingIo,
+                OWNER_BLOCKING_IO_BYTES + 1,
+                Some(owner.clone()),
+            ),
+            Err(HeapAdmissionError::BlockingIoOwnerLimit)
+        ));
+
+        drop(owner);
         super::configure_for_scale(restore_scale);
     }
 }

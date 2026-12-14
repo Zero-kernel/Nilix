@@ -3529,9 +3529,10 @@ impl DevFdEntryInode {
                         parent_dir: src_fh.pinned_parent().cloned(),
                     });
                 }
-                // Anonymous unmounted regular files (e.g. `memfd_create`): jump
-                // directly to the backing inode so `open`/`stat`/`execve` work.
-                return Ok(DevFdMagicTarget::Special(Arc::clone(&src_fh.inode)));
+                // Anonymous unmounted regular files (e.g. `memfd_create`) must stay
+                // wrapped in `DevFdSpecialTargetInode` so `open()` calls
+                // `PreparedFileHandle::rebind_from_handle` to bind the memfd RamFs owner
+                // instead of mismatching `devfs`'s mount `fs_id` against the memfd `fs_id`.
             }
         }
         wrap_fd_special_target(self.fs_id, self.ino, cloned)
@@ -3804,6 +3805,27 @@ pub(crate) struct DevFdSpecialTargetInode {
     pinned: FileDescriptor,
 }
 
+impl DevFdSpecialTargetInode {
+    /// Return the underlying regular inode when this magic-link wrapper pins an
+    /// unmounted anonymous regular file (such as a `memfd_create(2)` descriptor).
+    pub(crate) fn unmounted_regular_inode(&self) -> Option<Arc<dyn Inode>> {
+        let src_fh = self
+            .pinned
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()?;
+        if !src_fh.has_special_endpoint()
+            && src_fh.pinned_mount().is_none()
+            && !src_fh.inode.as_any().is::<DevFdEntryInode>()
+            && !src_fh.inode.as_any().is::<DevFdSpecialTargetInode>()
+            && !src_fh.inode.as_any().is::<DevFdPathInode>()
+        {
+            Some(Arc::clone(&src_fh.inode))
+        } else {
+            None
+        }
+    }
+}
+
 impl Inode for DevFdSpecialTargetInode {
     fn ino(&self) -> u64 {
         self.ino
@@ -3935,7 +3957,10 @@ impl Inode for DevFdSpecialTargetInode {
         Ok(fresh)
     }
 
-    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if let Some(inner) = self.unmounted_regular_inode() {
+            return inner.read_at(offset, buf);
+        }
         Err(FsError::Invalid)
     }
 
@@ -5310,5 +5335,71 @@ pub(crate) mod block_geometry_tests {
         assert!(shm.stat().unwrap().mode.is_dir());
         let tty0 = devfs.lookup(&root, "tty0").expect("/dev/tty0");
         assert_eq!(tty0.stat().unwrap().rdev, make_dev(4, 0));
+    }
+
+    #[test]
+    fn dev_fd_special_target_rebinds_unmounted_memfd_without_fs_id_mismatch() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let devfs = DevFs::new();
+        let memfd_fs = crate::ramfs::RamFs::try_new().expect("create memfd ramfs");
+        let memfd_inode = memfd_fs
+            .create_memfd_inode(true, false, 0, 0)
+            .expect("create memfd inode");
+        let payload = b"nilix-memfd-reopen-test";
+        assert_eq!(
+            memfd_inode.write_at(0, payload).expect("write memfd"),
+            payload.len()
+        );
+
+        let memfd_fs_dyn: Arc<dyn FileSystem> = Arc::clone(&memfd_fs) as Arc<dyn FileSystem>;
+        let initial_prepared = PreparedFileHandle::try_new()
+            .expect("prepare initial handle")
+            .bind_filesystem(memfd_fs_dyn);
+        let memfd_fd = Arc::clone(&memfd_inode)
+            .open(OpenFlags::new(OpenFlags::O_RDWR), initial_prepared)
+            .expect("open initial memfd handle");
+
+        let wrapped =
+            wrap_fd_special_target(devfs.fs_id(), 9001, memfd_fd).expect("wrap unmounted memfd");
+        let special_inode = match wrapped {
+            DevFdMagicTarget::Special(inode) => inode,
+            DevFdMagicTarget::VfsPath { .. } => panic!("unmounted memfd must stay Special"),
+        };
+
+        let special_ref = special_inode
+            .as_any()
+            .downcast_ref::<DevFdSpecialTargetInode>()
+            .expect("must stay wrapped in DevFdSpecialTargetInode");
+        let backing = special_ref
+            .unmounted_regular_inode()
+            .expect("must expose backing unmounted regular inode");
+        assert_eq!(backing.fs_id(), memfd_fs.fs_id());
+        assert_eq!(backing.ino(), memfd_inode.ino());
+
+        let mut direct_buf = [0u8; 32];
+        let n = special_inode
+            .read_at(0, &mut direct_buf)
+            .expect("read_at through special target");
+        assert_eq!(&direct_buf[..n], payload);
+
+        // Reopen with a PreparedFileHandle initially bound to devfs (simulating
+        // open("/dev/fd/N") or open("/proc/self/fd/N")); must rebind to memfd's
+        // RamFs lifetime owner without panicking on fs_id mismatch.
+        let reopen_prepared = PreparedFileHandle::try_new()
+            .expect("prepare reopen handle")
+            .bind_filesystem(devfs);
+        let reopened = special_inode
+            .open(OpenFlags::new(OpenFlags::O_RDONLY), reopen_prepared)
+            .expect("reopen memfd via DevFdSpecialTargetInode");
+        let reopened_fh = reopened
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("reopened FileHandle");
+        assert_eq!(reopened_fh.inode.fs_id(), memfd_fs.fs_id());
+        let mut read_buf = [0u8; 32];
+        let read_n = reopened_fh
+            .read(&mut read_buf)
+            .expect("read reopened memfd");
+        assert_eq!(&read_buf[..read_n], payload);
     }
 }

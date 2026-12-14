@@ -8018,10 +8018,19 @@ impl Vfs {
             )
             .map_err(fs_error_to_syscall)?;
         path.mount.clear_expire_mark();
-        if path.mount.is_noexec() {
+        let (target_inode, target_mount) = match path
+            .inode
+            .as_any()
+            .downcast_ref::<crate::devfs::DevFdSpecialTargetInode>()
+            .and_then(|special| special.unmounted_regular_inode())
+        {
+            Some(unmounted) => (unmounted, None),
+            None => (Arc::clone(&path.inode), Some(Arc::clone(&path.mount))),
+        };
+        if target_mount.as_ref().is_some_and(|m| m.is_noexec()) {
             return Err(SyscallError::EACCES);
         }
-        let stat = path.inode.stat().map_err(fs_error_to_syscall)?;
+        let stat = target_inode.stat().map_err(fs_error_to_syscall)?;
         if stat.mode.is_dir() {
             return Err(SyscallError::EISDIR);
         }
@@ -8038,15 +8047,18 @@ impl Vfs {
             &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
         )
         .map_err(|_| SyscallError::EACCES)?;
-        let nosuid = path.mount.is_nosuid();
+        let nosuid = target_mount.as_ref().is_some_and(|m| m.is_nosuid());
         let mode_raw = stat.mode.to_raw();
         let setid = kernel_core::ExecSetid {
             setuid: (!nosuid && mode_raw & 0o4000 != 0).then_some(stat.uid),
             setgid: (!nosuid && mode_raw & 0o2000 != 0).then_some(stat.gid),
         };
-        let image = match try_open_demand_exec_image(&path.inode, &path.mount, &stat, setid, max)? {
-            Some(demand_img) => demand_img,
-            None => read_inode_into_exec_image_cached(&path.inode, &stat, setid, max)?,
+        let image = match target_mount.as_ref() {
+            Some(m) => match try_open_demand_exec_image(&target_inode, m, &stat, setid, max)? {
+                Some(demand_img) => demand_img,
+                None => read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?,
+            },
+            None => read_inode_into_exec_image_cached(&target_inode, &stat, setid, max)?,
         };
         Ok(kernel_core::syscall::ExecReadResult {
             image,
@@ -8194,9 +8206,18 @@ impl Vfs {
                     Ok((resolved, canonical, handle))
                 })
                 .map_err(fs_error_to_syscall)?;
+            let (exec_inode, exec_mount) = match resolved
+                .inode
+                .as_any()
+                .downcast_ref::<crate::devfs::DevFdSpecialTargetInode>()
+                .and_then(|special| special.unmounted_regular_inode())
+            {
+                Some(unmounted) => (unmounted, None),
+                None => (resolved.inode, Some(resolved.mount)),
+            };
             (
-                resolved.inode,
-                Some(resolved.mount),
+                exec_inode,
+                exec_mount,
                 canonical,
                 Some(exec_handle as Arc<dyn kernel_core::fs_context::FsExecFileHandle>),
             )
