@@ -5309,12 +5309,26 @@ impl SocketTable {
     /// Compute current advertised receive window (scaled if negotiated).
     ///
     /// Accounts for both in-order receive buffer and out-of-order queue bytes
-    /// to accurately reflect available space.
+    /// while preserving RFC 793 §3.7 / Linux `tcp_select_window` right-edge
+    /// monotonicity (`rcv_adv`): once a window right edge has been advertised,
+    /// subsequent ACKs never pull `rcv_nxt + win` backwards on OOO arrivals,
+    /// ensuring duplicate ACKs carry an unchanged `win` field for peer RFC 5681
+    /// Fast Retransmit.
     #[inline]
     fn current_adv_window(tcb: &TcpControlBlock) -> u16 {
         let consumed = (tcb.recv_buffer.len() as u32).saturating_add(tcb.ooo_bytes);
         let available = tcb.rcv_wnd.saturating_sub(consumed);
-        Self::encode_adv_window(tcb, available)
+        let committed_right = tcb
+            .rcv_adv
+            .map(|adv| {
+                if seq_gt(adv, tcb.rcv_nxt) {
+                    adv.wrapping_sub(tcb.rcv_nxt)
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        Self::encode_adv_window(tcb, available.max(committed_right))
     }
 
     /// Build an ACK segment carrying SACK blocks (RFC 2018).
@@ -5357,6 +5371,9 @@ impl SocketTable {
         };
         if (flags & TCP_FLAG_ACK) != 0 && ack == tcb.rcv_nxt {
             tcb.record_ack_sent();
+            if (flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0 {
+                tcb.record_rcv_adv(ack, window);
+            }
         }
         Ok(pkt)
     }
@@ -5377,6 +5394,9 @@ impl SocketTable {
     ) -> WirePacket {
         if (flags & TCP_FLAG_ACK) != 0 && ack == tcb.rcv_nxt {
             tcb.record_ack_sent();
+            if (flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0 {
+                tcb.record_rcv_adv(ack, window);
+            }
         }
         if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
             let opts = [
@@ -5451,6 +5471,7 @@ impl SocketTable {
         window: u16,
     ) -> WirePacket {
         tcb.record_ack_sent();
+        tcb.record_rcv_adv(tcb.rcv_nxt, window);
         let sack_blocks = if tcb.sack_enabled() {
             tcb.generate_sack_blocks()
         } else {
@@ -25770,5 +25791,37 @@ mod tests {
         assert_eq!(sock.pop_zerocopy_completion(), None);
 
         table.close(sock.id);
+    }
+
+    #[test]
+    fn current_adv_window_preserves_right_edge_across_ooo_dupacks() {
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 2, 15]),
+            50_000,
+            Ipv4Addr([10, 0, 2, 2]),
+            80,
+            100,
+        );
+        tcb.rcv_nxt = 6_042_835;
+        tcb.rcv_wnd = 65_535;
+        let initial = SocketTable::current_adv_window(&tcb);
+        assert_eq!(initial, 65_535);
+        tcb.record_rcv_adv(tcb.rcv_nxt, initial);
+
+        // Simulate 10 out-of-order 1440-byte segments arriving while rcv_nxt is unchanged.
+        // Every duplicate ACK must keep `win == 65535` so the peer's RFC 5681 Fast
+        // Retransmit counter triggers on the 3rd duplicate ACK instead of treating
+        // shrinking windows as window updates.
+        for i in 1..=10u32 {
+            tcb.ooo_bytes = i * 1440;
+            assert_eq!(SocketTable::current_adv_window(&tcb), 65_535);
+        }
+
+        // Once the missing segment fills the hole and rcv_nxt advances by 10*1440
+        // into recv_buffer, the advertised window naturally reflects remaining buffer space.
+        tcb.ooo_bytes = 0;
+        let _ = tcb.recv_buffer.try_extend_from_slice(&[0u8; 10 * 1440]);
+        tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(10 * 1440);
+        assert_eq!(SocketTable::current_adv_window(&tcb), 65_535 - 10 * 1440);
     }
 }

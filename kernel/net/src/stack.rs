@@ -12863,29 +12863,28 @@ const _: () = assert!(
 
 /// RX-COMPLETION: buffers in the shared production RX
 /// pool. Fixed at construction (`BufPool` never re-grows), so this constant
-/// IS the hard DMA bound for external-device RX: 32 x 4 KiB pages = 128 KiB
+/// IS the hard DMA bound for external-device RX: 256 x 4 KiB pages = 1 MiB
 /// of physical memory — deliberately OUTSIDE heap admission (DMA pages are
 /// not heap-arena bytes; charging them into a `HeapClass` would falsify the
 /// coexistence ledger, Codex round-21/22). Visibility instead via
 /// [`rx_ingress_pool_stats`].
-pub const RX_BUF_POOL_SIZE: usize = 32;
+pub const RX_BUF_POOL_SIZE: usize = 256;
 
 /// The most pool buffers one device may OWN at a time — posted descriptors
 /// plus completed-but-undelivered plus recycle-pending (the
 /// `NetDevice::rx_owned_rx_buffers` invariant). Bounds how much of the
-/// shared pool a single device can pin. Starvation bound (documented, not
-/// asserted): the pool fully stocks at most POOL_SIZE / CAP = 2 devices;
-/// additional pooled devices degrade to partial stocking. Today's production
-/// population is eth0 alone.
-pub const RX_DEVICE_OUTSTANDING_CAP: usize = 16;
+/// shared pool a single device can pin while giving external NICs enough
+/// hardware RX ring depth (~192 KiB) to absorb modern TCP bursts without
+/// overflowing the VirtIO RX ring. Preserves POOL_SIZE / CAP = 2 devices.
+pub const RX_DEVICE_OUTSTANDING_CAP: usize = 128;
 
 const _: () = assert!(RX_DEVICE_OUTSTANDING_CAP >= 1);
 const _: () = assert!(RX_BUF_POOL_SIZE >= RX_DEVICE_OUTSTANDING_CAP);
 
-/// Minimum spacing between throttled background polls. Coarse by design: the
-/// bring-up loop is a liveness floor, not a throughput path (production RX
-/// needs a recurring wake source — IRQ vectors are not wired to any device).
-const RX_INGRESS_MIN_INTERVAL_MS: u64 = 10;
+/// Minimum spacing between throttled background polls when no MSI/NAPI
+/// reschedule hint is pending. Kept at 1 ms so fallback polling never adds
+/// 10 ms stalls per RTT while IRQ-driven RX bypasses this interval immediately.
+const RX_INGRESS_MIN_INTERVAL_MS: u64 = 1;
 
 /// Loop-level RX ingress telemetry, distinct from the per-frame `NetStats`
 /// that `process_frame` maintains (those count protocol outcomes; these count
@@ -13650,11 +13649,20 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
 /// bounded pass immediately without waiting for the 10 ms idle poll interval.
 static RX_NAPI_RESCHED_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Return `true` if a previous NAPI poll exhausted its budget and requested
-/// another bounded RX pass (`NET_RX` softirq reschedule hint).
+/// Return `true` if a previous NAPI poll exhausted its budget or an RX IRQ
+/// requested another bounded RX pass (`NET_RX` softirq reschedule hint).
 #[inline]
 pub fn rx_napi_resched_pending() -> bool {
     RX_NAPI_RESCHED_PENDING.load(Ordering::Acquire)
+}
+
+/// Signal from a hardware NIC IRQ handler (e.g. `virtio-net` MSI-X) that RX
+/// frames are ready to be drained immediately by `SoftirqVec::NetRx`.
+///
+/// Lock-free and allocation-free; safe in hardware IRQ context with IF=0.
+#[inline]
+pub fn mark_rx_napi_resched_pending() {
+    RX_NAPI_RESCHED_PENDING.store(true, Ordering::Release);
 }
 
 /// Throttled background entry for the kernel deferred-work drain site
@@ -15884,5 +15892,18 @@ mod tests {
             100,
         ));
         assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) >= before_drops + 3);
+    }
+
+    #[test]
+    fn rx_ingress_pool_constants_and_irq_resched_hint_contract() {
+        // Hardware RX stocking must cover at least one full NAPI poll weight so
+        // real traffic bursts can saturate NAPI budget and re-arm continuous draining.
+        assert!(RX_DEVICE_OUTSTANDING_CAP >= RX_INGRESS_POLL_BUDGET);
+        assert!(RX_BUF_POOL_SIZE >= RX_DEVICE_OUTSTANDING_CAP * 2);
+        assert!(RX_INGRESS_MIN_INTERVAL_MS <= 2);
+
+        mark_rx_napi_resched_pending();
+        assert!(rx_napi_resched_pending());
+        RX_NAPI_RESCHED_PENDING.store(false, Ordering::Release);
     }
 }

@@ -663,6 +663,15 @@ fn push_event_pair_raw(first: InputEvent, second: InputEvent) {
     });
 }
 
+/// Schedule an immediate process-context `evdev` wake from IRQ context.
+#[inline]
+fn schedule_evdev_wake_irq() {
+    wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
+    EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+    crate::request_resched_from_irq();
+}
+
 /// Notify all `evdev` waiters directly in safe process context.
 fn notify_evdev_waiters_process_context() {
     wait_key::notify_wait_key(WaitKey::Evdev(0));
@@ -759,9 +768,7 @@ pub fn push_ps2_scancode_irq(scancode: u8) {
         },
     );
 
-    wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-    EVDEV_WAKE_PENDING.store(true, Ordering::Release);
-    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+    schedule_evdev_wake_irq();
 }
 
 /// Drain deferred `evdev` IRQ wakes in safe process context (called from `scheduler_hook`).
@@ -1135,11 +1142,7 @@ fn remove_mouse_slot_and_publish_locked(
                 code: SYN_REPORT,
                 value: 0,
             });
-            wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-            EVDEV_WAKE_PENDING.store(true, Ordering::Release);
-            crate::scheduler_hook::notify_deferred_work(
-                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
-            );
+            schedule_evdev_wake_irq();
         }
         if push_legacy_mice_packet(
             drivers::keyboard::MousePacket {
@@ -1366,11 +1369,7 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
             code: SYN_REPORT,
             value: 0,
         });
-        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
-        crate::scheduler_hook::notify_deferred_work(
-            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
-        );
+        schedule_evdev_wake_irq();
     }
 }
 
@@ -1726,11 +1725,7 @@ fn apply_tablet_packet_locked(
             code: SYN_REPORT,
             value: 0,
         });
-        wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
-        crate::scheduler_hook::notify_deferred_work(
-            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
-        );
+        schedule_evdev_wake_irq();
     }
 }
 

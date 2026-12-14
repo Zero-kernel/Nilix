@@ -99,6 +99,128 @@ fn audit_weak_isn_observation(count: u32) {
     let _ = audit::emit_weak_isn_observation(count, kernel_core::time::get_ticks());
 }
 
+/// Hardware MSI-X interrupt handler for `virtio-net` RX queue 0.
+///
+/// Runs in hardware IRQ context with IF=0 and performs zero allocations or
+/// locks: arms the NAPI reschedule hint, raises `SoftirqVec::NetRx`, and
+/// requests an immediate reschedule so incoming packets drain without waiting
+/// for the fallback timer interval.
+fn virtio_net_msi_irq_handler(_vector: u8) {
+    net::mark_rx_napi_resched_pending();
+    kernel_core::softirq::raise_softirq_irqoff(kernel_core::softirq::SoftirqVec::NetRx);
+    kernel_core::request_resched_from_irq();
+}
+
+struct NetMsiSlot {
+    bdf: (u8, u8, u8),
+    preprobed: Option<block::pcie::PreprobedMsixBar>,
+    alloc: Option<block::pcie::MsiAllocation>,
+}
+
+static NET_PCI_MSI_SLOTS: spin::Mutex<[Option<NetMsiSlot>; 4]> =
+    spin::Mutex::new([const { None }; 4]);
+
+fn net_pci_msi_preprobe(bus: u8, dev: u8, func: u8) {
+    let bdf = block::pcie::PciBdf::new(0, bus, dev, func);
+    let preprobed = block::pcie::preprobe_msix_bar(bdf);
+    let mut slots = NET_PCI_MSI_SLOTS.lock();
+    if let Some(existing) = slots
+        .iter_mut()
+        .flatten()
+        .find(|s| s.bdf == (bus, dev, func))
+    {
+        existing.preprobed = preprobed;
+        return;
+    }
+    if let Some(empty) = slots.iter_mut().find(|s| s.is_none()) {
+        *empty = Some(NetMsiSlot {
+            bdf: (bus, dev, func),
+            preprobed,
+            alloc: None,
+        });
+    }
+}
+
+fn net_pci_msi_enable(bus: u8, dev: u8, func: u8) -> bool {
+    let preprobed = {
+        let mut slots = NET_PCI_MSI_SLOTS.lock();
+        slots
+            .iter_mut()
+            .flatten()
+            .find(|s| s.bdf == (bus, dev, func))
+            .and_then(|s| s.preprobed.take())
+    };
+    let bdf = block::pcie::PciBdf::new(0, bus, dev, func);
+    match block::pcie::enable_device_msi(bdf, Some(virtio_net_msi_irq_handler), None, preprobed) {
+        Ok(alloc) => {
+            if alloc.mode() != block::pcie::MsiMode::MsiX {
+                // VirtIO-PCI modern queue vectors require MSI-X; disarm plain MSI cleanly.
+                drop(alloc);
+                return false;
+            }
+            let vec = alloc.vector();
+            let mut slots = NET_PCI_MSI_SLOTS.lock();
+            if let Some(slot) = slots
+                .iter_mut()
+                .flatten()
+                .find(|s| s.bdf == (bus, dev, func))
+            {
+                slot.alloc = Some(alloc);
+            } else if let Some(empty) = slots.iter_mut().find(|s| s.is_none()) {
+                *empty = Some(NetMsiSlot {
+                    bdf: (bus, dev, func),
+                    preprobed: None,
+                    alloc: Some(alloc),
+                });
+            } else {
+                drop(alloc);
+                return false;
+            }
+            klog_always!(
+                "      ✓ virtio-net MSI-X armed @ {:02x}:{:02x}.{} (vector=0x{:02x})",
+                bus,
+                dev,
+                func,
+                vec
+            );
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn net_pci_msi_rollback(bus: u8, dev: u8, func: u8) {
+    let mut slots = NET_PCI_MSI_SLOTS.lock();
+    for slot in slots.iter_mut() {
+        if slot.as_ref().is_some_and(|s| s.bdf == (bus, dev, func)) {
+            *slot = None;
+            break;
+        }
+    }
+}
+
+fn net_pci_msi_commit(bus: u8, dev: u8, func: u8) {
+    let mut slots = NET_PCI_MSI_SLOTS.lock();
+    if let Some(slot) = slots
+        .iter_mut()
+        .flatten()
+        .find(|s| s.bdf == (bus, dev, func))
+    {
+        if let Some(ref mut alloc) = slot.alloc {
+            alloc.commit_mmio();
+        }
+    }
+}
+
+fn register_virtio_net_msi_hooks() {
+    net::register_pci_msi_hooks(net::NetPciMsiHooks {
+        preprobe: net_pci_msi_preprobe,
+        enable: net_pci_msi_enable,
+        rollback: net_pci_msi_rollback,
+        commit: net_pci_msi_commit,
+    });
+}
+
 // 演示模块
 mod demo;
 mod integration_test;
@@ -1338,6 +1460,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         compliance::HardeningProfile::Secure
     );
 
+    // Register PCI MSI/MSI-X vector hooks before network & block probes so both
+    // `virtio-net` and `block`/`xHCI` can arm low-latency MSI-X interrupts.
+    block::pcie::register_msi_hooks(
+        arch::msi::alloc_msi_vector,
+        arch::msi::free_msi_vector,
+        arch::msi::default_target_lapic_id,
+        arch::msi::msi_irq_count,
+    );
+
     // Phase D: Network Layer
     klog_always!("[7.54/8] Initializing Network Layer...");
     net::tcp::register_weak_isn_audit_hook(audit_weak_isn_observation);
@@ -1349,6 +1480,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             sock_id,
         ));
     });
+    register_virtio_net_msi_hooks();
     let net_devices = net::init(iommu_required);
     if net_devices == 0 {
         klog_always!("      ! No network devices detected");
@@ -1356,12 +1488,6 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     // Phase C: PCIe ECAM, MSI/MSI-X, and Block Layer
     klog_always!("[7.55/8] Initializing Block Layer...");
-    block::pcie::register_msi_hooks(
-        arch::msi::alloc_msi_vector,
-        arch::msi::free_msi_vector,
-        arch::msi::default_target_lapic_id,
-        arch::msi::msi_irq_count,
-    );
     if let Some(mcfg_bytes) = arch::smp::find_acpi_table(b"MCFG") {
         match block::pcie::init_ecam_from_mcfg(mcfg_bytes) {
             Ok(seg_count) => {

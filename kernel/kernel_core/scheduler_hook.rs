@@ -614,6 +614,8 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         if periodic {
             softirq_mask |= SoftirqVec::NetRx.bit() | SoftirqVec::Block.bit();
             crate::softirq::arm_periodic_tick_softirq_subtasks();
+        } else if net::rx_napi_resched_pending() {
+            softirq_mask |= SoftirqVec::NetRx.bit();
         }
         if periodic
             || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_SOCKET_WAITER_CLEANUP)) != 0

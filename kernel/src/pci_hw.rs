@@ -1439,7 +1439,21 @@ struct XhciRuntime {
 unsafe impl Send for XhciRuntime {}
 
 static XHCI_RUNTIME: Mutex<Option<XhciRuntime>> = Mutex::new(None);
-static XHCI_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
+/// Active PCI MSI / MSI-X interrupt allocation for the primary xHCI controller.
+static XHCI_MSI_ALLOC: Mutex<Option<block::pcie::MsiAllocation>> = Mutex::new(None);
+/// Set once xHCI PCI MSI/MSI-X has been successfully armed.
+static XHCI_MSI_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Set when an xHCI MSI IRQ could not immediately acquire `XHCI_RUNTIME` and
+/// requested deferred draining in process context or on the next timer tick.
+static XHCI_MSI_PENDING: AtomicBool = AtomicBool::new(false);
+/// Last monotonic timestamp (ns) when xHCI fallback polling ran.
+/// Uses wall-clock monotonic time instead of tick count so `NO_HZ_IDLE`
+/// never stretches USB HID polling to 100 ms (10 Hz).
+static XHCI_LAST_POLL_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Fallback poll cadence (ns) when MSI/MSI-X is not available (250 Hz = 4 ms).
+const XHCI_FALLBACK_POLL_NS: u64 = 4_000_000;
+/// Safety sweep cadence (ns) when MSI/MSI-X is active (62.5 Hz = 16 ms).
+const XHCI_MSI_SWEEP_NS: u64 = 16_000_000;
 /// Bitmask of root-hub ports (`bit p => port p + 1`) that experienced a runtime
 /// hotplug status change and need process-context teardown/re-enumeration.
 static XHCI_PORT_CHANGE_MASK: AtomicU32 = AtomicU32::new(0);
@@ -1700,9 +1714,13 @@ impl XhciRuntime {
             }
         }
         if count > 0 {
-            // Update Interrupter 0 ERDP (rt_va + 0x20 + 0x18), clearing EHB (bit 3).
+            // Update Interrupter 0 ERDP (rt_va + 0x20 + 0x18), clearing EHB (bit 3),
+            // and acknowledge IMAN.IP (bit 0, preserving IE bit 1) + USBSTS.EINT (bit 3)
+            // so MSI/MSI-X Interrupter 0 cleanly re-arms for the next HID report.
             let erdp = self.evt_ring_phys + (self.evt_dequeue as u64) * 16;
             ptr::write_volatile((self.rt_va + 0x38) as *mut u64, erdp | 0x08);
+            ptr::write_volatile((self.rt_va + 0x20) as *mut u32, 0x03);
+            ptr::write_volatile((self.op_va + 0x04) as *mut u32, 0x08);
         }
         (out, count)
     }
@@ -2409,6 +2427,9 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
     let (evt_phys, evt_va_u8) = alloc_zeroed_dma_page()?;
     let (erst_phys, erst_va_u8) = alloc_zeroed_dma_page()?;
 
+    let xhci_bdf = block::pcie::PciBdf::new(0, ctrl.bus, ctrl.device, ctrl.function);
+    let preprobed_msix = block::pcie::preprobe_msix_bar(xhci_bdf);
+
     pci_enable_command_bits(ctrl.bus, ctrl.device, ctrl.function, 0x0006);
     let mut bm_guard = BusMasterRollbackGuard::new(ctrl.bus, ctrl.device, ctrl.function);
 
@@ -2603,6 +2624,36 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         }
         bm_guard.disarm();
         *XHCI_RUNTIME.lock() = Some(rt);
+
+        // Arm PCI MSI-X / MSI for xHCI Interrupter 0 so USB HID tablet & keyboard
+        // reports wake evdev/X11 immediately (< 1 ms) instead of waiting on timer ticks.
+        let bar0_mapped = (bar_off == 0).then_some((bar_page, XHCI_MMIO_VIRT_BASE, 0x1_0000));
+        match block::pcie::enable_device_msi(
+            xhci_bdf,
+            Some(xhci_msi_irq_handler),
+            bar0_mapped,
+            preprobed_msix,
+        ) {
+            Ok(mut alloc) => {
+                alloc.commit_mmio();
+                let vec = alloc.vector();
+                let mode = alloc.mode();
+                *XHCI_MSI_ALLOC.lock() = Some(alloc);
+                XHCI_MSI_ENABLED.store(true, Ordering::Release);
+                klog_always!(
+                    "      ✓ xHCI {:?} armed @ {:02x}:{:02x}.{} (vector=0x{:02x})",
+                    mode,
+                    ctrl.bus,
+                    ctrl.device,
+                    ctrl.function,
+                    vec
+                );
+            }
+            Err(_) => {
+                XHCI_MSI_ENABLED.store(false, Ordering::Release);
+            }
+        }
+
         if XHCI_PORT_CHANGE_MASK.load(Ordering::Acquire) != 0
             || XHCI_ORPHAN_SLOTS_PENDING.load(Ordering::Acquire)
         {
@@ -2677,19 +2728,65 @@ pub fn poll_xhci_hotplug_deferred() {
     }
 }
 
-/// Non-blocking timer-tick poll draining xHCI Event Ring completions and dispatching
-/// completed USB HID Interrupt-IN reports into `/dev/input/event0` & `/dev/input/event1`.
-pub fn poll_xhci_events_tick() {
-    // Poll every 10 ms (~100 Hz) to keep timer overhead negligible.
-    if (XHCI_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 10) != 0 {
-        return;
-    }
+/// Hardware MSI / MSI-X interrupt handler for xHCI Interrupter 0.
+///
+/// Runs in hardware IRQ context with IF=0 and performs zero heap allocations:
+/// drains completed Event Ring TRBs immediately under `try_lock()`, or sets
+/// `XHCI_MSI_PENDING` for immediate process-context draining on contention.
+fn xhci_msi_irq_handler(_vector: u8) {
     let Some(mut guard) = XHCI_RUNTIME.try_lock() else {
+        XHCI_MSI_PENDING.store(true, Ordering::Release);
+        kernel_core::request_soft_progress_from_irq();
+        kernel_core::request_resched_from_irq();
         return;
     };
     let Some(rt) = guard.as_mut() else {
         return;
     };
+    unsafe {
+        let (evs, count) = rt.drain_event_ring();
+        if count > 0 {
+            rt.process_transfer_events(&evs[..count]);
+        } else {
+            // Re-arm Interrupter 0 even if an edge IRQ arrived with an already-drained ring.
+            ptr::write_volatile((rt.rt_va + 0x20) as *mut u32, 0x03);
+            ptr::write_volatile((rt.op_va + 0x04) as *mut u32, 0x08);
+        }
+    }
+    XHCI_LAST_POLL_NS.store(kernel_core::time::monotonic_ns(), Ordering::Relaxed);
+}
+
+/// Non-blocking timer-tick fallback draining xHCI Event Ring completions and
+/// dispatching completed USB HID Interrupt-IN reports into `/dev/input/event0`
+/// & `/dev/input/event1`.
+///
+/// Gated by monotonic wall-clock time (`4 ms` without MSI, `16 ms` safety sweep
+/// with MSI) rather than tick counts so `NO_HZ_IDLE` never degrades pointer
+/// responsiveness to 100 ms (10 Hz).
+pub fn poll_xhci_events_tick() {
+    let forced = XHCI_MSI_PENDING.swap(false, Ordering::AcqRel);
+    let now_ns = kernel_core::time::monotonic_ns();
+    if !forced {
+        let interval_ns = if XHCI_MSI_ENABLED.load(Ordering::Acquire) {
+            XHCI_MSI_SWEEP_NS
+        } else {
+            XHCI_FALLBACK_POLL_NS
+        };
+        let last_ns = XHCI_LAST_POLL_NS.load(Ordering::Relaxed);
+        if last_ns != 0 && now_ns.saturating_sub(last_ns) < interval_ns {
+            return;
+        }
+    }
+    let Some(mut guard) = XHCI_RUNTIME.try_lock() else {
+        if forced {
+            XHCI_MSI_PENDING.store(true, Ordering::Release);
+        }
+        return;
+    };
+    let Some(rt) = guard.as_mut() else {
+        return;
+    };
+    XHCI_LAST_POLL_NS.store(now_ns, Ordering::Relaxed);
     unsafe {
         let (evs, count) = rt.drain_event_ring();
         if count > 0 {
@@ -3480,6 +3577,21 @@ pub fn signal_virtio_vsock_rx_irq_tick() {
 /// soft-progress slot): services xHCI USB hotplug re-enumeration AND VirtIO-vsock
 /// event/RX queues + connect timeouts.
 pub fn poll_pci_hw_deferred() {
+    if XHCI_MSI_PENDING.swap(false, Ordering::AcqRel) {
+        if let Some(mut guard) = XHCI_RUNTIME.try_lock() {
+            if let Some(rt) = guard.as_mut() {
+                unsafe {
+                    let (evs, count) = rt.drain_event_ring();
+                    if count > 0 {
+                        rt.process_transfer_events(&evs[..count]);
+                    }
+                }
+            }
+        } else {
+            XHCI_MSI_PENDING.store(true, Ordering::Release);
+            kernel_core::request_soft_progress_from_irq();
+        }
+    }
     kernel_core::evdev::drain_pending_mouse_disconnects();
     poll_xhci_hotplug_deferred();
     poll_virtio_vsock_rx_deferred();

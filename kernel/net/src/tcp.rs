@@ -198,13 +198,12 @@ pub const TCP_MAX_RETRIES: u8 = 15;
 /// Initial retransmission timeout in milliseconds
 pub const TCP_INITIAL_RTO_MS: u64 = 1000;
 
-/// Minimum retransmission timeout in milliseconds
+/// Minimum retransmission timeout in milliseconds (Linux `TCP_RTO_MIN = HZ / 5`).
 ///
-/// RFC 6298 Section 2.4 recommends a minimum RTO of 1 second to avoid
-/// spurious retransmissions due to delayed ACKs. While some implementations
-/// use lower values (Linux uses 200ms with tcp_rto_min), we follow the RFC
-/// for correctness and to account for our coarser timer granularity.
-pub const TCP_MIN_RTO_MS: u64 = 1000;
+/// Initial SYN RTO still starts at `TCP_INITIAL_RTO_MS` (1000 ms per RFC 6298 §2.1),
+/// while established connections with measured RTTs recover from packet loss in
+/// 200 ms instead of stalling for a full second.
+pub const TCP_MIN_RTO_MS: u64 = 200;
 
 /// Maximum retransmission timeout in milliseconds
 pub const TCP_MAX_RTO_MS: u64 = 120_000;
@@ -285,20 +284,18 @@ pub const TCP_MAX_RECV_BUFFER_BYTES: usize = 256 * 1024;
 /// 64KB aligns with the default receive window.
 pub const TCP_INITIAL_SSTHRESH: u32 = 64 * 1024;
 
-/// Compute the initial congestion window per RFC 5681 Section 3.1.
+/// Compute the initial congestion window per RFC 6928 (Linux default IW10).
 ///
-/// IW = min(4*SMSS, max(2*SMSS, 4380 bytes))
+/// IW = min(10*SMSS, max(2*SMSS, 14600 bytes))
 ///
-/// This formula allows:
-/// - At least 2 segments for small MSS
-/// - Up to 4 segments for larger MSS
-/// - Maximum of ~3 full-size Ethernet segments
+/// Allows up to 10 Ethernet segments (~14.6 KiB) on the first RTT (matching
+/// modern Linux/TLS handshakes) while keeping loopback MSS (`16 KiB`) at 2*SMSS.
 #[inline]
 pub fn initial_cwnd(smss: u16) -> u32 {
     let smss = smss as u32;
-    let four_smss = smss.saturating_mul(4);
+    let ten_smss = smss.saturating_mul(10);
     let two_smss = smss.saturating_mul(2);
-    core::cmp::min(four_smss, core::cmp::max(two_smss, 4380))
+    core::cmp::min(ten_smss, core::cmp::max(two_smss, 14_600))
 }
 
 // ============================================================================
@@ -1230,6 +1227,11 @@ pub struct TcpControlBlock {
     pub rcv_nxt: u32,
     /// Receive Window - receive window size
     pub rcv_wnd: u32,
+    /// Rightmost receive sequence edge previously advertised to the peer
+    /// (`rcv_nxt + decoded_win`). Enforces RFC 793 §3.7 / Linux `tcp_select_window`
+    /// right-edge monotonicity so out-of-order segments never shrink `win` on
+    /// duplicate ACKs and break peer RFC 5681 Fast Retransmit.
+    pub rcv_adv: Option<u32>,
 
     // === Segment Size ===
     /// Maximum Segment Size for sending
@@ -1541,6 +1543,7 @@ impl TcpControlBlock {
             irs: 0,
             rcv_nxt: 0,
             rcv_wnd: TCP_DEFAULT_RCV_WINDOW_BYTES,
+            rcv_adv: None,
             snd_mss: TCP_DEFAULT_MSS,
             rcv_mss: TCP_ETHERNET_MSS,
             snd_wscale: 0,
@@ -1762,6 +1765,19 @@ impl TcpControlBlock {
     #[inline]
     pub fn record_ack_sent(&mut self) {
         self.last_ack_sent = self.rcv_nxt;
+    }
+
+    /// Record the rightmost receive sequence edge advertised in an outgoing ACK
+    /// (`ack + decoded_window`), preserving RFC 793 §3.7 / Linux `tcp_select_window`
+    /// monotonicity across out-of-order bursts.
+    #[inline]
+    pub fn record_rcv_adv(&mut self, ack: u32, adv_wnd: u16) {
+        let win_bytes = decode_window(adv_wnd, self.effective_rcv_wscale());
+        let right_edge = ack.wrapping_add(win_bytes);
+        match self.rcv_adv {
+            Some(prev) if seq_ge(prev, right_edge) => {}
+            _ => self.rcv_adv = Some(right_edge),
+        }
     }
 
     /// RFC 7323 §4.3 update of `TS.Recent` from an acceptable incoming segment.
@@ -5919,5 +5935,35 @@ mod tests {
         let _ = handle_ack(&mut tcb, 7000, 195);
         assert!(!tcb.tlp_probe_in_flight);
         assert_eq!(tcb.tlp_pto_deadline_ms, 0);
+    }
+
+    #[test]
+    fn initial_cwnd_iw10_and_rcv_adv_never_shrinks_right_edge() {
+        // RFC 6928 IW10 on Ethernet MSS and 2*MSS on 16 KiB loopback MSS.
+        assert_eq!(initial_cwnd(TCP_ETHERNET_MSS), 14_600);
+        assert_eq!(initial_cwnd(TCP_LOOPBACK_MSS), 32_768);
+        assert_eq!(TCP_MIN_RTO_MS, 200);
+
+        // RFC 793 §3.7 / Linux tcp_select_window right-edge monotonicity:
+        // once ack=1000 with win=65535 (right edge 66535) is advertised,
+        // subsequent smaller window proposals must not pull rcv_adv backwards.
+        let mut tcb = TcpControlBlock::new_client(
+            Ipv4Addr([10, 0, 2, 15]),
+            50_000,
+            Ipv4Addr([10, 0, 2, 2]),
+            80,
+            100,
+        );
+        tcb.rcv_nxt = 1000;
+        tcb.record_rcv_adv(1000, 65535);
+        assert_eq!(tcb.rcv_adv, Some(66_535));
+
+        tcb.record_rcv_adv(1000, 64_095);
+        assert_eq!(tcb.rcv_adv, Some(66_535));
+
+        // Advancing rcv_nxt + window advances right edge monotonically.
+        tcb.rcv_nxt = 2440;
+        tcb.record_rcv_adv(2440, 65535);
+        assert_eq!(tcb.rcv_adv, Some(67_975));
     }
 }
