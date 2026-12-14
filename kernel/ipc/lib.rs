@@ -495,6 +495,9 @@ fn fd_read_callback(
         if file_clone.is_evdev() {
             return file_clone.evdev_read_with_commit(buf, copyout);
         }
+        if file_clone.is_drm_client() {
+            return file_clone.drm_read_with_commit(buf, copyout);
+        }
         // FUSE regular files: never hold SharedFileOffset spinlock across blocking FUSE IPC.
         if file_clone.fuse_open_fh().is_some() {
             let start_offset = *file_clone.offset.lock();

@@ -1293,11 +1293,13 @@ struct HidEndpointSpec {
 
 /// Parse a USB Configuration Descriptor tree (`bDescriptorType = 2/4/5`) and extract
 /// the first HID Boot Interface Subclass (`bInterfaceClass == 3`, `bInterfaceSubClass == 1`,
-/// `bInterfaceProtocol` in `{1=Keyboard, 2=Mouse}`) Interrupt-IN endpoint.
-fn parse_hid_interrupt_in_endpoint(desc: &[u8]) -> Option<HidEndpointSpec> {
+/// `bInterfaceProtocol` in `{1=Keyboard, 2=Mouse}`) or QEMU USB HID absolute tablet
+/// (`allow_tablet && class == 3 && subclass == 0 && proto == 0` -> `iface_protocol = 3`)
+/// Interrupt-IN endpoint.
+fn parse_hid_interrupt_in_endpoint(desc: &[u8], allow_tablet: bool) -> Option<HidEndpointSpec> {
     let mut off = 0usize;
     let mut config_val = 1u8;
-    let mut in_boot_hid_iface = false;
+    let mut in_hid_iface = false;
     let mut iface_num = 0u8;
     let mut iface_protocol = 0u8;
     while off + 2 <= desc.len() {
@@ -1317,11 +1319,19 @@ fn parse_hid_interrupt_in_endpoint(desc: &[u8]) -> Option<HidEndpointSpec> {
                 let class = desc[off + 5];
                 let subclass = desc[off + 6];
                 let proto = desc[off + 7];
-                in_boot_hid_iface = class == 3 && subclass == 1 && (proto == 1 || proto == 2);
+                if class == 3 && subclass == 1 && (proto == 1 || proto == 2) {
+                    in_hid_iface = true;
+                    iface_protocol = proto;
+                } else if allow_tablet && class == 3 && subclass == 0 && proto == 0 {
+                    in_hid_iface = true;
+                    iface_protocol = 3;
+                } else {
+                    in_hid_iface = false;
+                    iface_protocol = 0;
+                }
                 iface_num = desc[off + 2];
-                iface_protocol = proto;
             }
-            5 if len >= 7 && in_boot_hid_iface => {
+            5 if len >= 7 && in_hid_iface => {
                 // USB Endpoint Descriptor: bEndpointAddress (+2), bmAttributes (+3),
                 // wMaxPacketSize (+4..6), bInterval (+6)
                 let ep_addr = desc[off + 2];
@@ -1497,6 +1507,10 @@ fn xhci_hid_mouse_to_evdev(endpoint_key: u16, dx: i8, dy: i8, wheel: i8, buttons
         i16::from(dy),
         wheel,
     );
+}
+
+fn xhci_hid_tablet_to_evdev(endpoint_key: u16, x: u16, y: u16, wheel: i8, buttons: u8) {
+    kernel_core::evdev::push_tablet_packet_for_source_irq(endpoint_key, buttons, x, y, wheel);
 }
 
 impl XhciHidEndpoint {
@@ -1877,16 +1891,17 @@ impl XhciRuntime {
         let desc_phys = ep0_ring_phys + 2048;
         let desc_va = ep0_ring_va_u8.add(2048);
 
-        let fetch_cfg_desc = |rt: &mut XhciRuntime,
-                              ep0_ring: &mut drivers::usb_xhci::XhciRing,
-                              req_len: u16|
+        let fetch_desc = |rt: &mut XhciRuntime,
+                          ep0_ring: &mut drivers::usb_xhci::XhciRing,
+                          desc_type: u8,
+                          req_len: u16|
          -> bool {
             ptr::write_bytes(desc_va, 0, req_len as usize);
             let setup_bytes = [
                 0x80u8,
                 0x06,
                 0x00,
-                0x02,
+                desc_type,
                 0x00,
                 0x00,
                 (req_len & 0xFF) as u8,
@@ -1919,7 +1934,19 @@ impl XhciRuntime {
 
         let mut setup_ok = false;
         'setup: {
-            if !fetch_cfg_desc(self, &mut ep0_ring, 9) {
+            let mut is_qemu_tablet = false;
+            if fetch_desc(self, &mut ep0_ring, 1, 18) {
+                let mut dev_desc = [0u8; 18];
+                for (i, slot) in dev_desc.iter_mut().enumerate() {
+                    *slot = ptr::read_volatile(desc_va.add(i));
+                }
+                if let Some(parsed_dev) = drivers::usb_xhci::parse_usb_device_descriptor(&dev_desc)
+                {
+                    is_qemu_tablet =
+                        parsed_dev.vendor_id == 0x0627 && parsed_dev.product_id == 0x0001;
+                }
+            }
+            if !fetch_desc(self, &mut ep0_ring, 2, 9) {
                 break 'setup;
             }
             let cfg_len = ptr::read_volatile(desc_va) as usize;
@@ -1932,14 +1959,15 @@ impl XhciRuntime {
                 ptr::read_volatile(desc_va.add(3)),
             ])
             .clamp(9, 256);
-            if total_len > 9 && !fetch_cfg_desc(self, &mut ep0_ring, total_len) {
+            if total_len > 9 && !fetch_desc(self, &mut ep0_ring, 2, total_len) {
                 break 'setup;
             }
             let mut desc_buf = [0u8; 256];
             for i in 0..(total_len as usize) {
                 desc_buf[i] = ptr::read_volatile(desc_va.add(i));
             }
-            let Some(hid_spec) = parse_hid_interrupt_in_endpoint(&desc_buf[..total_len as usize])
+            let Some(hid_spec) =
+                parse_hid_interrupt_in_endpoint(&desc_buf[..total_len as usize], is_qemu_tablet)
             else {
                 break 'setup;
             };
@@ -1976,27 +2004,38 @@ impl XhciRuntime {
             }
 
             // USB HID 1.11 §7.2.6: explicitly select Boot Protocol (`wValue = 0`) on
-            // `hid_spec.iface_num` before arming the boot keyboard/mouse decoder.
-            let set_boot_proto_pkt =
-                u64::from_le_bytes([0x21, 0x0B, 0x00, 0x00, hid_spec.iface_num, 0x00, 0x00, 0x00]);
-            let (p0, _) = ep0_ring.enqueue(
-                set_boot_proto_pkt,
-                8,
-                drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
-                1 << 6,
-            );
-            ptr::write_volatile(ep0_ring_va.add(p0), ep0_ring.entries()[p0]);
-            let (p1, _) = ep0_ring.enqueue(
-                0,
-                0,
-                drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
-                (1 << 16) | (1 << 5),
-            );
-            ptr::write_volatile(ep0_ring_va.add(p1), ep0_ring.entries()[p1]);
-            fence(Ordering::SeqCst);
-            ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
-            if self.wait_ep0_transfer(slot_id) != Some(1) {
-                break 'setup;
+            // boot keyboard/mouse interfaces (`iface_protocol` 1 or 2). QEMU USB tablet
+            // (`iface_protocol == 3`) uses Report Protocol directly.
+            if hid_spec.iface_protocol != 3 {
+                let set_boot_proto_pkt = u64::from_le_bytes([
+                    0x21,
+                    0x0B,
+                    0x00,
+                    0x00,
+                    hid_spec.iface_num,
+                    0x00,
+                    0x00,
+                    0x00,
+                ]);
+                let (p0, _) = ep0_ring.enqueue(
+                    set_boot_proto_pkt,
+                    8,
+                    drivers::usb_xhci::TRB_TYPE_SETUP_STAGE,
+                    1 << 6,
+                );
+                ptr::write_volatile(ep0_ring_va.add(p0), ep0_ring.entries()[p0]);
+                let (p1, _) = ep0_ring.enqueue(
+                    0,
+                    0,
+                    drivers::usb_xhci::TRB_TYPE_STATUS_STAGE,
+                    (1 << 16) | (1 << 5),
+                );
+                ptr::write_volatile(ep0_ring_va.add(p1), ep0_ring.entries()[p1]);
+                fence(Ordering::SeqCst);
+                ptr::write_volatile((self.db_va + (slot_id as u64) * 4) as *mut u32, 1u32);
+                if self.wait_ep0_transfer(slot_id) != Some(1) {
+                    break 'setup;
+                }
             }
 
             // Build Input Context for Configure Endpoint using the descriptor-declared DCI/MPS/interval.
@@ -2049,6 +2088,9 @@ impl XhciRuntime {
                 report_len: mps,
             };
             hid_ep.arm_interrupt_in(self.db_va);
+            if hid_spec.iface_protocol == 3 {
+                kernel_core::evdev::set_abs_tablet_attached(true);
+            }
             self.hid_endpoints.push(hid_ep);
             let port_idx = (port_1based as usize).saturating_sub(1);
             if port_idx < self.port_slots.len() {
@@ -2201,6 +2243,8 @@ impl XhciRuntime {
             drivers::usb_xhci::disconnect_hid_keyboard_slot(slot_id);
             kernel_core::evdev::disconnect_mouse_slot_irq(slot_id);
         }
+        let has_tablet = self.hid_endpoints.iter().any(|ep| ep.iface_protocol == 3);
+        kernel_core::evdev::set_abs_tablet_attached(has_tablet);
     }
 
     unsafe fn process_transfer_events(&mut self, evs: &[drivers::usb_xhci::XhciTrb]) {
@@ -2291,6 +2335,11 @@ impl XhciRuntime {
                             ep_key,
                             &report[..transferred],
                         );
+                    } else if ep.iface_protocol == 3 {
+                        let _ = drivers::usb_xhci::dispatch_hid_tablet_report_for(
+                            ep_key,
+                            &report[..transferred],
+                        );
                     }
                     // Re-arm the Interrupt-IN TRB so the next HID key/mouse packet is delivered.
                     ep.arm_interrupt_in(db_va);
@@ -2328,6 +2377,7 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         xhci_hid_key_to_evdev,
         xhci_hid_mouse_to_evdev,
     );
+    drivers::usb_xhci::register_hid_tablet_forwarder(xhci_hid_tablet_to_evdev);
     if !raw_pci_dma_permitted(iommu_required) {
         return None;
     }

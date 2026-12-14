@@ -2563,6 +2563,26 @@ impl FileHandle {
         evdev.read_with_commit(buf, self.flags().is_nonblock(), commit)
     }
 
+    /// True if this open handle backs `/dev/dri/card0` (DRM client event stream).
+    pub fn is_drm_client(&self) -> bool {
+        crate::devfs::is_drm_card_inode(self.inode.as_ref())
+    }
+
+    /// Transactional event-stream read from `/dev/dri/card0` (honoring O_NONBLOCK,
+    /// dequeuing only after successful copyout, and leaving file offset untouched).
+    pub fn drm_read_with_commit(
+        &self,
+        buf: &mut [u8],
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        crate::devfs::drm_card_read_events_with_commit(
+            self.inode.as_ref(),
+            buf,
+            self.flags().is_nonblock(),
+            commit,
+        )
+    }
+
     /// Return the per-open FUSE file handle (`fh`) if this file was opened on a FUSE mount.
     pub fn fuse_open_fh(&self) -> Option<u64> {
         self.offset.fuse_open().map(|s| s.fh())
@@ -2654,6 +2674,12 @@ impl FileHandle {
         if let Some(evdev) = self.offset.evdev_end() {
             return evdev
                 .read(buf, self.flags().is_nonblock())
+                .map_err(crate::devpts::syscall_to_fs_error);
+        }
+        if self.is_drm_client() {
+            let mut nop = |_: &[u8]| Ok(());
+            return self
+                .drm_read_with_commit(buf, &mut nop)
                 .map_err(crate::devpts::syscall_to_fs_error);
         }
 
@@ -3664,6 +3690,7 @@ impl FileOps for FileHandle {
             || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
+            || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
         }
@@ -3766,6 +3793,9 @@ impl FileOps for FileHandle {
             return kernel_core::poll::PollArm::Evdev {
                 client_id: evdev.client_id(),
             };
+        }
+        if let Some(drm_arm) = crate::devfs::drm_client_poll_arm(self.inode.as_ref()) {
+            return drm_arm;
         }
         if self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
             || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
@@ -4151,6 +4181,7 @@ impl FileOps for FileHandle {
             || self.offset.evdev_end().is_some()
             || self.offset.fuse_open().is_some()
             || self.offset.has_pending_context()
+            || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
         }
@@ -4579,6 +4610,7 @@ impl FileOps for FileHandle {
             || self.offset.evdev_end().is_some()
             || self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
             || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
+            || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
         }

@@ -369,7 +369,14 @@ lazy_static! {
 /// on another CPU could spin for as long as a user page fault took.
 #[inline]
 fn with_buffer<R>(f: impl FnOnce(&mut KeyboardBuffer) -> R) -> R {
-    x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEYBOARD_BUFFER.lock()))
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEYBOARD_BUFFER.lock()))
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f(&mut KEYBOARD_BUFFER.lock())
+    }
 }
 
 /// Serializes keyboard consumers. IRQ producers never take it.
@@ -405,12 +412,63 @@ static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// # Arguments
 ///
 /// * `scancode` - Raw PS/2 Set 1 scancode from port 0x60
+/// Suppressed when the active VT keyboard mode is `K_OFF` (`KDSKBMODE`).
+/// Evdev input and serial console input remain active while PS/2 console
+/// scancode-to-ASCII translation is muted.
+/// Linux console keyboard modes shared between `KDGKBMODE`/`KDSKBMODE` and IRQ decoding.
+pub const KB_MODE_XLATE: i32 = 1;
+pub const KB_MODE_UNICODE: i32 = 3;
+pub const KB_MODE_OFF: i32 = 4;
+
+/// Single source of truth for the active VT keyboard mode (`KDSKBMODE`/`KDGKBMODE`).
+/// Updated exclusively under `KEYBOARD_BUFFER` so SMP callers never observe a
+/// mismatch between `KDGKBMODE` and PS/2 scancode-to-ASCII translation.
+static CONSOLE_KB_MODE: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(KB_MODE_XLATE);
+
+/// Update the active VT keyboard mode atomically under `KEYBOARD_BUFFER` and
+/// clear transient held modifiers (`shift_pressed`, `ctrl_pressed`) so releasing
+/// modifiers while in `K_OFF` cannot leave them stuck on return to `K_XLATE`.
+#[inline]
+pub fn set_console_kb_mode(mode: i32) {
+    with_buffer(|buffer| {
+        CONSOLE_KB_MODE.store(mode, Ordering::Release);
+        buffer.shift_pressed = false;
+        buffer.ctrl_pressed = false;
+    });
+}
+
+/// Read the active VT keyboard mode (`KDGKBMODE`).
+#[inline]
+pub fn console_kb_mode() -> i32 {
+    CONSOLE_KB_MODE.load(Ordering::Acquire)
+}
+
+/// Enable or disable PS/2 scancode-to-console ASCII translation (`K_OFF`).
+#[inline]
+pub fn set_console_translation_off(off: bool) {
+    set_console_kb_mode(if off { KB_MODE_OFF } else { KB_MODE_XLATE });
+}
+
+/// Returns true when PS/2 scancode-to-console translation is muted (`K_OFF`).
+#[inline]
+pub fn is_console_translation_off() -> bool {
+    CONSOLE_KB_MODE.load(Ordering::Acquire) == KB_MODE_OFF
+}
+
 #[inline]
 pub fn push_scancode(scancode: u8) {
+    if CONSOLE_KB_MODE.load(Ordering::Acquire) == KB_MODE_OFF {
+        return;
+    }
     // IRQ exclusion stays explicit at the API boundary (in
     // `with_buffer`). Hardware enters with IF=0, but callers/tests may invoke
     // this helper from a soft-interrupt path where that is not guaranteed.
-    with_buffer(|buffer| buffer.process_scancode(scancode));
+    with_buffer(|buffer| {
+        if CONSOLE_KB_MODE.load(Ordering::Acquire) != KB_MODE_OFF {
+            buffer.process_scancode(scancode);
+        }
+    });
 }
 
 /// Push a raw ASCII character directly into the keyboard buffer
@@ -675,64 +733,79 @@ pub fn init_ps2_mouse() {
     #[cfg(target_os = "none")]
     {
         use x86_64::instructions::port::Port;
-        let wait_input_clear = || {
-            for _ in 0..10_000 {
-                let status = unsafe { Port::<u8>::new(0x64).read() };
-                if (status & 0x02) == 0 {
-                    break;
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let wait_input_clear = || {
+                for _ in 0..10_000 {
+                    let status = unsafe { Port::<u8>::new(0x64).read() };
+                    if (status & 0x02) == 0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
                 }
-                core::hint::spin_loop();
-            }
-        };
-        let wait_output_full = || {
-            for _ in 0..10_000 {
-                let status = unsafe { Port::<u8>::new(0x64).read() };
-                if (status & 0x01) != 0 {
-                    return true;
+            };
+            let wait_output_full = || {
+                for _ in 0..10_000 {
+                    let status = unsafe { Port::<u8>::new(0x64).read() };
+                    if (status & 0x01) != 0 {
+                        return true;
+                    }
+                    core::hint::spin_loop();
                 }
-                core::hint::spin_loop();
-            }
-            false
-        };
-        let send_aux = |cmd: u8| {
+                false
+            };
+            let drain_output = || {
+                for _ in 0..64 {
+                    let status = unsafe { Port::<u8>::new(0x64).read() };
+                    if (status & 0x01) == 0 {
+                        break;
+                    }
+                    let _ = unsafe { Port::<u8>::new(0x60).read() };
+                }
+            };
+            let send_aux = |cmd: u8| {
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x64).write(0xD4);
+                }
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x60).write(cmd);
+                }
+                if wait_output_full() {
+                    let _ = unsafe { Port::<u8>::new(0x60).read() }; // consume ACK (0xFA)
+                }
+            };
+            // Drain any stale controller bytes before programming i8042.
+            drain_output();
+            // 1. Enable auxiliary (PS/2 mouse) device
             wait_input_clear();
             unsafe {
-                Port::<u8>::new(0x64).write(0xD4);
+                Port::<u8>::new(0x64).write(0xA8);
             }
+            // 2. Read Compaq status byte, enable IRQ12 (bit 1) & clear mouse clock disable (bit 5)
             wait_input_clear();
             unsafe {
-                Port::<u8>::new(0x60).write(cmd);
+                Port::<u8>::new(0x64).write(0x20);
             }
             if wait_output_full() {
-                let _ = unsafe { Port::<u8>::new(0x60).read() }; // consume ACK (0xFA)
+                let mut status = unsafe { Port::<u8>::new(0x60).read() };
+                status |= 0x02;
+                status &= !0x20;
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x64).write(0x60);
+                }
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x60).write(status);
+                }
             }
-        };
-        // 1. Enable auxiliary (PS/2 mouse) device
-        wait_input_clear();
-        unsafe {
-            Port::<u8>::new(0x64).write(0xA8);
-        }
-        // 2. Read Compaq status byte, enable IRQ12 (bit 1) & clear mouse clock disable (bit 5)
-        wait_input_clear();
-        unsafe {
-            Port::<u8>::new(0x64).write(0x20);
-        }
-        if wait_output_full() {
-            let mut status = unsafe { Port::<u8>::new(0x60).read() };
-            status |= 0x02;
-            status &= !0x20;
-            wait_input_clear();
-            unsafe {
-                Port::<u8>::new(0x64).write(0x60);
-            }
-            wait_input_clear();
-            unsafe {
-                Port::<u8>::new(0x60).write(status);
-            }
-        }
-        // 3. Set defaults (0xF6) and enable data reporting (0xF4)
-        send_aux(0xF6);
-        send_aux(0xF4);
+            // 3. Set defaults (0xF6) and enable data reporting (0xF4)
+            send_aux(0xF6);
+            send_aux(0xF4);
+            drain_output();
+            MOUSE_RING.lock().phase = 0;
+        });
     }
 }
 

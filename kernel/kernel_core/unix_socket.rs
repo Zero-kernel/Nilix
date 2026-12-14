@@ -427,7 +427,7 @@ impl StagedUnixRecv {
 /// allowing 2× 64 KiB messages in flight concurrently for pipelined streaming).
 /// Allocated lazily on first plain stream write and admitted once under
 /// `HeapClass::SocketPayload` so subsequent writes/reads perform zero heap allocations.
-const UNIX_STREAM_RING_CAP: usize = 128 * 1024;
+const UNIX_STREAM_RING_CAP: usize = 64 * 1024;
 
 /// Fast-path atomic state flags on `UnixSocketState` (`fast_flags: AtomicU8`).
 ///
@@ -776,6 +776,10 @@ impl UnixSocketState {
             prev
         };
         drop(old);
+        if (self.rcvbuf() as usize) > UNIX_STREAM_RING_CAP {
+            let peer_id = self.inner.lock().peer_id;
+            self.notify_tx_capacity_growth(peer_id);
+        }
     }
 
     #[inline]
@@ -979,6 +983,16 @@ impl UnixSocketState {
         if let Some(ring) = self.ring.get() {
             return Ok(ring);
         }
+        // Keep comfortable per-process `OWNER_NON_EXEC_BYTES` headroom so a
+        // compositor/daemon with many AF_UNIX clients does not pin its entire
+        // owner budget in optional fast-path rings; callers fall back to
+        // `send_unix_message` on `ENOMEM`.
+        const MIN_OWNER_NON_EXEC_HEADROOM: usize = 192 * 1024;
+        if let Some(rem) = mm::heap_admission::current_owner_non_exec_remaining() {
+            if rem < UNIX_STREAM_RING_CAP.saturating_add(MIN_OWNER_NON_EXEC_HEADROOM) {
+                return Err(SyscallError::ENOMEM);
+            }
+        }
         let fresh = UnixRingStorage::try_new(UNIX_STREAM_RING_CAP)?;
         let ring = self.ring.call_once(|| fresh);
         self.set_fast_bits(FAST_RING_READY);
@@ -1056,11 +1070,32 @@ impl UnixSocketState {
         self.passcred.load(Ordering::Acquire)
     }
 
+    /// Wake writers blocked on `tx_wait` and notify the connected peer's wait key
+    /// when switching from the 64 KiB direct ring to `rx_queue` restores writability
+    /// (e.g. `MSG_PEEK`, `SO_PASSCRED`, or `SO_ATTACH_FILTER` with `SO_RCVBUF > 64 KiB`).
+    #[inline]
+    fn notify_tx_capacity_growth(&self, peer_id: Option<u64>) {
+        self.tx_wait.wake_all();
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(self.id));
+        if let Some(pid) = peer_id {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(pid));
+        }
+    }
+
     #[inline]
     pub fn set_passcred(&self, enabled: bool) {
-        let inner = self.inner.lock();
-        self.passcred.store(enabled, Ordering::Release);
-        self.sync_slow_flag(&inner);
+        let (notify, peer_id) = {
+            let inner = self.inner.lock();
+            self.passcred.store(enabled, Ordering::Release);
+            self.sync_slow_flag(&inner);
+            (
+                enabled && (self.rcvbuf() as usize) > UNIX_STREAM_RING_CAP,
+                inner.peer_id,
+            )
+        };
+        if notify {
+            self.notify_tx_capacity_growth(peer_id);
+        }
     }
 
     #[inline]
@@ -1312,13 +1347,40 @@ impl UnixSocketState {
                 } else if let Some(pid) = peer_id {
                     if let Some(peer) = get_unix_socket(pid) {
                         let p = peer.inner.lock();
+                        let rcvbuf = peer.rcvbuf() as usize;
+                        let self_flags = self.fast_flags.load(Ordering::Acquire);
+                        let pflags = peer.fast_flags.load(Ordering::Acquire);
+                        let stream_ring_active = peer.ty == UnixSockType::Stream
+                            && (pflags & FAST_RING_READY) != 0
+                            && (pflags & FAST_SLOW_PATH) == 0
+                            && !peer.passcred()
+                            && !peer.has_bpf_filter();
+                        let dgram_ring_active = peer.ty == UnixSockType::Dgram
+                            && (pflags & FAST_RING_READY) != 0
+                            && (pflags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) == 0
+                            && (self_flags & FAST_DGRAM_RETARGETED) == 0
+                            && !peer.passcred()
+                            && !peer.has_bpf_filter();
+                        let eff_cap = if stream_ring_active || dgram_ring_active {
+                            rcvbuf.min(UNIX_STREAM_RING_CAP)
+                        } else {
+                            rcvbuf
+                        };
+                        let queued_bytes = peer.total_queued_bytes(&p);
+                        let has_byte_space = if dgram_ring_active {
+                            // Framed SOCK_DGRAM records use a 4-byte LE header; require room
+                            // for at least a 1-byte datagram (or empty ring fallback).
+                            queued_bytes == 0 || queued_bytes.saturating_add(4) < eff_cap
+                        } else {
+                            queued_bytes < eff_cap
+                        };
                         p.state != UnixConnState::Closed
                             && p.rx_queue
                                 .len()
                                 .saturating_add(p.staged_slots)
                                 .saturating_add(peer.ring_msg_len())
                                 < UNIX_MAX_QUEUE_MSGS
-                            && peer.total_queued_bytes(&p) < peer.rcvbuf() as usize
+                            && has_byte_space
                     } else {
                         true
                     }
@@ -2298,11 +2360,18 @@ pub fn send_unix_message(
     });
 
     loop {
+        let sflags = sender.fast_flags.load(Ordering::Acquire);
+        if (sflags & FAST_CLOSED) != 0 {
+            return Err(SyscallError::EBADF);
+        }
+        if (sflags & FAST_SHUT_WR) != 0 {
+            return Err(SyscallError::EPIPE);
+        }
         // For sends carrying SCM_RIGHTS, serialize the acyclicity check and
         // rx_queue publication under SCM_RIGHTS_GRAPH_LOCK so concurrent sends
         // cannot race to create a mutual reference cycle.
         enum TryPushOutcome {
-            Pushed,
+            Pushed(usize),
             RingBusy,
             Err(SyscallError),
         }
@@ -2342,9 +2411,16 @@ pub fn send_unix_message(
                             .len()
                             .saturating_add(t.staged_slots)
                             .saturating_add(target.ring_msg_len());
+                        let is_stream = sender.ty == UnixSockType::Stream;
                         let has_room = effective_msgs < UNIX_MAX_QUEUE_MSGS
-                            && (total_queued == 0
-                                || total_queued.saturating_add(payload_len) <= rcvbuf);
+                            && if is_stream {
+                                total_queued == 0
+                                    || total_queued < rcvbuf
+                                    || (payload_len == 0 && total_queued <= rcvbuf)
+                            } else {
+                                total_queued == 0
+                                    || total_queued.saturating_add(payload_len) <= rcvbuf
+                            };
                         let reserve_need = t.staged_slots.saturating_add(1);
                         if !has_room {
                             target.sync_slow_flag(&t);
@@ -2359,35 +2435,103 @@ pub fn send_unix_message(
                             } else if target.flush_stream_ring_locked(&mut t, false).is_err() {
                                 target.sync_slow_flag(&t);
                                 TryPushOutcome::Err(SyscallError::ENOMEM)
-                            } else if {
+                            } else {
                                 // Re-check byte and message limits AFTER quiescing and
                                 // flushing the ring so a concurrent fast-path writer
                                 // cannot push us past `UNIX_MAX_QUEUE_MSGS` or `rcvbuf`.
+                                // For `SOCK_STREAM`, enqueue the prefix that fits so
+                                // nonblocking `writev`/`sendmsg` matches `POLLOUT`.
                                 let post_msgs = t.rx_queue.len().saturating_add(t.staged_slots);
                                 let post_bytes = t.queued_bytes;
-                                !(post_msgs < UNIX_MAX_QUEUE_MSGS
-                                    && (post_bytes == 0
-                                        || post_bytes.saturating_add(payload_len) <= rcvbuf))
-                            } {
-                                target.sync_slow_flag(&t);
-                                TryPushOutcome::Err(SyscallError::EAGAIN)
-                            } else if t.rx_queue.try_reserve(reserve_need).is_err() {
-                                target.sync_slow_flag(&t);
-                                // Preserve exact rollback/remainder capacity for any
-                                // concurrent staged receive before pushing.
-                                TryPushOutcome::Err(SyscallError::ENOMEM)
-                            } else {
-                                let msg = pending_msg.take().expect("pending_msg moved once");
-                                match t.rx_queue.try_push_back(msg) {
-                                    Ok(()) => {
-                                        t.queued_bytes = t.queued_bytes.saturating_add(payload_len);
-                                        target.sync_slow_flag(&t);
-                                        TryPushOutcome::Pushed
+                                let send_len = if is_stream {
+                                    if post_bytes == 0 {
+                                        payload_len
+                                    } else {
+                                        payload_len.min(rcvbuf.saturating_sub(post_bytes))
                                     }
-                                    Err((_err, returned)) => {
-                                        pending_msg = Some(returned);
+                                } else {
+                                    payload_len
+                                };
+                                let post_has_room = post_msgs < UNIX_MAX_QUEUE_MSGS
+                                    && if is_stream {
+                                        if payload_len == 0 {
+                                            post_bytes == 0 || post_bytes <= rcvbuf
+                                        } else {
+                                            send_len > 0
+                                        }
+                                    } else {
+                                        post_bytes == 0
+                                            || post_bytes.saturating_add(payload_len) <= rcvbuf
+                                    };
+                                if !post_has_room {
+                                    target.sync_slow_flag(&t);
+                                    TryPushOutcome::Err(SyscallError::EAGAIN)
+                                } else if t.rx_queue.try_reserve(reserve_need).is_err() {
+                                    target.sync_slow_flag(&t);
+                                    // Preserve exact rollback/remainder capacity for any
+                                    // concurrent staged receive before pushing.
+                                    TryPushOutcome::Err(SyscallError::ENOMEM)
+                                } else {
+                                    let mut msg =
+                                        pending_msg.take().expect("pending_msg moved once");
+                                    let shrink_ok = if send_len < msg.data.len() {
+                                        // Reallocate short stream prefixes to exact size so the
+                                        // original 64 KiB backing and owner charge are released
+                                        // immediately rather than retained per queued chunk.
+                                        if send_len == 0 {
+                                            msg.data.clear();
+                                            true
+                                        } else if let Ok(shrunk) = AdmittedVec::try_copy_from_slice(
+                                            HeapClass::SocketPayload,
+                                            &msg.data.as_slice()[..send_len],
+                                        ) {
+                                            msg.data = shrunk;
+                                            true
+                                        } else if send_len <= 4096 {
+                                            let mut stack_buf = [0u8; 4096];
+                                            stack_buf[..send_len]
+                                                .copy_from_slice(&msg.data.as_slice()[..send_len]);
+                                            let old = core::mem::replace(
+                                                &mut msg.data,
+                                                AdmittedVec::new(HeapClass::SocketPayload),
+                                            );
+                                            drop(old);
+                                            match AdmittedVec::try_copy_from_slice(
+                                                HeapClass::SocketPayload,
+                                                &stack_buf[..send_len],
+                                            ) {
+                                                Ok(shrunk) => {
+                                                    msg.data = shrunk;
+                                                    true
+                                                }
+                                                Err(_) => false,
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if !shrink_ok {
+                                        // Restore `msg` so any SCM_RIGHTS FDs drop strictly
+                                        // outside `target.inner.lock()` and `SCM_RIGHTS_GRAPH_LOCK`.
+                                        pending_msg = Some(msg);
                                         target.sync_slow_flag(&t);
                                         TryPushOutcome::Err(SyscallError::ENOMEM)
+                                    } else {
+                                        match t.rx_queue.try_push_back(msg) {
+                                            Ok(()) => {
+                                                t.queued_bytes =
+                                                    t.queued_bytes.saturating_add(send_len);
+                                                target.sync_slow_flag(&t);
+                                                TryPushOutcome::Pushed(send_len)
+                                            }
+                                            Err((_err, returned)) => {
+                                                pending_msg = Some(returned);
+                                                target.sync_slow_flag(&t);
+                                                TryPushOutcome::Err(SyscallError::ENOMEM)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2398,10 +2542,10 @@ pub fn send_unix_message(
         };
 
         match try_push {
-            TryPushOutcome::Pushed => {
+            TryPushOutcome::Pushed(sent_len) => {
                 target.rx_wait.wake_one();
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
-                return Ok(payload_len);
+                return Ok(sent_len);
             }
             TryPushOutcome::RingBusy => {
                 if let Some(pid) = crate::process::current_pid() {
@@ -2417,15 +2561,53 @@ pub fn send_unix_message(
                 if timeout_ns == Some(0) {
                     return Err(SyscallError::EAGAIN);
                 }
-                // Wait on sender's tx_wait (woken by target when target drains rx_queue
-                // or closes). For unconnected DGRAM targeting a third party, wait on
-                // target.tx_wait so target's drain wakes us directly.
-                let wait_q = if sender.ty == UnixSockType::Dgram {
-                    &target.tx_wait
-                } else {
-                    &sender.tx_wait
+                // Wait on `target.tx_wait` using the same Dekker waiter-count +
+                // wake-epoch protocol as `send_unix_stream_direct_inner`. Every
+                // drain/shutdown/close path on either endpoint (including
+                // `recv_unix_stream_fast` and `recv_unix_dgram_fast`, which gate
+                // wakeups on `sock.tx_wait.has_waiters()`) wakes `target.tx_wait`.
+                struct WaiterDec<'a>(&'a net::WaitQueue);
+                impl Drop for WaiterDec<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        self.0.dec_waiters();
+                    }
+                }
+                let tx_epoch = target.tx_wait.wake_epoch();
+                target.tx_wait.inc_waiters();
+                let _wdec = WaiterDec(&target.tx_wait);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                let sflags_now = sender.fast_flags.load(Ordering::SeqCst);
+                if (sflags_now & (FAST_CLOSED | FAST_SHUT_WR)) != 0 {
+                    continue;
+                }
+                let should_retry = {
+                    let t = target.inner.lock();
+                    if t.state == UnixConnState::Closed || (t.shut_flags & SHUT_RD_BIT) != 0 {
+                        true
+                    } else {
+                        let rcvbuf = target.rcvbuf() as usize;
+                        let total_queued = target.total_queued_bytes(&t);
+                        let effective_msgs = t
+                            .rx_queue
+                            .len()
+                            .saturating_add(t.staged_slots)
+                            .saturating_add(target.ring_msg_len());
+                        effective_msgs < UNIX_MAX_QUEUE_MSGS
+                            && if sender.ty == UnixSockType::Stream {
+                                total_queued == 0
+                                    || total_queued < rcvbuf
+                                    || (payload_len == 0 && total_queued <= rcvbuf)
+                            } else {
+                                total_queued == 0
+                                    || total_queued.saturating_add(payload_len) <= rcvbuf
+                            }
+                    }
                 };
-                match wait_q.wait_with_timeout(timeout_ns) {
+                if should_retry {
+                    continue;
+                }
+                match target.tx_wait.wait_since(tx_epoch, timeout_ns) {
                     net::WaitOutcome::Woken => continue,
                     net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                     net::WaitOutcome::Closed => return Err(SyscallError::EPIPE),
@@ -2501,9 +2683,7 @@ where
             }
         }
     }
-    if len > UNIX_MAX_MSG_BYTES {
-        return Err(SyscallError::EMSGSIZE);
-    }
+    let len = len.min(UNIX_MAX_MSG_BYTES);
 
     let sflags = sender.fast_flags.load(Ordering::Acquire);
     if (sflags & FAST_CLOSED) != 0 {
@@ -2557,7 +2737,11 @@ where
         if (tflags & FAST_RING_READY) != 0 {
             target.ring.get().expect("FAST_RING_READY implies ring")
         } else {
-            target.ensure_ring_initialized()?
+            match target.ensure_ring_initialized() {
+                Ok(ring) => ring,
+                Err(SyscallError::ENOMEM) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
     };
 
@@ -3007,7 +3191,11 @@ where
         if (tflags & FAST_RING_READY) != 0 {
             target.ring.get().expect("FAST_RING_READY implies ring")
         } else {
-            target.ensure_ring_initialized()?
+            match target.ensure_ring_initialized() {
+                Ok(ring) => ring,
+                Err(SyscallError::ENOMEM) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
     };
 
@@ -3330,6 +3518,7 @@ pub fn begin_unix_recv(
         }
 
         let rx_epoch = sock.rx_wait.wake_epoch();
+        let mut flushed_ring_peer: Option<Option<u64>> = None;
         let step = {
             let mut inner = sock.inner.lock();
             if inner.state == UnixConnState::Closed {
@@ -3344,6 +3533,7 @@ pub fn begin_unix_recv(
                     if let Err(e) = sock.flush_stream_ring_locked(&mut inner, true) {
                         return Err(e);
                     }
+                    flushed_ring_peer = Some(inner.peer_id);
                 }
 
                 if inner.rx_queue.is_empty() {
@@ -3674,6 +3864,10 @@ pub fn begin_unix_recv(
                 }
             }
         };
+
+        if let Some(peer_id) = flushed_ring_peer {
+            sock.notify_tx_capacity_growth(peer_id);
+        }
 
         match step {
             Step::Ready(staged) => {

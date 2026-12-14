@@ -2870,6 +2870,47 @@ pub(super) fn gather_iovecs_from_user(
     Ok(buf)
 }
 
+/// Gather up to `max_bytes` from user `iovs` for byte-stream sockets (`AF_UNIX`
+/// `SOCK_STREAM`) where POSIX returns a short write instead of `EMSGSIZE`.
+pub(super) fn gather_iovecs_from_user_clamped(
+    iovs: &[Iovec],
+    class: mm::HeapClass,
+    max_bytes: usize,
+) -> Result<AdmittedVec<u8>, SyscallError> {
+    let total = iovec_total_len(iovs)?;
+    let take_total = total.min(max_bytes);
+    if take_total == 0 {
+        return try_admitted_vec(class, 0);
+    }
+    let mut rem_validate = take_total;
+    for entry in iovs {
+        if rem_validate == 0 {
+            break;
+        }
+        if entry.iov_len == 0 {
+            continue;
+        }
+        let seg = entry.iov_len.min(rem_validate);
+        validate_user_ptr(entry.iov_base, seg)?;
+        rem_validate -= seg;
+    }
+    let mut buf = try_admitted_zeroed_buffer(class, take_total)?;
+    let mut offset = 0usize;
+    for entry in iovs {
+        if offset >= take_total {
+            break;
+        }
+        if entry.iov_len == 0 {
+            continue;
+        }
+        let seg = entry.iov_len.min(take_total - offset);
+        let end = offset + seg;
+        copy_from_user(&mut buf[offset..end], entry.iov_base)?;
+        offset = end;
+    }
+    Ok(buf)
+}
+
 /// sys_readv - 分散读取到多个缓冲区 (Linux x86_64 syscall 19)
 ///
 /// True multi-iovec scatter read backed by a SINGLE transactional read

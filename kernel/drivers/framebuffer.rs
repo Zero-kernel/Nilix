@@ -982,13 +982,11 @@ pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool 
         if src_end > src.len() || dst_end > writer.fb_size {
             break;
         }
-        let row = &src[src_off..src_end];
-        for (x, chunk) in row.chunks_exact(4).enumerate() {
-            let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            // SAFETY: `dst_off + x * 4 + 4 <= dst_end <= writer.fb_size`.
-            unsafe {
-                ptr::write_volatile(base.add(dst_off + x * 4) as *mut u32, px);
-            }
+        // Row-wise block copy (compiles to 64-bit `rep movsq` burst writes) —
+        // avoids 1M+ individual 32-bit volatile MMIO writes per frame.
+        // SAFETY: `src_off + copy_w <= src.len()` and `dst_off + copy_w <= writer.fb_size`.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr().add(src_off), base.add(dst_off), copy_w);
         }
     }
     true

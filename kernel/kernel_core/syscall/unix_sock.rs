@@ -1130,12 +1130,20 @@ pub(super) fn sys_unix_writev(
         return Err(SyscallError::EACCES);
     }
 
-    let staging = gather_iovecs_from_user(
-        iovs,
-        HeapClass::SocketPayload,
-        UNIX_MAX_MSG_BYTES,
-        SyscallError::EMSGSIZE,
-    )?;
+    let staging = if sock.ty == UnixSockType::Stream {
+        super::fs::gather_iovecs_from_user_clamped(
+            iovs,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+        )?
+    } else {
+        gather_iovecs_from_user(
+            iovs,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+            SyscallError::EMSGSIZE,
+        )?
+    };
     let data = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, staging.as_slice())
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
@@ -1203,9 +1211,13 @@ pub(super) fn sys_unix_sendto_resolved(
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
-    if len > UNIX_MAX_MSG_BYTES {
+    let len = if sock.ty == UnixSockType::Stream {
+        len.min(UNIX_MAX_MSG_BYTES)
+    } else if len > UNIX_MAX_MSG_BYTES {
         return Err(SyscallError::EMSGSIZE);
-    }
+    } else {
+        len
+    };
 
     let explicit_target = if !dest_addr.is_null() && addrlen != 0 {
         let parsed = read_sockaddr_un(dest_addr, addrlen)?;
@@ -1298,6 +1310,19 @@ pub(super) fn sys_unix_sendmsg(
     msg: *const MsgHdr,
     flags: u32,
 ) -> SyscallResult {
+    sys_unix_sendmsg_ex(cap_id, unix_id, nonblock, msg, flags).map(|(sent, _)| sent)
+}
+
+/// Like [`sys_unix_sendmsg`], returning `(bytes_sent, has_remaining)` so
+/// `sendmmsg(2)` can stop the batch after a partial `SOCK_STREAM` write instead
+/// of reordering subsequent messages ahead of unsent bytes.
+pub(super) fn sys_unix_sendmsg_ex(
+    cap_id: cap::CapId,
+    unix_id: u64,
+    nonblock: bool,
+    msg: *const MsgHdr,
+    flags: u32,
+) -> Result<(usize, bool), SyscallError> {
     if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -1316,12 +1341,24 @@ pub(super) fn sys_unix_sendmsg(
         None
     };
 
-    let staging = gather_iovecs_from_user(
-        &iov_array,
-        HeapClass::SocketPayload,
-        UNIX_MAX_MSG_BYTES,
-        SyscallError::EMSGSIZE,
-    )?;
+    let requested_len = iov_array
+        .iter()
+        .try_fold(0usize, |acc, v| acc.checked_add(v.iov_len))
+        .ok_or(SyscallError::EINVAL)?;
+    let staging = if sock.ty == UnixSockType::Stream {
+        super::fs::gather_iovecs_from_user_clamped(
+            &iov_array,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+        )?
+    } else {
+        gather_iovecs_from_user(
+            &iov_array,
+            HeapClass::SocketPayload,
+            UNIX_MAX_MSG_BYTES,
+            SyscallError::EMSGSIZE,
+        )?
+    };
     let data = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, staging.as_slice())
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
@@ -1363,7 +1400,12 @@ pub(super) fn sys_unix_sendmsg(
     if matches!(res, Err(SyscallError::EPIPE)) {
         maybe_deliver_sigpipe(flags);
     }
-    res
+    res.map(|sent| {
+        (
+            sent,
+            sock.ty == UnixSockType::Stream && sent < requested_len,
+        )
+    })
 }
 
 pub(super) fn sys_unix_recvfrom(

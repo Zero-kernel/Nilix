@@ -30,6 +30,11 @@ pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 /// VirtIO-GPU 2D pixel format: B8G8R8X8_UNORM.
 pub const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 
+/// DRM fourcc `XRGB8888` (`'X', 'R', '2', '4'`).
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+/// DRM fourcc `ARGB8888` (`'A', 'R', '2', '4'`).
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+
 /// 24-byte VirtIO-GPU control queue header (`struct virtio_gpu_ctrl_hdr`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -240,6 +245,7 @@ pub struct DrmFramebufferObj {
     pub height: u32,
     pub pitch: u32,
     pub bpp: u32,
+    pub depth: u32,
     backing: Arc<DrmDumbBacking>,
 }
 
@@ -279,6 +285,8 @@ pub struct DrmKmsDevice {
     active_x: u32,
     active_y: u32,
     crtc_enabled: bool,
+    /// Connector DPMS power state (`0 = On`, `1 = Standby`, `2 = Suspend`, `3 = Off`).
+    dpms_mode: u32,
     /// True if a final-close hardware scanout disable failed and must be retried
     /// before the next client relies on a blanked backend.
     pending_hw_disable: bool,
@@ -314,6 +322,7 @@ impl DrmKmsDevice {
             active_x: 0,
             active_y: 0,
             crtc_enabled: true,
+            dpms_mode: 0,
             pending_hw_disable: false,
             master_owner_id: None,
             buffers: Vec::new(),
@@ -415,6 +424,19 @@ impl DrmKmsDevice {
         pitch: u32,
         bpp: u32,
     ) -> Result<u32, ()> {
+        self.add_fb_with_depth_owned(owner_id, handle, width, height, pitch, bpp, 24)
+    }
+
+    pub fn add_fb_with_depth_owned(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        bpp: u32,
+        depth: u32,
+    ) -> Result<u32, ()> {
         if self.framebuffers.len() >= Self::MAX_FRAMEBUFFERS {
             return Err(());
         }
@@ -428,6 +450,7 @@ impl DrmKmsDevice {
         if width == 0
             || height == 0
             || bpp != 32
+            || (depth != 24 && depth != 32)
             || pitch < min_pitch
             || fb_bytes > slot.backing.meta.size
         {
@@ -445,9 +468,96 @@ impl DrmKmsDevice {
             height,
             pitch,
             bpp,
+            depth,
             backing,
         });
         Ok(fb_id)
+    }
+
+    /// Register a DRM framebuffer ID using a Linux fourcc pixel format (`DRM_IOCTL_MODE_ADDFB2`).
+    pub fn add_fb2_owned(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        pixel_format: u32,
+    ) -> Result<u32, ()> {
+        let depth = match pixel_format {
+            DRM_FORMAT_XRGB8888 => 24,
+            DRM_FORMAT_ARGB8888 => 32,
+            _ => return Err(()),
+        };
+        self.add_fb_with_depth_owned(owner_id, handle, width, height, pitch, 32, depth)
+    }
+
+    /// Inspect a registered framebuffer owned by `owner_id` (`DRM_IOCTL_MODE_GETFB`).
+    /// Returns `(width, height, pitch, bpp, depth, handle)` where `handle` is `0`
+    /// because we do not mint an independently closable GEM handle alias.
+    pub fn get_fb_owned(
+        &self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Option<(u32, u32, u32, u32, u32, u32)> {
+        let fb = self
+            .framebuffers
+            .iter()
+            .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
+        Some((fb.width, fb.height, fb.pitch, fb.bpp, fb.depth, 0))
+    }
+
+    /// Current connector DPMS power state (`0 = On`, `1 = Standby`, `2 = Suspend`, `3 = Off`).
+    pub fn dpms_mode(&self) -> u32 {
+        self.dpms_mode
+    }
+
+    /// Update connector DPMS state under DRM master authority.
+    /// Non-On states blank scanout while preserving CRTC configuration; returning to
+    /// `On` (`0`) re-presents the active framebuffer when CRTC 0 is enabled.
+    pub fn set_dpms_master_owned(
+        &mut self,
+        owner_id: u64,
+        mode: u32,
+    ) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if mode > 3 {
+            return Err(DrmScanoutError::Invalid);
+        }
+        if mode != 0 {
+            if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+                if !hook() {
+                    return Err(DrmScanoutError::Unsupported);
+                }
+            } else if VIRTIO_GPU_SCANOUT_HOOK.lock().is_some() {
+                return Err(DrmScanoutError::Unsupported);
+            }
+            if crate::framebuffer::is_initialized() {
+                crate::framebuffer::clear_black();
+            }
+            self.dpms_mode = mode;
+            return Ok(());
+        }
+        if self.crtc_enabled && self.active_fb_id != 0 {
+            if let Some(fb) = self
+                .framebuffers
+                .iter()
+                .find(|f| f.fb_id == self.active_fb_id)
+            {
+                let backing = Arc::clone(&fb.backing);
+                let (fb_id, fb_width, fb_height, pitch, bpp) =
+                    (fb.fb_id, fb.width, fb.height, fb.pitch, fb.bpp);
+                let (ax, ay) = (self.active_x, self.active_y);
+                self.present_viewport(
+                    backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
+                )
+                .map_err(|()| DrmScanoutError::Invalid)?;
+            }
+        }
+        self.dpms_mode = 0;
+        Ok(())
     }
 
     pub fn rm_fb(&mut self, fb_id: u32) -> Result<(), ()> {
@@ -839,6 +949,10 @@ impl DrmKmsDevice {
             y,
             requested_mode,
         )
+        .map(|res| {
+            self.dpms_mode = 0;
+            res
+        })
         .map_err(|()| DrmScanoutError::Invalid)
     }
 
@@ -851,6 +965,66 @@ impl DrmKmsDevice {
             .map_err(|()| DrmScanoutError::Unsupported)
     }
 
+    /// Validate that `owner_id` can schedule a page flip to `fb_id` on CRTC 0
+    /// without presenting yet (used when deferring non-async flips to the next vblank).
+    pub fn validate_page_flip_master_owned(
+        &self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if !self.crtc_enabled || self.dpms_mode != 0 || self.active_fb_id_for_owner(owner_id) == 0 {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let Some((backing, _fb_id, fb_width, fb_height, pitch, bpp)) =
+            self.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        let mode_w = self.active_mode.width;
+        let mode_h = self.active_mode.height;
+        if bpp != 32
+            || mode_w == 0
+            || mode_h == 0
+            || mode_w > Self::MAX_DIM
+            || mode_h > Self::MAX_DIM
+        {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let end_x = self
+            .active_x
+            .checked_add(mode_w)
+            .ok_or(DrmScanoutError::Invalid)?;
+        let end_y = self
+            .active_y
+            .checked_add(mode_h)
+            .ok_or(DrmScanoutError::Invalid)?;
+        if end_x > fb_width || end_y > fb_height {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let min_pitch = fb_width.checked_mul(4).ok_or(DrmScanoutError::Invalid)?;
+        let row_bytes = (mode_w as usize)
+            .checked_mul(4)
+            .ok_or(DrmScanoutError::Invalid)?;
+        let start_off = (self.active_y as usize)
+            .checked_mul(pitch as usize)
+            .and_then(|o| o.checked_add((self.active_x as usize).checked_mul(4)?))
+            .ok_or(DrmScanoutError::Invalid)?;
+        let last_row_off = ((mode_h - 1) as usize)
+            .checked_mul(pitch as usize)
+            .and_then(|o| o.checked_add(row_bytes))
+            .ok_or(DrmScanoutError::Invalid)?;
+        let end_off = start_off
+            .checked_add(last_row_off)
+            .ok_or(DrmScanoutError::Invalid)?;
+        if pitch < min_pitch || end_off > (backing.meta.size as usize) {
+            return Err(DrmScanoutError::Invalid);
+        }
+        Ok(())
+    }
+
     /// Perform an atomic CRTC page flip on an already-enabled CRTC, requiring a
     /// registered framebuffer ID and rechecking DRM master authority under lock.
     pub fn page_flip_master_owned(
@@ -861,7 +1035,7 @@ impl DrmKmsDevice {
         if !self.is_master(owner_id) {
             return Err(DrmScanoutError::AccessDenied);
         }
-        if !self.crtc_enabled {
+        if !self.crtc_enabled || self.dpms_mode != 0 || self.active_fb_id_for_owner(owner_id) == 0 {
             return Err(DrmScanoutError::Invalid);
         }
         let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
@@ -873,6 +1047,41 @@ impl DrmKmsDevice {
         self.present_viewport(
             backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
         )
+        .map_err(|()| DrmScanoutError::Invalid)
+    }
+
+    /// Flush dirty damage on an owned framebuffer (`DRM_IOCTL_MODE_DIRTYFB`).
+    /// If `fb_id` is currently scanning out on CRTC 0, re-presents the active viewport
+    /// onto the hardware backend; otherwise validates ownership and returns `Ok(())`.
+    pub fn dirty_fb_master_owned(
+        &mut self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        let Some((backing, resolved_id, fb_width, fb_height, pitch, bpp)) =
+            self.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        if !self.crtc_enabled || self.active_fb_id != resolved_id || self.dpms_mode != 0 {
+            return Ok(());
+        }
+        let (ax, ay) = (self.active_x, self.active_y);
+        self.present_viewport(
+            backing,
+            resolved_id,
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            ax,
+            ay,
+            None,
+        )
+        .map(|_| ())
         .map_err(|()| DrmScanoutError::Invalid)
     }
 
@@ -891,12 +1100,15 @@ impl DrmKmsDevice {
     ) -> Result<([u8; 48], [u8; 48]), ()> {
         let buf = backing.meta;
         let (mode_w, mode_h, refresh_hz) = match requested_mode {
-            Some((w, h, hz)) => (w, h, hz.max(60)),
-            None => (
-                self.active_mode.width,
-                self.active_mode.height,
-                self.active_mode.refresh_hz.max(60),
-            ),
+            Some((w, h, hz)) => {
+                // Only the advertised 60 Hz refresh rate (or 0 = keep default 60 Hz)
+                // is supported so GETCRTC, WAIT_VBLANK, and PAGE_FLIP share one clock.
+                if hz != 0 && hz != 60 {
+                    return Err(());
+                }
+                (w, h, 60)
+            }
+            None => (self.active_mode.width, self.active_mode.height, 60),
         };
         if bpp != 32
             || mode_w == 0
@@ -1309,5 +1521,41 @@ mod tests {
             .unwrap()
             .expect("last ref invalidated");
         assert_eq!(rm_range.0, (c2.handle as u64) * DRM_DUMB_MMAP_STRIDE);
+
+        // ADDFB2 / GETFB / DIRTYFB coverage
+        let c3 = drm.create_dumb_owned(30, 640, 480, 32).unwrap();
+        assert!(drm
+            .add_fb2_owned(30, c3.handle, 640, 480, c3.pitch, 0x1234_5678)
+            .is_err());
+        let fb3 = drm
+            .add_fb2_owned(30, c3.handle, 640, 480, c3.pitch, DRM_FORMAT_XRGB8888)
+            .expect("ADDFB2 XRGB8888 succeeds");
+        assert_eq!(
+            drm.get_fb_owned(30, fb3),
+            Some((640, 480, c3.pitch, 32, 24, 0))
+        );
+        let fb3_argb = drm
+            .add_fb2_owned(30, c3.handle, 640, 480, c3.pitch, DRM_FORMAT_ARGB8888)
+            .expect("ADDFB2 ARGB8888 succeeds");
+        assert_eq!(
+            drm.get_fb_owned(30, fb3_argb),
+            Some((640, 480, c3.pitch, 32, 32, 0))
+        );
+        let _ = drm.rm_fb_owned(30, fb3_argb);
+        assert_eq!(drm.get_fb_owned(20, fb3), None);
+        drm.set_master_authorized(30, true).unwrap();
+        drm.set_crtc_master_owned(30, fb3, 0, 0, Some((640, 480, 60)))
+            .unwrap();
+        let flips_before = drm.flip_count();
+        drm.dirty_fb_master_owned(30, fb3)
+            .expect("DIRTYFB on active FB re-presents viewport");
+        assert_eq!(drm.flip_count(), flips_before + 1);
+        assert_eq!(
+            drm.dirty_fb_master_owned(20, fb3),
+            Err(DrmScanoutError::AccessDenied)
+        );
+        let _ = drm.rm_fb_owned(30, fb3);
+        let _ = drm.destroy_dumb_owned(30, c3.handle);
+        drm.drop_master(30).unwrap();
     }
 }

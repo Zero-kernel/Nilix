@@ -50,7 +50,7 @@ impl DevFs {
         // reach DRIVER_OK. Later publication uses insert_unique_reserved and is
         // therefore allocator-independent.
         devices
-            .try_reserve_exact(33 + block::MAX_BLOCK_DEVICES)
+            .try_reserve_exact(34 + block::MAX_BLOCK_DEVICES)
             .expect("devfs: boot block-node slot reservation OOM");
 
         let null_inode = Arc::new(NullDevInode::new(fs_id));
@@ -82,6 +82,11 @@ impl DevFs {
         devices
             .try_insert("tty0".into(), tty0_inode)
             .expect("devfs: boot /dev/tty0 registration OOM");
+
+        let tty1_inode = Arc::new(Tty0DevInode::new_vt1(fs_id));
+        devices
+            .try_insert("tty1".into(), tty1_inode)
+            .expect("devfs: boot /dev/tty1 registration OOM");
 
         let urandom_inode = Arc::new(UrandomDevInode::new_urandom(fs_id));
         devices
@@ -1408,15 +1413,29 @@ pub(crate) fn is_fb_dev_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<FbDevInode>()
 }
 
-/// `/dev/tty0` (4:0) Linux active virtual terminal device (`KDGETMODE`/`KDSETMODE`/`VT_*`).
+/// `/dev/tty0` (4:0) and `/dev/tty1` (4:1) Linux virtual terminal devices
+/// (`KDGETMODE`/`KDSETMODE`/`KDGKBMODE`/`KDSKBMODE`/`VT_*`).
 struct Tty0DevInode {
     fs_id: u64,
     ino: u64,
+    minor: u32,
 }
 
 impl Tty0DevInode {
     fn new(fs_id: u64) -> Self {
-        Self { fs_id, ino: 31 }
+        Self {
+            fs_id,
+            ino: 31,
+            minor: 0,
+        }
+    }
+
+    fn new_vt1(fs_id: u64) -> Self {
+        Self {
+            fs_id,
+            ino: 33,
+            minor: 1,
+        }
     }
 }
 
@@ -1435,7 +1454,7 @@ impl Inode for Tty0DevInode {
             nlink: 1,
             uid: 0,
             gid: 0,
-            rdev: make_dev(4, 0),
+            rdev: make_dev(4, self.minor),
             size: 0,
             blksize: 4096,
             blocks: 0,
@@ -1610,12 +1629,18 @@ impl Inode for DrmCardInode {
         } else {
             false
         };
+        let events = Arc::try_new(DrmEventRing::new()).map_err(|_| {
+            drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
+            FsError::NoMem
+        })?;
         let client = Arc::try_new(DrmClientInode {
             fs_id: self.fs_id,
             ino: self.ino,
             owner_id,
             opener_tgid,
             was_master: core::sync::atomic::AtomicBool::new(claimed_master),
+            universal_planes: core::sync::atomic::AtomicBool::new(false),
+            events,
         })
         .map_err(|_| {
             drivers::drm_virtio_gpu::with_drm_device(|drm| drm.release_master(owner_id));
@@ -1638,21 +1663,156 @@ impl Inode for DrmCardInode {
     }
 }
 
+/// Fixed-capacity ring of 32-byte `struct drm_event_vblank` records queued for
+/// one open `/dev/dri/card0` client (`DRM_MODE_PAGE_FLIP_EVENT`).
+struct DrmEventQueue {
+    buf: [[u8; 32]; 16],
+    head: usize,
+    len: usize,
+    reserved: usize,
+}
+
+struct DrmEventRing {
+    count: core::sync::atomic::AtomicU32,
+    read_in_flight: core::sync::atomic::AtomicBool,
+    io_error: core::sync::atomic::AtomicBool,
+    queue: spin::Mutex<DrmEventQueue>,
+}
+
+struct DrmReadInFlightGuard<'a>(&'a core::sync::atomic::AtomicBool);
+
+impl Drop for DrmReadInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl DrmEventRing {
+    const fn new() -> Self {
+        Self {
+            count: core::sync::atomic::AtomicU32::new(0),
+            read_in_flight: core::sync::atomic::AtomicBool::new(false),
+            io_error: core::sync::atomic::AtomicBool::new(false),
+            queue: spin::Mutex::new(DrmEventQueue {
+                buf: [[0u8; 32]; 16],
+                head: 0,
+                len: 0,
+                reserved: 0,
+            }),
+        }
+    }
+
+    fn try_reserve(&self) -> bool {
+        let mut q = self.queue.lock();
+        if q.len.saturating_add(q.reserved) >= q.buf.len() {
+            return false;
+        }
+        q.reserved += 1;
+        true
+    }
+
+    fn commit_reserved(&self, ev: [u8; 32]) {
+        let mut q = self.queue.lock();
+        debug_assert!(q.reserved > 0);
+        q.reserved = q.reserved.saturating_sub(1);
+        debug_assert!(q.len < q.buf.len());
+        let tail = (q.head + q.len) % q.buf.len();
+        q.buf[tail] = ev;
+        q.len += 1;
+        self.count.store(q.len as u32, Ordering::Release);
+    }
+
+    fn cancel_reserved(&self) {
+        let mut q = self.queue.lock();
+        q.reserved = q.reserved.saturating_sub(1);
+    }
+
+    fn peek_into(&self, dst: &mut [u8]) -> usize {
+        if dst.len() < 32 {
+            return 0;
+        }
+        let q = self.queue.lock();
+        let mut written = 0usize;
+        let mut idx = 0usize;
+        while idx < q.len && written + 32 <= dst.len() {
+            let slot = (q.head + idx) % q.buf.len();
+            dst[written..written + 32].copy_from_slice(&q.buf[slot]);
+            written += 32;
+            idx += 1;
+        }
+        written
+    }
+
+    fn consume(&self, event_count: usize) {
+        let mut q = self.queue.lock();
+        let drop_n = event_count.min(q.len);
+        q.head = (q.head + drop_n) % q.buf.len();
+        q.len -= drop_n;
+        self.count.store(q.len as u32, Ordering::Release);
+    }
+
+    fn has_events(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+    }
+}
+
+/// RAII reservation of one slot in a [`DrmClientInode`]'s event ring so a page
+/// flip fails with `EBUSY` before mutating scanout if the queue is full and
+/// releases the slot automatically if the flip itself fails.
+pub(crate) struct DrmEventReservation {
+    owner_id: u64,
+    ring: Arc<DrmEventRing>,
+    committed: bool,
+}
+
+impl DrmEventReservation {
+    pub(crate) fn commit(mut self, ev: [u8; 32]) {
+        self.ring.commit_reserved(ev);
+        self.committed = true;
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
+            self.owner_id,
+        ));
+    }
+
+    /// Surface a deferred scanout failure (`EIO`) to a waiting client so
+    /// `poll`/`epoll` report `POLLERR` and `read()` returns `EIO` instead of
+    /// blocking indefinitely after a failed VirtIO-GPU/GOP flip.
+    pub(crate) fn fail(mut self) {
+        self.ring.cancel_reserved();
+        self.ring.io_error.store(true, Ordering::Release);
+        self.committed = true;
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
+            self.owner_id,
+        ));
+    }
+}
+
+impl Drop for DrmEventReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.ring.cancel_reserved();
+        }
+    }
+}
+
 /// Per-open DRM client file handle instance scoping dumb buffers, framebuffers,
-/// former-master reacquisition state, and `mmap`/read/write access to one open description.
+/// former-master reacquisition state, queued vblank/flip events, and `mmap`/read/write access.
 struct DrmClientInode {
     fs_id: u64,
     ino: u64,
     owner_id: u64,
     opener_tgid: u64,
     was_master: core::sync::atomic::AtomicBool,
+    universal_planes: core::sync::atomic::AtomicBool,
+    events: Arc<DrmEventRing>,
 }
 
 impl Drop for DrmClientInode {
     fn drop(&mut self) {
-        let (ranges, count) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.destroy_all_for_owner(self.owner_id)
-        });
+        let wk = kernel_core::wait_key::WaitKey::DrmClient(self.owner_id);
+        kernel_core::wait_key::notify_wait_key(wk);
+        kernel_core::epoll::detach_watches_for_wait_key_end(wk, false);
+        let (ranges, count) = destroy_drm_client_serialized(self.owner_id);
         for &(off, size) in &ranges[..count] {
             invalidate_drm_dumb_pages(off, size);
         }
@@ -1877,6 +2037,420 @@ pub(crate) fn drm_card_mark_was_master(inode: &dyn Inode) {
     if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
         client.was_master.store(true, Ordering::Release);
     }
+}
+
+pub(crate) fn drm_card_set_universal_planes(inode: &dyn Inode, enabled: bool) {
+    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
+        client.universal_planes.store(enabled, Ordering::Release);
+    }
+}
+
+pub(crate) fn drm_card_universal_planes(inode: &dyn Inode) -> bool {
+    inode
+        .as_any()
+        .downcast_ref::<DrmClientInode>()
+        .is_some_and(|client| client.universal_planes.load(Ordering::Acquire))
+}
+
+pub(crate) fn drm_card_try_reserve_event(
+    inode: &dyn Inode,
+) -> Result<Option<DrmEventReservation>, kernel_core::syscall::SyscallError> {
+    let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() else {
+        return Ok(None);
+    };
+    if !client.events.try_reserve() {
+        return Err(kernel_core::syscall::SyscallError::EBUSY);
+    }
+    Ok(Some(DrmEventReservation {
+        owner_id: client.owner_id,
+        ring: Arc::clone(&client.events),
+        committed: false,
+    }))
+}
+
+/// Emulated 60 Hz vblank interval shared by `WAIT_VBLANK` and deferred `PAGE_FLIP`.
+pub(crate) const DRM_VBLANK_PERIOD_NS: u64 = 16_666_667;
+
+/// Derive the monotonic 60 Hz vblank sequence and its exact vblank-boundary timestamp.
+#[inline]
+pub(crate) fn drm_vblank_seq_and_ts(now_ns: u64) -> (u32, u64) {
+    let seq = ((now_ns / DRM_VBLANK_PERIOD_NS) as u32).max(1);
+    (seq, drm_vblank_ts_for_seq(seq))
+}
+
+/// Exact vblank-boundary monotonic timestamp (ns) for vblank `seq`.
+#[inline]
+pub(crate) fn drm_vblank_ts_for_seq(seq: u32) -> u64 {
+    (seq.max(1) as u64).saturating_mul(DRM_VBLANK_PERIOD_NS)
+}
+
+struct PendingDrmFlip {
+    owner_id: u64,
+    fb_id: u32,
+    crtc_id: u32,
+    due_ns: u64,
+    due_seq: u32,
+    user_data: u64,
+    reservation: Option<DrmEventReservation>,
+}
+
+/// Process-context lock serializing deferred page-flip presentation against
+/// `SETCRTC`, `DPMS`, `RMFB`, `DROP_MASTER`, and client close so an in-progress
+/// flip never races with or overwrites a subsequent modeset.
+static DRM_MODESET_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static PENDING_DRM_FLIP: spin::Mutex<Option<PendingDrmFlip>> = spin::Mutex::new(None);
+static PENDING_DRM_FLIP_DUE_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static PENDING_DRM_FLIP_OWNER: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Lock-free IRQ timer hook: signals deferred flip completion when the next
+/// emulated 60 Hz vblank boundary arrives.
+pub fn drm_vblank_timer_tick_irq() {
+    let due = PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire);
+    if due != 0 && kernel_core::time::monotonic_ns() >= due {
+        let owner = PENDING_DRM_FLIP_OWNER.load(Ordering::Acquire);
+        if owner != 0 {
+            kernel_core::wait_key::bump_wait_key_epoch_irq(
+                kernel_core::wait_key::WaitKey::DrmClient(owner),
+            );
+        }
+        kernel_core::scheduler_hook::request_soft_progress_from_irq();
+        kernel_core::scheduler_hook::notify_deferred_work(
+            kernel_core::scheduler_hook::DEFERRED_BIT_SOFT_PROGRESS,
+        );
+    }
+}
+
+/// Complete the queued DRM flip while holding `DRM_MODESET_LOCK` ONLY once
+/// `monotonic_ns() >= due_ns`, guaranteeing flip events never carry a future
+/// vblank timestamp or sequence ahead of `WAIT_VBLANK`.
+fn complete_pending_flip_locked() {
+    let flip = {
+        let mut slot = PENDING_DRM_FLIP.lock();
+        let ready = slot
+            .as_ref()
+            .is_some_and(|f| kernel_core::time::monotonic_ns() >= f.due_ns);
+        if ready {
+            PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
+            PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
+            slot.take()
+        } else {
+            None
+        }
+    };
+    let Some(flip) = flip else {
+        return;
+    };
+    if let Some((off, size)) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.fb_mmap_range_owned(flip.owner_id, flip.fb_id)
+    }) {
+        flush_drm_dumb_pages(flip.owner_id, off, size);
+    }
+    let presented = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.page_flip_master_owned(flip.owner_id, flip.fb_id)
+    })
+    .is_ok();
+    if let Some(reservation) = flip.reservation {
+        if presented {
+            let (cur_seq, _) = drm_vblank_seq_and_ts(kernel_core::time::monotonic_ns());
+            let seq = cur_seq.max(flip.due_seq);
+            let ts_ns = drm_vblank_ts_for_seq(seq);
+            let tv_sec = (ts_ns / 1_000_000_000) as u32;
+            let tv_usec = ((ts_ns % 1_000_000_000) / 1_000) as u32;
+            let mut ev = [0u8; 32];
+            ev[0..4].copy_from_slice(&crate::dev_ioctls::DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
+            ev[4..8].copy_from_slice(&32u32.to_le_bytes());
+            ev[8..16].copy_from_slice(&flip.user_data.to_le_bytes());
+            ev[16..20].copy_from_slice(&tv_sec.to_le_bytes());
+            ev[20..24].copy_from_slice(&tv_usec.to_le_bytes());
+            ev[24..28].copy_from_slice(&seq.to_le_bytes());
+            ev[28..32].copy_from_slice(&flip.crtc_id.to_le_bytes());
+            reservation.commit(ev);
+        } else {
+            reservation.fail();
+        }
+    }
+}
+
+/// Process/softirq-context completion for any deferred DRM page flip whose
+/// emulated vblank deadline has been reached.
+pub fn drain_pending_drm_flip() {
+    let due = PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire);
+    if due == 0 || kernel_core::time::monotonic_ns() < due {
+        return;
+    }
+    let _modeset = DRM_MODESET_LOCK.lock();
+    complete_pending_flip_locked();
+}
+
+/// Run a DRM modeset/master/FB mutation (`SETCRTC`, `DPMS`, `RMFB`, `DROP_MASTER`)
+/// serialized under `DRM_MODESET_LOCK`.
+///
+/// - When `conflict_fb_id` is `Some(fb_id)` (for `RMFB`), unrelated or invalid
+///   FB removals do NOT wait on or complete a queued flip; only removing the
+///   queued flip FB or the active scanout FB conflicts.
+/// - For any genuinely conflicting operation while a flip is still queued before
+///   its vblank deadline, waits until `due_ns` (releasing `DRM_MODESET_LOCK`
+///   while sleeping) so the flip completes at its real vblank before `f` runs.
+pub(crate) fn with_drm_modeset_serialized<T, F>(
+    owner_id: u64,
+    conflict_fb_id: Option<u32>,
+    f: F,
+) -> Result<T, kernel_core::syscall::SyscallError>
+where
+    F: FnOnce() -> Result<T, kernel_core::syscall::SyscallError>,
+{
+    use kernel_core::syscall::SyscallError;
+
+    let has_sig = || {
+        kernel_core::current_pid().is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+    };
+
+    loop {
+        let wait_target = {
+            let _modeset = DRM_MODESET_LOCK.lock();
+            complete_pending_flip_locked();
+            let pending_info = {
+                let slot = PENDING_DRM_FLIP.lock();
+                slot.as_ref().map(|p| (p.owner_id, p.fb_id, p.due_ns))
+            };
+            let conflicts = match (pending_info, conflict_fb_id) {
+                (None, _) => false,
+                (Some((p_owner, p_fb, _)), Some(rm_fb)) => {
+                    p_owner == owner_id
+                        && (p_fb == rm_fb
+                            || drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                                drm.active_fb_id_for_owner(owner_id) == rm_fb
+                            }))
+                }
+                (Some(_), None) => true,
+            };
+            if !conflicts {
+                return f();
+            }
+            pending_info.map(|(p_owner, _, due_ns)| (p_owner, due_ns))
+        };
+
+        let Some((p_owner, due_ns)) = wait_target else {
+            continue;
+        };
+        let now_ns = kernel_core::time::monotonic_ns();
+        if now_ns >= due_ns {
+            continue;
+        }
+        if has_sig() {
+            return Err(SyscallError::EINTR);
+        }
+        let rem_ns = due_ns.saturating_sub(now_ns);
+        let wk = kernel_core::wait_key::WaitKey::DrmClient(p_owner);
+        if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk]) {
+            wait_guard.prepare_scan();
+            if PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire) == 0
+                || kernel_core::time::monotonic_ns() >= due_ns
+            {
+                continue;
+            }
+            let _ = wait_guard.wait_with_timeout(Some(rem_ns));
+        } else {
+            kernel_core::scheduler_hook::force_reschedule();
+        }
+        if has_sig() {
+            return Err(SyscallError::EINTR);
+        }
+    }
+}
+
+/// Schedule a non-async DRM page flip for the next emulated 60 Hz vblank.
+/// Serialized under `DRM_MODESET_LOCK`; returns `EBUSY` if another flip is
+/// already pending on CRTC 0 without flushing dumb-buffer pages.
+pub(crate) fn schedule_drm_page_flip(
+    owner_id: u64,
+    fb_id: u32,
+    crtc_id: u32,
+    user_data: u64,
+    reservation: Option<DrmEventReservation>,
+) -> Result<(), kernel_core::syscall::SyscallError> {
+    let _modeset = DRM_MODESET_LOCK.lock();
+    complete_pending_flip_locked();
+    let mut slot = PENDING_DRM_FLIP.lock();
+    if slot.is_some() {
+        return Err(kernel_core::syscall::SyscallError::EBUSY);
+    }
+    drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.validate_page_flip_master_owned(owner_id, fb_id)
+    })
+    .map_err(|e| match e {
+        drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => {
+            kernel_core::syscall::SyscallError::EACCES
+        }
+        drivers::drm_virtio_gpu::DrmScanoutError::NotFound => {
+            kernel_core::syscall::SyscallError::ENOENT
+        }
+        drivers::drm_virtio_gpu::DrmScanoutError::Invalid => {
+            kernel_core::syscall::SyscallError::EINVAL
+        }
+        drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+            kernel_core::syscall::SyscallError::EOPNOTSUPP
+        }
+    })?;
+    let (cur_seq, _) = drm_vblank_seq_and_ts(kernel_core::time::monotonic_ns());
+    let due_seq = cur_seq.saturating_add(1);
+    let due_ns = drm_vblank_ts_for_seq(due_seq);
+    *slot = Some(PendingDrmFlip {
+        owner_id,
+        fb_id,
+        crtc_id,
+        due_ns,
+        due_seq,
+        user_data,
+        reservation,
+    });
+    PENDING_DRM_FLIP_OWNER.store(owner_id, Ordering::Release);
+    PENDING_DRM_FLIP_DUE_NS.store(due_ns, Ordering::Release);
+    Ok(())
+}
+
+/// Silently cancel any pending flip owned by `owner_id` and reclaim its DRM
+/// buffers/framebuffers atomically under `DRM_MODESET_LOCK` on final FD close.
+fn destroy_drm_client_serialized(
+    owner_id: u64,
+) -> (
+    [(u64, u64); drivers::drm_virtio_gpu::DrmKmsDevice::MAX_CLOSE_RANGES],
+    usize,
+) {
+    let _modeset = DRM_MODESET_LOCK.lock();
+    complete_pending_flip_locked();
+    let cancelled = {
+        let mut slot = PENDING_DRM_FLIP.lock();
+        if slot.as_ref().is_some_and(|f| f.owner_id == owner_id) {
+            PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
+            PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
+            slot.take()
+        } else {
+            None
+        }
+    };
+    drop(cancelled);
+    drivers::drm_virtio_gpu::with_drm_device(|drm| drm.destroy_all_for_owner(owner_id))
+}
+
+/// Transactional `read`/`readv` for `/dev/dri/card0` DRM event queues:
+/// serializes concurrent readers on the same open file description, blocks on
+/// `WaitKey::DrmClient(owner_id)` unless `O_NONBLOCK`, runs `commit` strictly
+/// outside all locks, and dequeues events only after `commit` succeeds.
+pub(crate) fn drm_card_read_events_with_commit(
+    inode: &dyn Inode,
+    buf: &mut [u8],
+    nonblock: bool,
+    commit: &mut dyn FnMut(&[u8]) -> Result<(), kernel_core::syscall::SyscallError>,
+) -> Result<usize, kernel_core::syscall::SyscallError> {
+    use kernel_core::syscall::SyscallError;
+
+    let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() else {
+        return Err(SyscallError::EACCES);
+    };
+    if buf.len() < 32 {
+        return Err(SyscallError::EINVAL);
+    }
+    let has_sig = || {
+        kernel_core::current_pid().is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
+    };
+
+    let wk = kernel_core::wait_key::WaitKey::DrmClient(client.owner_id);
+    loop {
+        drain_pending_drm_flip();
+        if client
+            .events
+            .read_in_flight
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            let read_guard = DrmReadInFlightGuard(&client.events.read_in_flight);
+            let peeked = client.events.peek_into(buf);
+            if peeked > 0 {
+                let res = commit(&buf[..peeked]);
+                if res.is_ok() {
+                    client.events.consume(peeked / 32);
+                }
+                drop(read_guard);
+                kernel_core::wait_key::notify_wait_key(wk);
+                res?;
+                return Ok(peeked);
+            }
+            let had_io_err = client.events.io_error.swap(false, Ordering::AcqRel);
+            drop(read_guard);
+            if had_io_err {
+                kernel_core::wait_key::notify_wait_key(wk);
+                return Err(SyscallError::EIO);
+            }
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+        } else if nonblock {
+            return Err(SyscallError::EAGAIN);
+        }
+
+        if has_sig() {
+            return Err(SyscallError::EINTR);
+        }
+        if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk]) {
+            wait_guard.prepare_scan();
+            if (client.events.has_events() || client.events.io_error.load(Ordering::Acquire))
+                && !client.events.read_in_flight.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if has_sig() {
+                return Err(SyscallError::EINTR);
+            }
+            let _ = wait_guard.wait_with_timeout(None);
+        } else {
+            kernel_core::scheduler_hook::force_reschedule();
+        }
+        if has_sig() {
+            return Err(SyscallError::EINTR);
+        }
+    }
+}
+
+pub(crate) fn drm_client_poll_arm(inode: &dyn Inode) -> Option<kernel_core::poll::PollArm> {
+    let client = inode.as_any().downcast_ref::<DrmClientInode>()?;
+    unsafe fn probe_drm_events(ptr: *const ()) -> kernel_core::poll::PollStatus {
+        let ring = unsafe { &*(ptr as *const DrmEventRing) };
+        let has_err = ring.io_error.load(Ordering::Acquire);
+        kernel_core::poll::PollStatus {
+            readable: ring.has_events() || has_err,
+            writable: false,
+            hup: false,
+            err: has_err,
+            rdhup: false,
+        }
+    }
+    unsafe fn clone_ring(ptr: *const ()) -> *const () {
+        let borrowed =
+            core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const DrmEventRing) });
+        Arc::into_raw(Arc::clone(&borrowed)) as *const ()
+    }
+    unsafe fn drop_ring(ptr: *const ()) {
+        unsafe {
+            drop(Arc::from_raw(ptr as *const DrmEventRing));
+        }
+    }
+    let raw = Arc::into_raw(Arc::clone(&client.events)) as *const ();
+    Some(kernel_core::poll::PollArm::Dyn {
+        probe: unsafe {
+            kernel_core::poll::OwnedPollProbe::from_raw_owned_lockfree(
+                raw,
+                probe_drm_events,
+                probe_drm_events,
+                clone_ring,
+                drop_ring,
+            )
+        },
+        write_end: false,
+        wait_key: Some(kernel_core::wait_key::WaitKey::DrmClient(client.owner_id)),
+    })
 }
 
 pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {
