@@ -3015,7 +3015,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
         // acquisition per leaf and avoids redundant GLOBAL_LRU access-promotion locks.
         let mut rmap_batch = [mm::rmap::RmapCloneItem::default(); 32];
         let mut rmap_batch_len = 0usize;
-        for leaf in plan.leaf_updates.as_slice() {
+        plan.leaf_updates.for_each(|leaf| {
             if !leaf.mmio
                 && leaf
                     .original_flags
@@ -3053,7 +3053,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
                     rmap_batch_len = 0;
                 }
             }
-        }
+        });
         if rmap_batch_len > 0 {
             mm::rmap::rmap_clone_from_parent_batch(
                 parent_page_table as u64,
@@ -4420,6 +4420,19 @@ pub fn handle_elf_demand_page_fault(
         return Err(ElfDemandFaultError::Fatal);
     }
 
+    // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
+    // leaves during `fork()` (`stage_shared_slot` requires `PAGE_REF_COUNT >= 1`).
+    // Admit the initial refcount `0 -> 1` before publishing the PTE so concurrent
+    // `fork()` increments it cleanly (`1 -> 2`) and teardown frees the frame only
+    // when the final process unmaps it.
+    let frame_phys = frame.start_address().as_u64() as usize;
+    let tracked_shared = matches!(demand_source, DemandSource::SharedFile { .. });
+    if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
+        crate::cgroup::uncharge_memory(cgroup_id, 4096);
+        frame_alloc.deallocate_frame(frame);
+        return Err(ElfDemandFaultError::Fatal);
+    }
+
     // Step 3: Re-lock Process -> MmState -> AS_PT_LOCK and install the leaf PTE.
     enum InstallOutcome {
         Mapped(bool),
@@ -4550,16 +4563,25 @@ pub fn handle_elf_demand_page_fault(
             Ok(true)
         }
         InstallOutcome::AlreadyMapped => {
+            if tracked_shared {
+                let _ = PAGE_REF_COUNT.release(frame_phys);
+            }
             crate::cgroup::uncharge_memory(cgroup_id, 4096);
             frame_alloc.deallocate_frame(frame);
             Ok(false)
         }
         InstallOutcome::Retry => {
+            if tracked_shared {
+                let _ = PAGE_REF_COUNT.release(frame_phys);
+            }
             crate::cgroup::uncharge_memory(cgroup_id, 4096);
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Retry)
         }
         InstallOutcome::Fatal => {
+            if tracked_shared {
+                let _ = PAGE_REF_COUNT.release(frame_phys);
+            }
             crate::cgroup::uncharge_memory(cgroup_id, 4096);
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Fatal)
@@ -6862,8 +6884,7 @@ impl PhysicalPageRefCount {
     /// delta is recorded in its leaf; any failure rolls back the staged prefix
     /// before a parent PTE has been changed.
     fn stage_clone_refs(&self, plan: &mut CowClonePlan) -> Result<(), ForkError> {
-        let leaves = plan.leaf_updates.as_mut_slice();
-        debug_assert!(leaves.iter().all(|leaf| leaf.ref_delta == 0));
+        let leaves = &mut plan.leaf_updates;
         let zone0 = mm::memory::cow_zone0_snapshot();
         let len = leaves.len();
 
@@ -6872,7 +6893,7 @@ impl PhysicalPageRefCount {
             // L2/DRAM cache misses overlap across consecutive atomic updates.
             #[cfg(target_arch = "x86_64")]
             if index + 4 < len {
-                let pf_phys = leaves[index + 4].phys_addr.as_u64() as usize;
+                let pf_phys = leaves.get(index + 4).phys_addr.as_u64() as usize;
                 if let Some(pf_slot) = Self::slot_with_zone0(pf_phys, zone0) {
                     unsafe {
                         core::arch::x86_64::_mm_prefetch(
@@ -6884,7 +6905,8 @@ impl PhysicalPageRefCount {
             }
 
             let (phys_addr, flags, shared, mmio, is_huge_2m) = {
-                let leaf = &leaves[index];
+                let leaf = leaves.get(index);
+                debug_assert_eq!(leaf.ref_delta, 0);
                 (
                     leaf.phys_addr.as_u64() as usize,
                     leaf.original_flags,
@@ -6940,20 +6962,20 @@ impl PhysicalPageRefCount {
                             Self::rollback_slot(slot, staged_delta);
                         }
                     }
-                    self.rollback_clone_refs(&mut leaves[..index]);
+                    self.rollback_clone_refs_prefix(leaves, index);
                     return Err(err);
                 }
-                leaves[index].ref_delta = staged_delta;
+                leaves.get_mut(index).ref_delta = staged_delta;
             } else {
                 if shared && mmio {
                     // Verified device MMIO mapping from parent_mm.file_regions (e.g.
                     // /dev/fb0 GOP VRAM, whether outside RAM or inside a reserved RAM
                     // zone): shared across fork without buddy refcounts.
-                    leaves[index].ref_delta = 0;
+                    leaves.get_mut(index).ref_delta = 0;
                     continue;
                 }
                 let Some(slot) = Self::slot_with_zone0(phys_addr, zone0) else {
-                    self.rollback_clone_refs(&mut leaves[..index]);
+                    self.rollback_clone_refs_prefix(leaves, index);
                     return Err(ForkError::PageTableCopyFailed);
                 };
                 let delta = match if shared {
@@ -6963,11 +6985,11 @@ impl PhysicalPageRefCount {
                 } {
                     Ok(delta) => delta,
                     Err(error) => {
-                        self.rollback_clone_refs(&mut leaves[..index]);
+                        self.rollback_clone_refs_prefix(leaves, index);
                         return Err(error);
                     }
                 };
-                leaves[index].ref_delta = delta;
+                leaves.get_mut(index).ref_delta = delta;
             }
         }
 
@@ -6975,11 +6997,11 @@ impl PhysicalPageRefCount {
     }
 
     /// Undo a staged prefix without allocation or lookup-container mutation.
-    fn rollback_clone_refs(&self, leaves: &mut [LeafUpdate]) {
-        for leaf in leaves.iter_mut().rev() {
+    fn rollback_clone_refs_prefix(&self, leaves: &mut InlineLeafUpdates, count: usize) {
+        leaves.for_each_rev_mut_prefix(count, |leaf| {
             let delta = core::mem::replace(&mut leaf.ref_delta, 0);
             if delta == 0 {
-                continue;
+                return;
             }
 
             if leaf.is_huge_2m {
@@ -6998,11 +7020,11 @@ impl PhysicalPageRefCount {
                 let phys_addr = leaf.phys_addr.as_u64() as usize;
                 let Some(slot) = Self::slot(phys_addr) else {
                     debug_assert!(false, "staged COW refcount address left managed window");
-                    continue;
+                    return;
                 };
                 Self::rollback_slot(slot, delta);
             }
-        }
+        });
     }
 
     /// Atomically remove one mapping reference. Zero is a stable table value,
@@ -7117,15 +7139,49 @@ const COW_INLINE_LEAVES: usize = 8;
 const COW_INLINE_TABLES: usize = 16;
 const COW_MAX_TARGETED_FLUSH_PAGES: usize = 8;
 
+/// Fixed chunk size for heap-spilled leaf updates (~40 KiB per chunk, order-4 buddy block),
+/// preventing large multi-hundred-MiB processes (e.g. Firefox) from exceeding the 4 MiB
+/// contiguous buddy `MAX_LARGE_BUDDY_PAGES` ceiling during `fork()`.
+const COW_LEAF_CHUNK_LEN: usize = 1024;
+
+struct ChunkedLeafUpdates {
+    chunks: Vec<Vec<LeafUpdate>>,
+    len: usize,
+}
+
+impl ChunkedLeafUpdates {
+    fn try_push(&mut self, item: LeafUpdate) -> Result<(), ForkError> {
+        let need_chunk = self
+            .chunks
+            .last()
+            .is_none_or(|c| c.len() >= COW_LEAF_CHUNK_LEN);
+        if need_chunk {
+            if self.chunks.try_reserve(1).is_err() {
+                return Err(ForkError::MemoryAllocationFailed);
+            }
+            let mut chunk = Vec::new();
+            if chunk.try_reserve_exact(COW_LEAF_CHUNK_LEN).is_err() {
+                return Err(ForkError::MemoryAllocationFailed);
+            }
+            chunk.push(item);
+            self.chunks.push(chunk);
+        } else {
+            self.chunks.last_mut().unwrap().push(item);
+        }
+        self.len += 1;
+        Ok(())
+    }
+}
+
 /// Small-buffer-optimized leaf ledger: avoids global heap allocator lock
-/// acquisitions on typical processes (<= 96 leaves) while falling back cleanly
-/// to a fallible `Vec` for larger address spaces.
+/// acquisitions on typical processes (<= 192 leaves) while falling back cleanly
+/// to fixed 40 KiB heap chunks for large address spaces (1M+ leaves).
 enum InlineLeafUpdates {
     Inline {
         buf: [core::mem::MaybeUninit<LeafUpdate>; COW_INLINE_LEAVES],
         len: usize,
     },
-    Heap(Vec<LeafUpdate>),
+    Heap(ChunkedLeafUpdates),
 }
 
 impl InlineLeafUpdates {
@@ -7140,27 +7196,79 @@ impl InlineLeafUpdates {
     fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => *len,
-            Self::Heap(v) => v.len(),
+            Self::Heap(h) => h.len,
         }
     }
 
     #[inline]
-    fn as_slice(&self) -> &[LeafUpdate] {
+    fn get(&self, idx: usize) -> &LeafUpdate {
         match self {
-            Self::Inline { buf, len } => unsafe {
-                core::slice::from_raw_parts(buf.as_ptr().cast::<LeafUpdate>(), *len)
-            },
-            Self::Heap(v) => v.as_slice(),
+            Self::Inline { buf, len } => {
+                debug_assert!(idx < *len);
+                unsafe { buf[idx].assume_init_ref() }
+            }
+            Self::Heap(h) => &h.chunks[idx / COW_LEAF_CHUNK_LEN][idx % COW_LEAF_CHUNK_LEN],
         }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [LeafUpdate] {
+    fn get_mut(&mut self, idx: usize) -> &mut LeafUpdate {
         match self {
-            Self::Inline { buf, len } => unsafe {
-                core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<LeafUpdate>(), *len)
-            },
-            Self::Heap(v) => v.as_mut_slice(),
+            Self::Inline { buf, len } => {
+                debug_assert!(idx < *len);
+                unsafe { buf[idx].assume_init_mut() }
+            }
+            Self::Heap(h) => &mut h.chunks[idx / COW_LEAF_CHUNK_LEN][idx % COW_LEAF_CHUNK_LEN],
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(&LeafUpdate)) {
+        match self {
+            Self::Inline { buf, len } => {
+                let slice =
+                    unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<LeafUpdate>(), *len) };
+                for item in slice {
+                    f(item);
+                }
+            }
+            Self::Heap(h) => {
+                for chunk in &h.chunks {
+                    for item in chunk {
+                        f(item);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each_rev_mut_prefix(&mut self, count: usize, mut f: impl FnMut(&mut LeafUpdate)) {
+        let n = count.min(self.len());
+        match self {
+            Self::Inline { buf, .. } => {
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<LeafUpdate>(), n)
+                };
+                for item in slice.iter_mut().rev() {
+                    f(item);
+                }
+            }
+            Self::Heap(h) => {
+                if n == 0 {
+                    return;
+                }
+                let last_chunk = (n - 1) / COW_LEAF_CHUNK_LEN;
+                let last_rem = (n - 1) % COW_LEAF_CHUNK_LEN + 1;
+                for item in h.chunks[last_chunk][..last_rem].iter_mut().rev() {
+                    f(item);
+                }
+                for chunk in h.chunks[..last_chunk].iter_mut().rev() {
+                    for item in chunk.iter_mut().rev() {
+                        f(item);
+                    }
+                }
+            }
         }
     }
 
@@ -7172,24 +7280,27 @@ impl InlineLeafUpdates {
                     *len += 1;
                     return Ok(());
                 }
-                let mut vec = Vec::new();
-                if vec.try_reserve(COW_INLINE_LEAVES * 2).is_err() {
+                let mut first = Vec::new();
+                if first.try_reserve_exact(COW_LEAF_CHUNK_LEN).is_err() {
+                    return Err(ForkError::MemoryAllocationFailed);
+                }
+                let mut chunks = Vec::new();
+                if chunks.try_reserve(4).is_err() {
                     return Err(ForkError::MemoryAllocationFailed);
                 }
                 let existing =
                     unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<LeafUpdate>(), *len) };
-                vec.extend_from_slice(existing);
-                vec.push(item);
-                *self = Self::Heap(vec);
+                first.extend_from_slice(existing);
+                first.push(item);
+                let new_len = first.len();
+                chunks.push(first);
+                *self = Self::Heap(ChunkedLeafUpdates {
+                    chunks,
+                    len: new_len,
+                });
                 Ok(())
             }
-            Self::Heap(v) => {
-                if v.try_reserve(1).is_err() {
-                    return Err(ForkError::MemoryAllocationFailed);
-                }
-                v.push(item);
-                Ok(())
-            }
+            Self::Heap(h) => h.try_push(item),
         }
     }
 }
@@ -7904,10 +8015,10 @@ fn build_child_leaf(child_entry: &mut PageTableEntry, planned: &LeafUpdate) {
 /// plan.  The caller has already staged exact refcounts and owns every child
 /// resource; this pass performs no allocation and has no failure branch.
 unsafe fn commit_parent_cow(plan: &CowClonePlan) {
-    let leaves = plan.leaf_updates.as_slice();
+    let leaves = &plan.leaf_updates;
     if !plan.parent_dirty_overflow {
         for &idx in &plan.parent_dirty_indices[..plan.parent_dirty_len] {
-            let planned = &leaves[usize::from(idx)];
+            let planned = leaves.get(usize::from(idx));
             let new_flags = cloned_leaf_flags(planned);
             debug_assert!(!planned.entry_ptr.is_null());
             let parent_entry = &mut *planned.entry_ptr;
@@ -7916,25 +8027,25 @@ unsafe fn commit_parent_cow(plan: &CowClonePlan) {
         }
         return;
     }
-    for planned in leaves.iter() {
+    leaves.for_each(|planned| {
         if planned.shared {
-            continue;
+            return;
         }
         if !planned
             .original_flags
             .contains(PageTableFlags::USER_ACCESSIBLE)
         {
-            continue;
+            return;
         }
         let new_flags = cloned_leaf_flags(planned);
         if new_flags == planned.original_flags {
-            continue;
+            return;
         }
         debug_assert!(!planned.entry_ptr.is_null());
         let parent_entry = &mut *planned.entry_ptr;
         debug_assert_eq!(parent_entry.addr(), planned.phys_addr);
         parent_entry.set_addr(planned.phys_addr, new_flags);
-    }
+    });
 }
 
 /// Discard an unpublished child clone without walking/releasing leaf mappings.
@@ -8179,11 +8290,13 @@ pub fn run_cow_refcount_self_test() {
     });
     assert!(matches!(staged, Err(ForkError::PageTableCopyFailed)));
     assert_eq!(production_slot.load(Ordering::Acquire), 0);
-    assert!(plan
-        .leaf_updates
-        .as_slice()
-        .iter()
-        .all(|leaf| leaf.ref_delta == 0));
+    let mut all_zero = true;
+    plan.leaf_updates.for_each(|leaf| {
+        if leaf.ref_delta != 0 {
+            all_zero = false;
+        }
+    });
+    assert!(all_zero);
 
     let supervisor_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
     let mut supervisor_parent = PageTableEntry::new();
@@ -9509,11 +9622,14 @@ mod tests {
         }
         assert_eq!(leaves.len(), total_leaves);
         assert!(matches!(leaves, InlineLeafUpdates::Heap(_)));
-        for (i, item) in leaves.as_slice().iter().enumerate() {
-            assert_eq!(item.phys_addr.as_u64(), 0x10_0000 + (i as u64) * 4096);
-            assert_eq!(item.ref_delta, (i & 3) as u32);
-            assert_eq!(item.shared, i % 5 == 0);
-        }
+        let mut idx = 0usize;
+        leaves.for_each(|item| {
+            assert_eq!(item.phys_addr.as_u64(), 0x10_0000 + (idx as u64) * 4096);
+            assert_eq!(item.ref_delta, (idx & 3) as u32);
+            assert_eq!(item.shared, idx % 5 == 0);
+            idx += 1;
+        });
+        assert_eq!(idx, total_leaves);
 
         let mut frames = InlineTableFrames::new();
         let total_frames = COW_INLINE_TABLES + 6;
@@ -9523,6 +9639,76 @@ mod tests {
         }
         assert_eq!(frames.len(), total_frames);
         assert!(matches!(frames, InlineTableFrames::Heap(_)));
+    }
+
+    #[test]
+    fn chunked_leaf_updates_spans_multiple_chunks_within_buddy_budget() {
+        // Each chunk must stay well below the 4 MiB buddy order-10 ceiling.
+        assert!(
+            COW_LEAF_CHUNK_LEN * core::mem::size_of::<LeafUpdate>() <= 64 * 1024,
+            "leaf chunk must remain <= 64 KiB"
+        );
+
+        let mut leaves = InlineLeafUpdates::new();
+        let total_leaves = COW_LEAF_CHUNK_LEN * 2 + 137;
+        for i in 0..total_leaves {
+            leaves
+                .try_push(LeafUpdate {
+                    entry_ptr: core::ptr::null_mut(),
+                    original_flags: PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                    phys_addr: PhysAddr::new(0x40_0000 + (i as u64) * 4096),
+                    virt_addr: 0x7000_0000 + i * 4096,
+                    ref_delta: 0,
+                    shared: i % 7 == 0,
+                    mmio: false,
+                    is_huge_2m: false,
+                })
+                .expect("push across multiple chunks");
+        }
+        assert_eq!(leaves.len(), total_leaves);
+        if let InlineLeafUpdates::Heap(ref chunked) = leaves {
+            assert_eq!(chunked.chunks.len(), 3);
+            assert_eq!(chunked.chunks[0].len(), COW_LEAF_CHUNK_LEN);
+            assert_eq!(chunked.chunks[1].len(), COW_LEAF_CHUNK_LEN);
+            assert_eq!(chunked.chunks[2].len(), 137);
+        } else {
+            panic!("expected multi-chunk heap storage");
+        }
+
+        // Verify indexed mutation across chunk boundaries.
+        for boundary in [
+            0usize,
+            COW_LEAF_CHUNK_LEN - 1,
+            COW_LEAF_CHUNK_LEN,
+            total_leaves - 1,
+        ] {
+            leaves.get_mut(boundary).ref_delta = (boundary as u32) + 1;
+            assert_eq!(leaves.get(boundary).ref_delta, (boundary as u32) + 1);
+            assert_eq!(
+                leaves.get(boundary).phys_addr.as_u64(),
+                0x40_0000 + (boundary as u64) * 4096
+            );
+        }
+
+        // Verify reverse-order prefix rollback across chunk boundaries.
+        let prefix = COW_LEAF_CHUNK_LEN + 5;
+        let mut visited = 0usize;
+        let mut expected_idx = prefix;
+        leaves.for_each_rev_mut_prefix(prefix, |item| {
+            expected_idx -= 1;
+            assert_eq!(
+                item.phys_addr.as_u64(),
+                0x40_0000 + (expected_idx as u64) * 4096
+            );
+            item.ref_delta = 99;
+            visited += 1;
+        });
+        assert_eq!(visited, prefix);
+        assert_eq!(expected_idx, 0);
+        assert_eq!(leaves.get(0).ref_delta, 99);
+        assert_eq!(leaves.get(prefix - 1).ref_delta, 99);
+        assert_eq!(leaves.get(prefix).ref_delta, 0);
+        assert_eq!(leaves.get(total_leaves - 1).ref_delta, total_leaves as u32);
     }
 
     #[test]

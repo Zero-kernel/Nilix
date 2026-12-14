@@ -2881,9 +2881,10 @@ impl ProcPidFdSymlink {
                         parent_dir: src_fh.pinned_parent().cloned(),
                     });
                 }
-                return Ok(crate::devfs::DevFdMagicTarget::Special(Arc::clone(
-                    &src_fh.inode,
-                )));
+                // Anonymous unmounted regular files (e.g. `memfd_create`) must stay
+                // wrapped in `DevFdSpecialTargetInode` so `open()` rebinds the
+                // `FileLifetime::Filesystem` owner instead of panicking on `procfs` vs
+                // memfd `fs_id` mismatch.
             }
         }
         crate::devfs::wrap_fd_special_target(self.fs_id, self.ino(), cloned)
