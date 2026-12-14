@@ -470,6 +470,13 @@ iso: build
 	@echo "=== Building Nilix Bootable UEFI Live ISO ==="
 	python3 scripts/iso/build_live_iso.py --esp esp --output build/nilix-live-x86_64.iso
 
+# Full deterministic multi-format release artifact set (`dist/`):
+# ISO, raw GPT live USB (.img.xz), pre-installed persistent QCOW2/VMDK/VHD VM disks,
+# UEFI PXE/netboot bundle, and FHS rootfs tarball.
+release-images: build
+	@echo "=== Building Nilix Multi-Format Release Images ==="
+	python3 scripts/iso/build_release_images.py --esp esp --out-dir dist
+
 # End-to-end UEFI El Torito CD-ROM Live ISO QEMU boot gate.
 iso-live-gate: build
 	@echo "=== Running Nilix UEFI Live ISO QEMU boot gate ==="
