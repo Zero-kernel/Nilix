@@ -114,6 +114,14 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         self.entries.capacity()
     }
 
+    /// Release retained backing storage when the map is empty without allocating.
+    #[inline]
+    pub fn release_empty_capacity(&mut self) {
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = Vec::new();
+        }
+    }
+
     /// Whether the map holds no entries.
     #[inline]
     pub fn is_empty(&self) -> bool {

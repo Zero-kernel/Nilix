@@ -5585,14 +5585,15 @@ pub(super) fn sys_mmap(
             }
             let file_size = backing.file_size()?;
             drop(cloned_fd);
-            Some(crate::process::FileMmapRegion {
+            Some(crate::process::FileMmapRegion::new(
                 backing,
                 file_offset,
-                len: length_aligned,
-                shared: is_shared,
-                mapped_eof: file_size,
-                shared_pages: None,
-            })
+                length_aligned,
+                is_shared,
+                file_size,
+                None,
+                false,
+            ))
         }
     } else {
         #[cfg(feature = "kcov")]
@@ -5807,6 +5808,75 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             mm.note_lazy_anon_inserted(base, length_aligned);
+            mm.clear_madv_flags_range(base, end);
+            mm.clear_mbind_policies_range(base, end);
+            mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
+            if lock_future {
+                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
+            }
+            if update_next || mm.next_mmap_addr < end {
+                mm.next_mmap_addr = end;
+            }
+            drop(mm);
+            drop(proc);
+            return Ok(base);
+        }
+
+        // Default `MAP_PRIVATE` regular-file mappings (without `MAP_POPULATE`,
+        // `MAP_HUGETLB`, or eager `MCL_FUTURE`) defer physical frame allocation
+        // and file reads to first page fault via `handle_elf_demand_page_fault`
+        // (matching Linux `mm/filemap.c` and avoiding eager 140+ MiB reads when
+        // dynamic linkers map shared libraries like `libxul.so`).
+        let is_lazy_private_file = is_file
+            && !is_prot_none
+            && !is_shared
+            && !shape.populate
+            && !shape.hugetlb
+            && !(lock_future && !lock_onfault)
+            && file_region
+                .as_ref()
+                .is_some_and(|fr| fr.backing.mmio_phys_range().is_none());
+        if is_lazy_private_file {
+            mm.reserve_shared_fault_pt(Some((base, length_aligned)))
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if let Err(_charge_err) =
+                cgroup::try_charge_memory(proc.cgroup_id, length_aligned as u64)
+            {
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                #[cfg(debug_assertions)]
+                kprintln!(
+                    "[ST-K3] mmap ENOMEM site=E2 stage=cgroup_charge_file cgroup={} len={} err={:?}",
+                    proc.cgroup_id,
+                    length_aligned,
+                    _charge_err
+                );
+                return Err(SyscallError::ENOMEM);
+            }
+            let prot_flags = mmap_prot_to_flags(prot);
+            let mlock_bit = if lock_future {
+                MMAP_REGION_FLAG_MLOCKED
+            } else {
+                0
+            };
+            let committed_entry = MmapEntry::from_len_flags(
+                length_aligned,
+                prot_flags | MMAP_REGION_FLAG_FILE | mlock_bit,
+            );
+            debug_validate_mmap_entry(committed_entry);
+            if mm.mmap_regions.try_insert(base, committed_entry).is_err() {
+                cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Err(SyscallError::ENOMEM);
+            }
+            let mut fr = file_region.unwrap();
+            fr.set_demand_paged(true);
+            if mm.file_regions.try_insert(base, fr).is_err() {
+                mm.mmap_regions.remove(&base);
+                cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Err(SyscallError::ENOMEM);
+            }
+            mm.clear_huge_policy_range(base, end);
             mm.clear_madv_flags_range(base, end);
             mm.clear_mbind_policies_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
@@ -6275,6 +6345,12 @@ pub(super) fn sys_mmap(
         if let Some(sfp) = shared_file_pages {
             if let Some(fr) = mm.file_regions.get_mut(&base) {
                 fr.shared_pages = Some(sfp);
+            }
+        } else if is_file && is_shared {
+            if let Some(fr) = mm.file_regions.get_mut(&base) {
+                if fr.backing.mmio_phys_range().is_none() {
+                    fr.set_demand_paged(true);
+                }
             }
         }
         // Track per-address-space cgroup DATA charge. Shared
@@ -7934,7 +8010,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             enum PathAPlan {
                 Skip,
                 LazyDone,
-                Eager(Option<crate::process::FileMmapRegion>),
+                Eager(Option<crate::process::FileMmapRegion>, bool),
             }
 
             // Read cgroup_id fresh (not from Phase 0) in case migration occurred.
@@ -8085,9 +8161,28 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     // Eager path (file-backed, shared, mlocked, MCL_FUTURE, or
                     // overcommit-capped): arm PENDING_MPROTECT + mprotect_pending_bytes
                     // across Step 2's lock-dropped population window.
+                    let mut demand_private_file = false;
                     let file_opt = if entry_copy.is_file() {
                         match mm.file_regions.get(&region_base).cloned() {
-                            Some(fr) => Some(fr),
+                            Some(fr) => {
+                                if !fr.shared
+                                    && !entry_copy.is_mlocked()
+                                    && (mm.mlockall_flags & (MCL_FUTURE as u32)) == 0
+                                    && fr.backing.mmio_phys_range().is_none()
+                                {
+                                    if mm
+                                        .reserve_shared_fault_pt(Some((region_base, region_len)))
+                                        .is_err()
+                                    {
+                                        drop(mm);
+                                        drop(proc);
+                                        cgroup::uncharge_memory(cgroup_id, region_len as u64);
+                                        return Err(SyscallError::ENOMEM);
+                                    }
+                                    demand_private_file = true;
+                                }
+                                Some(fr)
+                            }
                             None => {
                                 drop(mm);
                                 drop(proc);
@@ -8103,13 +8198,13 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                         slot.set_pending_mprotect();
                     }
-                    PathAPlan::Eager(file_opt)
+                    PathAPlan::Eager(file_opt, demand_private_file)
                 }
             };
 
-            let region_file = match path_a_plan {
+            let (region_file, demand_private_file) = match path_a_plan {
                 PathAPlan::Skip | PathAPlan::LazyDone => continue,
-                PathAPlan::Eager(fr) => fr,
+                PathAPlan::Eager(fr, demand_priv) => (fr, demand_priv),
             };
 
             // Step 2: Allocate zeroed/file-backed frames + map pages.
@@ -8141,40 +8236,44 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         return Err(err);
                     }
                 };
-                match populate_file_private_pages(
-                    region_base,
-                    region_len,
-                    flags,
-                    fr.backing.as_ref(),
-                    fr.file_offset,
-                    cur_size,
-                ) {
-                    Ok(frames) => frames,
-                    Err((error, rollback_tables)) => {
-                        let rollback_cgroup_id = {
-                            let proc = process.lock();
-                            let mut mm = mm_arc.lock();
-                            mm.mprotect_pending_bytes =
-                                mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
-                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
-                                entry.clear_pending_mprotect();
-                            }
-                            if mm.pt_ledger_authoritative && !rollback_tables.is_empty() {
-                                let pt_freed = mm.reclaim_pt_charges(
-                                    rollback_tables.iter().map(|f| f.start_address().as_u64()),
-                                );
-                                if pt_freed > 0 {
-                                    cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+                if demand_private_file {
+                    vec::Vec::new()
+                } else {
+                    match populate_file_private_pages(
+                        region_base,
+                        region_len,
+                        flags,
+                        fr.backing.as_ref(),
+                        fr.file_offset,
+                        cur_size,
+                    ) {
+                        Ok(frames) => frames,
+                        Err((error, rollback_tables)) => {
+                            let rollback_cgroup_id = {
+                                let proc = process.lock();
+                                let mut mm = mm_arc.lock();
+                                mm.mprotect_pending_bytes =
+                                    mm.mprotect_pending_bytes.saturating_sub(region_len as u64);
+                                if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                                    entry.clear_pending_mprotect();
                                 }
+                                if mm.pt_ledger_authoritative && !rollback_tables.is_empty() {
+                                    let pt_freed = mm.reclaim_pt_charges(
+                                        rollback_tables.iter().map(|f| f.start_address().as_u64()),
+                                    );
+                                    if pt_freed > 0 {
+                                        cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+                                    }
+                                }
+                                proc.cgroup_id
+                            };
+                            if !rollback_tables.is_empty() {
+                                mm::buddy_allocator::free_physical_pages_batch(&rollback_tables);
                             }
-                            proc.cgroup_id
-                        };
-                        if !rollback_tables.is_empty() {
-                            mm::buddy_allocator::free_physical_pages_batch(&rollback_tables);
+                            drop(region_file);
+                            cgroup::uncharge_memory(rollback_cgroup_id, region_len as u64);
+                            return Err(error);
                         }
-                        drop(region_file);
-                        cgroup::uncharge_memory(rollback_cgroup_id, region_len as u64);
-                        return Err(error);
                     }
                 }
             } else {
@@ -8254,6 +8353,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         if let Some(eof) = refreshed_file_eof {
                             if let Some(fr) = mm.file_regions.get_mut(&region_base) {
                                 fr.mapped_eof = eof;
+                                if demand_private_file {
+                                    fr.set_demand_paged(true);
+                                }
                             }
                         }
                         mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(region_len as u64);
@@ -9691,14 +9793,15 @@ fn sys_mremap_shared_file(
         );
         let _ = mm.file_regions.try_insert(
             new_base,
-            crate::process::FileMmapRegion {
+            crate::process::FileMmapRegion::new(
                 backing,
                 file_offset,
-                len: new_len,
-                shared: true,
-                mapped_eof: new_eof,
-                shared_pages: Some(new_sfp),
-            },
+                new_len,
+                true,
+                new_eof,
+                Some(new_sfp),
+                false,
+            ),
         );
         if new_pt_bytes > 0 {
             let ledgered = if mm
@@ -12872,9 +12975,13 @@ pub(super) fn sys_madvise_on_cpu(
         }
 
         // Ensure demand-fault PT ledger headroom before transitioning eager anon
-        // VMAs into demand-zeroed `LAZY_ANON | UNFAULTED`.
+        // or private file VMAs into demand-paged state.
         for &(rb, rlen, _, _, old_flags, ref fr) in &targets {
-            if fr.is_none() && (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
+            let needs_pt_resv = match fr {
+                None => (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0,
+                Some(f) => !f.shared && f.backing.mmio_phys_range().is_none(),
+            };
+            if needs_pt_resv {
                 mm.reserve_shared_fault_pt(Some((rb, rlen)))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
@@ -12904,42 +13011,35 @@ pub(super) fn sys_madvise_on_cpu(
         );
         if let Some(fr) = opt_file {
             // `MADV_DONTNEED` on a `MAP_PRIVATE` file-backed VMA discards
-            // private modifications and reloads the underlying file's bytes.
-            let reload_off = fr
-                .file_offset
-                .saturating_add((clip_start - vma_base) as u64);
-            let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-            if (old_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
-                pflags |= PageTableFlags::WRITABLE;
-            }
-            if (old_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
-                pflags |= PageTableFlags::NO_EXECUTE;
-            }
-            let reload_res = reload_file_private_range(
-                clip_start,
-                clip_len,
-                pflags,
-                fr.backing.as_ref(),
-                reload_off,
-            );
-            let proc = process.lock();
+            // private modifications by unmapping the range; subsequent faults
+            // materialize fresh bytes from the backing file on demand.
+            let discard_res: Result<u64, SyscallError> = (|| {
+                let eof = fr.backing.file_size()?;
+                let _ = unmap_vma_pt_range(clip_start, clip_len, false)?;
+                Ok(eof)
+            })();
+            let _proc = process.lock();
             let mut mm = mm_arc.lock();
             if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
                 slot.clear_pending_mprotect();
             }
-            if let Ok(pt_frames) = reload_res {
-                if !pt_frames.is_empty() {
-                    let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
-                    cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-                    mm.record_pt_charge(&pt_frames);
-                }
-            } else if let Err(err) = reload_res {
-                for &(rem_base, _, _, _, _, _) in &dontneed_targets[idx + 1..] {
-                    if let Some(slot) = mm.mmap_regions.get_mut(&rem_base) {
-                        slot.clear_pending_mprotect();
+            match discard_res {
+                Ok(eof) => {
+                    if let Some(live_fr) = mm.file_regions.get_mut(&vma_base) {
+                        live_fr.mapped_eof = eof;
+                        if !live_fr.shared && live_fr.backing.mmio_phys_range().is_none() {
+                            live_fr.set_demand_paged(true);
+                        }
                     }
                 }
-                return Err(err);
+                Err(err) => {
+                    for &(rem_base, _, _, _, _, _) in &dontneed_targets[idx + 1..] {
+                        if let Some(slot) = mm.mmap_regions.get_mut(&rem_base) {
+                            slot.clear_pending_mprotect();
+                        }
+                    }
+                    return Err(err);
+                }
             }
             continue;
         }
@@ -13107,7 +13207,7 @@ fn madvise_populate_range(
                                 crate::scheduler_hook::force_reschedule();
                                 continue;
                             }
-                            Err(ElfDemandFaultError::Fatal) => {
+                            Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
                                 return Err(SyscallError::EFAULT);
                             }
                         }
@@ -13969,28 +14069,6 @@ fn populate_file_private_pages(
     }
 
     Ok(all_pt_frames)
-}
-
-/// Discard private modifications in `[clip_start, clip_start + clip_len)`
-/// of a `MAP_PRIVATE` file-backed VMA by unmapping and repopulating from the
-/// backing file (used by `sys_madvise(MADV_DONTNEED)`).
-fn reload_file_private_range(
-    clip_start: usize,
-    clip_len: usize,
-    page_flags: x86_64::structures::paging::PageTableFlags,
-    backing: &dyn crate::process::MmapFileBacking,
-    file_offset: u64,
-) -> Result<vec::Vec<x86_64::structures::paging::PhysFrame>, SyscallError> {
-    let eof = backing.file_size()?;
-    let _ = unmap_vma_pt_range(clip_start, clip_len, false)?;
-    populate_file_private_pages(clip_start, clip_len, page_flags, backing, file_offset, eof)
-        .map_err(|(err, mut tables)| {
-            let mut fa = mm::memory::FrameAllocator::new();
-            for f in tables.drain(..) {
-                fa.deallocate_frame(f);
-            }
-            err
-        })
 }
 
 /// Populate `MAP_SHARED` file-backed pages directly from `PAGE_CACHE`

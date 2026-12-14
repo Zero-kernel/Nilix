@@ -1680,7 +1680,8 @@ fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
     if pid == 0
         || (!crate::swap::has_active_swap()
             && !mm::thp::has_thp_collapse_wp_started()
-            && !crate::elf_loader::has_active_demand_elf())
+            && !crate::elf_loader::has_active_demand_elf()
+            && !crate::process::has_active_demand_file())
     {
         return false;
     }
@@ -1706,7 +1707,9 @@ fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) 
             pid, base, len, is_write,
         ));
     }
-    if count == 0 && crate::elf_loader::has_active_demand_elf() {
+    if count == 0
+        && (crate::elf_loader::has_active_demand_elf() || crate::process::has_active_demand_file())
+    {
         count = count.saturating_add(crate::fork::try_fault_in_elf_demand_range_for_pid(
             pid, base, len, is_write,
         ));

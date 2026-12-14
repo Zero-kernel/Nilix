@@ -1698,8 +1698,20 @@ impl Drop for SharedFilePages {
     }
 }
 
+/// Global count of live demand-paged file-backed `mmap` regions across all
+/// processes (both demand-paged `MAP_PRIVATE` and read-only `MAP_SHARED`).
+/// Checked with a single relaxed load on Ring-0 usercopy fault slow paths so
+/// processes without demand-paged file mappings pay zero overhead.
+static ACTIVE_DEMAND_FILE_REGIONS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Return `true` if at least one demand-paged file-backed VMA is currently live.
+#[inline]
+pub fn has_active_demand_file() -> bool {
+    ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Metadata for one file-backed VMA entry in `MmState::file_regions`.
-#[derive(Clone)]
 pub struct FileMmapRegion {
     /// Backing regular-file inode + filesystem lifetime anchor.
     pub backing: Arc<dyn MmapFileBacking>,
@@ -1713,6 +1725,80 @@ pub struct FileMmapRegion {
     pub mapped_eof: u64,
     /// Pinned `PageCacheEntry` backing slots for `MAP_SHARED` file VMAs.
     pub shared_pages: Option<Arc<SharedFilePages>>,
+    /// `true` when unfaulted pages in this VMA materialize on demand via
+    /// `fork::handle_elf_demand_page_fault` (counted in `ACTIVE_DEMAND_FILE_REGIONS`).
+    demand_paged: bool,
+}
+
+impl FileMmapRegion {
+    /// Construct a new `FileMmapRegion`, updating `ACTIVE_DEMAND_FILE_REGIONS`
+    /// when `demand_paged` is enabled.
+    pub fn new(
+        backing: Arc<dyn MmapFileBacking>,
+        file_offset: u64,
+        len: usize,
+        shared: bool,
+        mapped_eof: u64,
+        shared_pages: Option<Arc<SharedFilePages>>,
+        demand_paged: bool,
+    ) -> Self {
+        if demand_paged {
+            ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Self {
+            backing,
+            file_offset,
+            len,
+            shared,
+            mapped_eof,
+            shared_pages,
+            demand_paged,
+        }
+    }
+
+    /// Return whether unfaulted pages in this file VMA are demand-paged.
+    #[inline]
+    pub fn is_demand_paged(&self) -> bool {
+        self.demand_paged
+    }
+
+    /// Toggle the demand-paged state while keeping `ACTIVE_DEMAND_FILE_REGIONS` balanced.
+    #[inline]
+    pub fn set_demand_paged(&mut self, demand: bool) {
+        if self.demand_paged != demand {
+            if demand {
+                ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                ACTIVE_DEMAND_FILE_REGIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            self.demand_paged = demand;
+        }
+    }
+}
+
+impl Clone for FileMmapRegion {
+    fn clone(&self) -> Self {
+        if self.demand_paged {
+            ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Self {
+            backing: Arc::clone(&self.backing),
+            file_offset: self.file_offset,
+            len: self.len,
+            shared: self.shared,
+            mapped_eof: self.mapped_eof,
+            shared_pages: self.shared_pages.as_ref().map(Arc::clone),
+            demand_paged: self.demand_paged,
+        }
+    }
+}
+
+impl Drop for FileMmapRegion {
+    fn drop(&mut self) {
+        if self.demand_paged {
+            ACTIVE_DEMAND_FILE_REGIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl core::fmt::Debug for FileMmapRegion {
@@ -29668,5 +29754,88 @@ mod process_hotpath_tests {
             "gate must be re-acquirable after release"
         );
         tg.end_seccomp_install();
+    }
+
+    #[test]
+    fn file_mmap_region_demand_paged_counter_lifecycle() {
+        struct DummyBacking;
+        impl MmapFileBacking for DummyBacking {
+            fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
+                Ok(8192)
+            }
+            fn read_at(
+                &self,
+                _offset: u64,
+                dst: &mut [u8],
+            ) -> Result<usize, crate::syscall::SyscallError> {
+                dst.fill(0);
+                Ok(dst.len())
+            }
+            fn get_or_load_page(
+                &self,
+                _page_index: u64,
+            ) -> Result<Arc<mm::PageCacheEntry>, crate::syscall::SyscallError> {
+                Err(crate::syscall::SyscallError::EOPNOTSUPP)
+            }
+            fn is_writable(&self) -> bool {
+                false
+            }
+            fn allows_exec(&self) -> bool {
+                true
+            }
+            fn dev_ino(&self) -> (u64, u64) {
+                (1, 42)
+            }
+        }
+
+        let backing: Arc<dyn MmapFileBacking> = Arc::new(DummyBacking);
+        let before = ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed);
+        {
+            let mut region =
+                FileMmapRegion::new(Arc::clone(&backing), 0, 8192, false, 8192, None, false);
+            assert!(!region.is_demand_paged());
+            assert_eq!(
+                ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+                before
+            );
+
+            region.set_demand_paged(true);
+            assert!(region.is_demand_paged());
+            assert!(has_active_demand_file());
+            assert_eq!(
+                ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+                before + 1
+            );
+
+            // Idempotent re-enable must not double-increment.
+            region.set_demand_paged(true);
+            assert_eq!(
+                ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+                before + 1
+            );
+
+            let cloned = region.clone();
+            assert!(cloned.is_demand_paged());
+            assert_eq!(
+                ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+                before + 2
+            );
+            drop(cloned);
+            assert_eq!(
+                ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+                before + 1
+            );
+
+            region.set_demand_paged(false);
+            assert!(!region.is_demand_paged());
+            assert_eq!(
+                ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+                before
+            );
+        }
+        assert_eq!(
+            ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
+            before
+        );
     }
 }

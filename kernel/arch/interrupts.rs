@@ -2821,6 +2821,7 @@ extern "C" fn page_fault_handler(
     // read-only write violations remain ordinary protection faults; only a
     // non-present access reaches this arm. Contention retries through IRETQ,
     // matching the COW fault contract.
+    let mut demand_file_sigbus = false;
     if !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) {
         if let Some(pid) = kernel_core::process::current_pid_on_cpu(cpu) {
             let allow_private_demand = error_code.contains(PageFaultErrorCode::USER_MODE)
@@ -2902,6 +2903,9 @@ extern "C" fn page_fault_handler(
                         x86_64::instructions::interrupts::disable();
                         match res {
                             Ok(_) | Err(kernel_core::fork::ElfDemandFaultError::Retry) => return,
+                            Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
+                                demand_file_sigbus = true;
+                            }
                             Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
                                 klog_force!(
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
@@ -3029,8 +3033,8 @@ extern "C" fn page_fault_handler(
         }
     }
 
-    let mut user_file_sigbus = false;
-    if is_user_mode && is_not_present && fault_addr < USER_SPACE_TOP {
+    let mut user_file_sigbus = demand_file_sigbus;
+    if !user_file_sigbus && is_user_mode && is_not_present && fault_addr < USER_SPACE_TOP {
         if let Some(pid) = kernel_core::process::current_pid() {
             // Classify wholly-past-EOF file-mmap faults before
             // committing to fatal termination. On SMP, a remote CPU (e.g.

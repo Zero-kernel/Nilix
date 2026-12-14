@@ -466,6 +466,7 @@ def configure_edition_rootfs(
             'pref("browser.startup.homepage_override.mstone", "ignore");\n'
             'pref("datareporting.policy.dataSubmissionEnabled", false);\n'
             'pref("toolkit.telemetry.reportingpolicy.firstRun", false);\n'
+            'pref("toolkit.telemetry.enabled", false);\n'
             'pref("browser.aboutwelcome.enabled", false);\n'
             'pref("security.sandbox.content.level", 0);\n'
             'pref("security.sandbox.socket.process.level", 0);\n'
@@ -474,7 +475,19 @@ def configure_edition_rootfs(
             'pref("dom.ipc.forkserver.enable", false);\n'
             'pref("dom.ipc.processPrelaunch.enabled", false);\n'
             'pref("dom.ipc.processCount", 2);\n'
-            'pref("dom.ipc.processCount.webIsolated", 1);\n',
+            'pref("dom.ipc.processCount.webIsolated", 1);\n'
+            'pref("network.dns.disableIPv6", true);\n'
+            'pref("network.captive-portal-service.enabled", false);\n'
+            'pref("network.connectivity-service.enabled", false);\n'
+            'pref("app.update.auto", false);\n'
+            'pref("app.normandy.enabled", false);\n'
+            'pref("extensions.update.enabled", false);\n'
+            'pref("extensions.getAddons.cache.enabled", false);\n'
+            'pref("media.gmp-gmpopenh264.enabled", false);\n'
+            'pref("media.gmp-manager.updateEnabled", false);\n'
+            'pref("browser.safebrowsing.malware.enabled", false);\n'
+            'pref("browser.safebrowsing.phishing.enabled", false);\n'
+            'pref("browser.safebrowsing.downloads.enabled", false);\n',
         )
         _write_text(
             rootfs / "usr/bin/nilix-firefox",

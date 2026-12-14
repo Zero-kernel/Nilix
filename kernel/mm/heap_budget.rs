@@ -120,6 +120,17 @@ pub const FUTEX_HARD_BYTES: usize = 128 * 1024;
 /// Page-cache metadata hard floor. Historical HEAP/8 (128 KiB) → HEAP/16 (64 KiB).
 pub const PAGE_CACHE_META_HARD_BYTES: usize = 64 * 1024;
 
+/// Additional page-cache metadata allowance per RAM-scaled `2 MiB` heap step
+/// above the 1x baseline (`768 KiB` = 3/8 of each `2 MiB` step, leaving 5/8 =
+/// `1,280 KiB/step` for general heap growth).
+///
+/// On a 3 GiB guest (`scale = 23`, `46 MiB` kernel heap), this budgets
+/// `64 KiB + 22 * 768 KiB = 16,960 KiB` (~16.6 MiB) for page-cache metadata,
+/// supporting `67,840` cached pages (`265 MiB`) so large shared libraries like
+/// Firefox's `141 MiB` `libxul.so` + `omni.ja` stay resident without thrashing.
+pub const PAGE_CACHE_META_EXTRA_PER_SCALE_BYTES: usize = 768 * 1024;
+const _: () = assert!(PAGE_CACHE_META_EXTRA_PER_SCALE_BYTES <= HEAP_SIZE_BYTES / 2);
+
 /// Audit ring hard floor for the *default* capacity path.
 ///
 /// Sized as 64 KiB — enough for DEFAULT_CAPACITY (256) events at a conservative
@@ -355,12 +366,22 @@ pub const fn hard_floors_sum_bytes() -> usize {
     HARD_FLOORS_SUM_BYTES
 }
 
-/// Runtime RAM-scaled page-cache metadata budget (`64 KiB * scale`).
-/// Scales linearly with `admission_scale()` so >256 MiB guests can cache
-/// proportionally more file pages while staying <= 1/32 of total runtime heap.
+/// Pure scale -> page-cache metadata byte budget formula.
+/// Equals [`PAGE_CACHE_META_HARD_BYTES`] at `scale == 1` and grows by
+/// [`PAGE_CACHE_META_EXTRA_PER_SCALE_BYTES`] per additional `2 MiB` heap step.
+#[inline]
+pub const fn page_cache_meta_bytes_for_scale(scale: usize) -> usize {
+    let clamped = if scale < 1 { 1 } else { scale };
+    PAGE_CACHE_META_HARD_BYTES
+        .saturating_add(PAGE_CACHE_META_EXTRA_PER_SCALE_BYTES.saturating_mul(clamped - 1))
+}
+
+/// Runtime RAM-scaled page-cache metadata budget.
+/// Scales with `admission_scale()` so >256 MiB guests can cache large desktop
+/// working sets while staying strictly bounded within the runtime heap.
 #[inline]
 pub fn runtime_page_cache_meta_bytes() -> usize {
-    PAGE_CACHE_META_HARD_BYTES * heap_admission::admission_scale()
+    page_cache_meta_bytes_for_scale(heap_admission::admission_scale())
 }
 
 /// Runtime sum of registered hard floors (including scaled PageCacheMeta).
@@ -587,4 +608,55 @@ pub fn run_heap_budget_self_test() {
         "page-cache meta must not re-claim >1/16 heap"
     );
     heap_admission::run_heap_admission_self_test();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{compute_heap_scale_for_ram, HEAP_SIZE_BYTES, MAX_HEAP_SCALE};
+    use crate::page_cache::compute_page_cache_max_pages_for_ram;
+
+    #[test]
+    fn page_cache_meta_ram_scaling_coexists_with_admitted_heap() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(
+            page_cache_meta_bytes_for_scale(1),
+            PAGE_CACHE_META_HARD_BYTES
+        );
+
+        for ram in [
+            128 * MIB,
+            512 * MIB,
+            GIB,
+            2 * GIB,
+            3 * GIB,
+            4 * GIB,
+            16 * GIB,
+        ] {
+            let scale = compute_heap_scale_for_ram(ram);
+            assert!((1..=MAX_HEAP_SCALE).contains(&scale));
+            let meta = page_cache_meta_bytes_for_scale(scale);
+            let extra = meta - PAGE_CACHE_META_HARD_BYTES;
+            let normal = HEAP_SIZE_BYTES * scale - EMERGENCY_HEAP_SIZE_BYTES;
+            let hard = HARD_FLOORS_SUM_BYTES + extra;
+            assert!(
+                hard + NORMAL_UNADMITTED_RESERVE_BYTES + TRANSIENT_PEAK_BYTES <= normal,
+                "RAM {} MiB (scale {}) over-commits normal heap",
+                ram / MIB,
+                scale
+            );
+            let max_pages = compute_page_cache_max_pages_for_ram(ram, scale);
+            assert!(
+                (max_pages as usize) * 256 <= meta,
+                "RAM {} MiB page cache metadata exceeds budget",
+                ram / MIB
+            );
+            if ram >= 3 * GIB {
+                // 3 GiB desktop guests must cache >= 256 MiB (65,536 pages) so
+                // large shared libraries (e.g. libxul.so) stay resident.
+                assert!(max_pages >= 65_536);
+            }
+        }
+    }
 }
