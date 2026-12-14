@@ -1434,12 +1434,19 @@ impl Ext2Fs {
         ino: u32,
         raw: &Ext2InodeRaw,
         orphans: &[u32],
+        mut link_tally: Option<&mut MountLinkTally>,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         if raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
             return Ok(());
         }
         let is_orphan = orphans.binary_search(&ino).is_ok();
+        let count_links = !is_orphan && raw.links_count > 0;
+        if count_links && (raw.size_lo % self.block_size != 0 || raw.size_high_or_dir_acl != 0) {
+            if let Some(tally) = link_tally.as_deref_mut() {
+                tally.invalidate();
+            }
+        }
         let inode_count = self
             .read_virtual_superblock(journal, overlay, images, scratch)?
             .inodes_count;
@@ -1513,6 +1520,11 @@ impl Ext2Fs {
                     if is_orphan && name != b"." && name != b".." {
                         return Err(FsError::Invalid);
                     }
+                    if count_links {
+                        if let Some(tally) = link_tally.as_deref_mut() {
+                            tally.record_reference(child);
+                        }
+                    }
                 }
                 offset = end;
             }
@@ -1540,7 +1552,13 @@ impl Ext2Fs {
             return Err(FsError::CrossDev);
         }
         let ino = u32::try_from(expected_ino).map_err(|_| FsError::Invalid)?;
-        if ino == parent.ino || ino < self.superblock.read().first_ino {
+        let sb = *self.superblock.read();
+        let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        if ino == parent.ino
+            || ino < sb.first_ino
+            || ino == sb.journal_inum
+            || (has_resize && ino == 7)
+        {
             return Err(FsError::PermDenied);
         }
         let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
@@ -1577,14 +1595,16 @@ impl Ext2Fs {
         self.namespace_tail_len()?;
         let mut journal = self.journal.lock();
         let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-        self.validate_namespace_link_count(
-            journal,
-            &[],
-            &[],
-            ino,
-            child_raw.links_count,
-            &mut scratch,
-        )?;
+        if !self.namespace_links_verified.load(Ordering::Acquire) {
+            self.validate_namespace_link_count(
+                journal,
+                &[],
+                &[],
+                ino,
+                child_raw.links_count,
+                &mut scratch,
+            )?;
+        }
         // Fast path: when removing the final link of an unreferenced, zero-block
         // non-directory inode (e.g. a newly created / buffered-only file or inline
         // symlink with no open descriptors), atomically claim it against
@@ -1818,18 +1838,25 @@ impl Ext2Fs {
 
         let mut journal = self.journal.lock();
         let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-        let journal_inum = self.superblock.read().journal_inum;
-        if parent.ino == journal_inum || source_ino == journal_inum || dest_ino == journal_inum {
+        let sb_guard = *self.superblock.read();
+        let has_resize = sb_guard.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        if parent.ino == sb_guard.journal_inum
+            || source_ino == sb_guard.journal_inum
+            || dest_ino == sb_guard.journal_inum
+            || (has_resize && (parent.ino == 7 || source_ino == 7 || dest_ino == 7))
+        {
             return Err(FsError::PermDenied);
         }
-        self.validate_namespace_link_count(
-            journal,
-            &[],
-            &[],
-            dest_ino,
-            dest_raw.links_count,
-            &mut scratch,
-        )?;
+        if !self.namespace_links_verified.load(Ordering::Acquire) {
+            self.validate_namespace_link_count(
+                journal,
+                &[],
+                &[],
+                dest_ino,
+                dest_raw.links_count,
+                &mut scratch,
+            )?;
+        }
         let chain = self.read_orphan_chain(journal, &[], &[], &mut scratch)?;
         if chain.len() == MAX_ORPHANS {
             return Err(FsError::NoSpace);
