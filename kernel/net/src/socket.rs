@@ -21426,6 +21426,9 @@ impl SocketTable {
 // ============================================================================
 
 #[cfg(test)]
+pub(crate) use tests::lock_test_tcp_counters;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 
@@ -21434,12 +21437,15 @@ mod tests {
     use std::thread;
     use std::vec::Vec;
 
-    // Tests below reset process-global TCP counters. Serialize every reset-based
-    // probe so the hosted runner's parallel scheduling cannot manufacture
-    // cross-test counter drift or hide an exactly-once cleanup regression.
+    // Tests below reset or mutate process-global TCP counters (such as
+    // `GLOBAL_HALF_OPEN_COUNT`). Serialize every counter-sensitive or passive
+    // SYN-handshake test so the hosted runner's parallel scheduling cannot
+    // manufacture cross-test counter drift or hide an exactly-once cleanup
+    // regression. Lock order when combined with conntrack serialization:
+    // `GLOBAL_CONNTRACK_TEST_LOCK` -> `TEST_TCP_COUNTER_LOCK`.
     static TEST_TCP_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn lock_test_tcp_counters() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_test_tcp_counters() -> std::sync::MutexGuard<'static, ()> {
         TEST_TCP_COUNTER_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
