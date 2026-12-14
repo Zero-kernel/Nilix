@@ -2043,17 +2043,21 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
         }
         // EVIOCGABS(axis): _IOR('E', 0x40 + axis, struct input_absinfo) (24 bytes)
         (2, 0x40..=0x7F) => {
+            if !is_mouse_abs_mode_latched() {
+                return Err(SyscallError::EINVAL);
+            }
             let axis = (nr - 0x40) as u16;
-            let val = match axis {
-                ABS_X => MOUSE_LAST_ABS_X.load(Ordering::Acquire),
-                ABS_Y => MOUSE_LAST_ABS_Y.load(Ordering::Acquire),
-                _ => 0,
-            };
             let mut raw = [0u8; 24];
-            raw[0..4].copy_from_slice(&val.to_le_bytes());
-            raw[4..8].copy_from_slice(&0i32.to_le_bytes()); // minimum
-            raw[8..12].copy_from_slice(&ABS_TABLET_MAX.to_le_bytes()); // maximum
-                                                                       // fuzz = 0, flat = 0, resolution = 0
+            if axis == ABS_X || axis == ABS_Y {
+                let val = if axis == ABS_X {
+                    MOUSE_LAST_ABS_X.load(Ordering::Acquire)
+                } else {
+                    MOUSE_LAST_ABS_Y.load(Ordering::Acquire)
+                };
+                raw[0..4].copy_from_slice(&val.to_le_bytes());
+                raw[4..8].copy_from_slice(&0i32.to_le_bytes()); // minimum
+                raw[8..12].copy_from_slice(&ABS_TABLET_MAX.to_le_bytes()); // maximum
+            }
             let copy_len = size.min(raw.len());
             if copy_len > 0 {
                 crate::usercopy::copy_to_user_safe(arg as *mut u8, &raw[..copy_len])

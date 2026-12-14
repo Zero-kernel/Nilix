@@ -151,7 +151,6 @@ const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x1;
 pub(crate) const DRM_EVENT_FLIP_COMPLETE: u32 = 0x2;
 
 const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
-const DRM_VBLANK_EVENT: u32 = 0x0400_0000;
 const DRM_VBLANK_NEXTONMISS: u32 = 0x1000_0000;
 const DRM_VBLANK_RELATIVE: u32 = 0x0000_0001;
 const DRM_VBLANK_TYPE_MASK: u32 = 0x0000_0003;
@@ -787,14 +786,12 @@ fn dispatch_drm_ioctl_inner(
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let req_type = get_u32(&raw, 0);
             let req_seq = get_u32(&raw, 4);
-            if req_type & DRM_VBLANK_EVENT != 0 {
-                // Async vblank events over `/dev/dri/card0` read() are not supported yet.
+            // Single-CRTC synchronous implementation: accept only ABSOLUTE (0),
+            // DRM_VBLANK_RELATIVE, and optional DRM_VBLANK_NEXTONMISS.
+            if (req_type & !(DRM_VBLANK_RELATIVE | DRM_VBLANK_NEXTONMISS)) != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let base_type = req_type & DRM_VBLANK_TYPE_MASK;
-            if base_type != 0 && base_type != DRM_VBLANK_RELATIVE {
-                return Err(SyscallError::EINVAL);
-            }
             let now_ns = kernel_core::time::monotonic_ns();
             let (current_seq, _) = crate::devfs::drm_vblank_seq_and_ts(now_ns);
             let mut target_seq = if base_type == DRM_VBLANK_RELATIVE {
@@ -809,6 +806,8 @@ fn dispatch_drm_ioctl_inner(
             }
             let mut reply_now_ns = now_ns;
             if target_seq > current_seq {
+                const MAX_VBLANK_WAIT_NS: u64 = 3_000_000_000;
+                let deadline_ns = now_ns.saturating_add(MAX_VBLANK_WAIT_NS);
                 let target_ns = crate::devfs::drm_vblank_ts_for_seq(target_seq);
                 let wk = kernel_core::wait_key::WaitKey::DrmClient(owner_id);
                 loop {
@@ -817,12 +816,15 @@ fn dispatch_drm_ioctl_inner(
                         reply_now_ns = cur_ns;
                         break;
                     }
+                    if cur_ns >= deadline_ns {
+                        return Err(SyscallError::EBUSY);
+                    }
                     if kernel_core::current_pid()
                         .is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
                     {
                         return Err(SyscallError::EINTR);
                     }
-                    let rem_ns = target_ns.saturating_sub(cur_ns);
+                    let rem_ns = target_ns.min(deadline_ns).saturating_sub(cur_ns);
                     if let Some(wait_guard) =
                         kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk])
                     {

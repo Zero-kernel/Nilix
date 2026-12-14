@@ -776,6 +776,10 @@ impl UnixSocketState {
             prev
         };
         drop(old);
+        if (self.rcvbuf() as usize) > UNIX_STREAM_RING_CAP {
+            let peer_id = self.inner.lock().peer_id;
+            self.notify_tx_capacity_growth(peer_id);
+        }
     }
 
     #[inline]
@@ -1066,11 +1070,32 @@ impl UnixSocketState {
         self.passcred.load(Ordering::Acquire)
     }
 
+    /// Wake writers blocked on `tx_wait` and notify the connected peer's wait key
+    /// when switching from the 64 KiB direct ring to `rx_queue` restores writability
+    /// (e.g. `MSG_PEEK`, `SO_PASSCRED`, or `SO_ATTACH_FILTER` with `SO_RCVBUF > 64 KiB`).
+    #[inline]
+    fn notify_tx_capacity_growth(&self, peer_id: Option<u64>) {
+        self.tx_wait.wake_all();
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(self.id));
+        if let Some(pid) = peer_id {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(pid));
+        }
+    }
+
     #[inline]
     pub fn set_passcred(&self, enabled: bool) {
-        let inner = self.inner.lock();
-        self.passcred.store(enabled, Ordering::Release);
-        self.sync_slow_flag(&inner);
+        let (notify, peer_id) = {
+            let inner = self.inner.lock();
+            self.passcred.store(enabled, Ordering::Release);
+            self.sync_slow_flag(&inner);
+            (
+                enabled && (self.rcvbuf() as usize) > UNIX_STREAM_RING_CAP,
+                inner.peer_id,
+            )
+        };
+        if notify {
+            self.notify_tx_capacity_growth(peer_id);
+        }
     }
 
     #[inline]
@@ -3493,6 +3518,7 @@ pub fn begin_unix_recv(
         }
 
         let rx_epoch = sock.rx_wait.wake_epoch();
+        let mut flushed_ring_peer: Option<Option<u64>> = None;
         let step = {
             let mut inner = sock.inner.lock();
             if inner.state == UnixConnState::Closed {
@@ -3507,6 +3533,7 @@ pub fn begin_unix_recv(
                     if let Err(e) = sock.flush_stream_ring_locked(&mut inner, true) {
                         return Err(e);
                     }
+                    flushed_ring_peer = Some(inner.peer_id);
                 }
 
                 if inner.rx_queue.is_empty() {
@@ -3837,6 +3864,10 @@ pub fn begin_unix_recv(
                 }
             }
         };
+
+        if let Some(peer_id) = flushed_ring_peer {
+            sock.notify_tx_capacity_growth(peer_id);
+        }
 
         match step {
             Step::Ready(staged) => {
