@@ -9,7 +9,7 @@ its real 3-second UEFI boot menu and no injected boot script):
   - `qcow2`   : Pre-installed persistent UEFI disk (`format=qcow2,if=virtio`)
   - `vmdk`    : Pre-installed persistent UEFI disk (`format=vmdk,if=virtio`)
   - `vhd`     : Pre-installed persistent UEFI disk (`format=vpc,if=virtio`)
-  - `netboot` : UEFI PXE / virtual-FAT bundle (`-drive file=fat:ro:<dir>`)
+  - `esp`     : Standalone UEFI ESP / virtual-FAT bundle (`-drive file=fat:ro:<dir>,readonly=on`)
 
 Verifies:
   1. The UEFI boot menu auto-boots the default entry into kernel (and initramfs for Live)
@@ -44,7 +44,7 @@ FATAL_RE = re.compile(
 )
 
 INSTALLED_FORMATS = {"qcow2", "vmdk", "vhd"}
-ALL_FORMATS = ("iso", "raw", "raw-xz", "qcow2", "vmdk", "vhd", "netboot")
+ALL_FORMATS = ("iso", "raw", "raw-xz", "qcow2", "vmdk", "vhd", "esp")
 
 
 def find_ovmf() -> Path:
@@ -91,8 +91,8 @@ def prepare_media_args(fmt: str, artifact: Path, tmp_dir: Path) -> list[str]:
         shutil.copyfile(artifact, copy_path)
         qemu_fmt = "vpc" if fmt == "vhd" else fmt
         return ["-drive", f"file={copy_path},format={qemu_fmt},if=virtio"]
-    if fmt == "netboot":
-        esp_dir = tmp_dir / "netboot-esp"
+    if fmt == "esp":
+        esp_dir = tmp_dir / "esp-bundle"
         esp_dir.mkdir()
         with tarfile.open(artifact, "r:gz") as tf:
             tf.extractall(esp_dir, filter="data")
@@ -110,7 +110,7 @@ def main() -> int:
         dest="artifact",
         type=Path,
         required=True,
-        help="Path to built release artifact (.iso, .img.xz, .qcow2, .vmdk, .vhd, -netboot.tar.gz)",
+        help="Path to built release artifact (.iso, .img.xz, .qcow2, .vmdk, .vhd, -esp.tar.gz)",
     )
     parser.add_argument(
         "--format",

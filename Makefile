@@ -472,7 +472,7 @@ iso: build
 
 # Full deterministic multi-format release artifact set (`dist/`):
 # ISO, raw GPT live USB (.img.xz), pre-installed persistent QCOW2/VMDK/VHD VM disks,
-# UEFI PXE/netboot bundle, and FHS rootfs tarball.
+# standalone UEFI ESP / virtual-FAT bundle, and FHS rootfs tarball.
 release-images: build
 	@echo "=== Building Nilix Multi-Format Release Images ==="
 	python3 scripts/iso/build_release_images.py --esp esp --out-dir dist

@@ -2,18 +2,19 @@
 """Build all deterministic Nilix OS x86_64 UEFI release distribution artifacts.
 
 Produces a complete, byte-for-byte reproducible release set under `--out-dir`:
-  1. `nilix-<ver>-x86_64.iso`            — UEFI Live & Installer ISO (El Torito + ISO9660/RR/Joliet + hybrid GPT)
-  2. `nilix-<ver>-x86_64-live.img.xz`    — Bootable Raw GPT USB / Disk Live Image (`dd` to USB or bare metal)
-  3. `nilix-<ver>-x86_64.qcow2`          — Pre-installed Persistent UEFI Disk (GPT + FAT32 ESP + Ext3 JBD2, QEMU/KVM)
-  4. `nilix-<ver>-x86_64.vmdk`           — Pre-installed Persistent UEFI Disk (`streamOptimized`, VMware / VirtualBox)
-  5. `nilix-<ver>-x86_64.vhd`            — Pre-installed Persistent UEFI Disk (dynamic VPC/VHD, Hyper-V / Azure)
-  6. `nilix-<ver>-x86_64-netboot.tar.gz` — UEFI PXE / TFTP / HTTP Netboot & Virtual-FAT ESP Bundle
-  7. `nilix-<ver>-x86_64-rootfs.tar.gz`  — Standalone FHS Hybrid-Musl Rootfs Tarball (Container / OCI / Chroot)
-  8. `SHA256SUMS.txt`                    — Sorted SHA-256 checksums for all artifacts
-  9. `RELEASE_MANIFEST.json`             — Structured release manifest (version, commit, artifacts, layout)
+  1. `nilix-<ver>-x86_64.iso`           — UEFI Live & Installer ISO (El Torito + ISO9660/RR/Joliet + hybrid GPT)
+  2. `nilix-<ver>-x86_64-live.img.xz`   — Bootable Raw GPT USB / Disk Live Image (`dd` to USB or bare metal)
+  3. `nilix-<ver>-x86_64.qcow2`         — Pre-installed Persistent UEFI Disk (GPT + FAT32 ESP + Ext3 JBD2, QEMU/KVM)
+  4. `nilix-<ver>-x86_64.vmdk`          — Pre-installed Persistent UEFI Disk (`monolithicSparse` VMDK, VMware/VirtualBox)
+  5. `nilix-<ver>-x86_64.vhd`           — Pre-installed Persistent UEFI Disk (dynamic VPC/VHD, tested with QEMU/KVM VirtIO)
+  6. `nilix-<ver>-x86_64-esp.tar.gz`    — Standalone UEFI ESP / Virtual-FAT Boot Bundle (extract to FAT32 ESP or QEMU `fat:ro:`)
+  7. `nilix-<ver>-x86_64-rootfs.tar.gz` — Standalone FHS Hybrid-Musl Rootfs Tarball (Container / OCI / Chroot)
+  8. `SHA256SUMS.txt`                   — Sorted SHA-256 checksums for all artifacts
+  9. `RELEASE_MANIFEST.json`            — Structured release manifest (version, commit, artifacts, layout)
 
-All timestamps, UUIDs, partition layouts, FAT32/Ext3 metadata, VMDK CID, VHD
-footer metadata, gzip headers, and xz streams are deterministic under
+All timestamps, UUIDs, partition layouts, FAT32/Ext3 metadata (including inode
+ownership and ctime/crtime across e2fsprogs 1.47.0+), VMDK CID, VHD footer
+metadata, gzip headers, and xz streams are deterministic under
 `SOURCE_DATE_EPOCH`.
 """
 from __future__ import annotations
@@ -329,6 +330,83 @@ def stage_installed_rootfs(
     build_live_iso._set_tree_mtime(installed_rootfs, build_epoch)
 
 
+def normalize_ext3_inodes(root_img: Path, build_epoch: int) -> None:
+    """Normalize all allocated Ext3 inodes to uid=0, gid=0, and deterministic timestamps.
+
+    e2fsprogs 1.47.0 (Ubuntu 24.04) copies host `st_ctime`, `st_uid`, and `st_gid`
+    when populating an image via `mke2fs -d`, ignoring `E2FSPROGS_FAKE_TIME` for
+    ctime and applying `root_owner=0:0` only to inode 2. Normalizing the Ext3
+    inode tables directly guarantees root ownership and byte-for-byte
+    reproducibility across builder accounts and e2fsprogs versions.
+    """
+    EXT4_FEATURE_RO_COMPAT_METADATA_CSUM = 0x0400
+    with root_img.open("r+b") as f:
+        f.seek(1024)
+        sb = bytearray(f.read(1024))
+        magic = struct.unpack_from("<H", sb, 56)[0]
+        if magic != 0xEF53:
+            raise RuntimeError(f"invalid ext3 superblock magic {magic:#x} in {root_img}")
+        ro_compat = struct.unpack_from("<I", sb, 100)[0]
+        if ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM:
+            raise RuntimeError("normalize_ext3_inodes does not support metadata_csum images")
+
+        inodes_count = struct.unpack_from("<I", sb, 0)[0]
+        blocks_count = struct.unpack_from("<I", sb, 4)[0]
+        first_data_block = struct.unpack_from("<I", sb, 20)[0]
+        log_block_size = struct.unpack_from("<I", sb, 24)[0]
+        blocks_per_group = struct.unpack_from("<I", sb, 32)[0]
+        inodes_per_group = struct.unpack_from("<I", sb, 40)[0]
+        inode_size = struct.unpack_from("<H", sb, 88)[0]
+        block_size = 1024 << log_block_size
+        if inode_size < 128 or blocks_per_group == 0 or inodes_per_group == 0:
+            raise RuntimeError("invalid ext3 geometry in superblock")
+
+        # Clamp superblock timestamps deterministically as well.
+        epoch_u32 = build_epoch & 0xFFFFFFFF
+        for off in (44, 48, 64, 264):
+            if struct.unpack_from("<I", sb, off)[0] != 0:
+                struct.pack_into("<I", sb, off, epoch_u32)
+        f.seek(1024)
+        f.write(sb)
+
+        num_groups = (blocks_count - first_data_block + blocks_per_group - 1) // blocks_per_group
+        gdt_offset = (first_data_block + 1) * block_size
+        f.seek(gdt_offset)
+        gdt = f.read(num_groups * 32)
+
+        for g in range(num_groups):
+            gd_off = g * 32
+            inode_bitmap_blk = struct.unpack_from("<I", gdt, gd_off + 4)[0]
+            inode_table_blk = struct.unpack_from("<I", gdt, gd_off + 8)[0]
+
+            f.seek(inode_bitmap_blk * block_size)
+            bitmap = f.read((inodes_per_group + 7) // 8)
+
+            group_inodes = min(inodes_per_group, inodes_count - g * inodes_per_group)
+            table_bytes = group_inodes * inode_size
+            table_offset = inode_table_blk * block_size
+            f.seek(table_offset)
+            itable = bytearray(f.read(table_bytes))
+
+            for idx in range(group_inodes):
+                if (bitmap[idx >> 3] & (1 << (idx & 7))) == 0:
+                    continue
+                off = idx * inode_size
+                # uid=0, gid=0 (low + high 16-bit halves)
+                struct.pack_into("<H", itable, off + 2, 0)
+                struct.pack_into("<H", itable, off + 24, 0)
+                struct.pack_into("<H", itable, off + 120, 0)
+                struct.pack_into("<H", itable, off + 122, 0)
+                # atime, ctime, mtime = build_epoch; dtime = 0
+                struct.pack_into("<IIII", itable, off + 8, epoch_u32, epoch_u32, epoch_u32, 0)
+                if inode_size >= 160:
+                    # Clear sub-second / high-bit extras and clamp crtime
+                    struct.pack_into("<IIIII", itable, off + 132, 0, 0, 0, epoch_u32, 0)
+
+            f.seek(table_offset)
+            f.write(itable)
+
+
 def build_installed_ext3_image(
     root_img: Path,
     installed_rootfs: Path,
@@ -379,6 +457,7 @@ def build_installed_ext3_image(
         check=True,
         env=env,
     )
+    normalize_ext3_inodes(root_img, build_epoch)
     if e2fsck:
         subprocess.run([e2fsck, "-fn", str(root_img)], check=True)
 
@@ -530,7 +609,7 @@ def build_all_release_images(
     qcow2_name = f"nilix-{ver}-x86_64.qcow2"
     vmdk_name = f"nilix-{ver}-x86_64.vmdk"
     vhd_name = f"nilix-{ver}-x86_64.vhd"
-    netboot_name = f"nilix-{ver}-x86_64-netboot.tar.gz"
+    esp_bundle_name = f"nilix-{ver}-x86_64-esp.tar.gz"
     rootfs_name = f"nilix-{ver}-x86_64-rootfs.tar.gz"
 
     with tempfile.TemporaryDirectory(prefix="nilix-release-images-") as td:
@@ -695,46 +774,53 @@ def build_all_release_images(
                 "raw",
                 "-O",
                 "vpc",
+                "-o",
+                "force_size=on",
                 str(installed_raw),
                 str(vhd_path),
             ],
             check=True,
         )
         normalize_vhd_deterministic(vhd_path, ver, build_epoch)
-        subprocess.run(
-            [qemu_img, "info", "-f", "vpc", "--output=json", str(vhd_path)],
-            stdout=subprocess.DEVNULL,
-            check=True,
+        vhd_info = json.loads(
+            subprocess.check_output(
+                [qemu_img, "info", "-f", "vpc", "--output=json", str(vhd_path)],
+                text=True,
+            )
         )
+        if vhd_info.get("virtual-size") != disk_layout["total_bytes"]:
+            raise RuntimeError(
+                f"VHD virtual-size {vhd_info.get('virtual-size')} != GPT raw disk bytes {disk_layout['total_bytes']}"
+            )
 
-        # ---- 6. UEFI Netboot / PXE / Virtual-FAT ESP Bundle (-netboot.tar.gz) ----
-        netboot_dir = td_path / "netboot"
-        (netboot_dir / "EFI/BOOT").mkdir(parents=True)
-        (netboot_dir / "loader").mkdir(parents=True)
-        shutil.copyfile(staged_efi, netboot_dir / "EFI/BOOT/BOOTX64.EFI")
-        shutil.copyfile(live_cfg, netboot_dir / "loader/nilix.cfg")
-        shutil.copyfile(staged_kernel, netboot_dir / "kernel.elf")
-        shutil.copyfile(initramfs_cpio, netboot_dir / "initramfs.cpio")
-        (netboot_dir / "README-NETBOOT.txt").write_text(
-            f"Nilix OS {ver} x86_64 UEFI Netboot / Virtual-FAT Bundle\n"
+        # ---- 6. Standalone UEFI ESP / Virtual-FAT Boot Bundle (-esp.tar.gz) ----
+        esp_bundle_dir = td_path / "esp-bundle"
+        (esp_bundle_dir / "EFI/BOOT").mkdir(parents=True)
+        (esp_bundle_dir / "loader").mkdir(parents=True)
+        shutil.copyfile(staged_efi, esp_bundle_dir / "EFI/BOOT/BOOTX64.EFI")
+        shutil.copyfile(live_cfg, esp_bundle_dir / "loader/nilix.cfg")
+        shutil.copyfile(staged_kernel, esp_bundle_dir / "kernel.elf")
+        shutil.copyfile(initramfs_cpio, esp_bundle_dir / "initramfs.cpio")
+        (esp_bundle_dir / "README-ESP.txt").write_text(
+            f"Nilix OS {ver} x86_64 Standalone UEFI ESP / Virtual-FAT Bundle\n"
             "\n"
-            "Contents:\n"
+            "Contents (extract onto any FAT32 UEFI System Partition or boot via QEMU VVFAT):\n"
             "  EFI/BOOT/BOOTX64.EFI  UEFI x86_64 bootloader\n"
             "  loader/nilix.cfg      Boot menu configuration\n"
             "  kernel.elf            Zero-OS/Nilix x86_64 kernel (PIE)\n"
             "  initramfs.cpio        Live FHS hybrid musl initramfs\n"
             "\n"
             "Quick Boot (QEMU Virtual-FAT ESP):\n"
-            "  mkdir -p esp-netboot && tar -xzf nilix-*-netboot.tar.gz -C esp-netboot\n"
+            "  mkdir -p esp-live && tar -xzf nilix-*-esp.tar.gz -C esp-live\n"
             "  qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\\n"
             "    -smp 2 -m 512M -nographic -no-reboot \\\n"
             "    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \\\n"
-            "    -drive file=fat:ro:esp-netboot,format=raw,readonly=on,if=virtio \\\n"
+            "    -drive file=fat:ro:esp-live,format=raw,readonly=on,if=virtio \\\n"
             "    -netdev user,id=net0 -device virtio-net-pci,netdev=net0\n",
             encoding="utf-8",
         )
-        netboot_path = out_dir / netboot_name
-        write_deterministic_tar_gz(netboot_dir, netboot_path, build_epoch)
+        esp_bundle_path = out_dir / esp_bundle_name
+        write_deterministic_tar_gz(esp_bundle_dir, esp_bundle_path, build_epoch)
 
         # ---- 7. Standalone FHS Rootfs Tarball (-rootfs.tar.gz) ----
         rootfs_path = out_dir / rootfs_name
@@ -744,9 +830,9 @@ def build_all_release_images(
             (iso_path, "iso", "uefi-live-installer", "UEFI Live & Installer ISO (El Torito CD-ROM / hybrid GPT)"),
             (live_img_xz_path, "raw-xz", "uefi-live-usb", "Bootable Raw GPT UEFI USB / Disk Live Image (xz-compressed)"),
             (qcow2_path, "qcow2", "uefi-vm-disk", "Pre-installed Persistent UEFI Disk (GPT + FAT32 ESP + Ext3 JBD2, QEMU/KVM/Proxmox/OpenStack)"),
-            (vmdk_path, "vmdk", "uefi-vm-disk", "Pre-installed Persistent UEFI Disk (monolithicSparse VMDK, VMware/VirtualBox)"),
-            (vhd_path, "vhd", "uefi-vm-disk", "Pre-installed Persistent UEFI Disk (dynamic VHD/VPC, Hyper-V/Azure)"),
-            (netboot_path, "tar.gz", "uefi-netboot", "UEFI PXE / TFTP / HTTP Netboot & Virtual-FAT ESP Bundle"),
+            (vmdk_path, "vmdk", "uefi-vm-disk", "Pre-installed Persistent UEFI Disk (monolithicSparse VMDK, VMware/VirtualBox/QEMU)"),
+            (vhd_path, "vhd", "uefi-vm-disk", "Pre-installed Persistent UEFI Disk (dynamic VPC/VHD with exact GPT size, tested with QEMU/KVM VirtIO)"),
+            (esp_bundle_path, "tar.gz", "uefi-esp-bundle", "Standalone UEFI ESP / Virtual-FAT Boot Bundle (extract to FAT32 ESP or boot via QEMU fat:ro:)"),
             (rootfs_path, "tar.gz", "rootfs", "Standalone FHS Hybrid-Musl Rootfs Tarball (Container / OCI / Chroot)"),
         ]
 
