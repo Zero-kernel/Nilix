@@ -378,17 +378,20 @@ jobs:
           # 1. Verify checksums for downloaded files
           sha256sum --ignore-missing -c SHA256SUMS.txt
 
+          # Locate OVMF UEFI firmware (Ubuntu 24.04 ships OVMF_CODE_4M.fd; Fedora/Debian ship OVMF_CODE.fd)
+          OVMF=\$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd 2>/dev/null | head -n1)
+
           # 2. Boot Live & Installer ISO under QEMU/KVM UEFI
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
             -smp 2 -m 512M -nographic -no-reboot \\
-            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
             -cdrom ${ISO_NAME} \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
           # 3. Boot Pre-Installed Persistent QCOW2 VM Disk (GPT + FAT32 ESP + Ext3 JBD2)
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
             -smp 2 -m 512M -nographic -no-reboot \\
-            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
             -drive file=nilix-${RELEASE_VERSION}-x86_64.qcow2,format=qcow2,if=virtio \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
