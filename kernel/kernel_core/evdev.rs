@@ -245,9 +245,6 @@ static EVDEV_CLIENTS: RwLock<[Option<(u64, Weak<EvdevClientInner>)>; MAX_EVDEV_C
 struct EvdevClientInner {
     client_id: u64,
     is_mouse: bool,
-    /// `true` if this `/dev/input/event1` open latched absolute-tablet mode so
-    /// motion codes remain stable even if the USB tablet disconnects while open.
-    abs_mode: bool,
     cursor: AtomicU64,
     /// Per-open clock domain selected via `EVIOCSCLOCKID` (default `CLOCK_REALTIME`).
     clock_id: AtomicI32,
@@ -288,16 +285,11 @@ impl Drop for EvdevClientInner {
                 }
             }
         }
-        // Strictly outside `EVDEV_CLIENTS` lock: release any latched pointer-mode
-        // reference and recompute the effective mode once the last client closes.
+        // Strictly outside `EVDEV_CLIENTS` lock: atomically decrement open
+        // `/dev/input/event1` client count and refresh latched mode only when
+        // the count reaches 0 (single-word CAS prevents stale close overwrites).
         if self.is_mouse {
-            let counter = if self.abs_mode {
-                &OPEN_MOUSE_ABS_CLIENTS
-            } else {
-                &OPEN_MOUSE_REL_CLIENTS
-            };
-            let _ = counter.fetch_sub(1, Ordering::SeqCst);
-            sync_mouse_mode_latched();
+            release_mouse_mode_client();
         }
         // Strictly outside `EVDEV_CLIENTS` lock: detach any epoll watches bound
         // to this open file description and wake clients blocked on grab release.
@@ -339,36 +331,14 @@ impl EvdevEndpoint {
         } else {
             EVDEV_HEAD.load(Ordering::Acquire)
         };
-        let abs_mode = if is_mouse {
-            // Serialize mouse open mode latching under `EVDEV_GRAB_LOCK` so
-            // open clients never observe conflicting ABS vs REL modes.
-            let _mode_guard = EVDEV_GRAB_LOCK.lock();
-            let chosen_abs = if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::Acquire) > 0 {
-                true
-            } else if OPEN_MOUSE_REL_CLIENTS.load(Ordering::Acquire) > 0 {
-                false
-            } else {
-                MOUSE_ABS_TABLET_ATTACHED.load(Ordering::Acquire)
-            };
-            let counter = if chosen_abs {
-                &OPEN_MOUSE_ABS_CLIENTS
-            } else {
-                &OPEN_MOUSE_REL_CLIENTS
-            };
-            counter
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1))
-                .map_err(|_| SyscallError::ENOMEM)?;
-            MOUSE_ABS_MODE_LATCHED.store(chosen_abs, Ordering::SeqCst);
-            chosen_abs
-        } else {
-            false
-        };
+        if is_mouse {
+            acquire_mouse_mode_client()?;
+        }
         // `Arc::try_new` takes `EvdevClientInner` by value and runs its `Drop`
         // (rolling back the open mouse client counter) on allocation failure.
         let inner = Arc::try_new(EvdevClientInner {
             client_id,
             is_mouse,
-            abs_mode,
             cursor: AtomicU64::new(head),
             clock_id: AtomicI32::new(EVDEV_CLOCK_REALTIME),
             revoked: AtomicBool::new(false),
@@ -1315,7 +1285,7 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
     }
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
     let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
-    if MOUSE_ABS_MODE_LATCHED.load(Ordering::Acquire) {
+    if is_mouse_abs_mode_latched() {
         // When `/dev/input/event1` is in absolute mode (either a USB tablet is
         // attached or an open client latched absolute capabilities), advertise
         // `ABS_X`/`ABS_Y` (and `REL_WHEEL`) rather than `REL_X`/`REL_Y`. Translate
@@ -1409,40 +1379,97 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
     push_mouse_packet_for_source_irq(0, buttons, dx, dy, wheel);
 }
 
-static MOUSE_ABS_TABLET_ATTACHED: AtomicBool = AtomicBool::new(false);
-static MOUSE_ABS_MODE_LATCHED: AtomicBool = AtomicBool::new(false);
-static OPEN_MOUSE_ABS_CLIENTS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static OPEN_MOUSE_REL_CLIENTS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+/// Single-word atomic state packing `/dev/input/event1` hardware attachment,
+/// latched client capability mode, and open mouse client count so open, close,
+/// hot-plug, and unplug transitions are strictly linearizable with zero stale
+/// overwrites:
+///   bit  0     : `tablet_attached` (physical USB tablet presence)
+///   bit  1     : `latched_abs` (active capability mode for `/dev/input/event1`)
+///   bits 2..32 : `open_clients` (number of open `/dev/input/event1` clients)
+const MOUSE_MODE_ATTACHED_BIT: u64 = 1 << 0;
+const MOUSE_MODE_LATCHED_ABS_BIT: u64 = 1 << 1;
+const MOUSE_MODE_OPEN_SHIFT: u32 = 2;
+const MOUSE_MODE_OPEN_MAX: u64 = 0x3FFF_FFFF;
+static MOUSE_MODE_STATE: AtomicU64 = AtomicU64::new(0);
 static MOUSE_LAST_ABS_X: AtomicI32 = AtomicI32::new(ABS_TABLET_MAX / 2);
 static MOUSE_LAST_ABS_Y: AtomicI32 = AtomicI32::new(ABS_TABLET_MAX / 2);
 
 #[inline]
-fn sync_mouse_mode_latched() {
-    let desired = if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::SeqCst) > 0 {
-        true
-    } else if OPEN_MOUSE_REL_CLIENTS.load(Ordering::SeqCst) > 0 {
-        false
-    } else {
-        MOUSE_ABS_TABLET_ATTACHED.load(Ordering::SeqCst)
-    };
-    MOUSE_ABS_MODE_LATCHED.store(desired, Ordering::SeqCst);
-    // Dekker re-check against concurrent open/close transitions.
-    if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::SeqCst) > 0 {
-        MOUSE_ABS_MODE_LATCHED.store(true, Ordering::Release);
-    } else if OPEN_MOUSE_REL_CLIENTS.load(Ordering::SeqCst) > 0 {
-        MOUSE_ABS_MODE_LATCHED.store(false, Ordering::Release);
-    }
+fn is_mouse_abs_mode_latched() -> bool {
+    (MOUSE_MODE_STATE.load(Ordering::Acquire) & MOUSE_MODE_LATCHED_ABS_BIT) != 0
+}
+
+fn acquire_mouse_mode_client() -> Result<(), SyscallError> {
+    MOUSE_MODE_STATE
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            let open = cur >> MOUSE_MODE_OPEN_SHIFT;
+            if open >= MOUSE_MODE_OPEN_MAX {
+                return None;
+            }
+            let next_open = open.checked_add(1)?;
+            let attached = (cur & MOUSE_MODE_ATTACHED_BIT) != 0;
+            let latched = if open > 0 {
+                (cur & MOUSE_MODE_LATCHED_ABS_BIT) != 0
+            } else {
+                attached
+            };
+            Some(
+                (next_open << MOUSE_MODE_OPEN_SHIFT)
+                    | if latched {
+                        MOUSE_MODE_LATCHED_ABS_BIT
+                    } else {
+                        0
+                    }
+                    | if attached { MOUSE_MODE_ATTACHED_BIT } else { 0 },
+            )
+        })
+        .map(|_| ())
+        .map_err(|_| SyscallError::ENOMEM)
+}
+
+fn release_mouse_mode_client() {
+    let _ = MOUSE_MODE_STATE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        let open = cur >> MOUSE_MODE_OPEN_SHIFT;
+        let next_open = open.saturating_sub(1);
+        let attached = (cur & MOUSE_MODE_ATTACHED_BIT) != 0;
+        let latched = if next_open > 0 {
+            (cur & MOUSE_MODE_LATCHED_ABS_BIT) != 0
+        } else {
+            attached
+        };
+        Some(
+            (next_open << MOUSE_MODE_OPEN_SHIFT)
+                | if latched {
+                    MOUSE_MODE_LATCHED_ABS_BIT
+                } else {
+                    0
+                }
+                | if attached { MOUSE_MODE_ATTACHED_BIT } else { 0 },
+        )
+    });
 }
 
 /// Record whether an absolute USB HID tablet is currently attached to `/dev/input/event1`.
-/// While any open `/dev/input/event1` client has latched either absolute or relative
-/// mode, keep `MOUSE_ABS_MODE_LATCHED` pinned until the last open client closes so
-/// advertised motion codes never change mid-session on hot-plug or disconnect.
+/// While any open `/dev/input/event1` client is active (`open_clients > 0`), the
+/// latched capability mode stays pinned until the last open client closes.
 pub fn set_abs_tablet_attached(attached: bool) {
-    MOUSE_ABS_TABLET_ATTACHED.store(attached, Ordering::SeqCst);
-    sync_mouse_mode_latched();
+    let _ = MOUSE_MODE_STATE.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        let open = cur >> MOUSE_MODE_OPEN_SHIFT;
+        let latched = if open > 0 {
+            (cur & MOUSE_MODE_LATCHED_ABS_BIT) != 0
+        } else {
+            attached
+        };
+        Some(
+            (open << MOUSE_MODE_OPEN_SHIFT)
+                | if latched {
+                    MOUSE_MODE_LATCHED_ABS_BIT
+                } else {
+                    0
+                }
+                | if attached { MOUSE_MODE_ATTACHED_BIT } else { 0 },
+        )
+    });
 }
 
 /// Lock-free per-source stash for tablet packets that arrive while
@@ -1483,12 +1510,30 @@ fn unpack_tablet_packet(packed: u64) -> (u16, u8, u16, u16, i8) {
 }
 
 fn stash_pending_tablet_packet_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
-    let packed = pack_tablet_packet(source_key, buttons, x, y, wheel);
     let mut free_idx: Option<usize> = None;
     for (idx, slot) in PENDING_TABLET_PACKETS.iter().enumerate() {
-        let cur = slot.load(Ordering::Acquire);
+        let mut cur = slot.load(Ordering::Acquire);
         if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
-            slot.store(packed, Ordering::Release);
+            loop {
+                let merged_wheel =
+                    if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
+                        let (_, _, _, _, old_wheel) = unpack_tablet_packet(cur);
+                        old_wheel.saturating_add(wheel)
+                    } else {
+                        wheel
+                    };
+                let packed = pack_tablet_packet(source_key, buttons, x, y, merged_wheel);
+                match slot.compare_exchange_weak(cur, packed, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        cur = actual;
+                        if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 != source_key
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
             PENDING_TABLET_EVENTS.store(true, Ordering::Release);
             crate::scheduler_hook::request_soft_progress_from_irq();
             crate::scheduler_hook::notify_deferred_work(
@@ -1501,22 +1546,48 @@ fn stash_pending_tablet_packet_irq(source_key: u16, buttons: u8, x: u16, y: u16,
         }
     }
     let idx = free_idx.unwrap_or((source_key as usize) % MAX_PENDING_TABLET_SOURCES);
-    PENDING_TABLET_PACKETS[idx].store(packed, Ordering::Release);
+    let slot = &PENDING_TABLET_PACKETS[idx];
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        let merged_wheel =
+            if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
+                let (_, _, _, _, old_wheel) = unpack_tablet_packet(cur);
+                old_wheel.saturating_add(wheel)
+            } else {
+                wheel
+            };
+        let packed = pack_tablet_packet(source_key, buttons, x, y, merged_wheel);
+        match slot.compare_exchange_weak(cur, packed, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
     PENDING_TABLET_EVENTS.store(true, Ordering::Release);
     crate::scheduler_hook::request_soft_progress_from_irq();
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
 }
 
-fn clear_pending_tablet_source(source_key: u16) {
+/// Atomically drain any stashed pending tablet packet for `source_key` and return
+/// its accumulated relative wheel delta so coalesced motion never drops scroll ticks.
+fn take_pending_tablet_wheel(source_key: u16) -> i8 {
     if !PENDING_TABLET_EVENTS.load(Ordering::Acquire) {
-        return;
+        return 0;
     }
+    let mut wheel_acc = 0i8;
     for slot in &PENDING_TABLET_PACKETS {
-        let cur = slot.load(Ordering::Acquire);
-        if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
-            let _ = slot.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Relaxed);
+        let mut cur = slot.load(Ordering::Acquire);
+        while (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
+            match slot.compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(prev) => {
+                    let (_, _, _, _, w) = unpack_tablet_packet(prev);
+                    wheel_acc = wheel_acc.saturating_add(w);
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
+    wheel_acc
 }
 
 /// Purge every stashed tablet packet belonging to disconnected xHCI `slot_id`
@@ -1580,7 +1651,7 @@ fn apply_tablet_packet_locked(
     let ay = (y as i32).clamp(0, ABS_TABLET_MAX);
     let prev_x = MOUSE_LAST_ABS_X.swap(ax, Ordering::AcqRel);
     let prev_y = MOUSE_LAST_ABS_Y.swap(ay, Ordering::AcqRel);
-    if MOUSE_ABS_MODE_LATCHED.load(Ordering::Acquire) {
+    if is_mouse_abs_mode_latched() {
         if ax != prev_x {
             publish_mouse_event_locked(InputEvent {
                 tv_sec,
@@ -1687,8 +1758,7 @@ fn drain_pending_tablet_packets_locked(
 /// If either mouse lock is contended, retains the latest per-source tablet state
 /// atomically and schedules a deferred drain so button releases are never lost.
 pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
-    MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::SeqCst);
-    sync_mouse_mode_latched();
+    set_abs_tablet_attached(true);
     let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
         stash_pending_tablet_packet_irq(source_key, buttons, x, y, wheel);
         return;
@@ -1700,11 +1770,19 @@ pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y
     if has_pending_mouse_disconnects() {
         drain_pending_mouse_disconnects_locked(&mut table, false);
     }
-    clear_pending_tablet_source(source_key);
+    let stashed_wheel = take_pending_tablet_wheel(source_key);
     if PENDING_TABLET_EVENTS.load(Ordering::Acquire) {
         drain_pending_tablet_packets_locked(&mut table, false);
     }
-    apply_tablet_packet_locked(&mut table, source_key, buttons, x, y, wheel, false);
+    apply_tablet_packet_locked(
+        &mut table,
+        source_key,
+        buttons,
+        x,
+        y,
+        wheel.saturating_add(stashed_wheel),
+        false,
+    );
 }
 
 /// Remove every tracked USB HID mouse source belonging to disconnected xHCI
@@ -1928,7 +2006,7 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
         }
         (2, 0x20..=0x3F) => {
             let ev_type = (nr - 0x20) as u16;
-            let abs_attached = MOUSE_ABS_MODE_LATCHED.load(Ordering::Acquire);
+            let abs_attached = is_mouse_abs_mode_latched();
             let mut bits = [0u8; 96];
             match ev_type {
                 0 => {

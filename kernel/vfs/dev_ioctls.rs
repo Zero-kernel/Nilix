@@ -483,7 +483,6 @@ impl FbCmapState {
 }
 
 static FB_CMAP_STATE: spin::Mutex<FbCmapState> = spin::Mutex::new(FbCmapState::identity());
-static VT_KB_MODE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(K_XLATE);
 static VT_MODE_STATE: spin::Mutex<[u8; 8]> = spin::Mutex::new([VT_AUTO, 0, 0, 0, 0, 0, 0, 0]);
 
 pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
@@ -520,7 +519,7 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
-            let mode: i32 = VT_KB_MODE.load(core::sync::atomic::Ordering::Acquire);
+            let mode: i32 = drivers::keyboard::console_kb_mode();
             copy_to_user_safe(arg as *mut u8, &mode.to_le_bytes())
                 .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -530,8 +529,7 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let mode = arg as i32;
             match mode {
                 K_XLATE | K_UNICODE | K_OFF => {
-                    VT_KB_MODE.store(mode, core::sync::atomic::Ordering::Release);
-                    drivers::keyboard::set_console_translation_off(mode == K_OFF);
+                    drivers::keyboard::set_console_kb_mode(mode);
                     Ok(0)
                 }
                 K_RAW | K_MEDIUMRAW => Err(SyscallError::EOPNOTSUPP),

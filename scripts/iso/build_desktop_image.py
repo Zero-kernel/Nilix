@@ -537,8 +537,19 @@ def _apk_sha1_token(data: bytes) -> str:
     return "Q1" + base64.b64encode(hashlib.sha1(data).digest()).decode("ascii")
 
 
-def initialize_apk_database(rootfs: Path, edition: str) -> None:
-    """Initialize `/etc/apk` and `/lib/apk/db/installed` for the staged Alpine packages."""
+APK_CONTROL_SCRIPTS = (
+    ".pre-install",
+    ".post-install",
+    ".pre-deinstall",
+    ".post-deinstall",
+    ".pre-upgrade",
+    ".post-upgrade",
+    ".trigger",
+)
+
+
+def initialize_apk_database(rootfs: Path, edition: str, build_epoch: int) -> None:
+    """Initialize `/etc/apk` and `/lib/apk/db/{installed,triggers,scripts.tar}` for staged Alpine packages."""
     cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
     mirror = fetch_alpine_sysroot.DEFAULT_MIRROR
     branch = fetch_alpine_sysroot.DEFAULT_ALPINE_BRANCH
@@ -560,10 +571,10 @@ def initialize_apk_database(rootfs: Path, edition: str) -> None:
     )
     _write_text(rootfs / "etc/apk/world", "\n".join(sorted(set(roots))) + "\n")
     (db_dir / "lock").write_bytes(b"")
-    (db_dir / "triggers").write_bytes(b"")
-    (db_dir / "scripts.tar").write_bytes(b"")
 
     stanzas: list[str] = []
+    trigger_lines: list[str] = []
+    script_entries: list[tuple[str, int, bytes]] = []
     for meta in resolved:
         lines: list[str] = []
         for field in APK_INDEX_FIELD_ORDER:
@@ -576,8 +587,38 @@ def initialize_apk_database(rootfs: Path, edition: str) -> None:
         dir_modes: dict[str, int] = {}
         if apk_path.is_file():
             streams = fetch_alpine_sysroot.iter_gzip_streams(apk_path.read_bytes())
-            # In Alpine v2 .apk archives, earlier gzip members hold .SIGN.* and .PKGINFO/.post-*;
+            # Earlier gzip members hold .SIGN.* and the control tarball (.PKGINFO + scripts/triggers);
             # the final gzip member is the payload filesystem tarball.
+            control_streams = streams[:-1] if len(streams) >= 2 else []
+            for cstream in control_streams:
+                with tarfile.open(fileobj=io.BytesIO(cstream), mode="r:") as ctf:
+                    for cm in ctf.getmembers():
+                        cname = cm.name
+                        while cname.startswith("./"):
+                            cname = cname[2:]
+                        cname = cname.lstrip("/")
+                        if cname == ".PKGINFO" and cm.isfile():
+                            fobj = ctf.extractfile(cm)
+                            if fobj is not None:
+                                pkginfo = fobj.read().decode("utf-8", errors="replace")
+                                pkg_triggers: list[str] = []
+                                for pline in pkginfo.splitlines():
+                                    if pline.startswith("triggers ="):
+                                        rhs = pline.split("=", 1)[1].strip()
+                                        if rhs:
+                                            pkg_triggers.extend(rhs.split())
+                                if pkg_triggers and meta.get("C"):
+                                    trigger_lines.append(
+                                        f"{meta['C']} {' '.join(pkg_triggers)}\n"
+                                    )
+                        elif cname in APK_CONTROL_SCRIPTS and cm.isfile() and meta.get("C"):
+                            fobj = ctf.extractfile(cm)
+                            if fobj is not None:
+                                entry_name = f"{meta['P']}-{meta['V']}.{meta['C']}{cname}"
+                                script_entries.append(
+                                    (entry_name, (cm.mode & 0o7777) or 0o755, fobj.read())
+                                )
+
             data_streams = [streams[-1]] if streams else []
             for stream in data_streams:
                 with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as tf:
@@ -631,6 +672,20 @@ def initialize_apk_database(rootfs: Path, edition: str) -> None:
         stanzas.append("\n".join(lines))
 
     _write_text(db_dir / "installed", "\n\n".join(stanzas) + "\n\n")
+    _write_text(db_dir / "triggers", "".join(sorted(trigger_lines)))
+    scripts_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=scripts_tar_buf, mode="w:", format=tarfile.USTAR_FORMAT) as stf:
+        for entry_name, mode, payload in sorted(script_entries, key=lambda item: item[0]):
+            ti = tarfile.TarInfo(name=entry_name)
+            ti.size = len(payload)
+            ti.mode = mode
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            ti.mtime = build_epoch
+            stf.addfile(ti, io.BytesIO(payload))
+    (db_dir / "scripts.tar").write_bytes(scripts_tar_buf.getvalue())
 
 
 def build_edition_images(
@@ -684,7 +739,7 @@ def build_edition_images(
         configure_edition_rootfs(
             rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
         )
-        initialize_apk_database(rootfs, edition)
+        initialize_apk_database(rootfs, edition, build_epoch)
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
         # Build FAT32 ESP partition (48 MiB)

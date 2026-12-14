@@ -28,7 +28,7 @@
 //! let bytes_read = keyboard::read_buf(&mut buffer);
 //! ```
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use spin::Mutex;
 
@@ -415,37 +415,57 @@ static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Suppressed when the active VT keyboard mode is `K_OFF` (`KDSKBMODE`).
 /// Evdev input and serial console input remain active while PS/2 console
 /// scancode-to-ASCII translation is muted.
-static CONSOLE_TRANSLATION_OFF: AtomicBool = AtomicBool::new(false);
+/// Linux console keyboard modes shared between `KDGKBMODE`/`KDSKBMODE` and IRQ decoding.
+pub const KB_MODE_XLATE: i32 = 1;
+pub const KB_MODE_UNICODE: i32 = 3;
+pub const KB_MODE_OFF: i32 = 4;
 
-/// Enable or disable PS/2 scancode-to-console ASCII translation (`K_OFF`).
-/// Clears transient held modifier state (`shift_pressed`, `ctrl_pressed`) under
-/// `KEYBOARD_BUFFER` so releasing modifiers while in `K_OFF` cannot leave them
-/// stuck when returning to `K_XLATE`.
+/// Single source of truth for the active VT keyboard mode (`KDSKBMODE`/`KDGKBMODE`).
+/// Updated exclusively under `KEYBOARD_BUFFER` so SMP callers never observe a
+/// mismatch between `KDGKBMODE` and PS/2 scancode-to-ASCII translation.
+static CONSOLE_KB_MODE: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(KB_MODE_XLATE);
+
+/// Update the active VT keyboard mode atomically under `KEYBOARD_BUFFER` and
+/// clear transient held modifiers (`shift_pressed`, `ctrl_pressed`) so releasing
+/// modifiers while in `K_OFF` cannot leave them stuck on return to `K_XLATE`.
 #[inline]
-pub fn set_console_translation_off(off: bool) {
+pub fn set_console_kb_mode(mode: i32) {
     with_buffer(|buffer| {
-        CONSOLE_TRANSLATION_OFF.store(off, Ordering::Release);
+        CONSOLE_KB_MODE.store(mode, Ordering::Release);
         buffer.shift_pressed = false;
         buffer.ctrl_pressed = false;
     });
 }
 
+/// Read the active VT keyboard mode (`KDGKBMODE`).
+#[inline]
+pub fn console_kb_mode() -> i32 {
+    CONSOLE_KB_MODE.load(Ordering::Acquire)
+}
+
+/// Enable or disable PS/2 scancode-to-console ASCII translation (`K_OFF`).
+#[inline]
+pub fn set_console_translation_off(off: bool) {
+    set_console_kb_mode(if off { KB_MODE_OFF } else { KB_MODE_XLATE });
+}
+
 /// Returns true when PS/2 scancode-to-console translation is muted (`K_OFF`).
 #[inline]
 pub fn is_console_translation_off() -> bool {
-    CONSOLE_TRANSLATION_OFF.load(Ordering::Acquire)
+    CONSOLE_KB_MODE.load(Ordering::Acquire) == KB_MODE_OFF
 }
 
 #[inline]
 pub fn push_scancode(scancode: u8) {
-    if CONSOLE_TRANSLATION_OFF.load(Ordering::Acquire) {
+    if CONSOLE_KB_MODE.load(Ordering::Acquire) == KB_MODE_OFF {
         return;
     }
     // IRQ exclusion stays explicit at the API boundary (in
     // `with_buffer`). Hardware enters with IF=0, but callers/tests may invoke
     // this helper from a soft-interrupt path where that is not guaranteed.
     with_buffer(|buffer| {
-        if !CONSOLE_TRANSLATION_OFF.load(Ordering::Acquire) {
+        if CONSOLE_KB_MODE.load(Ordering::Acquire) != KB_MODE_OFF {
             buffer.process_scancode(scancode);
         }
     });

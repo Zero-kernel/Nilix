@@ -1675,6 +1675,7 @@ struct DrmEventQueue {
 struct DrmEventRing {
     count: core::sync::atomic::AtomicU32,
     read_in_flight: core::sync::atomic::AtomicBool,
+    io_error: core::sync::atomic::AtomicBool,
     queue: spin::Mutex<DrmEventQueue>,
 }
 
@@ -1691,6 +1692,7 @@ impl DrmEventRing {
         Self {
             count: core::sync::atomic::AtomicU32::new(0),
             read_in_flight: core::sync::atomic::AtomicBool::new(false),
+            io_error: core::sync::atomic::AtomicBool::new(false),
             queue: spin::Mutex::new(DrmEventQueue {
                 buf: [[0u8; 32]; 16],
                 head: 0,
@@ -1766,6 +1768,18 @@ pub(crate) struct DrmEventReservation {
 impl DrmEventReservation {
     pub(crate) fn commit(mut self, ev: [u8; 32]) {
         self.ring.commit_reserved(ev);
+        self.committed = true;
+        kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
+            self.owner_id,
+        ));
+    }
+
+    /// Surface a deferred scanout failure (`EIO`) to a waiting client so
+    /// `poll`/`epoll` report `POLLERR` and `read()` returns `EIO` instead of
+    /// blocking indefinitely after a failed VirtIO-GPU/GOP flip.
+    pub(crate) fn fail(mut self) {
+        self.ring.cancel_reserved();
+        self.ring.io_error.store(true, Ordering::Release);
         self.committed = true;
         kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DrmClient(
             self.owner_id,
@@ -2137,8 +2151,8 @@ fn complete_pending_flip_locked() {
         drm.page_flip_master_owned(flip.owner_id, flip.fb_id)
     })
     .is_ok();
-    if presented {
-        if let Some(reservation) = flip.reservation {
+    if let Some(reservation) = flip.reservation {
+        if presented {
             let (cur_seq, _) = drm_vblank_seq_and_ts(kernel_core::time::monotonic_ns());
             let seq = cur_seq.max(flip.due_seq);
             let ts_ns = drm_vblank_ts_for_seq(seq);
@@ -2153,6 +2167,8 @@ fn complete_pending_flip_locked() {
             ev[24..28].copy_from_slice(&seq.to_le_bytes());
             ev[28..32].copy_from_slice(&flip.crtc_id.to_le_bytes());
             reservation.commit(ev);
+        } else {
+            reservation.fail();
         }
     }
 }
@@ -2362,7 +2378,12 @@ pub(crate) fn drm_card_read_events_with_commit(
                 res?;
                 return Ok(peeked);
             }
+            let had_io_err = client.events.io_error.swap(false, Ordering::AcqRel);
             drop(read_guard);
+            if had_io_err {
+                kernel_core::wait_key::notify_wait_key(wk);
+                return Err(SyscallError::EIO);
+            }
             if nonblock {
                 return Err(SyscallError::EAGAIN);
             }
@@ -2375,7 +2396,9 @@ pub(crate) fn drm_card_read_events_with_commit(
         }
         if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk]) {
             wait_guard.prepare_scan();
-            if client.events.has_events() && !client.events.read_in_flight.load(Ordering::Acquire) {
+            if (client.events.has_events() || client.events.io_error.load(Ordering::Acquire))
+                && !client.events.read_in_flight.load(Ordering::Acquire)
+            {
                 continue;
             }
             if has_sig() {
@@ -2395,11 +2418,12 @@ pub(crate) fn drm_client_poll_arm(inode: &dyn Inode) -> Option<kernel_core::poll
     let client = inode.as_any().downcast_ref::<DrmClientInode>()?;
     unsafe fn probe_drm_events(ptr: *const ()) -> kernel_core::poll::PollStatus {
         let ring = unsafe { &*(ptr as *const DrmEventRing) };
+        let has_err = ring.io_error.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
-            readable: ring.has_events(),
+            readable: ring.has_events() || has_err,
             writable: false,
             hup: false,
-            err: false,
+            err: has_err,
             rdhup: false,
         }
     }

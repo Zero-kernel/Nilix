@@ -2449,20 +2449,63 @@ pub fn send_unix_message(
                                 } else {
                                     let mut msg =
                                         pending_msg.take().expect("pending_msg moved once");
-                                    while msg.data.len() > send_len {
-                                        let _ = msg.data.pop();
-                                    }
-                                    match t.rx_queue.try_push_back(msg) {
-                                        Ok(()) => {
-                                            t.queued_bytes =
-                                                t.queued_bytes.saturating_add(send_len);
-                                            target.sync_slow_flag(&t);
-                                            TryPushOutcome::Pushed(send_len)
+                                    let shrink_ok = if send_len < msg.data.len() {
+                                        // Reallocate short stream prefixes to exact size so the
+                                        // original 64 KiB backing and owner charge are released
+                                        // immediately rather than retained per queued chunk.
+                                        if send_len == 0 {
+                                            msg.data.clear();
+                                            true
+                                        } else if let Ok(shrunk) = AdmittedVec::try_copy_from_slice(
+                                            HeapClass::SocketPayload,
+                                            &msg.data.as_slice()[..send_len],
+                                        ) {
+                                            msg.data = shrunk;
+                                            true
+                                        } else if send_len <= 4096 {
+                                            let mut stack_buf = [0u8; 4096];
+                                            stack_buf[..send_len]
+                                                .copy_from_slice(&msg.data.as_slice()[..send_len]);
+                                            let old = core::mem::replace(
+                                                &mut msg.data,
+                                                AdmittedVec::new(HeapClass::SocketPayload),
+                                            );
+                                            drop(old);
+                                            match AdmittedVec::try_copy_from_slice(
+                                                HeapClass::SocketPayload,
+                                                &stack_buf[..send_len],
+                                            ) {
+                                                Ok(shrunk) => {
+                                                    msg.data = shrunk;
+                                                    true
+                                                }
+                                                Err(_) => false,
+                                            }
+                                        } else {
+                                            false
                                         }
-                                        Err((_err, returned)) => {
-                                            pending_msg = Some(returned);
-                                            target.sync_slow_flag(&t);
-                                            TryPushOutcome::Err(SyscallError::ENOMEM)
+                                    } else {
+                                        true
+                                    };
+                                    if !shrink_ok {
+                                        // Restore `msg` so any SCM_RIGHTS FDs drop strictly
+                                        // outside `target.inner.lock()` and `SCM_RIGHTS_GRAPH_LOCK`.
+                                        pending_msg = Some(msg);
+                                        target.sync_slow_flag(&t);
+                                        TryPushOutcome::Err(SyscallError::ENOMEM)
+                                    } else {
+                                        match t.rx_queue.try_push_back(msg) {
+                                            Ok(()) => {
+                                                t.queued_bytes =
+                                                    t.queued_bytes.saturating_add(send_len);
+                                                target.sync_slow_flag(&t);
+                                                TryPushOutcome::Pushed(send_len)
+                                            }
+                                            Err((_err, returned)) => {
+                                                pending_msg = Some(returned);
+                                                target.sync_slow_flag(&t);
+                                                TryPushOutcome::Err(SyscallError::ENOMEM)
+                                            }
                                         }
                                     }
                                 }
