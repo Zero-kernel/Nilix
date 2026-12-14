@@ -492,14 +492,14 @@ editions-all: edition-base edition-x11 edition-wayland
 
 run-desktop-x11: edition-x11
 	@echo "=== Launching Nilix OS X11 Desktop Edition in KVM GTK ==="
-	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 2G -snapshot \
 		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
 		-drive file="build/edition-x11/nilix-$(NILIX_VERSION)-x11-x86_64.img",format=raw,if=virtio \
 		-device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
 
 run-desktop-wayland: edition-wayland
 	@echo "=== Launching Nilix OS Wayland Desktop Edition in KVM GTK ==="
-	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 2G \
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 2G -snapshot \
 		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
 		-drive file="build/edition-wayland/nilix-$(NILIX_VERSION)-wayland-x86_64.img",format=raw,if=virtio \
 		-device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio

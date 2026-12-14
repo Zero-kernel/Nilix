@@ -341,9 +341,103 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
-        FBIOGETCMAP | FBIOPUTCMAP => {
+        FBIOGETCMAP => {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
+            }
+            // struct fb_cmap (40 bytes on x86_64):
+            //   0: start(u32), 4: len(u32), 8: red(*u16), 16: green(*u16),
+            //  24: blue(*u16), 32: transp(*u16)
+            let mut raw = [0u8; 40];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let start = get_u32(&raw, 0) as usize;
+            let len = get_u32(&raw, 4) as usize;
+            let red_ptr = get_u64(&raw, 8);
+            let green_ptr = get_u64(&raw, 16);
+            let blue_ptr = get_u64(&raw, 24);
+            let transp_ptr = get_u64(&raw, 32);
+            let end = start.checked_add(len).ok_or(SyscallError::EINVAL)?;
+            if end > FB_CMAP_ENTRIES {
+                return Err(SyscallError::EINVAL);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            let (mut red_b, mut green_b, mut blue_b, mut transp_b) =
+                ([0u8; 512], [0u8; 512], [0u8; 512], [0u8; 512]);
+            {
+                let cmap = FB_CMAP_STATE.lock();
+                for i in 0..len {
+                    let off = i * 2;
+                    red_b[off..off + 2].copy_from_slice(&cmap.red[start + i].to_le_bytes());
+                    green_b[off..off + 2].copy_from_slice(&cmap.green[start + i].to_le_bytes());
+                    blue_b[off..off + 2].copy_from_slice(&cmap.blue[start + i].to_le_bytes());
+                    transp_b[off..off + 2].copy_from_slice(&cmap.transp[start + i].to_le_bytes());
+                }
+            }
+            let byte_len = len * 2;
+            if red_ptr != 0 {
+                copy_to_user_safe(red_ptr as *mut u8, &red_b[..byte_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            if green_ptr != 0 {
+                copy_to_user_safe(green_ptr as *mut u8, &green_b[..byte_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            if blue_ptr != 0 {
+                copy_to_user_safe(blue_ptr as *mut u8, &blue_b[..byte_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            if transp_ptr != 0 {
+                copy_to_user_safe(transp_ptr as *mut u8, &transp_b[..byte_len])
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            Ok(0)
+        }
+        FBIOPUTCMAP => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let mut raw = [0u8; 40];
+            copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
+            let start = get_u32(&raw, 0) as usize;
+            let len = get_u32(&raw, 4) as usize;
+            let red_ptr = get_u64(&raw, 8);
+            let green_ptr = get_u64(&raw, 16);
+            let blue_ptr = get_u64(&raw, 24);
+            let transp_ptr = get_u64(&raw, 32);
+            let end = start.checked_add(len).ok_or(SyscallError::EINVAL)?;
+            if end > FB_CMAP_ENTRIES {
+                return Err(SyscallError::EINVAL);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            if red_ptr == 0 || green_ptr == 0 || blue_ptr == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let byte_len = len * 2;
+            let (mut red_b, mut green_b, mut blue_b, mut transp_b) =
+                ([0u8; 512], [0u8; 512], [0u8; 512], [0u8; 512]);
+            copy_from_user_safe(&mut red_b[..byte_len], red_ptr as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            copy_from_user_safe(&mut green_b[..byte_len], green_ptr as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            copy_from_user_safe(&mut blue_b[..byte_len], blue_ptr as *const u8)
+                .map_err(|_| SyscallError::EFAULT)?;
+            if transp_ptr != 0 {
+                copy_from_user_safe(&mut transp_b[..byte_len], transp_ptr as *const u8)
+                    .map_err(|_| SyscallError::EFAULT)?;
+            }
+            let mut cmap = FB_CMAP_STATE.lock();
+            for i in 0..len {
+                let off = i * 2;
+                cmap.red[start + i] = u16::from_le_bytes([red_b[off], red_b[off + 1]]);
+                cmap.green[start + i] = u16::from_le_bytes([green_b[off], green_b[off + 1]]);
+                cmap.blue[start + i] = u16::from_le_bytes([blue_b[off], blue_b[off + 1]]);
+                if transp_ptr != 0 {
+                    cmap.transp[start + i] = u16::from_le_bytes([transp_b[off], transp_b[off + 1]]);
+                }
             }
             Ok(0)
         }
@@ -357,6 +451,38 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     }
 }
 
+const FB_CMAP_ENTRIES: usize = 256;
+
+struct FbCmapState {
+    red: [u16; FB_CMAP_ENTRIES],
+    green: [u16; FB_CMAP_ENTRIES],
+    blue: [u16; FB_CMAP_ENTRIES],
+    transp: [u16; FB_CMAP_ENTRIES],
+}
+
+impl FbCmapState {
+    const fn identity() -> Self {
+        let mut red = [0u16; FB_CMAP_ENTRIES];
+        let mut green = [0u16; FB_CMAP_ENTRIES];
+        let mut blue = [0u16; FB_CMAP_ENTRIES];
+        let mut i = 0usize;
+        while i < FB_CMAP_ENTRIES {
+            let v = (i as u16) * 0x0101;
+            red[i] = v;
+            green[i] = v;
+            blue[i] = v;
+            i += 1;
+        }
+        Self {
+            red,
+            green,
+            blue,
+            transp: [0u16; FB_CMAP_ENTRIES],
+        }
+    }
+}
+
+static FB_CMAP_STATE: spin::Mutex<FbCmapState> = spin::Mutex::new(FbCmapState::identity());
 static VT_KB_MODE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(K_XLATE);
 static VT_MODE_STATE: spin::Mutex<[u8; 8]> = spin::Mutex::new([VT_AUTO, 0, 0, 0, 0, 0, 0, 0]);
 
@@ -622,8 +748,19 @@ fn dispatch_drm_ioctl_inner(
             let cap = get_u64(&raw, 0);
             let value = get_u64(&raw, 8);
             match cap {
-                2 | 4 => {
-                    // UNIVERSAL_PLANES (2), ASPECT_RATIO (4)
+                2 => {
+                    // UNIVERSAL_PLANES (2)
+                    if value <= 1 {
+                        if let Some(inode) = client_inode {
+                            crate::devfs::drm_card_set_universal_planes(inode, value != 0);
+                        }
+                        Ok(0)
+                    } else {
+                        Err(SyscallError::EINVAL)
+                    }
+                }
+                4 => {
+                    // ASPECT_RATIO (4)
                     if value <= 1 {
                         Ok(0)
                     } else {
@@ -1022,9 +1159,10 @@ fn dispatch_drm_ioctl_inner(
             let height = get_u32(&raw, 8);
             let pitch = get_u32(&raw, 12);
             let bpp = get_u32(&raw, 16);
+            let depth = get_u32(&raw, 20);
             let handle = get_u32(&raw, 24);
             let fb_id = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.add_fb_owned(owner_id, handle, width, height, pitch, bpp)
+                drm.add_fb_with_depth_owned(owner_id, handle, width, height, pitch, bpp, depth)
             })
             .map_err(|_| SyscallError::EINVAL)?;
             put_u32(&mut raw, 0, fb_id);
@@ -1054,11 +1192,15 @@ fn dispatch_drm_ioctl_inner(
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let ptr = get_u64(&raw, 0);
             let cap = get_u32(&raw, 8);
-            if ptr != 0 && cap >= 1 {
-                copy_to_user_safe(ptr as *mut u8, &DRM_PRIMARY_PLANE_ID.to_le_bytes())
-                    .map_err(|_| SyscallError::EFAULT)?;
+            if client_inode.is_some_and(crate::devfs::drm_card_universal_planes) {
+                if ptr != 0 && cap >= 1 {
+                    copy_to_user_safe(ptr as *mut u8, &DRM_PRIMARY_PLANE_ID.to_le_bytes())
+                        .map_err(|_| SyscallError::EFAULT)?;
+                }
+                put_u32(&mut raw, 8, 1);
+            } else {
+                put_u32(&mut raw, 8, 0);
             }
-            put_u32(&mut raw, 8, 1);
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }

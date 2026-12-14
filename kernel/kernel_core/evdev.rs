@@ -220,6 +220,10 @@ static EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
 /// Client ID holding exclusive `EVIOCGRAB` on `/dev/input/event1` (mouse), or `0` when ungrabbed.
 static MOUSE_EVDEV_GRABBED_BY: AtomicU64 = AtomicU64::new(0);
 
+/// Leaf process-context lock serializing `EVIOCGRAB`, `EVIOCREVOKE`, and client
+/// drop grab release so a revoked client can never acquire or retain a grab.
+static EVDEV_GRAB_LOCK: Mutex<()> = Mutex::new(());
+
 /// Deferred wakeup flag set in IRQ context and drained in process context.
 static EVDEV_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -261,14 +265,17 @@ impl Drop for ReadInFlightGuard<'_> {
 
 impl Drop for EvdevClientInner {
     fn drop(&mut self) {
-        let grab_atom = if self.is_mouse {
-            &MOUSE_EVDEV_GRABBED_BY
-        } else {
-            &EVDEV_GRABBED_BY
+        let released_grab = {
+            let _grab_guard = EVDEV_GRAB_LOCK.lock();
+            let grab_atom = if self.is_mouse {
+                &MOUSE_EVDEV_GRABBED_BY
+            } else {
+                &EVDEV_GRABBED_BY
+            };
+            grab_atom
+                .compare_exchange(self.client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         };
-        let released_grab = grab_atom
-            .compare_exchange(self.client_id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
         {
             let mut table = EVDEV_CLIENTS.write();
             for slot in table.iter_mut() {
@@ -818,13 +825,16 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
         if arg != 0 {
             return Err(SyscallError::EINVAL);
         }
-        client.revoked.store(true, Ordering::Release);
-        let grab_atom = if is_mouse {
-            &MOUSE_EVDEV_GRABBED_BY
-        } else {
-            &EVDEV_GRABBED_BY
-        };
-        let _ = grab_atom.compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        {
+            let _grab_guard = EVDEV_GRAB_LOCK.lock();
+            client.revoked.store(true, Ordering::Release);
+            let grab_atom = if is_mouse {
+                &MOUSE_EVDEV_GRABBED_BY
+            } else {
+                &EVDEV_GRABBED_BY
+            };
+            let _ = grab_atom.compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
         notify_evdev_waiters_process_context();
         return Ok(0);
     }
@@ -850,18 +860,27 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
     if is_mouse {
         if dir == IOC_WRITE && nr == 0x90 && size == 4 {
             // EVIOCGRAB on `/dev/input/event1`
-            if arg != 0 {
-                MOUSE_EVDEV_GRABBED_BY
-                    .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
-                    .map_err(|_| SyscallError::EBUSY)?;
-                return Ok(0);
-            } else {
-                MOUSE_EVDEV_GRABBED_BY
-                    .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .map_err(|_| SyscallError::EINVAL)?;
+            let notify = {
+                let _grab_guard = EVDEV_GRAB_LOCK.lock();
+                if client.revoked.load(Ordering::Acquire) {
+                    return Err(SyscallError::ENODEV);
+                }
+                if arg != 0 {
+                    MOUSE_EVDEV_GRABBED_BY
+                        .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
+                        .map_err(|_| SyscallError::EBUSY)?;
+                    false
+                } else {
+                    MOUSE_EVDEV_GRABBED_BY
+                        .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .map_err(|_| SyscallError::EINVAL)?;
+                    true
+                }
+            };
+            if notify {
                 notify_evdev_waiters_process_context();
-                return Ok(0);
             }
+            return Ok(0);
         }
         return handle_mouse_evdev_ioctl(cmd, arg);
     }
@@ -969,18 +988,27 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
         // EVIOCGRAB: _IOW('E', 0x90, int) — Linux passes grab flag directly in `arg`
         // (`arg != 0` acquires exclusive grab, `arg == 0` releases).
         (IOC_WRITE, 0x90) if size == 4 => {
-            if arg != 0 {
-                EVDEV_GRABBED_BY
-                    .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
-                    .map_err(|_| SyscallError::EBUSY)?;
-                Ok(0)
-            } else {
-                EVDEV_GRABBED_BY
-                    .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .map_err(|_| SyscallError::EINVAL)?;
+            let notify = {
+                let _grab_guard = EVDEV_GRAB_LOCK.lock();
+                if client.revoked.load(Ordering::Acquire) {
+                    return Err(SyscallError::ENODEV);
+                }
+                if arg != 0 {
+                    EVDEV_GRABBED_BY
+                        .compare_exchange(0, client_id, Ordering::AcqRel, Ordering::Acquire)
+                        .map_err(|_| SyscallError::EBUSY)?;
+                    false
+                } else {
+                    EVDEV_GRABBED_BY
+                        .compare_exchange(client_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .map_err(|_| SyscallError::EINVAL)?;
+                    true
+                }
+            };
+            if notify {
                 notify_evdev_waiters_process_context();
-                Ok(0)
             }
+            Ok(0)
         }
         _ => Err(SyscallError::ENOTTY),
     }
@@ -1226,25 +1254,67 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
     }
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
     let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
-    if dx != 0 {
-        publish_mouse_event_locked(InputEvent {
-            tv_sec,
-            tv_usec,
-            type_: EV_REL,
-            code: REL_X,
-            value: dx as i32,
-        });
-        emitted = true;
-    }
-    if dy != 0 {
-        publish_mouse_event_locked(InputEvent {
-            tv_sec,
-            tv_usec,
-            type_: EV_REL,
-            code: REL_Y,
-            value: dy as i32,
-        });
-        emitted = true;
+    if MOUSE_ABS_TABLET_ATTACHED.load(Ordering::Acquire) {
+        // When an absolute USB tablet is attached, `/dev/input/event1` advertises
+        // `ABS_X`/`ABS_Y` (and `REL_WHEEL`) rather than `REL_X`/`REL_Y`. Translate
+        // relative PS/2 or USB mouse deltas into clamped absolute coordinates so
+        // coexisting relative mice stay consistent with advertised capabilities.
+        const REL_TO_ABS_STEP: i32 = 32;
+        if dx != 0 {
+            let prev_x = MOUSE_LAST_ABS_X.load(Ordering::Acquire);
+            let next_x = prev_x
+                .saturating_add((dx as i32).saturating_mul(REL_TO_ABS_STEP))
+                .clamp(0, ABS_TABLET_MAX);
+            if next_x != prev_x {
+                MOUSE_LAST_ABS_X.store(next_x, Ordering::Release);
+                publish_mouse_event_locked(InputEvent {
+                    tv_sec,
+                    tv_usec,
+                    type_: EV_ABS,
+                    code: ABS_X,
+                    value: next_x,
+                });
+                emitted = true;
+            }
+        }
+        if dy != 0 {
+            let prev_y = MOUSE_LAST_ABS_Y.load(Ordering::Acquire);
+            let next_y = prev_y
+                .saturating_add((dy as i32).saturating_mul(REL_TO_ABS_STEP))
+                .clamp(0, ABS_TABLET_MAX);
+            if next_y != prev_y {
+                MOUSE_LAST_ABS_Y.store(next_y, Ordering::Release);
+                publish_mouse_event_locked(InputEvent {
+                    tv_sec,
+                    tv_usec,
+                    type_: EV_ABS,
+                    code: ABS_Y,
+                    value: next_y,
+                });
+                emitted = true;
+            }
+        }
+    } else {
+        if dx != 0 {
+            publish_mouse_event_locked(InputEvent {
+                tv_sec,
+                tv_usec,
+                type_: EV_REL,
+                code: REL_X,
+                value: dx as i32,
+            });
+            emitted = true;
+        }
+        if dy != 0 {
+            publish_mouse_event_locked(InputEvent {
+                tv_sec,
+                tv_usec,
+                type_: EV_REL,
+                code: REL_Y,
+                value: dy as i32,
+            });
+            emitted = true;
+        }
     }
     if wheel != 0 {
         publish_mouse_event_locked(InputEvent {

@@ -369,7 +369,14 @@ lazy_static! {
 /// on another CPU could spin for as long as a user page fault took.
 #[inline]
 fn with_buffer<R>(f: impl FnOnce(&mut KeyboardBuffer) -> R) -> R {
-    x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEYBOARD_BUFFER.lock()))
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEYBOARD_BUFFER.lock()))
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f(&mut KEYBOARD_BUFFER.lock())
+    }
 }
 
 /// Serializes keyboard consumers. IRQ producers never take it.
@@ -411,9 +418,16 @@ static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static CONSOLE_TRANSLATION_OFF: AtomicBool = AtomicBool::new(false);
 
 /// Enable or disable PS/2 scancode-to-console ASCII translation (`K_OFF`).
+/// Clears transient held modifier state (`shift_pressed`, `ctrl_pressed`) under
+/// `KEYBOARD_BUFFER` so releasing modifiers while in `K_OFF` cannot leave them
+/// stuck when returning to `K_XLATE`.
 #[inline]
 pub fn set_console_translation_off(off: bool) {
-    CONSOLE_TRANSLATION_OFF.store(off, Ordering::Release);
+    with_buffer(|buffer| {
+        CONSOLE_TRANSLATION_OFF.store(off, Ordering::Release);
+        buffer.shift_pressed = false;
+        buffer.ctrl_pressed = false;
+    });
 }
 
 /// Returns true when PS/2 scancode-to-console translation is muted (`K_OFF`).
@@ -430,7 +444,11 @@ pub fn push_scancode(scancode: u8) {
     // IRQ exclusion stays explicit at the API boundary (in
     // `with_buffer`). Hardware enters with IF=0, but callers/tests may invoke
     // this helper from a soft-interrupt path where that is not guaranteed.
-    with_buffer(|buffer| buffer.process_scancode(scancode));
+    with_buffer(|buffer| {
+        if !CONSOLE_TRANSLATION_OFF.load(Ordering::Acquire) {
+            buffer.process_scancode(scancode);
+        }
+    });
 }
 
 /// Push a raw ASCII character directly into the keyboard buffer

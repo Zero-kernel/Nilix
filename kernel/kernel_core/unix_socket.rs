@@ -1323,15 +1323,30 @@ impl UnixSocketState {
                     if let Some(peer) = get_unix_socket(pid) {
                         let p = peer.inner.lock();
                         let rcvbuf = peer.rcvbuf() as usize;
+                        let self_flags = self.fast_flags.load(Ordering::Acquire);
                         let pflags = peer.fast_flags.load(Ordering::Acquire);
-                        let direct_ring_active = peer.ty == UnixSockType::Stream
+                        let stream_ring_active = peer.ty == UnixSockType::Stream
                             && (pflags & FAST_RING_READY) != 0
                             && (pflags & FAST_SLOW_PATH) == 0
                             && !peer.passcred();
-                        let eff_cap = if direct_ring_active {
+                        let dgram_ring_active = peer.ty == UnixSockType::Dgram
+                            && (pflags & FAST_RING_READY) != 0
+                            && (pflags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) == 0
+                            && (self_flags & FAST_DGRAM_RETARGETED) == 0
+                            && !peer.passcred()
+                            && !peer.has_bpf_filter();
+                        let eff_cap = if stream_ring_active || dgram_ring_active {
                             rcvbuf.min(UNIX_STREAM_RING_CAP)
                         } else {
                             rcvbuf
+                        };
+                        let queued_bytes = peer.total_queued_bytes(&p);
+                        let has_byte_space = if dgram_ring_active {
+                            // Framed SOCK_DGRAM records use a 4-byte LE header; require room
+                            // for at least a 1-byte datagram (or empty ring fallback).
+                            queued_bytes == 0 || queued_bytes.saturating_add(4) < eff_cap
+                        } else {
+                            queued_bytes < eff_cap
                         };
                         p.state != UnixConnState::Closed
                             && p.rx_queue
@@ -1339,7 +1354,7 @@ impl UnixSocketState {
                                 .saturating_add(p.staged_slots)
                                 .saturating_add(peer.ring_msg_len())
                                 < UNIX_MAX_QUEUE_MSGS
-                            && peer.total_queued_bytes(&p) < eff_cap
+                            && has_byte_space
                     } else {
                         true
                     }
@@ -2319,6 +2334,13 @@ pub fn send_unix_message(
     });
 
     loop {
+        let sflags = sender.fast_flags.load(Ordering::Acquire);
+        if (sflags & FAST_CLOSED) != 0 {
+            return Err(SyscallError::EBADF);
+        }
+        if (sflags & FAST_SHUT_WR) != 0 {
+            return Err(SyscallError::EPIPE);
+        }
         // For sends carrying SCM_RIGHTS, serialize the acyclicity check and
         // rx_queue publication under SCM_RIGHTS_GRAPH_LOCK so concurrent sends
         // cannot race to create a mutual reference cycle.
@@ -2438,15 +2460,47 @@ pub fn send_unix_message(
                 if timeout_ns == Some(0) {
                     return Err(SyscallError::EAGAIN);
                 }
-                // Wait on sender's tx_wait (woken by target when target drains rx_queue
-                // or closes). For unconnected DGRAM targeting a third party, wait on
-                // target.tx_wait so target's drain wakes us directly.
-                let wait_q = if sender.ty == UnixSockType::Dgram {
-                    &target.tx_wait
-                } else {
-                    &sender.tx_wait
+                // Wait on `target.tx_wait` using the same Dekker waiter-count +
+                // wake-epoch protocol as `send_unix_stream_direct_inner`. Every
+                // drain/shutdown/close path on either endpoint (including
+                // `recv_unix_stream_fast` and `recv_unix_dgram_fast`, which gate
+                // wakeups on `sock.tx_wait.has_waiters()`) wakes `target.tx_wait`.
+                struct WaiterDec<'a>(&'a net::WaitQueue);
+                impl Drop for WaiterDec<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        self.0.dec_waiters();
+                    }
+                }
+                let tx_epoch = target.tx_wait.wake_epoch();
+                target.tx_wait.inc_waiters();
+                let _wdec = WaiterDec(&target.tx_wait);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                let sflags_now = sender.fast_flags.load(Ordering::SeqCst);
+                if (sflags_now & (FAST_CLOSED | FAST_SHUT_WR)) != 0 {
+                    continue;
+                }
+                let should_retry = {
+                    let t = target.inner.lock();
+                    if t.state == UnixConnState::Closed || (t.shut_flags & SHUT_RD_BIT) != 0 {
+                        true
+                    } else {
+                        let rcvbuf = target.rcvbuf() as usize;
+                        let total_queued = target.total_queued_bytes(&t);
+                        let effective_msgs = t
+                            .rx_queue
+                            .len()
+                            .saturating_add(t.staged_slots)
+                            .saturating_add(target.ring_msg_len());
+                        effective_msgs < UNIX_MAX_QUEUE_MSGS
+                            && (total_queued == 0
+                                || total_queued.saturating_add(payload_len) <= rcvbuf)
+                    }
                 };
-                match wait_q.wait_with_timeout(timeout_ns) {
+                if should_retry {
+                    continue;
+                }
+                match target.tx_wait.wait_since(tx_epoch, timeout_ns) {
                     net::WaitOutcome::Woken => continue,
                     net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                     net::WaitOutcome::Closed => return Err(SyscallError::EPIPE),

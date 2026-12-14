@@ -245,6 +245,7 @@ pub struct DrmFramebufferObj {
     pub height: u32,
     pub pitch: u32,
     pub bpp: u32,
+    pub depth: u32,
     backing: Arc<DrmDumbBacking>,
 }
 
@@ -423,6 +424,19 @@ impl DrmKmsDevice {
         pitch: u32,
         bpp: u32,
     ) -> Result<u32, ()> {
+        self.add_fb_with_depth_owned(owner_id, handle, width, height, pitch, bpp, 24)
+    }
+
+    pub fn add_fb_with_depth_owned(
+        &mut self,
+        owner_id: u64,
+        handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        bpp: u32,
+        depth: u32,
+    ) -> Result<u32, ()> {
         if self.framebuffers.len() >= Self::MAX_FRAMEBUFFERS {
             return Err(());
         }
@@ -436,6 +450,7 @@ impl DrmKmsDevice {
         if width == 0
             || height == 0
             || bpp != 32
+            || (depth != 24 && depth != 32)
             || pitch < min_pitch
             || fb_bytes > slot.backing.meta.size
         {
@@ -453,6 +468,7 @@ impl DrmKmsDevice {
             height,
             pitch,
             bpp,
+            depth,
             backing,
         });
         Ok(fb_id)
@@ -468,10 +484,12 @@ impl DrmKmsDevice {
         pitch: u32,
         pixel_format: u32,
     ) -> Result<u32, ()> {
-        if pixel_format != DRM_FORMAT_XRGB8888 && pixel_format != DRM_FORMAT_ARGB8888 {
-            return Err(());
-        }
-        self.add_fb_owned(owner_id, handle, width, height, pitch, 32)
+        let depth = match pixel_format {
+            DRM_FORMAT_XRGB8888 => 24,
+            DRM_FORMAT_ARGB8888 => 32,
+            _ => return Err(()),
+        };
+        self.add_fb_with_depth_owned(owner_id, handle, width, height, pitch, 32, depth)
     }
 
     /// Inspect a registered framebuffer owned by `owner_id` (`DRM_IOCTL_MODE_GETFB`).
@@ -496,7 +514,7 @@ impl DrmKmsDevice {
             })
             .then_some(fb.handle)
             .unwrap_or(0);
-        Some((fb.width, fb.height, fb.pitch, fb.bpp, 24, live_handle))
+        Some((fb.width, fb.height, fb.pitch, fb.bpp, fb.depth, live_handle))
     }
 
     /// Current connector DPMS power state (`0 = On`, `1 = Standby`, `2 = Suspend`, `3 = Off`).
@@ -532,7 +550,6 @@ impl DrmKmsDevice {
             self.dpms_mode = mode;
             return Ok(());
         }
-        self.dpms_mode = 0;
         if self.crtc_enabled && self.active_fb_id != 0 {
             if let Some(fb) = self
                 .framebuffers
@@ -543,11 +560,13 @@ impl DrmKmsDevice {
                 let (fb_id, fb_width, fb_height, pitch, bpp) =
                     (fb.fb_id, fb.width, fb.height, fb.pitch, fb.bpp);
                 let (ax, ay) = (self.active_x, self.active_y);
-                let _ = self.present_viewport(
+                self.present_viewport(
                     backing, fb_id, fb_width, fb_height, pitch, bpp, ax, ay, None,
-                );
+                )
+                .map_err(|()| DrmScanoutError::Invalid)?;
             }
         }
+        self.dpms_mode = 0;
         Ok(())
     }
 

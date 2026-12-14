@@ -1639,6 +1639,7 @@ impl Inode for DrmCardInode {
             owner_id,
             opener_tgid,
             was_master: core::sync::atomic::AtomicBool::new(claimed_master),
+            universal_planes: core::sync::atomic::AtomicBool::new(false),
             events,
         })
         .map_err(|_| {
@@ -1788,6 +1789,7 @@ struct DrmClientInode {
     owner_id: u64,
     opener_tgid: u64,
     was_master: core::sync::atomic::AtomicBool,
+    universal_planes: core::sync::atomic::AtomicBool,
     events: Arc<DrmEventRing>,
 }
 
@@ -2023,6 +2025,19 @@ pub(crate) fn drm_card_mark_was_master(inode: &dyn Inode) {
     if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
         client.was_master.store(true, Ordering::Release);
     }
+}
+
+pub(crate) fn drm_card_set_universal_planes(inode: &dyn Inode, enabled: bool) {
+    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
+        client.universal_planes.store(enabled, Ordering::Release);
+    }
+}
+
+pub(crate) fn drm_card_universal_planes(inode: &dyn Inode) -> bool {
+    inode
+        .as_any()
+        .downcast_ref::<DrmClientInode>()
+        .is_some_and(|client| client.universal_planes.load(Ordering::Acquire))
 }
 
 pub(crate) fn drm_card_try_reserve_event(
