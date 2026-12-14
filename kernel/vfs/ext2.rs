@@ -159,6 +159,93 @@ const MAX_RECOVERY_REFERENCED_BLOCKS: usize = MAX_JOURNAL_BLOCKS * 64;
 const MAX_RECOVERY_CHANGED_BITMAPS: usize = JOURNAL_MAX_METADATA_BLOCKS;
 const MAX_OWNERSHIP_REFERENCES: usize = MAX_EXT2_GROUPS as usize * 64;
 const MAX_OWNERSHIP_INODES: u32 = MAX_EXT2_GROUPS * 64;
+/// Upper bound on filesystem `inodes_count` for single-pass mount-time link-count
+/// verification (`524_288 * 4 B = 2 MiB` transient heap, freed before mount returns).
+/// Larger filesystems fall back to per-operation `validate_namespace_link_count`.
+const MAX_MOUNT_LINK_VERIFY_INODES: u32 = 524_288;
+
+/// Transient per-inode `(expected_links, observed_refs)` accumulator used during
+/// mount-time `validate_block_ownership_with_links` to prove full directory
+/// link-count integrity in a single pass with zero extra disk reads.
+pub(super) struct MountLinkTally {
+    pairs: Vec<(u16, u16)>,
+    invalidated: bool,
+}
+
+impl MountLinkTally {
+    fn try_new(inodes_count: u32) -> Option<Self> {
+        if inodes_count == 0 || inodes_count > MAX_MOUNT_LINK_VERIFY_INODES {
+            return None;
+        }
+        let len = (inodes_count as usize).checked_add(1)?;
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(len).ok()?;
+        for _ in 0..len {
+            pairs.push((0u16, 0u16));
+        }
+        Some(Self {
+            pairs,
+            invalidated: false,
+        })
+    }
+
+    #[inline]
+    fn record_expected(&mut self, ino: u32, links_count: u16) {
+        if let Some(slot) = self.pairs.get_mut(ino as usize) {
+            slot.0 = links_count;
+        } else {
+            self.invalidated = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_reference(&mut self, child_ino: u32) {
+        if let Some(slot) = self.pairs.get_mut(child_ino as usize) {
+            if let Some(next) = slot.1.checked_add(1) {
+                slot.1 = next;
+            } else {
+                self.invalidated = true;
+            }
+        } else {
+            self.invalidated = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.invalidated = true;
+    }
+
+    fn all_match(
+        &self,
+        first_ino: u32,
+        inodes_count: u32,
+        journal_inum: u32,
+        has_resize: bool,
+    ) -> bool {
+        if self.invalidated {
+            return false;
+        }
+        let Some(&(root_exp, root_obs)) = self.pairs.get(EXT2_ROOT_INO as usize) else {
+            return false;
+        };
+        if root_exp != root_obs {
+            return false;
+        }
+        for ino in first_ino..=inodes_count {
+            if ino == journal_inum || (has_resize && ino == 7) {
+                continue;
+            }
+            let Some(&(exp, obs)) = self.pairs.get(ino as usize) else {
+                return false;
+            };
+            if exp != obs {
+                return false;
+            }
+        }
+        true
+    }
+}
 const MAX_OWNERSHIP_BITMAP_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
 const MAX_OWNERSHIP_MAPPING_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
 const MAX_OWNERSHIP_INODE_TABLE_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
@@ -656,6 +743,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             journal: Mutex::new(None),
             resize_reserved_blocks: RwLock::new(Vec::new()),
             io_faulted: AtomicBool::new(false),
+            namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             meta_cache: Mutex::new(MetadataBlockCache::new()),
@@ -6327,6 +6415,7 @@ pub fn run_ext2_inode_cache_self_test() {
         journal: Mutex::new(None),
         resize_reserved_blocks: RwLock::new(Vec::new()),
         io_faulted: AtomicBool::new(false),
+        namespace_links_verified: AtomicBool::new(false),
         mapping_bytes: AtomicUsize::new(0),
         self_ref: Mutex::new(None),
         meta_cache: Mutex::new(MetadataBlockCache::new()),
@@ -8476,6 +8565,13 @@ pub struct Ext2Fs {
     /// Fallible metadata and data operations are rejected until remount instead
     /// of trusting stale inode/page-cache state.
     io_faulted: AtomicBool,
+    /// True once mount-time `validate_block_ownership_with_links` proved that
+    /// every directory reference count equals its on-disk `links_count`.
+    /// Because all subsequent namespace mutations are serialized under
+    /// `meta_lock` and maintain `links_count` transactionally (and fail-stop
+    /// via `io_faulted` on any poisoned error), runtime `unlink` and
+    /// `rename` overwrite can skip O(disk) full-filesystem link rescans.
+    namespace_links_verified: AtomicBool,
     /// Ordinary inode mapping bytes admitted by the complete ownership proof.
     /// meta_lock serializes checks and committed updates; replay initializes it
     /// from the proved post-image rather than applying a second delta.
@@ -8638,6 +8734,7 @@ impl Ext2Fs {
             journal: Mutex::new(None),
             resize_reserved_blocks: RwLock::new(Vec::new()),
             io_faulted: AtomicBool::new(false),
+            namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             meta_cache: Mutex::new(MetadataBlockCache::new()),
@@ -8949,7 +9046,8 @@ impl Ext2Fs {
             if !pre_images.is_empty() {
                 self.validate_block_ownership(&journal, overlay, &pre_images)?;
             }
-            let mapping_bytes = self.validate_block_ownership(&journal, overlay, post_images)?;
+            let (mapping_bytes, links_verified) =
+                self.validate_block_ownership_with_links(&journal, overlay, post_images, true)?;
             if let Some(intent) = intent.filter(|intent| namespace::is_kind(intent.kind)) {
                 self.validate_namespace_contents(
                     &journal,
@@ -8996,6 +9094,8 @@ impl Ext2Fs {
             self.clear_recovered_journal(&mut recovered_journal, &plan)?;
             journal = recovered_journal;
             self.mapping_bytes.store(mapping_bytes, Ordering::Release);
+            self.namespace_links_verified
+                .store(links_verified, Ordering::Release);
             *self.journal.lock() = Some(journal);
             return Ok(());
         }
@@ -9007,11 +9107,14 @@ impl Ext2Fs {
         let pre_images = self.validate_recovery_grammar(&[], &[], None)?;
         self.validate_checkpoint_homes(&[], &pre_images, &[], &mut verification)?;
         self.validate_recovery_overlay(&journal, &[], &[], None, &mut verification)?;
-        let mapping_bytes = self.validate_block_ownership(&journal, &[], &[])?;
+        let (mapping_bytes, links_verified) =
+            self.validate_block_ownership_with_links(&journal, &[], &[], true)?;
         if !active_recovery {
             self.ensure_recovery_feature()?;
         }
         self.mapping_bytes.store(mapping_bytes, Ordering::Release);
+        self.namespace_links_verified
+            .store(links_verified, Ordering::Release);
         *self.journal.lock() = Some(journal);
         Ok(())
     }
@@ -9293,8 +9396,11 @@ impl Ext2Fs {
             &merged_plan.post_images,
             verification,
         )?;
-        self.validate_block_ownership(&recovered_journal, &[], &[])?;
+        let (_, links_verified) =
+            self.validate_block_ownership_with_links(&recovered_journal, &[], &[], true)?;
         self.clear_recovered_journal(&mut recovered_journal, &merged_plan)?;
+        self.namespace_links_verified
+            .store(links_verified, Ordering::Release);
         *journal = recovered_journal;
         Ok(mapping_bytes)
     }
@@ -10322,6 +10428,18 @@ impl Ext2Fs {
         overlay: &[JournalOverlayEntry],
         post_images: &[u8],
     ) -> Result<usize, FsError> {
+        let (mapping_bytes, _) =
+            self.validate_block_ownership_with_links(journal, overlay, post_images, false)?;
+        Ok(mapping_bytes)
+    }
+
+    fn validate_block_ownership_with_links(
+        &self,
+        journal: &Ext2Journal,
+        overlay: &[JournalOverlayEntry],
+        post_images: &[u8],
+        verify_links: bool,
+    ) -> Result<(usize, bool), FsError> {
         let mut scratch = JournalRecoveryScratch::try_new(self.block_size)?;
         let proposed =
             self.read_virtual_superblock(journal, overlay, post_images, &mut scratch.control)?;
@@ -10331,6 +10449,11 @@ impl Ext2Fs {
         if proposed.inodes_count > MAX_OWNERSHIP_INODES {
             return Err(FsError::NotSupported);
         }
+        let mut link_tally = if verify_links {
+            MountLinkTally::try_new(proposed.inodes_count)
+        } else {
+            None
+        };
         let orphans =
             self.read_orphan_chain(journal, overlay, post_images, &mut scratch.control)?;
         let groups = self.group_descs.read().len();
@@ -10558,6 +10681,9 @@ impl Ext2Fs {
                     if raw.mode & EXT2_S_IFMT == EXT2_S_IFDIR {
                         used_dirs = used_dirs.checked_add(1).ok_or(FsError::Invalid)?;
                     }
+                    if let Some(tally) = link_tally.as_mut() {
+                        tally.record_expected(ino, raw.links_count);
+                    }
                     self.validate_orphan_directory_references(
                         journal,
                         overlay,
@@ -10565,6 +10691,7 @@ impl Ext2Fs {
                         ino,
                         &raw,
                         orphans.as_slice(),
+                        link_tally.as_mut(),
                         &mut scratch.control,
                     )?;
                     self.collect_inode_owners(
@@ -10666,7 +10793,16 @@ impl Ext2Fs {
         {
             return Err(FsError::Invalid);
         }
-        Ok(work.mapping_bytes)
+        let has_resize = proposed.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        let links_verified = link_tally.as_ref().is_some_and(|tally| {
+            tally.all_match(
+                proposed.first_ino,
+                proposed.inodes_count,
+                proposed.journal_inum,
+                has_resize,
+            )
+        });
+        Ok((work.mapping_bytes, links_verified))
     }
 
     fn validate_intent_inode_transition(
@@ -23806,6 +23942,7 @@ mod barrier_tests {
             journal: Mutex::new(None),
             resize_reserved_blocks: RwLock::new(Vec::new()),
             io_faulted: AtomicBool::new(false),
+            namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             meta_cache: Mutex::new(MetadataBlockCache::new()),
@@ -26080,6 +26217,68 @@ mod ext2_fastpath_tests {
             dev.bio_reads.load(Ordering::Acquire) - reads_before,
             1,
             "contiguous 2-page readahead run must issue exactly 1 coalesced BIO"
+        );
+    }
+
+    #[test]
+    fn mount_link_verification_accelerates_clean_unlink_and_fails_closed_on_mismatch() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount clean journaled ext3 image");
+        assert!(
+            fs.namespace_links_verified.load(Ordering::Acquire),
+            "clean mount must prove all directory link counts upfront"
+        );
+
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+
+        // Create and unlink a file without triggering a full-disk rescan.
+        let file = fs
+            .create(&root, "fast_unlink.tmp", FileMode::regular(0o644), &ctx)
+            .expect("create file");
+        let ino = file.ino();
+        drop(file);
+        fs.unlink(&root, "fast_unlink.tmp", ino, Some(false), &ctx)
+            .expect("fast unlink on verified mount");
+
+        // Create a second file, flush cleanly, corrupt its on-disk `links_count`
+        // (2 instead of 1), and remount: mount must clear `namespace_links_verified`
+        // so `unlink` falls back to `validate_namespace_link_count` and fails closed.
+        let victim = fs
+            .create(&root, "corrupt_victim", FileMode::regular(0o644), &ctx)
+            .unwrap();
+        let victim_ino = victim.ino() as u32;
+        let target = fs.inode_write_target(victim_ino).unwrap();
+        drop(victim);
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        drop(root);
+        drop(fs);
+
+        let mut corrupt = dev.durable_snapshot();
+        let block_off = (target.block as usize) * 4096 + target.start;
+        // `links_count` is at offset 26 in `Ext2InodeRaw` (u16 LE).
+        corrupt[block_off + 26..block_off + 28].copy_from_slice(&2u16.to_le_bytes());
+
+        let dev_bad = Arc::try_new(CoalescingCrashDevice::new(corrupt)).unwrap();
+        let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch falls back cleanly");
+        assert!(
+            !fs_bad.namespace_links_verified.load(Ordering::Acquire),
+            "corrupted links_count must leave namespace_links_verified false"
+        );
+        let root_bad = fs_bad.root_inode();
+        assert_eq!(
+            fs_bad.unlink(
+                &root_bad,
+                "corrupt_victim",
+                victim_ino as u64,
+                Some(false),
+                &ctx
+            ),
+            Err(FsError::Invalid),
+            "fallback link-count scan must reject unlinking a mismatched inode"
         );
     }
 }
