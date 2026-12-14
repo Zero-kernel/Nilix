@@ -12444,7 +12444,9 @@ fn populate_absent_pages_in_range(
 }
 
 /// Populate absent pages of a demand-paged `MAP_PRIVATE` file VMA `[base, base + len)`
-/// directly from `fr.backing`, returning newly allocated intermediate PT frames.
+/// directly from `fr.backing`, recording every newly allocated intermediate PT frame
+/// into `pt_frames_out` (or `unledgered_pt_frames` if vector reservation fails) even
+/// when a mid-loop error aborts population.
 /// Used by `mlock(2)` / `mlock2(2)` / `mlockall(MCL_CURRENT)` while the VMA holds
 /// `PENDING_MPROTECT` outside `Process`/`MmState` locks.
 fn populate_absent_file_pages_in_range(
@@ -12452,15 +12454,25 @@ fn populate_absent_file_pages_in_range(
     len: usize,
     fr: &crate::process::FileMmapRegion,
     page_flags: x86_64::structures::paging::PageTableFlags,
-) -> Result<vec::Vec<x86_64::structures::paging::PhysFrame>, SyscallError> {
+    pt_frames_out: &mut vec::Vec<x86_64::structures::paging::PhysFrame>,
+    unledgered_pt_frames: &mut usize,
+) -> Result<(), SyscallError> {
     use mm::page_table::with_current_manager;
-    use x86_64::structures::paging::{Page, PhysFrame};
+    use x86_64::structures::paging::Page;
     use x86_64::VirtAddr;
 
     const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
     let total_pages = len / 0x1000;
+    if total_pages == 0 {
+        return Ok(());
+    }
     let eof = fr.backing.file_size()?;
-    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
+    let last_page_off = fr
+        .file_offset
+        .saturating_add(((total_pages - 1) as u64).saturating_mul(0x1000));
+    if last_page_off >= eof {
+        return Err(SyscallError::ENOMEM);
+    }
     let mut cursor = 0usize;
 
     while cursor < total_pages {
@@ -12553,8 +12565,10 @@ fn populate_absent_file_pages_in_range(
                 mm::buddy_allocator::free_physical_pages(frame, 1);
             }
             let chunk_pt = recorder.take_pt_frames();
-            if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
-                all_pt_frames.extend(chunk_pt);
+            if pt_frames_out.try_reserve(chunk_pt.len()).is_ok() {
+                pt_frames_out.extend(chunk_pt);
+            } else {
+                *unledgered_pt_frames = unledgered_pt_frames.saturating_add(chunk_pt.len());
             }
             map_res?;
         }
@@ -12565,7 +12579,7 @@ fn populate_absent_file_pages_in_range(
         }
     }
 
-    Ok(all_pt_frames)
+    Ok(())
 }
 
 /// Check that `[start, end)` is completely covered by `mmap_regions` with no gaps
@@ -13522,6 +13536,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
 
     let mut populated_pages = 0usize;
     let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
+    let mut unledgered_pt_frames = 0usize;
     let mut pop_err: Option<SyscallError> = None;
 
     if !onfault && crate::swap::has_active_swap() {
@@ -13544,6 +13559,8 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                     populated_pages = populated_pages.saturating_add(mapped);
                     if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
                         pt_frames_total.extend(pt_frames);
+                    } else {
+                        unledgered_pt_frames = unledgered_pt_frames.saturating_add(pt_frames.len());
                     }
                 }
                 Err(e) => {
@@ -13563,16 +13580,16 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                 pflags |= PageTableFlags::NO_EXECUTE;
             }
-            match populate_absent_file_pages_in_range(vma_base, vma_len, fr, pflags) {
-                Ok(pt_frames) => {
-                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
-                        pt_frames_total.extend(pt_frames);
-                    }
-                }
-                Err(e) => {
-                    pop_err = Some(e);
-                    break;
-                }
+            if let Err(e) = populate_absent_file_pages_in_range(
+                vma_base,
+                vma_len,
+                fr,
+                pflags,
+                &mut pt_frames_total,
+                &mut unledgered_pt_frames,
+            ) {
+                pop_err = Some(e);
+                break;
             }
         }
     }
@@ -13585,10 +13602,19 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                 .lazy_anon_resident_bytes
                 .saturating_add((populated_pages as u64).saturating_mul(0x1000));
         }
-        if !pt_frames_total.is_empty() {
-            let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
+        let total_pt_count = pt_frames_total.len().saturating_add(unledgered_pt_frames);
+        if total_pt_count > 0 {
+            let pt_bytes = (total_pt_count as u64).saturating_mul(0x1000);
             cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-            mm.record_pt_charge(&pt_frames_total);
+            if !pt_frames_total.is_empty() {
+                mm.record_pt_charge(&pt_frames_total);
+            }
+            if unledgered_pt_frames > 0 {
+                let unledgered_bytes = (unledgered_pt_frames as u64).saturating_mul(0x1000);
+                mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(unledgered_bytes);
+                mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(unledgered_bytes);
+                mm.pt_ledger_authoritative = true;
+            }
         }
 
         if let Some(err) = pop_err {
@@ -14034,6 +14060,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
 
     let mut populated_pages = 0usize;
     let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
+    let mut unledgered_pt_frames = 0usize;
     let mut pop_err: Option<SyscallError> = None;
 
     for &(vma_base, vma_len) in &swap_targets {
@@ -14057,6 +14084,8 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                     populated_pages = populated_pages.saturating_add(mapped);
                     if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
                         pt_frames_total.extend(pt_frames);
+                    } else {
+                        unledgered_pt_frames = unledgered_pt_frames.saturating_add(pt_frames.len());
                     }
                 }
                 Err(e) => {
@@ -14076,16 +14105,16 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
             if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                 pflags |= PageTableFlags::NO_EXECUTE;
             }
-            match populate_absent_file_pages_in_range(vma_base, vma_len, fr, pflags) {
-                Ok(pt_frames) => {
-                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
-                        pt_frames_total.extend(pt_frames);
-                    }
-                }
-                Err(e) => {
-                    pop_err = Some(e);
-                    break;
-                }
+            if let Err(e) = populate_absent_file_pages_in_range(
+                vma_base,
+                vma_len,
+                fr,
+                pflags,
+                &mut pt_frames_total,
+                &mut unledgered_pt_frames,
+            ) {
+                pop_err = Some(e);
+                break;
             }
         }
     }
@@ -14098,10 +14127,19 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 .lazy_anon_resident_bytes
                 .saturating_add((populated_pages as u64).saturating_mul(0x1000));
         }
-        if !pt_frames_total.is_empty() {
-            let pt_bytes = (pt_frames_total.len() as u64).saturating_mul(0x1000);
+        let total_pt_count = pt_frames_total.len().saturating_add(unledgered_pt_frames);
+        if total_pt_count > 0 {
+            let pt_bytes = (total_pt_count as u64).saturating_mul(0x1000);
             cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-            mm.record_pt_charge(&pt_frames_total);
+            if !pt_frames_total.is_empty() {
+                mm.record_pt_charge(&pt_frames_total);
+            }
+            if unledgered_pt_frames > 0 {
+                let unledgered_bytes = (unledgered_pt_frames as u64).saturating_mul(0x1000);
+                mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(unledgered_bytes);
+                mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(unledgered_bytes);
+                mm.pt_ledger_authoritative = true;
+            }
         }
 
         for &(rb, _) in &swap_targets {

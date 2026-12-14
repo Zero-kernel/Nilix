@@ -4178,8 +4178,6 @@ unsafe fn probe_elf_demand_fault_locked(
                     if entry.has_transient() {
                         return SharedFaultResult::Busy;
                     }
-                    // Validate VMA permissions BEFORE checking EOF so write/exec
-                    // violations past EOF remain SIGSEGV rather than SIGBUS.
                     if entry.is_prot_none()
                         || (fr.shared && is_write)
                         || (!fr.shared && is_write && !entry.prot_write())
@@ -4188,12 +4186,9 @@ unsafe fn probe_elf_demand_fault_locked(
                     {
                         return SharedFaultResult::NotShared;
                     }
-                    let file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
-                    let live_eof = fr.backing.try_file_size().unwrap_or(fr.mapped_eof);
-                    if file_off >= live_eof {
-                        // Wholly past live EOF -> fall through so SIGBUS classification handles it.
-                        return SharedFaultResult::NotShared;
-                    }
+                    // Defer live EOF resolution to `handle_elf_demand_page_fault`
+                    // (which calls `backing.file_size()` outside spinlocks so
+                    // grown files fault in cleanly and truncated files raise SIGBUS).
                     true
                 }
                 _ => return SharedFaultResult::NotShared,
@@ -4801,10 +4796,6 @@ fn try_fault_in_elf_demand_range_inner(
                                 && mm.file_regions.range(..=va).next_back().is_some_and(
                                     |(&vb, fr)| {
                                         va < vb.saturating_add(fr.len)
-                                            && fr.file_offset.saturating_add((va - vb) as u64)
-                                                < fr.backing
-                                                    .try_file_size()
-                                                    .unwrap_or(fr.mapped_eof)
                                             && fr.backing.mmio_phys_range().is_none()
                                             && if fr.shared {
                                                 !is_write && fr.shared_pages.is_none()
