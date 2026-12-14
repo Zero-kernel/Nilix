@@ -185,6 +185,32 @@ impl VirtioTransport {
         }
     }
 
+    /// Assign an MSI-X table entry (`vector`) to config changes and a single
+    /// queue (`queue`) on VirtIO Modern PCI transport (VirtIO 1.2 §4.1.4.3).
+    ///
+    /// Must be called AFTER PCI MSI-X is enabled in config space and BEFORE
+    /// `VIRTIO_STATUS_DRIVER_OK`. Returns `true` when the device accepts the
+    /// queue vector (`readback == vector && vector != 0xFFFF`).
+    ///
+    /// # Safety
+    /// Caller must ensure the transport's common configuration MMIO is mapped.
+    pub unsafe fn configure_pci_msix_queue_vector(&self, queue: u16, vector: u16) -> bool {
+        const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
+        if vector == VIRTIO_MSI_NO_VECTOR {
+            return false;
+        }
+        match self {
+            VirtioTransport::Mmio(_) => false,
+            VirtioTransport::Pci(t) => {
+                write_volatile(&mut (*t.common_cfg).msix_config, vector);
+                let _ = read_volatile(&(*t.common_cfg).msix_config);
+                write_volatile(&mut (*t.common_cfg).queue_select, queue);
+                write_volatile(&mut (*t.common_cfg).queue_msix_vector, vector);
+                read_volatile(&(*t.common_cfg).queue_msix_vector) == vector
+            }
+        }
+    }
+
     /// Get queue notify offset for PCI transport.
     ///
     /// For MMIO, this returns the queue index itself.

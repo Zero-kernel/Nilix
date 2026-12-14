@@ -385,15 +385,9 @@ static TCP_TIMER_DEFERRED_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// TCP timer sweep interval in milliseconds (data/FIN retransmission).
 ///
-/// Reduced from 5s to 200ms to support RFC 6298 retransmission.
-/// With TCP_MIN_RTO_MS = 1000ms, a 200ms sweep interval means retransmissions
-/// fire within 200ms of RTO expiry (worst case 1200ms from segment send).
-///
-/// 200ms balances:
-/// - Responsiveness: 5x faster than previous 1s minimum
-/// - CPU overhead: 25x less frequent than Codex-suggested 100ms
-/// - Alignment: Matches RTO_CLOCK_GRANULARITY_US (100ms) reasonably well
-const TCP_TIMER_SWEEP_INTERVAL_MS: u64 = 200;
+/// Aligned with Linux `TCP_RTO_MIN = 200 ms` so expired retransmissions fire
+/// promptly within 50 ms of deadline instead of adding up to 200 ms of sweep jitter.
+const TCP_TIMER_SWEEP_INTERVAL_MS: u64 = 50;
 
 /// TIME_WAIT sweep interval in milliseconds (coarse cleanup).
 ///

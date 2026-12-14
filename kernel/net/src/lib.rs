@@ -241,10 +241,11 @@ pub use stack::{
     compute_l3_flow_hash_v4, compute_l3_flow_hash_v6, compute_packet_flow_hash,
     deliver_loopback_v6_chain, deliver_loopback_v6_chain_on_if, drain_net_rx_softirq,
     drain_paced_tx_queue, drain_parked_ready, handle_timer_tick, has_local_net_rx_backlog_pending,
-    net_rx_softirq_stats, network_config, next_hop, prepare_arp_probe, process_frame,
-    quiesce_rx_ingress_background, register_net_rx_softirq_cpu_hook, register_net_rx_softirq_hook,
-    resolve_dst_mac, resolve_ipv6_link_local_for_if, root_add_v4_route, root_add_v6_route,
-    root_del_v4_route, root_del_v4_route_scoped, root_del_v6_route, root_eth0_flags, root_eth0_mtu,
+    mark_rx_napi_resched_pending, net_rx_softirq_stats, network_config, next_hop,
+    prepare_arp_probe, process_frame, quiesce_rx_ingress_background,
+    register_net_rx_softirq_cpu_hook, register_net_rx_softirq_hook, resolve_dst_mac,
+    resolve_ipv6_link_local_for_if, root_add_v4_route, root_add_v6_route, root_del_v4_route,
+    root_del_v4_route_scoped, root_del_v6_route, root_eth0_flags, root_eth0_mtu,
     root_list_v4_routes, root_list_v6_routes, root_lo_mtu, root_lookup_v4_route,
     root_lookup_v6_route, root_remove_routes_for_ifindex, rps_cpu_mask, rps_select_cpu,
     rps_select_cpu_with_mask, rps_set_cpu_mask, rps_xps_stats, rx_ingress_counters,
@@ -1013,6 +1014,32 @@ unsafe fn map_single_pci_bar(phys: u64, len: usize) -> Result<PciMmioMapping, Ne
 }
 
 // ============================================================================
+// PCI MSI-X Hooks (registered by kernel main before net::init)
+// ============================================================================
+
+/// Platform hooks allowing `net::init` to arm PCI MSI-X interrupts for
+/// VirtIO-Net devices without coupling the `net` crate to `block::pcie`.
+#[derive(Clone, Copy)]
+pub struct NetPciMsiHooks {
+    /// Pre-probe any separate MSI-X table BAR BEFORE MSE/BME are enabled.
+    pub preprobe: fn(bus: u8, dev: u8, func: u8),
+    /// Enable PCI MSI-X vector 0 for `(bus, dev, func)` AFTER MSE is enabled,
+    /// returning `true` if MSI-X entry 0 is armed and ready.
+    pub enable: fn(bus: u8, dev: u8, func: u8) -> bool,
+    /// Disarm/release any uncommitted MSI-X allocation on probe rollback.
+    pub rollback: fn(bus: u8, dev: u8, func: u8),
+    /// Commit the MSI-X allocation once device publication succeeds.
+    pub commit: fn(bus: u8, dev: u8, func: u8),
+}
+
+static NET_PCI_MSI_HOOKS: spin::Once<NetPciMsiHooks> = spin::Once::new();
+
+/// Register PCI MSI-X setup hooks for network devices (called once at boot).
+pub fn register_pci_msi_hooks(hooks: NetPciMsiHooks) {
+    NET_PCI_MSI_HOOKS.call_once(|| hooks);
+}
+
+// ============================================================================
 // Initialization
 // ============================================================================
 
@@ -1063,7 +1090,18 @@ pub fn init(iommu_required: bool) -> usize {
                 }
             };
 
+            if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                (msi_hooks.preprobe)(pci_dev.slot.bus, pci_dev.slot.device, pci_dev.slot.function);
+            }
+
             if !pci::enable_memory_space(&pci_dev.slot) {
+                if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                    (msi_hooks.rollback)(
+                        pci_dev.slot.bus,
+                        pci_dev.slot.device,
+                        pci_dev.slot.function,
+                    );
+                }
                 rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
                 klog!(Error, "      ! virtio-net MSE activation failed");
                 continue;
@@ -1075,6 +1113,13 @@ pub fn init(iommu_required: bool) -> usize {
             } {
                 Ok(device) => device,
                 Err(e) => {
+                    if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                        (msi_hooks.rollback)(
+                            pci_dev.slot.bus,
+                            pci_dev.slot.device,
+                            pci_dev.slot.function,
+                        );
+                    }
                     rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
                     klog!(Error,
                         "      ! virtio-net probe @ {:02x}:{:02x}.{} failed: {:?} (MSE/BME disabled)",
@@ -1090,6 +1135,13 @@ pub fn init(iommu_required: bool) -> usize {
             let boxed: Box<dyn NetDevice> = match Box::try_new(device) {
                 Ok(device) => device,
                 Err(_) => {
+                    if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                        (msi_hooks.rollback)(
+                            pci_dev.slot.bus,
+                            pci_dev.slot.device,
+                            pci_dev.slot.function,
+                        );
+                    }
                     rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
                     klog!(Error, "      ! virtio-net owner allocation failed");
                     continue;
@@ -1098,6 +1150,13 @@ pub fn init(iommu_required: bool) -> usize {
             let handle = match Arc::try_new(Mutex::new(boxed)) {
                 Ok(handle) => handle,
                 Err(_) => {
+                    if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                        (msi_hooks.rollback)(
+                            pci_dev.slot.bus,
+                            pci_dev.slot.device,
+                            pci_dev.slot.function,
+                        );
+                    }
                     rollback_inactive_pci_mapping(&pci_dev.slot, mapping);
                     klog!(Error, "      ! virtio-net shared owner allocation failed");
                     continue;
@@ -1106,12 +1165,44 @@ pub fn init(iommu_required: bool) -> usize {
             let probed = ProbedPciNetDevice::new(pci_dev.slot, handle, mapping);
 
             if !pci::enable_bus_master(&pci_dev.slot) {
+                if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                    (msi_hooks.rollback)(
+                        pci_dev.slot.bus,
+                        pci_dev.slot.device,
+                        pci_dev.slot.function,
+                    );
+                }
                 drop(probed);
                 klog!(Error, "      ! virtio-net BME activation failed");
                 continue;
             }
+            let mut msi_armed = false;
+            if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                if (msi_hooks.enable)(pci_dev.slot.bus, pci_dev.slot.device, pci_dev.slot.function)
+                {
+                    let accepted = unsafe { probed.handle().lock().configure_rx_msix_vector(0) };
+                    if accepted {
+                        msi_armed = true;
+                    } else {
+                        (msi_hooks.rollback)(
+                            pci_dev.slot.bus,
+                            pci_dev.slot.device,
+                            pci_dev.slot.function,
+                        );
+                    }
+                }
+            }
             let activation = unsafe { probed.handle().lock().activate_unpublished() };
             if let Err(error) = activation {
+                if msi_armed {
+                    if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                        (msi_hooks.rollback)(
+                            pci_dev.slot.bus,
+                            pci_dev.slot.device,
+                            pci_dev.slot.function,
+                        );
+                    }
+                }
                 drop(probed);
                 klog!(Error, "      ! virtio-net DRIVER_OK failed: {:?}", error);
                 continue;
@@ -1124,18 +1215,37 @@ pub fn init(iommu_required: bool) -> usize {
             };
             match publish_probed_pci_device(registry(), probed) {
                 Ok(_) => {
+                    if msi_armed {
+                        if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                            (msi_hooks.commit)(
+                                pci_dev.slot.bus,
+                                pci_dev.slot.device,
+                                pci_dev.slot.function,
+                            );
+                        }
+                    }
                     klog!(Info,
-                        "      ✓ {} @ {:02x}:{:02x}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={}",
+                        "      ✓ {} @ {:02x}:{:02x}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} rx_irq={}",
                         name,
                         pci_dev.slot.bus,
                         pci_dev.slot.device,
                         pci_dev.slot.function,
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                        if link.up { "up" } else { "down" }
+                        if link.up { "up" } else { "down" },
+                        if msi_armed { "msi-x" } else { "poll" }
                     );
                     registered += 1;
                 }
                 Err(e) => {
+                    if msi_armed {
+                        if let Some(msi_hooks) = NET_PCI_MSI_HOOKS.get() {
+                            (msi_hooks.rollback)(
+                                pci_dev.slot.bus,
+                                pci_dev.slot.device,
+                                pci_dev.slot.function,
+                            );
+                        }
+                    }
                     klog!(
                         Error,
                         "      ! Failed to register {}: {:?} (device rolled back or quarantined)",

@@ -239,6 +239,14 @@ pub trait NetDevice: Send {
         Ok(())
     }
 
+    /// Program the hardware RX queue MSI-X vector (VirtIO PCI modern transport)
+    /// once PCI MSI-X has been enabled and before `DRIVER_OK`. Returns `true`
+    /// when the device accepted the vector and switched to interrupt-driven RX.
+    #[doc(hidden)]
+    unsafe fn configure_rx_msix_vector(&mut self, _vector: u16) -> bool {
+        false
+    }
+
     /// Attempt to prove an unpublished DMA device quiescent. Returning false
     /// requires the caller to retain/quarantine the final owner permanently.
     #[doc(hidden)]

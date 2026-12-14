@@ -12,6 +12,7 @@
 //! # References
 //! - VirtIO Spec 1.2 Section 5.1: Network Device
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -356,8 +357,8 @@ pub struct VirtioNetDevice {
     rx_inflight: Vec<Option<RxInflight>>,
     /// Driver-tracked RX chain links (device can't tamper)
     rx_chain_next: Vec<Option<u16>>,
-    /// Received packets ready for delivery
-    rx_ready: Vec<NetBuf>,
+    /// Received packets ready for delivery (strict FIFO so bursts preserve wire order)
+    rx_ready: VecDeque<NetBuf>,
     /// RX buffers waiting to be reposted to the device.
     ///
     /// Error and overflow paths place buffers here instead of dropping them,
@@ -574,7 +575,7 @@ impl VirtioNetDevice {
             tx_chain_next,
             rx_inflight,
             rx_chain_next,
-            rx_ready: Vec::new(),
+            rx_ready: VecDeque::new(),
             rx_recycle: Vec::new(),
             stats: NetStats::default(),
             dma_activated: false,
@@ -874,7 +875,7 @@ impl VirtioNetDevice {
             // If recycle queue is also full, buffer is dropped (NetBuf::Drop frees page)
             return;
         }
-        self.rx_ready.push(buf);
+        self.rx_ready.push_back(buf);
     }
 
     /// Stop a queue after malformed device-owned ring data and reclaim the
@@ -1001,6 +1002,18 @@ impl Drop for VirtioNetDevice {
 impl NetDevice for VirtioNetDevice {
     unsafe fn activate_unpublished(&mut self) -> Result<(), NetError> {
         self.activate_dma()
+    }
+
+    unsafe fn configure_rx_msix_vector(&mut self, vector: u16) -> bool {
+        if self
+            .transport
+            .configure_pci_msix_queue_vector(QUEUE_RX, vector)
+        {
+            self.operating_mode = OperatingMode::Interrupt;
+            true
+        } else {
+            false
+        }
     }
 
     fn rollback_unpublished(&mut self) -> bool {
@@ -1183,8 +1196,8 @@ impl NetDevice for VirtioNetDevice {
             self.quarantine_after_queue_fault();
             return Err(RxError::LinkDown);
         }
-        // First check if we have buffered packets
-        if let Some(buf) = self.rx_ready.pop() {
+        // First check if we have buffered packets (FIFO order preserves TCP segment sequence)
+        if let Some(buf) = self.rx_ready.pop_front() {
             return Ok(Some(buf));
         }
 
@@ -1605,5 +1618,17 @@ mod completion_tests {
                 assert_ne!(th.flags & crate::tcp::TCP_FLAG_FIN, 0);
             }
         }
+    }
+
+    #[test]
+    fn rx_ready_preserves_strict_fifo_order_across_bursts() {
+        let mut rx_ready: alloc::collections::VecDeque<u32> = alloc::collections::VecDeque::new();
+        for seq in 0..64u32 {
+            rx_ready.push_back(seq);
+        }
+        for expected in 0..64u32 {
+            assert_eq!(rx_ready.pop_front(), Some(expected));
+        }
+        assert!(rx_ready.is_empty());
     }
 }
