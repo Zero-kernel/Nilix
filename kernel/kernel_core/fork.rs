@@ -4165,24 +4165,30 @@ unsafe fn probe_elf_demand_fault_locked(
         !(is_write && !seg.prot_write) && !(is_exec && !seg.prot_exec)
     } else if let Some((&vma_base, fr)) = mm_state.file_regions.range(..=page_base).next_back() {
         let vma_end = vma_base.saturating_add(fr.len);
-        if page_base < vma_end
-            && fr.shared
-            && fr.shared_pages.is_none()
+        let demand_eligible = page_base < vma_end
             && fr.backing.mmio_phys_range().is_none()
-        {
-            let file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
-            if file_off >= fr.mapped_eof {
-                // Wholly past EOF -> fall through so SIGBUS classification handles it.
-                return SharedFaultResult::NotShared;
-            }
+            && if fr.shared {
+                fr.shared_pages.is_none()
+            } else {
+                fr.is_demand_paged()
+            };
+        if demand_eligible {
             match mm_state.mmap_regions.range(..=page_base).next_back() {
-                Some((&mb, &entry))
-                    if page_base < mb.saturating_add(entry.len())
-                        && !entry.is_prot_none()
-                        && !entry.has_transient()
-                        && !is_write
-                        && (!is_exec || entry.prot_exec()) =>
-                {
+                Some((&mb, &entry)) if page_base < mb.saturating_add(entry.len()) => {
+                    if entry.has_transient() {
+                        return SharedFaultResult::Busy;
+                    }
+                    if entry.is_prot_none()
+                        || (fr.shared && is_write)
+                        || (!fr.shared && is_write && !entry.prot_write())
+                        || (is_exec && !entry.prot_exec())
+                        || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
+                    {
+                        return SharedFaultResult::NotShared;
+                    }
+                    // Defer live EOF resolution to `handle_elf_demand_page_fault`
+                    // (which calls `backing.file_size()` outside spinlocks so
+                    // grown files fault in cleanly and truncated files raise SIGBUS).
                     true
                 }
                 _ => return SharedFaultResult::NotShared,
@@ -4224,7 +4230,10 @@ pub enum ElfDemandFaultError {
     /// Concurrent `fork`, `execve`, cgroup migration, or PT contention;
     /// caller should retry cleanly.
     Retry,
-    /// Fatal I/O error, OOM, cgroup memory limit exceeded, or invalid access.
+    /// Access landed past current backing EOF (e.g. post-`mmap` truncation) or
+    /// hit a backing I/O error; Ring-3 faults should receive `SIGBUS`.
+    Bus,
+    /// Fatal OOM, cgroup memory limit exceeded, or invalid permission/access.
     Fatal,
 }
 
@@ -4278,7 +4287,8 @@ pub fn handle_elf_demand_page_fault(
     #[derive(Clone, Copy)]
     enum DemandSource {
         Elf,
-        SharedFile { vma_base: usize },
+        SharedFile { vma_base: usize, mapped_eof: u64 },
+        PrivateFile { vma_base: usize, mapped_eof: u64 },
     }
     let (demand_source, backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec, cgroup_id) = {
         let proc = process.lock();
@@ -4310,13 +4320,14 @@ pub fn handle_elf_demand_page_fault(
                 )
             } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
                 let vma_end = vma_base.saturating_add(fr.len);
-                let page_file_off = fr.file_offset.saturating_add((page_base - vma_base) as u64);
-                if page_base >= vma_end
-                    || page_file_off >= fr.mapped_eof
-                    || !fr.shared
-                    || fr.shared_pages.is_some()
-                    || fr.backing.mmio_phys_range().is_some()
-                {
+                let demand_eligible = page_base < vma_end
+                    && fr.backing.mmio_phys_range().is_none()
+                    && if fr.shared {
+                        fr.shared_pages.is_none()
+                    } else {
+                        fr.is_demand_paged()
+                    };
+                if !demand_eligible {
                     return Err(ElfDemandFaultError::Fatal);
                 }
                 let entry = mm
@@ -4325,22 +4336,37 @@ pub fn handle_elf_demand_page_fault(
                     .next_back()
                     .and_then(|(&mb, &e)| (page_base < mb.saturating_add(e.len())).then_some(e))
                     .ok_or(ElfDemandFaultError::Fatal)?;
+                if entry.has_transient() {
+                    return Err(ElfDemandFaultError::Retry);
+                }
+                // Check VMA permissions before EOF so write/exec violations past
+                // EOF deliver SIGSEGV (`Fatal`) rather than SIGBUS (`Bus`).
                 if entry.is_prot_none()
-                    || entry.has_transient()
-                    || is_write
+                    || (fr.shared && is_write)
+                    || (!fr.shared && is_write && !entry.prot_write())
                     || (is_exec && !entry.prot_exec())
+                    || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
                 {
                     return Err(ElfDemandFaultError::Fatal);
                 }
-                let file_len = usize::try_from(fr.mapped_eof.saturating_sub(fr.file_offset))
-                    .unwrap_or(usize::MAX);
+                let source = if fr.shared {
+                    DemandSource::SharedFile {
+                        vma_base,
+                        mapped_eof: fr.mapped_eof,
+                    }
+                } else {
+                    DemandSource::PrivateFile {
+                        vma_base,
+                        mapped_eof: fr.mapped_eof,
+                    }
+                };
                 (
-                    DemandSource::SharedFile { vma_base },
+                    source,
                     Arc::clone(&fr.backing),
                     vma_base,
                     fr.file_offset,
-                    file_len.min(fr.len),
-                    false,
+                    fr.len,
+                    !fr.shared && entry.prot_write(),
                     entry.prot_exec(),
                 )
             } else {
@@ -4366,6 +4392,23 @@ pub fn handle_elf_demand_page_fault(
         )
     };
 
+    // For file-backed VMAs, resolve live EOF outside Process/MmState locks so
+    // files grown after `mmap` fault in cleanly and files truncated past
+    // `page_base` raise `SIGBUS` consistently with `is_file_mmap_sigbus_fault`.
+    let effective_filesz = match demand_source {
+        DemandSource::Elf => filesz,
+        DemandSource::SharedFile { .. } | DemandSource::PrivateFile { .. } => {
+            let live_eof = backing.file_size().map_err(|_| ElfDemandFaultError::Bus)?;
+            let page_file_off = file_offset.saturating_add((page_base - seg_vaddr) as u64);
+            if page_file_off >= live_eof {
+                return Err(ElfDemandFaultError::Bus);
+            }
+            usize::try_from(live_eof.saturating_sub(file_offset))
+                .unwrap_or(usize::MAX)
+                .min(filesz)
+        }
+    };
+
     // Step 2: Allocate one zeroed 4 KiB physical frame and populate file bytes
     // strictly outside all Process/MmState/PT locks.
     let mut frame_alloc = FrameAllocator::new();
@@ -4380,9 +4423,12 @@ pub fn handle_elf_demand_page_fault(
         core::ptr::write_bytes(frame_virt.as_mut_ptr::<u8>(), 0, 4096);
     }
 
-    if let Some((dst_off, file_off, copy_len)) =
-        crate::elf_loader::compute_elf_page_slice(seg_vaddr, file_offset, filesz, page_base)
-    {
+    if let Some((dst_off, file_off, copy_len)) = crate::elf_loader::compute_elf_page_slice(
+        seg_vaddr,
+        file_offset,
+        effective_filesz,
+        page_base,
+    ) {
         // SAFETY: `compute_elf_page_slice` guarantees `dst_off + copy_len <= 4096`,
         // and `frame` is freshly allocated and exclusively owned by this thread.
         let dst_slice = unsafe {
@@ -4399,23 +4445,38 @@ pub fn handle_elf_demand_page_fault(
             };
             match backing.read_at(read_off, &mut dst_slice[done..]) {
                 Ok(0) => {
+                    if done > 0 && !matches!(demand_source, DemandSource::Elf) {
+                        // Partial tail page after concurrent file shrink: leave tail zeroed.
+                        break;
+                    }
                     frame_alloc.deallocate_frame(frame);
-                    return Err(ElfDemandFaultError::Fatal);
+                    return Err(if matches!(demand_source, DemandSource::Elf) {
+                        ElfDemandFaultError::Fatal
+                    } else {
+                        ElfDemandFaultError::Bus
+                    });
                 }
                 Ok(n) if n <= copy_len - done => {
                     done += n;
                 }
                 _ => {
                     frame_alloc.deallocate_frame(frame);
-                    return Err(ElfDemandFaultError::Fatal);
+                    return Err(if matches!(demand_source, DemandSource::Elf) {
+                        ElfDemandFaultError::Fatal
+                    } else {
+                        ElfDemandFaultError::Bus
+                    });
                 }
             }
         }
     }
     core::sync::atomic::compiler_fence(Ordering::Release);
 
-    // Charge 4 KiB to the process's cgroup before installing the PTE.
-    if crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err() {
+    // Private file VMAs (`DemandSource::PrivateFile`) already charged their full
+    // VMA length upfront into `mm.vm_charged_bytes` during `sys_mmap` / `mprotect`
+    // Path A (matching `LAZY_ANON`), so they must not double-charge per faulted page.
+    let needs_per_page_charge = !matches!(demand_source, DemandSource::PrivateFile { .. });
+    if needs_per_page_charge && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err() {
         frame_alloc.deallocate_frame(frame);
         return Err(ElfDemandFaultError::Fatal);
     }
@@ -4428,7 +4489,9 @@ pub fn handle_elf_demand_page_fault(
     let frame_phys = frame.start_address().as_u64() as usize;
     let tracked_shared = matches!(demand_source, DemandSource::SharedFile { .. });
     if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
-        crate::cgroup::uncharge_memory(cgroup_id, 4096);
+        if needs_per_page_charge {
+            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+        }
         frame_alloc.deallocate_frame(frame);
         return Err(ElfDemandFaultError::Fatal);
     }
@@ -4472,7 +4535,10 @@ pub fn handle_elf_demand_page_fault(
                                 && s.prot_exec == prot_exec
                         })
                     }),
-                    DemandSource::SharedFile { vma_base } => {
+                    DemandSource::SharedFile {
+                        vma_base,
+                        mapped_eof,
+                    } => {
                         let fr_ok = mm.file_regions.get(&vma_base).is_some_and(|fr| {
                             page_base < vma_base.saturating_add(fr.len)
                                 && fr.shared
@@ -4480,12 +4546,37 @@ pub fn handle_elf_demand_page_fault(
                                 && fr.backing.mmio_phys_range().is_none()
                                 && Arc::ptr_eq(&fr.backing, &backing)
                                 && fr.file_offset == file_offset
+                                && fr.mapped_eof == mapped_eof
                         });
                         let vma_ok = mm.mmap_regions.range(..=page_base).next_back().is_some_and(
                             |(&mb, &e)| {
                                 page_base < mb.saturating_add(e.len())
                                     && !e.is_prot_none()
                                     && !e.has_transient()
+                                    && e.prot_exec() == prot_exec
+                            },
+                        );
+                        fr_ok && vma_ok
+                    }
+                    DemandSource::PrivateFile {
+                        vma_base,
+                        mapped_eof,
+                    } => {
+                        let fr_ok = mm.file_regions.get(&vma_base).is_some_and(|fr| {
+                            page_base < vma_base.saturating_add(fr.len)
+                                && !fr.shared
+                                && fr.is_demand_paged()
+                                && fr.backing.mmio_phys_range().is_none()
+                                && Arc::ptr_eq(&fr.backing, &backing)
+                                && fr.file_offset == file_offset
+                                && fr.mapped_eof == mapped_eof
+                        });
+                        let vma_ok = mm.mmap_regions.range(..=page_base).next_back().is_some_and(
+                            |(&mb, &e)| {
+                                page_base < mb.saturating_add(e.len())
+                                    && !e.is_prot_none()
+                                    && !e.has_transient()
+                                    && e.prot_write() == prot_write
                                     && e.prot_exec() == prot_exec
                             },
                         );
@@ -4512,9 +4603,9 @@ pub fn handle_elf_demand_page_fault(
                 }
                 let rmap_flags = match demand_source {
                     DemandSource::SharedFile { .. } => mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                    // Demand-loaded ELF frames are private buddy copies (matching the
-                    // eager loader's private copy classification), not shared file pages.
-                    DemandSource::Elf => mm::RMAP_FLAG_ANON,
+                    // Demand-loaded ELF and private file frames are private buddy copies
+                    // (matching eager `populate_file_private_pages`), not shared file pages.
+                    DemandSource::Elf | DemandSource::PrivateFile { .. } => mm::RMAP_FLAG_ANON,
                 };
                 let map_res = unsafe {
                     mm::page_table::with_user_root_manager_sync(
@@ -4544,7 +4635,9 @@ pub fn handle_elf_demand_page_fault(
                 }
                 match map_res {
                     Some(MapStep::Ok) => {
-                        mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_add(4096);
+                        if needs_per_page_charge {
+                            mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_add(4096);
+                        }
                         InstallOutcome::Mapped(is_current_as)
                     }
                     Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
@@ -4566,7 +4659,9 @@ pub fn handle_elf_demand_page_fault(
             if tracked_shared {
                 let _ = PAGE_REF_COUNT.release(frame_phys);
             }
-            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            if needs_per_page_charge {
+                crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            }
             frame_alloc.deallocate_frame(frame);
             Ok(false)
         }
@@ -4574,7 +4669,9 @@ pub fn handle_elf_demand_page_fault(
             if tracked_shared {
                 let _ = PAGE_REF_COUNT.release(frame_phys);
             }
-            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            if needs_per_page_charge {
+                crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Retry)
         }
@@ -4582,7 +4679,9 @@ pub fn handle_elf_demand_page_fault(
             if tracked_shared {
                 let _ = PAGE_REF_COUNT.release(frame_phys);
             }
-            crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            if needs_per_page_charge {
+                crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Fatal)
         }
@@ -4677,10 +4776,12 @@ fn try_fault_in_elf_demand_range_inner(
                 }
             }
             let segs = mm.elf_demand_segments.as_deref();
-            if segs.is_none() && (is_write || mm.file_regions.is_empty()) {
+            if segs.is_none() && mm.file_regions.is_empty() {
                 return total_faulted;
             }
             exec_gen = mm.mm_exec_gen;
+            let single_page_retry = page_end.saturating_sub(page_start) == 4096;
+            let mut single_already_mapped = false;
             let mut va = scan_va;
             unsafe {
                 mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
@@ -4690,17 +4791,17 @@ fn try_fault_in_elf_demand_range_inner(
                                 .find(|seg| va >= seg.page_base && va < seg.page_end)
                                 .is_some_and(|seg| !is_write || seg.prot_write)
                         });
-                        let shared_file_eligible =
+                        let file_eligible =
                             !elf_eligible
-                                && !is_write
                                 && mm.file_regions.range(..=va).next_back().is_some_and(
                                     |(&vb, fr)| {
                                         va < vb.saturating_add(fr.len)
-                                            && fr.file_offset.saturating_add((va - vb) as u64)
-                                                < fr.mapped_eof
-                                            && fr.shared
-                                            && fr.shared_pages.is_none()
                                             && fr.backing.mmio_phys_range().is_none()
+                                            && if fr.shared {
+                                                !is_write && fr.shared_pages.is_none()
+                                            } else {
+                                                fr.is_demand_paged()
+                                            }
                                     },
                                 )
                                 && mm.mmap_regions.range(..=va).next_back().is_some_and(
@@ -4708,18 +4809,35 @@ fn try_fault_in_elf_demand_range_inner(
                                         va < mb.saturating_add(e.len())
                                             && !e.is_prot_none()
                                             && !e.has_transient()
+                                            && (!is_write || e.prot_write())
                                     },
                                 );
-                        if (elf_eligible || shared_file_eligible)
-                            && mgr.translate_with_flags(VirtAddr::new(va as u64)).is_none()
-                        {
-                            batch[batch_len] = va;
-                            batch_len += 1;
+                        if elf_eligible || file_eligible {
+                            match mgr.translate_with_flags(VirtAddr::new(va as u64)) {
+                                None => {
+                                    batch[batch_len] = va;
+                                    batch_len += 1;
+                                }
+                                Some((_, flags))
+                                    if single_page_retry
+                                        && (!is_write
+                                            || flags.contains(PageTableFlags::WRITABLE)) =>
+                                {
+                                    // A sibling thread materialized this exact fault page
+                                    // between `UserCopyScope` and our scan; signal progress
+                                    // so usercopy retries instead of returning spurious EFAULT.
+                                    single_already_mapped = true;
+                                }
+                                _ => {}
+                            }
                         }
                         va += 4096;
                     }
                     ((), false)
                 });
+            }
+            if batch_len == 0 && single_already_mapped {
+                return total_faulted.saturating_add(1);
             }
             next_scan_va = va;
         }
@@ -4730,12 +4848,11 @@ fn try_fault_in_elf_demand_range_inner(
             let mut retries = 0usize;
             loop {
                 match handle_elf_demand_page_fault(pid, va, exec_gen, is_write, false) {
-                    Ok(true) => {
+                    Ok(true) | Ok(false) => {
                         total_faulted += 1;
                         break;
                     }
-                    Ok(false) => break,
-                    Err(ElfDemandFaultError::Retry) if retries < 4 => {
+                    Err(ElfDemandFaultError::Retry) if retries < 512 => {
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
                     }
@@ -4794,12 +4911,15 @@ pub fn materialize_elf_demand_range(
             loop {
                 match handle_elf_demand_page_fault(pid, va, exec_gen, false, false) {
                     Ok(_) => break,
-                    Err(ElfDemandFaultError::Retry) if retries < 8 => {
+                    Err(ElfDemandFaultError::Retry) if retries < 256 => {
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
                     }
                     Err(ElfDemandFaultError::Retry) => {
                         return Err(crate::syscall::SyscallError::EAGAIN);
+                    }
+                    Err(ElfDemandFaultError::Bus) => {
+                        return Err(crate::syscall::SyscallError::EFAULT);
                     }
                     Err(ElfDemandFaultError::Fatal) => {
                         return Err(crate::syscall::SyscallError::ENOMEM);
@@ -5077,7 +5197,12 @@ unsafe fn handle_shared_page_fault_locked(
 /// Returns `None` strictly on transient lock contention (`PROCESS_TABLE`, PCB,
 /// or `MmState`) so the `#PF` handler can retry via `IRETQ` instead of
 /// misclassifying a contended `SIGBUS` as `SIGSEGV`.
-pub fn is_file_mmap_sigbus_fault(pid: ProcessId, fault_addr: usize) -> Option<bool> {
+pub fn is_file_mmap_sigbus_fault(
+    pid: ProcessId,
+    fault_addr: usize,
+    is_write: bool,
+    is_exec: bool,
+) -> Option<bool> {
     let Some(maybe_proc) = crate::process::try_get_process(pid) else {
         return None;
     };
@@ -5097,7 +5222,13 @@ pub fn is_file_mmap_sigbus_fault(pid: ProcessId, fault_addr: usize) -> Option<bo
     if region_len == 0 || page_base >= region_base.saturating_add(region_len) {
         return Some(false);
     }
-    if !entry.is_file() || entry.is_prot_none() || entry.has_transient() {
+    if !entry.is_file()
+        || entry.is_prot_none()
+        || entry.has_transient()
+        || (is_write && !entry.prot_write())
+        || (is_exec && !entry.prot_exec())
+        || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
+    {
         return Some(false);
     }
     let Some(file_region) = mm_state.file_regions.get(&region_base) else {

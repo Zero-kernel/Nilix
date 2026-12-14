@@ -67,8 +67,8 @@ pub fn admission_scale() -> usize {
 pub fn runtime_admitted_heap_bytes() -> usize {
     let scale = admission_scale();
     let normal = HEAP_SIZE_BYTES * scale - EMERGENCY_HEAP_SIZE_BYTES;
-    let extra_page_cache_meta =
-        crate::heap_budget::PAGE_CACHE_META_HARD_BYTES * scale.saturating_sub(1);
+    let extra_page_cache_meta = crate::heap_budget::page_cache_meta_bytes_for_scale(scale)
+        - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES;
     normal
         - NORMAL_UNADMITTED_RESERVE_BYTES
         - REGISTERED_FIXED_RESERVE_BYTES
@@ -2144,7 +2144,8 @@ mod tests {
                 - EMERGENCY_HEAP_SIZE_BYTES
                 - NORMAL_UNADMITTED_RESERVE_BYTES
                 - REGISTERED_FIXED_RESERVE_BYTES
-                - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES * 15
+                - (crate::heap_budget::page_cache_meta_bytes_for_scale(16)
+                    - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES)
         );
         // Futex stays fixed at its audited 128 KiB hard floor; other classes scale.
         assert_eq!(

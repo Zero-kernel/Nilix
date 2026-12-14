@@ -19190,6 +19190,48 @@ impl Ext2Inode {
             // Allocate physical frame for new page (preserves retryable Busy contention).
             let alloc_pfn = page_cache::alloc_page_cache_pfn;
 
+            // On a 4 KiB-block cache miss (regular read, pread, or demand mmap fault),
+            // coalesce a contiguous 64 KiB (16-page) run via direct multi-sector
+            // `read_sync` into `PAGE_CACHE` (matching VirtioBlkDevice's cached 64 KiB
+            // DMA pool and avoiding per-read BioChain/BioVec heap churn).
+            #[cfg(not(any(test, feature = "host_harness")))]
+            if block_size == PAGE_SIZE
+                && fs.is_cache_healthy()
+                && !PAGE_CACHE.is_page_uptodate(cache_inode_id, page_index)
+            {
+                let remaining_req_pages = ((to_read - bytes_read)
+                    .saturating_add(offset_in_page)
+                    .div_ceil(PAGE_SIZE))
+                .min(16) as u32;
+                if PAGE_CACHE.has_readahead_headroom(1) {
+                    let _ = self.readahead_pages_with_raw_locked(
+                        &fs,
+                        &raw_inode,
+                        file_size,
+                        page_index,
+                        16,
+                        None,
+                        page_cache_owner,
+                        true,
+                        true,
+                        alloc_pfn,
+                    );
+                } else if remaining_req_pages >= 2 {
+                    let _ = self.readahead_pages_with_raw_locked(
+                        &fs,
+                        &raw_inode,
+                        file_size,
+                        page_index,
+                        remaining_req_pages,
+                        None,
+                        page_cache_owner,
+                        false,
+                        true,
+                        alloc_pfn,
+                    );
+                }
+            }
+
             // Read page from cache, or load from disk if not cached. Track disk I/O
             // failure separately from page-cache admission pressure (e.g. when a
             // large MAP_SHARED mapping pins cache slots) so reads and ELF demand
@@ -19229,6 +19271,43 @@ impl Ext2Inode {
                                 return Ok(());
                             }
                         }
+
+                        // Zero-allocation 4 KiB-block fast path: read directly into the
+                        // direct-mapped page frame and zero any trailing bytes past EOF.
+                        let page_start_offset = page_entry.index * PAGE_SIZE as u64;
+                        let dst = unsafe { core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE) };
+                        if page_start_offset >= file_size {
+                            dst.fill(0);
+                            return Ok(());
+                        }
+                        let file_block = match u32::try_from(page_entry.index) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                io_failed = true;
+                                return Err(());
+                            }
+                        };
+                        let phys_block = match fs_for_io.map_file_block(&raw_inode, file_block) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                io_failed = true;
+                                return Err(());
+                            }
+                        };
+                        if let Some(phys) = phys_block {
+                            if fs_for_io.read_block(phys, dst).is_err() {
+                                io_failed = true;
+                                return Err(());
+                            }
+                            let valid =
+                                (file_size - page_start_offset).min(PAGE_SIZE as u64) as usize;
+                            if valid < PAGE_SIZE {
+                                dst[valid..].fill(0);
+                            }
+                        } else {
+                            dst.fill(0);
+                        }
+                        return Ok(());
                     }
 
                     // Zero the page first (handles sparse files and EOF)
@@ -19665,10 +19744,91 @@ impl Ext2Inode {
             Ok(bytes) if bytes >= expected_bytes => {
                 let guard = shared_buf.lock();
                 dst[..expected_bytes].copy_from_slice(&guard[..expected_bytes]);
+                drop(guard);
+                if fs.pending_checkpoint_count.load(Ordering::Acquire) != 0 {
+                    let pending = fs.pending_checkpoint.lock();
+                    for i in 0..block_count {
+                        let phys = start_phys_block.wrapping_add(i as u32);
+                        let start = i * block_size;
+                        let _ = pending.lookup(phys, &mut dst[start..start + block_size]);
+                    }
+                }
                 Ok(())
             }
             _ => Err(FsError::Io),
         }
+    }
+
+    /// Zero-allocation multi-sector synchronous read path for contiguous runs.
+    /// Issues direct `fs.dev.read_sync` chunks sized to `max_sectors_per_bio`
+    /// (hitting VirtioBlkDevice's cached 64 KiB DMA pool without `BioChain` /
+    /// `BioVec` / `shared_buf` heap allocations), falling back to
+    /// [`Self::read_phys_run_via_bio_chain`] on `NotSupported`.
+    fn read_phys_run_sync_fast(
+        fs: &Ext2Fs,
+        start_phys_block: u32,
+        block_count: usize,
+        dst: &mut [u8],
+    ) -> Result<(), FsError> {
+        let block_size = fs.block_size as usize;
+        let expected_bytes = block_count
+            .checked_mul(block_size)
+            .ok_or(FsError::Invalid)?;
+        if dst.len() < expected_bytes || block_count == 0 {
+            return Err(FsError::Invalid);
+        }
+        let sector_size = fs.dev.sector_size() as usize;
+        if sector_size == 0 || !block_size.is_multiple_of(sector_size) {
+            return Err(FsError::Invalid);
+        }
+        let sectors_per_block = (block_size / sector_size) as u64;
+        let max_sectors = fs
+            .dev
+            .max_sectors_per_bio()
+            .min(block::MAX_BIO_SECTORS)
+            .max(sectors_per_block as u32) as usize;
+        let max_blocks = (max_sectors / sectors_per_block as usize)
+            .min(block::MAX_BIO_BYTES / block_size)
+            .max(1);
+
+        let mut blk_offset = 0usize;
+        while blk_offset < block_count {
+            let chunk_blocks = (block_count - blk_offset).min(max_blocks);
+            let byte_pos = blk_offset * block_size;
+            let chunk_bytes = chunk_blocks * block_size;
+            let phys = (start_phys_block as u64)
+                .checked_add(blk_offset as u64)
+                .ok_or(FsError::Invalid)?;
+            let sector = phys
+                .checked_mul(sectors_per_block)
+                .ok_or(FsError::Invalid)?;
+            match fs
+                .dev
+                .read_sync(sector, &mut dst[byte_pos..byte_pos + chunk_bytes])
+            {
+                Ok(n) if n >= chunk_bytes => {
+                    blk_offset += chunk_blocks;
+                }
+                Err(block::BlockError::NotSupported) if blk_offset == 0 => {
+                    return Self::read_phys_run_via_bio_chain(
+                        fs,
+                        start_phys_block,
+                        block_count,
+                        dst,
+                    );
+                }
+                _ => return Err(FsError::Io),
+            }
+        }
+        if fs.pending_checkpoint_count.load(Ordering::Acquire) != 0 {
+            let pending = fs.pending_checkpoint.lock();
+            for i in 0..block_count {
+                let phys = start_phys_block.wrapping_add(i as u32);
+                let start = i * block_size;
+                let _ = pending.lookup(phys, &mut dst[start..start + block_size]);
+            }
+        }
+        Ok(())
     }
 
     /// Direct (`O_DIRECT`) read bypassing `PAGE_CACHE`, flushing pending dirty
@@ -19851,7 +20011,7 @@ impl Ext2Inode {
         nr_pages: u32,
         async_marker_offset: Option<u32>,
         owner_cgroup: u64,
-        mut alloc_pfn: A,
+        alloc_pfn: A,
     ) -> usize
     where
         A: FnMut() -> Option<u64>,
@@ -19865,7 +20025,6 @@ impl Ext2Inode {
         if !fs.is_cache_healthy() || fs.block_size as usize != PAGE_SIZE {
             return 0;
         }
-        let want = nr_pages.min(page_cache::RA_MAX_PAGES) as usize;
         if !PAGE_CACHE.has_readahead_headroom(1) {
             return 0;
         }
@@ -19876,6 +20035,46 @@ impl Ext2Inode {
         }
         let raw_inode = *raw_guard;
         let file_size = self.size.load(Ordering::Acquire);
+        let populated = self.readahead_pages_with_raw_locked(
+            &fs,
+            &raw_inode,
+            file_size,
+            start_page,
+            nr_pages,
+            async_marker_offset,
+            owner_cgroup,
+            true,
+            false,
+            alloc_pfn,
+        );
+        drop(raw_guard);
+        populated
+    }
+
+    /// Coalesced `BioChain` page-cache population helper invoked while holding
+    /// `self.raw.read()` (shared by both async/fadvise readahead and foreground
+    /// multi-page misses in `read_file_at`).
+    #[allow(clippy::too_many_arguments)]
+    fn readahead_pages_with_raw_locked<A>(
+        &self,
+        fs: &Ext2Fs,
+        raw_inode: &Ext2InodeRaw,
+        file_size: u64,
+        start_page: u64,
+        nr_pages: u32,
+        async_marker_offset: Option<u32>,
+        owner_cgroup: u64,
+        enforce_headroom: bool,
+        use_sync_fast: bool,
+        mut alloc_pfn: A,
+    ) -> usize
+    where
+        A: FnMut() -> Option<u64>,
+    {
+        let want = nr_pages.min(page_cache::RA_MAX_PAGES) as usize;
+        if want == 0 {
+            return 0;
+        }
         let max_file_pages = (file_size + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64;
         if start_page >= max_file_pages {
             return 0;
@@ -19893,12 +20092,14 @@ impl Ext2Inode {
             count: usize,
         }
         const MAX_RA_RUNS: usize = 64;
+        const MAX_RUN_PAGES: usize = 16;
         let mut runs = [RaRun {
             start_page: 0,
             start_phys: 0,
             count: 0,
         }; MAX_RA_RUNS];
         let mut run_count = 0usize;
+        let mut map_scratch: Option<Ext2MutationScratch> = None;
         let dirty_guard = self.dirty.read();
 
         let mut i = 0usize;
@@ -19915,10 +20116,25 @@ impl Ext2Inode {
                 i += 1;
                 continue;
             }
-            let phys_opt = match fs.map_file_block(&raw_inode, fblk) {
-                Ok(p) => p,
-                Err(_) => break,
-            };
+            let phys_opt =
+                if (raw_inode.flags & EXT4_EXTENTS_FL) == 0 && fblk < EXT2_NDIR_BLOCKS as u32 {
+                    match fs.validate_block(raw_inode.block[fblk as usize]) {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                } else {
+                    if map_scratch.is_none() {
+                        let Ok(scratch) = Ext2MutationScratch::try_new(fs.block_size) else {
+                            break;
+                        };
+                        map_scratch = Some(scratch);
+                    }
+                    let scratch_ref = map_scratch.as_mut().unwrap();
+                    match fs.map_file_block_with_scratch(raw_inode, fblk, scratch_ref) {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
             let Some(phys) = phys_opt else {
                 i += 1;
                 continue;
@@ -19927,7 +20143,7 @@ impl Ext2Inode {
                 let prev = &mut runs[run_count - 1];
                 if prev.start_page + prev.count as u64 == pg
                     && prev.start_phys.wrapping_add(prev.count as u32) == phys
-                    && prev.count < 16
+                    && prev.count < MAX_RUN_PAGES
                 {
                     prev.count += 1;
                     i += 1;
@@ -19943,6 +20159,7 @@ impl Ext2Inode {
             i += 1;
         }
         drop(dirty_guard);
+        drop(map_scratch);
 
         if run_count == 0 {
             return 0;
@@ -19953,7 +20170,7 @@ impl Ext2Inode {
         let mut scratch = Vec::new();
 
         for run in &runs[..run_count] {
-            if !PAGE_CACHE.has_readahead_headroom(run.count as u64) {
+            if enforce_headroom && !PAGE_CACHE.has_readahead_headroom(run.count as u64) {
                 break;
             }
             let run_bytes = run.count * PAGE_SIZE;
@@ -19966,9 +20183,12 @@ impl Ext2Inode {
             }
             scratch.clear();
             scratch.resize(run_bytes, 0);
-            if Self::read_phys_run_via_bio_chain(&fs, run.start_phys, run.count, &mut scratch)
-                .is_err()
-            {
+            let read_res = if use_sync_fast {
+                Self::read_phys_run_sync_fast(fs, run.start_phys, run.count, &mut scratch)
+            } else {
+                Self::read_phys_run_via_bio_chain(fs, run.start_phys, run.count, &mut scratch)
+            };
+            if read_res.is_err() {
                 break;
             }
             for step in 0..run.count {
@@ -20012,8 +20232,7 @@ impl Ext2Inode {
             }
         }
 
-        drop(raw_guard);
-        if populated > 0 {
+        if populated > 0 && enforce_headroom {
             page_cache::record_readahead_pages(populated as u64);
         }
         populated
@@ -25783,6 +26002,84 @@ mod ext2_fastpath_tests {
         assert_eq!(
             s_start_after_shutdown, 0,
             "shutdown_sync() must make s_start == 0 durable after batched direct alloc"
+        );
+    }
+
+    #[test]
+    fn ext2_bio_chain_run_overlays_pending_checkpoint_and_reuses_scratch() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(AsyncBioCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let creds = topology.setup(0, 0);
+        let file = fs
+            .create(&root, "ra_ckpt.bin", FileMode::regular(0o644), &creds)
+            .unwrap();
+        let ext2_file = file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+
+        // Populate 2 contiguous blocks and sync them cleanly to disk.
+        let p0 = alloc::vec![0x11u8; PAGE_SIZE];
+        let p1 = alloc::vec![0x22u8; PAGE_SIZE];
+        assert_eq!(ext2_file.write_at(0, &p0), Ok(PAGE_SIZE));
+        assert_eq!(ext2_file.write_at(PAGE_SIZE as u64, &p1), Ok(PAGE_SIZE));
+        FileSystem::sync(&*fs).unwrap();
+
+        let raw_inode = *ext2_file.raw.read();
+        let phys0 = fs.map_file_block(&raw_inode, 0).unwrap().unwrap();
+        let phys1 = fs.map_file_block(&raw_inode, 1).unwrap().unwrap();
+        assert_eq!(phys1, phys0 + 1);
+
+        // Inject a newer pending-checkpoint image for block 1 without writing it
+        // to the underlying block device, then verify `read_phys_run_via_bio_chain`
+        // overlays the pending-checkpoint block over the stale disk bytes.
+        let updated = alloc::vec![0x99u8; PAGE_SIZE];
+        {
+            let mut pending = fs.pending_checkpoint.lock();
+            pending.prepare_slots(&[phys1]).unwrap();
+            pending.record_committed(phys1, &updated);
+        }
+        fs.pending_checkpoint_count.store(1, Ordering::Release);
+
+        let mut out = alloc::vec![0u8; PAGE_SIZE * 2];
+        Ext2Inode::read_phys_run_via_bio_chain(&fs, phys0, 2, &mut out).unwrap();
+        assert_eq!(&out[..PAGE_SIZE], p0.as_slice());
+        assert_eq!(&out[PAGE_SIZE..], updated.as_slice());
+
+        // Also verify `read_phys_run_sync_fast` overlays the pending checkpoint.
+        out.fill(0);
+        Ext2Inode::read_phys_run_sync_fast(&fs, phys0, 2, &mut out).unwrap();
+        assert_eq!(&out[..PAGE_SIZE], p0.as_slice());
+        assert_eq!(&out[PAGE_SIZE..], updated.as_slice());
+
+        // Clear synthetic pending-checkpoint state and verify `readahead_pages_with_raw_locked`
+        // populates both pages in a single coalesced BIO.
+        fs.pending_checkpoint.lock().clear();
+        fs.pending_checkpoint_count.store(0, Ordering::Release);
+        let reads_before = dev.bio_reads.load(Ordering::Acquire);
+        let mut next_pfn = 0x5000_0000u64;
+        let populated = ext2_file.readahead_pages_with_raw_locked(
+            &fs,
+            &raw_inode,
+            (PAGE_SIZE * 2) as u64,
+            0,
+            16,
+            None,
+            0,
+            false,
+            false,
+            || {
+                let p = next_pfn;
+                next_pfn += 1;
+                Some(p)
+            },
+        );
+        assert_eq!(populated, 2);
+        assert_eq!(
+            dev.bio_reads.load(Ordering::Acquire) - reads_before,
+            1,
+            "contiguous 2-page readahead run must issue exactly 1 coalesced BIO"
         );
     }
 }
