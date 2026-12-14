@@ -45,6 +45,11 @@ FATAL_RE = re.compile(
 
 INSTALLED_FORMATS = {"qcow2", "vmdk", "vhd"}
 ALL_FORMATS = ("iso", "raw", "raw-xz", "qcow2", "vmdk", "vhd", "esp")
+VALID_EDITIONS = ("base", "x11", "wayland")
+DESKTOP_READY_MARKERS = {
+    "x11": "[nilix-desktop] X11 display :0 ready",
+    "wayland": "[nilix-desktop] Wayland display wayland-0 ready",
+}
 
 
 def find_ovmf() -> Path:
@@ -124,6 +129,12 @@ def main() -> int:
         default=None,
         help="Expected Nilix OS release version reported by nilixctl sysinfo",
     )
+    parser.add_argument(
+        "--edition",
+        choices=VALID_EDITIONS,
+        default=None,
+        help="Optional Arch-style multi-edition profile (base, x11, wayland)",
+    )
     parser.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
     parser.add_argument("--cpus", type=int, default=2)
     parser.add_argument("--mem", type=str, default="512M")
@@ -140,10 +151,16 @@ def main() -> int:
         raise RuntimeError("qemu-system-x86_64 not found in PATH")
     accel = choose_accel(args.accel)
     cpu_arg = CPU_MODEL + (KVM_EXTRA_FEATURES if accel == "kvm" else "")
-    is_installed = args.format in INSTALLED_FORMATS
+    is_installed = args.format in INSTALLED_FORMATS or args.edition is not None
+    is_desktop = args.edition in DESKTOP_READY_MARKERS
 
     with tempfile.TemporaryDirectory(prefix=f"nilix-smoke-{args.format}-") as td:
         media_args = prepare_media_args(args.format, args.artifact, Path(td))
+        extra_device_args = (
+            ["-vga", "std", "-device", "qemu-xhci", "-device", "usb-tablet"]
+            if args.edition is not None
+            else []
+        )
         cmd = [
             qemu,
             "-machine",
@@ -166,14 +183,16 @@ def main() -> int:
             "-drive",
             f"if=pflash,format=raw,readonly=on,file={ovmf}",
             *media_args,
+            *extra_device_args,
             "-netdev",
             "user,id=net0",
             "-device",
             "virtio-net-pci,netdev=net0",
         ]
 
+        label = f"{args.format}:{args.edition}" if args.edition else args.format
         print(
-            f"[release-smoke:{args.format}] booting {args.artifact.name} "
+            f"[release-smoke:{label}] booting {args.artifact.name} "
             f"({accel}, {args.cpus} vCPU, {args.mem}, default 3s UEFI menu)..."
         )
         proc = subprocess.Popen(
@@ -188,7 +207,20 @@ def main() -> int:
         chunks: list[bytes] = []
         stdout_fd = proc.stdout.fileno()
         stdin_fd = proc.stdin.fileno()
-        if is_installed:
+        if is_desktop:
+            probe_cmd = b""
+            shell_marker = "NILIX-INIT-READY"
+            done_marker = DESKTOP_READY_MARKERS[args.edition]
+        elif args.edition == "base":
+            probe_cmd = (
+                b"A=RELEASE-EDITION; echo ${A}-SHELL-OK && nilixctl ping && "
+                b"nilixctl sysinfo && apk info --no-network | grep -q '^busybox$' && "
+                b"echo ${A}-WR > /var/log/smoke.txt && "
+                b"test -f /var/log/smoke.txt && echo ${A}-PROBE-DONE\n"
+            )
+            shell_marker = "RELEASE-EDITION-SHELL-OK"
+            done_marker = "RELEASE-EDITION-PROBE-DONE"
+        elif is_installed:
             probe_cmd = (
                 b"A=RELEASE-DISK; echo ${A}-SHELL-OK && nilixctl ping && "
                 b"nilixctl sysinfo && echo ${A}-WR > /var/log/nilix/smoke.txt && "
@@ -221,10 +253,11 @@ def main() -> int:
                 if now >= stop_at:
                     break
 
-                if ready_at is not None and grace_deadline is None:
+                if not is_desktop and ready_at is not None and grace_deadline is None:
                     shell_ready = (
                         "launched interactive shell" in log_buf
                         or "nilix# " in log_buf
+                        or "root@nilix:" in log_buf
                         or (now - ready_at) >= 1.5
                     )
                     if shell_ready and probes_sent == 0:
@@ -263,7 +296,7 @@ def main() -> int:
                         and done_marker in log_buf
                     ):
                         # Brief grace period to ensure guest stays alive with no late fault/reset.
-                        grace_deadline = time.monotonic() + 0.35
+                        grace_deadline = time.monotonic() + (1.0 if is_desktop else 0.35)
                 elif proc.poll() is not None:
                     unexpected_exit = True
                     while True:
@@ -287,23 +320,32 @@ def main() -> int:
                     proc.wait(timeout=5)
 
     log = b"".join(chunks).decode("utf-8", errors="replace")
-    required = [
-        "NILIX-INIT-READY",
-        shell_marker,
-        "PONG",
-        done_marker,
-    ]
-    if not is_installed:
-        required.append("Extracted initramfs")
-    if args.version:
-        variant = "Installed" if is_installed else "Live"
-        required.append(f"Distro: Nilix OS {args.version} {variant} x86_64")
+    if is_desktop:
+        required = [
+            "NILIX-INIT-READY",
+            done_marker,
+        ]
+    else:
+        required = [
+            "NILIX-INIT-READY",
+            shell_marker,
+            "PONG",
+            done_marker,
+        ]
+        if not is_installed:
+            required.append("Extracted initramfs")
+        if args.version:
+            if args.edition:
+                required.append(f"Distro: Nilix OS {args.version} ({args.edition})")
+            else:
+                variant = "Installed" if is_installed else "Live"
+                required.append(f"Distro: Nilix OS {args.version} {variant} x86_64")
 
     missing = [m for m in required if m not in log]
     fatal = FATAL_RE.search(log)
 
     if fatal or missing or unexpected_exit:
-        print(f"=== [release-smoke:{args.format}] FAILED — Serial Output ===", file=sys.stderr)
+        print(f"=== [release-smoke:{label}] FAILED — Serial Output ===", file=sys.stderr)
         print(log[-8000:], file=sys.stderr)
         if fatal:
             print(f"FATAL pattern matched: {fatal.group(0)!r}", file=sys.stderr)
@@ -313,10 +355,16 @@ def main() -> int:
             print("QEMU exited or closed serial output before smoke test shutdown", file=sys.stderr)
         return 1
 
-    print(
-        f"[release-smoke:{args.format}] PASS: {args.artifact.name} auto-booted 3s UEFI menu -> "
-        "NILIX-INIT-READY -> interactive nilix-sh + nilixctl verified!"
-    )
+    if is_desktop:
+        print(
+            f"[release-smoke:{label}] PASS: {args.artifact.name} auto-booted 3s UEFI menu -> "
+            f"NILIX-INIT-READY -> {done_marker} verified!"
+        )
+    else:
+        print(
+            f"[release-smoke:{label}] PASS: {args.artifact.name} auto-booted 3s UEFI menu -> "
+            "NILIX-INIT-READY -> interactive shell + nilixctl verified!"
+        )
     return 0
 
 
