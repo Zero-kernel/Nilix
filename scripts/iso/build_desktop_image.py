@@ -40,17 +40,11 @@ import build_release_images  # noqa: E402
 import fetch_alpine_sysroot  # noqa: E402
 
 VALID_EDITIONS = ("base", "x11", "wayland")
-ROOT_SIZE_MB = {"base": 96, "x11": 224, "wayland": 224}
+ROOT_SIZE_MB = {"base": 96, "x11": 512, "wayland": 512}
 
-# Heavy 3D Mesa/LLVM/Vulkan blobs unused by fbdev/ShadowFB and Weston Pixman renderers.
+# Trim only documentation/manpages so every installed package's runtime shared
+# libraries match `/lib/apk/db/installed` and its declared `so:` provides.
 TRIM_GLOBS = (
-    "usr/lib/libLLVM*",
-    "usr/lib/libgallium*",
-    "usr/lib/libSPIRV*",
-    "usr/lib/libvulkan*",
-    "usr/lib/libclang*",
-    "usr/lib/dri",
-    "usr/lib/gallium-pipe",
     "usr/share/doc",
     "usr/share/man",
 )

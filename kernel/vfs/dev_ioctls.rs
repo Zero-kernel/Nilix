@@ -693,7 +693,7 @@ fn dispatch_drm_ioctl_inner(
             if !permitted {
                 return Err(SyscallError::EPERM);
             }
-            return crate::devfs::with_drm_modeset_serialized(true, || {
+            return crate::devfs::with_drm_modeset_serialized(owner_id, None, || {
                 drivers::drm_virtio_gpu::with_drm_device(|drm| drm.drop_master(owner_id))
                     .map_err(|_| SyscallError::EINVAL)
                     .map(|()| 0)
@@ -967,7 +967,7 @@ fn dispatch_drm_ioctl_inner(
             let x = get_u32(&raw, 20);
             let y = get_u32(&raw, 24);
             let mode_valid = get_u32(&raw, 32);
-            crate::devfs::with_drm_modeset_serialized(true, || {
+            crate::devfs::with_drm_modeset_serialized(owner_id, None, || {
                 if fb_id != 0 {
                     let requested_mode = if mode_valid != 0 {
                         // struct drm_mode_modeinfo at offset 36: hdisplay (+4 = 40), vdisplay (+14 = 50), vrefresh (+24 = 60).
@@ -1190,10 +1190,11 @@ fn dispatch_drm_ioctl_inner(
             let mut raw = [0u8; 4];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let fb_id = get_u32(&raw, 0);
-            let evict_range = crate::devfs::with_drm_modeset_serialized(true, || {
-                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.rm_fb_owned(owner_id, fb_id))
-                    .map_err(|_| SyscallError::ENOENT)
-            })?;
+            let evict_range =
+                crate::devfs::with_drm_modeset_serialized(owner_id, Some(fb_id), || {
+                    drivers::drm_virtio_gpu::with_drm_device(|drm| drm.rm_fb_owned(owner_id, fb_id))
+                        .map_err(|_| SyscallError::ENOENT)
+                })?;
             if let Some((off, size)) = evict_range {
                 crate::devfs::invalidate_drm_dumb_pages(off, size);
             }
@@ -1369,7 +1370,7 @@ fn dispatch_drm_ioctl_inner(
                 return Err(SyscallError::ENOENT);
             }
             let dpms = u32::try_from(value).map_err(|_| SyscallError::EINVAL)?;
-            crate::devfs::with_drm_modeset_serialized(true, || {
+            crate::devfs::with_drm_modeset_serialized(owner_id, None, || {
                 drivers::drm_virtio_gpu::with_drm_device(|drm| {
                     drm.set_dpms_master_owned(owner_id, dpms)
                 })
@@ -1408,7 +1409,7 @@ fn dispatch_drm_ioctl_inner(
                 && prop_id == DRM_PROP_DPMS_ID
             {
                 let dpms = u32::try_from(value).map_err(|_| SyscallError::EINVAL)?;
-                crate::devfs::with_drm_modeset_serialized(true, || {
+                crate::devfs::with_drm_modeset_serialized(owner_id, None, || {
                     drivers::drm_virtio_gpu::with_drm_device(|drm| {
                         drm.set_dpms_master_owned(owner_id, dpms)
                     })

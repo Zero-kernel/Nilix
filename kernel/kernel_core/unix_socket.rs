@@ -2346,7 +2346,7 @@ pub fn send_unix_message(
         // rx_queue publication under SCM_RIGHTS_GRAPH_LOCK so concurrent sends
         // cannot race to create a mutual reference cycle.
         enum TryPushOutcome {
-            Pushed,
+            Pushed(usize),
             RingBusy,
             Err(SyscallError),
         }
@@ -2386,9 +2386,16 @@ pub fn send_unix_message(
                             .len()
                             .saturating_add(t.staged_slots)
                             .saturating_add(target.ring_msg_len());
+                        let is_stream = sender.ty == UnixSockType::Stream;
                         let has_room = effective_msgs < UNIX_MAX_QUEUE_MSGS
-                            && (total_queued == 0
-                                || total_queued.saturating_add(payload_len) <= rcvbuf);
+                            && if is_stream {
+                                total_queued == 0
+                                    || total_queued < rcvbuf
+                                    || (payload_len == 0 && total_queued <= rcvbuf)
+                            } else {
+                                total_queued == 0
+                                    || total_queued.saturating_add(payload_len) <= rcvbuf
+                            };
                         let reserve_need = t.staged_slots.saturating_add(1);
                         if !has_room {
                             target.sync_slow_flag(&t);
@@ -2403,35 +2410,60 @@ pub fn send_unix_message(
                             } else if target.flush_stream_ring_locked(&mut t, false).is_err() {
                                 target.sync_slow_flag(&t);
                                 TryPushOutcome::Err(SyscallError::ENOMEM)
-                            } else if {
+                            } else {
                                 // Re-check byte and message limits AFTER quiescing and
                                 // flushing the ring so a concurrent fast-path writer
                                 // cannot push us past `UNIX_MAX_QUEUE_MSGS` or `rcvbuf`.
+                                // For `SOCK_STREAM`, enqueue the prefix that fits so
+                                // nonblocking `writev`/`sendmsg` matches `POLLOUT`.
                                 let post_msgs = t.rx_queue.len().saturating_add(t.staged_slots);
                                 let post_bytes = t.queued_bytes;
-                                !(post_msgs < UNIX_MAX_QUEUE_MSGS
-                                    && (post_bytes == 0
-                                        || post_bytes.saturating_add(payload_len) <= rcvbuf))
-                            } {
-                                target.sync_slow_flag(&t);
-                                TryPushOutcome::Err(SyscallError::EAGAIN)
-                            } else if t.rx_queue.try_reserve(reserve_need).is_err() {
-                                target.sync_slow_flag(&t);
-                                // Preserve exact rollback/remainder capacity for any
-                                // concurrent staged receive before pushing.
-                                TryPushOutcome::Err(SyscallError::ENOMEM)
-                            } else {
-                                let msg = pending_msg.take().expect("pending_msg moved once");
-                                match t.rx_queue.try_push_back(msg) {
-                                    Ok(()) => {
-                                        t.queued_bytes = t.queued_bytes.saturating_add(payload_len);
-                                        target.sync_slow_flag(&t);
-                                        TryPushOutcome::Pushed
+                                let send_len = if is_stream {
+                                    if post_bytes == 0 {
+                                        payload_len
+                                    } else {
+                                        payload_len.min(rcvbuf.saturating_sub(post_bytes))
                                     }
-                                    Err((_err, returned)) => {
-                                        pending_msg = Some(returned);
-                                        target.sync_slow_flag(&t);
-                                        TryPushOutcome::Err(SyscallError::ENOMEM)
+                                } else {
+                                    payload_len
+                                };
+                                let post_has_room = post_msgs < UNIX_MAX_QUEUE_MSGS
+                                    && if is_stream {
+                                        if payload_len == 0 {
+                                            post_bytes == 0 || post_bytes <= rcvbuf
+                                        } else {
+                                            send_len > 0
+                                        }
+                                    } else {
+                                        post_bytes == 0
+                                            || post_bytes.saturating_add(payload_len) <= rcvbuf
+                                    };
+                                if !post_has_room {
+                                    target.sync_slow_flag(&t);
+                                    TryPushOutcome::Err(SyscallError::EAGAIN)
+                                } else if t.rx_queue.try_reserve(reserve_need).is_err() {
+                                    target.sync_slow_flag(&t);
+                                    // Preserve exact rollback/remainder capacity for any
+                                    // concurrent staged receive before pushing.
+                                    TryPushOutcome::Err(SyscallError::ENOMEM)
+                                } else {
+                                    let mut msg =
+                                        pending_msg.take().expect("pending_msg moved once");
+                                    while msg.data.len() > send_len {
+                                        let _ = msg.data.pop();
+                                    }
+                                    match t.rx_queue.try_push_back(msg) {
+                                        Ok(()) => {
+                                            t.queued_bytes =
+                                                t.queued_bytes.saturating_add(send_len);
+                                            target.sync_slow_flag(&t);
+                                            TryPushOutcome::Pushed(send_len)
+                                        }
+                                        Err((_err, returned)) => {
+                                            pending_msg = Some(returned);
+                                            target.sync_slow_flag(&t);
+                                            TryPushOutcome::Err(SyscallError::ENOMEM)
+                                        }
                                     }
                                 }
                             }
@@ -2442,10 +2474,10 @@ pub fn send_unix_message(
         };
 
         match try_push {
-            TryPushOutcome::Pushed => {
+            TryPushOutcome::Pushed(sent_len) => {
                 target.rx_wait.wake_one();
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
-                return Ok(payload_len);
+                return Ok(sent_len);
             }
             TryPushOutcome::RingBusy => {
                 if let Some(pid) = crate::process::current_pid() {
@@ -2494,8 +2526,14 @@ pub fn send_unix_message(
                             .saturating_add(t.staged_slots)
                             .saturating_add(target.ring_msg_len());
                         effective_msgs < UNIX_MAX_QUEUE_MSGS
-                            && (total_queued == 0
-                                || total_queued.saturating_add(payload_len) <= rcvbuf)
+                            && if sender.ty == UnixSockType::Stream {
+                                total_queued == 0
+                                    || total_queued < rcvbuf
+                                    || (payload_len == 0 && total_queued <= rcvbuf)
+                            } else {
+                                total_queued == 0
+                                    || total_queued.saturating_add(payload_len) <= rcvbuf
+                            }
                     }
                 };
                 if should_retry {

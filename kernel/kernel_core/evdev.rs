@@ -1100,11 +1100,22 @@ static PENDING_MOUSE_DISCONNECT_SLOTS: [AtomicU64; 4] = [
 static PENDING_LEGACY_MICE_SYNC: AtomicBool = AtomicBool::new(false);
 
 fn enqueue_pending_mouse_disconnect(slot_id: u8) {
+    clear_pending_tablet_slot(slot_id);
     let word = (slot_id as usize) >> 6;
     let bit = 1u64 << (slot_id & 63);
     PENDING_MOUSE_DISCONNECT_SLOTS[word].fetch_or(bit, Ordering::Release);
     crate::scheduler_hook::request_soft_progress_from_irq();
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+}
+
+#[inline]
+fn is_mouse_slot_disconnect_pending(slot_id: u8) -> bool {
+    if slot_id == 0 {
+        return false;
+    }
+    let word = (slot_id as usize) >> 6;
+    let bit = 1u64 << (slot_id & 63);
+    (PENDING_MOUSE_DISCONNECT_SLOTS[word].load(Ordering::Acquire) & bit) != 0
 }
 
 fn has_pending_mouse_disconnects() -> bool {
@@ -1127,6 +1138,7 @@ fn remove_mouse_slot_and_publish_locked(
     table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
     blocking_legacy: bool,
 ) -> bool {
+    clear_pending_tablet_slot(slot_id);
     let mut removed = false;
     for slot in table.iter_mut() {
         if let Some((key, _)) = *slot {
@@ -1507,6 +1519,23 @@ fn clear_pending_tablet_source(source_key: u16) {
     }
 }
 
+/// Purge every stashed tablet packet belonging to disconnected xHCI `slot_id`
+/// so a queued press cannot resurrect a removed source after disconnect drain.
+fn clear_pending_tablet_slot(slot_id: u8) {
+    if slot_id == 0 {
+        return;
+    }
+    for slot in &PENDING_TABLET_PACKETS {
+        let cur = slot.load(Ordering::Acquire);
+        if (cur & PENDING_TABLET_VALID) != 0 {
+            let key = (cur & 0xFFFF) as u16;
+            if key != 0 && ((key >> 8) as u8) == slot_id {
+                let _ = slot.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 fn apply_tablet_packet_locked(
     table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
     source_key: u16,
@@ -1645,6 +1674,10 @@ fn drain_pending_tablet_packets_locked(
         let packed = slot.swap(0, Ordering::AcqRel);
         if (packed & PENDING_TABLET_VALID) != 0 {
             let (source_key, buttons, x, y, wheel) = unpack_tablet_packet(packed);
+            let slot_id = (source_key >> 8) as u8;
+            if source_key != 0 && is_mouse_slot_disconnect_pending(slot_id) {
+                continue;
+            }
             apply_tablet_packet_locked(table, source_key, buttons, x, y, wheel, blocking_legacy);
         }
     }
@@ -1683,6 +1716,7 @@ pub fn disconnect_mouse_slot_irq(slot_id: u8) {
     if slot_id == 0 {
         return;
     }
+    clear_pending_tablet_slot(slot_id);
     let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
         enqueue_pending_mouse_disconnect(slot_id);
         return;

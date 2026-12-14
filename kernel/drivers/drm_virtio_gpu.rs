@@ -975,7 +975,7 @@ impl DrmKmsDevice {
         if !self.is_master(owner_id) {
             return Err(DrmScanoutError::AccessDenied);
         }
-        if !self.crtc_enabled || self.dpms_mode != 0 {
+        if !self.crtc_enabled || self.dpms_mode != 0 || self.active_fb_id_for_owner(owner_id) == 0 {
             return Err(DrmScanoutError::Invalid);
         }
         let Some((backing, _fb_id, fb_width, fb_height, pitch, bpp)) =
@@ -1035,7 +1035,7 @@ impl DrmKmsDevice {
         if !self.is_master(owner_id) {
             return Err(DrmScanoutError::AccessDenied);
         }
-        if !self.crtc_enabled || self.dpms_mode != 0 {
+        if !self.crtc_enabled || self.dpms_mode != 0 || self.active_fb_id_for_owner(owner_id) == 0 {
             return Err(DrmScanoutError::Invalid);
         }
         let Some((backing, fb_id, fb_width, fb_height, pitch, bpp)) =
