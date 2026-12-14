@@ -61,11 +61,11 @@ jobs:
           qemu: 'true'
           cache-key: release-iso
 
-      - name: Install musl target and ISO build tools
+      - name: Install musl target and release image tools
         run: |
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y mtools xorriso
+          sudo apt-get install -y mtools xorriso qemu-utils xz-utils e2fsprogs
 
       - name: Resolve release version and metadata
         id: meta
@@ -98,7 +98,7 @@ jobs:
       - name: Build UEFI bootloader and kernel
         run: make build
 
-      - name: Build reproducible UEFI Live ISO and verify determinism
+      - name: Build reproducible multi-format release images and verify determinism
         id: build_iso
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
@@ -106,17 +106,18 @@ jobs:
           ISO_NAME: ${{ steps.meta.outputs.iso_name }}
           GIT_COMMIT: ${{ github.sha }}
         run: |
+          rm -rf dist
           mkdir -p dist
 
-          python3 scripts/iso/build_live_iso.py \
+          python3 scripts/iso/build_release_images.py \
             --esp esp \
+            --out-dir dist \
             --version "$RELEASE_VERSION" \
             --volume-id "$VOLUME_ID" \
-            --output "dist/${ISO_NAME}" \
-            --manifest "dist/RELEASE_MANIFEST.json"
+            --commit "$GIT_COMMIT"
 
           # Verify byte-for-byte reproducibility against a clean bootloader + kernel
-          # rebuild in isolated target directories and a second independent ISO build.
+          # rebuild in isolated target directories and a second full multi-format build.
           repro_dir="$(mktemp -d --tmpdir nilix-repro-XXXXXX)"
           trap 'rm -rf -- "$repro_dir"' EXIT
 
@@ -152,38 +153,28 @@ jobs:
             exit 1
           fi
 
-          python3 scripts/iso/build_live_iso.py \
+          python3 scripts/iso/build_release_images.py \
             --esp "${repro_dir}/esp" \
             --dist target/userspace-dist \
+            --out-dir "${repro_dir}/dist" \
             --version "$RELEASE_VERSION" \
             --volume-id "$VOLUME_ID" \
-            --output "${repro_dir}/repro.iso"
+            --commit "$GIT_COMMIT"
 
-          sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
-          sha2="$(sha256sum "${repro_dir}/repro.iso" | awk '{print $1}')"
-          if [[ "$sha1" != "$sha2" ]]; then
-            echo "ERROR: ISO build is not reproducible (${sha1} != ${sha2})" >&2
+          if ! diff -u dist/SHA256SUMS.txt "${repro_dir}/dist/SHA256SUMS.txt"; then
+            echo "ERROR: Multi-format release image build is not reproducible!" >&2
             exit 1
           fi
+          (cd dist && sha256sum -c SHA256SUMS.txt)
 
-          (cd dist && sha256sum "${ISO_NAME}" > SHA256SUMS.txt)
+          sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
           iso_bytes="$(stat -c%s "dist/${ISO_NAME}")"
-          python3 - "dist/RELEASE_MANIFEST.json" "$GIT_COMMIT" "$ISO_NAME" <<'PY'
-          import json, sys
-          path, commit, iso_name = sys.argv[1], sys.argv[2], sys.argv[3]
-          data = json.loads(open(path, encoding="utf-8").read())
-          data["commit"] = commit
-          data["iso"] = iso_name
-          with open(path, "w", encoding="utf-8") as f:
-              json.dump(data, f, indent=2)
-              f.write("\n")
-          PY
-
           {
             echo "sha256=${sha1}"
             echo "iso_bytes=${iso_bytes}"
           } >> "$GITHUB_OUTPUT"
-          echo "Verified reproducible ISO: dist/${ISO_NAME} (${iso_bytes} bytes, sha256=${sha1})"
+          echo "Verified reproducible multi-format release set in dist/:"
+          cat dist/SHA256SUMS.txt
 
       - name: Enable KVM device access if available
         run: |
@@ -194,13 +185,38 @@ jobs:
             echo "KVM not available on runner; ISO QEMU gates will run under TCG."
           fi
 
-      - name: Smoke-boot release ISO artifact (3s UEFI menu and interactive shell)
+      - name: Smoke-boot all release image formats (ISO, Live USB, QCOW2, VMDK, VHD, ESP bundle)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
         run: |
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --iso "dist/${ISO_NAME}" \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.iso" \
+            --format iso \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64-live.img.xz" \
+            --format raw-xz \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.qcow2" \
+            --format qcow2 \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.vmdk" \
+            --format vmdk \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.vhd" \
+            --format vhd \
+            --version "$RELEASE_VERSION" \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64-esp.tar.gz" \
+            --format esp \
             --version "$RELEASE_VERSION" \
             --timeout 300
 
@@ -265,7 +281,6 @@ jobs:
           ISO_SHA256: ${{ needs.build-and-verify-iso.outputs.sha256 }}
           ISO_BYTES: ${{ needs.build-and-verify-iso.outputs.iso_bytes }}
           GIT_COMMIT: ${{ github.sha }}
-          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
           notes_file="$(mktemp --tmpdir nilix-release-notes-XXXXXX.md)"
@@ -304,7 +319,7 @@ jobs:
               cat "$api_err" >&2
               exit 1
             fi
-            if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            if [[ "$REF_TYPE" == "tag" ]]; then
               echo "ERROR: tag '${TAG_NAME}' no longer exists on remote; refusing to recreate deleted tag" >&2
               exit 1
             fi
@@ -330,43 +345,78 @@ jobs:
             prerelease_flag="--prerelease=false"
           fi
 
-          cat > "$notes_file" <<EOF
-          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Live & Installer ISO)
+          artifact_table="$(python3 - dist/RELEASE_MANIFEST.json <<'PY'
+          import json, sys
+          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          lines = ["| Artifact | Format | Size | Description |", "| --- | --- | ---: | --- |"]
+          for item in data.get("artifacts", []):
+              mib = item["bytes"] / (1024 * 1024)
+              lines.append(f"| `{item['name']}` | `{item['format']}` | {mib:.2f} MiB | {item['description']} |")
+          lines.append("| `SHA256SUMS.txt` | `text` | - | SHA-256 checksums for all release artifacts |")
+          lines.append("| `RELEASE_MANIFEST.json` | `json` | - | Structured build & disk-layout metadata |")
+          print("\n".join(lines))
+          PY
+          )"
 
-          First Linux-distro-grade bootable UEFI Live & Installer ISO release of **Nilix OS** built directly from commit \`${GIT_COMMIT}\`.
+          cat > "$notes_file" <<EOF
+          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Multi-Format Release)
+
+          Linux-distro-grade bootable UEFI x86_64 release of **Nilix OS** built deterministically from commit \`${GIT_COMMIT}\`.
 
           ### Highlights
           - **UEFI Boot Menu & Initramfs Boot Chain**: Interactive UEFI boot menu (\`\\loader\\nilix.cfg\`) with Default Live, Interactive Shell, and Recovery entries, \`BootInfo\` v4 initramfs handoff, CPIO \`newc\` root extraction, dynamic \`/proc/cmdline\`, and GPT \`PARTUUID\` root discovery.
           - **Self-Contained Hybrid Musl Userspace**: Static musl PID 1 (\`nilix-init\`) with AF_UNIX IPC supervision (\`nilixctl\`), dynamic ET_DYN PIE \`nilix-net\`, \`nilix-sh\`, OCI container runtime (\`nilix-run\`), and native installer (\`nilix-install\`).
           - **Native Bare-Disk UEFI Installer (\`nilix-install\`)**: Formats GPT (primary + backup CRC32), FAT32 ESP, and Ext3 (with 4 MiB internal JBD2 journal) root partition with whole-disk \`O_EXCL\` exclusivity, \`BLKRRPART\` atomic partition rescan, and \`fsync(2)\` durability barriers.
           - **Optical & Removable Media Stack**: Read-only ISO 9660 / Rock Ridge / Joliet VFS (\`0x9660\`), multi-port AHCI SATA/ATAPI optical driver (\`/dev/sr0\`, \`11:0\`, 2048-byte sectors), USB Mass Storage BOT block driver, and SquashFS v4 + OverlayFS live mounting.
-          - **Reproducible & CI-Verified**: Byte-for-byte deterministic ISO build verified in CI across all three end-to-end QEMU gates (\`iso-live-gate\`, \`iso-install-gate\`, \`iso-cdrom-gate\`).
+          - **Multi-Format, Reproducible & CI-Verified**: Byte-for-byte deterministic builds for ISO, Raw GPT Live USB, pre-installed persistent QCOW2/VMDK/VHD VM disks, standalone UEFI ESP / virtual-FAT bundle, and FHS rootfs tarball — every bootable format is boot-verified in CI alongside \`iso-live-gate\`, \`iso-install-gate\`, and \`iso-cdrom-gate\`.
 
           ### Release Artifacts
-          - \`${ISO_NAME}\` (${ISO_BYTES} bytes)
-          - \`SHA256SUMS.txt\` (\`${ISO_SHA256}\`)
-          - \`RELEASE_MANIFEST.json\`
+          ${artifact_table}
 
-          ### Quick Start (QEMU UEFI)
+          ### Quick Start
           \`\`\`bash
-          # Verify checksum
-          sha256sum -c SHA256SUMS.txt
+          # 1. Verify checksums for downloaded files
+          sha256sum --ignore-missing -c SHA256SUMS.txt
 
-          # Boot Live ISO under OVMF UEFI
+          # Locate OVMF UEFI firmware (Ubuntu 24.04 ships OVMF_CODE_4M.fd; Fedora/Debian ship OVMF_CODE.fd)
+          OVMF=\$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd 2>/dev/null | head -n1)
+
+          # 2. Boot Live & Installer ISO under QEMU/KVM UEFI
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
             -smp 2 -m 512M -nographic -no-reboot \\
-            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
             -cdrom ${ISO_NAME} \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+
+          # 3. Boot Pre-Installed Persistent QCOW2 VM Disk (GPT + FAT32 ESP + Ext3 JBD2)
+          qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
+            -smp 2 -m 512M -nographic -no-reboot \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
+            -drive file=nilix-${RELEASE_VERSION}-x86_64.qcow2,format=qcow2,if=virtio \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+
+          # 4. Flash Live USB Image to a Removable Drive
+          xzcat nilix-${RELEASE_VERSION}-x86_64-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
           \`\`\`
           EOF
+
+          mapfile -t release_assets < <(
+            python3 - dist/RELEASE_MANIFEST.json <<'PY'
+          import json, sys
+          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          for item in data.get("artifacts", []):
+              print(f"dist/{item['name']}")
+          print("dist/SHA256SUMS.txt")
+          print("dist/RELEASE_MANIFEST.json")
+          PY
+          )
 
           if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
             # Preserve already-published assets on retries: compare SHA-256 digests,
             # skip matching files, upload only missing files, and never --clobber
             # a differing published asset.
             missing_assets=()
-            for asset_path in "dist/${ISO_NAME}" "dist/SHA256SUMS.txt" "dist/RELEASE_MANIFEST.json"; do
+            for asset_path in "${release_assets[@]}"; do
               asset_name="$(basename "$asset_path")"
               local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
               existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
@@ -396,9 +446,7 @@ jobs:
           elif grep -qi "release not found" "$api_err"; then
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
-              "dist/${ISO_NAME}" \
-              "dist/SHA256SUMS.txt" \
-              "dist/RELEASE_MANIFEST.json" \
+              "${release_assets[@]}" \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
               --target "$GIT_COMMIT" \
