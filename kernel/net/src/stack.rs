@@ -14369,6 +14369,7 @@ mod tests {
 
         mm::publish_heap_budgets();
         let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _tcp_counters = crate::socket::lock_test_tcp_counters();
 
         let table = socket_table();
         let proc_ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
@@ -14504,6 +14505,7 @@ mod tests {
     #[test]
     fn wire_ipv6_icmpv6_ndp_and_loopback_v6_sockets() {
         let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _tcp_counters = crate::socket::lock_test_tcp_counters();
         use crate::ipv6::{
             build_ndp_neighbor_solicitation, compute_ipv6_upper_checksum, ICMPV6_TYPE_ECHO_REPLY,
             ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT,
@@ -15281,6 +15283,13 @@ mod tests {
 
     #[test]
     fn net_rx_softirq_backlog_fifo_capacity_and_budget_deferral() {
+        // Hosted tests all execute on CPU 0 (`current_softnet_cpu() == 0`), so
+        // `drain_softnet_cpu`/`drain_net_rx_softirq` bump `SOFTNET_DATA[0].softirq_depth`
+        // even when draining a high test CPU slot. Serialize with
+        // `GLOBAL_CONNTRACK_TEST_LOCK` (same outer->inner order as
+        // `xdp_redirect_cpumap_and_devmap_loop_guard_and_telemetry`) so loopback
+        // delivery tests are not deferred while this test drains.
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _guard = SOFTNET_TEST_LOCK.lock();
         // Use a dedicated high CPU slot to stay isolated from parallel hosted tests on CPU 0.
         let test_cpu = cpu_local::MAX_CPUS - 1;
@@ -15330,6 +15339,7 @@ mod tests {
 
     #[test]
     fn net_rx_softirq_non_reentrant_guard_defers_nested_kick() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _guard = SOFTNET_TEST_LOCK.lock();
         let test_cpu = cpu_local::MAX_CPUS - 2;
         while pop_loopback_item(test_cpu).is_some() {}
@@ -15371,6 +15381,7 @@ mod tests {
 
     #[test]
     fn net_rx_softirq_two_phase_slot_reservation_hides_uncommitted_and_rolls_back() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _guard = SOFTNET_TEST_LOCK.lock();
         let test_cpu = cpu_local::MAX_CPUS - 3;
         while pop_loopback_item(test_cpu).is_some() {}
