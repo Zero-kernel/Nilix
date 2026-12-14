@@ -433,6 +433,7 @@ def configure_edition_rootfs(
             "    cat /var/log/Xorg.0.log 2>/dev/null || true\n"
             '    kill "$XPID" 2>/dev/null || true; exit 1\n'
             "fi\n"
+            'echo "[nilix-desktop] X11 display :0 ready"\n'
             "/root/.xinitrc\n"
             'kill "$XPID" 2>/dev/null || true\n',
             0o755,
@@ -476,8 +477,12 @@ def configure_edition_rootfs(
             "i=0\n"
             'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 40 ]; do sleep 0.2; i=$((i + 1)); done\n'
             'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
+            '    echo "[nilix-desktop] Wayland display wayland-0 ready"\n'
             "    sleep 1.2\n"
             "    WAYLAND_DISPLAY=wayland-0 /usr/bin/foot >/var/log/foot.log 2>&1 &\n"
+            "else\n"
+            "    cat /var/log/weston.log /var/log/seatd.log 2>/dev/null || true\n"
+            '    kill "$WPID" "$SEATPID" 2>/dev/null || true; exit 1\n'
             "fi\n"
             'wait "$WPID"\n'
             'kill "$SEATPID" 2>/dev/null || true\n',
@@ -695,7 +700,11 @@ def build_edition_images(
     out_dir: Path,
     dist_dir: Path,
     reuse_prebuilt_dist: bool = False,
+    compress_raw_xz: bool = False,
+    keep_raw: bool = True,
 ) -> dict[str, object]:
+    if not keep_raw and not compress_raw_xz:
+        raise ValueError("keep_raw=False requires compress_raw_xz=True")
     ver = build_live_iso.validate_release_version(version)
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"
@@ -777,15 +786,38 @@ def build_edition_images(
             ],
         )
 
-        artifacts: list[Path] = [raw_path]
+        artifacts: list[Path] = []
+        if compress_raw_xz:
+            raw_xz_path = out_dir / f"{prefix}.img.xz"
+            build_release_images.compress_xz_deterministic(raw_path, raw_xz_path)
+            artifacts.append(raw_xz_path)
+
         qemu_img = shutil.which("qemu-img")
         if qemu_img:
             qcow2_path = out_dir / f"{prefix}.qcow2"
             subprocess.run(
-                [qemu_img, "convert", "-f", "raw", "-O", "qcow2", "-c", str(raw_path), str(qcow2_path)],
+                [
+                    qemu_img,
+                    "convert",
+                    "-m",
+                    "1",
+                    "-f",
+                    "raw",
+                    "-O",
+                    "qcow2",
+                    "-c",
+                    str(raw_path),
+                    str(qcow2_path),
+                ],
                 check=True,
             )
+            subprocess.run([qemu_img, "check", "-q", str(qcow2_path)], check=True)
             artifacts.append(qcow2_path)
+
+        if keep_raw:
+            artifacts.append(raw_path)
+        else:
+            raw_path.unlink()
 
         tgz_path = out_dir / f"{prefix}-rootfs.tar.gz"
         build_release_images.write_deterministic_tar_gz(rootfs, tgz_path, build_epoch)
@@ -817,7 +849,19 @@ def main() -> int:
     parser.add_argument("--esp", type=Path, default=REPO_ROOT / "esp")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--dist", type=Path, default=None)
+    parser.add_argument(
+        "--compress-raw-xz",
+        action="store_true",
+        help="Also emit deterministic xz-compressed raw GPT disk image (.img.xz)",
+    )
+    parser.add_argument(
+        "--drop-raw",
+        action="store_true",
+        help="Remove uncompressed raw .img after creating .img.xz and .qcow2 (requires --compress-raw-xz)",
+    )
     args = parser.parse_args()
+    if args.drop_raw and not args.compress_raw_xz:
+        parser.error("--drop-raw requires --compress-raw-xz")
 
     out_dir = args.out_dir if args.out_dir is not None else (REPO_ROOT / f"build/edition-{args.edition}")
     dist_dir = args.dist if args.dist is not None else (REPO_ROOT / "target/userspace-dist")
@@ -828,6 +872,8 @@ def main() -> int:
         out_dir=out_dir,
         dist_dir=dist_dir,
         reuse_prebuilt_dist=args.dist is not None,
+        compress_raw_xz=args.compress_raw_xz,
+        keep_raw=not args.drop_raw,
     )
     print(f"[nilix-edition] built edition={args.edition} v{manifest['version']} in {out_dir}")
     for item in manifest["artifacts"]:

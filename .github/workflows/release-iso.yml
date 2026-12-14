@@ -176,6 +176,92 @@ jobs:
           echo "Verified reproducible multi-format release set in dist/:"
           cat dist/SHA256SUMS.txt
 
+      - name: Build Arch-style multi-edition images (Base, X11, Wayland)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          for edition in base x11 wayland; do
+            ed_dir="build/release-edition-${edition}"
+            rm -rf "$ed_dir"
+            python3 scripts/iso/build_desktop_image.py \
+              --edition "$edition" \
+              --version "$RELEASE_VERSION" \
+              --esp esp \
+              --dist target/userspace-dist \
+              --out-dir "$ed_dir" \
+              --compress-raw-xz \
+              --drop-raw
+            prefix="nilix-${RELEASE_VERSION}-${edition}-x86_64"
+            mv "${ed_dir}/${prefix}.qcow2" "dist/"
+            mv "${ed_dir}/${prefix}.img.xz" "dist/"
+            mv "${ed_dir}/${prefix}-rootfs.tar.gz" "dist/"
+          done
+
+          python3 - dist "$RELEASE_VERSION" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          dist_dir = Path(sys.argv[1])
+          ver = sys.argv[2]
+          manifest_path = dist_dir / "RELEASE_MANIFEST.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+          edition_desc = {
+              "base": "Arch-style Minimal/Base CLI (BusyBox + apk-tools + Alpine v3.22 musl)",
+              "x11": "X11 Desktop Edition (X.Org 21 fbdev/evdev + Openbox Onyx + Tint2 + XTerm)",
+              "wayland": "Wayland Desktop Edition (Weston 14 DRM/Pixman + seatd + Foot + USB tablet)",
+          }
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          artifacts_by_name = {item["name"]: item for item in manifest.get("artifacts", [])}
+          editions_meta = {}
+
+          for edition, label in edition_desc.items():
+              ed_manifest_path = Path(f"build/release-edition-{edition}/MANIFEST.json")
+              ed_manifest = json.loads(ed_manifest_path.read_text(encoding="utf-8"))
+              editions_meta[edition] = {
+                  "disk_layout": ed_manifest.get("disk_layout"),
+                  "description": label,
+              }
+              prefix = f"nilix-{ver}-{edition}-x86_64"
+              specs = [
+                  (f"{prefix}.qcow2", "qcow2", f"uefi-edition-{edition}", f"{label} — Pre-installed Persistent UEFI QCOW2 Disk (QEMU/KVM)"),
+                  (f"{prefix}.img.xz", "raw-xz", f"uefi-edition-{edition}", f"{label} — Bootable Raw GPT UEFI Disk Image (xz-compressed)"),
+                  (f"{prefix}-rootfs.tar.gz", "tar.gz", f"edition-rootfs-{edition}", f"{label} — Standalone Rootfs Tarball"),
+              ]
+              for fname, fmt, role, desc in specs:
+                  fpath = dist_dir / fname
+                  if not fpath.is_file():
+                      raise FileNotFoundError(f"missing expected edition artifact: {fpath}")
+                  artifacts_by_name[fname] = {
+                      "name": fname,
+                      "format": fmt,
+                      "role": role,
+                      "description": desc,
+                      "bytes": fpath.stat().st_size,
+                      "sha256": sha256_file(fpath),
+                  }
+
+          sorted_artifacts = [artifacts_by_name[name] for name in sorted(artifacts_by_name)]
+          manifest["artifacts"] = sorted_artifacts
+          manifest["editions"] = editions_meta
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          sums_lines = [f"{item['sha256']}  {item['name']}\n" for item in sorted_artifacts]
+          (dist_dir / "SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
+          PY
+
+          rm -rf build/release-edition-base build/release-edition-x11 build/release-edition-wayland
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          echo "Unified release artifacts in dist/:"
+          cat dist/SHA256SUMS.txt
+
       - name: Enable KVM device access if available
         run: |
           if [[ -e /dev/kvm ]]; then
@@ -218,6 +304,32 @@ jobs:
             --artifact "dist/nilix-${RELEASE_VERSION}-x86_64-esp.tar.gz" \
             --format esp \
             --version "$RELEASE_VERSION" \
+            --timeout 300
+
+      - name: Smoke-boot Arch-style multi-edition images (Base, X11, Wayland)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-base-x86_64.qcow2" \
+            --format qcow2 \
+            --edition base \
+            --version "$RELEASE_VERSION" \
+            --mem 512M \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-x11-x86_64.qcow2" \
+            --format qcow2 \
+            --edition x11 \
+            --version "$RELEASE_VERSION" \
+            --mem 2G \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-wayland-x86_64.qcow2" \
+            --format qcow2 \
+            --edition wayland \
+            --version "$RELEASE_VERSION" \
+            --mem 2G \
             --timeout 300
 
       - name: Verify Phase 1 UEFI Live ISO boot gate
@@ -359,16 +471,19 @@ jobs:
           )"
 
           cat > "$notes_file" <<EOF
-          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Multi-Format Release)
+          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Multi-Format & Desktop Editions Release)
 
-          Linux-distro-grade bootable UEFI x86_64 release of **Nilix OS** built deterministically from commit \`${GIT_COMMIT}\`.
+          Linux-distro-grade bootable UEFI x86_64 release of **Nilix OS** built from commit \`${GIT_COMMIT}\`.
 
           ### Highlights
+          - **Arch-Style Multi-Edition Images (Base, X11, Wayland)**: Pre-installed persistent UEFI GPT + FAT32 ESP + Ext3 JBD2 images backed by real upstream Alpine v3.22 musl packages with initialized \`apk\` databases:
+            - **Base (\`base\`)**: Minimal CLI system (BusyBox + \`apk-tools\` + Nilix native system suite).
+            - **X11 Desktop (\`x11\`)**: Upstream X.Org 21 (\`fbdev\` + \`evdev\`) + Openbox (Onyx) + Tint2 panel + XTerm.
+            - **Wayland Desktop (\`wayland\`)**: Upstream \`seatd\` + Weston 14 (DRM/KMS + Pixman) + Foot & \`weston-terminal\`, with full xHCI USB HID tablet absolute pointer support.
           - **UEFI Boot Menu & Initramfs Boot Chain**: Interactive UEFI boot menu (\`\\loader\\nilix.cfg\`) with Default Live, Interactive Shell, and Recovery entries, \`BootInfo\` v4 initramfs handoff, CPIO \`newc\` root extraction, dynamic \`/proc/cmdline\`, and GPT \`PARTUUID\` root discovery.
-          - **Self-Contained Hybrid Musl Userspace**: Static musl PID 1 (\`nilix-init\`) with AF_UNIX IPC supervision (\`nilixctl\`), dynamic ET_DYN PIE \`nilix-net\`, \`nilix-sh\`, OCI container runtime (\`nilix-run\`), and native installer (\`nilix-install\`).
           - **Native Bare-Disk UEFI Installer (\`nilix-install\`)**: Formats GPT (primary + backup CRC32), FAT32 ESP, and Ext3 (with 4 MiB internal JBD2 journal) root partition with whole-disk \`O_EXCL\` exclusivity, \`BLKRRPART\` atomic partition rescan, and \`fsync(2)\` durability barriers.
           - **Optical & Removable Media Stack**: Read-only ISO 9660 / Rock Ridge / Joliet VFS (\`0x9660\`), multi-port AHCI SATA/ATAPI optical driver (\`/dev/sr0\`, \`11:0\`, 2048-byte sectors), USB Mass Storage BOT block driver, and SquashFS v4 + OverlayFS live mounting.
-          - **Multi-Format, Reproducible & CI-Verified**: Byte-for-byte deterministic builds for ISO, Raw GPT Live USB, pre-installed persistent QCOW2/VMDK/VHD VM disks, standalone UEFI ESP / virtual-FAT bundle, and FHS rootfs tarball — every bootable format is boot-verified in CI alongside \`iso-live-gate\`, \`iso-install-gate\`, and \`iso-cdrom-gate\`.
+          - **Multi-Format, Reproducible Core & CI-Verified**: Byte-for-byte deterministic core formats (ISO, Raw GPT Live USB, QCOW2/VMDK/VHD, UEFI ESP bundle, FHS rootfs) plus Base, X11, and Wayland desktop editions — every bootable format and desktop edition is boot-verified in CI alongside \`iso-live-gate\`, \`iso-install-gate\`, and \`iso-cdrom-gate\`.
 
           ### Release Artifacts
           ${artifact_table}
@@ -381,21 +496,33 @@ jobs:
           # Locate OVMF UEFI firmware (Ubuntu 24.04 ships OVMF_CODE_4M.fd; Fedora/Debian ship OVMF_CODE.fd)
           OVMF=\$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd 2>/dev/null | head -n1)
 
-          # 2. Boot Live & Installer ISO under QEMU/KVM UEFI
+          # 2. Boot Wayland Desktop Edition (Weston 14 + Foot) under QEMU/KVM GUI
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 2G -snapshot \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
+            -drive file=nilix-${RELEASE_VERSION}-wayland-x86_64.qcow2,format=qcow2,if=virtio \\
+            -device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
+
+          # 3. Boot X11 Desktop Edition (X.Org 21 + Openbox + Tint2 + XTerm) under QEMU/KVM GUI
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 2G -snapshot \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
+            -drive file=nilix-${RELEASE_VERSION}-x11-x86_64.qcow2,format=qcow2,if=virtio \\
+            -device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
+
+          # 4. Boot Minimal/Base CLI Edition (BusyBox + apk) under QEMU/KVM
+          qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
+            -smp 2 -m 512M -nographic -no-reboot \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
+            -drive file=nilix-${RELEASE_VERSION}-base-x86_64.qcow2,format=qcow2,if=virtio \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+
+          # 5. Boot Live & Installer ISO under QEMU/KVM UEFI
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
             -smp 2 -m 512M -nographic -no-reboot \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
             -cdrom ${ISO_NAME} \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
-          # 3. Boot Pre-Installed Persistent QCOW2 VM Disk (GPT + FAT32 ESP + Ext3 JBD2)
-          qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
-            -smp 2 -m 512M -nographic -no-reboot \\
-            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-x86_64.qcow2,format=qcow2,if=virtio \\
-            -netdev user,id=net0 -device virtio-net-pci,netdev=net0
-
-          # 4. Flash Live USB Image to a Removable Drive
+          # 6. Flash Live USB or Desktop Raw GPT Image to a Removable Drive
           xzcat nilix-${RELEASE_VERSION}-x86_64-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
           \`\`\`
           EOF
