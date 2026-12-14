@@ -5808,15 +5808,25 @@ fn send_tcp_fastopen_to_addr(
 /// Supports `msg_iov` gather for both TCP and UDP. Returns `EOPNOTSUPP` when
 /// `msg_controllen != 0` (ancillary control messages / SCM_RIGHTS deferred to N4).
 pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallResult {
+    sys_sendmsg_inner(fd, msg, flags).map(|(sent, _)| sent)
+}
+
+/// Internal `sendmsg` returning `(bytes_sent, has_remaining)` so `sendmmsg`
+/// stops immediately after a partial stream send (Linux `net/socket.c`).
+fn sys_sendmsg_inner(
+    fd: i32,
+    msg: *const MsgHdr,
+    flags: i32,
+) -> Result<(usize, bool), SyscallError> {
     let flag_bits = flags as u32;
     if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_sendmsg(cap_id, unix_id, nonblock, msg, flag_bits);
+        return sys_unix_sendmsg_ex(cap_id, unix_id, nonblock, msg, flag_bits);
     }
     if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
-        return sys_netlink_sendmsg(cap_id, netlink_id, msg, flag_bits);
+        return sys_netlink_sendmsg(cap_id, netlink_id, msg, flag_bits).map(|n| (n, false));
     }
     if let Some((cap_id, packet_id, _nonblock)) = try_packet_handle_from_fd(fd)? {
-        return sys_packet_sendmsg(cap_id, packet_id, msg, flag_bits);
+        return sys_packet_sendmsg(cap_id, packet_id, msg, flag_bits).map(|n| (n, false));
     }
     if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
         if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
@@ -5836,7 +5846,8 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             MAX_RW_SIZE,
             SyscallError::EMSGSIZE,
         )?;
-        return super::vsock_sock::sys_vsock_send_slice(&vsock, &data, flag_bits);
+        let sent = super::vsock_sock::sys_vsock_send_slice(&vsock, &data, flag_bits)?;
+        return Ok((sent, sent < data.len()));
     }
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN | MSG_ZEROCOPY) != 0 {
         return Err(SyscallError::EINVAL);
@@ -6001,6 +6012,9 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
         )?;
         send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
     })();
+    let requested_len = iov_array
+        .iter()
+        .fold(0usize, |acc, v| acc.saturating_add(v.iov_len));
     if zerocopy_active {
         if let Ok(sent) = send_res {
             if sent > 0 {
@@ -6008,7 +6022,7 @@ pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallRes
             }
         }
     }
-    send_res
+    send_res.map(|sent| (sent, is_tcp && sent < requested_len))
 }
 
 /// sys_recvmsg - Receive message from a socket into scatter-gather `msghdr` (syscall 47).
@@ -6220,8 +6234,8 @@ pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32)
             .checked_add(core::mem::offset_of!(MMsgHdr, msg_len))
             .ok_or(SyscallError::EFAULT)? as *mut u8;
 
-        match sys_sendmsg(fd, hdr_ptr, flags as i32) {
-            Ok(sent) => {
+        match sys_sendmsg_inner(fd, hdr_ptr, flags as i32) {
+            Ok((sent, has_remaining)) => {
                 let len_u32 = sent.min(u32::MAX as usize) as u32;
                 if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
                     if datagrams > 0 {
@@ -6230,6 +6244,9 @@ pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32)
                     return Err(SyscallError::EFAULT);
                 }
                 datagrams += 1;
+                if has_remaining {
+                    break;
+                }
             }
             Err(err) => {
                 if datagrams > 0 {

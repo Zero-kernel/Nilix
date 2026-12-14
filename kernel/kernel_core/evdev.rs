@@ -245,6 +245,9 @@ static EVDEV_CLIENTS: RwLock<[Option<(u64, Weak<EvdevClientInner>)>; MAX_EVDEV_C
 struct EvdevClientInner {
     client_id: u64,
     is_mouse: bool,
+    /// `true` if this `/dev/input/event1` open latched absolute-tablet mode so
+    /// motion codes remain stable even if the USB tablet disconnects while open.
+    abs_mode: bool,
     cursor: AtomicU64,
     /// Per-open clock domain selected via `EVIOCSCLOCKID` (default `CLOCK_REALTIME`).
     clock_id: AtomicI32,
@@ -282,6 +285,19 @@ impl Drop for EvdevClientInner {
                 if matches!(slot, Some((id, _)) if *id == self.client_id) {
                     *slot = None;
                     break;
+                }
+            }
+        }
+        // Strictly outside `EVDEV_CLIENTS` lock: release any latched absolute-mode
+        // reference if this was the last abs-mode `/dev/input/event1` client.
+        if self.abs_mode {
+            let prev = OPEN_MOUSE_ABS_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1 && !MOUSE_ABS_TABLET_ATTACHED.load(Ordering::SeqCst) {
+                MOUSE_ABS_MODE_LATCHED.store(false, Ordering::SeqCst);
+                if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::SeqCst) != 0
+                    || MOUSE_ABS_TABLET_ATTACHED.load(Ordering::SeqCst)
+                {
+                    MOUSE_ABS_MODE_LATCHED.store(true, Ordering::Release);
                 }
             }
         }
@@ -325,15 +341,44 @@ impl EvdevEndpoint {
         } else {
             EVDEV_HEAD.load(Ordering::Acquire)
         };
-        let inner = Arc::try_new(EvdevClientInner {
+        let abs_mode = if is_mouse {
+            if MOUSE_ABS_MODE_LATCHED.load(Ordering::Acquire)
+                || MOUSE_ABS_TABLET_ATTACHED.load(Ordering::Acquire)
+            {
+                OPEN_MOUSE_ABS_CLIENTS.fetch_add(1, Ordering::SeqCst);
+                MOUSE_ABS_MODE_LATCHED.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let inner = match Arc::try_new(EvdevClientInner {
             client_id,
             is_mouse,
+            abs_mode,
             cursor: AtomicU64::new(head),
             clock_id: AtomicI32::new(EVDEV_CLOCK_REALTIME),
             revoked: AtomicBool::new(false),
             read_in_flight: AtomicBool::new(false),
-        })
-        .map_err(|_| SyscallError::ENOMEM)?;
+        }) {
+            Ok(inner) => inner,
+            Err(_) => {
+                if abs_mode {
+                    let prev = OPEN_MOUSE_ABS_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+                    if prev == 1 && !MOUSE_ABS_TABLET_ATTACHED.load(Ordering::SeqCst) {
+                        MOUSE_ABS_MODE_LATCHED.store(false, Ordering::SeqCst);
+                        if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::SeqCst) != 0
+                            || MOUSE_ABS_TABLET_ATTACHED.load(Ordering::SeqCst)
+                        {
+                            MOUSE_ABS_MODE_LATCHED.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                return Err(SyscallError::ENOMEM);
+            }
+        };
 
         let mut table = EVDEV_CLIENTS.write();
         let mut free_slot: Option<usize> = None;
@@ -1254,8 +1299,9 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
     }
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
     let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
-    if MOUSE_ABS_TABLET_ATTACHED.load(Ordering::Acquire) {
-        // When an absolute USB tablet is attached, `/dev/input/event1` advertises
+    if MOUSE_ABS_MODE_LATCHED.load(Ordering::Acquire) {
+        // When `/dev/input/event1` is in absolute mode (either a USB tablet is
+        // attached or an open client latched absolute capabilities), advertise
         // `ABS_X`/`ABS_Y` (and `REL_WHEEL`) rather than `REL_X`/`REL_Y`. Translate
         // relative PS/2 or USB mouse deltas into clamped absolute coordinates so
         // coexisting relative mice stay consistent with advertised capabilities.
@@ -1348,17 +1394,35 @@ pub fn push_mouse_packet_irq(buttons: u8, dx: i16, dy: i16, wheel: i8) {
 }
 
 static MOUSE_ABS_TABLET_ATTACHED: AtomicBool = AtomicBool::new(false);
+static MOUSE_ABS_MODE_LATCHED: AtomicBool = AtomicBool::new(false);
+static OPEN_MOUSE_ABS_CLIENTS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 static MOUSE_LAST_ABS_X: AtomicI32 = AtomicI32::new(ABS_TABLET_MAX / 2);
 static MOUSE_LAST_ABS_Y: AtomicI32 = AtomicI32::new(ABS_TABLET_MAX / 2);
 
 /// Record whether an absolute USB HID tablet is currently attached to `/dev/input/event1`.
+/// While any open `/dev/input/event1` client has latched absolute mode, keep
+/// `MOUSE_ABS_MODE_LATCHED` set until the last such client closes so its advertised
+/// motion codes never change mid-session on tablet disconnect.
 pub fn set_abs_tablet_attached(attached: bool) {
-    MOUSE_ABS_TABLET_ATTACHED.store(attached, Ordering::Release);
+    if attached {
+        MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::SeqCst);
+        MOUSE_ABS_MODE_LATCHED.store(true, Ordering::SeqCst);
+    } else {
+        MOUSE_ABS_TABLET_ATTACHED.store(false, Ordering::SeqCst);
+        if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::SeqCst) == 0 {
+            MOUSE_ABS_MODE_LATCHED.store(false, Ordering::SeqCst);
+            if OPEN_MOUSE_ABS_CLIENTS.load(Ordering::SeqCst) != 0 {
+                MOUSE_ABS_MODE_LATCHED.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// IRQ-safe USB HID absolute tablet entry point (`ABS_X`/`ABS_Y` in `0..=32767`).
 pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
-    MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::Release);
+    MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::SeqCst);
+    MOUSE_ABS_MODE_LATCHED.store(true, Ordering::SeqCst);
     let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
         return;
     };
@@ -1381,6 +1445,25 @@ pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y
         aggregate_mouse_buttons(&table)
     };
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
+    if agg_buttons != prev {
+        if push_legacy_mice_packet(
+            drivers::keyboard::MousePacket {
+                buttons: agg_buttons,
+                dx: 0,
+                dy: 0,
+                wheel: 0,
+            },
+            false,
+        ) {
+            PENDING_LEGACY_MICE_SYNC.store(false, Ordering::Release);
+        } else {
+            PENDING_LEGACY_MICE_SYNC.store(true, Ordering::Release);
+            crate::scheduler_hook::request_soft_progress_from_irq();
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
+        }
+    }
     let mut emitted = emit_mouse_button_diff_locked(tv_sec, tv_usec, prev, agg_buttons);
     let ax = (x as i32).clamp(0, ABS_TABLET_MAX);
     let ay = (y as i32).clamp(0, ABS_TABLET_MAX);
@@ -1652,7 +1735,7 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
         }
         (2, 0x20..=0x3F) => {
             let ev_type = (nr - 0x20) as u16;
-            let abs_attached = MOUSE_ABS_TABLET_ATTACHED.load(Ordering::Acquire);
+            let abs_attached = MOUSE_ABS_MODE_LATCHED.load(Ordering::Acquire);
             let mut bits = [0u8; 96];
             match ev_type {
                 0 => {

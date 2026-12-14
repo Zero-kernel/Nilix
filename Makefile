@@ -476,17 +476,23 @@ NILIX_VERSION ?= 1.0.0
 #   - edition-base    : Minimal CLI (BusyBox + apk-tools + nilix-install)
 #   - edition-x11     : X.Org 21 + Openbox (Onyx) + Tint2 + XTerm
 #   - edition-wayland : Weston 14 (DRM/Pixman) + seatd + weston-terminal + Foot
-edition-base: build
+.PHONY: userspace-dist edition-base edition-x11 edition-wayland editions-all run-desktop-x11 run-desktop-wayland
+
+userspace-dist:
+	@echo "=== Building Nilix Userspace Distribution ==="
+	bash userspace/system/build-musl.sh target/userspace-dist
+
+edition-base: build userspace-dist
 	@echo "=== Building Nilix OS Base Edition (BusyBox + apk) ==="
-	python3 scripts/iso/build_desktop_image.py --edition base --version "$(NILIX_VERSION)" --esp esp --out-dir build/edition-base
+	python3 scripts/iso/build_desktop_image.py --edition base --version "$(NILIX_VERSION)" --esp esp --dist target/userspace-dist --out-dir build/edition-base
 
-edition-x11: build
+edition-x11: build userspace-dist
 	@echo "=== Building Nilix OS X11 Desktop Edition (Xorg 21 + Openbox + Tint2 + XTerm) ==="
-	python3 scripts/iso/build_desktop_image.py --edition x11 --version "$(NILIX_VERSION)" --esp esp --out-dir build/edition-x11
+	python3 scripts/iso/build_desktop_image.py --edition x11 --version "$(NILIX_VERSION)" --esp esp --dist target/userspace-dist --out-dir build/edition-x11
 
-edition-wayland: build
+edition-wayland: build userspace-dist
 	@echo "=== Building Nilix OS Wayland Desktop Edition (Weston 14 + seatd + Foot) ==="
-	python3 scripts/iso/build_desktop_image.py --edition wayland --version "$(NILIX_VERSION)" --esp esp --out-dir build/edition-wayland
+	python3 scripts/iso/build_desktop_image.py --edition wayland --version "$(NILIX_VERSION)" --esp esp --dist target/userspace-dist --out-dir build/edition-wayland
 
 editions-all: edition-base edition-x11 edition-wayland
 

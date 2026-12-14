@@ -494,7 +494,7 @@ impl DrmKmsDevice {
 
     /// Inspect a registered framebuffer owned by `owner_id` (`DRM_IOCTL_MODE_GETFB`).
     /// Returns `(width, height, pitch, bpp, depth, handle)` where `handle` is `0`
-    /// if the original dumb handle has already been destroyed via `DESTROY_DUMB`.
+    /// because we do not mint an independently closable GEM handle alias.
     pub fn get_fb_owned(
         &self,
         owner_id: u64,
@@ -504,17 +504,7 @@ impl DrmKmsDevice {
             .framebuffers
             .iter()
             .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
-        let live_handle = self
-            .buffers
-            .iter()
-            .any(|b| {
-                b.owner_id == owner_id
-                    && b.backing.meta.handle == fb.handle
-                    && Arc::ptr_eq(&b.backing, &fb.backing)
-            })
-            .then_some(fb.handle)
-            .unwrap_or(0);
-        Some((fb.width, fb.height, fb.pitch, fb.bpp, fb.depth, live_handle))
+        Some((fb.width, fb.height, fb.pitch, fb.bpp, fb.depth, 0))
     }
 
     /// Current connector DPMS power state (`0 = On`, `1 = Standby`, `2 = Suspend`, `3 = Off`).
@@ -1479,8 +1469,16 @@ mod tests {
             .expect("ADDFB2 XRGB8888 succeeds");
         assert_eq!(
             drm.get_fb_owned(30, fb3),
-            Some((640, 480, c3.pitch, 32, 24, c3.handle))
+            Some((640, 480, c3.pitch, 32, 24, 0))
         );
+        let fb3_argb = drm
+            .add_fb2_owned(30, c3.handle, 640, 480, c3.pitch, DRM_FORMAT_ARGB8888)
+            .expect("ADDFB2 ARGB8888 succeeds");
+        assert_eq!(
+            drm.get_fb_owned(30, fb3_argb),
+            Some((640, 480, c3.pitch, 32, 32, 0))
+        );
+        let _ = drm.rm_fb_owned(30, fb3_argb);
         assert_eq!(drm.get_fb_owned(20, fb3), None);
         drm.set_master_authorized(30, true).unwrap();
         drm.set_crtc_master_owned(30, fb3, 0, 0, Some((640, 480, 60)))

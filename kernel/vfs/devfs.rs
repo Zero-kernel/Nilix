@@ -2078,41 +2078,40 @@ pub(crate) fn drm_card_read_events_with_commit(
         kernel_core::current_pid().is_some_and(kernel_core::syscall::should_interrupt_blocking_wait)
     };
 
-    let _read_guard = loop {
+    let wk = kernel_core::wait_key::WaitKey::DrmClient(client.owner_id);
+    loop {
         if client
             .events
             .read_in_flight
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            break DrmReadInFlightGuard(&client.events.read_in_flight);
-        }
-        if nonblock {
+            let read_guard = DrmReadInFlightGuard(&client.events.read_in_flight);
+            let peeked = client.events.peek_into(buf);
+            if peeked > 0 {
+                let res = commit(&buf[..peeked]);
+                if res.is_ok() {
+                    client.events.consume(peeked / 32);
+                }
+                drop(read_guard);
+                kernel_core::wait_key::notify_wait_key(wk);
+                res?;
+                return Ok(peeked);
+            }
+            drop(read_guard);
+            if nonblock {
+                return Err(SyscallError::EAGAIN);
+            }
+        } else if nonblock {
             return Err(SyscallError::EAGAIN);
         }
-        if has_sig() {
-            return Err(SyscallError::EINTR);
-        }
-        kernel_core::scheduler_hook::force_reschedule();
-    };
 
-    loop {
-        let peeked = client.events.peek_into(buf);
-        if peeked > 0 {
-            commit(&buf[..peeked])?;
-            client.events.consume(peeked / 32);
-            return Ok(peeked);
-        }
-        if nonblock {
-            return Err(SyscallError::EAGAIN);
-        }
         if has_sig() {
             return Err(SyscallError::EINTR);
         }
-        let wk = kernel_core::wait_key::WaitKey::DrmClient(client.owner_id);
         if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wk]) {
             wait_guard.prepare_scan();
-            if client.events.has_events() {
+            if client.events.has_events() && !client.events.read_in_flight.load(Ordering::Acquire) {
                 continue;
             }
             if has_sig() {

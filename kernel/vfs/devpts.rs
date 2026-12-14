@@ -229,6 +229,9 @@ impl Inode for DevPtsSlaveInode {
     }
 
     fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
+        if attr.atime.is_some() || attr.mtime.is_some() {
+            return Err(FsError::NotSupported);
+        }
         pty::set_slave_attrs(
             self.index,
             self.generation,

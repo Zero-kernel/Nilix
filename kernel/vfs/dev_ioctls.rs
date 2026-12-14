@@ -797,15 +797,16 @@ fn dispatch_drm_ioctl_inner(
             const VBLANK_PERIOD_NS: u64 = 16_666_667;
             let now_ns = kernel_core::time::monotonic_ns();
             let current_seq = ((now_ns / VBLANK_PERIOD_NS) as u32).max(1);
-            let target_seq = if base_type == DRM_VBLANK_RELATIVE {
+            let mut target_seq = if base_type == DRM_VBLANK_RELATIVE {
                 current_seq
                     .checked_add(req_seq)
                     .ok_or(SyscallError::EINVAL)?
-            } else if req_type & DRM_VBLANK_NEXTONMISS != 0 && req_seq <= current_seq {
-                current_seq.saturating_add(1)
             } else {
                 req_seq
             };
+            if req_type & DRM_VBLANK_NEXTONMISS != 0 && target_seq <= current_seq {
+                target_seq = current_seq.saturating_add(1);
+            }
             let mut reply_now_ns = now_ns;
             if target_seq > current_seq {
                 let target_ns = (target_seq as u64).saturating_mul(VBLANK_PERIOD_NS);
