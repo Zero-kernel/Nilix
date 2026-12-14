@@ -297,14 +297,17 @@ impl NamespacePlan {
         let i = &self.intent;
         let x = &i.namespace;
         let sb = fs.superblock.read();
+        let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if !is_kind(i.kind)
             || i.file_block != u32::MAX
             || i.new_ino < sb.first_ino
             || i.new_ino > sb.inodes_count
             || i.new_ino == sb.journal_inum
+            || (has_resize && i.new_ino == 7)
             || i.new_ino == i.parent_ino
             || i.parent_ino > sb.inodes_count
             || i.parent_ino == sb.journal_inum
+            || (has_resize && i.parent_ino == 7)
             || x.old_head > sb.inodes_count
             || x.predecessor == i.new_ino
             || x.predecessor > sb.inodes_count
@@ -325,9 +328,11 @@ impl NamespacePlan {
         if i.kind == RENAME_OVERWRITE {
             let ro = decode_rename_overwrite(x)?;
             let sb = fs.superblock.read();
+            let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
             if ro.src_ino < sb.first_ino
                 || ro.src_ino > sb.inodes_count
                 || ro.src_ino == sb.journal_inum
+                || (has_resize && ro.src_ino == 7)
                 || ro.src_ino == i.new_ino
                 || ro.src_ino == i.parent_ino
                 || ro.dest_dir_block == 0
@@ -1482,6 +1487,14 @@ impl Ext2Fs {
                     return Err(FsError::Invalid);
                 }
                 let name = &bytes[offset + 8..name_end];
+                if count_links && self.disk_dirent_type(EXT2_FT_DIR) == 0 && head[7] != 0 {
+                    // `validate_namespace_link_count` rejects nonzero `head[7]`
+                    // on deleted (`child == 0`) slots too when FILETYPE is clear,
+                    // so keep `namespace_links_verified` strictly conservative.
+                    if let Some(tally) = link_tally.as_deref_mut() {
+                        tally.invalidate();
+                    }
+                }
                 if child != 0 {
                     if self.disk_dirent_type(EXT2_FT_DIR) == 0 && head[7] != 0 {
                         return Err(FsError::Invalid);
@@ -1980,10 +1993,12 @@ impl Ext2Fs {
             return Err(FsError::CrossDev);
         }
         let sb_snap = *self.superblock.read();
+        let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if target.ino == parent.ino
             || target.ino < sb_snap.first_ino
             || target.ino == sb_snap.journal_inum
             || parent.ino == sb_snap.journal_inum
+            || (has_resize && (target.ino == 7 || parent.ino == 7))
         {
             return Err(FsError::PermDenied);
         }
