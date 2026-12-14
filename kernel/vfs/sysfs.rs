@@ -2585,6 +2585,11 @@ impl Inode for SysFsInode {
                     PlatformDirKind::Event0 => &[
                         ("dev", dynamic_ino(26, "event0", "dev"), FileType::Regular),
                         (
+                            "subsystem",
+                            dynamic_ino(27, "event0", "subsystem"),
+                            FileType::Symlink,
+                        ),
+                        (
                             "uevent",
                             dynamic_ino(26, "event0", "uevent"),
                             FileType::Regular,
@@ -2604,6 +2609,11 @@ impl Inode for SysFsInode {
                     ],
                     PlatformDirKind::Event1 => &[
                         ("dev", dynamic_ino(26, "event1", "dev"), FileType::Regular),
+                        (
+                            "subsystem",
+                            dynamic_ino(27, "event1", "subsystem"),
+                            FileType::Symlink,
+                        ),
                         (
                             "uevent",
                             dynamic_ino(26, "event1", "uevent"),

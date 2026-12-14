@@ -1795,6 +1795,7 @@ struct DrmClientInode {
 
 impl Drop for DrmClientInode {
     fn drop(&mut self) {
+        cancel_pending_drm_flip_for_owner(self.owner_id);
         let wk = kernel_core::wait_key::WaitKey::DrmClient(self.owner_id);
         kernel_core::wait_key::notify_wait_key(wk);
         kernel_core::epoll::detach_watches_for_wait_key_end(wk, false);
@@ -2056,6 +2057,155 @@ pub(crate) fn drm_card_try_reserve_event(
     }))
 }
 
+/// Emulated 60 Hz vblank interval shared by `WAIT_VBLANK` and deferred `PAGE_FLIP`.
+pub(crate) const DRM_VBLANK_PERIOD_NS: u64 = 16_666_667;
+
+struct PendingDrmFlip {
+    owner_id: u64,
+    fb_id: u32,
+    crtc_id: u32,
+    due_ns: u64,
+    due_seq: u32,
+    user_data: u64,
+    reservation: Option<DrmEventReservation>,
+}
+
+static PENDING_DRM_FLIP: spin::Mutex<Option<PendingDrmFlip>> = spin::Mutex::new(None);
+static PENDING_DRM_FLIP_DUE_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static PENDING_DRM_FLIP_OWNER: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Lock-free IRQ timer hook: signals deferred flip completion when the next
+/// emulated 60 Hz vblank boundary arrives.
+pub fn drm_vblank_timer_tick_irq() {
+    let due = PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire);
+    if due != 0 && kernel_core::time::monotonic_ns() >= due {
+        let owner = PENDING_DRM_FLIP_OWNER.load(Ordering::Acquire);
+        if owner != 0 {
+            kernel_core::wait_key::bump_wait_key_epoch_irq(
+                kernel_core::wait_key::WaitKey::DrmClient(owner),
+            );
+        }
+        kernel_core::scheduler_hook::request_soft_progress_from_irq();
+        kernel_core::scheduler_hook::notify_deferred_work(
+            kernel_core::scheduler_hook::DEFERRED_BIT_SOFT_PROGRESS,
+        );
+    }
+}
+
+/// Process/softirq-context completion for any deferred DRM page flip whose
+/// emulated vblank deadline has been reached.
+pub fn drain_pending_drm_flip() {
+    let due = PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire);
+    if due == 0 || kernel_core::time::monotonic_ns() < due {
+        return;
+    }
+    let flip = {
+        let mut slot = PENDING_DRM_FLIP.lock();
+        match slot.as_ref() {
+            Some(f) if kernel_core::time::monotonic_ns() >= f.due_ns => {
+                PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
+                PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
+                slot.take()
+            }
+            _ => None,
+        }
+    };
+    let Some(flip) = flip else {
+        return;
+    };
+    if let Some((off, size)) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.fb_mmap_range_owned(flip.owner_id, flip.fb_id)
+    }) {
+        flush_drm_dumb_pages(flip.owner_id, off, size);
+    }
+    let presented = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.page_flip_master_owned(flip.owner_id, flip.fb_id)
+    })
+    .is_ok();
+    if presented {
+        if let Some(reservation) = flip.reservation {
+            let now_ns = kernel_core::time::monotonic_ns();
+            let tv_sec = (now_ns / 1_000_000_000) as u32;
+            let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as u32;
+            let seq = ((now_ns / DRM_VBLANK_PERIOD_NS) as u32).max(flip.due_seq);
+            let mut ev = [0u8; 32];
+            ev[0..4].copy_from_slice(&crate::dev_ioctls::DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
+            ev[4..8].copy_from_slice(&32u32.to_le_bytes());
+            ev[8..16].copy_from_slice(&flip.user_data.to_le_bytes());
+            ev[16..20].copy_from_slice(&tv_sec.to_le_bytes());
+            ev[20..24].copy_from_slice(&tv_usec.to_le_bytes());
+            ev[24..28].copy_from_slice(&seq.to_le_bytes());
+            ev[28..32].copy_from_slice(&flip.crtc_id.to_le_bytes());
+            reservation.commit(ev);
+        }
+    }
+}
+
+/// Schedule a non-async DRM page flip for the next emulated 60 Hz vblank.
+/// Returns `EBUSY` if another flip is already pending on CRTC 0.
+pub(crate) fn schedule_drm_page_flip(
+    owner_id: u64,
+    fb_id: u32,
+    crtc_id: u32,
+    user_data: u64,
+    reservation: Option<DrmEventReservation>,
+) -> Result<(), kernel_core::syscall::SyscallError> {
+    drain_pending_drm_flip();
+    let mut slot = PENDING_DRM_FLIP.lock();
+    if slot.is_some() {
+        return Err(kernel_core::syscall::SyscallError::EBUSY);
+    }
+    let now_ns = kernel_core::time::monotonic_ns();
+    let cur_seq = ((now_ns / DRM_VBLANK_PERIOD_NS) as u32).max(1);
+    let due_seq = cur_seq.saturating_add(1);
+    let due_ns = (due_seq as u64).saturating_mul(DRM_VBLANK_PERIOD_NS);
+    *slot = Some(PendingDrmFlip {
+        owner_id,
+        fb_id,
+        crtc_id,
+        due_ns,
+        due_seq,
+        user_data,
+        reservation,
+    });
+    PENDING_DRM_FLIP_OWNER.store(owner_id, Ordering::Release);
+    PENDING_DRM_FLIP_DUE_NS.store(due_ns, Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn cancel_pending_drm_flip_for_owner(owner_id: u64) {
+    let cancelled = {
+        let mut slot = PENDING_DRM_FLIP.lock();
+        if slot.as_ref().is_some_and(|f| f.owner_id == owner_id) {
+            PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
+            PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
+            slot.take()
+        } else {
+            None
+        }
+    };
+    drop(cancelled);
+}
+
+pub(crate) fn cancel_pending_drm_flip_for_fb(owner_id: u64, fb_id: u32) {
+    let cancelled = {
+        let mut slot = PENDING_DRM_FLIP.lock();
+        if slot
+            .as_ref()
+            .is_some_and(|f| f.owner_id == owner_id && f.fb_id == fb_id)
+        {
+            PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
+            PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
+            slot.take()
+        } else {
+            None
+        }
+    };
+    drop(cancelled);
+}
+
 /// Transactional `read`/`readv` for `/dev/dri/card0` DRM event queues:
 /// serializes concurrent readers on the same open file description, blocks on
 /// `WaitKey::DrmClient(owner_id)` unless `O_NONBLOCK`, runs `commit` strictly
@@ -2080,6 +2230,7 @@ pub(crate) fn drm_card_read_events_with_commit(
 
     let wk = kernel_core::wait_key::WaitKey::DrmClient(client.owner_id);
     loop {
+        drain_pending_drm_flip();
         if client
             .events
             .read_in_flight

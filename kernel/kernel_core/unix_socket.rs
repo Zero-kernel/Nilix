@@ -1328,7 +1328,8 @@ impl UnixSocketState {
                         let stream_ring_active = peer.ty == UnixSockType::Stream
                             && (pflags & FAST_RING_READY) != 0
                             && (pflags & FAST_SLOW_PATH) == 0
-                            && !peer.passcred();
+                            && !peer.passcred()
+                            && !peer.has_bpf_filter();
                         let dgram_ring_active = peer.ty == UnixSockType::Dgram
                             && (pflags & FAST_RING_READY) != 0
                             && (pflags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) == 0

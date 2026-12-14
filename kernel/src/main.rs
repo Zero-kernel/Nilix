@@ -1286,6 +1286,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         .expect("Workqueue deferred poll callback slots exhausted");
     kernel_core::register_timer_callback(kernel_core::workqueue::workqueue_timer_tick)
         .expect("Workqueue timer callback slots exhausted");
+    kernel_core::register_soft_progress_callback(vfs::devfs::drain_pending_drm_flip)
+        .expect("DRM vblank deferred flip callback slots exhausted");
+    kernel_core::register_timer_callback(vfs::devfs::drm_vblank_timer_tick_irq)
+        .expect("DRM vblank timer callback slots exhausted");
     net::register_net_rx_softirq_hook(kernel_core::request_soft_progress_from_irq);
     net::register_net_rx_softirq_cpu_hook(|target_cpu| {
         kernel_core::softirq::raise_softirq_on_cpu(

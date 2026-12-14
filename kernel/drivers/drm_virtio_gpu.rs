@@ -965,6 +965,66 @@ impl DrmKmsDevice {
             .map_err(|()| DrmScanoutError::Unsupported)
     }
 
+    /// Validate that `owner_id` can schedule a page flip to `fb_id` on CRTC 0
+    /// without presenting yet (used when deferring non-async flips to the next vblank).
+    pub fn validate_page_flip_master_owned(
+        &self,
+        owner_id: u64,
+        fb_id: u32,
+    ) -> Result<(), DrmScanoutError> {
+        if !self.is_master(owner_id) {
+            return Err(DrmScanoutError::AccessDenied);
+        }
+        if !self.crtc_enabled || self.dpms_mode != 0 {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let Some((backing, _fb_id, fb_width, fb_height, pitch, bpp)) =
+            self.resolve_framebuffer_only(owner_id, fb_id)
+        else {
+            return Err(DrmScanoutError::NotFound);
+        };
+        let mode_w = self.active_mode.width;
+        let mode_h = self.active_mode.height;
+        if bpp != 32
+            || mode_w == 0
+            || mode_h == 0
+            || mode_w > Self::MAX_DIM
+            || mode_h > Self::MAX_DIM
+        {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let end_x = self
+            .active_x
+            .checked_add(mode_w)
+            .ok_or(DrmScanoutError::Invalid)?;
+        let end_y = self
+            .active_y
+            .checked_add(mode_h)
+            .ok_or(DrmScanoutError::Invalid)?;
+        if end_x > fb_width || end_y > fb_height {
+            return Err(DrmScanoutError::Invalid);
+        }
+        let min_pitch = fb_width.checked_mul(4).ok_or(DrmScanoutError::Invalid)?;
+        let row_bytes = (mode_w as usize)
+            .checked_mul(4)
+            .ok_or(DrmScanoutError::Invalid)?;
+        let start_off = (self.active_y as usize)
+            .checked_mul(pitch as usize)
+            .and_then(|o| o.checked_add((self.active_x as usize).checked_mul(4)?))
+            .ok_or(DrmScanoutError::Invalid)?;
+        let last_row_off = ((mode_h - 1) as usize)
+            .checked_mul(pitch as usize)
+            .and_then(|o| o.checked_add(row_bytes))
+            .ok_or(DrmScanoutError::Invalid)?;
+        let end_off = start_off
+            .checked_add(last_row_off)
+            .ok_or(DrmScanoutError::Invalid)?;
+        if pitch < min_pitch || end_off > (backing.meta.size as usize) {
+            return Err(DrmScanoutError::Invalid);
+        }
+        Ok(())
+    }
+
     /// Perform an atomic CRTC page flip on an already-enabled CRTC, requiring a
     /// registered framebuffer ID and rechecking DRM master authority under lock.
     pub fn page_flip_master_owned(
@@ -1040,12 +1100,15 @@ impl DrmKmsDevice {
     ) -> Result<([u8; 48], [u8; 48]), ()> {
         let buf = backing.meta;
         let (mode_w, mode_h, refresh_hz) = match requested_mode {
-            Some((w, h, hz)) => (w, h, hz.max(60)),
-            None => (
-                self.active_mode.width,
-                self.active_mode.height,
-                self.active_mode.refresh_hz.max(60),
-            ),
+            Some((w, h, hz)) => {
+                // Only the advertised 60 Hz refresh rate (or 0 = keep default 60 Hz)
+                // is supported so GETCRTC, WAIT_VBLANK, and PAGE_FLIP share one clock.
+                if hz != 0 && hz != 60 {
+                    return Err(());
+                }
+                (w, h, 60)
+            }
+            None => (self.active_mode.width, self.active_mode.height, 60),
         };
         if bpp != 32
             || mode_w == 0
