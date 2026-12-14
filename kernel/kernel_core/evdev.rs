@@ -1197,16 +1197,21 @@ fn drain_pending_mouse_disconnects_locked(
     }
 }
 
-/// Process-context drain retrying any xHCI mouse disconnect whose IRQ-time cleanup
-/// hit a contended `MOUSE_EVDEV_LOCK` or legacy `MOUSE_RING` lock, ensuring removed
-/// sources release held buttons on both `/dev/input/event1` and `/dev/input/mice`.
+/// Process-context drain retrying any xHCI mouse disconnect or contended tablet
+/// packet whose IRQ-time update hit a contended `MOUSE_EVDEV_LOCK`,
+/// `MOUSE_SOURCE_BUTTONS`, or legacy `MOUSE_RING` lock, ensuring button states
+/// and coordinates never stick on `/dev/input/event1` or `/dev/input/mice`.
 pub fn drain_pending_mouse_disconnects() {
-    if !has_pending_mouse_disconnects() && !PENDING_LEGACY_MICE_SYNC.load(Ordering::Acquire) {
+    if !has_pending_mouse_disconnects()
+        && !PENDING_LEGACY_MICE_SYNC.load(Ordering::Acquire)
+        && !PENDING_TABLET_EVENTS.load(Ordering::Acquire)
+    {
         return;
     }
     let _guard = MOUSE_EVDEV_LOCK.lock();
     let mut table = MOUSE_SOURCE_BUTTONS.lock();
     drain_pending_mouse_disconnects_locked(&mut table, true);
+    drain_pending_tablet_packets_locked(&mut table, true);
     if PENDING_LEGACY_MICE_SYNC.swap(false, Ordering::AcqRel) {
         let agg_buttons = aggregate_mouse_buttons(&table);
         drivers::keyboard::push_mouse_packet_blocking(drivers::keyboard::MousePacket {
@@ -1273,6 +1278,9 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
         };
         if has_pending_mouse_disconnects() {
             drain_pending_mouse_disconnects_locked(&mut table, false);
+        }
+        if PENDING_TABLET_EVENTS.load(Ordering::Acquire) {
+            drain_pending_tablet_packets_locked(&mut table, false);
         }
         let clean_buttons = buttons & 0x07;
         if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
@@ -1425,31 +1433,99 @@ pub fn set_abs_tablet_attached(attached: bool) {
     sync_mouse_mode_latched();
 }
 
-/// IRQ-safe USB HID absolute tablet entry point (`ABS_X`/`ABS_Y` in `0..=32767`).
-pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
-    MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::SeqCst);
-    sync_mouse_mode_latched();
-    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+/// Lock-free per-source stash for tablet packets that arrive while
+/// `MOUSE_EVDEV_LOCK` or `MOUSE_SOURCE_BUTTONS` is contended in IRQ context.
+/// Packing layout (bit 63 = valid):
+///   bits  0..16: source_key (u16)
+///   bits 16..19: buttons (u8 & 0x7)
+///   bits 19..34: x (u16 clamped 0..=32767)
+///   bits 34..49: y (u16 clamped 0..=32767)
+///   bits 49..57: wheel (i8 as u8)
+///   bit  63    : valid (1)
+const MAX_PENDING_TABLET_SOURCES: usize = 8;
+const PENDING_TABLET_VALID: u64 = 1u64 << 63;
+static PENDING_TABLET_PACKETS: [AtomicU64; MAX_PENDING_TABLET_SOURCES] =
+    [const { AtomicU64::new(0) }; MAX_PENDING_TABLET_SOURCES];
+static PENDING_TABLET_EVENTS: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn pack_tablet_packet(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) -> u64 {
+    let cx = (x as i32).clamp(0, ABS_TABLET_MAX) as u64;
+    let cy = (y as i32).clamp(0, ABS_TABLET_MAX) as u64;
+    PENDING_TABLET_VALID
+        | (source_key as u64)
+        | (((buttons & 0x07) as u64) << 16)
+        | (cx << 19)
+        | (cy << 34)
+        | (((wheel as u8) as u64) << 49)
+}
+
+#[inline]
+fn unpack_tablet_packet(packed: u64) -> (u16, u8, u16, u16, i8) {
+    let source_key = (packed & 0xFFFF) as u16;
+    let buttons = ((packed >> 16) & 0x07) as u8;
+    let x = ((packed >> 19) & 0x7FFF) as u16;
+    let y = ((packed >> 34) & 0x7FFF) as u16;
+    let wheel = ((packed >> 49) & 0xFF) as u8 as i8;
+    (source_key, buttons, x, y, wheel)
+}
+
+fn stash_pending_tablet_packet_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
+    let packed = pack_tablet_packet(source_key, buttons, x, y, wheel);
+    let mut free_idx: Option<usize> = None;
+    for (idx, slot) in PENDING_TABLET_PACKETS.iter().enumerate() {
+        let cur = slot.load(Ordering::Acquire);
+        if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
+            slot.store(packed, Ordering::Release);
+            PENDING_TABLET_EVENTS.store(true, Ordering::Release);
+            crate::scheduler_hook::request_soft_progress_from_irq();
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+            );
+            return;
+        }
+        if (cur & PENDING_TABLET_VALID) == 0 && free_idx.is_none() {
+            free_idx = Some(idx);
+        }
+    }
+    let idx = free_idx.unwrap_or((source_key as usize) % MAX_PENDING_TABLET_SOURCES);
+    PENDING_TABLET_PACKETS[idx].store(packed, Ordering::Release);
+    PENDING_TABLET_EVENTS.store(true, Ordering::Release);
+    crate::scheduler_hook::request_soft_progress_from_irq();
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
+}
+
+fn clear_pending_tablet_source(source_key: u16) {
+    if !PENDING_TABLET_EVENTS.load(Ordering::Acquire) {
         return;
-    };
+    }
+    for slot in &PENDING_TABLET_PACKETS {
+        let cur = slot.load(Ordering::Acquire);
+        if (cur & PENDING_TABLET_VALID) != 0 && (cur & 0xFFFF) as u16 == source_key {
+            let _ = slot.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+fn apply_tablet_packet_locked(
+    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    source_key: u16,
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    blocking_legacy: bool,
+) {
     let now_ns = crate::time::realtime_ns();
     let tv_sec = (now_ns / 1_000_000_000) as i64;
     let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as i64;
-    let agg_buttons = {
-        let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
-            return;
-        };
-        if has_pending_mouse_disconnects() {
-            drain_pending_mouse_disconnects_locked(&mut table, false);
-        }
-        let clean_buttons = buttons & 0x07;
-        if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
-            entry.1 = clean_buttons;
-        } else if let Some(slot) = table.iter_mut().find(|s| s.is_none()) {
-            *slot = Some((source_key, clean_buttons));
-        }
-        aggregate_mouse_buttons(&table)
-    };
+    let clean_buttons = buttons & 0x07;
+    if let Some(entry) = table.iter_mut().flatten().find(|(k, _)| *k == source_key) {
+        entry.1 = clean_buttons;
+    } else if let Some(slot) = table.iter_mut().find(|s| s.is_none()) {
+        *slot = Some((source_key, clean_buttons));
+    }
+    let agg_buttons = aggregate_mouse_buttons(table);
     let prev = MOUSE_PREV_BUTTONS.swap(agg_buttons as u32, Ordering::AcqRel) as u8;
     if agg_buttons != prev {
         if push_legacy_mice_packet(
@@ -1459,7 +1535,7 @@ pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y
                 dy: 0,
                 wheel: 0,
             },
-            false,
+            blocking_legacy,
         ) {
             PENDING_LEGACY_MICE_SYNC.store(false, Ordering::Release);
         } else {
@@ -1556,6 +1632,46 @@ pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y
             crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
         );
     }
+}
+
+fn drain_pending_tablet_packets_locked(
+    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    blocking_legacy: bool,
+) {
+    if !PENDING_TABLET_EVENTS.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    for slot in &PENDING_TABLET_PACKETS {
+        let packed = slot.swap(0, Ordering::AcqRel);
+        if (packed & PENDING_TABLET_VALID) != 0 {
+            let (source_key, buttons, x, y, wheel) = unpack_tablet_packet(packed);
+            apply_tablet_packet_locked(table, source_key, buttons, x, y, wheel, blocking_legacy);
+        }
+    }
+}
+
+/// IRQ-safe USB HID absolute tablet entry point (`ABS_X`/`ABS_Y` in `0..=32767`).
+/// If either mouse lock is contended, retains the latest per-source tablet state
+/// atomically and schedules a deferred drain so button releases are never lost.
+pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y: u16, wheel: i8) {
+    MOUSE_ABS_TABLET_ATTACHED.store(true, Ordering::SeqCst);
+    sync_mouse_mode_latched();
+    let Some(_guard) = MOUSE_EVDEV_LOCK.try_lock() else {
+        stash_pending_tablet_packet_irq(source_key, buttons, x, y, wheel);
+        return;
+    };
+    let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+        stash_pending_tablet_packet_irq(source_key, buttons, x, y, wheel);
+        return;
+    };
+    if has_pending_mouse_disconnects() {
+        drain_pending_mouse_disconnects_locked(&mut table, false);
+    }
+    clear_pending_tablet_source(source_key);
+    if PENDING_TABLET_EVENTS.load(Ordering::Acquire) {
+        drain_pending_tablet_packets_locked(&mut table, false);
+    }
+    apply_tablet_packet_locked(&mut table, source_key, buttons, x, y, wheel, false);
 }
 
 /// Remove every tracked USB HID mouse source belonging to disconnected xHCI

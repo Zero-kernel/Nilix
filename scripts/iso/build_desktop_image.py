@@ -18,20 +18,26 @@ Outputs under `--out-dir`:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(REPO_ROOT / "userspace/rootfs"))
 import build_live_iso  # noqa: E402
 import build_release_images  # noqa: E402
+import fetch_alpine_sysroot  # noqa: E402
 
 VALID_EDITIONS = ("base", "x11", "wayland")
 ROOT_SIZE_MB = {"base": 96, "x11": 224, "wayland": 224}
@@ -529,6 +535,110 @@ def build_edition_nilix_cfg(edition: str, version: str, root_uuid: uuid.UUID, ti
     )
 
 
+APK_EXTRA_PKGS = ("alpine-keys", "ca-certificates-bundle")
+APK_INDEX_FIELD_ORDER = ("C", "P", "V", "A", "S", "I", "T", "U", "L", "o", "m", "t", "c", "D", "p", "i", "k")
+
+
+def _apk_sha1_token(data: bytes) -> str:
+    return "Q1" + base64.b64encode(hashlib.sha1(data).digest()).decode("ascii")
+
+
+def initialize_apk_database(rootfs: Path, edition: str) -> None:
+    """Initialize `/etc/apk` and `/lib/apk/db/installed` for the staged Alpine packages."""
+    cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
+    mirror = fetch_alpine_sysroot.DEFAULT_MIRROR
+    branch = fetch_alpine_sysroot.DEFAULT_ALPINE_BRANCH
+    arch = fetch_alpine_sysroot.DEFAULT_ARCH
+
+    pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
+    roots = list(fetch_alpine_sysroot.PROFILES[edition]) + list(APK_EXTRA_PKGS)
+    resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
+
+    (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
+    (rootfs / "var/cache/apk").mkdir(parents=True, exist_ok=True)
+    db_dir = rootfs / "lib/apk/db"
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    _write_text(rootfs / "etc/apk/arch", f"{arch}\n")
+    _write_text(
+        rootfs / "etc/apk/repositories",
+        f"{mirror}/{branch}/main\n{mirror}/{branch}/community\n",
+    )
+    _write_text(rootfs / "etc/apk/world", "\n".join(sorted(set(roots))) + "\n")
+    (db_dir / "lock").write_bytes(b"")
+    (db_dir / "triggers").write_bytes(b"")
+    (db_dir / "scripts.tar").write_bytes(b"")
+
+    stanzas: list[str] = []
+    for meta in resolved:
+        lines: list[str] = []
+        for field in APK_INDEX_FIELD_ORDER:
+            val = meta.get(field)
+            if val:
+                lines.append(f"{field}:{val}")
+
+        apk_path = cache_dir / meta["_repo"] / f"{meta['P']}-{meta['V']}.apk"
+        dir_entries: dict[str, list[tuple[str, int, str | None]]] = {}
+        dir_modes: dict[str, int] = {}
+        if apk_path.is_file():
+            streams = fetch_alpine_sysroot.iter_gzip_streams(apk_path.read_bytes())
+            # In Alpine v2 .apk archives, earlier gzip members hold .SIGN.* and .PKGINFO/.post-*;
+            # the final gzip member is the payload filesystem tarball.
+            data_streams = [streams[-1]] if streams else []
+            for stream in data_streams:
+                with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as tf:
+                    for member in tf.getmembers():
+                        raw_name = member.name
+                        while raw_name.startswith("./"):
+                            raw_name = raw_name[2:]
+                        raw_name = raw_name.lstrip("/")
+                        if not raw_name or any(
+                            raw_name == p or raw_name.startswith(p)
+                            for p in fetch_alpine_sysroot.APK_META_PREFIXES
+                        ):
+                            continue
+                        rel = Path(raw_name)
+                        if rel.is_absolute() or ".." in rel.parts:
+                            continue
+                        target = rootfs / rel
+                        if not target.exists() and not target.is_symlink():
+                            continue
+                        rel_posix = rel.as_posix()
+                        if member.isdir():
+                            dir_entries.setdefault(rel_posix, [])
+                            dir_modes[rel_posix] = member.mode & 0o7777
+                        elif member.isfile() or member.issym():
+                            parent = rel.parent.as_posix()
+                            if parent == ".":
+                                parent = ""
+                            dir_entries.setdefault(parent, [])
+                            if member.issym():
+                                checksum = _apk_sha1_token(member.linkname.encode("utf-8"))
+                            else:
+                                extracted = tf.extractfile(member)
+                                checksum = (
+                                    _apk_sha1_token(extracted.read())
+                                    if extracted is not None
+                                    else None
+                                )
+                            dir_entries[parent].append((rel.name, member.mode & 0o7777, checksum))
+
+        for dir_path in sorted(dir_entries):
+            lines.append(f"F:{dir_path}")
+            dmode = dir_modes.get(dir_path, 0o755)
+            if dir_path and dmode != 0o755:
+                lines.append(f"M:0:0:{dmode:o}")
+            for fname, fmode, checksum in sorted(dir_entries[dir_path]):
+                lines.append(f"R:{fname}")
+                if fmode != 0o644:
+                    lines.append(f"a:0:0:{fmode:o}")
+                if checksum:
+                    lines.append(f"Z:{checksum}")
+        stanzas.append("\n".join(lines))
+
+    _write_text(db_dir / "installed", "\n\n".join(stanzas) + "\n\n")
+
+
 def build_edition_images(
     edition: str,
     version: str,
@@ -565,21 +675,22 @@ def build_edition_images(
             subprocess.run([strip_bin, "--strip-unneeded", str(staged_kernel)], check=True)
 
         rootfs = td_p / "rootfs"
-        subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "userspace/rootfs/fetch_alpine_sysroot.py"),
-                "--profile",
-                edition,
-                "--out",
-                str(rootfs),
-            ],
-            check=True,
-        )
+        fetch_cmd = [
+            sys.executable,
+            str(REPO_ROOT / "userspace/rootfs/fetch_alpine_sysroot.py"),
+            "--profile",
+            edition,
+            "--out",
+            str(rootfs),
+        ]
+        for extra in APK_EXTRA_PKGS:
+            fetch_cmd.extend(["--extra-pkg", extra])
+        subprocess.run(fetch_cmd, check=True)
         trim_sysroot(rootfs)
         configure_edition_rootfs(
             rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
         )
+        initialize_apk_database(rootfs, edition)
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
         # Build FAT32 ESP partition (48 MiB)

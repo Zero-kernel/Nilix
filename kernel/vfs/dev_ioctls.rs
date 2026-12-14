@@ -529,11 +529,12 @@ pub fn dispatch_vt_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let mode = arg as i32;
             match mode {
-                K_RAW | K_XLATE | K_MEDIUMRAW | K_UNICODE | K_OFF => {
+                K_XLATE | K_UNICODE | K_OFF => {
                     VT_KB_MODE.store(mode, core::sync::atomic::Ordering::Release);
                     drivers::keyboard::set_console_translation_off(mode == K_OFF);
                     Ok(0)
                 }
+                K_RAW | K_MEDIUMRAW => Err(SyscallError::EOPNOTSUPP),
                 _ => Err(SyscallError::EINVAL),
             }
         }
@@ -692,13 +693,11 @@ fn dispatch_drm_ioctl_inner(
             if !permitted {
                 return Err(SyscallError::EPERM);
             }
-            let res = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.drop_master(owner_id))
-                .map_err(|_| SyscallError::EINVAL)
-                .map(|()| 0);
-            if res.is_ok() {
-                crate::devfs::cancel_pending_drm_flip_for_owner(owner_id);
-            }
-            return res;
+            return crate::devfs::with_drm_modeset_serialized(true, || {
+                drivers::drm_virtio_gpu::with_drm_device(|drm| drm.drop_master(owner_id))
+                    .map_err(|_| SyscallError::EINVAL)
+                    .map(|()| 0)
+            });
         }
         _ => {}
     }
@@ -798,9 +797,8 @@ fn dispatch_drm_ioctl_inner(
             if base_type != 0 && base_type != DRM_VBLANK_RELATIVE {
                 return Err(SyscallError::EINVAL);
             }
-            let vblank_period_ns = crate::devfs::DRM_VBLANK_PERIOD_NS;
             let now_ns = kernel_core::time::monotonic_ns();
-            let current_seq = ((now_ns / vblank_period_ns) as u32).max(1);
+            let (current_seq, _) = crate::devfs::drm_vblank_seq_and_ts(now_ns);
             let mut target_seq = if base_type == DRM_VBLANK_RELATIVE {
                 current_seq
                     .checked_add(req_seq)
@@ -813,7 +811,7 @@ fn dispatch_drm_ioctl_inner(
             }
             let mut reply_now_ns = now_ns;
             if target_seq > current_seq {
-                let target_ns = (target_seq as u64).saturating_mul(vblank_period_ns);
+                let target_ns = crate::devfs::drm_vblank_ts_for_seq(target_seq);
                 let wk = kernel_core::wait_key::WaitKey::DrmClient(owner_id);
                 loop {
                     let cur_ns = kernel_core::time::monotonic_ns();
@@ -842,9 +840,11 @@ fn dispatch_drm_ioctl_inner(
                     }
                 }
             }
-            let reply_seq = ((reply_now_ns / vblank_period_ns) as u32).max(target_seq.max(1));
-            let tval_sec = reply_now_ns / 1_000_000_000;
-            let tval_usec = (reply_now_ns % 1_000_000_000) / 1_000;
+            let (cur_reply_seq, _) = crate::devfs::drm_vblank_seq_and_ts(reply_now_ns);
+            let reply_seq = cur_reply_seq.max(target_seq.max(1));
+            let reply_ts_ns = crate::devfs::drm_vblank_ts_for_seq(reply_seq);
+            let tval_sec = reply_ts_ns / 1_000_000_000;
+            let tval_usec = (reply_ts_ns % 1_000_000_000) / 1_000;
             put_u32(&mut raw, 0, base_type);
             put_u32(&mut raw, 4, reply_seq);
             put_u64(&mut raw, 8, tval_sec);
@@ -967,49 +967,54 @@ fn dispatch_drm_ioctl_inner(
             let x = get_u32(&raw, 20);
             let y = get_u32(&raw, 24);
             let mode_valid = get_u32(&raw, 32);
-            if fb_id != 0 {
-                let requested_mode = if mode_valid != 0 {
-                    // struct drm_mode_modeinfo at offset 36: hdisplay (+4 = 40), vdisplay (+14 = 50), vrefresh (+24 = 60).
-                    let hdisplay = u16::from_le_bytes([raw[40], raw[41]]) as u32;
-                    let vdisplay = u16::from_le_bytes([raw[50], raw[51]]) as u32;
-                    let vrefresh = get_u32(&raw, 60);
-                    Some((hdisplay, vdisplay, vrefresh))
+            crate::devfs::with_drm_modeset_serialized(true, || {
+                if fb_id != 0 {
+                    let requested_mode = if mode_valid != 0 {
+                        // struct drm_mode_modeinfo at offset 36: hdisplay (+4 = 40), vdisplay (+14 = 50), vrefresh (+24 = 60).
+                        let hdisplay = u16::from_le_bytes([raw[40], raw[41]]) as u32;
+                        let vdisplay = u16::from_le_bytes([raw[50], raw[51]]) as u32;
+                        let vrefresh = get_u32(&raw, 60);
+                        Some((hdisplay, vdisplay, vrefresh))
+                    } else {
+                        None
+                    };
+                    let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                        drm.fb_mmap_range_owned(owner_id, fb_id)
+                    })
+                    .ok_or(SyscallError::ENOENT)?;
+                    crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
+                    drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                        drm.set_crtc_master_owned(owner_id, fb_id, x, y, requested_mode)
+                    })
+                    .map_err(|e| match e {
+                        drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => {
+                            SyscallError::EACCES
+                        }
+                        drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                        drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                        drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+                            SyscallError::EOPNOTSUPP
+                        }
+                    })?;
+                } else if mode_valid != 0 {
+                    return Err(SyscallError::EINVAL);
                 } else {
-                    None
-                };
-                let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                    drm.fb_mmap_range_owned(owner_id, fb_id)
-                })
-                .ok_or(SyscallError::ENOENT)?;
-                crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
-                drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                    drm.set_crtc_master_owned(owner_id, fb_id, x, y, requested_mode)
-                })
-                .map_err(|e| match e {
-                    drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
-                    drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
-                    drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
-                    drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
-                        SyscallError::EOPNOTSUPP
-                    }
-                })?;
-            } else if mode_valid != 0 {
-                return Err(SyscallError::EINVAL);
-            } else {
-                drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                    drm.disable_crtc_master_owned(owner_id)
-                })
-                .map_err(|e| match e {
-                    drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
-                    drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
-                    drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
-                    drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
-                        SyscallError::EOPNOTSUPP
-                    }
-                })?;
-            }
-            crate::devfs::cancel_pending_drm_flip_for_owner(owner_id);
-            Ok(0)
+                    drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                        drm.disable_crtc_master_owned(owner_id)
+                    })
+                    .map_err(|e| match e {
+                        drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => {
+                            SyscallError::EACCES
+                        }
+                        drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                        drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                        drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+                            SyscallError::EOPNOTSUPP
+                        }
+                    })?;
+                }
+                Ok(0)
+            })
         }
         DRM_IOCTL_MODE_GETCONNECTOR => {
             // Linux x86-64 struct drm_mode_get_connector (80 bytes):
@@ -1185,10 +1190,10 @@ fn dispatch_drm_ioctl_inner(
             let mut raw = [0u8; 4];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let fb_id = get_u32(&raw, 0);
-            crate::devfs::cancel_pending_drm_flip_for_fb(owner_id, fb_id);
-            let evict_range =
+            let evict_range = crate::devfs::with_drm_modeset_serialized(true, || {
                 drivers::drm_virtio_gpu::with_drm_device(|drm| drm.rm_fb_owned(owner_id, fb_id))
-                    .map_err(|_| SyscallError::ENOENT)?;
+                    .map_err(|_| SyscallError::ENOENT)
+            })?;
             if let Some((off, size)) = evict_range {
                 crate::devfs::invalidate_drm_dumb_pages(off, size);
             }
@@ -1364,18 +1369,19 @@ fn dispatch_drm_ioctl_inner(
                 return Err(SyscallError::ENOENT);
             }
             let dpms = u32::try_from(value).map_err(|_| SyscallError::EINVAL)?;
-            drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.set_dpms_master_owned(owner_id, dpms)
-            })
-            .map_err(|e| match e {
-                drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
-                drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
-                drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
-                drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => SyscallError::EOPNOTSUPP,
+            crate::devfs::with_drm_modeset_serialized(true, || {
+                drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                    drm.set_dpms_master_owned(owner_id, dpms)
+                })
+                .map_err(|e| match e {
+                    drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
+                    drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                    drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                    drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+                        SyscallError::EOPNOTSUPP
+                    }
+                })
             })?;
-            if dpms != 0 {
-                crate::devfs::cancel_pending_drm_flip_for_owner(owner_id);
-            }
             Ok(0)
         }
         DRM_IOCTL_MODE_OBJ_SETPROPERTY => {
@@ -1402,20 +1408,21 @@ fn dispatch_drm_ioctl_inner(
                 && prop_id == DRM_PROP_DPMS_ID
             {
                 let dpms = u32::try_from(value).map_err(|_| SyscallError::EINVAL)?;
-                drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                    drm.set_dpms_master_owned(owner_id, dpms)
-                })
-                .map_err(|e| match e {
-                    drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
-                    drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
-                    drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
-                    drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
-                        SyscallError::EOPNOTSUPP
-                    }
+                crate::devfs::with_drm_modeset_serialized(true, || {
+                    drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                        drm.set_dpms_master_owned(owner_id, dpms)
+                    })
+                    .map_err(|e| match e {
+                        drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => {
+                            SyscallError::EACCES
+                        }
+                        drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
+                        drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
+                        drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+                            SyscallError::EOPNOTSUPP
+                        }
+                    })
                 })?;
-                if dpms != 0 {
-                    crate::devfs::cancel_pending_drm_flip_for_owner(owner_id);
-                }
                 return Ok(0);
             }
             Err(SyscallError::ENOENT)
@@ -1440,20 +1447,6 @@ fn dispatch_drm_ioctl_inner(
             if (flags & !DRM_MODE_PAGE_FLIP_EVENT) != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            crate::devfs::drain_pending_drm_flip();
-            let (off, size) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.fb_mmap_range_owned(owner_id, fb_id)
-            })
-            .ok_or(SyscallError::ENOENT)?;
-            drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.validate_page_flip_master_owned(owner_id, fb_id)
-            })
-            .map_err(|e| match e {
-                drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => SyscallError::EACCES,
-                drivers::drm_virtio_gpu::DrmScanoutError::NotFound => SyscallError::ENOENT,
-                drivers::drm_virtio_gpu::DrmScanoutError::Invalid => SyscallError::EINVAL,
-                drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => SyscallError::EOPNOTSUPP,
-            })?;
             let event_reservation = if (flags & DRM_MODE_PAGE_FLIP_EVENT) != 0 {
                 match client_inode {
                     Some(inode) => crate::devfs::drm_card_try_reserve_event(inode)?,
@@ -1462,7 +1455,6 @@ fn dispatch_drm_ioctl_inner(
             } else {
                 None
             };
-            crate::devfs::flush_drm_dumb_pages(owner_id, off, size);
             crate::devfs::schedule_drm_page_flip(
                 owner_id,
                 fb_id,

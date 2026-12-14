@@ -2060,6 +2060,19 @@ pub(crate) fn drm_card_try_reserve_event(
 /// Emulated 60 Hz vblank interval shared by `WAIT_VBLANK` and deferred `PAGE_FLIP`.
 pub(crate) const DRM_VBLANK_PERIOD_NS: u64 = 16_666_667;
 
+/// Derive the monotonic 60 Hz vblank sequence and its exact vblank-boundary timestamp.
+#[inline]
+pub(crate) fn drm_vblank_seq_and_ts(now_ns: u64) -> (u32, u64) {
+    let seq = ((now_ns / DRM_VBLANK_PERIOD_NS) as u32).max(1);
+    (seq, drm_vblank_ts_for_seq(seq))
+}
+
+/// Exact vblank-boundary monotonic timestamp (ns) for vblank `seq`.
+#[inline]
+pub(crate) fn drm_vblank_ts_for_seq(seq: u32) -> u64 {
+    (seq.max(1) as u64).saturating_mul(DRM_VBLANK_PERIOD_NS)
+}
+
 struct PendingDrmFlip {
     owner_id: u64,
     fb_id: u32,
@@ -2070,6 +2083,10 @@ struct PendingDrmFlip {
     reservation: Option<DrmEventReservation>,
 }
 
+/// Process-context lock serializing deferred page-flip presentation against
+/// `SETCRTC`, `DPMS`, `RMFB`, `DROP_MASTER`, and client close so an in-progress
+/// flip never races with or overwrites a subsequent modeset.
+static DRM_MODESET_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 static PENDING_DRM_FLIP: spin::Mutex<Option<PendingDrmFlip>> = spin::Mutex::new(None);
 static PENDING_DRM_FLIP_DUE_NS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
@@ -2094,22 +2111,24 @@ pub fn drm_vblank_timer_tick_irq() {
     }
 }
 
-/// Process/softirq-context completion for any deferred DRM page flip whose
-/// emulated vblank deadline has been reached.
-pub fn drain_pending_drm_flip() {
-    let due = PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire);
-    if due == 0 || kernel_core::time::monotonic_ns() < due {
-        return;
-    }
+/// Complete the queued DRM flip while holding `DRM_MODESET_LOCK`.
+/// When `force` is `false`, completes only if `monotonic_ns() >= due_ns`.
+/// When `force` is `true`, completes immediately (used before a conflicting
+/// modeset / DPMS / RMFB / DROP_MASTER so an already-accepted flip still
+/// presents once and delivers its `DRM_EVENT_FLIP_COMPLETE` event).
+fn complete_pending_flip_locked(force: bool) {
     let flip = {
         let mut slot = PENDING_DRM_FLIP.lock();
-        match slot.as_ref() {
-            Some(f) if kernel_core::time::monotonic_ns() >= f.due_ns => {
-                PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
-                PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
-                slot.take()
-            }
-            _ => None,
+        let ready = match slot.as_ref() {
+            Some(f) => force || kernel_core::time::monotonic_ns() >= f.due_ns,
+            None => false,
+        };
+        if ready {
+            PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
+            PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
+            slot.take()
+        } else {
+            None
         }
     };
     let Some(flip) = flip else {
@@ -2126,10 +2145,11 @@ pub fn drain_pending_drm_flip() {
     .is_ok();
     if presented {
         if let Some(reservation) = flip.reservation {
-            let now_ns = kernel_core::time::monotonic_ns();
-            let tv_sec = (now_ns / 1_000_000_000) as u32;
-            let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as u32;
-            let seq = ((now_ns / DRM_VBLANK_PERIOD_NS) as u32).max(flip.due_seq);
+            let (cur_seq, _) = drm_vblank_seq_and_ts(kernel_core::time::monotonic_ns());
+            let seq = cur_seq.max(flip.due_seq);
+            let ts_ns = drm_vblank_ts_for_seq(seq);
+            let tv_sec = (ts_ns / 1_000_000_000) as u32;
+            let tv_usec = ((ts_ns % 1_000_000_000) / 1_000) as u32;
             let mut ev = [0u8; 32];
             ev[0..4].copy_from_slice(&crate::dev_ioctls::DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
             ev[4..8].copy_from_slice(&32u32.to_le_bytes());
@@ -2143,8 +2163,30 @@ pub fn drain_pending_drm_flip() {
     }
 }
 
+/// Process/softirq-context completion for any deferred DRM page flip whose
+/// emulated vblank deadline has been reached.
+pub fn drain_pending_drm_flip() {
+    let due = PENDING_DRM_FLIP_DUE_NS.load(Ordering::Acquire);
+    if due == 0 || kernel_core::time::monotonic_ns() < due {
+        return;
+    }
+    let _modeset = DRM_MODESET_LOCK.lock();
+    complete_pending_flip_locked(false);
+}
+
+/// Run a conflicting DRM modeset/master/FB mutation (`SETCRTC`, `DPMS`, `RMFB`,
+/// `DROP_MASTER`) serialized under `DRM_MODESET_LOCK`. Any accepted pending flip
+/// is completed synchronously before `f` executes so its scanout and completion
+/// event are preserved and never race with `f`.
+pub(crate) fn with_drm_modeset_serialized<T, F: FnOnce() -> T>(complete_pending: bool, f: F) -> T {
+    let _modeset = DRM_MODESET_LOCK.lock();
+    complete_pending_flip_locked(complete_pending);
+    f()
+}
+
 /// Schedule a non-async DRM page flip for the next emulated 60 Hz vblank.
-/// Returns `EBUSY` if another flip is already pending on CRTC 0.
+/// Serialized under `DRM_MODESET_LOCK`; returns `EBUSY` if another flip is
+/// already pending on CRTC 0 without flushing dumb-buffer pages.
 pub(crate) fn schedule_drm_page_flip(
     owner_id: u64,
     fb_id: u32,
@@ -2152,15 +2194,32 @@ pub(crate) fn schedule_drm_page_flip(
     user_data: u64,
     reservation: Option<DrmEventReservation>,
 ) -> Result<(), kernel_core::syscall::SyscallError> {
-    drain_pending_drm_flip();
+    let _modeset = DRM_MODESET_LOCK.lock();
+    complete_pending_flip_locked(false);
     let mut slot = PENDING_DRM_FLIP.lock();
     if slot.is_some() {
         return Err(kernel_core::syscall::SyscallError::EBUSY);
     }
-    let now_ns = kernel_core::time::monotonic_ns();
-    let cur_seq = ((now_ns / DRM_VBLANK_PERIOD_NS) as u32).max(1);
+    drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.validate_page_flip_master_owned(owner_id, fb_id)
+    })
+    .map_err(|e| match e {
+        drivers::drm_virtio_gpu::DrmScanoutError::AccessDenied => {
+            kernel_core::syscall::SyscallError::EACCES
+        }
+        drivers::drm_virtio_gpu::DrmScanoutError::NotFound => {
+            kernel_core::syscall::SyscallError::ENOENT
+        }
+        drivers::drm_virtio_gpu::DrmScanoutError::Invalid => {
+            kernel_core::syscall::SyscallError::EINVAL
+        }
+        drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => {
+            kernel_core::syscall::SyscallError::EOPNOTSUPP
+        }
+    })?;
+    let (cur_seq, _) = drm_vblank_seq_and_ts(kernel_core::time::monotonic_ns());
     let due_seq = cur_seq.saturating_add(1);
-    let due_ns = (due_seq as u64).saturating_mul(DRM_VBLANK_PERIOD_NS);
+    let due_ns = drm_vblank_ts_for_seq(due_seq);
     *slot = Some(PendingDrmFlip {
         owner_id,
         fb_id,
@@ -2175,27 +2234,14 @@ pub(crate) fn schedule_drm_page_flip(
     Ok(())
 }
 
+/// Silently cancel a pending flip on final close of its owning DRM client FD.
+/// Serialized under `DRM_MODESET_LOCK` so an in-progress presentation finishes
+/// before `destroy_all_for_owner` runs.
 pub(crate) fn cancel_pending_drm_flip_for_owner(owner_id: u64) {
+    let _modeset = DRM_MODESET_LOCK.lock();
     let cancelled = {
         let mut slot = PENDING_DRM_FLIP.lock();
         if slot.as_ref().is_some_and(|f| f.owner_id == owner_id) {
-            PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
-            PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
-            slot.take()
-        } else {
-            None
-        }
-    };
-    drop(cancelled);
-}
-
-pub(crate) fn cancel_pending_drm_flip_for_fb(owner_id: u64, fb_id: u32) {
-    let cancelled = {
-        let mut slot = PENDING_DRM_FLIP.lock();
-        if slot
-            .as_ref()
-            .is_some_and(|f| f.owner_id == owner_id && f.fb_id == fb_id)
-        {
             PENDING_DRM_FLIP_DUE_NS.store(0, Ordering::Release);
             PENDING_DRM_FLIP_OWNER.store(0, Ordering::Release);
             slot.take()
