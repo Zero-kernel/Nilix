@@ -56,8 +56,8 @@ DEFAULT_SUITE = "trixie"
 DEFAULT_ARCH = "amd64"
 DEFAULT_CACHE_DIR = REPO_ROOT / "build" / ".cache" / f"debian-{DEFAULT_SUITE}"
 
-VALID_EDITIONS = ("base", "x11", "wayland")
-ROOT_SIZE_MB = {"base": 320, "x11": 896, "wayland": 896}
+VALID_EDITIONS = ("base", "x11", "wayland", "workstation")
+ROOT_SIZE_MB = {"base": 320, "x11": 896, "wayland": 896, "workstation": 2560}
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -248,6 +248,80 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "libvulkan1",
         "shared-mime-info",
         "gsettings-desktop-schemas",
+    ),
+    "workstation": (
+        "base-files",
+        "libc6",
+        "libc-bin",
+        "libstdc++6",
+        "libgcc-s1",
+        "bash",
+        "dash",
+        "coreutils",
+        "findutils",
+        "grep",
+        "sed",
+        "gawk",
+        "diffutils",
+        "gzip",
+        "tar",
+        "xz-utils",
+        "util-linux",
+        "mount",
+        "procps",
+        "iproute2",
+        "iputils-ping",
+        "curl",
+        "ca-certificates",
+        "netbase",
+        "ncurses-bin",
+        "less",
+        "nano",
+        "weston",
+        "seatd",
+        "foot",
+        "xkb-data",
+        "fonts-dejavu-core",
+        "fontconfig",
+        "fontconfig-config",
+        "libgtk-3-0t64",
+        "libwayland-client0",
+        "libwayland-cursor0",
+        "libwayland-egl1",
+        "libxkbcommon0",
+        "libnss3",
+        "libnspr4",
+        "libgbm1",
+        "libasound2t64",
+        "libatk1.0-0t64",
+        "libatk-bridge2.0-0t64",
+        "libcups2t64",
+        "libdrm2",
+        "libxkbfile1",
+        "libxshmfence1",
+        "libxss1",
+        "libxtst6",
+        "libsecret-1-0",
+        "libdbus-1-3",
+        "libexpat1",
+        "libgl1",
+        "libegl1",
+        "libvulkan1",
+        "shared-mime-info",
+        "gsettings-desktop-schemas",
+        # Polyglot Developer Workstation toolchains (C/C++, Rust, Python, Node.js, Go, Java)
+        "gcc",
+        "g++",
+        "libc6-dev",
+        "make",
+        "git",
+        "pkg-config",
+        "rustc",
+        "cargo",
+        "python3",
+        "nodejs",
+        "golang-go",
+        "default-jdk-headless",
     ),
 }
 
@@ -758,6 +832,24 @@ def _configure_glibc_rootfs(
         _safe_dest_path(rootfs, "usr/bin/c++")
     ):
         _ensure_symlink(rootfs, "usr/bin/c++", "g++")
+    # OpenJDK alternatives (Debian `update-alternatives` is not run during rootless extraction).
+    jvm_dir = rootfs / "usr/lib/jvm"
+    has_default_java = (
+        jvm_dir.is_dir()
+        and not jvm_dir.is_symlink()
+        and os.path.lexists(jvm_dir / "default-java")
+    )
+    if has_default_java:
+        jvm_bin = _safe_dest_path(rootfs, "usr/lib/jvm/default-java/bin")
+        if jvm_bin.is_dir() and not jvm_bin.is_symlink():
+            for tool in ("java", "javac", "jar", "javadoc", "javap"):
+                tool_src = jvm_bin / tool
+                if os.path.lexists(tool_src) and not os.path.lexists(
+                    _safe_dest_path(rootfs, f"usr/bin/{tool}")
+                ):
+                    _ensure_symlink(
+                        rootfs, f"usr/bin/{tool}", f"/usr/lib/jvm/default-java/bin/{tool}"
+                    )
 
     # Ensure dynamic linker is reachable at `/lib64/ld-linux-x86-64.so.2`.
     ld_multiarch = _safe_dest_path(rootfs, "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
@@ -902,6 +994,7 @@ def _configure_glibc_rootfs(
         "printf '  Libc:     %s\\n' \"$(ldd --version 2>/dev/null | head -n 1)\"\n",
         0o755,
     )
+    java_env = "export JAVA_HOME=/usr/lib/jvm/default-java\n" if has_default_java else ""
     _write_text(
         rootfs,
         "etc/profile",
@@ -911,6 +1004,7 @@ def _configure_glibc_rootfs(
         "export LANG=C.UTF-8\n"
         "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
         "export LIBMOUNT_FORCE_MOUNT2=always\n"
+        f"{java_env}"
         'export PS1="root@nilix-glibc:\\w# "\n',
     )
     _write_text(
@@ -921,6 +1015,7 @@ def _configure_glibc_rootfs(
         "export LANG=C.UTF-8\n"
         "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
         "export LIBMOUNT_FORCE_MOUNT2=always\n"
+        f"{java_env}"
         'export PS1="root@nilix-glibc:\\w# "\n',
     )
 
@@ -996,7 +1091,7 @@ def _configure_glibc_rootfs(
             "exec /bin/bash -l\n",
             0o755,
         )
-    elif edition == "wayland":
+    elif edition in ("wayland", "workstation"):
         _write_text(rootfs, "etc/xdg/weston/weston.ini", build_desktop_image.WESTON_INI)
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         _write_text(
@@ -1101,17 +1196,18 @@ def _install_nilix_binaries(
 def build_glibc_nilix_cfg(
     edition: str, version: str, root_uuid: uuid.UUID, timeout_secs: int = 3
 ) -> str:
-    if edition in ("x11", "wayland"):
-        label = (
-            "X11 + Openbox + GTK3"
-            if edition == "x11"
-            else "Wayland (Weston 14 + seatd + Foot)"
-        )
+    if edition in ("x11", "wayland", "workstation"):
+        if edition == "x11":
+            label = "X11 + Openbox + GTK3"
+        elif edition == "workstation":
+            label = "Wayland Workstation (Weston 14 + GCC/Rust/Python/Node/Go/Java)"
+        else:
+            label = "Wayland (Weston 14 + seatd + Foot)"
         return (
             f"# Nilix OS {version} GNU/glibc {edition} UEFI Boot Configuration\n"
             f"timeout {timeout_secs}\n"
             "default 0\n\n"
-            f"entry Nilix OS {version} GNU/glibc Desktop ({label})\n"
+            f"entry Nilix OS {version} GNU/glibc ({label})\n"
             "    kernel \\kernel.elf\n"
             f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1\n\n"
             f"entry Nilix OS {version} GNU/glibc Console Shell (bash + coreutils)\n"
@@ -1145,6 +1241,8 @@ def build_glibc_edition(
     with_qcow2: bool = True,
     packages_sha256: str | None = None,
     skip_glib_schemas: bool = False,
+    compress_raw_xz: bool = False,
+    drop_raw: bool = False,
 ) -> dict[str, object]:
     if edition not in VALID_EDITIONS:
         raise ValueError(f"unsupported glibc edition: {edition!r} (expected one of {VALID_EDITIONS})")
@@ -1162,7 +1260,9 @@ def build_glibc_edition(
             raise RuntimeError(
                 "qemu-img not found in PATH (install qemu-utils or pass --no-qcow2)"
             )
-    if edition in ("x11", "wayland") and not skip_glib_schemas:
+    if compress_raw_xz and not shutil.which("xz"):
+        raise RuntimeError("xz not found in PATH (install xz-utils or omit --compress-raw-xz)")
+    if edition in ("x11", "wayland", "workstation") and not skip_glib_schemas:
         if not shutil.which("glib-compile-schemas"):
             raise RuntimeError(
                 "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
@@ -1275,6 +1375,9 @@ def build_glibc_edition(
                 hash_seed=hash_seed,
                 build_epoch=build_epoch,
             )
+            # Reclaim unpacked rootfs staging before assembling the full raw GPT disk
+            # so peak disk usage stays bounded on CI runners.
+            shutil.rmtree(rootfs)
 
             # 4. Assemble UEFI GPT raw disk
             layout = build_release_images.assemble_gpt_disk(
@@ -1285,8 +1388,10 @@ def build_glibc_edition(
                     (build_release_images.GPT_TYPE_LINUX_FS, root_uuid, "NILIX_ROOT", root_img),
                 ],
             )
+            root_img.unlink(missing_ok=True)
+            esp_img.unlink(missing_ok=True)
 
-        artifacts: list[Path] = [raw_img, rootfs_tar]
+        artifacts: list[Path] = [rootfs_tar]
         if with_qcow2:
             assert qemu_img is not None
             subprocess.run(
@@ -1307,6 +1412,25 @@ def build_glibc_edition(
             )
             subprocess.run([qemu_img, "check", "-q", str(qcow2_img)], check=True)
             artifacts.append(qcow2_img)
+        if compress_raw_xz:
+            raw_xz = out_dir / f"{prefix}.img.xz"
+            # Fixed --block-size with >=2 threads uses xz's deterministic
+            # multi-threaded block encoder (identical SHA-256 across 2..8 cores)
+            # while cutting multi-GiB workstation compression from ~20m to ~1-2m.
+            xz_threads = max(2, min(os.cpu_count() or 2, 8))
+            build_release_images.compress_xz_deterministic(
+                raw_img,
+                raw_xz,
+                level=3,
+                block_size="16MiB",
+                threads=xz_threads,
+            )
+            artifacts.append(raw_xz)
+        raw_mib = raw_img.stat().st_size // (1024 * 1024)
+        if drop_raw:
+            raw_img.unlink()
+        else:
+            artifacts.append(raw_img)
 
         checksum_lines: list[str] = []
         artifact_meta: list[dict[str, object]] = []
@@ -1330,7 +1454,7 @@ def build_glibc_edition(
         (out_dir / "MANIFEST.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        print(f"Built glibc-{edition} image: {raw_img} ({raw_img.stat().st_size // (1024 * 1024)} MiB)")
+        print(f"Built glibc-{edition} image: {prefix} ({raw_mib} MiB raw)")
         return manifest
     finally:
         os.umask(old_umask)
@@ -1358,6 +1482,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--root-size-mb", type=int, default=None)
     ap.add_argument("--no-qcow2", action="store_true")
     ap.add_argument("--skip-glib-schemas", action="store_true")
+    ap.add_argument("--compress-raw-xz", action="store_true")
+    ap.add_argument("--drop-raw", action="store_true")
     return ap.parse_args(argv)
 
 
@@ -1380,6 +1506,8 @@ def main(argv: list[str] | None = None) -> int:
         with_qcow2=not args.no_qcow2,
         packages_sha256=args.packages_sha256,
         skip_glib_schemas=args.skip_glib_schemas,
+        compress_raw_xz=args.compress_raw_xz,
+        drop_raw=args.drop_raw,
     )
     return 0
 

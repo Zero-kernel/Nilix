@@ -45,10 +45,21 @@ FATAL_RE = re.compile(
 
 INSTALLED_FORMATS = {"qcow2", "vmdk", "vhd"}
 ALL_FORMATS = ("iso", "raw", "raw-xz", "qcow2", "vmdk", "vhd", "esp")
-VALID_EDITIONS = ("base", "x11", "wayland")
+VALID_EDITIONS = (
+    "base",
+    "x11",
+    "wayland",
+    "glibc-base",
+    "glibc-x11",
+    "glibc-wayland",
+    "glibc-workstation",
+)
 DESKTOP_READY_MARKERS = {
     "x11": "[nilix-desktop] X11 display :0 ready",
     "wayland": "[nilix-desktop] Wayland display wayland-0 ready",
+    "glibc-x11": "[nilix-glibc-desktop] X11 display :0 ready",
+    "glibc-wayland": "[nilix-glibc-desktop] Wayland display wayland-0 ready",
+    "glibc-workstation": "[nilix-glibc-desktop] Wayland display wayland-0 ready",
 }
 
 
@@ -211,6 +222,15 @@ def main() -> int:
             probe_cmd = b""
             shell_marker = "NILIX-INIT-READY"
             done_marker = DESKTOP_READY_MARKERS[args.edition]
+        elif args.edition == "glibc-base":
+            probe_cmd = (
+                b"A=RELEASE-GLIBC; echo ${A}-SHELL-OK && nilixctl ping && "
+                b"nilixctl sysinfo && ldd --version | grep -qi 'GLIBC' && "
+                b"echo ${A}-WR > /var/log/smoke.txt && "
+                b"test -f /var/log/smoke.txt && echo ${A}-PROBE-DONE\n"
+            )
+            shell_marker = "RELEASE-GLIBC-SHELL-OK"
+            done_marker = "RELEASE-GLIBC-PROBE-DONE"
         elif args.edition == "base":
             probe_cmd = (
                 b"A=RELEASE-EDITION; echo ${A}-SHELL-OK && nilixctl ping && "
@@ -258,6 +278,7 @@ def main() -> int:
                         "launched interactive shell" in log_buf
                         or "nilix# " in log_buf
                         or "root@nilix:" in log_buf
+                        or "root@nilix-glibc:" in log_buf
                         or (now - ready_at) >= 1.5
                     )
                     if shell_ready and probes_sent == 0:
@@ -335,7 +356,10 @@ def main() -> int:
         if not is_installed:
             required.append("Extracted initramfs")
         if args.version:
-            if args.edition:
+            if args.edition and args.edition.startswith("glibc-"):
+                sub = args.edition.removeprefix("glibc-")
+                required.append(f"Distro: Nilix OS {args.version} GNU/glibc ({sub}) x86_64")
+            elif args.edition:
                 required.append(f"Distro: Nilix OS {args.version} ({args.edition})")
             else:
                 variant = "Installed" if is_installed else "Live"

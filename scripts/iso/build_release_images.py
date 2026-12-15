@@ -582,13 +582,24 @@ def write_deterministic_tar_gz(src_dir: Path, out_tgz: Path, build_epoch: int) -
                         tf.addfile(ti)
 
 
-def compress_xz_deterministic(src_file: Path, out_xz: Path) -> None:
+def compress_xz_deterministic(
+    src_file: Path,
+    out_xz: Path,
+    *,
+    level: int = 6,
+    block_size: str | None = None,
+    threads: int = 1,
+) -> None:
     xz = shutil.which("xz")
     if not xz:
         raise RuntimeError("xz not found in PATH")
     out_xz.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [xz, f"-T{threads}"]
+    if block_size is not None:
+        cmd.append(f"--block-size={block_size}")
+    cmd.extend([f"-{level}", "-c", str(src_file)])
     with out_xz.open("wb") as dst:
-        subprocess.run([xz, "-T1", "-6", "-c", str(src_file)], stdout=dst, check=True)
+        subprocess.run(cmd, stdout=dst, check=True)
 
 
 def build_all_release_images(

@@ -36,7 +36,7 @@ jobs:
   build-and-verify-iso:
     name: Build & Verify UEFI Live ISO
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -65,7 +65,7 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y mtools xorriso qemu-utils xz-utils e2fsprogs
+          sudo apt-get install -y mtools xorriso qemu-utils xz-utils e2fsprogs zstd libglib2.0-bin
 
       - name: Resolve release version and metadata
         id: meta
@@ -176,22 +176,28 @@ jobs:
           echo "Verified reproducible multi-format release set in dist/:"
           cat dist/SHA256SUMS.txt
 
-      - name: Build Arch-style multi-edition images (Base, X11, Wayland)
+      - name: Free unused runner disk space before multi-edition builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift || true
+          df -h
+
+      - name: Build GNU/glibc 2.41 primary editions (Base, X11, Wayland, Workstation)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          for edition in base x11 wayland; do
-            ed_dir="build/release-edition-${edition}"
+          for edition in base x11 wayland workstation; do
+            ed_dir="build/release-glibc-${edition}"
             rm -rf "$ed_dir"
-            python3 scripts/iso/build_desktop_image.py \
+            python3 scripts/iso/build_glibc_image.py \
               --edition "$edition" \
               --version "$RELEASE_VERSION" \
-              --esp esp \
-              --dist target/userspace-dist \
+              --efi-bin esp/EFI/BOOT/BOOTX64.EFI \
+              --kernel-elf esp/kernel.elf \
+              --userspace-dir target/userspace-dist \
               --out-dir "$ed_dir" \
               --compress-raw-xz \
               --drop-raw
-            prefix="nilix-${RELEASE_VERSION}-${edition}-x86_64"
+            prefix="nilix-${RELEASE_VERSION}-glibc-${edition}-x86_64"
             mv "${ed_dir}/${prefix}.qcow2" "dist/"
             mv "${ed_dir}/${prefix}.img.xz" "dist/"
             mv "${ed_dir}/${prefix}-rootfs.tar.gz" "dist/"
@@ -207,9 +213,10 @@ jobs:
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
           edition_desc = {
-              "base": "Arch-style Minimal/Base CLI (BusyBox + apk-tools + Alpine v3.22 musl)",
-              "x11": "X11 Desktop Edition (X.Org 21 fbdev/evdev + Openbox Onyx + Tint2 + XTerm)",
-              "wayland": "Wayland Desktop Edition (Weston 14 DRM/Pixman + seatd + Foot + USB tablet)",
+              "base": "GNU/glibc 2.41 Minimal Base CLI (Debian 13 Trixie + GNU bash/coreutils/curl)",
+              "x11": "GNU/glibc 2.41 X11 Desktop (X.Org 21 + Openbox + Tint2 + XTerm + GTK3/Chromium runtime)",
+              "wayland": "GNU/glibc 2.41 Wayland Desktop (Weston 14 DRM/Pixman + seatd + Foot + GTK3/Electron runtime)",
+              "workstation": "GNU/glibc 2.41 Polyglot Developer Workstation (Wayland Desktop + GCC/G++ 14 + Rust 1.85 + Python 3.13 + Node.js 20 + Go 1.24 + OpenJDK 21)",
           }
 
           def sha256_file(path: Path) -> str:
@@ -223,17 +230,20 @@ jobs:
           editions_meta = {}
 
           for edition, label in edition_desc.items():
-              ed_manifest_path = Path(f"build/release-edition-{edition}/MANIFEST.json")
+              ed_manifest_path = Path(f"build/release-glibc-{edition}/MANIFEST.json")
               ed_manifest = json.loads(ed_manifest_path.read_text(encoding="utf-8"))
-              editions_meta[edition] = {
+              ed_key = f"glibc-{edition}"
+              editions_meta[ed_key] = {
                   "disk_layout": ed_manifest.get("disk_layout"),
+                  "libc": ed_manifest.get("libc"),
+                  "package_count": ed_manifest.get("package_count"),
                   "description": label,
               }
-              prefix = f"nilix-{ver}-{edition}-x86_64"
+              prefix = f"nilix-{ver}-glibc-{edition}-x86_64"
               specs = [
-                  (f"{prefix}.qcow2", "qcow2", f"uefi-edition-{edition}", f"{label} — Pre-installed Persistent UEFI QCOW2 Disk (QEMU/KVM)"),
-                  (f"{prefix}.img.xz", "raw-xz", f"uefi-edition-{edition}", f"{label} — Bootable Raw GPT UEFI Disk Image (xz-compressed)"),
-                  (f"{prefix}-rootfs.tar.gz", "tar.gz", f"edition-rootfs-{edition}", f"{label} — Standalone Rootfs Tarball"),
+                  (f"{prefix}.qcow2", "qcow2", f"uefi-edition-{ed_key}", f"{label} — Pre-installed Persistent UEFI QCOW2 Disk (QEMU/KVM)"),
+                  (f"{prefix}.img.xz", "raw-xz", f"uefi-edition-{ed_key}", f"{label} — Bootable Raw GPT UEFI Disk Image (xz-compressed)"),
+                  (f"{prefix}-rootfs.tar.gz", "tar.gz", f"edition-rootfs-{ed_key}", f"{label} — Standalone Rootfs Tarball"),
               ]
               for fname, fmt, role, desc in specs:
                   fpath = dist_dir / fname
@@ -257,7 +267,7 @@ jobs:
           (dist_dir / "SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
           PY
 
-          rm -rf build/release-edition-base build/release-edition-x11 build/release-edition-wayland
+          rm -rf build/release-glibc-base build/release-glibc-x11 build/release-glibc-wayland build/release-glibc-workstation build/.cache
           (cd dist && sha256sum -c SHA256SUMS.txt)
           echo "Unified release artifacts in dist/:"
           cat dist/SHA256SUMS.txt
@@ -306,28 +316,35 @@ jobs:
             --version "$RELEASE_VERSION" \
             --timeout 300
 
-      - name: Smoke-boot Arch-style multi-edition images (Base, X11, Wayland)
+      - name: Smoke-boot GNU/glibc 2.41 primary editions (Base, X11, Wayland, Workstation)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-base-x86_64.qcow2" \
+            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-base-x86_64.qcow2" \
             --format qcow2 \
-            --edition base \
+            --edition glibc-base \
             --version "$RELEASE_VERSION" \
-            --mem 512M \
+            --mem 1G \
             --timeout 300
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x11-x86_64.qcow2" \
+            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-x11-x86_64.qcow2" \
             --format qcow2 \
-            --edition x11 \
+            --edition glibc-x11 \
             --version "$RELEASE_VERSION" \
             --mem 2G \
             --timeout 300
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-wayland-x86_64.qcow2" \
+            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-wayland-x86_64.qcow2" \
             --format qcow2 \
-            --edition wayland \
+            --edition glibc-wayland \
+            --version "$RELEASE_VERSION" \
+            --mem 2G \
+            --timeout 300
+          python3 scripts/iso/smoke_boot_release_iso.py \
+            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-workstation-x86_64.qcow2" \
+            --format qcow2 \
+            --edition glibc-workstation \
             --version "$RELEASE_VERSION" \
             --mem 2G \
             --timeout 300
@@ -369,7 +386,7 @@ jobs:
     needs: build-and-verify-iso
     if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -471,19 +488,19 @@ jobs:
           )"
 
           cat > "$notes_file" <<EOF
-          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI Multi-Format & Desktop Editions Release)
+          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI GNU/glibc 2.41 Multi-Edition & Polyglot Workstation Release)
 
-          Linux-distro-grade bootable UEFI x86_64 release of **Nilix OS** built from commit \`${GIT_COMMIT}\`.
+          Linux-distro-grade bootable UEFI x86_64 release of **Nilix OS** built from commit \`${GIT_COMMIT}\`, aligned with modern **GNU/glibc 2.41** (Debian 13 Trixie \`amd64\`) distributions.
 
           ### Highlights
-          - **Arch-Style Multi-Edition Images (Base, X11, Wayland)**: Pre-installed persistent UEFI GPT + FAT32 ESP + Ext3 JBD2 images backed by real upstream Alpine v3.22 musl packages with initialized \`apk\` databases:
-            - **Base (\`base\`)**: Minimal CLI system (BusyBox + \`apk-tools\` + Nilix native system suite).
-            - **X11 Desktop (\`x11\`)**: Upstream X.Org 21 (\`fbdev\` + \`evdev\`) + Openbox (Onyx) + Tint2 panel + XTerm.
-            - **Wayland Desktop (\`wayland\`)**: Upstream \`seatd\` + Weston 14 (DRM/KMS + Pixman) + Foot & \`weston-terminal\`, with full xHCI USB HID tablet absolute pointer support.
-          - **UEFI Boot Menu & Initramfs Boot Chain**: Interactive UEFI boot menu (\`\\loader\\nilix.cfg\`) with Default Live, Interactive Shell, and Recovery entries, \`BootInfo\` v4 initramfs handoff, CPIO \`newc\` root extraction, dynamic \`/proc/cmdline\`, and GPT \`PARTUUID\` root discovery.
-          - **Native Bare-Disk UEFI Installer (\`nilix-install\`)**: Formats GPT (primary + backup CRC32), FAT32 ESP, and Ext3 (with 4 MiB internal JBD2 journal) root partition with whole-disk \`O_EXCL\` exclusivity, \`BLKRRPART\` atomic partition rescan, and \`fsync(2)\` durability barriers.
-          - **Optical & Removable Media Stack**: Read-only ISO 9660 / Rock Ridge / Joliet VFS (\`0x9660\`), multi-port AHCI SATA/ATAPI optical driver (\`/dev/sr0\`, \`11:0\`, 2048-byte sectors), USB Mass Storage BOT block driver, and SquashFS v4 + OverlayFS live mounting.
-          - **Multi-Format, Reproducible Core & CI-Verified**: Byte-for-byte deterministic core formats (ISO, Raw GPT Live USB, QCOW2/VMDK/VHD, UEFI ESP bundle, FHS rootfs) plus Base, X11, and Wayland desktop editions — every bootable format and desktop edition is boot-verified in CI alongside \`iso-live-gate\`, \`iso-install-gate\`, and \`iso-cdrom-gate\`.
+          - **GNU/glibc 2.41 Primary Editions (Base, X11, Wayland, Workstation)**: Deterministic, rootless, SHA-256-verified UEFI GPT + FAT32 ESP + Ext3 JBD2 images backed by upstream Debian 13 Trixie (\`glibc 2.41\`):
+            - **Workstation (\`glibc-workstation\`)**: Wayland Desktop (Weston 14 + \`seatd\` + Foot + GTK3/Electron/Chromium runtime) + full polyglot developer toolchains (**GCC/G++ 14.2**, **Rust 1.85 / Cargo**, **Python 3.13**, **Node.js 20**, **Go 1.24**, **OpenJDK 21**, **Git**, **Make**).
+            - **Wayland Desktop (\`glibc-wayland\`)**: Upstream \`seatd\` + Weston 14 (DRM/KMS + Pixman) + Foot + GTK3/NSS/GBM/Wayland runtime ready for native Electron / VSCodium / Chromium, with USB HID tablet absolute pointer support.
+            - **X11 Desktop (\`glibc-x11\`)**: Upstream X.Org 21 (\`fbdev\` + \`evdev\`) + Openbox + Tint2 + XTerm + GTK3/Chromium runtime.
+            - **Minimal Base CLI (\`glibc-base\`)**: GNU \`bash\` + \`coreutils\` + \`iproute2\` + \`curl\` + TLS CA bundle + Nilix native system suite.
+          - **Debian/Fedora-Style UEFI Bootloader Menu & Software Component Selector**: Interactive UEFI Boot Manager (\`\\loader\\nilix.cfg\`) supporting profile selection (Wayland Workstation, Wayland Desktop, X11 Desktop, Minimal Base, Live, Recovery) plus pressing \`c\` to toggle installable components (\`wayland\`, \`x11\`, \`gcc\`, \`rust\`, \`python\`, \`node\`, \`go\`, \`java\`) passed cleanly via \`nilix.pkgs=...\` in \`/proc/cmdline\`.
+          - **Desktop & Browser Kernel Parity**: Full \`/sys/bus/pci/devices/0000:BB:DD.F/*\` sysfs hierarchy, namespace-accurate \`/proc/<pid>/task\` \`st_nlink\`, Netlink \`SO_PASSCRED\` & BPF socket filters with cBPF dead-code pruning for Debian \`libudev1\` / Weston 14, and elimination of the \`TIMED_WAITERS\`/PCB hardirq AB-BA deadlock under 4-vCPU SMP workloads.
+          - **Multi-Format, Reproducible Core & CI-Verified**: Byte-for-byte deterministic core formats (ISO, Raw GPT Live USB, QCOW2/VMDK/VHD, UEFI ESP bundle, FHS rootfs) plus all four GNU/glibc editions — every bootable format and GNU/glibc edition is boot-verified in CI alongside \`iso-live-gate\`, \`iso-install-gate\`, and \`iso-cdrom-gate\`.
 
           ### Release Artifacts
           ${artifact_table}
@@ -496,34 +513,46 @@ jobs:
           # Locate OVMF UEFI firmware (Ubuntu 24.04 ships OVMF_CODE_4M.fd; Fedora/Debian ship OVMF_CODE.fd)
           OVMF=\$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd 2>/dev/null | head -n1)
 
-          # 2. Boot Wayland Desktop Edition (Weston 14 + Foot) under QEMU/KVM GUI
-          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 2G -snapshot \\
+          # 2. Boot GNU/glibc Polyglot Developer Workstation (Wayland + C/Rust/Python/Node/Go/Java) under QEMU/KVM GUI
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-wayland-x86_64.qcow2,format=qcow2,if=virtio \\
-            -device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
+            -drive file=nilix-${RELEASE_VERSION}-glibc-workstation-x86_64.qcow2,format=qcow2,if=virtio \\
+            -device qemu-xhci -device usb-tablet -vga std \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \\
+            -display gtk,zoom-to-fit=on -serial stdio
 
-          # 3. Boot X11 Desktop Edition (X.Org 21 + Openbox + Tint2 + XTerm) under QEMU/KVM GUI
-          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 2G -snapshot \\
+          # 3. Boot GNU/glibc Wayland Desktop Edition (Weston 14 + Foot) under QEMU/KVM GUI
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-x11-x86_64.qcow2,format=qcow2,if=virtio \\
-            -device qemu-xhci -device usb-tablet -vga std -display gtk,zoom-to-fit=on -serial stdio
+            -drive file=nilix-${RELEASE_VERSION}-glibc-wayland-x86_64.qcow2,format=qcow2,if=virtio \\
+            -device qemu-xhci -device usb-tablet -vga std \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \\
+            -display gtk,zoom-to-fit=on -serial stdio
 
-          # 4. Boot Minimal/Base CLI Edition (BusyBox + apk) under QEMU/KVM
+          # 4. Boot GNU/glibc X11 Desktop Edition (X.Org 21 + Openbox + Tint2 + XTerm) under QEMU/KVM GUI
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
+            -drive file=nilix-${RELEASE_VERSION}-glibc-x11-x86_64.qcow2,format=qcow2,if=virtio \\
+            -device qemu-xhci -device usb-tablet -vga std \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \\
+            -display gtk,zoom-to-fit=on -serial stdio
+
+          # 5. Boot GNU/glibc Minimal Base CLI Edition under QEMU/KVM
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
-            -smp 2 -m 512M -nographic -no-reboot \\
+            -smp 2 -m 1G -nographic -no-reboot \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-base-x86_64.qcow2,format=qcow2,if=virtio \\
+            -drive file=nilix-${RELEASE_VERSION}-glibc-base-x86_64.qcow2,format=qcow2,if=virtio \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
-          # 5. Boot Live & Installer ISO under QEMU/KVM UEFI
+          # 6. Boot Live & Installer ISO (press 'c' at UEFI menu for Debian/Fedora-style package selection)
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
             -smp 2 -m 512M -nographic -no-reboot \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
             -cdrom ${ISO_NAME} \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
-          # 6. Flash Live USB or Desktop Raw GPT Image to a Removable Drive
-          xzcat nilix-${RELEASE_VERSION}-x86_64-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+          # 7. Flash Live USB or GNU/glibc Raw GPT Image to a Removable Drive
+          xzcat nilix-${RELEASE_VERSION}-glibc-workstation-x86_64.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
           \`\`\`
           EOF
 

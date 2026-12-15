@@ -77,6 +77,10 @@ const KERNEL_MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
 const MAX_BOOT_CFG_SIZE: usize = 16 * 1024;
 /// Maximum number of menu entries parsed from `\loader\nilix.cfg`.
 const MAX_BOOT_ENTRIES: usize = 8;
+/// Maximum number of selectable software components parsed from `\loader\nilix.cfg`.
+const MAX_BOOT_COMPONENTS: usize = 12;
+/// Maximum cmdline byte length passed via `BootInfo::cmdline` (`[u8; 256]`).
+const MAX_CMDLINE_BYTES: usize = 256;
 /// Maximum accepted initramfs archive size (128 MiB).
 const INITRAMFS_MAX_FILE_SIZE: usize = 128 * 1024 * 1024;
 
@@ -814,10 +818,51 @@ struct BootEntry {
     cmdline: String,
 }
 
+struct BootComponent {
+    id: String,
+    label: String,
+    default_enabled: bool,
+}
+
 struct BootConfig {
     timeout_secs: u32,
     default_index: usize,
     entries: Vec<BootEntry>,
+    components: Vec<BootComponent>,
+}
+
+fn is_valid_component_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "none"
+        && id.len() <= 24
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn parse_boot_component(val: &str) -> Option<BootComponent> {
+    let mut parts = val.splitn(2, |c: char| c.is_ascii_whitespace());
+    let id = parts.next()?.trim();
+    let rest = parts.next()?.trim();
+    if !is_valid_component_id(id) || rest.is_empty() {
+        return None;
+    }
+    let (label_raw, default_enabled) = if let Some(stripped) = rest.strip_suffix("[default]") {
+        (stripped.trim(), true)
+    } else {
+        (rest, false)
+    };
+    if label_raw.is_empty()
+        || label_raw.len() > 64
+        || !label_raw.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    Some(BootComponent {
+        id: id.to_string(),
+        label: label_raw.to_string(),
+        default_enabled,
+    })
 }
 
 fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
@@ -825,6 +870,7 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
     let mut timeout_secs: u32 = 0;
     let mut default_index: usize = 0;
     let mut entries: Vec<BootEntry> = Vec::new();
+    let mut components: Vec<BootComponent> = Vec::new();
     let mut active_entry: Option<usize> = None;
 
     for raw_line in text.lines() {
@@ -845,6 +891,15 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
             "default" => {
                 if let Ok(idx) = val.parse::<usize>() {
                     default_index = idx;
+                }
+            }
+            "component" => {
+                if components.len() < MAX_BOOT_COMPONENTS {
+                    if let Some(comp) = parse_boot_component(val) {
+                        if !components.iter().any(|existing| existing.id == comp.id) {
+                            components.push(comp);
+                        }
+                    }
                 }
             }
             "entry" => {
@@ -873,11 +928,15 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
             }
             "cmdline" | "options" => {
                 if let Some(idx) = active_entry {
-                    if !val.is_empty() {
-                        if !entries[idx].cmdline.is_empty() {
+                    for tok in val.split_ascii_whitespace() {
+                        let sep = usize::from(!entries[idx].cmdline.is_empty());
+                        if entries[idx].cmdline.len() + sep + tok.len() > MAX_CMDLINE_BYTES {
+                            break;
+                        }
+                        if sep > 0 {
                             entries[idx].cmdline.push(' ');
                         }
-                        entries[idx].cmdline.push_str(val);
+                        entries[idx].cmdline.push_str(tok);
                     }
                 }
             }
@@ -895,6 +954,7 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
         timeout_secs,
         default_index,
         entries,
+        components,
     })
 }
 
@@ -948,16 +1008,173 @@ fn try_read_boot_config(root_dir: &mut Directory) -> Option<BootConfig> {
     )
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MenuMode {
+    Main,
+    EditCmdline,
+    SelectComponents,
+}
+
+fn format_selected_components(cfg: &BootConfig, enabled: &[bool]) -> String {
+    let mut out = String::new();
+    for (comp, &on) in cfg.components.iter().zip(enabled.iter()) {
+        if on {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(&comp.id);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
+
+fn clamp_cmdline_tokens(base: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for tok in base.split_ascii_whitespace() {
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + tok.len() > limit {
+            break;
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn apply_components_to_cmdline(
+    base: &str,
+    cfg: &BootConfig,
+    enabled: &[bool],
+    force_append: bool,
+    limit: usize,
+) -> String {
+    let clamped_base = clamp_cmdline_tokens(base, limit);
+    if cfg.components.is_empty() {
+        return clamped_base;
+    }
+    let has_explicit_pkgs = base
+        .split_ascii_whitespace()
+        .any(|t| t.starts_with("nilix.pkgs="));
+    if !force_append && !has_explicit_pkgs {
+        return clamped_base;
+    }
+
+    let mut stripped = String::new();
+    for tok in base.split_ascii_whitespace() {
+        if tok.starts_with("nilix.pkgs=") {
+            continue;
+        }
+        let sep = usize::from(!stripped.is_empty());
+        if stripped.len() + sep + tok.len() > limit {
+            break;
+        }
+        if sep > 0 {
+            stripped.push(' ');
+        }
+        stripped.push_str(tok);
+    }
+
+    let prefix = if stripped.is_empty() {
+        "nilix.pkgs="
+    } else {
+        " nilix.pkgs="
+    };
+    let any_enabled = cfg.components.iter().zip(enabled.iter()).any(|(_, &on)| on);
+    if !any_enabled {
+        if stripped.len() + prefix.len() + 4 <= limit {
+            stripped.push_str(prefix);
+            stripped.push_str("none");
+        }
+        return stripped;
+    }
+
+    if stripped.len() + prefix.len() >= limit {
+        return stripped;
+    }
+
+    let mut token = String::from(prefix);
+    let mut count = 0usize;
+    for (comp, &on) in cfg.components.iter().zip(enabled.iter()) {
+        if !on {
+            continue;
+        }
+        let sep = usize::from(count > 0);
+        if stripped.len() + token.len() + sep + comp.id.len() > limit {
+            break;
+        }
+        if sep > 0 {
+            token.push(',');
+        }
+        token.push_str(&comp.id);
+        count += 1;
+    }
+    if count == 0 {
+        return stripped;
+    }
+    stripped.push_str(&token);
+    stripped
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_boot_menu(
     system_table: &mut SystemTable<Boot>,
     cfg: &BootConfig,
     selected: usize,
     cmdline: &str,
     remaining_secs: Option<u32>,
-    editing: bool,
+    mode: MenuMode,
+    comp_enabled: &[bool],
+    comp_customized: bool,
+    comp_cursor: usize,
 ) {
     let stdout = system_table.stdout();
     let _ = stdout.clear();
+    if mode == MenuMode::SelectComponents {
+        let _ = writeln!(
+            stdout,
+            "======================================================================"
+        );
+        let _ = writeln!(
+            stdout,
+            "  Nilix OS x86_64 - Software & Package Selection (GNU/glibc 2.41)"
+        );
+        let _ = writeln!(
+            stdout,
+            "======================================================================"
+        );
+        let _ = writeln!(stdout);
+        for (idx, comp) in cfg.components.iter().enumerate() {
+            let cursor = if idx == comp_cursor { ">" } else { " " };
+            let check = if comp_enabled.get(idx).copied().unwrap_or(false) {
+                "X"
+            } else {
+                " "
+            };
+            let _ = writeln!(
+                stdout,
+                "  {} [{}] {} ({})",
+                cursor, check, comp.label, comp.id
+            );
+        }
+        let _ = writeln!(stdout);
+        let _ = writeln!(
+            stdout,
+            "  Selected : {}",
+            format_selected_components(cfg, comp_enabled)
+        );
+        let _ = writeln!(stdout);
+        let _ = writeln!(
+            stdout,
+            "  Up/Down: Move | Space: Toggle | a: All | n: None | Enter: Apply | Esc: Back"
+        );
+        return;
+    }
+
     let _ = writeln!(
         stdout,
         "======================================================================"
@@ -977,7 +1194,21 @@ fn render_boot_menu(
     if let Some(ref initrd) = cfg.entries[selected].initramfs {
         let _ = writeln!(stdout, "  Initramfs: \\{}", initrd);
     }
-    if editing {
+    if !cfg.components.is_empty() {
+        if comp_customized {
+            let _ = writeln!(
+                stdout,
+                "  Packages : {}",
+                format_selected_components(cfg, comp_enabled)
+            );
+        } else {
+            let _ = writeln!(
+                stdout,
+                "  Packages : (profile defaults; press 'c' to customize)"
+            );
+        }
+    }
+    if mode == MenuMode::EditCmdline {
         let _ = writeln!(stdout, "  Cmdline  : {}_", cmdline);
         let _ = writeln!(stdout);
         let _ = writeln!(
@@ -987,11 +1218,19 @@ fn render_boot_menu(
     } else {
         let _ = writeln!(stdout, "  Cmdline  : {}", cmdline);
         let _ = writeln!(stdout);
-        let _ = writeln!(
-            stdout,
-            "  Up/Down or 1-{}: Select | Enter: Boot | e: Edit cmdline | Space: Pause",
-            cfg.entries.len()
-        );
+        if cfg.components.is_empty() {
+            let _ = writeln!(
+                stdout,
+                "  Up/Down or 1-{}: Select | Enter: Boot | e: Edit cmdline | Space: Pause",
+                cfg.entries.len()
+            );
+        } else {
+            let _ = writeln!(
+                stdout,
+                "  Up/Down or 1-{}: Select | Enter: Boot | c: Packages | e: Edit | Space: Pause",
+                cfg.entries.len()
+            );
+        }
         match remaining_secs {
             Some(secs) => {
                 let _ = writeln!(stdout, "  Auto-booting selected entry in {}s...", secs);
@@ -1003,9 +1242,21 @@ fn render_boot_menu(
     }
 }
 
-fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usize, String) {
+fn run_boot_menu(
+    system_table: &mut SystemTable<Boot>,
+    cfg: &BootConfig,
+    max_cmdline_bytes: usize,
+) -> (usize, String) {
     let mut selected = cfg.default_index;
-    let mut cmdline = cfg.entries[selected].cmdline.clone();
+    let mut comp_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
+    let mut comp_customized = false;
+    let mut cmdline = apply_components_to_cmdline(
+        &cfg.entries[selected].cmdline,
+        cfg,
+        &comp_enabled,
+        false,
+        max_cmdline_bytes,
+    );
 
     if cfg.timeout_secs == 0 {
         return (selected, cmdline);
@@ -1038,8 +1289,11 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
     }
 
     let mut remaining_secs: Option<u32> = Some(cfg.timeout_secs);
-    let mut editing = false;
+    let mut mode = MenuMode::Main;
     let mut edit_backup = String::new();
+    let mut comp_backup: Vec<bool> = Vec::new();
+    let mut comp_cursor: usize = 0;
+    let mut ignore_next_lf = false;
     let mut events = [key_event, timer_event];
 
     render_boot_menu(
@@ -1048,7 +1302,10 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
         selected,
         &cmdline,
         remaining_secs,
-        editing,
+        mode,
+        &comp_enabled,
+        comp_customized,
+        comp_cursor,
     );
 
     loop {
@@ -1058,7 +1315,7 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
         };
 
         if signalled == 1 {
-            if !editing {
+            if mode == MenuMode::Main {
                 if let Some(secs) = remaining_secs {
                     if secs <= 1 {
                         break;
@@ -1070,7 +1327,10 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
                         selected,
                         &cmdline,
                         remaining_secs,
-                        editing,
+                        mode,
+                        &comp_enabled,
+                        comp_customized,
+                        comp_cursor,
                     );
                 }
             }
@@ -1081,30 +1341,98 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
         let mut boot_now = false;
         let mut dirty = false;
         while let Ok(Some(key)) = system_table.stdin().read_key() {
-            if editing {
-                match key {
+            if ignore_next_lf {
+                ignore_next_lf = false;
+                if let Key::Printable(ch) = key {
+                    if u16::from(ch) == b'\n' as u16 {
+                        continue;
+                    }
+                }
+            }
+            match mode {
+                MenuMode::EditCmdline => match key {
                     Key::Special(ScanCode::ESCAPE) => {
                         cmdline = edit_backup.clone();
-                        editing = false;
+                        mode = MenuMode::Main;
                         dirty = true;
                     }
                     Key::Printable(ch) => {
                         let raw = u16::from(ch);
                         if raw == b'\r' as u16 || raw == b'\n' as u16 {
-                            editing = false;
+                            if raw == b'\r' as u16 {
+                                ignore_next_lf = true;
+                            }
+                            mode = MenuMode::Main;
                             dirty = true;
                         } else if raw == 0x08 {
                             cmdline.pop();
                             dirty = true;
-                        } else if (0x20..=0x7E).contains(&raw) && cmdline.len() < 250 {
+                        } else if (0x20..=0x7E).contains(&raw) && cmdline.len() < max_cmdline_bytes
+                        {
                             cmdline.push(raw as u8 as char);
                             dirty = true;
                         }
                     }
                     _ => {}
-                }
-            } else {
-                match key {
+                },
+                MenuMode::SelectComponents => match key {
+                    Key::Special(ScanCode::ESCAPE) => {
+                        comp_enabled = comp_backup.clone();
+                        mode = MenuMode::Main;
+                        dirty = true;
+                    }
+                    Key::Special(ScanCode::UP) => {
+                        if !cfg.components.is_empty() {
+                            comp_cursor = if comp_cursor == 0 {
+                                cfg.components.len() - 1
+                            } else {
+                                comp_cursor - 1
+                            };
+                            dirty = true;
+                        }
+                    }
+                    Key::Special(ScanCode::DOWN) => {
+                        if !cfg.components.is_empty() {
+                            comp_cursor = (comp_cursor + 1) % cfg.components.len();
+                            dirty = true;
+                        }
+                    }
+                    Key::Printable(ch) => {
+                        let raw = u16::from(ch);
+                        if raw == b' ' as u16 {
+                            if let Some(slot) = comp_enabled.get_mut(comp_cursor) {
+                                *slot = !*slot;
+                                dirty = true;
+                            }
+                        } else if raw == b'a' as u16 || raw == b'A' as u16 {
+                            for slot in comp_enabled.iter_mut() {
+                                *slot = true;
+                            }
+                            dirty = true;
+                        } else if raw == b'n' as u16 || raw == b'N' as u16 {
+                            for slot in comp_enabled.iter_mut() {
+                                *slot = false;
+                            }
+                            dirty = true;
+                        } else if raw == b'\r' as u16 || raw == b'\n' as u16 {
+                            if raw == b'\r' as u16 {
+                                ignore_next_lf = true;
+                            }
+                            comp_customized = true;
+                            cmdline = apply_components_to_cmdline(
+                                &cmdline,
+                                cfg,
+                                &comp_enabled,
+                                true,
+                                max_cmdline_bytes,
+                            );
+                            mode = MenuMode::Main;
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                },
+                MenuMode::Main => match key {
                     Key::Special(ScanCode::UP) => {
                         remaining_secs = None;
                         selected = if selected == 0 {
@@ -1112,13 +1440,25 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
                         } else {
                             selected - 1
                         };
-                        cmdline = cfg.entries[selected].cmdline.clone();
+                        cmdline = apply_components_to_cmdline(
+                            &cfg.entries[selected].cmdline,
+                            cfg,
+                            &comp_enabled,
+                            comp_customized,
+                            max_cmdline_bytes,
+                        );
                         dirty = true;
                     }
                     Key::Special(ScanCode::DOWN) => {
                         remaining_secs = None;
                         selected = (selected + 1) % cfg.entries.len();
-                        cmdline = cfg.entries[selected].cmdline.clone();
+                        cmdline = apply_components_to_cmdline(
+                            &cfg.entries[selected].cmdline,
+                            cfg,
+                            &comp_enabled,
+                            comp_customized,
+                            max_cmdline_bytes,
+                        );
                         dirty = true;
                     }
                     Key::Printable(ch) => {
@@ -1132,20 +1472,33 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
                         } else if raw == b'e' as u16 || raw == b'E' as u16 {
                             remaining_secs = None;
                             edit_backup = cmdline.clone();
-                            editing = true;
+                            mode = MenuMode::EditCmdline;
+                            dirty = true;
+                        } else if (raw == b'c' as u16 || raw == b'C' as u16)
+                            && !cfg.components.is_empty()
+                        {
+                            remaining_secs = None;
+                            comp_backup = comp_enabled.clone();
+                            mode = MenuMode::SelectComponents;
                             dirty = true;
                         } else if (b'1' as u16..=b'8' as u16).contains(&raw) {
                             let idx = (raw - b'1' as u16) as usize;
                             if idx < cfg.entries.len() {
                                 remaining_secs = None;
                                 selected = idx;
-                                cmdline = cfg.entries[selected].cmdline.clone();
+                                cmdline = apply_components_to_cmdline(
+                                    &cfg.entries[selected].cmdline,
+                                    cfg,
+                                    &comp_enabled,
+                                    comp_customized,
+                                    max_cmdline_bytes,
+                                );
                                 dirty = true;
                             }
                         }
                     }
                     _ => {}
-                }
+                },
             }
         }
 
@@ -1159,7 +1512,10 @@ fn run_boot_menu(system_table: &mut SystemTable<Boot>, cfg: &BootConfig) -> (usi
                 selected,
                 &cmdline,
                 remaining_secs,
-                editing,
+                mode,
+                &comp_enabled,
+                comp_customized,
+                comp_cursor,
             );
         }
     }
@@ -1450,9 +1806,20 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         try_read_boot_config(&mut root_dir)
     };
 
+    let (uefi_extra_len, uefi_extra_buf) = read_uefi_load_options(handle, &system_table);
+    let extra_trimmed_len = core::str::from_utf8(&uefi_extra_buf[..uefi_extra_len])
+        .unwrap_or("")
+        .trim()
+        .len();
+    let max_menu_bytes = if extra_trimmed_len == 0 {
+        MAX_CMDLINE_BYTES
+    } else {
+        MAX_CMDLINE_BYTES.saturating_sub(extra_trimmed_len.saturating_add(1))
+    };
+
     let (selected_kernel_path, selected_initramfs_path, menu_cmdline, has_boot_cfg) =
         if let Some(ref cfg) = boot_cfg {
-            let (idx, cmd) = run_boot_menu(&mut system_table, cfg);
+            let (idx, cmd) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
             let entry = &cfg.entries[idx];
             info!("Selected boot entry [{}]: {}", idx + 1, entry.title);
             (
@@ -1895,10 +2262,9 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // with any explicit UEFI LoadOptions; otherwise keep the legacy fallback
     // (`LoadOptions` -> `\cmdline.txt`).
     let (cmdline_len, cmdline) = if has_boot_cfg {
-        let (extra_len, extra_buf) = read_uefi_load_options(handle, &system_table);
         compose_cmdline(
             menu_cmdline.as_deref().unwrap_or(""),
-            &extra_buf[..extra_len],
+            &uefi_extra_buf[..uefi_extra_len],
         )
     } else {
         read_uefi_cmdline(handle, &system_table)
