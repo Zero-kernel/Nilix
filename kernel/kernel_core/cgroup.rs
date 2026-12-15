@@ -7399,65 +7399,91 @@ pub fn reclaim_cgroup_memory(cgroup_id: CgroupId, target_bytes: u64) -> Result<u
     let mut ids = [0u64; SUBTREE_BATCH_CAP];
     let mut reclaimed_pages = 0usize;
 
-    // Pass 1: clean page-cache pages across the complete subtree.
-    let mut cursor = None;
-    loop {
-        if reclaimed_pages >= target_pages {
+    // N-23: Run a two-pass hierarchical reclaim across all 3 channels:
+    // Pass 0 respects both `memory.min` and `memory.low`; Pass 1 runs only if
+    // Pass 0 fell short AND skipped `memory.low`-protected pages (still always
+    // honoring `memory.min`).
+    let mut any_low_skipped = false;
+    for pass in 0..2 {
+        let ignore_low = pass == 1;
+        if ignore_low && (reclaimed_pages >= target_pages || !any_low_skipped) {
             break;
         }
-        let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
-        if n == 0 {
-            break;
-        }
-        let file_reclaimed =
-            mm::page_cache::reclaim_cgroup_subtree_pages(&ids[..n], target_pages - reclaimed_pages);
-        reclaimed_pages = reclaimed_pages.saturating_add(file_reclaimed);
-        if n < SUBTREE_BATCH_CAP {
-            break;
-        }
-    }
 
-    // Pass 2: if still short and swap is active, swap out cold anonymous pages across the subtree.
-    if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+        // Channel 1: clean page-cache pages across the complete subtree.
         let mut cursor = None;
         loop {
-            if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+            if reclaimed_pages >= target_pages {
                 break;
             }
             let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
             if n == 0 {
                 break;
             }
-            let anon_swapped = crate::swap::swap_out_cgroup_subtree_anon(
-                &ids[..n],
-                target_pages - reclaimed_pages,
-            );
-            reclaimed_pages = reclaimed_pages.saturating_add(anon_swapped);
+            let (file_reclaimed, low_skipped) =
+                mm::page_cache::reclaim_cgroup_subtree_pages_with_low(
+                    &ids[..n],
+                    target_pages - reclaimed_pages,
+                    ignore_low,
+                );
+            reclaimed_pages = reclaimed_pages.saturating_add(file_reclaimed);
+            if low_skipped > 0 {
+                any_low_skipped = true;
+            }
             if n < SUBTREE_BATCH_CAP {
                 break;
             }
         }
-    }
 
-    // Pass 3: if still short and swap is active, swap out cold tmpfs/shmem pages across the subtree.
-    if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
-        let mut cursor = None;
-        loop {
-            if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
-                break;
+        // Channel 2: if still short and swap is active, swap out cold anonymous pages across the subtree.
+        if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+            let mut cursor = None;
+            loop {
+                if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+                    break;
+                }
+                let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
+                if n == 0 {
+                    break;
+                }
+                let (anon_swapped, low_skipped) = crate::swap::swap_out_cgroup_subtree_anon(
+                    &ids[..n],
+                    target_pages - reclaimed_pages,
+                    ignore_low,
+                );
+                reclaimed_pages = reclaimed_pages.saturating_add(anon_swapped);
+                if low_skipped > 0 {
+                    any_low_skipped = true;
+                }
+                if n < SUBTREE_BATCH_CAP {
+                    break;
+                }
             }
-            let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
-            if n == 0 {
-                break;
-            }
-            let (shmem_swapped, _) = crate::swap::reclaim_shmem_pages(
-                Some(&ids[..n]),
-                target_pages - reclaimed_pages,
-                true,
-            );
-            reclaimed_pages = reclaimed_pages.saturating_add(shmem_swapped);
-            if n < SUBTREE_BATCH_CAP {
-                break;
+        }
+
+        // Channel 3: if still short and swap is active, swap out cold tmpfs/shmem pages across the subtree.
+        if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+            let mut cursor = None;
+            loop {
+                if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+                    break;
+                }
+                let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
+                if n == 0 {
+                    break;
+                }
+                let (shmem_swapped, low_skipped) = crate::swap::reclaim_shmem_pages(
+                    Some(&ids[..n]),
+                    target_pages - reclaimed_pages,
+                    ignore_low,
+                );
+                reclaimed_pages = reclaimed_pages.saturating_add(shmem_swapped);
+                if low_skipped > 0 {
+                    any_low_skipped = true;
+                }
+                if n < SUBTREE_BATCH_CAP {
+                    break;
+                }
             }
         }
     }

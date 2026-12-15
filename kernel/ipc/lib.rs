@@ -950,11 +950,12 @@ fn fs_error_to_syscall(err: vfs::types::FsError) -> SyscallError {
 /// - When `private` is true (`FUTEX_PRIVATE_FLAG`), always returns the caller's
 ///   private `MmState` space and `uaddr` (fast path, zero VMA/page-table work).
 /// - When `private` is false, checks whether `uaddr` resides in a `MAP_SHARED`
-///   VMA (shared anonymous, shared file such as `/dev/shm`, or SysV SHM). If
-///   so, translates `uaddr` in the current page table to its stable physical
-///   address and keys on `(SHARED_FUTEX_SPACE_ID, phys_addr)` so processes
-///   sharing the backing page wake each other even across different virtual
-///   addresses. Non-shared VMAs fall back to the caller's private space.
+///   VMA (shared anonymous, SysV SHM, or shared file such as `/dev/shm`). If so,
+///   keys on the backing object's stable identity and byte offset rather than an
+///   unpinned physical address (N-24), so page migration/reclaim/reuse never
+///   aliases unrelated waiters and shared PI ownership can be verified against
+///   the exact backing object (N-21). Non-shared VMAs fall back to the caller's
+///   private space.
 fn resolve_futex_key(
     mm_arc: &alloc::sync::Arc<process::MmLock>,
     private_space: &futex::FutexSpace,
@@ -964,36 +965,88 @@ fn resolve_futex_key(
     if private {
         return Ok((private_space.clone(), uaddr));
     }
-    let is_shared_vma = {
+    enum SharedResolved {
+        Anon {
+            space_id: usize,
+            byte_offset: usize,
+        },
+        File {
+            fs_id: u64,
+            ino: u64,
+            byte_offset: usize,
+        },
+    }
+    let resolved = {
         let mm = mm_arc.lock();
-        let shared = mm
-            .mmap_regions
-            .range(..=uaddr)
-            .next_back()
-            .is_some_and(|(&base, &entry)| {
-                let len = entry.len();
-                len > 0 && uaddr < base.saturating_add(len) && entry.is_shared()
-            });
-        shared
+        let is_shared_vma =
+            mm.mmap_regions
+                .range(..=uaddr)
+                .next_back()
+                .is_some_and(|(&base, &entry)| {
+                    let len = entry.len();
+                    len > 0 && uaddr < base.saturating_add(len) && entry.is_shared()
+                });
+        if !is_shared_vma {
+            None
+        } else if let Some(anon) =
+            mm.shared_regions
+                .range(..=uaddr)
+                .next_back()
+                .and_then(|(&base, region)| {
+                    let len = region.page_count.saturating_mul(0x1000);
+                    (len > 0 && uaddr < base.saturating_add(len)).then(|| {
+                        let byte_offset = region
+                            .page_offset
+                            .saturating_mul(0x1000)
+                            .saturating_add(uaddr - base);
+                        SharedResolved::Anon {
+                            space_id: region.backing_futex_space_id(),
+                            byte_offset,
+                        }
+                    })
+                })
+        {
+            Some(Ok(anon))
+        } else if let Some(file) =
+            mm.file_regions
+                .range(..=uaddr)
+                .next_back()
+                .and_then(|(&base, fr)| {
+                    (fr.shared && fr.len > 0 && uaddr < base.saturating_add(fr.len)).then(|| {
+                        let off_u64 = fr.file_offset.saturating_add((uaddr - base) as u64);
+                        let byte_offset =
+                            usize::try_from(off_u64).map_err(|_| SyscallError::EINVAL)?;
+                        let (fs_id, ino) = fr.backing.dev_ino();
+                        Ok(SharedResolved::File {
+                            fs_id,
+                            ino,
+                            byte_offset,
+                        })
+                    })
+                })
+        {
+            Some(file)
+        } else {
+            None
+        }
     };
-    if !is_shared_vma {
-        return Ok((private_space.clone(), uaddr));
+    match resolved {
+        None => Ok((private_space.clone(), uaddr)),
+        Some(Err(e)) => Err(e),
+        Some(Ok(SharedResolved::Anon {
+            space_id,
+            byte_offset,
+        })) => Ok((futex::FutexSpace::shared_anon(space_id), byte_offset)),
+        Some(Ok(SharedResolved::File {
+            fs_id,
+            ino,
+            byte_offset,
+        })) => {
+            let space =
+                futex::FutexSpace::try_shared_file(fs_id, ino).map_err(futex_error_to_syscall)?;
+            Ok((space, byte_offset))
+        }
     }
-    kernel_core::usercopy::fault_in_user_page(kernel_core::usercopy::UserAddr::new(uaddr), false)
-        .map_err(|()| SyscallError::EFAULT)?;
-    let phys = unsafe {
-        mm::page_table::with_current_manager_opt_sync(
-            x86_64::VirtAddr::new(mm::page_table::PHYSICAL_MEMORY_OFFSET),
-            |mgr| {
-                (
-                    mgr.translate_addr(x86_64::VirtAddr::new(uaddr as u64)),
-                    false,
-                )
-            },
-        )
-    }
-    .ok_or(SyscallError::EFAULT)?;
-    Ok((futex::FutexSpace::shared(), phys.as_u64() as usize))
 }
 
 fn futex_callback(
@@ -1131,16 +1184,12 @@ fn futex_callback(
             uaddr2,
         } => {
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
-            if space.id() != space2.id() {
-                Err(FutexError::InvalidOperation)
-            } else {
-                match pi_caller.as_ref() {
-                    Some(caller) => futex_wait_requeue_pi_with_keys(
-                        &space, key_addr, uaddr, expected, current, timeout_ns, key_addr2, uaddr2,
-                        caller,
-                    ),
-                    None => Err(FutexError::NoProcess),
-                }
+            match pi_caller.as_ref() {
+                Some(caller) => futex_wait_requeue_pi_with_keys(
+                    &space, key_addr, uaddr, expected, current, timeout_ns, &space2, key_addr2,
+                    uaddr2, caller,
+                ),
+                None => Err(FutexError::NoProcess),
             }
         }
         FutexRequest::CmpRequeuePi {
@@ -1149,22 +1198,19 @@ fn futex_callback(
             expected,
         } => {
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
-            if space.id() != space2.id() {
-                Err(FutexError::InvalidOperation)
-            } else {
-                match pi_caller.as_ref() {
-                    Some(caller) => futex_cmp_requeue_pi_with_keys(
-                        &space,
-                        key_addr,
-                        uaddr,
-                        key_addr2,
-                        uaddr2,
-                        nr_requeue as usize,
-                        expected,
-                        caller,
-                    ),
-                    None => Err(FutexError::NoProcess),
-                }
+            match pi_caller.as_ref() {
+                Some(caller) => futex_cmp_requeue_pi_with_keys(
+                    &space,
+                    key_addr,
+                    uaddr,
+                    &space2,
+                    key_addr2,
+                    uaddr2,
+                    nr_requeue as usize,
+                    expected,
+                    caller,
+                ),
+                None => Err(FutexError::NoProcess),
             }
         }
         FutexRequest::WaitV {
@@ -1179,28 +1225,14 @@ fn futex_callback(
             resolved
                 .try_reserve(len)
                 .map_err(|_| SyscallError::ENOMEM)?;
-            let mut origin_space_id: Option<usize> = None;
-            let mut mixed = false;
             for &(entry_uaddr, expected, entry_private) in slice {
                 let (es, ek) =
                     resolve_futex_key(&mm_arc, &private_space, entry_uaddr, entry_private)?;
-                if let Some(oid) = origin_space_id {
-                    if oid != es.id() {
-                        mixed = true;
-                        break;
-                    }
-                } else {
-                    origin_space_id = Some(es.id());
-                }
                 resolved
                     .try_push((es, ek, entry_uaddr, expected))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
-            if mixed {
-                Err(FutexError::InvalidOperation)
-            } else {
-                futex_waitv_with_keys(resolved.as_slice(), timeout_ns)
-            }
+            futex_waitv_with_keys(resolved.as_slice(), timeout_ns)
         }
     };
     // The namespace reference the PI caller holds is dropped here, with no

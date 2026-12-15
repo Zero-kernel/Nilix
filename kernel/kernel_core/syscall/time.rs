@@ -143,9 +143,12 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         let highres = crate::hrtimer::is_highres_active();
         let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
         if highres {
-            hr_guard.arm_before_yield(deadline_mono, slack_ns);
-            if rem_ns >= NS_PER_MS {
-                let wake_tick = crate::time::get_ticks().saturating_add(rem_ns / NS_PER_MS);
+            let hr_armed = hr_guard.arm_before_yield(deadline_mono, slack_ns);
+            if !hr_armed || rem_ns >= NS_PER_MS {
+                let rem_ticks = (rem_ns / NS_PER_MS)
+                    .saturating_add(u64::from(rem_ns % NS_PER_MS != 0))
+                    .max(1);
+                let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
                 sleep_guard.arm(wake_tick);
             }
         } else {
@@ -751,10 +754,12 @@ pub(super) fn sys_clock_nanosleep(
             // Publish `sleep_until_ns` and arm wakeup hrtimer BEFORE yielding
             // so even the final sub-ms remainder makes SCHED_FIFO ineligible
             // and wakes on schedule if another task runs.
-            hr_guard.arm_before_yield(deadline_mono, slack_ns);
-            if rem_ns >= 1_000_000 {
-                // Also record whole-millisecond tick hint for tick-based trackers.
-                let wake_tick = crate::time::get_ticks().saturating_add(rem_ns / 1_000_000);
+            let hr_armed = hr_guard.arm_before_yield(deadline_mono, slack_ns);
+            if !hr_armed || rem_ns >= 1_000_000 {
+                // Also record whole-millisecond tick hint for tick-based trackers
+                // (or fall back to tick wakeup if hrtimer arming failed).
+                let wake_tick = crate::time::get_ticks()
+                    .saturating_add((rem_ns / 1_000_000).max(u64::from(!hr_armed)));
                 sleep_guard.arm(wake_tick);
             }
         } else {

@@ -657,14 +657,18 @@ impl OperationContext {
     }
 
     pub fn permits(&self, stat: &Stat, read: bool, write: bool, execute: bool) -> bool {
-        super::manager::permission_bits_allow(
-            self.uid,
-            self.gid,
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+        super::manager::permission_bits_allow_with_caps(
+            self.fsuid,
+            self.fsgid,
             &self.groups,
             stat,
             read,
             write,
             execute,
+            self.has_root_cap(CAP_DAC_OVERRIDE),
+            self.has_root_cap(CAP_DAC_READ_SEARCH),
         )
     }
 
@@ -693,9 +697,11 @@ impl OperationContext {
         write: bool,
         execute: bool,
     ) -> bool {
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
         super::manager::permission_bits_allow_dac(
-            self.uid,
-            self.gid,
+            self.fsuid,
+            self.fsgid,
             &self.groups,
             dac.perm,
             dac.uid,
@@ -703,6 +709,9 @@ impl OperationContext {
             read,
             write,
             execute,
+            self.has_root_cap(CAP_DAC_OVERRIDE),
+            self.has_root_cap(CAP_DAC_READ_SEARCH),
+            true,
         )
     }
 

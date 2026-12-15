@@ -1032,10 +1032,12 @@ pub(super) fn kill_global_target(
         return Err(SyscallError::EPERM);
     }
 
-    // Linux rt_sigqueueinfo(2) / rt_tgsigqueueinfo(2) anti-spoofing rule:
-    // a caller may not send si_code >= 0 or SI_TKILL to another process.
+    // Linux rt_sigqueueinfo(2) / rt_tgsigqueueinfo(2) anti-spoofing rule (N-11):
+    // compare actual sending thread TID against target TID, not TGID.
     if let Some(info) = explicit_info {
-        if self_tgid != target_tgid && (info.code >= 0 || info.code == crate::signal::SI_TKILL) {
+        if self_global_pid != target_global_pid
+            && (info.code >= 0 || info.code == crate::signal::SI_TKILL)
+        {
             return Err(SyscallError::EPERM);
         }
     }

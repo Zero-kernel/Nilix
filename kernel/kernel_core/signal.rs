@@ -2132,12 +2132,16 @@ pub(crate) fn namespace_init_authorized(
 }
 
 /// Compare mapped identities without turning two unmapped UIDs into a match.
+///
+/// N-5: Privileged signal override requires `CAP_KILL` in the target's user
+/// namespace (or a strict ancestor), never a bare `euid == 0` bypass.
 fn mapped_signal_dac(
     sender_uid: Option<u32>,
     sender_euid: Option<u32>,
+    sender_has_cap_kill: bool,
     target_uid: Option<u32>,
 ) -> bool {
-    sender_euid == Some(0)
+    sender_has_cap_kill
         || target_uid
             .is_some_and(|target| sender_uid == Some(target) || sender_euid == Some(target))
 }
@@ -2148,12 +2152,18 @@ fn mapped_signal_dac(
 pub(crate) fn user_signal_dac_allowed(target: &ProcessArc) -> Result<bool, SignalError> {
     let sender_pid = require_signal_sender_pid(process::current_pid())?;
     let sender = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
-    let (sender_ns, sender_tgid, uid, euid) = {
+    let (sender_ns, sender_tgid, uid, euid, cap_kill) = {
         let proc = sender.lock();
         let creds = proc
             .try_credentials_read()
             .ok_or(SignalError::CredentialBusy)?;
-        (Arc::clone(&proc.user_ns), proc.tgid, creds.uid, creds.euid)
+        (
+            Arc::clone(&proc.user_ns),
+            proc.tgid,
+            creds.uid,
+            creds.euid,
+            creds.has_cap(process::CAP_KILL),
+        )
     };
     let (target_ns, target_tgid, target_uid) = {
         let proc = target.lock();
@@ -2168,9 +2178,13 @@ pub(crate) fn user_signal_dac_allowed(target: &ProcessArc) -> Result<bool, Signa
     if sender_tgid == target_tgid {
         return Ok(true);
     }
+    let sender_has_cap_kill = cap_kill
+        && (Arc::ptr_eq(&sender_ns, &target_ns)
+            || user_namespace_is_strict_ancestor(&sender_ns, &target_ns));
     Ok(mapped_signal_dac(
         sender_ns.map_uid_from_ns(uid),
         sender_ns.map_uid_from_ns(euid),
+        sender_has_cap_kill,
         target_ns.map_uid_from_ns(target_uid),
     ))
 }
@@ -2178,11 +2192,19 @@ pub(crate) fn user_signal_dac_allowed(target: &ProcessArc) -> Result<bool, Signa
 #[cfg(test)]
 #[test]
 fn signal_dac_requires_mapped_identity() {
-    assert!(!mapped_signal_dac(None, None, None));
-    assert!(!mapped_signal_dac(Some(1000), Some(1000), Some(2000)));
-    assert!(mapped_signal_dac(Some(1000), Some(1000), Some(1000)));
-    assert!(mapped_signal_dac(Some(1000), Some(2000), Some(2000)));
-    assert!(mapped_signal_dac(Some(0), Some(0), None));
+    assert!(!mapped_signal_dac(None, None, false, None));
+    assert!(!mapped_signal_dac(
+        Some(1000),
+        Some(1000),
+        false,
+        Some(2000)
+    ));
+    assert!(mapped_signal_dac(Some(1000), Some(1000), false, Some(1000)));
+    assert!(mapped_signal_dac(Some(1000), Some(2000), false, Some(2000)));
+    // N-5: bare euid == 0 without CAP_KILL must not bypass signal DAC;
+    // explicit CAP_KILL does.
+    assert!(!mapped_signal_dac(Some(0), Some(0), false, None));
+    assert!(mapped_signal_dac(Some(0), Some(0), true, None));
 }
 
 /// Single-lock fast path for a task signaling itself (`kill(self, sig)`,

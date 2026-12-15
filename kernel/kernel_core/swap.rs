@@ -2060,22 +2060,30 @@ pub fn swap_out_inactive_anon_candidates_with_low(
 
 /// Swap out up to `target_pages` cold inactive anonymous 4 KiB pages owned by
 /// processes belonging to `cgroup_ids` (used by hierarchical `memory.reclaim`
-/// and over-`memory.high` per-memcg reclaim).
-pub fn swap_out_cgroup_subtree_anon(cgroup_ids: &[u64], target_pages: usize) -> usize {
+/// and over-`memory.high` per-memcg reclaim), honoring child `memory.min`
+/// (unconditional) and `memory.low` (unless `ignore_low_protection` is set).
+///
+/// Returns `(swapped_pages, low_protected_skipped)`.
+pub fn swap_out_cgroup_subtree_anon(
+    cgroup_ids: &[u64],
+    target_pages: usize,
+    ignore_low_protection: bool,
+) -> (usize, usize) {
     if !has_active_swap() || cgroup_ids.is_empty() || target_pages == 0 {
-        return 0;
+        return (0, 0);
     }
     if swap_callbacks().is_err() {
-        return 0;
+        return (0, 0);
     }
     let Ok(pids) = snapshot_live_pids() else {
-        return 0;
+        return (0, 0);
     };
     let Ok(mut stage_buf) = alloc_zeroed_page_buf() else {
-        return 0;
+        return (0, 0);
     };
 
     let mut swapped = 0usize;
+    let mut low_skipped = 0usize;
     let mut cands = [0u64; 64];
     for _ in 0..4 {
         if swapped >= target_pages || !has_active_swap() {
@@ -2115,6 +2123,16 @@ pub fn swap_out_cgroup_subtree_anon(cgroup_ids: &[u64], target_pages: usize) -> 
             if !cgroup_ids.contains(&proc_cg) {
                 continue;
             }
+            // N-23: Always respect child memory.min; respect memory.low on pass 1.
+            let prot = crate::cgroup::memory_protection_state(proc_cg);
+            match prot {
+                crate::cgroup::MemoryProtection::MinProtected => continue,
+                crate::cgroup::MemoryProtection::LowProtected if !ignore_low_protection => {
+                    low_skipped = low_skipped.saturating_add(1);
+                    continue;
+                }
+                _ => {}
+            }
             if let Ok(n) = swap_out_user_range_inner(
                 &proc_arc,
                 mapping.va,
@@ -2124,6 +2142,9 @@ pub fn swap_out_cgroup_subtree_anon(cgroup_ids: &[u64], target_pages: usize) -> 
                 None,
                 Some(&mut stage_buf),
             ) {
+                if n > 0 && prot == crate::cgroup::MemoryProtection::LowProtected {
+                    crate::cgroup::record_memory_low_event(proc_cg);
+                }
                 swapped = swapped.saturating_add(n);
             }
         }
@@ -2132,7 +2153,7 @@ pub fn swap_out_cgroup_subtree_anon(cgroup_ids: &[u64], target_pages: usize) -> 
         }
     }
 
-    swapped
+    (swapped, low_skipped)
 }
 
 /// Snapshot all currently live PIDs into an admitted vector outside `Process` locks.
@@ -2357,7 +2378,8 @@ mod tests {
         );
         assert_eq!(swap_out_inactive_anon_candidates(&[], 4), (0, 0));
         assert_eq!(swap_out_inactive_anon_candidates(&[0x10_0000], 0), (0, 0));
-        assert_eq!(swap_out_cgroup_subtree_anon(&[1, 2], 4), 0);
+        assert_eq!(swap_out_cgroup_subtree_anon(&[1, 2], 4, false), (0, 0));
+        assert_eq!(swap_out_cgroup_subtree_anon(&[1, 2], 4, true), (0, 0));
         assert_eq!(reclaim_shmem_pages(None, 4, false), (0, 0));
     }
 

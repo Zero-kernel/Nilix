@@ -141,6 +141,9 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             if p.sched_policy == 6 && !p.sched_reset_on_fork {
                 return Err(SyscallError::EAGAIN);
             }
+            if p.seccomp_installing || p.thread_group.is_seccomp_installing() {
+                return Err(SyscallError::EAGAIN);
+            }
         }
     }
 
@@ -1396,6 +1399,9 @@ fn sys_clone_with_extra(
             {
                 let mut parent = parent_arc.lock();
                 if parent.sched_policy == 6 && !parent.sched_reset_on_fork {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if parent.seccomp_installing || parent.thread_group.is_seccomp_installing() {
                     return Err(SyscallError::EAGAIN);
                 }
                 if current_fs_base != 0 {

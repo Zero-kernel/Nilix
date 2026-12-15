@@ -154,12 +154,43 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
     assert_eq!(controls[0].read_at(100, &mut []), Err(FsError::PermDenied));
     assert_eq!(memory_max.write_at(0, b"2048"), Err(FsError::PermDenied));
 
+    // N-5: Bare host UID 0 without root-ns CAP_SYS_ADMIN (whether mapped via a
+    // child user_ns or in root user_ns with dropped caps) must NOT grant cgroup
+    // governance access.
     task.lock().user_ns = mapped_namespace(0);
     assert!(process::current_is_host_root());
+    assert!(
+        !process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN)
+            .unwrap()
+            .is_host_root
+    );
+    assert_eq!(read(&memory_max), Err(FsError::PermDenied));
+    assert_eq!(read(&foreign_stats), Err(FsError::PermDenied));
+
+    // Granting root-ns CAP_SYS_ADMIN (without CapRights::ADMIN) restores cgroup
+    // governance access.
+    task.lock().user_ns = ROOT_USER_NAMESPACE.clone();
+    task.lock()
+        .shared_credentials()
+        .hosted_mutate_credentials(|c| c.cap_effective |= 1u64 << process::CAP_SYS_ADMIN);
+    assert!(
+        process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN)
+            .unwrap()
+            .is_host_root
+    );
     assert_eq!(read(&memory_max).unwrap(), "4096\n");
     assert!(read(&foreign_stats).is_ok());
     assert_eq!(controls[0].stat().unwrap().mode.perm, 0o444);
     assert_eq!(controls[0].write_at(0, b"0"), Err(FsError::PermDenied));
+    // Revoke CAP_SYS_ADMIN again before testing CapRights::ADMIN independently.
+    task.lock()
+        .shared_credentials()
+        .hosted_mutate_credentials(|c| c.cap_effective &= !(1u64 << process::CAP_SYS_ADMIN));
+    assert!(
+        !process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN)
+            .unwrap()
+            .is_host_root
+    );
 
     // ADMIN is an independent grant, including for a task without a UID map.
     let authority = task.lock().capability_table_authority();
@@ -174,20 +205,30 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
             cap::CapRights::ADMIN,
         ))
         .audit();
+    // N-18: ADMIN object capability is restricted to the root user namespace.
     for ns in [
         mapped_namespace(1000),
         UserNamespace::new_child(ROOT_USER_NAMESPACE.clone()).unwrap(),
     ] {
         task.lock().user_ns = ns;
         assert!(!process::current_is_host_root());
-        assert!(process::current_has_cap_rights(
+        assert!(!process::current_has_cap_rights(
             kernel_core::CapRights::ADMIN
         ));
-        assert!(open(&fs, &foreign_stats).is_ok());
-        assert!(read(&foreign_stats).is_ok());
-        assert_eq!(memory_max.write_at(0, b"2048").unwrap(), 4);
-        assert_eq!(read(&memory_max).unwrap(), "2048\n");
+        assert_eq!(open(&fs, &foreign_stats).err(), Some(FsError::PermDenied));
+        assert_eq!(read(&foreign_stats), Err(FsError::PermDenied));
+        assert_eq!(memory_max.write_at(0, b"2048"), Err(FsError::PermDenied));
     }
+    // In the root user namespace, ADMIN grants access even without UID 0.
+    task.lock().user_ns = ROOT_USER_NAMESPACE.clone();
+    assert!(!process::current_is_host_root());
+    assert!(process::current_has_cap_rights(
+        kernel_core::CapRights::ADMIN
+    ));
+    assert!(open(&fs, &foreign_stats).is_ok());
+    assert!(read(&foreign_stats).is_ok());
+    assert_eq!(memory_max.write_at(0, b"2048").unwrap(), 4);
+    assert_eq!(read(&memory_max).unwrap(), "2048\n");
 
     // Exercise Module 5 cgroup v2 control files (cgroup.kill, cgroup.stat,
     // cgroup.freeze, *.pressure, memory.{stat,events,peak,min,low,oom.group},

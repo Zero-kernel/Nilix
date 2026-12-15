@@ -1557,6 +1557,8 @@ pub(super) fn exec_from_bytes(
         displaced_lsm_attrs,
         non_setid_creds_arc,
         vfork_parent_to_wake,
+        old_mm_ptr_for_uring,
+        old_mm_exec_gen_for_uring,
     ) = {
         let mut proc = process.lock();
         debug_assert_eq!(proc.memory_space, new_memory_space);
@@ -1565,6 +1567,8 @@ pub(super) fn exec_from_bytes(
         let old_file_regions;
         let old_elf_demand_segments;
         let old_uffd_ranges;
+        let old_mm_ptr_for_uring;
+        let old_mm_exec_gen_for_uring;
 
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
         // convention at sys_clone, and what procfs reports), not the loader's top.
@@ -1674,8 +1678,12 @@ pub(super) fn exec_from_bytes(
                     &mut old_mm.uffd_ranges,
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 );
+                old_mm_ptr_for_uring = Arc::as_ptr(old_mm_arc) as usize;
+                old_mm_exec_gen_for_uring = old_mm.mm_exec_gen;
                 old_mm.mm_exec_gen = old_mm.mm_exec_gen.wrapping_add(1);
             } else {
+                old_mm_ptr_for_uring = Arc::as_ptr(&proc.mm) as usize;
+                old_mm_exec_gen_for_uring = 0;
                 old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
                 old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
                 old_elf_demand_segments = None;
@@ -1766,6 +1774,8 @@ pub(super) fn exec_from_bytes(
                 &mut mm.uffd_ranges,
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             );
+            old_mm_ptr_for_uring = Arc::as_ptr(&proc.mm) as usize;
+            old_mm_exec_gen_for_uring = mm.mm_exec_gen;
             mm.mm_exec_gen = mm.mm_exec_gen.wrapping_add(1);
             mm.mmap_regions.clear();
             mm.madv_flags.clear();
@@ -2002,12 +2012,23 @@ pub(super) fn exec_from_bytes(
             displaced_lsm_attrs,
             non_setid_creds_arc,
             vfork_parent_to_wake,
+            old_mm_ptr_for_uring,
+            old_mm_exec_gen_for_uring,
         )
     };
     drop(displaced_exe_path);
     drop(displaced_environ);
     drop(displaced_cmdline);
     drop(displaced_lsm_attrs);
+
+    // N-1 / N-12: Cancel all pre-exec io_uring async requests, multishot ops,
+    // deferred chains, provided buffers, and SQPOLL/ring state owned by this
+    // process before applying post-exec credentials or returning to the new image.
+    super::uring_security::cancel_io_uring_for_exec(
+        process_pid,
+        old_mm_ptr_for_uring,
+        old_mm_exec_gen_for_uring,
+    );
 
     // Commit post-exec saved/effective setuid/setgid credentials outside
     // the Process lock (past the point of no return, so failed execs never
@@ -2137,6 +2158,7 @@ pub(super) fn exec_from_bytes(
                         sfp.harvest_dirty_ptes_for_root(
                             old_space as u64,
                             base,
+                            fr.file_offset,
                             base,
                             base.saturating_add(fr.len),
                             false,

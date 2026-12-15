@@ -3168,11 +3168,8 @@ impl Inode for SysFsInode {
                     FsError::ReadOnly
                 });
             }
-            if let Some(euid) = kernel_core::current_host_euid() {
-                if euid != 0 && !kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
-                {
-                    return Err(FsError::PermDenied);
-                }
+            if !crate::dev_ioctls::caller_is_dev_admin() {
+                return Err(FsError::PermDenied);
             }
         }
         let inode: Arc<dyn Inode> = self;

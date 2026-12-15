@@ -2526,17 +2526,18 @@ impl RamFsInode {
                         if !owners.contains(&cgroup_id) {
                             continue;
                         }
-                    } else {
-                        match kernel_core::cgroup::memory_protection_state(cgroup_id) {
-                            kernel_core::cgroup::MemoryProtection::MinProtected => continue,
-                            kernel_core::cgroup::MemoryProtection::LowProtected
-                                if !ignore_low_protection =>
-                            {
-                                low_skipped = low_skipped.saturating_add(1);
-                                continue;
-                            }
-                            _ => {}
+                    }
+                    // N-23: Always enforce child cgroup memory.min/memory.low
+                    // protection even during hierarchical subtree reclaim.
+                    match kernel_core::cgroup::memory_protection_state(cgroup_id) {
+                        kernel_core::cgroup::MemoryProtection::MinProtected => continue,
+                        kernel_core::cgroup::MemoryProtection::LowProtected
+                            if !ignore_low_protection =>
+                        {
+                            low_skipped = low_skipped.saturating_add(1);
+                            continue;
                         }
+                        _ => {}
                     }
                     let seq = self.swap_write_seq.load(Ordering::Acquire);
                     // SAFETY: Both `state.pages[idx]` and `temp` are valid 4 KiB direct-mapped frames.
@@ -2581,9 +2582,8 @@ impl RamFsInode {
                 }
             };
             if committed {
-                if cgroup_filter.is_none()
-                    && kernel_core::cgroup::memory_protection_state(cgroup_id)
-                        == kernel_core::cgroup::MemoryProtection::LowProtected
+                if kernel_core::cgroup::memory_protection_state(cgroup_id)
+                    == kernel_core::cgroup::MemoryProtection::LowProtected
                 {
                     kernel_core::cgroup::record_memory_low_event(cgroup_id);
                 }

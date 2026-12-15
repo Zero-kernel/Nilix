@@ -1903,8 +1903,8 @@ impl Vfs {
         let caller_owns_mount_ns = context
             .user_namespace()
             .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
-        let is_root_userns_priv = context.user_namespace().is_root()
-            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
+        let is_root_userns_priv =
+            context.user_namespace().is_root() && (context.has_cap_sys_admin || has_cap_admin);
         let is_unpriv_userns_allowed = !context.user_namespace().is_root()
             && !context.is_root_mount_ns()
             && caller_owns_mount_ns
@@ -3621,8 +3621,8 @@ impl Vfs {
         let caller_owns_mount_ns = context
             .user_namespace()
             .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
-        let is_root_userns_priv = context.user_namespace().is_root()
-            && (context.uid == 0 || context.has_cap_sys_admin || has_cap_admin);
+        let is_root_userns_priv =
+            context.user_namespace().is_root() && (context.has_cap_sys_admin || has_cap_admin);
         let is_unpriv_userns_priv = !context.user_namespace().is_root()
             && !context.is_root_mount_ns()
             && caller_owns_mount_ns
@@ -4647,6 +4647,12 @@ impl Vfs {
         if mode & !7 != 0 {
             return Err(FsError::Invalid);
         }
+        // N-15: When effective and real IDs differ (e.g. setuid / access(2) without
+        // AT_EACCESS), fall back to slow-path `access_at` so directory traversal
+        // and final DAC checks both run under real UID/GID.
+        if check_uid != euid || check_gid != egid {
+            return Ok(None);
+        }
         if !lsm::is_permissive_noop() || Self::parse_dev_fd_number(name).is_some() {
             return Ok(None);
         }
@@ -4715,7 +4721,9 @@ impl Vfs {
         {
             return Err(FsError::PermDenied);
         }
-        if !permission_bits_allow(
+        // `root_abs_fast` guarantees `euid == 0 <=> CAP_DAC_OVERRIDE & CAP_DAC_READ_SEARCH`.
+        let has_dac_caps = check_uid == 0;
+        if !permission_bits_allow_with_caps(
             check_uid,
             check_gid,
             &[],
@@ -4723,6 +4731,8 @@ impl Vfs {
             mode & 4 != 0,
             mode & 2 != 0,
             mode & 1 != 0,
+            has_dac_caps,
+            has_dac_caps,
         ) {
             return Err(FsError::PermDenied);
         }
@@ -4991,7 +5001,18 @@ impl Vfs {
         if stat.mode.file_type != FileType::Regular {
             return Ok(None);
         }
-        if !permission_bits_allow(euid, egid, &[], &stat, true, false, false) {
+        let has_dac_caps = euid == 0;
+        if !permission_bits_allow_with_caps(
+            euid,
+            egid,
+            &[],
+            &stat,
+            true,
+            false,
+            false,
+            has_dac_caps,
+            has_dac_caps,
+        ) {
             return Err(FsError::PermDenied);
         }
         resolved.mount.clear_expire_mark();
@@ -5079,7 +5100,17 @@ impl Vfs {
             if (parent_stat.mode.perm & 0o2000) != 0 {
                 return Ok(None);
             }
-            if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+            if !permission_bits_allow_with_caps(
+                euid,
+                egid,
+                &[],
+                &parent_stat,
+                false,
+                true,
+                true,
+                euid == 0,
+                euid == 0,
+            ) {
                 return Err(FsError::PermDenied);
             }
             let writer_guard = if flags.is_writable() || flags.is_truncate() {
@@ -5149,7 +5180,17 @@ impl Vfs {
         if (parent_stat.mode.perm & 0o2000) != 0 {
             return Ok(None);
         }
-        if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+        if !permission_bits_allow_with_caps(
+            euid,
+            egid,
+            &[],
+            &parent_stat,
+            false,
+            true,
+            true,
+            euid == 0,
+            euid == 0,
+        ) {
             return Err(FsError::PermDenied);
         }
         let eff_perm = ((mode as u16) & 0o7777) & !umask;
@@ -5473,7 +5514,17 @@ impl Vfs {
             if has_explicit_set {
                 return Err(FsError::NotPermitted);
             }
-            if !permission_bits_allow(euid, egid, &[], &stat, false, true, false) {
+            if !permission_bits_allow_with_caps(
+                euid,
+                egid,
+                &[],
+                &stat,
+                false,
+                true,
+                false,
+                euid == 0,
+                euid == 0,
+            ) {
                 return Err(FsError::PermDenied);
             }
         }
@@ -5551,7 +5602,17 @@ impl Vfs {
         if euid != 0 {
             let parent_stat = parent.inode.stat()?;
             let child_stat = victim.stat()?;
-            if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+            if !permission_bits_allow_with_caps(
+                euid,
+                egid,
+                &[],
+                &parent_stat,
+                false,
+                true,
+                true,
+                euid == 0,
+                euid == 0,
+            ) {
                 return Err(FsError::PermDenied);
             }
             if parent_stat.mode.perm & 0o1000 != 0
@@ -5705,7 +5766,17 @@ impl Vfs {
             return Ok(None);
         }
         let parent_stat = new_parent.inode.stat()?;
-        if !permission_bits_allow(euid, egid, &[], &parent_stat, false, true, true) {
+        if !permission_bits_allow_with_caps(
+            euid,
+            egid,
+            &[],
+            &parent_stat,
+            false,
+            true,
+            true,
+            euid == 0,
+            euid == 0,
+        ) {
             return Err(FsError::PermDenied);
         }
         new_parent.mount.clear_expire_mark();
@@ -5820,9 +5891,27 @@ impl Vfs {
             let source_stat = source.stat()?;
             let old_stat = old_parent.inode.stat()?;
             let new_stat = new_parent.inode.stat()?;
-            if !permission_bits_allow(euid, egid, &[], &old_stat, false, true, true)
-                || !permission_bits_allow(euid, egid, &[], &new_stat, false, true, true)
-            {
+            if !permission_bits_allow_with_caps(
+                euid,
+                egid,
+                &[],
+                &old_stat,
+                false,
+                true,
+                true,
+                false,
+                false,
+            ) || !permission_bits_allow_with_caps(
+                euid,
+                egid,
+                &[],
+                &new_stat,
+                false,
+                true,
+                true,
+                false,
+                false,
+            ) {
                 return Err(FsError::PermDenied);
             }
             if old_stat.mode.perm & 0o1000 != 0 && euid != old_stat.uid && euid != source_stat.uid {
@@ -9561,14 +9650,30 @@ impl Vfs {
         else {
             return Err(kernel_core::syscall::SyscallError::ESTALE);
         };
-        if mount_override.is_none() && cached_mount.is_detached() {
-            crate::manager::evict_exported_file_handle_if_matches(
-                fs_id,
-                ino,
-                &inode,
-                &cached_mount,
-            );
-            return Err(kernel_core::syscall::SyscallError::ESTALE);
+        if mount_override.is_none() {
+            if cached_mount.is_detached() {
+                crate::manager::evict_exported_file_handle_if_matches(
+                    fs_id,
+                    ino,
+                    &inode,
+                    &cached_mount,
+                );
+                return Err(kernel_core::syscall::SyscallError::ESTALE);
+            }
+            // N-14: When `mount_fd == AT_FDCWD`, verify the cached mount actually
+            // belongs to the caller's mount namespace rather than another private ns.
+            let table = self
+                .ensure_namespace_table(context.mount_namespace())
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            let in_caller_ns = {
+                let view = table.view.read();
+                view.mounts
+                    .get(&cached_mount.id)
+                    .is_some_and(|m| Arc::ptr_eq(m, &cached_mount))
+            };
+            if !in_caller_ns {
+                return Err(kernel_core::syscall::SyscallError::ESTALE);
+            }
         }
         let mount = mount_override.unwrap_or_else(|| Arc::clone(&cached_mount));
         let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
@@ -9710,13 +9815,26 @@ impl Vfs {
         let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() else {
             return Ok(None);
         };
-        if !slot.is_root_user_ns() || !slot.groups_empty() {
+        if !slot.is_root_user_ns()
+            || !slot.groups_empty()
+            || !slot.fsuid_eq_euid()
+            || !slot.fsgid_eq_egid()
+        {
             return Ok(None);
         }
         let euid_egid = slot.euid_egid();
         let euid = euid_egid as u32;
         let egid = (euid_egid >> 32) as u32;
         let (cap_eff, _, _) = slot.caps();
+        let has_dac_override = (cap_eff & (1u64 << 1)) != 0; // CAP_DAC_OVERRIDE
+        let has_dac_read_search = (cap_eff & (1u64 << 2)) != 0; // CAP_DAC_READ_SEARCH
+                                                                // N-5: Fall back to OperationContext slow path whenever DAC capabilities
+                                                                // diverge from standard root/non-root defaults.
+        if (euid == 0 && !(has_dac_override && has_dac_read_search))
+            || (euid != 0 && (has_dac_override || has_dac_read_search))
+        {
+            return Ok(None);
+        }
         let is_root_admin = (cap_eff & (1u64 << 21)) != 0; // CAP_SYS_ADMIN
         let files_ptr = slot.files_table_ptr();
         let root_abs_fast = slot.root_abs_fast();
@@ -9800,8 +9918,9 @@ impl Vfs {
         gid: u32,
         need_read: bool,
         need_write: bool,
+        allow_dac_override: bool,
     ) -> bool {
-        if euid == 0 {
+        if allow_dac_override {
             return true;
         }
         let shift = if euid == uid {
@@ -9866,7 +9985,14 @@ impl Vfs {
                             return Err(SyscallError::EPERM);
                         }
                         if !Self::fast_xattr_dac_allows(
-                            euid, egid, mode_bits, uid, gid, false, true,
+                            euid,
+                            egid,
+                            mode_bits,
+                            uid,
+                            gid,
+                            false,
+                            true,
+                            euid == 0,
                         ) {
                             return Err(SyscallError::EACCES);
                         }
@@ -9967,7 +10093,16 @@ impl Vfs {
                     if ftype != 0o100000 && ftype != 0o040000 {
                         return Err(SyscallError::ENODATA);
                     }
-                    if !Self::fast_xattr_dac_allows(euid, egid, mode_bits, uid, gid, true, false) {
+                    if !Self::fast_xattr_dac_allows(
+                        euid,
+                        egid,
+                        mode_bits,
+                        uid,
+                        gid,
+                        true,
+                        false,
+                        euid == 0,
+                    ) {
                         return Err(SyscallError::EACCES);
                     }
                 }
@@ -10104,7 +10239,14 @@ impl Vfs {
                             return Err(SyscallError::EPERM);
                         }
                         if !Self::fast_xattr_dac_allows(
-                            euid, egid, mode_bits, uid, gid, false, true,
+                            euid,
+                            egid,
+                            mode_bits,
+                            uid,
+                            gid,
+                            false,
+                            true,
+                            euid == 0,
                         ) {
                             return Err(SyscallError::EACCES);
                         }
@@ -11280,7 +11422,7 @@ impl Vfs {
         if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS) != 0 {
             return Err(FsError::Invalid);
         }
-        let context = OperationContext::current_for_path(name)?;
+        let mut context = OperationContext::current_for_path(name)?;
         if let Some(fd_num) = Self::parse_dev_fd_number(name) {
             if let Some(pinned) = kernel_core::process::lookup_current_appraised_script_fd(fd_num)
                 .map_err(|()| FsError::NoMem)?
@@ -11302,25 +11444,31 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
+        // N-15: Override traversal and final DAC credentials to real UID/GID
+        // when `AT_EACCESS` is not set (matching Linux `do_faccessat`), so
+        // `access(path, F_OK)` cannot use effective UID to probe directories
+        // that the real UID cannot traverse.
         let use_effective = flags & AT_EACCESS != 0;
+        if use_effective {
+            context.fsuid = context.uid;
+            context.fsgid = context.gid;
+        } else {
+            context.fsuid = context.subject.uid;
+            context.fsgid = context.subject.gid;
+            context.uid = context.subject.uid;
+            context.gid = context.subject.gid;
+            if context.subject.uid != 0 {
+                const CAP_DAC_OVERRIDE: u32 = 1;
+                const CAP_DAC_READ_SEARCH: u32 = 2;
+                context.cap_effective &=
+                    !((1u64 << CAP_DAC_OVERRIDE) | (1u64 << CAP_DAC_READ_SEARCH));
+            }
+        }
         let check_dac = |stat: &Stat| -> Result<(), FsError> {
-            let (check_uid, check_gid) = if use_effective {
-                (context.uid, context.gid)
-            } else {
-                (context.subject.uid, context.subject.gid)
-            };
             if (mode & 1 != 0) && stat.mode.is_file() && (stat.mode.perm & 0o111) == 0 {
                 return Err(FsError::PermDenied);
             }
-            if !permission_bits_allow(
-                check_uid,
-                check_gid,
-                context.groups.as_slice(),
-                stat,
-                mode & 4 != 0,
-                mode & 2 != 0,
-                mode & 1 != 0,
-            ) {
+            if !context.permits(stat, mode & 4 != 0, mode & 2 != 0, mode & 1 != 0) {
                 return Err(FsError::PermDenied);
             }
             Ok(())
