@@ -2,6 +2,9 @@
 #![no_main]
 
 extern crate alloc;
+mod font8x16;
+mod gui;
+
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -811,24 +814,24 @@ fn normalize_uefi_path(raw: &str) -> Option<String> {
     }
 }
 
-struct BootEntry {
-    title: String,
-    kernel: String,
-    initramfs: Option<String>,
-    cmdline: String,
+pub(crate) struct BootEntry {
+    pub(crate) title: String,
+    pub(crate) kernel: String,
+    pub(crate) initramfs: Option<String>,
+    pub(crate) cmdline: String,
 }
 
-struct BootComponent {
-    id: String,
-    label: String,
-    default_enabled: bool,
+pub(crate) struct BootComponent {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) default_enabled: bool,
 }
 
-struct BootConfig {
-    timeout_secs: u32,
-    default_index: usize,
-    entries: Vec<BootEntry>,
-    components: Vec<BootComponent>,
+pub(crate) struct BootConfig {
+    pub(crate) timeout_secs: u32,
+    pub(crate) default_index: usize,
+    pub(crate) entries: Vec<BootEntry>,
+    pub(crate) components: Vec<BootComponent>,
 }
 
 fn is_valid_component_id(id: &str) -> bool {
@@ -929,6 +932,9 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
             "cmdline" | "options" => {
                 if let Some(idx) = active_entry {
                     for tok in val.split_ascii_whitespace() {
+                        if !tok.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                            continue;
+                        }
                         let sep = usize::from(!entries[idx].cmdline.is_empty());
                         if entries[idx].cmdline.len() + sep + tok.len() > MAX_CMDLINE_BYTES {
                             break;
@@ -1009,13 +1015,13 @@ fn try_read_boot_config(root_dir: &mut Directory) -> Option<BootConfig> {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum MenuMode {
+pub(crate) enum MenuMode {
     Main,
     EditCmdline,
     SelectComponents,
 }
 
-fn format_selected_components(cfg: &BootConfig, enabled: &[bool]) -> String {
+pub(crate) fn format_selected_components(cfg: &BootConfig, enabled: &[bool]) -> String {
     let mut out = String::new();
     for (comp, &on) in cfg.components.iter().zip(enabled.iter()) {
         if on {
@@ -1123,122 +1129,139 @@ fn apply_components_to_cmdline(
 #[allow(clippy::too_many_arguments)]
 fn render_boot_menu(
     system_table: &mut SystemTable<Boot>,
+    gui: &mut Option<gui::GuiCanvas>,
     cfg: &BootConfig,
     selected: usize,
     cmdline: &str,
+    max_cmdline_bytes: usize,
     remaining_secs: Option<u32>,
     mode: MenuMode,
     comp_enabled: &[bool],
     comp_customized: bool,
     comp_cursor: usize,
 ) {
-    let stdout = system_table.stdout();
-    let _ = stdout.clear();
-    if mode == MenuMode::SelectComponents {
-        let _ = writeln!(
-            stdout,
-            "======================================================================"
-        );
-        let _ = writeln!(
-            stdout,
-            "  Nilix OS x86_64 - Software & Package Selection (GNU/glibc 2.41)"
-        );
-        let _ = writeln!(
-            stdout,
-            "======================================================================"
-        );
-        let _ = writeln!(stdout);
-        for (idx, comp) in cfg.components.iter().enumerate() {
-            let cursor = if idx == comp_cursor { ">" } else { " " };
-            let check = if comp_enabled.get(idx).copied().unwrap_or(false) {
-                "X"
-            } else {
-                " "
-            };
+    {
+        let stdout = system_table.stdout();
+        let _ = stdout.clear();
+        if mode == MenuMode::SelectComponents {
             let _ = writeln!(
                 stdout,
-                "  {} [{}] {} ({})",
-                cursor, check, comp.label, comp.id
+                "======================================================================"
             );
-        }
-        let _ = writeln!(stdout);
-        let _ = writeln!(
-            stdout,
-            "  Selected : {}",
-            format_selected_components(cfg, comp_enabled)
-        );
-        let _ = writeln!(stdout);
-        let _ = writeln!(
-            stdout,
-            "  Up/Down: Move | Space: Toggle | a: All | n: None | Enter: Apply | Esc: Back"
-        );
-        return;
-    }
-
-    let _ = writeln!(
-        stdout,
-        "======================================================================"
-    );
-    let _ = writeln!(stdout, "  Nilix OS x86_64 UEFI Boot Manager");
-    let _ = writeln!(
-        stdout,
-        "======================================================================"
-    );
-    let _ = writeln!(stdout);
-    for (idx, entry) in cfg.entries.iter().enumerate() {
-        let marker = if idx == selected { ">" } else { " " };
-        let _ = writeln!(stdout, "  {} [{}] {}", marker, idx + 1, entry.title);
-    }
-    let _ = writeln!(stdout);
-    let _ = writeln!(stdout, "  Kernel   : \\{}", cfg.entries[selected].kernel);
-    if let Some(ref initrd) = cfg.entries[selected].initramfs {
-        let _ = writeln!(stdout, "  Initramfs: \\{}", initrd);
-    }
-    if !cfg.components.is_empty() {
-        if comp_customized {
             let _ = writeln!(
                 stdout,
-                "  Packages : {}",
+                "  Nilix OS x86_64 - Software & Package Selection (GNU/glibc 2.41)"
+            );
+            let _ = writeln!(
+                stdout,
+                "======================================================================"
+            );
+            let _ = writeln!(stdout);
+            for (idx, comp) in cfg.components.iter().enumerate() {
+                let cursor = if idx == comp_cursor { ">" } else { " " };
+                let check = if comp_enabled.get(idx).copied().unwrap_or(false) {
+                    "X"
+                } else {
+                    " "
+                };
+                let _ = writeln!(
+                    stdout,
+                    "  {} [{}] {} ({})",
+                    cursor, check, comp.label, comp.id
+                );
+            }
+            let _ = writeln!(stdout);
+            let _ = writeln!(
+                stdout,
+                "  Selected : {}",
                 format_selected_components(cfg, comp_enabled)
             );
+            let _ = writeln!(stdout);
+            let _ = writeln!(
+                stdout,
+                "  Up/Down: Move | Space: Toggle | a: All | n: None | Enter: Apply | Esc: Back"
+            );
         } else {
             let _ = writeln!(
                 stdout,
-                "  Packages : (profile defaults; press 'c' to customize)"
+                "======================================================================"
             );
+            let _ = writeln!(stdout, "  Nilix OS x86_64 UEFI Boot Manager");
+            let _ = writeln!(
+                stdout,
+                "======================================================================"
+            );
+            let _ = writeln!(stdout);
+            for (idx, entry) in cfg.entries.iter().enumerate() {
+                let marker = if idx == selected { ">" } else { " " };
+                let _ = writeln!(stdout, "  {} [{}] {}", marker, idx + 1, entry.title);
+            }
+            let _ = writeln!(stdout);
+            let _ = writeln!(stdout, "  Kernel   : \\{}", cfg.entries[selected].kernel);
+            if let Some(ref initrd) = cfg.entries[selected].initramfs {
+                let _ = writeln!(stdout, "  Initramfs: \\{}", initrd);
+            }
+            if !cfg.components.is_empty() {
+                if comp_customized {
+                    let _ = writeln!(
+                        stdout,
+                        "  Packages : {}",
+                        format_selected_components(cfg, comp_enabled)
+                    );
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "  Packages : (profile defaults; press 'c' to customize)"
+                    );
+                }
+            }
+            if mode == MenuMode::EditCmdline {
+                let _ = writeln!(stdout, "  Cmdline  : {}_", cmdline);
+                let _ = writeln!(stdout);
+                let _ = writeln!(
+                    stdout,
+                    "  [EDIT MODE] Type ASCII | Backspace | Enter: Save | Esc: Cancel"
+                );
+            } else {
+                let _ = writeln!(stdout, "  Cmdline  : {}", cmdline);
+                let _ = writeln!(stdout);
+                if cfg.components.is_empty() {
+                    let _ = writeln!(
+                        stdout,
+                        "  Up/Down or 1-{}: Select | Enter: Boot | e: Edit cmdline | Space: Pause",
+                        cfg.entries.len()
+                    );
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "  Up/Down or 1-{}: Select | Enter: Boot | c: Packages | e: Edit | Space: Pause",
+                        cfg.entries.len()
+                    );
+                }
+                match remaining_secs {
+                    Some(secs) => {
+                        let _ = writeln!(stdout, "  Auto-booting selected entry in {}s...", secs);
+                    }
+                    None => {
+                        let _ = writeln!(stdout, "  Auto-boot countdown paused.");
+                    }
+                }
+            }
         }
     }
-    if mode == MenuMode::EditCmdline {
-        let _ = writeln!(stdout, "  Cmdline  : {}_", cmdline);
-        let _ = writeln!(stdout);
-        let _ = writeln!(
-            stdout,
-            "  [EDIT MODE] Type ASCII | Backspace | Enter: Save | Esc: Cancel"
+
+    if let Some(ref mut canvas) = gui {
+        canvas.render_menu(
+            cfg,
+            selected,
+            cmdline,
+            max_cmdline_bytes,
+            remaining_secs,
+            mode,
+            comp_enabled,
+            comp_customized,
+            comp_cursor,
         );
-    } else {
-        let _ = writeln!(stdout, "  Cmdline  : {}", cmdline);
-        let _ = writeln!(stdout);
-        if cfg.components.is_empty() {
-            let _ = writeln!(
-                stdout,
-                "  Up/Down or 1-{}: Select | Enter: Boot | e: Edit cmdline | Space: Pause",
-                cfg.entries.len()
-            );
-        } else {
-            let _ = writeln!(
-                stdout,
-                "  Up/Down or 1-{}: Select | Enter: Boot | c: Packages | e: Edit | Space: Pause",
-                cfg.entries.len()
-            );
-        }
-        match remaining_secs {
-            Some(secs) => {
-                let _ = writeln!(stdout, "  Auto-booting selected entry in {}s...", secs);
-            }
-            None => {
-                let _ = writeln!(stdout, "  Auto-boot countdown paused.");
-            }
-        }
     }
 }
 
@@ -1288,6 +1311,7 @@ fn run_boot_menu(
         return (selected, cmdline);
     }
 
+    let mut gui_canvas = gui::GuiCanvas::try_init(system_table.boot_services());
     let mut remaining_secs: Option<u32> = Some(cfg.timeout_secs);
     let mut mode = MenuMode::Main;
     let mut edit_backup = String::new();
@@ -1298,9 +1322,11 @@ fn run_boot_menu(
 
     render_boot_menu(
         system_table,
+        &mut gui_canvas,
         cfg,
         selected,
         &cmdline,
+        max_cmdline_bytes,
         remaining_secs,
         mode,
         &comp_enabled,
@@ -1323,9 +1349,11 @@ fn run_boot_menu(
                     remaining_secs = Some(secs - 1);
                     render_boot_menu(
                         system_table,
+                        &mut gui_canvas,
                         cfg,
                         selected,
                         &cmdline,
+                        max_cmdline_bytes,
                         remaining_secs,
                         mode,
                         &comp_enabled,
@@ -1508,9 +1536,11 @@ fn run_boot_menu(
         if dirty {
             render_boot_menu(
                 system_table,
+                &mut gui_canvas,
                 cfg,
                 selected,
                 &cmdline,
+                max_cmdline_bytes,
                 remaining_secs,
                 mode,
                 &comp_enabled,
@@ -1526,6 +1556,9 @@ fn run_boot_menu(
         .set_timer(&timer_ev, TimerTrigger::Cancel);
     let _ = system_table.boot_services().close_event(timer_ev);
     let _ = system_table.stdout().clear();
+    if let Some(ref mut canvas) = gui_canvas {
+        canvas.render_booting(&cfg.entries[selected].title, &cmdline);
+    }
     (selected, cmdline)
 }
 

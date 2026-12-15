@@ -565,74 +565,86 @@ def _normalize_iso9660_timestamps(iso_path: Path, epoch: int) -> None:
         0,
     ])
 
-    data = bytearray(iso_path.read_bytes())
+    iso_size = iso_path.stat().st_size
 
-    def normalize_dir_tree(root_extent: int, root_size: int) -> None:
-        visited: set[int] = set()
-        queue: list[tuple[int, int]] = [(root_extent, root_size)]
-        while queue:
-            ext, size = queue.pop(0)
-            if ext in visited or ext == 0 or size == 0:
-                continue
-            visited.add(ext)
-            base = ext * 2048
-            end = min(len(data), base + size)
-            pos = base
-            while pos < end:
-                rec_len = data[pos]
-                if rec_len == 0:
-                    pos = ((pos // 2048) + 1) * 2048
+    with iso_path.open("r+b") as f:
+        def normalize_dir_tree(root_extent: int, root_size: int) -> None:
+            visited: set[int] = set()
+            queue: list[tuple[int, int]] = [(root_extent, root_size)]
+            while queue:
+                ext, size = queue.pop(0)
+                if ext in visited or ext == 0 or size == 0:
                     continue
-                if pos + rec_len > end or rec_len < 34:
-                    break
-                # 7-byte Recording Date and Time at offset 18..25
-                data[pos + 18 : pos + 25] = rec_dt
-                flags = data[pos + 25]
-                name_len = data[pos + 32]
-                file_id = data[pos + 33 : pos + 33 + name_len]
-                # System Use (Rock Ridge) area starts after File Identifier + optional pad byte
-                su_off = pos + 33 + name_len + (1 if (name_len % 2 == 0) else 0)
-                su_end = pos + rec_len
-                while su_off + 4 <= su_end:
-                    sig = bytes(data[su_off : su_off + 2])
-                    su_len = data[su_off + 2]
-                    if su_len < 4 or su_off + su_len > su_end:
+                visited.add(ext)
+                base = ext * 2048
+                if base >= iso_size:
+                    continue
+                read_len = min(size, iso_size - base)
+                f.seek(base)
+                buf = bytearray(f.read(read_len))
+                pos = 0
+                end = len(buf)
+                while pos < end:
+                    rec_len = buf[pos]
+                    if rec_len == 0:
+                        pos = ((pos // 2048) + 1) * 2048
+                        continue
+                    if pos + rec_len > end or rec_len < 34:
                         break
-                    if sig == b"TF" and su_len >= 5:
-                        tf_flags = data[su_off + 4]
-                        long_form = bool(tf_flags & 0x80)
-                        ts_size = 17 if long_form else 7
-                        ts_bytes = iso_dt if long_form else rec_dt
-                        t_off = su_off + 5
-                        while t_off + ts_size <= su_off + su_len:
-                            data[t_off : t_off + ts_size] = ts_bytes
-                            t_off += ts_size
-                    su_off += su_len
-                if (flags & 0x02) and file_id not in (b"\x00", b"\x01"):
-                    child_ext = int.from_bytes(data[pos + 2 : pos + 6], "little")
-                    child_size = int.from_bytes(data[pos + 10 : pos + 14], "little")
-                    queue.append((child_ext, child_size))
-                pos += rec_len
+                    # 7-byte Recording Date and Time at offset 18..25
+                    buf[pos + 18 : pos + 25] = rec_dt
+                    flags = buf[pos + 25]
+                    name_len = buf[pos + 32]
+                    file_id = buf[pos + 33 : pos + 33 + name_len]
+                    # System Use (Rock Ridge) area starts after File Identifier + optional pad byte
+                    su_off = pos + 33 + name_len + (1 if (name_len % 2 == 0) else 0)
+                    su_end = pos + rec_len
+                    while su_off + 4 <= su_end:
+                        sig = bytes(buf[su_off : su_off + 2])
+                        su_len = buf[su_off + 2]
+                        if su_len < 4 or su_off + su_len > su_end:
+                            break
+                        if sig == b"TF" and su_len >= 5:
+                            tf_flags = buf[su_off + 4]
+                            long_form = bool(tf_flags & 0x80)
+                            ts_size = 17 if long_form else 7
+                            ts_bytes = iso_dt if long_form else rec_dt
+                            t_off = su_off + 5
+                            while t_off + ts_size <= su_off + su_len:
+                                buf[t_off : t_off + ts_size] = ts_bytes
+                                t_off += ts_size
+                        su_off += su_len
+                    if (flags & 0x02) and file_id not in (b"\x00", b"\x01"):
+                        child_ext = int.from_bytes(buf[pos + 2 : pos + 6], "little")
+                        child_size = int.from_bytes(buf[pos + 10 : pos + 14], "little")
+                        queue.append((child_ext, child_size))
+                    pos += rec_len
+                f.seek(base)
+                f.write(buf)
 
-    for sector in range(16, 24):
-        base = sector * 2048
-        if base + 2048 > len(data) or data[base + 1 : base + 6] != b"CD001":
-            break
-        vd_type = data[base]
-        if vd_type == 0xFF:
-            break
-        if vd_type in (1, 2):
-            # Root Directory Record recording timestamp at offset 156 + 18..25
-            data[base + 156 + 18 : base + 156 + 25] = rec_dt
-            # Volume Creation (813..830), Modification (830..847), Effective (864..881)
-            data[base + 813 : base + 830] = iso_dt
-            data[base + 830 : base + 847] = iso_dt
-            data[base + 864 : base + 881] = iso_dt
-            root_ext = int.from_bytes(data[base + 156 + 2 : base + 156 + 6], "little")
-            root_size = int.from_bytes(data[base + 156 + 10 : base + 156 + 14], "little")
-            normalize_dir_tree(root_ext, root_size)
-
-    iso_path.write_bytes(data)
+        for sector in range(16, 24):
+            base = sector * 2048
+            if base + 2048 > iso_size:
+                break
+            f.seek(base)
+            vd = bytearray(f.read(2048))
+            if len(vd) < 2048 or vd[1:6] != b"CD001":
+                break
+            vd_type = vd[0]
+            if vd_type == 0xFF:
+                break
+            if vd_type in (1, 2):
+                # Root Directory Record recording timestamp at offset 156 + 18..25
+                vd[156 + 18 : 156 + 25] = rec_dt
+                # Volume Creation (813..830), Modification (830..847), Effective (864..881)
+                vd[813:830] = iso_dt
+                vd[830:847] = iso_dt
+                vd[864:881] = iso_dt
+                f.seek(base)
+                f.write(vd)
+                root_ext = int.from_bytes(vd[156 + 2 : 156 + 6], "little")
+                root_size = int.from_bytes(vd[156 + 10 : 156 + 14], "little")
+                normalize_dir_tree(root_ext, root_size)
 
 
 def build_efi_boot_image(
@@ -777,6 +789,17 @@ def _fix_eltorito_efi_sector_count(iso_path: Path, efi_img: Path) -> None:
             f.write(cat)
 
 
+def _sha256_file_stream(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def build_live_iso(
     esp_dir: Path,
     out_iso: Path,
@@ -786,6 +809,7 @@ def build_live_iso(
     extra_cmdline: str,
     volume_id: str,
     extra_iso_dir: Path | None = None,
+    payload_dir: Path | None = None,
     reuse_prebuilt_dist: bool = False,
     extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
     version: str = DEFAULT_VERSION,
@@ -849,13 +873,62 @@ def build_live_iso(
                 )
             shutil.copytree(extra_iso_dir, iso_root, symlinks=True, dirs_exist_ok=True)
 
+        if payload_dir is not None:
+            if not payload_dir.is_dir() or payload_dir.is_symlink():
+                raise FileNotFoundError(
+                    f"payload_dir must be a real directory: {payload_dir}"
+                )
+            dst_payload = iso_root / "payload"
+            if dst_payload.is_symlink():
+                raise ValueError("extra_iso_dir must not contain a symlink at 'payload'")
+            dst_payload.mkdir(parents=True, exist_ok=True)
+            copied_tarballs = 0
+            for entry in sorted(payload_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink():
+                    raise ValueError(
+                        f"payload_dir entry must not be a symlink: {entry}"
+                    )
+                if entry.is_file() and (
+                    entry.name.endswith(".tar.gz") or entry.name == "SHA256SUMS.txt"
+                ):
+                    dst = dst_payload / entry.name
+                    if dst.is_symlink():
+                        raise ValueError(f"refusing overwrite of symlink {dst}")
+                    shutil.copyfile(entry, dst)
+                    os.chmod(dst, 0o644)
+                    os.utime(dst, (build_epoch, build_epoch))
+                    if entry.name.endswith(".tar.gz"):
+                        copied_tarballs += 1
+                elif entry.is_dir() and entry.name == "pkgs":
+                    dst_pkgs = dst_payload / "pkgs"
+                    if dst_pkgs.is_symlink():
+                        raise ValueError("refusing symlink at payload/pkgs")
+                    dst_pkgs.mkdir(exist_ok=True)
+                    for pkg_entry in sorted(entry.iterdir(), key=lambda p: p.name):
+                        if pkg_entry.is_symlink():
+                            raise ValueError(
+                                f"payload_dir pkgs entry must not be a symlink: {pkg_entry}"
+                            )
+                        if pkg_entry.is_file() and pkg_entry.name.endswith(".tar.gz"):
+                            dst = dst_pkgs / pkg_entry.name
+                            if dst.is_symlink():
+                                raise ValueError(f"refusing overwrite of symlink {dst}")
+                            shutil.copyfile(pkg_entry, dst)
+                            os.chmod(dst, 0o644)
+                            os.utime(dst, (build_epoch, build_epoch))
+                            copied_tarballs += 1
+            if copied_tarballs == 0:
+                raise ValueError(
+                    f"payload_dir {payload_dir} contains no *.tar.gz rootfs artifacts"
+                )
+
         efi_img = iso_root / "efiboot.img"
         build_efi_boot_image(
             efi_img, staged_efi, staged_kernel, initramfs_cpio, cfg_file, build_epoch
         )
         build_iso_image(iso_root, out_iso, volume_id, build_epoch)
 
-        sha256 = hashlib.sha256(out_iso.read_bytes()).hexdigest()
+        sha256 = _sha256_file_stream(out_iso)
         return {
             "version": ver,
             "iso": str(out_iso),
@@ -891,6 +964,12 @@ def main() -> int:
     )
     parser.add_argument("--extra-iso-dir", type=Path, default=None)
     parser.add_argument(
+        "--payload-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of GNU/glibc *-rootfs.tar.gz + SHA256SUMS.txt to embed under ISO9660 /payload/ for offline installation",
+    )
+    parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
@@ -908,6 +987,7 @@ def main() -> int:
         extra_cmdline=args.extra_cmdline,
         volume_id=args.volume_id,
         extra_iso_dir=args.extra_iso_dir,
+        payload_dir=args.payload_dir,
         reuse_prebuilt_dist=args.dist is not None,
         version=args.version,
     )
