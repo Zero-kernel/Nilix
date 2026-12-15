@@ -15,7 +15,58 @@ struct ActiveOpCredEntry {
     fsgid: u32,
 }
 
-static ACTIVE_OP_CREDS: spin::Mutex<Vec<ActiveOpCredEntry>> = spin::Mutex::new(Vec::new());
+impl ActiveOpCredEntry {
+    const EMPTY: Self = Self {
+        pid: 0,
+        fsuid: 0,
+        fsgid: 0,
+    };
+}
+
+const ACTIVE_OP_CREDS_SHARDS: usize = 64;
+const ACTIVE_OP_CREDS_INLINE_CAP: usize = 4;
+
+struct ActiveOpCredsShardInner {
+    inline: [ActiveOpCredEntry; ACTIVE_OP_CREDS_INLINE_CAP],
+    inline_len: usize,
+    overflow: Vec<ActiveOpCredEntry>,
+}
+
+impl ActiveOpCredsShardInner {
+    const fn new() -> Self {
+        Self {
+            inline: [ActiveOpCredEntry::EMPTY; ACTIVE_OP_CREDS_INLINE_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct ActiveOpCredsShard {
+    inner: spin::Mutex<ActiveOpCredsShardInner>,
+}
+
+impl ActiveOpCredsShard {
+    const fn new() -> Self {
+        Self {
+            inner: spin::Mutex::new(ActiveOpCredsShardInner::new()),
+        }
+    }
+}
+
+/// 64 cache-line-padded shards keyed by Fibonacci-hashed PID so concurrent VFS
+/// pathname syscalls across SMP cores never contend on a single global mutex
+/// and perform zero heap allocation in the common case (`<= 4` concurrent
+/// entries per shard).
+static ACTIVE_OP_CREDS: [ActiveOpCredsShard; ACTIVE_OP_CREDS_SHARDS] =
+    [const { ActiveOpCredsShard::new() }; ACTIVE_OP_CREDS_SHARDS];
+
+#[inline]
+fn active_op_creds_shard(pid: kernel_core::ProcessId) -> &'static ActiveOpCredsShard {
+    let idx = ((pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    &ACTIVE_OP_CREDS[idx & (ACTIVE_OP_CREDS_SHARDS - 1)]
+}
 
 /// Look up the host-mapped `(fsuid, fsgid)` from the innermost active
 /// `OperationContext` for `pid`, avoiding re-entering credential reader locks
@@ -24,8 +75,13 @@ pub(crate) fn active_operation_creds(pid: kernel_core::ProcessId) -> Option<(u32
     if pid == 0 {
         return None;
     }
-    let table = ACTIVE_OP_CREDS.lock();
-    for entry in table.iter().rev() {
+    let shard = active_op_creds_shard(pid).inner.lock();
+    for entry in shard.overflow.iter().rev() {
+        if entry.pid == pid {
+            return Some((entry.fsuid, entry.fsgid));
+        }
+    }
+    for entry in shard.inline[..shard.inline_len].iter().rev() {
         if entry.pid == pid {
             return Some((entry.fsuid, entry.fsgid));
         }
@@ -45,10 +101,17 @@ impl ActiveOpCredsGuard {
         if pid == 0 {
             return Ok(Self::none());
         }
-        let mut table = ACTIVE_OP_CREDS.lock();
-        table.try_reserve(1).map_err(|_| FsError::NoMem)?;
-        // lint-fallible: PREALLOCATED(try_reserve(1) above)
-        table.push(ActiveOpCredEntry { pid, fsuid, fsgid });
+        let entry = ActiveOpCredEntry { pid, fsuid, fsgid };
+        let mut shard = active_op_creds_shard(pid).inner.lock();
+        if shard.overflow.is_empty() && shard.inline_len < ACTIVE_OP_CREDS_INLINE_CAP {
+            let idx = shard.inline_len;
+            shard.inline[idx] = entry;
+            shard.inline_len = idx + 1;
+        } else {
+            shard.overflow.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(try_reserve(1) above)
+            shard.overflow.push(entry);
+        }
         Ok(Self {
             pid,
             fsuid,
@@ -70,12 +133,25 @@ impl ActiveOpCredsGuard {
 impl Drop for ActiveOpCredsGuard {
     fn drop(&mut self) {
         if self.registered {
-            let mut table = ACTIVE_OP_CREDS.lock();
-            if let Some(pos) = table
+            let mut shard = active_op_creds_shard(self.pid).inner.lock();
+            if let Some(pos) = shard
+                .overflow
                 .iter()
                 .rposition(|e| e.pid == self.pid && e.fsuid == self.fsuid && e.fsgid == self.fsgid)
             {
-                table.remove(pos);
+                shard.overflow.remove(pos);
+                return;
+            }
+            if let Some(pos) = shard.inline[..shard.inline_len]
+                .iter()
+                .rposition(|e| e.pid == self.pid && e.fsuid == self.fsuid && e.fsgid == self.fsgid)
+            {
+                let last = shard.inline_len - 1;
+                if pos != last {
+                    shard.inline.copy_within((pos + 1)..=last, pos);
+                }
+                shard.inline[last] = ActiveOpCredEntry::EMPTY;
+                shard.inline_len = last;
             }
         }
     }
@@ -683,5 +759,46 @@ impl OperationContext {
             return Err(FsError::PermDenied);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_op_creds_sharded_nesting_inline_and_overflow_preserves_lifo() {
+        let pid = 0x55AA_1234;
+        assert_eq!(active_operation_creds(pid), None);
+
+        let g1 = ActiveOpCredsGuard::register(pid, 1001, 2001).expect("g1");
+        assert_eq!(active_operation_creds(pid), Some((1001, 2001)));
+
+        let g2 = ActiveOpCredsGuard::register(pid, 1002, 2002).expect("g2");
+        let g3 = ActiveOpCredsGuard::register(pid, 1003, 2003).expect("g3");
+        let g4 = ActiveOpCredsGuard::register(pid, 1004, 2004).expect("g4");
+        // 5th and 6th push into shard overflow while preserving LIFO order.
+        let g5 = ActiveOpCredsGuard::register(pid, 1005, 2005).expect("g5");
+        let g6 = ActiveOpCredsGuard::register(pid, 1006, 2006).expect("g6");
+        assert_eq!(active_operation_creds(pid), Some((1006, 2006)));
+
+        // Unrelated PID on a distinct shard does not interfere.
+        let other_pid = pid + 1;
+        let other = ActiveOpCredsGuard::register(other_pid, 777, 888).expect("other");
+        assert_eq!(active_operation_creds(other_pid), Some((777, 888)));
+        assert_eq!(active_operation_creds(pid), Some((1006, 2006)));
+
+        drop(g6);
+        assert_eq!(active_operation_creds(pid), Some((1005, 2005)));
+        drop(g5);
+        assert_eq!(active_operation_creds(pid), Some((1004, 2004)));
+        drop(g4);
+        drop(g3);
+        drop(g2);
+        assert_eq!(active_operation_creds(pid), Some((1001, 2001)));
+        drop(g1);
+        assert_eq!(active_operation_creds(pid), None);
+        drop(other);
+        assert_eq!(active_operation_creds(other_pid), None);
     }
 }

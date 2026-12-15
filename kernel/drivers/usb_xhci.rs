@@ -11,6 +11,7 @@
 
 use alloc::format;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// PCI class/subclass/prog-if for xHCI USB 3.x host controllers.
@@ -383,9 +384,47 @@ pub type XhciHidKeyForwarder = fn(usage_id: u8, pressed: bool);
 pub type XhciHidMouseForwarder = fn(endpoint_key: u16, dx: i8, dy: i8, wheel: i8, buttons: u8);
 pub type XhciHidTabletForwarder = fn(endpoint_key: u16, x: u16, y: u16, wheel: i8, buttons: u8);
 
-static XHCI_HID_KEY_FWD: Mutex<Option<XhciHidKeyForwarder>> = Mutex::new(None);
-static XHCI_HID_MOUSE_FWD: Mutex<Option<XhciHidMouseForwarder>> = Mutex::new(None);
-static XHCI_HID_TABLET_FWD: Mutex<Option<XhciHidTabletForwarder>> = Mutex::new(None);
+/// Lock-free function-pointer slots (0 = unregistered) so xHCI MSI hard-IRQs
+/// and timer fallback sweeps read HID forwarders without ever taking a spinlock.
+static XHCI_HID_KEY_FWD: AtomicUsize = AtomicUsize::new(0);
+static XHCI_HID_MOUSE_FWD: AtomicUsize = AtomicUsize::new(0);
+static XHCI_HID_TABLET_FWD: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn load_hid_key_fwd() -> Option<XhciHidKeyForwarder> {
+    let raw = XHCI_HID_KEY_FWD.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: `raw` was stored by `register_hid_evdev_forwarders` from a valid
+        // `XhciHidKeyForwarder` function pointer.
+        Some(unsafe { core::mem::transmute::<usize, XhciHidKeyForwarder>(raw) })
+    }
+}
+
+#[inline]
+fn load_hid_mouse_fwd() -> Option<XhciHidMouseForwarder> {
+    let raw = XHCI_HID_MOUSE_FWD.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: `raw` was stored by `register_hid_evdev_forwarders` from a valid
+        // `XhciHidMouseForwarder` function pointer.
+        Some(unsafe { core::mem::transmute::<usize, XhciHidMouseForwarder>(raw) })
+    }
+}
+
+#[inline]
+fn load_hid_tablet_fwd() -> Option<XhciHidTabletForwarder> {
+    let raw = XHCI_HID_TABLET_FWD.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: `raw` was stored by `register_hid_tablet_forwarder` from a valid
+        // `XhciHidTabletForwarder` function pointer.
+        Some(unsafe { core::mem::transmute::<usize, XhciHidTabletForwarder>(raw) })
+    }
+}
 
 /// Decoded QEMU USB HID absolute tablet report (`0627:0001`, 6-byte report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,7 +459,7 @@ pub fn decode_hid_usb_tablet(report: &[u8]) -> Option<HidTabletReport> {
 
 /// Register callback to forward USB HID absolute tablet reports into Linux `evdev`.
 pub fn register_hid_tablet_forwarder(tablet_fwd: XhciHidTabletForwarder) {
-    *XHCI_HID_TABLET_FWD.lock() = Some(tablet_fwd);
+    XHCI_HID_TABLET_FWD.store(tablet_fwd as usize, Ordering::Release);
 }
 
 #[derive(Clone, Copy)]
@@ -435,13 +474,30 @@ const MAX_HID_KEYBOARD_ENDPOINTS: usize = 32;
 static HID_KEYBOARD_STATES: Mutex<[Option<HidEndpointKbdState>; MAX_HID_KEYBOARD_ENDPOINTS]> =
     Mutex::new([None; MAX_HID_KEYBOARD_ENDPOINTS]);
 
+/// Acquire `HID_KEYBOARD_STATES` with local hardware interrupts disabled so
+/// process-context disconnect/dispatch paths cannot deadlock against an xHCI
+/// MSI interrupt arriving on the same CPU.
+#[inline]
+fn with_hid_keyboard_states<R>(
+    f: impl FnOnce(&mut [Option<HidEndpointKbdState>; MAX_HID_KEYBOARD_ENDPOINTS]) -> R,
+) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| f(&mut HID_KEYBOARD_STATES.lock()))
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f(&mut HID_KEYBOARD_STATES.lock())
+    }
+}
+
 /// Register callbacks to forward USB HID reports into Linux `evdev`.
 pub fn register_hid_evdev_forwarders(
     key_fwd: XhciHidKeyForwarder,
     mouse_fwd: XhciHidMouseForwarder,
 ) {
-    *XHCI_HID_KEY_FWD.lock() = Some(key_fwd);
-    *XHCI_HID_MOUSE_FWD.lock() = Some(mouse_fwd);
+    XHCI_HID_KEY_FWD.store(key_fwd as usize, Ordering::Release);
+    XHCI_HID_MOUSE_FWD.store(mouse_fwd as usize, Ordering::Release);
 }
 
 fn aggregate_keyboard_state(
@@ -482,9 +538,8 @@ pub fn dispatch_hid_keyboard_report_for(
         new_agg_mods,
         new_agg_keys,
         new_agg_len,
-    ) = {
-        let mut states = HID_KEYBOARD_STATES.lock();
-        let (pm, pk, pl) = aggregate_keyboard_state(&states);
+    ) = with_hid_keyboard_states(|states| {
+        let (pm, pk, pl) = aggregate_keyboard_state(states);
         let prev_ep_keys = if let Some(entry) = states
             .iter_mut()
             .flatten()
@@ -504,10 +559,10 @@ pub fn dispatch_hid_keyboard_report_for(
             }
             [0u8; 6]
         };
-        let (nm, nk, nl) = aggregate_keyboard_state(&states);
+        let (nm, nk, nl) = aggregate_keyboard_state(states);
         (pm, pk, pl, prev_ep_keys, nm, nk, nl)
-    };
-    let key_fwd = *XHCI_HID_KEY_FWD.lock();
+    });
+    let key_fwd = load_hid_key_fwd();
 
     // Emit modifier press/release transitions using aggregate modifier state (0xE0..=0xE7).
     if let Some(fwd) = key_fwd {
@@ -572,25 +627,28 @@ pub fn dispatch_hid_keyboard_report(report: &[u8]) -> Option<HidKeyboardReport> 
 /// `slot_id` and emit key-up transitions for any modifier or keycode no longer
 /// held on any remaining connected keyboard. Runs with zero heap allocation.
 pub fn disconnect_hid_keyboard_slot(slot_id: u8) {
-    let (prev_agg_mods, prev_agg_keys, prev_agg_len, new_agg_mods, new_agg_keys, new_agg_len) = {
-        let mut states = HID_KEYBOARD_STATES.lock();
-        let (pm, pk, pl) = aggregate_keyboard_state(&states);
-        let mut removed = false;
-        for slot in states.iter_mut() {
-            if let Some(entry) = *slot {
-                if ((entry.endpoint_key >> 8) as u8) == slot_id {
-                    *slot = None;
-                    removed = true;
+    let Some((prev_agg_mods, prev_agg_keys, prev_agg_len, new_agg_mods, new_agg_keys, new_agg_len)) =
+        with_hid_keyboard_states(|states| {
+            let (pm, pk, pl) = aggregate_keyboard_state(states);
+            let mut removed = false;
+            for slot in states.iter_mut() {
+                if let Some(entry) = *slot {
+                    if ((entry.endpoint_key >> 8) as u8) == slot_id {
+                        *slot = None;
+                        removed = true;
+                    }
                 }
             }
-        }
-        if !removed {
-            return;
-        }
-        let (nm, nk, nl) = aggregate_keyboard_state(&states);
-        (pm, pk, pl, nm, nk, nl)
+            if !removed {
+                return None;
+            }
+            let (nm, nk, nl) = aggregate_keyboard_state(states);
+            Some((pm, pk, pl, nm, nk, nl))
+        })
+    else {
+        return;
     };
-    let Some(fwd) = *XHCI_HID_KEY_FWD.lock() else {
+    let Some(fwd) = load_hid_key_fwd() else {
         return;
     };
     let released_mods = prev_agg_mods & !new_agg_mods;
@@ -614,7 +672,7 @@ pub fn disconnect_hid_keyboard_slot(slot_id: u8) {
 /// fall back to the legacy pointer ring when no aggregator is registered.
 pub fn dispatch_hid_mouse_report_for(endpoint_key: u16, report: &[u8]) -> Option<HidMouseReport> {
     let parsed = decode_hid_boot_mouse(report)?;
-    if let Some(fwd) = *XHCI_HID_MOUSE_FWD.lock() {
+    if let Some(fwd) = load_hid_mouse_fwd() {
         fwd(
             endpoint_key,
             parsed.dx,
@@ -642,7 +700,7 @@ pub fn dispatch_hid_mouse_report(report: &[u8]) -> Option<HidMouseReport> {
 /// and forward into the registered `evdev` aggregator.
 pub fn dispatch_hid_tablet_report_for(endpoint_key: u16, report: &[u8]) -> Option<HidTabletReport> {
     let parsed = decode_hid_usb_tablet(report)?;
-    if let Some(fwd) = *XHCI_HID_TABLET_FWD.lock() {
+    if let Some(fwd) = load_hid_tablet_fwd() {
         fwd(
             endpoint_key,
             parsed.x,
@@ -708,5 +766,43 @@ mod tests {
         csw_raw[4..8].copy_from_slice(&0xABCDu32.to_le_bytes());
         let csw = decode_msc_csw(&csw_raw).unwrap();
         assert_eq!((csw.tag, csw.data_residue, csw.status), (0xABCD, 0, 0));
+    }
+
+    #[test]
+    fn xhci_lockfree_hid_forwarders_and_keyboard_disconnect() {
+        use core::sync::atomic::AtomicU64;
+        static KEY_EVENTS: AtomicU64 = AtomicU64::new(0);
+        static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
+        static TABLET_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+        fn on_key(_usage: u8, _pressed: bool) {
+            KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_mouse(_ep: u16, _dx: i8, _dy: i8, _w: i8, _b: u8) {
+            MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_tablet(_ep: u16, _x: u16, _y: u16, _w: i8, _b: u8) {
+            TABLET_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        register_hid_evdev_forwarders(on_key, on_mouse);
+        register_hid_tablet_forwarder(on_tablet);
+
+        // Press 'a' on slot 7, dci 3 -> 1 key-down event, then disconnect -> 1 key-up event.
+        assert!(
+            dispatch_hid_keyboard_report_for((7u16 << 8) | 3, &[0, 0, 0x04, 0, 0, 0, 0, 0])
+                .is_some()
+        );
+        disconnect_hid_keyboard_slot(7);
+        assert!(KEY_EVENTS.load(Ordering::Relaxed) >= 2);
+
+        // Mouse and tablet reports dispatch lock-free through AtomicUsize forwarders.
+        assert!(dispatch_hid_mouse_report_for(0x0203, &[0x01, 4, 2, 0]).is_some());
+        assert_eq!(MOUSE_EVENTS.load(Ordering::Relaxed), 1);
+
+        assert!(
+            dispatch_hid_tablet_report_for(0x0303, &[0x01, 0x10, 0x20, 0x30, 0x40, 0]).is_some()
+        );
+        assert_eq!(TABLET_EVENTS.load(Ordering::Relaxed), 1);
     }
 }

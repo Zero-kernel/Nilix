@@ -264,7 +264,7 @@ impl WaitQueue {
         &self,
         pid: Option<ProcessId>,
     ) -> Result<PreparedWaitQueueCapacity, AdmittedAllocError> {
-        let (class, len, capacity, already_queued) = interrupts::without_interrupts(|| {
+        let (class, len, capacity, already_queued) = {
             let waiters = self.waiters.lock();
             (
                 waiters.class(),
@@ -272,7 +272,7 @@ impl WaitQueue {
                 waiters.capacity(),
                 pid.is_some_and(|pid| waiters.iter().any(|&(queued, _)| queued == pid)),
             )
-        });
+        };
         let prepared = if already_queued {
             None
         } else {
@@ -397,7 +397,7 @@ impl WaitQueue {
     }
 
     fn reclaim_empty_waiter_capacity(&self) {
-        let retired = interrupts::without_interrupts(|| self.waiters.lock().take_empty_capacity());
+        let retired = self.waiters.lock().take_empty_capacity();
         drop(retired);
     }
 
@@ -593,7 +593,12 @@ impl WaitQueue {
             };
             debug_assert_eq!(capacity.queue.pid, Some(pid));
 
-            let attempt = interrupts::without_interrupts(|| {
+            // `self.waiters` is process-context-only (timer IRQ only touches
+            // `TIMED_WAITERS`), so keep hardware interrupts enabled across
+            // `self.waiters.lock()`, `check()`, and `process.lock()` to avoid
+            // blocking SMP TLB shootdown IPIs. Only the leaf `TIMED_WAITERS`
+            // critical section below runs under `without_interrupts`.
+            let attempt = (|| {
                 if self.closed.load(Ordering::Relaxed) {
                     return ArmAttempt::Complete(Ok(PrepareWait::Immediate(WaitOutcome::Closed)));
                 }
@@ -629,15 +634,14 @@ impl WaitQueue {
                         )));
                     }
 
-                    {
+                    let timer_armed = interrupts::without_interrupts(|| {
                         let mut timers = TIMED_WAITERS.lock();
                         let timer_pos = timers.iter().position(|timer| timer.pid == pid);
                         if timer_pos.is_none()
                             && !Self::ensure_timer_capacity_locked(&mut timers, &mut capacity)
                         {
-                            Self::retire_empty_queue_locked(&mut queue, &mut capacity.queue);
                             Self::retire_empty_timer_locked(&mut timers, &mut capacity);
-                            return ArmAttempt::RetryCapacity;
+                            return false;
                         }
 
                         let timer = TimedWaiter {
@@ -653,6 +657,11 @@ impl WaitQueue {
                                 panic!("RF180-42 timer capacity vanished under lock")
                             });
                         }
+                        true
+                    });
+                    if !timer_armed {
+                        Self::retire_empty_queue_locked(&mut queue, &mut capacity.queue);
+                        return ArmAttempt::RetryCapacity;
                     }
 
                     if let Some(pos) = queue_pos {
@@ -702,7 +711,7 @@ impl WaitQueue {
                         killable,
                     })))
                 }
-            });
+            })();
 
             // Detached prepared/retired allocations are destroyed only after
             // IRQs and every live queue/timer/PCB lock have been released.
@@ -808,9 +817,7 @@ impl WaitQueue {
             || process::wait_should_abort(ticket.pid)
             || (!ticket.killable && kernel_core::signal::has_deliverable_signal(ticket.pid))
         {
-            interrupts::without_interrupts(|| {
-                self.remove_waiter_exact(ticket.pid, ticket.generation);
-            });
+            self.remove_waiter_exact(ticket.pid, ticket.generation);
             if ticket.wait_seq.is_some() {
                 self.consume_timeout_flag(ticket.pid, ticket.generation);
             }
@@ -818,9 +825,7 @@ impl WaitQueue {
         } else if ticket.wait_seq.is_some()
             && self.consume_timeout_flag(ticket.pid, ticket.generation)
         {
-            interrupts::without_interrupts(|| {
-                self.remove_waiter_exact(ticket.pid, ticket.generation);
-            });
+            self.remove_waiter_exact(ticket.pid, ticket.generation);
             WaitOutcome::TimedOut
         } else {
             WaitOutcome::Woken
@@ -848,14 +853,14 @@ impl WaitQueue {
 
     /// Remove stale entries for an exiting process.
     pub fn cleanup_for_pid(&self, pid: ProcessId) {
-        interrupts::without_interrupts(|| {
+        {
             let mut waiters = self.waiters.lock();
             waiters.retain_capacity(|&(p, _)| p != pid);
             self.queued_len.store(waiters.len(), Ordering::Release);
             // No `timed_out` map to prune — the per-PCB `wq_timeout_marker`
             // dies with the PCB. The `waiters` membership retain stays (a stale
             // deque entry for a dead PID is still reachable by `wake_one`/`wake_n`).
-        });
+        }
         self.reclaim_empty_waiter_capacity();
     }
 
@@ -867,7 +872,7 @@ impl WaitQueue {
     ///   different generation (successor already published → leave its entries).
     pub fn cleanup_for_identity(&self, pid: ProcessId, generation: u64) {
         let live_gen = process::get_process(pid).map(|p| p.lock().generation);
-        interrupts::without_interrupts(|| {
+        {
             let mut waiters = self.waiters.lock();
             waiters.retain_capacity(|&(p, entry_gen)| {
                 if p != pid {
@@ -887,7 +892,7 @@ impl WaitQueue {
                 }
             });
             self.queued_len.store(waiters.len(), Ordering::Release);
-        });
+        }
         self.reclaim_empty_waiter_capacity();
     }
 
@@ -923,28 +928,26 @@ impl WaitQueue {
 
     #[inline(never)]
     fn wake_one_locked(&self) -> Option<ProcessId> {
-        interrupts::without_interrupts(|| {
-            let mut waiters = self.waiters.lock();
-            while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
-                self.queued_len.store(waiters.len(), Ordering::Release);
-                if let Some(proc_arc) = process::get_process(pid) {
-                    let mut proc = proc_arc.lock();
-                    if proc.state != ProcessState::Blocked {
+        let mut waiters = self.waiters.lock();
+        while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+            self.queued_len.store(waiters.len(), Ordering::Release);
+            if let Some(proc_arc) = process::get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc.state != ProcessState::Blocked {
+                    continue;
+                }
+                if is_process_generation_stamp(entry_gen) {
+                    let stamped = unstamp_process_generation(entry_gen);
+                    if stamped != proc.generation {
+                        // Stale recycled-PID entry — drop, do not ready.
                         continue;
                     }
-                    if is_process_generation_stamp(entry_gen) {
-                        let stamped = unstamp_process_generation(entry_gen);
-                        if stamped != proc.generation {
-                            // Stale recycled-PID entry — drop, do not ready.
-                            continue;
-                        }
-                    }
-                    proc.enter_ready_at(kernel_core::get_ticks());
-                    return Some(pid);
                 }
+                proc.enter_ready_at(kernel_core::get_ticks());
+                return Some(pid);
             }
-            None
-        })
+        }
+        None
     }
 
     /// 唤醒等待队列中的所有进程
@@ -968,32 +971,30 @@ impl WaitQueue {
 
     #[inline(never)]
     fn wake_all_locked(&self) -> usize {
-        interrupts::without_interrupts(|| {
-            let mut waiters = self.waiters.lock();
-            let mut woken = 0usize;
+        let mut waiters = self.waiters.lock();
+        let mut woken = 0usize;
 
-            while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
-                // No PID-only timer cancel here.
-                // process-generation identity gate (same as wake_one).
-                if let Some(proc_arc) = process::get_process(pid) {
-                    let mut proc = proc_arc.lock();
-                    if proc.state != ProcessState::Blocked {
+        while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+            // No PID-only timer cancel here.
+            // process-generation identity gate (same as wake_one).
+            if let Some(proc_arc) = process::get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc.state != ProcessState::Blocked {
+                    continue;
+                }
+                if is_process_generation_stamp(entry_gen) {
+                    let stamped = unstamp_process_generation(entry_gen);
+                    if stamped != proc.generation {
                         continue;
                     }
-                    if is_process_generation_stamp(entry_gen) {
-                        let stamped = unstamp_process_generation(entry_gen);
-                        if stamped != proc.generation {
-                            continue;
-                        }
-                    }
-                    proc.enter_ready_at(kernel_core::get_ticks());
-                    woken += 1;
                 }
+                proc.enter_ready_at(kernel_core::get_ticks());
+                woken += 1;
             }
-            self.queued_len.store(waiters.len(), Ordering::Release);
+        }
+        self.queued_len.store(waiters.len(), Ordering::Release);
 
-            woken
-        })
+        woken
     }
 
     /// 唤醒等待队列中的最多 n 个进程
@@ -1012,36 +1013,34 @@ impl WaitQueue {
             return 0;
         }
 
-        interrupts::without_interrupts(|| {
-            let mut waiters = self.waiters.lock();
-            let mut woken = 0;
+        let mut waiters = self.waiters.lock();
+        let mut woken = 0;
 
-            while woken < n {
-                if let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
-                    self.queued_len.store(waiters.len(), Ordering::Release);
-                    // No PID-only timer cancel here.
-                    // process-generation identity gate.
-                    if let Some(proc_arc) = process::get_process(pid) {
-                        let mut proc = proc_arc.lock();
-                        if proc.state != ProcessState::Blocked {
+        while woken < n {
+            if let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+                self.queued_len.store(waiters.len(), Ordering::Release);
+                // No PID-only timer cancel here.
+                // process-generation identity gate.
+                if let Some(proc_arc) = process::get_process(pid) {
+                    let mut proc = proc_arc.lock();
+                    if proc.state != ProcessState::Blocked {
+                        continue;
+                    }
+                    if is_process_generation_stamp(entry_gen) {
+                        let stamped = unstamp_process_generation(entry_gen);
+                        if stamped != proc.generation {
                             continue;
                         }
-                        if is_process_generation_stamp(entry_gen) {
-                            let stamped = unstamp_process_generation(entry_gen);
-                            if stamped != proc.generation {
-                                continue;
-                            }
-                        }
-                        proc.enter_ready_at(kernel_core::get_ticks());
-                        woken += 1;
                     }
-                } else {
-                    break;
+                    proc.enter_ready_at(kernel_core::get_ticks());
+                    woken += 1;
                 }
+            } else {
+                break;
             }
+        }
 
-            woken
-        })
+        woken
     }
 
     /// PI: 唤醒指定的等待者（如果存在）
@@ -1071,35 +1070,33 @@ impl WaitQueue {
     /// the task's wake mark: a wait that the task starts later clears the mark
     /// before it arms under this same lock, so a late wake cannot end it.
     pub fn wake_specific_if(&self, pid: ProcessId, still_wanted: impl FnOnce() -> bool) -> bool {
-        interrupts::without_interrupts(|| {
-            let mut waiters = self.waiters.lock();
-            if !still_wanted() {
-                return false;
-            }
-            if let Some(pos) = waiters.iter().position(|&(p, _)| p == pid) {
-                let entry_gen = waiters[pos].1;
-                waiters.remove_retaining_capacity(pos);
-                self.queued_len.store(waiters.len(), Ordering::Release);
-                // No PID-only timer cancel here.
-                // process-generation identity gate.
-                if let Some(proc_arc) = process::get_process(pid) {
-                    let mut proc = proc_arc.lock();
-                    if proc.state != ProcessState::Blocked {
+        let mut waiters = self.waiters.lock();
+        if !still_wanted() {
+            return false;
+        }
+        if let Some(pos) = waiters.iter().position(|&(p, _)| p == pid) {
+            let entry_gen = waiters[pos].1;
+            waiters.remove_retaining_capacity(pos);
+            self.queued_len.store(waiters.len(), Ordering::Release);
+            // No PID-only timer cancel here.
+            // process-generation identity gate.
+            if let Some(proc_arc) = process::get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc.state != ProcessState::Blocked {
+                    return false;
+                }
+                if is_process_generation_stamp(entry_gen) {
+                    let stamped = unstamp_process_generation(entry_gen);
+                    if stamped != proc.generation {
                         return false;
                     }
-                    if is_process_generation_stamp(entry_gen) {
-                        let stamped = unstamp_process_generation(entry_gen);
-                        if stamped != proc.generation {
-                            return false;
-                        }
-                    }
-                    proc.enter_ready_at(kernel_core::get_ticks());
                 }
-                true
-            } else {
-                false
+                proc.enter_ready_at(kernel_core::get_ticks());
             }
-        })
+            true
+        } else {
+            false
+        }
     }
 
     /// Identity-preserving variant of [`Self::wake_specific_if`] that returns
@@ -1111,30 +1108,28 @@ impl WaitQueue {
         pid: ProcessId,
         still_wanted: impl FnOnce() -> bool,
     ) -> Option<u64> {
-        interrupts::without_interrupts(|| {
-            let mut waiters = self.waiters.lock();
-            if !still_wanted() {
+        let mut waiters = self.waiters.lock();
+        if !still_wanted() {
+            return None;
+        }
+        let pos = waiters.iter().position(|&(p, _)| p == pid)?;
+        let entry_gen = waiters[pos].1;
+        waiters.remove_retaining_capacity(pos);
+        self.queued_len.store(waiters.len(), Ordering::Release);
+        let proc_arc = process::get_process(pid)?;
+        let mut proc = proc_arc.lock();
+        if proc.state != ProcessState::Blocked {
+            return None;
+        }
+        if is_process_generation_stamp(entry_gen) {
+            let stamped = unstamp_process_generation(entry_gen);
+            if stamped != proc.generation {
                 return None;
             }
-            let pos = waiters.iter().position(|&(p, _)| p == pid)?;
-            let entry_gen = waiters[pos].1;
-            waiters.remove_retaining_capacity(pos);
-            self.queued_len.store(waiters.len(), Ordering::Release);
-            let proc_arc = process::get_process(pid)?;
-            let mut proc = proc_arc.lock();
-            if proc.state != ProcessState::Blocked {
-                return None;
-            }
-            if is_process_generation_stamp(entry_gen) {
-                let stamped = unstamp_process_generation(entry_gen);
-                if stamped != proc.generation {
-                    return None;
-                }
-            }
-            let generation = proc.generation;
-            proc.enter_ready_at(kernel_core::get_ticks());
-            Some(generation)
-        })
+        }
+        let generation = proc.generation;
+        proc.enter_ready_at(kernel_core::get_ticks());
+        Some(generation)
     }
 
     /// 检查等待队列是否为空
@@ -1210,55 +1205,54 @@ impl WaitQueue {
         };
 
         let _arming = ArmingGuard::enter(&self.arming);
-        interrupts::without_interrupts(|| {
-            let mut waiters = self.waiters.lock();
-            if self.closed.load(Ordering::Relaxed) {
-                Self::retire_empty_queue_locked(&mut waiters, capacity);
-                return PrepareToWaitCapacityOutcome::Prepared(false);
-            }
+        let proc_arc = process::get_process(pid);
+        let mut waiters = self.waiters.lock();
+        if self.closed.load(Ordering::Relaxed) {
+            Self::retire_empty_queue_locked(&mut waiters, capacity);
+            return PrepareToWaitCapacityOutcome::Prepared(false);
+        }
 
-            if let Some(entry) = waiters.iter_mut().find(|(queued, _)| *queued == pid) {
-                if let Some(proc_arc) = process::get_process(pid) {
-                    let mut proc = proc_arc.lock();
-                    if kernel_core::signal::should_abort_pending_block(&proc) {
-                        waiters.retain_capacity(|&(queued, _)| queued != pid);
-                        self.queued_len.store(waiters.len(), Ordering::Release);
-                        Self::retire_empty_queue_locked(&mut waiters, capacity);
-                        return PrepareToWaitCapacityOutcome::Prepared(false);
-                    }
-                    entry.1 = stamp_process_generation(proc.generation);
-                    if proc.state != ProcessState::Blocked {
-                        proc.enter_blocked_at(kernel_core::get_ticks());
-                    }
-                    return PrepareToWaitCapacityOutcome::Prepared(true);
+        if let Some(entry) = waiters.iter_mut().find(|(queued, _)| *queued == pid) {
+            if let Some(proc_arc) = proc_arc {
+                let mut proc = proc_arc.lock();
+                if kernel_core::signal::should_abort_pending_block(&proc) {
+                    waiters.retain_capacity(|&(queued, _)| queued != pid);
+                    self.queued_len.store(waiters.len(), Ordering::Release);
+                    Self::retire_empty_queue_locked(&mut waiters, capacity);
+                    return PrepareToWaitCapacityOutcome::Prepared(false);
                 }
-                waiters.retain_capacity(|&(queued, _)| queued != pid);
-                self.queued_len.store(waiters.len(), Ordering::Release);
-                Self::retire_empty_queue_locked(&mut waiters, capacity);
-                return PrepareToWaitCapacityOutcome::Prepared(false);
+                entry.1 = stamp_process_generation(proc.generation);
+                if proc.state != ProcessState::Blocked {
+                    proc.enter_blocked_at(kernel_core::get_ticks());
+                }
+                return PrepareToWaitCapacityOutcome::Prepared(true);
             }
-
-            if !Self::ensure_queue_capacity_locked(&mut waiters, capacity) {
-                return PrepareToWaitCapacityOutcome::RetryCapacity;
-            }
-
-            let Some(proc_arc) = process::get_process(pid) else {
-                Self::retire_empty_queue_locked(&mut waiters, capacity);
-                return PrepareToWaitCapacityOutcome::Prepared(false);
-            };
-            let mut proc = proc_arc.lock();
-            if kernel_core::signal::should_abort_pending_block(&proc) {
-                Self::retire_empty_queue_locked(&mut waiters, capacity);
-                return PrepareToWaitCapacityOutcome::Prepared(false);
-            }
-            let generation = stamp_process_generation(proc.generation);
-            waiters
-                .push_back_reserved((pid, generation))
-                .unwrap_or_else(|_| panic!("RF180-42 queue capacity vanished under lock"));
+            waiters.retain_capacity(|&(queued, _)| queued != pid);
             self.queued_len.store(waiters.len(), Ordering::Release);
-            proc.enter_blocked_at(kernel_core::get_ticks());
-            PrepareToWaitCapacityOutcome::Prepared(true)
-        })
+            Self::retire_empty_queue_locked(&mut waiters, capacity);
+            return PrepareToWaitCapacityOutcome::Prepared(false);
+        }
+
+        if !Self::ensure_queue_capacity_locked(&mut waiters, capacity) {
+            return PrepareToWaitCapacityOutcome::RetryCapacity;
+        }
+
+        let Some(proc_arc) = proc_arc else {
+            Self::retire_empty_queue_locked(&mut waiters, capacity);
+            return PrepareToWaitCapacityOutcome::Prepared(false);
+        };
+        let mut proc = proc_arc.lock();
+        if kernel_core::signal::should_abort_pending_block(&proc) {
+            Self::retire_empty_queue_locked(&mut waiters, capacity);
+            return PrepareToWaitCapacityOutcome::Prepared(false);
+        }
+        let generation = stamp_process_generation(proc.generation);
+        waiters
+            .push_back_reserved((pid, generation))
+            .unwrap_or_else(|_| panic!("RF180-42 queue capacity vanished under lock"));
+        self.queued_len.store(waiters.len(), Ordering::Release);
+        proc.enter_blocked_at(kernel_core::get_ticks());
+        PrepareToWaitCapacityOutcome::Prepared(true)
     }
 
     /// Z-11 fix: 完成等待（实际阻塞）
@@ -1305,7 +1299,8 @@ impl WaitQueue {
             None => return false,
         };
 
-        let removed = interrupts::without_interrupts(|| {
+        let proc_arc = process::get_process(pid);
+        let removed = {
             let mut waiters = self.waiters.lock();
 
             // 从队列中移除当前进程
@@ -1328,7 +1323,7 @@ impl WaitQueue {
                 // Every legacy caller cancels immediately after
                 // prepare_to_wait (state IS Blocked), so their behavior is
                 // byte-identical.
-                if let Some(proc_arc) = process::get_process(pid) {
+                if let Some(proc_arc) = proc_arc {
                     let mut proc = proc_arc.lock();
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(kernel_core::get_ticks());
@@ -1339,7 +1334,7 @@ impl WaitQueue {
             } else {
                 false
             }
-        });
+        };
         self.reclaim_empty_waiter_capacity();
         removed
     }

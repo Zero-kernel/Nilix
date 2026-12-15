@@ -456,13 +456,13 @@ pub struct EpollSub {
     has_weak: bool,
 }
 
-const EPOLL_FAST_SUB_SLOTS: usize = 16;
+const EPOLL_FAST_SUB_SLOTS: usize = 32;
 
 struct EpollSubTable {
     /// Fixed `.bss` inline slots for single-subscriber wait keys (zero heap
     /// allocation/free on `epoll_ctl(ADD)`/`epoll_ctl(DEL)`).
     fast: [Option<(WaitKey, EpollSub)>; EPOLL_FAST_SUB_SLOTS],
-    /// Overflow map for keys with >1 distinct subscriber or when all 16 fast
+    /// Overflow map for keys with >1 distinct subscriber or when all 32 fast
     /// slots are occupied. Invariant: any `WaitKey` lives in at most one of
     /// `fast` or `overflow`.
     overflow: AdmittedMap<WaitKey, AdmittedVec<EpollSub>>,
@@ -521,10 +521,17 @@ pub fn subscribe_epoll_with_weak(
     ep: alloc::sync::Weak<crate::epoll::EpollInstance>,
     has_weak: bool,
 ) -> Result<(), SyscallError> {
-    with_irq_disabled(|| {
+    enum FastPathOutcome {
+        Done,
+        NeedOverflow { sub: EpollSub, min_vec_cap: usize },
+    }
+
+    // Phase 1: allocation-free fast path under `with_irq_disabled` (existing
+    // match, free inline fast slot, or overflow vec with spare capacity).
+    // Never invokes the global heap allocator with IF=0.
+    let fast_res = with_irq_disabled(|| -> Result<FastPathOutcome, SyscallError> {
         let mut table = EPOLL_SUBSCRIBERS.write();
 
-        // 1. Check inline fast slots first.
         let mut free_idx: Option<usize> = None;
         let mut fast_match_idx: Option<usize> = None;
         for (i, slot) in table.fast.iter_mut().enumerate() {
@@ -532,7 +539,7 @@ pub fn subscribe_epoll_with_weak(
                 Some((k, sub)) if *k == key => {
                     if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
                         sub.ref_count = sub.ref_count.checked_add(1).ok_or(SyscallError::ENOMEM)?;
-                        return Ok(());
+                        return Ok(FastPathOutcome::Done);
                     }
                     fast_match_idx = Some(i);
                     break;
@@ -552,35 +559,37 @@ pub fn subscribe_epoll_with_weak(
             has_weak,
         };
 
-        if let Some(idx) = fast_match_idx {
-            // Second distinct subscriber on the same key: promote both to overflow.
-            let mut vec = AdmittedVec::new(HeapClass::SocketObject);
-            let existing = table.fast[idx].as_ref().unwrap().1.clone();
-            vec.try_push(existing).map_err(|_| SyscallError::ENOMEM)?;
-            vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
-            table
-                .overflow
-                .try_insert(key, vec)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            table.fast[idx] = None;
-        } else if let Some(vec) = table.overflow.get_mut(&key) {
+        if fast_match_idx.is_some() {
+            return Ok(FastPathOutcome::NeedOverflow {
+                sub: new_sub,
+                min_vec_cap: 2,
+            });
+        }
+
+        if let Some(vec) = table.overflow.get_mut(&key) {
             for sub in vec.as_mut_slice() {
                 if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
                     sub.ref_count = sub.ref_count.checked_add(1).ok_or(SyscallError::ENOMEM)?;
-                    return Ok(());
+                    return Ok(FastPathOutcome::Done);
                 }
             }
-            vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
+            if vec.len() < vec.capacity() {
+                vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
+            } else {
+                let min_vec_cap = vec.len().saturating_add(1);
+                return Ok(FastPathOutcome::NeedOverflow {
+                    sub: new_sub,
+                    min_vec_cap,
+                });
+            }
         } else if let Some(idx) = free_idx {
             // Common 1-subscriber case: zero heap allocation.
             table.fast[idx] = Some((key, new_sub));
         } else {
-            let mut vec = AdmittedVec::new(HeapClass::SocketObject);
-            vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
-            table
-                .overflow
-                .try_insert(key, vec)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            return Ok(FastPathOutcome::NeedOverflow {
+                sub: new_sub,
+                min_vec_cap: 2,
+            });
         }
 
         let _ = ACTIVE_EPOLL_SUBS
@@ -589,8 +598,216 @@ pub fn subscribe_epoll_with_weak(
             let _ = NESTED_EPOLL_SUBS
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
         }
-        Ok(())
-    })
+        Ok(FastPathOutcome::Done)
+    })?;
+
+    let FastPathOutcome::NeedOverflow {
+        sub: new_sub,
+        min_vec_cap,
+    } = fast_res
+    else {
+        return Ok(());
+    };
+
+    // Phase 2: slow overflow path runs with IF=1 (never allocates under IF=0).
+    // Pre-allocate the `AdmittedVec` outside `EPOLL_SUBSCRIBERS.write()` so the
+    // write lock only guards the brief table update. `try_notify_wait_key` uses
+    // non-blocking `try_read()`, so taking `EPOLL_SUBSCRIBERS.write()` with IF=1
+    // cannot deadlock against IRQ/deferred readers.
+    let mut prepared_vec = AdmittedVec::new(HeapClass::SocketObject);
+    prepared_vec
+        .try_reserve_exact(min_vec_cap.max(2))
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let mut unused_vec: Option<AdmittedVec<EpollSub>> = Some(prepared_vec);
+    let mut deferred_drop_sub: Option<EpollSub> = None;
+    let result: Result<(), SyscallError> = {
+        let mut table = EPOLL_SUBSCRIBERS.write();
+
+        let mut free_idx: Option<usize> = None;
+        let mut fast_match_idx: Option<usize> = None;
+        let mut already_done = false;
+        let mut op_err: Option<SyscallError> = None;
+
+        for (i, slot) in table.fast.iter_mut().enumerate() {
+            match slot {
+                Some((k, sub)) if *k == key => {
+                    if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
+                        match sub.ref_count.checked_add(1) {
+                            Some(next) => {
+                                sub.ref_count = next;
+                                already_done = true;
+                            }
+                            None => op_err = Some(SyscallError::ENOMEM),
+                        }
+                        break;
+                    }
+                    fast_match_idx = Some(i);
+                    break;
+                }
+                None if free_idx.is_none() => {
+                    free_idx = Some(i);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(err) = op_err {
+            deferred_drop_sub = Some(new_sub);
+            Err(err)
+        } else if already_done {
+            deferred_drop_sub = Some(new_sub);
+            Ok(())
+        } else if let Some(idx) = fast_match_idx {
+            if table.overflow.try_reserve(1).is_err() {
+                deferred_drop_sub = Some(new_sub);
+                Err(SyscallError::ENOMEM)
+            } else {
+                let mut vec = unused_vec.take().unwrap();
+                let existing = table.fast[idx].as_ref().unwrap().1.clone();
+                if vec.try_push(existing).is_err() {
+                    unused_vec = Some(vec);
+                    deferred_drop_sub = Some(new_sub);
+                    Err(SyscallError::ENOMEM)
+                } else if vec.try_push(new_sub).is_err() {
+                    unused_vec = Some(vec);
+                    Err(SyscallError::ENOMEM)
+                } else {
+                    match table.overflow.insert_unique_reserved(key, vec) {
+                        Ok(()) => {
+                            table.fast[idx] = None;
+                            let _ = ACTIVE_EPOLL_SUBS.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |c| c.checked_add(1),
+                            );
+                            if matches!(key, WaitKey::Epoll(_)) {
+                                let _ = NESTED_EPOLL_SUBS.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |c| c.checked_add(1),
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err((_k, rejected_vec)) => {
+                            unused_vec = Some(rejected_vec);
+                            Err(SyscallError::ENOMEM)
+                        }
+                    }
+                }
+            }
+        } else if let Some(vec) = table.overflow.get_mut(&key) {
+            let mut matched = false;
+            for sub in vec.as_mut_slice() {
+                if sub.epoll_id == epoll_id && sub.exclusive == exclusive {
+                    match sub.ref_count.checked_add(1) {
+                        Some(next) => {
+                            sub.ref_count = next;
+                            matched = true;
+                        }
+                        None => op_err = Some(SyscallError::ENOMEM),
+                    }
+                    break;
+                }
+            }
+            if let Some(err) = op_err {
+                deferred_drop_sub = Some(new_sub);
+                Err(err)
+            } else if matched {
+                deferred_drop_sub = Some(new_sub);
+                Ok(())
+            } else {
+                let pushed = if vec.len() < vec.capacity() {
+                    vec.try_push(new_sub).is_ok()
+                } else if unused_vec
+                    .as_ref()
+                    .is_some_and(|pv| pv.capacity() > vec.len())
+                {
+                    // Swap in the pre-allocated backing and retire the old
+                    // backing into `unused_vec` so deallocation runs AFTER
+                    // `EPOLL_SUBSCRIBERS.write()` drops.
+                    let mut replacement = unused_vec.take().unwrap();
+                    let mut copy_ok = true;
+                    for sub in vec.as_slice() {
+                        if replacement.try_push(sub.clone()).is_err() {
+                            copy_ok = false;
+                            break;
+                        }
+                    }
+                    if copy_ok && replacement.try_push(new_sub).is_ok() {
+                        core::mem::swap(vec, &mut replacement);
+                        unused_vec = Some(replacement);
+                        true
+                    } else {
+                        unused_vec = Some(replacement);
+                        false
+                    }
+                } else {
+                    vec.try_push(new_sub).is_ok()
+                };
+                if pushed {
+                    let _ =
+                        ACTIVE_EPOLL_SUBS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                            c.checked_add(1)
+                        });
+                    if matches!(key, WaitKey::Epoll(_)) {
+                        let _ = NESTED_EPOLL_SUBS.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |c| c.checked_add(1),
+                        );
+                    }
+                    Ok(())
+                } else {
+                    Err(SyscallError::ENOMEM)
+                }
+            }
+        } else if let Some(idx) = free_idx {
+            table.fast[idx] = Some((key, new_sub));
+            let _ = ACTIVE_EPOLL_SUBS
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+            if matches!(key, WaitKey::Epoll(_)) {
+                let _ = NESTED_EPOLL_SUBS
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+            }
+            Ok(())
+        } else if table.overflow.try_reserve(1).is_err() {
+            deferred_drop_sub = Some(new_sub);
+            Err(SyscallError::ENOMEM)
+        } else {
+            let mut vec = unused_vec.take().unwrap();
+            if vec.try_push(new_sub).is_err() {
+                unused_vec = Some(vec);
+                Err(SyscallError::ENOMEM)
+            } else {
+                match table.overflow.insert_unique_reserved(key, vec) {
+                    Ok(()) => {
+                        let _ = ACTIVE_EPOLL_SUBS.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |c| c.checked_add(1),
+                        );
+                        if matches!(key, WaitKey::Epoll(_)) {
+                            let _ = NESTED_EPOLL_SUBS.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |c| c.checked_add(1),
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err((_k, rejected_vec)) => {
+                        unused_vec = Some(rejected_vec);
+                        Err(SyscallError::ENOMEM)
+                    }
+                }
+            }
+        }
+    };
+    drop(deferred_drop_sub);
+    drop(unused_vec);
+    result
 }
 
 /// Unsubscribe one watch reference of `(epoll_id, exclusive)` from `key`.
@@ -1097,5 +1314,33 @@ mod tests {
         unsubscribe_epoll(key, 777, false);
         // Fully cleaned up
         assert!(!EPOLL_SUBSCRIBERS.read().contains_key(&key));
+    }
+
+    #[test]
+    fn wait_key_epoll_subscribe_overflow_and_multi_subscriber_lifecycle() {
+        mm::publish_heap_budgets();
+        // Exceed the 32 inline fast slots to exercise Phase 2 pre-allocated
+        // overflow path with IF=1, plus multi-subscriber promotion on key 0.
+        let count = EPOLL_FAST_SUB_SLOTS + 8;
+        let base_id = 0x9900_0000u64;
+        for i in 0..count {
+            let key = WaitKey::Pipe(base_id + i as u64);
+            subscribe_epoll(key, 1000 + i as u64, false).expect("overflow sub");
+        }
+        let shared_key = WaitKey::Pipe(base_id);
+        subscribe_epoll(shared_key, 2000, false).expect("promote fast->overflow");
+        subscribe_epoll(shared_key, 2001, true).expect("3rd subscriber in overflow");
+        assert!(EPOLL_SUBSCRIBERS.read().contains_key(&shared_key));
+        assert!(EPOLL_SUBSCRIBERS
+            .read()
+            .contains_key(&WaitKey::Pipe(base_id + (count - 1) as u64)));
+
+        unsubscribe_epoll(shared_key, 2001, true);
+        unsubscribe_epoll(shared_key, 2000, false);
+        for i in 0..count {
+            let key = WaitKey::Pipe(base_id + i as u64);
+            unsubscribe_epoll(key, 1000 + i as u64, false);
+            assert!(!EPOLL_SUBSCRIBERS.read().contains_key(&key));
+        }
     }
 }

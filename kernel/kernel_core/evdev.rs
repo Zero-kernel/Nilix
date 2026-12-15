@@ -1182,6 +1182,22 @@ fn drain_pending_mouse_disconnects_locked(
     }
 }
 
+#[inline]
+fn with_mouse_evdev_lock<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let _guard = MOUSE_EVDEV_LOCK.lock();
+            f()
+        })
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _guard = MOUSE_EVDEV_LOCK.lock();
+        f()
+    }
+}
+
 /// Process-context drain retrying any xHCI mouse disconnect or contended tablet
 /// packet whose IRQ-time update hit a contended `MOUSE_EVDEV_LOCK`,
 /// `MOUSE_SOURCE_BUTTONS`, or legacy `MOUSE_RING` lock, ensuring button states
@@ -1193,19 +1209,20 @@ pub fn drain_pending_mouse_disconnects() {
     {
         return;
     }
-    let _guard = MOUSE_EVDEV_LOCK.lock();
-    let mut table = MOUSE_SOURCE_BUTTONS.lock();
-    drain_pending_mouse_disconnects_locked(&mut table, true);
-    drain_pending_tablet_packets_locked(&mut table, true);
-    if PENDING_LEGACY_MICE_SYNC.swap(false, Ordering::AcqRel) {
-        let agg_buttons = aggregate_mouse_buttons(&table);
-        drivers::keyboard::push_mouse_packet_blocking(drivers::keyboard::MousePacket {
-            buttons: agg_buttons,
-            dx: 0,
-            dy: 0,
-            wheel: 0,
-        });
-    }
+    with_mouse_evdev_lock(|| {
+        let mut table = MOUSE_SOURCE_BUTTONS.lock();
+        drain_pending_mouse_disconnects_locked(&mut table, true);
+        drain_pending_tablet_packets_locked(&mut table, true);
+        if PENDING_LEGACY_MICE_SYNC.swap(false, Ordering::AcqRel) {
+            let agg_buttons = aggregate_mouse_buttons(&table);
+            drivers::keyboard::push_mouse_packet_blocking(drivers::keyboard::MousePacket {
+                buttons: agg_buttons,
+                dx: 0,
+                dy: 0,
+                wheel: 0,
+            });
+        }
+    });
 }
 
 fn publish_mouse_event_locked(ev: InputEvent) {
@@ -1865,14 +1882,13 @@ pub fn write_mouse_evdev(data: &[u8]) -> Result<usize, SyscallError> {
         return Err(SyscallError::EINVAL);
     }
     let count = (data.len() / INPUT_EVENT_SIZE).min(MAX_WRITE_EVENTS);
-    {
-        let _guard = MOUSE_EVDEV_LOCK.lock();
+    with_mouse_evdev_lock(|| {
         for i in 0..count {
             let mut raw = [0u8; INPUT_EVENT_SIZE];
             raw.copy_from_slice(&data[i * INPUT_EVENT_SIZE..(i + 1) * INPUT_EVENT_SIZE]);
             publish_mouse_event_locked(InputEvent::from_le_bytes(&raw));
         }
-    }
+    });
     notify_evdev_waiters_process_context();
     Ok(count * INPUT_EVENT_SIZE)
 }

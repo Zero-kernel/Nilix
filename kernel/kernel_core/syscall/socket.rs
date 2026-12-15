@@ -15,51 +15,96 @@ use super::*;
 /// the alloc-under-spinlock hard-rule tension that the prior
 /// `BTreeMap<_, VecDeque<_>>` carried (it allocated a node + deque per new waiter
 /// under the lock, and an OOM there hit the alloc-error path on a recoverable
-/// path). All operations are linear scans over the fixed slot array (<= 96 entries
-/// → trivial, bounded cost); FIFO wake order is preserved via a per-slot sequence.
+/// path). All operations are linear scans over the fixed slot array (<= 512 entries,
+/// bounded by `high_water`); FIFO wake order is preserved via a per-slot sequence.
 pub(super) const SOCKET_WAITER_SLOTS: usize = WAITER_REGISTRY_MAX_ENTRIES;
 
-/// One fixed slot in the flat SocketWaiters registry. `Copy` so the whole array is
-/// a const-initializable `.bss` value with no heap backing.
+/// One fixed slot in the flat SocketWaiters registry. `Copy` and all-zero when
+/// empty (`SLOT_OCCUPIED == 0`), so the whole array is a const-initializable
+/// `.bss` value with no heap backing and compact 56-byte slots.
+const SLOT_OCCUPIED: u8 = 1 << 0;
+const SLOT_HAS_DEADLINE: u8 = 1 << 1;
+const SLOT_HAS_DEADLINE_MONO: u8 = 1 << 2;
+
 #[derive(Clone, Copy)]
 pub(super) struct SocketWaiterSlot {
-    pub(super) occupied: bool,
+    pub(super) flags: u8,
     pub(super) queue_addr: usize,
     pub(super) pid: ProcessId,
     pub(super) generation: u64,
-    pub(super) deadline: Option<u64>,
+    pub(super) deadline: u64,
     /// Optional nanosecond `CLOCK_MONOTONIC` deadline used when high-resolution
     /// LAPIC TSC-deadline hrtimers are active (eliminates 1 ms tick oversleep on
     /// `poll` / `epoll_wait` while never waking early).
-    pub(super) deadline_mono: Option<u64>,
+    pub(super) deadline_mono: u64,
     /// Monotonic insertion order, for FIFO wake within a queue.
     pub(super) seq: u64,
 }
 
 impl SocketWaiterSlot {
     const EMPTY: SocketWaiterSlot = SocketWaiterSlot {
-        occupied: false,
+        flags: 0,
         queue_addr: 0,
         pid: 0,
         generation: 0,
-        deadline: None,
-        deadline_mono: None,
+        deadline: 0,
+        deadline_mono: 0,
         seq: 0,
     };
+
+    #[inline]
+    fn is_occupied(&self) -> bool {
+        (self.flags & SLOT_OCCUPIED) != 0
+    }
+
+    #[inline]
+    fn deadline(&self) -> Option<u64> {
+        if (self.flags & SLOT_HAS_DEADLINE) != 0 {
+            Some(self.deadline)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn deadline_mono(&self) -> Option<u64> {
+        if (self.flags & SLOT_HAS_DEADLINE_MONO) != 0 {
+            Some(self.deadline_mono)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_deadlines(&mut self, deadline: Option<u64>, deadline_mono: Option<u64>) {
+        self.flags &= !(SLOT_HAS_DEADLINE | SLOT_HAS_DEADLINE_MONO);
+        if let Some(d) = deadline {
+            self.flags |= SLOT_HAS_DEADLINE;
+            self.deadline = d;
+        } else {
+            self.deadline = 0;
+        }
+        if let Some(dm) = deadline_mono {
+            self.flags |= SLOT_HAS_DEADLINE_MONO;
+            self.deadline_mono = dm;
+        } else {
+            self.deadline_mono = 0;
+        }
+    }
 }
 
 /// Per-queue waiter tracking for socket blocking operations (flat `.bss` registry).
 ///
 /// Uses the WaitQueue address as the queue identifier. Waiters on the same queue
-/// are woken in FIFO order (lowest `seq` first). D1-RES R2: a fixed slot array — no
-/// heap, no allocation under the lock; `add_or_refresh_waiter` returns `false` when
-/// every slot is occupied (the sole registration site maps that to a spurious
-/// `Woken`, a safe bounded degradation, never a lost wakeup).
+/// are woken in FIFO order (lowest `seq` first). Strict leaf lock: callers pop
+/// PIDs under `SOCKET_WAITERS` and perform `get_process` / `Process::lock()`
+/// AFTER dropping `SOCKET_WAITERS` and restoring interrupts.
 pub(super) struct SocketWaiters {
     pub(super) slots: [SocketWaiterSlot; SOCKET_WAITER_SLOTS],
-    /// Monotonic generation counter, advanced on each `wait()` registration.
-    /// All access is under the `SOCKET_WAITERS` lock, so a plain counter suffices.
-    pub(super) next_generation: u64,
+    /// Live occupied slot count (enables O(1) empty fast paths).
+    pub(super) active_count: usize,
+    /// Exclusive upper index bound of all occupied slots (`0..high_water`).
+    pub(super) high_water: usize,
     /// Monotonic insertion sequence, for FIFO wake ordering within a queue.
     pub(super) next_seq: u64,
 }
@@ -68,30 +113,45 @@ impl SocketWaiters {
     pub(super) const fn new() -> Self {
         SocketWaiters {
             slots: [SocketWaiterSlot::EMPTY; SOCKET_WAITER_SLOTS],
-            next_generation: 1,
+            active_count: 0,
+            high_water: 0,
             next_seq: 1,
         }
     }
 
-    /// Allocate a fresh, unique generation for a `wait()` call.
-    pub(super) fn alloc_generation(&mut self) -> u64 {
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-        generation
+    /// Heap-allocate a fresh `SocketWaiters` directly in zeroed memory for
+    /// self-tests without placing a 28 KiB array on the kernel stack.
+    pub(super) fn new_boxed() -> alloc::boxed::Box<Self> {
+        let mut uninit = alloc::boxed::Box::<Self>::new_uninit();
+        // SAFETY: `SocketWaiterSlot::EMPTY` and all counters are valid all-zero
+        // bit patterns; `next_seq` is set to 1 below.
+        unsafe {
+            core::ptr::write_bytes(uninit.as_mut_ptr(), 0, 1);
+            let mut boxed = uninit.assume_init();
+            boxed.next_seq = 1;
+            boxed
+        }
+    }
+
+    #[inline]
+    fn clear_slot(&mut self, idx: usize) {
+        if self.slots[idx].is_occupied() {
+            self.slots[idx].flags = 0;
+            self.active_count = self.active_count.saturating_sub(1);
+            if self.active_count == 0 {
+                self.high_water = 0;
+            } else if idx + 1 == self.high_water {
+                let mut hw = idx;
+                while hw > 0 && !self.slots[hw - 1].is_occupied() {
+                    hw -= 1;
+                }
+                self.high_water = hw;
+            }
+        }
     }
 
     /// Add the current process to a wait queue, or refresh its generation and
     /// deadline if it is already queued.
-    ///
-    /// On a duplicate (spurious re-entry of `wait()` for the same PID)
-    /// we REFRESH the existing slot's generation/deadline (keeping its FIFO seq), so
-    /// a subsequent timeout is attributed to the current wait and a legitimate
-    /// timeout is never dropped (mirrors sync.rs R165-4).
-    ///
-    /// R2: returns `false` when every slot is occupied — a fixed-array
-    /// refusal with NO allocation. The sole registration site maps `false` to a
-    /// spurious `Woken` (after yielding) BEFORE any Blocked publish (a safe bounded
-    /// degradation, never a lost wakeup).
     pub(super) fn add_or_refresh_waiter(
         &mut self,
         queue_addr: usize,
@@ -112,39 +172,49 @@ impl SocketWaiters {
     ) -> bool {
         // REFRESH arm: an existing (queue,pid) slot keeps its FIFO seq; only gen +
         // deadline are updated. Never consumes a new slot.
-        for slot in self.slots.iter_mut() {
-            if slot.occupied && slot.queue_addr == queue_addr && slot.pid == pid {
-                slot.generation = generation;
-                slot.deadline = deadline;
-                slot.deadline_mono = deadline_mono;
-                return true;
+        let mut first_free: Option<usize> = None;
+        for (i, slot) in self.slots[..self.high_water].iter_mut().enumerate() {
+            if slot.is_occupied() {
+                if slot.queue_addr == queue_addr && slot.pid == pid {
+                    slot.generation = generation;
+                    slot.set_deadlines(deadline, deadline_mono);
+                    return true;
+                }
+            } else if first_free.is_none() {
+                first_free = Some(i);
             }
         }
-        // NEW-entry arm: claim the first free slot. If none, the registry is full
-        // (bounded by SOCKET_WAITER_SLOTS) → refuse WITHOUT allocating anything.
+        // NEW-entry arm: claim the lowest free slot (reusing holes below high_water
+        // first, then expanding high_water up to SOCKET_WAITER_SLOTS).
+        let idx = if let Some(i) = first_free {
+            i
+        } else if self.high_water < self.slots.len() {
+            let i = self.high_water;
+            self.high_water = i + 1;
+            i
+        } else {
+            return false;
+        };
         let seq = self.next_seq;
-        for slot in self.slots.iter_mut() {
-            if !slot.occupied {
-                *slot = SocketWaiterSlot {
-                    occupied: true,
-                    queue_addr,
-                    pid,
-                    generation,
-                    deadline,
-                    deadline_mono,
-                    seq,
-                };
-                self.next_seq = self.next_seq.wrapping_add(1);
-                return true;
-            }
-        }
-        false
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut slot = SocketWaiterSlot {
+            flags: SLOT_OCCUPIED,
+            queue_addr,
+            pid,
+            generation,
+            deadline: 0,
+            deadline_mono: 0,
+            seq,
+        };
+        slot.set_deadlines(deadline, deadline_mono);
+        self.slots[idx] = slot;
+        self.active_count += 1;
+        true
     }
 
-    /// R2: total occupied slots. Trivial fixed-array scan; no heap, no
-    /// shadow counter that could desync.
+    /// Total occupied slots.
     pub(super) fn total_entries(&self) -> usize {
-        self.slots.iter().filter(|s| s.occupied).count()
+        self.active_count
     }
 
     /// Remove a specific process from a queue (on wakeup or timeout).
@@ -158,96 +228,83 @@ impl SocketWaiters {
         pid: ProcessId,
         expected: Option<u64>,
     ) -> bool {
-        for slot in self.slots.iter_mut() {
-            if slot.occupied
+        for i in 0..self.high_water {
+            let slot = &self.slots[i];
+            if slot.is_occupied()
                 && slot.queue_addr == queue_addr
                 && slot.pid == pid
                 && expected.map_or(true, |e| slot.generation == e)
             {
-                slot.occupied = false;
+                self.clear_slot(i);
                 return true;
             }
         }
         false
     }
 
-    // `mark_timed_out` / `consume_timeout` (which mutated the deleted
-    // `timed_out` BTreeMap) are removed. The timeout marker now lives per-PCB in
-    // `Process.socket_timeout_marker`: SET inline (under the proc lock, gated on a
-    // successful exact-(pid,gen) `remove_waiter`) or from the timer IRQ in
-    // `check_timeouts`, and CONSUMED by the wait epilogue via
-    // `process::consume_socket_timeout` (exact-generation, swap-to-clear).
-
-    /// Wake one waiter from a queue (FIFO order — lowest insertion seq first).
-    pub(super) fn wake_one(&mut self, queue_addr: usize) -> Option<ProcessId> {
-        loop {
-            // Find the lowest-seq occupied slot for this queue (FIFO front).
-            let mut best: Option<usize> = None;
-            let mut best_seq = u64::MAX;
-            for (i, slot) in self.slots.iter().enumerate() {
-                if slot.occupied && slot.queue_addr == queue_addr && slot.seq < best_seq {
-                    best_seq = slot.seq;
-                    best = Some(i);
-                }
-            }
-            let i = best?;
-            let pid = self.slots[i].pid;
-            // Consume this slot regardless (matches the old pop_front: a woken OR an
-            // invalid front entry is removed) — then try to ready the process.
-            self.slots[i].occupied = false;
-            if let Some(proc_arc) = get_process(pid) {
-                let mut proc = proc_arc.lock();
-                if proc.state == ProcessState::Blocked {
-                    proc.enter_ready_at(crate::get_ticks());
-                    return Some(pid);
-                }
-            }
-            // Process gone or not blocked — discard and try the next-oldest.
+    /// Pop the oldest (lowest-seq) `(pid, generation)` waiter for `queue_addr`
+    /// without acquiring `PROCESS_TABLE` or any `Process` lock.
+    pub(super) fn pop_one(&mut self, queue_addr: usize) -> Option<(ProcessId, u64)> {
+        if self.active_count == 0 {
+            return None;
         }
+        let mut best: Option<usize> = None;
+        let mut best_seq = u64::MAX;
+        for (i, slot) in self.slots[..self.high_water].iter().enumerate() {
+            if slot.is_occupied() && slot.queue_addr == queue_addr && slot.seq < best_seq {
+                best_seq = slot.seq;
+                best = Some(i);
+            }
+        }
+        let i = best?;
+        let entry = (self.slots[i].pid, self.slots[i].generation);
+        self.clear_slot(i);
+        Some(entry)
     }
 
-    /// Wake all waiters from a queue.
-    pub(super) fn wake_all(&mut self, queue_addr: usize) -> usize {
-        let mut woken = 0;
-        for slot in self.slots.iter_mut() {
-            if slot.occupied && slot.queue_addr == queue_addr {
-                let pid = slot.pid;
-                slot.occupied = false;
-                if let Some(proc_arc) = get_process(pid) {
-                    let mut proc = proc_arc.lock();
-                    if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
-                        woken += 1;
-                    }
-                }
+    /// Pop up to `out.len()` `(pid, generation)` waiters for `queue_addr`
+    /// without acquiring `PROCESS_TABLE` or any `Process` lock.
+    pub(super) fn pop_batch(&mut self, queue_addr: usize, out: &mut [(ProcessId, u64)]) -> usize {
+        if self.active_count == 0 || out.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let limit = self.high_water;
+        for i in 0..limit {
+            if count >= out.len() {
+                break;
+            }
+            if self.slots[i].is_occupied() && self.slots[i].queue_addr == queue_addr {
+                out[count] = (self.slots[i].pid, self.slots[i].generation);
+                count += 1;
+                self.clear_slot(i);
             }
         }
-        woken
+        count
     }
 
     /// Check and wake timed-out waiters. Called from the timer interrupt.
-    ///
-    /// Also cleans up waiters for processes that have exited. D1-RES R2: with the
-    /// flat `.bss` slot array, clearing a slot is an in-place write — there is no
-    /// BTreeMap node to free, so the former M4-1c deferred-reap machinery is gone.
-    /// Index iteration lets us act (clear) in place during the single scan.
     pub(super) fn check_timeouts(&mut self, current_ticks: u64) {
+        if self.active_count == 0 {
+            return;
+        }
         // Cap the wakes per tick to bound time spent in the IRQ.
         const MAX_TIMEOUTS_PER_TICK: usize = 16;
         let mut count = 0;
 
         let now_mono = crate::time::monotonic_ns();
-        for i in 0..self.slots.len() {
+        let limit = self.high_water;
+        for i in 0..limit {
             if count >= MAX_TIMEOUTS_PER_TICK {
                 break; // remaining caught on the next tick
             }
-            if !self.slots[i].occupied {
+            if !self.slots[i].is_occupied() {
                 continue;
             }
             let pid = self.slots[i].pid;
             let generation = self.slots[i].generation;
-            let deadline = self.slots[i].deadline;
-            let deadline_mono = self.slots[i].deadline_mono;
+            let deadline = self.slots[i].deadline();
+            let deadline_mono = self.slots[i].deadline_mono();
             let is_timeout = if let Some(dl_mono) = deadline_mono {
                 now_mono >= dl_mono
             } else {
@@ -264,30 +321,30 @@ impl SocketWaiters {
                 None => continue, // contended table — defer this slot
                 // Process gone — clear membership; set NO marker.
                 Some(None) => {
-                    self.slots[i].occupied = false;
+                    self.clear_slot(i);
                     count += 1;
                 }
                 Some(Some(proc_arc)) => {
                     // try_lock BEFORE clearing. Contended → leave the slot.
                     if let Some(mut proc) = proc_arc.try_lock() {
-                        if proc.state == ProcessState::Blocked {
-                            // SET the per-PCB timeout marker (Release) STRICTLY
-                            // BEFORE state=Ready, both inside THIS held proc-lock
-                            // critical section — the proc-lock release/acquire hand-off
-                            // (NOT the atomic's Release) is the marker-before-wake edge
-                            // every `state` reader honors. Only on a real timeout that
-                            // THIS call transitions to Ready; a dead/contended/
-                            // already-woken task leaves no stale marker.
+                        if proc.state == ProcessState::Blocked
+                            && proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == generation
+                        {
                             if is_timeout {
                                 proc.socket_timeout_marker.store(
                                     crate::process::pack_timeout_marker(generation),
                                     core::sync::atomic::Ordering::Release,
                                 );
                             }
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
                             proc.enter_ready_at(crate::get_ticks());
                         }
-                        // Lock succeeded — clear our exact slot (woken or already-ready).
-                        self.slots[i].occupied = false;
+                        // Lock succeeded — clear our exact slot (woken or stale).
+                        self.clear_slot(i);
                         count += 1;
                     } else {
                         continue; // contended proc lock: retry next tick
@@ -295,7 +352,6 @@ impl SocketWaiters {
                 }
             }
         }
-        // R2: no deferred node free — a cleared slot is reclaimed in place.
     }
 
     /// R2: with the flat `.bss` slot array there are no BTreeMap nodes to
@@ -305,9 +361,7 @@ impl SocketWaiters {
         0
     }
 
-    /// R2: no-op (see `reap_empty_queues`). `check_timeouts` no longer sets
-    /// SOCKET_WAITER_CLEANUP_PENDING, so `drain_socket_waiter_cleanup`'s fast-path
-    /// `load` always short-circuits; the swap here is kept for source compatibility.
+    /// R2: no-op (see `reap_empty_queues`).
     pub(super) fn drain_empty_queues(&mut self) {
         let _ = SOCKET_WAITER_CLEANUP_PENDING.swap(false, AtomicOrdering::AcqRel);
     }
@@ -316,6 +370,11 @@ impl SocketWaiters {
 /// Global socket waiter tracking.
 pub(super) static SOCKET_WAITERS: spin::Mutex<SocketWaiters> =
     spin::Mutex::new(SocketWaiters::new());
+
+/// Lock-free mirror of `SOCKET_WAITERS.active_count` so `check_socket_timeouts`
+/// skips `SOCKET_WAITERS.try_lock()` completely on ticks with 0 active waiters.
+static SOCKET_WAITER_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// lock-free hint that `check_timeouts` (timer IRQ) emptied at least one wait
 /// queue, so `SocketWaiters.waiters` has empty BTreeMap nodes to reap in process
@@ -344,10 +403,14 @@ impl KernelSocketWaitHooks {
                 return net::WaitOutcome::Woken;
             }
         }
-        // Get current process
+        // Resolve current ProcessArc ONCE with IF=1 so neither Phase 1 nor
+        // Phase 3 ever acquires `PROCESS_TABLE.read()` under `without_interrupts`.
         let pid = match current_pid() {
             Some(p) => p,
             None => return net::WaitOutcome::NoProcess,
+        };
+        let Some(proc_arc) = get_process(pid) else {
+            return net::WaitOutcome::NoProcess;
         };
 
         // Calculate deadline in ticks (if timeout specified)
@@ -406,26 +469,49 @@ impl KernelSocketWaitHooks {
         queue.inc_waiters();
         let _queue_waiter_guard = QueueWaiterGuard(queue);
 
-        // Phase 1: Add to wait queue and mark blocked (with interrupts disabled)
-        // Check pending wake *after* registering the waiter,
-        // while interrupts are disabled and SOCKET_WAITERS is locked.
-        // This closes the missed-wakeup race where wake_one() can run between
-        // a pre-check and waiter registration.
-        let (my_gen, immediate, registry_full) =
+        // Allocate this wait's globally-unique nonzero token BEFORE taking the
+        // PCB lock so `active_socket_wait_gen` and `SOCKET_WAITERS` carry the
+        // exact same token and leaf-popping wakers can reject stale / ABA wakes.
+        let my_gen = crate::process::alloc_wait_seq();
+
+        // Phase 1: Stamp `active_socket_wait_gen` + `Blocked` BEFORE inserting
+        // into `SOCKET_WAITERS` so `SOCKET_WAITERS` stays a strict leaf lock
+        // (zero `PROCESS_TABLE` or `PCB` locks nested inside `SOCKET_WAITERS`
+        // or `without_interrupts`). Nilix kernel mode is non-preemptive, so
+        // publishing Blocked with IF=1 cannot schedule this CPU away before
+        // the leaf registration below.
+        {
+            let mut proc = proc_arc.lock();
+            debug_assert!(
+                proc.socket_timeout_marker
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    == 0,
+                "M4-1b: socket_timeout_marker not born-clean at wait entry"
+            );
+            proc.socket_timeout_marker
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+            if interruptible && crate::signal::should_abort_pending_block(&proc) {
+                proc.active_socket_wait_gen
+                    .store(0, core::sync::atomic::Ordering::Release);
+                drop(proc);
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::ContinueWait => {
+                        return net::WaitOutcome::Woken;
+                    }
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit
+                    | super::ptrace::WaitPtraceAction::None => {
+                        return net::WaitOutcome::Interrupted;
+                    }
+                }
+            }
+            proc.active_socket_wait_gen
+                .store(my_gen, core::sync::atomic::Ordering::Release);
+            proc.enter_blocked_at(crate::get_ticks());
+        }
+
+        let (immediate_woken, registry_full) =
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let mut waiters = SOCKET_WAITERS.lock();
-
-                // Allocate this wait's unique generation under the lock,
-                // then register (or, on spurious re-entry for the same PID, refresh
-                // the existing entry's generation + deadline to this wait's values).
-                let my_gen = waiters.alloc_generation();
-                // R2: gate NEW registrations at the fixed slot count. On refusal
-                // (all slots occupied), signal `registry_full` so the caller YIELDS the
-                // CPU before returning a spurious Woken — a non-yielding retry could burn
-                // a core on SMP or starve the very tasks that would free a slot. The
-                // spurious Woken is safe (every wait() caller re-checks its data and
-                // retries on Woken, exactly as wake_all produces; no Blocked was
-                // published). Unreachable while resident tasks <= SOCKET_WAITER_SLOTS.
                 if !waiters.add_or_refresh_waiter_mono(
                     queue_addr,
                     pid,
@@ -433,81 +519,50 @@ impl KernelSocketWaitHooks {
                     deadline,
                     deadline_mono,
                 ) {
-                    return (my_gen, None, true);
+                    return (false, true);
                 }
-
-                // Check for pending wake AFTER registration.
-                // If a wake arrived before we registered, remove ourselves —
-                // no need to block.
                 let woken = match expected_epoch {
                     Some(epoch) => queue.wake_epoch() != epoch,
                     None => queue.try_consume_wakeup(),
                 };
                 if woken {
                     waiters.remove_waiter(queue_addr, pid, Some(my_gen));
-                    return (my_gen, Some(net::WaitOutcome::Woken), false);
                 }
-
-                // Mark process as blocked
-                if let Some(proc_arc) = get_process(pid) {
-                    let mut proc = proc_arc.lock();
-                    // entry-clear (born-clean). The prior wait's epilogue swap
-                    // should already have zeroed this; the debug_assert is the tripwire
-                    // for that invariant and the store is the belt so a future exit path
-                    // that forgets to consume can never leak a stale incomparable
-                    // generation into THIS wait. Must precede Blocked (the IRQ/inline
-                    // timeout-set only fires on a Blocked, still-queued entry); the whole
-                    // enqueue+block runs under SOCKET_WAITERS + IRQs-off, so no marker can
-                    // be set between enqueue above and this clear.
-                    debug_assert!(
-                        proc.socket_timeout_marker
-                            .load(core::sync::atomic::Ordering::Relaxed)
-                            == 0,
-                        "M4-1b: socket_timeout_marker not born-clean at wait entry"
-                    );
-                    proc.socket_timeout_marker
-                        .store(0, core::sync::atomic::Ordering::Relaxed);
-                    // Recheck kill/signal UNDER the proc lock before publishing
-                    // Blocked (the data double-check at :928 ran, but not a kill/signal recheck).
-                    // On a raced-in kill/handler-signal the bare state-flip wake would be lost; an
-                    // UNTIMED socket recv/accept then has no backstop -> permanent strand. Bail
-                    // with Interrupted (mapped to EINTR at the recv/accept callers); remove our
-                    // waiter (exact gen) below, after dropping the proc lock (waiters is the outer
-                    // lock). Born-clean marker means no socket_timeout_marker cleanup is owed.
-                    if interruptible && crate::signal::should_abort_pending_block(&proc) {
-                        drop(proc);
-                        waiters.remove_waiter(queue_addr, pid, Some(my_gen));
-                        return (my_gen, Some(net::WaitOutcome::Interrupted), false);
-                    }
-                    proc.enter_blocked_at(crate::get_ticks());
-                }
-                (my_gen, None, false)
+                SOCKET_WAITER_COUNT
+                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                (woken, false)
             });
 
-        // R2: registry full — for uninterruptible kernel waits, enter a real
-        // per-PCB scheduler-timed sleep (zero global slots) so even a
-        // SCHED_FIFO caller with a pending signal yields its CPU to lower-
-        // priority targets instead of spinning runnable. For interruptible
-        // socket waits, yield and return a spurious Woken (preserving R2).
-        if registry_full {
-            if !interruptible {
-                return sleep_current_uninterruptible_step(pid, queue, expected_epoch, deadline);
-            }
-            crate::force_reschedule();
-            return net::WaitOutcome::Woken;
-        }
-
-        if let Some(outcome) = immediate {
-            if outcome == net::WaitOutcome::Interrupted {
-                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                    super::ptrace::WaitPtraceAction::ContinueWait => {
-                        return net::WaitOutcome::Woken;
-                    }
-                    super::ptrace::WaitPtraceAction::AbortToSyscallExit
-                    | super::ptrace::WaitPtraceAction::None => {}
+        if registry_full || immediate_woken {
+            {
+                let mut proc = proc_arc.lock();
+                if proc
+                    .active_socket_wait_gen
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    == my_gen
+                {
+                    proc.active_socket_wait_gen
+                        .store(0, core::sync::atomic::Ordering::Release);
                 }
+                if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                    proc.enter_running_at(crate::get_ticks());
+                }
+                proc.socket_timeout_marker
+                    .store(0, core::sync::atomic::Ordering::Release);
             }
-            return outcome;
+            if registry_full {
+                if !interruptible {
+                    return sleep_current_uninterruptible_step(
+                        pid,
+                        queue,
+                        expected_epoch,
+                        deadline,
+                    );
+                }
+                crate::force_reschedule();
+                return net::WaitOutcome::Woken;
+            }
+            return net::WaitOutcome::Woken;
         }
 
         if let Some(dl_mono) = deadline_mono {
@@ -541,178 +596,298 @@ impl KernelSocketWaitHooks {
         loop {
             let snapshot = crate::wait_kick::snapshot();
             let mut reblocked = false;
-            let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
+            enum WaitStep {
+                Break,
+                ReblockUninterruptible,
+                Continue,
+            }
+
+            let step = {
+                let proc = proc_arc.lock();
                 if interruptible {
-                    // A pending kill must interrupt the blocking
-                    // accept/recv FIRST. A kill flips Blocked->Ready, so the
-                    // `state != Blocked` check below would otherwise return a spurious
-                    // "Woken" and the caller (sys_accept / recv) would re-park forever.
-                    // Dequeue our exact (pid, generation), mark Ready, flag aborted.
-                    if wait_should_abort(pid) {
-                        SOCKET_WAITERS
-                            .lock()
-                            .remove_waiter(queue_addr, pid, Some(my_gen));
-                        if let Some(proc_arc) = get_process(pid) {
-                            proc_arc.lock().enter_ready_at(crate::get_ticks());
+                    if crate::process::wait_abort_locked(&proc) {
+                        drop(proc);
+                        x86_64::instructions::interrupts::without_interrupts(|| {
+                            let mut w = SOCKET_WAITERS.lock();
+                            w.remove_waiter(queue_addr, pid, Some(my_gen));
+                            SOCKET_WAITER_COUNT
+                                .store(w.active_count, core::sync::atomic::Ordering::Release);
+                        });
+                        {
+                            let mut proc = proc_arc.lock();
+                            if proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == my_gen
+                            {
+                                proc.active_socket_wait_gen
+                                    .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                                proc.enter_running_at(crate::get_ticks());
+                            }
                         }
                         aborted_by_kill = true;
-                        return false;
-                    }
-                    // sub-slice 1b: same EINTR cleanup for a deliverable handler signal,
-                    // evaluated BEFORE the `state != Blocked` check below so the recv/accept
-                    // caller does not re-park with its exact (pid, gen) waiter dequeued.
-                    if crate::signal::has_deliverable_signal(pid) {
-                        SOCKET_WAITERS
-                            .lock()
-                            .remove_waiter(queue_addr, pid, Some(my_gen));
-                        if let Some(proc_arc) = get_process(pid) {
-                            proc_arc.lock().enter_ready_at(crate::get_ticks());
+                        WaitStep::Break
+                    } else if crate::signal::should_abort_pending_block(&proc) {
+                        drop(proc);
+                        x86_64::instructions::interrupts::without_interrupts(|| {
+                            let mut w = SOCKET_WAITERS.lock();
+                            w.remove_waiter(queue_addr, pid, Some(my_gen));
+                            SOCKET_WAITER_COUNT
+                                .store(w.active_count, core::sync::atomic::Ordering::Release);
+                        });
+                        {
+                            let mut proc = proc_arc.lock();
+                            if proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == my_gen
+                            {
+                                proc.active_socket_wait_gen
+                                    .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                                proc.enter_running_at(crate::get_ticks());
+                            }
                         }
                         aborted_by_signal = true;
-                        return false;
-                    }
-                }
-                if let Some(proc_arc) = get_process(pid) {
-                    let proc = proc_arc.lock();
-                    if proc.state != ProcessState::Blocked {
-                        if interruptible {
-                            return false; // Woken up
-                        }
-                        let timed_out_now = if let Some(dl_mono) = deadline_mono {
-                            crate::time::monotonic_ns() >= dl_mono
-                        } else {
-                            deadline.is_some_and(|dl| crate::get_ticks() >= dl)
-                        };
-                        let genuine_wake = queue.is_closed()
-                            || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
-                            || timed_out_now
-                            || proc
-                                .socket_timeout_marker
-                                .load(core::sync::atomic::Ordering::Acquire)
-                                != 0
-                            || matches!(
-                                proc.state,
-                                ProcessState::Zombie | ProcessState::Terminated
-                            );
-                        drop(proc);
-                        if genuine_wake {
-                            let removed =
-                                SOCKET_WAITERS
-                                    .lock()
-                                    .remove_waiter(queue_addr, pid, Some(my_gen));
-                            if timed_out_now
-                                && removed
-                                && !queue.is_closed()
-                                && !expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
-                            {
-                                proc_arc.lock().socket_timeout_marker.store(
-                                    crate::process::pack_timeout_marker(my_gen),
-                                    core::sync::atomic::Ordering::Release,
-                                );
-                            }
-                            return false;
-                        }
-                        // Uninterruptible wait spuriously woken (e.g. signal flipped
-                        // Blocked -> Ready): re-arm waiter and re-enter Blocked so a
-                        // higher-priority caller yields the CPU until notification or timeout.
-                        let mut waiters = SOCKET_WAITERS.lock();
-                        if !waiters.add_or_refresh_waiter_mono(
-                            queue_addr,
-                            pid,
-                            my_gen,
-                            deadline,
-                            deadline_mono,
-                        ) {
-                            reblock_registry_full = true;
-                            return false;
-                        }
-                        let reblock_expired = if let Some(dl_mono) = deadline_mono {
-                            crate::time::monotonic_ns() >= dl_mono
-                        } else {
-                            deadline.is_some_and(|dl| crate::get_ticks() >= dl)
-                        };
-                        if queue.is_closed()
-                            || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
-                            || reblock_expired
+                        WaitStep::Break
+                    } else if proc.state != ProcessState::Blocked {
+                        if proc
+                            .active_socket_wait_gen
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            == my_gen
                         {
-                            waiters.remove_waiter(queue_addr, pid, Some(my_gen));
-                            return false;
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
                         }
-                        if let Some(proc_arc2) = get_process(pid) {
-                            let mut proc2 = proc_arc2.lock();
-                            if proc2
-                                .socket_timeout_marker
-                                .load(core::sync::atomic::Ordering::Acquire)
-                                != 0
-                                || matches!(
-                                    proc2.state,
-                                    ProcessState::Zombie | ProcessState::Terminated
-                                )
-                            {
-                                drop(proc2);
-                                waiters.remove_waiter(queue_addr, pid, Some(my_gen));
-                                return false;
-                            }
-                            proc2.enter_blocked_at(crate::get_ticks());
-                        }
-                        reblocked = true;
-                        return true;
+                        WaitStep::Break
+                    } else {
+                        WaitStep::Continue
                     }
-                } else {
-                    return false; // Process gone
-                }
-
-                // Check if closed
-                if queue.is_closed() {
-                    // Remove from wait queue (R165-9: our exact generation)
-                    SOCKET_WAITERS
-                        .lock()
-                        .remove_waiter(queue_addr, pid, Some(my_gen));
-                    // Mark ready so we can return
-                    if let Some(proc_arc) = get_process(pid) {
-                        proc_arc.lock().enter_ready_at(crate::get_ticks());
-                    }
-                    return false;
-                }
-
-                // Check timeout
-                let expired_now = if let Some(dl_mono) = deadline_mono {
-                    crate::time::monotonic_ns() >= dl_mono
-                } else {
-                    deadline.is_some_and(|dl| crate::get_ticks() >= dl)
-                };
-                if expired_now {
-                    // Timeout expired - mark and remove.
-                    // Only record the timeout if we actually
-                    // removed OUR (pid, generation) entry, so we never stamp a
-                    // timeout over a concurrent wake/refresh of a newer wait.
-                    // Set the per-PCB marker IFF WE removed our exact
-                    // (pid, my_gen) membership — preserves the R165-9 gate (never
-                    // stamp a timeout over a concurrent wake/refresh of a newer
-                    // wait). Drop SOCKET_WAITERS before taking the proc lock
-                    // (strictly fewer locks than the old held-across form).
-                    let we_timed_out = {
-                        let mut waiters = SOCKET_WAITERS.lock();
-                        waiters.remove_waiter(queue_addr, pid, Some(my_gen))
+                } else if proc.state != ProcessState::Blocked {
+                    let timed_out_now = if let Some(dl_mono) = deadline_mono {
+                        crate::time::monotonic_ns() >= dl_mono
+                    } else {
+                        deadline.is_some_and(|dl| crate::get_ticks() >= dl)
                     };
-                    if let Some(proc_arc) = get_process(pid) {
-                        let mut proc = proc_arc.lock();
-                        // Store the marker (Release) STRICTLY BEFORE state=Ready,
-                        // both under the proc lock — same marker-before-wake edge
-                        // as the IRQ path (replaces SocketWaiters::mark_timed_out).
-                        if we_timed_out {
-                            proc.socket_timeout_marker.store(
+                    let genuine_wake = queue.is_closed()
+                        || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
+                        || timed_out_now
+                        || proc
+                            .socket_timeout_marker
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            != 0
+                        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
+                    if genuine_wake
+                        && proc
+                            .active_socket_wait_gen
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            == my_gen
+                    {
+                        proc.active_socket_wait_gen
+                            .store(0, core::sync::atomic::Ordering::Release);
+                    }
+                    drop(proc);
+                    if genuine_wake {
+                        let removed = x86_64::instructions::interrupts::without_interrupts(|| {
+                            let mut w = SOCKET_WAITERS.lock();
+                            let r = w.remove_waiter(queue_addr, pid, Some(my_gen));
+                            SOCKET_WAITER_COUNT
+                                .store(w.active_count, core::sync::atomic::Ordering::Release);
+                            r
+                        });
+                        if timed_out_now
+                            && removed
+                            && !queue.is_closed()
+                            && !expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
+                        {
+                            proc_arc.lock().socket_timeout_marker.store(
                                 crate::process::pack_timeout_marker(my_gen),
                                 core::sync::atomic::Ordering::Release,
                             );
                         }
-                        proc.enter_ready_at(crate::get_ticks());
+                        WaitStep::Break
+                    } else {
+                        WaitStep::ReblockUninterruptible
                     }
-                    return false;
+                } else {
+                    WaitStep::Continue
                 }
+            };
 
-                true // Continue waiting
-            });
+            let should_continue = match step {
+                WaitStep::Break => false,
+                WaitStep::ReblockUninterruptible => {
+                    // Publish `active_socket_wait_gen` + `Blocked` BEFORE re-arming `SOCKET_WAITERS`.
+                    let abort_reblock = {
+                        let mut proc2 = proc_arc.lock();
+                        if proc2
+                            .socket_timeout_marker
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            != 0
+                            || matches!(
+                                proc2.state,
+                                ProcessState::Zombie | ProcessState::Terminated
+                            )
+                        {
+                            if proc2
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == my_gen
+                            {
+                                proc2
+                                    .active_socket_wait_gen
+                                    .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            true
+                        } else {
+                            proc2
+                                .active_socket_wait_gen
+                                .store(my_gen, core::sync::atomic::Ordering::Release);
+                            proc2.enter_blocked_at(crate::get_ticks());
+                            false
+                        }
+                    };
+                    if abort_reblock {
+                        x86_64::instructions::interrupts::without_interrupts(|| {
+                            let mut w = SOCKET_WAITERS.lock();
+                            w.remove_waiter(queue_addr, pid, Some(my_gen));
+                            SOCKET_WAITER_COUNT
+                                .store(w.active_count, core::sync::atomic::Ordering::Release);
+                        });
+                        false
+                    } else {
+                        let (full, wake_now, timed_out_reblock) =
+                            x86_64::instructions::interrupts::without_interrupts(|| {
+                                let mut waiters = SOCKET_WAITERS.lock();
+                                if !waiters.add_or_refresh_waiter_mono(
+                                    queue_addr,
+                                    pid,
+                                    my_gen,
+                                    deadline,
+                                    deadline_mono,
+                                ) {
+                                    return (true, false, false);
+                                }
+                                let reblock_expired = if let Some(dl_mono) = deadline_mono {
+                                    crate::time::monotonic_ns() >= dl_mono
+                                } else {
+                                    deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                                };
+                                let closed = queue.is_closed();
+                                let epoch_moved =
+                                    expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch);
+                                let wake_now = closed || epoch_moved || reblock_expired;
+                                let removed = if wake_now {
+                                    waiters.remove_waiter(queue_addr, pid, Some(my_gen))
+                                } else {
+                                    false
+                                };
+                                let timed_out_reblock =
+                                    reblock_expired && removed && !closed && !epoch_moved;
+                                SOCKET_WAITER_COUNT.store(
+                                    waiters.active_count,
+                                    core::sync::atomic::Ordering::Release,
+                                );
+                                (false, wake_now, timed_out_reblock)
+                            });
+                        if full || wake_now {
+                            let mut proc2 = proc_arc.lock();
+                            if proc2
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == my_gen
+                            {
+                                proc2
+                                    .active_socket_wait_gen
+                                    .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if timed_out_reblock {
+                                proc2.socket_timeout_marker.store(
+                                    crate::process::pack_timeout_marker(my_gen),
+                                    core::sync::atomic::Ordering::Release,
+                                );
+                            }
+                            if matches!(proc2.state, ProcessState::Blocked | ProcessState::Ready) {
+                                proc2.enter_running_at(crate::get_ticks());
+                            }
+                            if full {
+                                reblock_registry_full = true;
+                            }
+                            false
+                        } else {
+                            reblocked = true;
+                            true
+                        }
+                    }
+                }
+                WaitStep::Continue => {
+                    if queue.is_closed() {
+                        x86_64::instructions::interrupts::without_interrupts(|| {
+                            let mut w = SOCKET_WAITERS.lock();
+                            w.remove_waiter(queue_addr, pid, Some(my_gen));
+                            SOCKET_WAITER_COUNT
+                                .store(w.active_count, core::sync::atomic::Ordering::Release);
+                        });
+                        {
+                            let mut proc = proc_arc.lock();
+                            if proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == my_gen
+                            {
+                                proc.active_socket_wait_gen
+                                    .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                                proc.enter_running_at(crate::get_ticks());
+                            }
+                        }
+                        false
+                    } else {
+                        let expired_now = if let Some(dl_mono) = deadline_mono {
+                            crate::time::monotonic_ns() >= dl_mono
+                        } else {
+                            deadline.is_some_and(|dl| crate::get_ticks() >= dl)
+                        };
+                        if expired_now {
+                            let we_timed_out =
+                                x86_64::instructions::interrupts::without_interrupts(|| {
+                                    let mut waiters = SOCKET_WAITERS.lock();
+                                    let r = waiters.remove_waiter(queue_addr, pid, Some(my_gen));
+                                    SOCKET_WAITER_COUNT.store(
+                                        waiters.active_count,
+                                        core::sync::atomic::Ordering::Release,
+                                    );
+                                    r
+                                });
+                            let mut proc = proc_arc.lock();
+                            if proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == my_gen
+                            {
+                                proc.active_socket_wait_gen
+                                    .store(0, core::sync::atomic::Ordering::Release);
+                            }
+                            if we_timed_out {
+                                proc.socket_timeout_marker.store(
+                                    crate::process::pack_timeout_marker(my_gen),
+                                    core::sync::atomic::Ordering::Release,
+                                );
+                            }
+                            if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                                proc.enter_running_at(crate::get_ticks());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            };
 
             if !should_continue {
                 break;
@@ -777,9 +952,22 @@ impl KernelSocketWaitHooks {
             // Dequeue our exact `(queue_addr, pid, my_gen)` waiter BEFORE
             // parking for ptrace or returning so an abandoned wait never leaves
             // a stale slot on the socket wait queue.
-            SOCKET_WAITERS
-                .lock()
-                .remove_waiter(queue_addr, pid, Some(my_gen));
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut w = SOCKET_WAITERS.lock();
+                w.remove_waiter(queue_addr, pid, Some(my_gen));
+                SOCKET_WAITER_COUNT.store(w.active_count, core::sync::atomic::Ordering::Release);
+            });
+            {
+                let proc = proc_arc.lock();
+                if proc
+                    .active_socket_wait_gen
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    == my_gen
+                {
+                    proc.active_socket_wait_gen
+                        .store(0, core::sync::atomic::Ordering::Release);
+                }
+            }
             crate::process::consume_socket_timeout(pid, my_gen);
             match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
                 super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
@@ -811,9 +999,33 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn wake_one(&self, queue: &net::WaitQueue) {
         if queue.has_waiters() {
             let queue_addr = queue as *const _ as usize;
-            x86_64::instructions::interrupts::without_interrupts(|| {
-                SOCKET_WAITERS.lock().wake_one(queue_addr);
-            });
+            let now = crate::get_ticks();
+            loop {
+                let entry = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut waiters = SOCKET_WAITERS.lock();
+                    let p = waiters.pop_one(queue_addr);
+                    SOCKET_WAITER_COUNT
+                        .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                    p
+                });
+                let Some((pid, wait_gen)) = entry else {
+                    break;
+                };
+                if let Some(proc_arc) = get_process(pid) {
+                    let mut proc = proc_arc.lock();
+                    if proc.state == ProcessState::Blocked
+                        && proc
+                            .active_socket_wait_gen
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            == wait_gen
+                    {
+                        proc.active_socket_wait_gen
+                            .store(0, core::sync::atomic::Ordering::Release);
+                        proc.enter_ready_at(now);
+                        break;
+                    }
+                }
+            }
             if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq()
             {
                 crate::wait_kick::flush_wake_kicks();
@@ -828,9 +1040,35 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn wake_all(&self, queue: &net::WaitQueue) {
         if queue.has_waiters() {
             let queue_addr = queue as *const _ as usize;
-            x86_64::instructions::interrupts::without_interrupts(|| {
-                SOCKET_WAITERS.lock().wake_all(queue_addr);
-            });
+            let now = crate::get_ticks();
+            loop {
+                let mut batch = [(0usize, 0u64); 64];
+                let count = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut waiters = SOCKET_WAITERS.lock();
+                    let n = waiters.pop_batch(queue_addr, &mut batch);
+                    SOCKET_WAITER_COUNT
+                        .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                    n
+                });
+                if count == 0 {
+                    break;
+                }
+                for &(pid, wait_gen) in &batch[..count] {
+                    if let Some(proc_arc) = get_process(pid) {
+                        let mut proc = proc_arc.lock();
+                        if proc.state == ProcessState::Blocked
+                            && proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == wait_gen
+                        {
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
+                            proc.enter_ready_at(now);
+                        }
+                    }
+                }
+            }
             if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq()
             {
                 crate::wait_kick::flush_wake_kicks();
@@ -854,7 +1092,7 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
 /// Static instance of KernelSocketWaitHooks for registration.
 pub(super) static KERNEL_SOCKET_WAIT_HOOKS: KernelSocketWaitHooks = KernelSocketWaitHooks;
 
-/// Per-PCB uninterruptible scheduler-timed sleep fallback used when all 96
+/// Per-PCB uninterruptible scheduler-timed sleep fallback used when all 512
 /// `SOCKET_WAITERS` slots are occupied during an uninterruptible kernel wait.
 ///
 /// Consumes zero global table slots and marks `Process::sleep_uninterruptible`
@@ -1117,10 +1355,14 @@ pub fn register_netns_device_hooks() {
 ///
 /// Called from scheduler tick to wake processes whose timeouts have expired.
 pub fn check_socket_timeouts() {
+    if SOCKET_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let current_ticks = crate::get_ticks();
     // Use try_lock to avoid blocking in IRQ context
     if let Some(mut waiters) = SOCKET_WAITERS.try_lock() {
         waiters.check_timeouts(current_ticks);
+        SOCKET_WAITER_COUNT.store(waiters.active_count, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1160,7 +1402,7 @@ pub fn run_socket_waiter_deferred_free_self_test() {
     let q1: usize = 0xFFFF_FFFF_8000_1000;
     let q2: usize = 0xFFFF_FFFF_8000_2000;
 
-    let mut sw = SocketWaiters::new();
+    let mut sw = SocketWaiters::new_boxed();
 
     // (1) ADD + occupancy count.
     assert!(sw.add_or_refresh_waiter(q1, 7, 1, None));
@@ -1197,7 +1439,7 @@ pub fn run_socket_waiter_deferred_free_self_test() {
 
     // (5) CAPACITY REFUSAL without allocation: fill every slot, then a NEW waiter
     // must be refused (false) while a REFRESH of an existing one still succeeds.
-    let mut full = SocketWaiters::new();
+    let mut full = SocketWaiters::new_boxed();
     for i in 0..SOCKET_WAITER_SLOTS {
         assert!(
             full.add_or_refresh_waiter(0xDEAD_0000 + i, 1000 + i, 1, None),
@@ -1213,6 +1455,20 @@ pub fn run_socket_waiter_deferred_free_self_test() {
         full.add_or_refresh_waiter(0xDEAD_0000, 1000, 2, Some(7)),
         "a REFRESH of an existing waiter must still succeed at capacity"
     );
+
+    // (6) Leaf-only FIFO pop_one & pop_batch + high_water shrink.
+    let mut fifo = SocketWaiters::new_boxed();
+    assert!(fifo.add_or_refresh_waiter(q1, 10, 101, None));
+    assert!(fifo.add_or_refresh_waiter(q1, 20, 102, None));
+    assert!(fifo.add_or_refresh_waiter(q1, 30, 103, None));
+    assert!(fifo.add_or_refresh_waiter(q2, 40, 104, None));
+    assert_eq!(fifo.pop_one(q1), Some((10, 101)));
+    let mut batch = [(0usize, 0u64); 4];
+    assert_eq!(fifo.pop_batch(q1, &mut batch), 2);
+    assert_eq!(&batch[..2], &[(20, 102), (30, 103)]);
+    assert_eq!(fifo.pop_one(q2), Some((40, 104)));
+    assert_eq!(fifo.total_entries(), 0);
+    assert_eq!(fifo.high_water, 0);
 }
 
 /// U.S3-B: structural self-test for the generic `FileOps::cap_id()` accessor.
