@@ -301,6 +301,34 @@ pub(crate) const MAX_MAP_COUNT: usize = {
     }
 };
 
+/// Upper ceiling matching `/proc/sys/vm/max_map_count` (`65536`) when the
+/// runtime buddy-backed dynamic heap is scaled above the 2 MiB baseline.
+pub(crate) const MAX_MAP_COUNT_CEILING: usize = 65_536;
+
+/// Pure scale -> per-process VMA cap formula.
+///
+/// Preserves the 1x static-heap baseline (`MAX_MAP_COUNT`, 4096) on tiny heaps
+/// and scales linearly with `heap_admission::admission_scale()` up to
+/// [`MAX_MAP_COUNT_CEILING`] (65,536). Each VMA entry remains strictly charged
+/// through `AdmittedMap<usize, MmapEntry>` (`HeapClass::CoreProcess`) and
+/// per-owner / per-UID heap admission limits.
+#[inline]
+pub(crate) const fn max_map_count_for_scale(scale: usize) -> usize {
+    let clamped = if scale < 1 { 1 } else { scale };
+    let scaled = MAX_MAP_COUNT.saturating_mul(clamped);
+    if scaled > MAX_MAP_COUNT_CEILING {
+        MAX_MAP_COUNT_CEILING
+    } else {
+        scaled
+    }
+}
+
+/// Runtime RAM-scaled per-process VMA ceiling.
+#[inline]
+pub(crate) fn runtime_max_map_count() -> usize {
+    max_map_count_for_scale(mm::heap_admission::admission_scale())
+}
+
 /// 系统调用号定义（参考Linux系统调用表）
 #[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9471,5 +9499,20 @@ mod extended_syscall_tests {
         assert_eq!(ctx.pop_front(), None);
         ctx.mark_destroyed();
         assert_eq!(ctx.try_reserve_slot(), Err(SyscallError::EINVAL));
+    }
+
+    #[test]
+    fn runtime_max_map_count_scales_with_heap_and_caps_at_linux_default() {
+        assert_eq!(max_map_count_for_scale(0), MAX_MAP_COUNT);
+        assert_eq!(max_map_count_for_scale(1), MAX_MAP_COUNT);
+        assert_eq!(
+            max_map_count_for_scale(2),
+            MAX_MAP_COUNT.saturating_mul(2).min(MAX_MAP_COUNT_CEILING)
+        );
+        assert_eq!(max_map_count_for_scale(16), MAX_MAP_COUNT_CEILING);
+        assert_eq!(max_map_count_for_scale(31), MAX_MAP_COUNT_CEILING);
+        assert_eq!(max_map_count_for_scale(usize::MAX), MAX_MAP_COUNT_CEILING);
+        assert!(runtime_max_map_count() >= MAX_MAP_COUNT);
+        assert!(runtime_max_map_count() <= MAX_MAP_COUNT_CEILING);
     }
 }
