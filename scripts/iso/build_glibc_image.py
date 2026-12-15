@@ -750,6 +750,14 @@ def _configure_glibc_rootfs(
         _safe_dest_path(rootfs, "usr/bin/editor")
     ):
         _ensure_symlink(rootfs, "usr/bin/editor", "nano")
+    if os.path.lexists(_safe_dest_path(rootfs, "usr/bin/gcc")) and not os.path.lexists(
+        _safe_dest_path(rootfs, "usr/bin/cc")
+    ):
+        _ensure_symlink(rootfs, "usr/bin/cc", "gcc")
+    if os.path.lexists(_safe_dest_path(rootfs, "usr/bin/g++")) and not os.path.lexists(
+        _safe_dest_path(rootfs, "usr/bin/c++")
+    ):
+        _ensure_symlink(rootfs, "usr/bin/c++", "g++")
 
     # Ensure dynamic linker is reachable at `/lib64/ld-linux-x86-64.so.2`.
     ld_multiarch = _safe_dest_path(rootfs, "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
