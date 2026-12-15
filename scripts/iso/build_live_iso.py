@@ -387,10 +387,36 @@ def stage_live_rootfs(
 
 def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
     extra = f" {extra_cmdline.strip()}" if extra_cmdline.strip() else ""
+    components = [
+        ("wayland", "Wayland Desktop (Weston 14 + Foot)", True),
+        ("x11", "X11 Desktop (Xorg 21 + Openbox + Tint2)", False),
+        ("gcc", "C/C++ Toolchain (GCC 14 + make + git)", True),
+        ("rust", "Rust Toolchain (rustc + cargo)", True),
+        ("python", "Python 3 Runtime", True),
+        ("node", "Node.js 20 Runtime", False),
+        ("go", "Go 1.24 Toolchain", False),
+        ("java", "Java 21 (OpenJDK)", False),
+    ]
     entries = [
         (
             "Nilix OS Live (Default)",
             f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init{extra}",
+        ),
+        (
+            "Install Nilix OS (GNU/glibc 2.41 Wayland Workstation)",
+            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-workstation{extra}",
+        ),
+        (
+            "Install Nilix OS (GNU/glibc 2.41 Wayland Desktop)",
+            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-wayland{extra}",
+        ),
+        (
+            "Install Nilix OS (GNU/glibc 2.41 X11 Desktop)",
+            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-x11{extra}",
+        ),
+        (
+            "Install Nilix OS (GNU/glibc 2.41 Minimal Base CLI)",
+            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
         ),
         (
             "Nilix OS Live (Interactive Shell)",
@@ -401,18 +427,27 @@ def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
             f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
         ),
     ]
+    max_pkgs_len = len(
+        (" nilix.pkgs=" + ",".join(cid for cid, _, _ in components)).encode("utf-8")
+    )
     for title, cmdline in entries:
-        if len(cmdline.encode("utf-8")) > 256:
+        total_len = len(cmdline.encode("utf-8")) + max_pkgs_len
+        if total_len > 256:
             raise ValueError(
-                f"boot entry {title!r} cmdline exceeds 256-byte BootInfo limit "
-                f"({len(cmdline.encode('utf-8'))} bytes)"
+                f"boot entry {title!r} cmdline + all selectable components exceeds "
+                f"256-byte BootInfo limit ({total_len} bytes)"
             )
     lines = [
-        "# Nilix OS UEFI Bootloader Configuration",
+        "# Nilix OS UEFI Bootloader Configuration (Debian/Fedora-style GNU/glibc selector)",
         f"timeout {timeout_secs}",
         "default 0",
         "",
+        "# Selectable GNU/glibc 2.41 install components (press 'c' in UEFI menu)",
     ]
+    for cid, label, default_on in components:
+        suffix = " [default]" if default_on else ""
+        lines.append(f"component {cid} {label}{suffix}")
+    lines.append("")
     for title, cmdline in entries:
         lines.extend([
             f"entry {title}",

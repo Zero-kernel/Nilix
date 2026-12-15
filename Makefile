@@ -479,7 +479,7 @@ NILIX_VERSION ?= 1.0.0
 #   - edition-glibc-base    : Minimal GNU/glibc CLI (Debian Trixie glibc 2.41 + bash + coreutils)
 #   - edition-glibc-x11     : GNU/glibc X11 Desktop (Xorg + Openbox + Tint2 + GTK3/Electron libs)
 #   - edition-glibc-wayland : GNU/glibc Wayland Desktop (Weston 14 + seatd + Foot + GTK3/Electron libs)
-.PHONY: userspace-dist edition-base edition-x11 edition-wayland edition-glibc-base edition-glibc-x11 edition-glibc-wayland editions-all run-desktop-x11 run-desktop-wayland run-desktop-glibc-x11 run-desktop-glibc-wayland
+.PHONY: userspace-dist edition-base edition-x11 edition-wayland edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation editions-all run-desktop-x11 run-desktop-wayland run-desktop-glibc-x11 run-desktop-glibc-wayland run-desktop-glibc-workstation
 
 userspace-dist:
 	@echo "=== Building Nilix Userspace Distribution ==="
@@ -509,7 +509,11 @@ edition-glibc-wayland: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc Wayland Desktop Edition (Debian Trixie glibc 2.41 + Weston 14 + Foot) ==="
 	python3 scripts/iso/build_glibc_image.py --edition wayland --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-wayland
 
-editions-all: edition-base edition-x11 edition-wayland edition-glibc-base edition-glibc-x11 edition-glibc-wayland
+edition-glibc-workstation: build userspace-dist
+	@echo "=== Building Nilix OS GNU/glibc Developer Workstation (Wayland + GCC/Rust/Python/Node/Go/Java) ==="
+	python3 scripts/iso/build_glibc_image.py --edition workstation --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-workstation
+
+editions-all: edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation
 
 run-desktop-x11: edition-x11
 	@echo "=== Launching Nilix OS X11 Desktop Edition in KVM GTK ==="
@@ -538,6 +542,14 @@ run-desktop-glibc-wayland: edition-glibc-wayland
 	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \
 		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
 		-drive file="build/edition-glibc-wayland/nilix-$(NILIX_VERSION)-glibc-wayland-x86_64.img",format=raw,if=virtio \
+		-device qemu-xhci -device usb-tablet -vga std -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+		-display gtk,zoom-to-fit=on -serial stdio
+
+run-desktop-glibc-workstation: edition-glibc-workstation
+	@echo "=== Launching Nilix OS GNU/glibc Developer Workstation in KVM GTK ==="
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \
+		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
+		-drive file="build/edition-glibc-workstation/nilix-$(NILIX_VERSION)-glibc-workstation-x86_64.img",format=raw,if=virtio \
 		-device qemu-xhci -device usb-tablet -vga std -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
 		-display gtk,zoom-to-fit=on -serial stdio
 
