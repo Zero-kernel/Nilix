@@ -1985,7 +1985,8 @@ fn fork_prepare_child_state(
         // already enforces it on insert, but checking here keeps the child's
         // infallible BTreeMap build (below) bounded even if a future path
         // grows mmap_regions past the limit.
-        if region_count > crate::syscall::MAX_MAP_COUNT {
+        let max_maps = crate::syscall::runtime_max_map_count();
+        if region_count > max_maps {
             return Err(ForkError::MemoryAllocationFailed);
         }
         let map_child_entry = |base: usize, entry: &crate::syscall::MmapEntry| {
@@ -2088,7 +2089,7 @@ fn fork_prepare_child_state(
         // regular fork inherits the same demand-paged frames and region
         // pin; CLONE_VM already shares this MmState directly.
         let mut child_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
-        if parent_mm.shared_regions.len() > crate::syscall::MAX_MAP_COUNT {
+        if parent_mm.shared_regions.len() > max_maps {
             return Err(ForkError::MemoryAllocationFailed);
         }
         if child_shared_regions
@@ -2117,7 +2118,7 @@ fn fork_prepare_child_state(
 
         // clone file-backed VMA metadata fallibly into the fork child.
         let mut child_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
-        if parent_mm.file_regions.len() > crate::syscall::MAX_MAP_COUNT {
+        if parent_mm.file_regions.len() > max_maps {
             return Err(ForkError::MemoryAllocationFailed);
         }
         if child_file_regions

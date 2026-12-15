@@ -1282,6 +1282,17 @@ pub(super) fn sys_rt_sigaction_query_fast_on_cpu(
     Ok(0)
 }
 
+/// Normalize userspace `rt_sigaction` `sa_flags` to supported Linux x86-64 bits.
+///
+/// Clears upper sign-extension bits produced when 32-bit `int` `SA_RESETHAND`
+/// (`0x8000_0000`) is widened to `u64` (`0xffff_ffff_8000_0000`, as in musl)
+/// as well as unsupported probe flags (`SA_UNSUPPORTED`, `SA_EXPOSE_TAGBITS`),
+/// matching Linux `do_sigaction` semantics.
+#[inline]
+pub(crate) const fn normalize_sigaction_flags(raw_flags: u64) -> u64 {
+    raw_flags & crate::signal::SA_SUPPORTED_FLAGS
+}
+
 pub(super) fn sys_rt_sigaction(
     signum: i32,
     act: *const u8,
@@ -1290,7 +1301,7 @@ pub(super) fn sys_rt_sigaction(
     entry_proc: Option<&ProcessArc>,
     fast_cache: Option<&crate::process::SyscallEntryFastCache>,
 ) -> SyscallResult {
-    use crate::signal::{SigAction, Signal, SA_RESTORER, SA_SUPPORTED_FLAGS, SIG_DFL, SIG_IGN};
+    use crate::signal::{SigAction, Signal, SA_RESTORER, SIG_DFL, SIG_IGN};
     if sigsetsize != LINUX_KERNEL_SIGSET_SIZE {
         return Err(SyscallError::EINVAL);
     }
@@ -1358,10 +1369,14 @@ pub(super) fn sys_rt_sigaction(
         let flags = rd(8);
         let restorer = rd(16);
         let mask = rd(24);
-        // Reject unknown flags so an unrecognized bit can never silently change behavior.
-        if flags & !SA_SUPPORTED_FLAGS != 0 {
-            return Err(SyscallError::EINVAL);
-        }
+        // Normalize `sa_flags` to the Linux x86-64 ABI contract:
+        // 1. musl's `sigaction()` assigns `int sa_flags | SA_RESTORER` to a
+        //    64-bit `unsigned long` kernel field, sign-extending bit 31
+        //    (`SA_RESETHAND = 0x8000_0000`) to `0xffff_ffff_8000_0000`.
+        // 2. Linux `do_sigaction` never fails with `EINVAL` on unknown/probed
+        //    bits (e.g., `SA_UNSUPPORTED` / `SA_EXPOSE_TAGBITS`); clearing
+        //    unsupported bits lets callers detect support via `oldact`.
+        let flags = normalize_sigaction_flags(flags);
         if handler != SIG_DFL && handler != SIG_IGN {
             // A real handler REQUIRES SA_RESTORER (x86-64 Linux) and canonical low-half
             // handler + restorer VAs.
@@ -4725,5 +4740,44 @@ mod signal_tests {
         let (su, iu) = p.take_pending_for_sigwait(sigusr1.bit()).expect("usr1");
         assert_eq!((su, iu.pid), (sigusr1, 11));
         assert!(p.take_pending_for_sigwait(sigusr1.bit()).is_none());
+    }
+
+    #[test]
+    fn rt_sigaction_normalizes_musl_resethand_sign_extension_and_unknown_bits() {
+        use crate::signal::{
+            SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART,
+            SA_RESTORER, SA_SIGINFO, SA_SUPPORTED_FLAGS,
+        };
+        // musl widens `int sa_flags = SA_RESETHAND | SA_SIGINFO | SA_RESTART`
+        // (bit 31 set -> negative i32) into 64-bit `unsigned long` with upper
+        // 32 bits all 1s (`0xffff_ffff_9400_0004`).
+        let musl_i32_flags: i32 = (SA_RESETHAND | SA_RESTORER | SA_SIGINFO | SA_RESTART) as i32;
+        let musl_u64_flags: u64 = musl_i32_flags as i64 as u64;
+        assert_eq!(musl_u64_flags >> 32, 0xffff_ffff);
+        assert_eq!(
+            normalize_sigaction_flags(musl_u64_flags),
+            SA_RESETHAND | SA_RESTORER | SA_SIGINFO | SA_RESTART
+        );
+
+        // Linux 5.11+ SA_UNSUPPORTED (0x400) and SA_EXPOSE_TAGBITS (0x800) are
+        // cleared without failing, while all supported flags pass through intact.
+        let sa_unsupported: u64 = 0x0000_0400;
+        let sa_expose_tagbits: u64 = 0x0000_0800;
+        let all_supported = SA_NOCLDSTOP
+            | SA_NOCLDWAIT
+            | SA_SIGINFO
+            | SA_RESTORER
+            | SA_ONSTACK
+            | SA_RESTART
+            | SA_NODEFER
+            | SA_RESETHAND;
+        assert_eq!(all_supported, SA_SUPPORTED_FLAGS);
+        assert_eq!(
+            normalize_sigaction_flags(all_supported | sa_unsupported | sa_expose_tagbits),
+            SA_SUPPORTED_FLAGS
+        );
+        // Zero and missing SA_RESTORER remain cleanly visible to caller validation.
+        assert_eq!(normalize_sigaction_flags(0), 0);
+        assert_eq!(normalize_sigaction_flags(SA_SIGINFO), SA_SIGINFO);
     }
 }

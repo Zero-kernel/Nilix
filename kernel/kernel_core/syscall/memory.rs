@@ -4936,7 +4936,7 @@ pub(crate) fn mmap_attach_shared_backing_slice(
             return Err(SyscallError::ENOMEM);
         }
     }
-    if mm.mmap_regions.len() >= MAX_MAP_COUNT {
+    if mm.mmap_regions.len() >= runtime_max_map_count() {
         return Err(SyscallError::ENOMEM);
     }
 
@@ -5047,7 +5047,7 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
                 return Some(Err(SyscallError::ENOMEM));
             }
         }
-        if mm.mmap_regions.len() >= MAX_MAP_COUNT {
+        if mm.mmap_regions.len() >= runtime_max_map_count() {
             return Some(Err(SyscallError::ENOMEM));
         }
         let base = match auto_mmap_base(&mm, LENGTH) {
@@ -5691,7 +5691,7 @@ pub(super) fn sys_mmap(
         // the BTreeMap until alloc_error_handler panics the kernel. R192-RES-3:
         // checked before placement for every arm, as Linux checks map_count
         // before choosing the address.
-        if mm.mmap_regions.len() >= MAX_MAP_COUNT {
+        if mm.mmap_regions.len() >= runtime_max_map_count() {
             // Phase D: permanent debug-build site tag (E1). No addresses,
             // no data beyond the requested size — R159-17 gating style.
             #[cfg(debug_assertions)]
@@ -7766,7 +7766,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         // exactly the correct pages and bookkeeping updates find entries by key.
         // Check MAX_MAP_COUNT before splitting to prevent unbounded
         // region growth via repeated partial-range mprotect calls.
-        if mm.mmap_regions.len() + 2 >= MAX_MAP_COUNT {
+        if mm.mmap_regions.len().saturating_add(2) >= runtime_max_map_count() {
             return Err(SyscallError::ENOMEM);
         }
 
@@ -9581,7 +9581,7 @@ fn sys_mremap_shared_file(
             {
                 return Err(SyscallError::EPERM);
             }
-            if mm.mmap_regions.len() + 1 >= MAX_MAP_COUNT {
+            if mm.mmap_regions.len().saturating_add(1) >= runtime_max_map_count() {
                 return Err(SyscallError::ENOMEM);
             }
         }
@@ -10116,7 +10116,7 @@ pub(super) fn sys_mremap(
             // style bound: the transient peak is the live map plus the
             // growth-window reservation (a relocation to a NEW key adds one
             // more slot, so require room for it explicitly).
-            if mm.mmap_regions.len() + 1 >= MAX_MAP_COUNT {
+            if mm.mmap_regions.len().saturating_add(1) >= runtime_max_map_count() {
                 return Err(SyscallError::ENOMEM);
             }
 
@@ -11126,7 +11126,7 @@ fn split_mmap_boundaries(
         }
     }
 
-    if mm.mmap_regions.len() + 2 >= MAX_MAP_COUNT {
+    if mm.mmap_regions.len().saturating_add(2) >= runtime_max_map_count() {
         return Err(SyscallError::ENOMEM);
     }
     mm.mmap_regions

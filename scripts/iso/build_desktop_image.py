@@ -394,6 +394,13 @@ def configure_edition_rootfs(
         _write_text(rootfs / "etc/passwd", "root:x:0:0:root:/root:/bin/sh\n")
     if not (rootfs / "etc/group").is_file():
         _write_text(rootfs / "etc/group", "root:x:0:\nvideo:x:27:root\ninput:x:28:root\n")
+    if not (rootfs / "etc/nsswitch.conf").is_file():
+        _write_text(rootfs / "etc/nsswitch.conf", "hosts: files dns\n")
+    usr_bin_env = rootfs / "usr/bin/env"
+    if not usr_bin_env.exists() and not usr_bin_env.is_symlink():
+        if (rootfs / "bin/env").exists() or (rootfs / "bin/env").is_symlink():
+            usr_bin_env.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink("/bin/env", usr_bin_env)
 
     display_desc = {
         "base": "Console / CLI (BusyBox + apk-tools)",
@@ -584,6 +591,9 @@ def configure_edition_rootfs(
             "fi\n"
             "if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ] && [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ]; then\n"
             "    /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ ! -f /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache ]; then\n"
+            "    /usr/bin/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
             "fi\n"
             "i=0\n"
             'while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 60 ]; do sleep 0.2; i=$((i + 1)); done\n'
