@@ -1184,16 +1184,12 @@ fn futex_callback(
             uaddr2,
         } => {
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
-            if space.id() != space2.id() {
-                Err(FutexError::InvalidOperation)
-            } else {
-                match pi_caller.as_ref() {
-                    Some(caller) => futex_wait_requeue_pi_with_keys(
-                        &space, key_addr, uaddr, expected, current, timeout_ns, key_addr2, uaddr2,
-                        caller,
-                    ),
-                    None => Err(FutexError::NoProcess),
-                }
+            match pi_caller.as_ref() {
+                Some(caller) => futex_wait_requeue_pi_with_keys(
+                    &space, key_addr, uaddr, expected, current, timeout_ns, &space2, key_addr2,
+                    uaddr2, caller,
+                ),
+                None => Err(FutexError::NoProcess),
             }
         }
         FutexRequest::CmpRequeuePi {
@@ -1202,22 +1198,19 @@ fn futex_callback(
             expected,
         } => {
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
-            if space.id() != space2.id() {
-                Err(FutexError::InvalidOperation)
-            } else {
-                match pi_caller.as_ref() {
-                    Some(caller) => futex_cmp_requeue_pi_with_keys(
-                        &space,
-                        key_addr,
-                        uaddr,
-                        key_addr2,
-                        uaddr2,
-                        nr_requeue as usize,
-                        expected,
-                        caller,
-                    ),
-                    None => Err(FutexError::NoProcess),
-                }
+            match pi_caller.as_ref() {
+                Some(caller) => futex_cmp_requeue_pi_with_keys(
+                    &space,
+                    key_addr,
+                    uaddr,
+                    &space2,
+                    key_addr2,
+                    uaddr2,
+                    nr_requeue as usize,
+                    expected,
+                    caller,
+                ),
+                None => Err(FutexError::NoProcess),
             }
         }
         FutexRequest::WaitV {
@@ -1232,28 +1225,14 @@ fn futex_callback(
             resolved
                 .try_reserve(len)
                 .map_err(|_| SyscallError::ENOMEM)?;
-            let mut origin_space_id: Option<usize> = None;
-            let mut mixed = false;
             for &(entry_uaddr, expected, entry_private) in slice {
                 let (es, ek) =
                     resolve_futex_key(&mm_arc, &private_space, entry_uaddr, entry_private)?;
-                if let Some(oid) = origin_space_id {
-                    if oid != es.id() {
-                        mixed = true;
-                        break;
-                    }
-                } else {
-                    origin_space_id = Some(es.id());
-                }
                 resolved
                     .try_push((es, ek, entry_uaddr, expected))
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
-            if mixed {
-                Err(FutexError::InvalidOperation)
-            } else {
-                futex_waitv_with_keys(resolved.as_slice(), timeout_ns)
-            }
+            futex_waitv_with_keys(resolved.as_slice(), timeout_ns)
         }
     };
     // The namespace reference the PI caller holds is dropped here, with no

@@ -2489,6 +2489,7 @@ impl KeyringStore {
             .map_err(|_| SyscallError::ENOMEM)?;
         let serial = next_key_serial()?;
         KEYRING_ANY_CREATED.store(true, Ordering::Release);
+        let persistent_root = matches!(spec, KEY_SPEC_USER_KEYRING | KEY_SPEC_USER_SESSION_KEYRING);
         self.keys
             .try_push(KernelKey {
                 serial,
@@ -2501,7 +2502,7 @@ impl KeyringStore {
                 description: desc,
                 payload: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 links: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                is_root: true,
+                is_root: persistent_root,
                 revoked: false,
                 expiry_ns: None,
             })
@@ -2583,7 +2584,10 @@ pub(crate) fn cleanup_process_keyrings(
     let mut store = KEYRING_STORE.lock();
     let mut dirty = false;
 
-    // Remove thread keyring binding and revoke its backing keyring.
+    // Release the exiting thread's root binding on its thread keyring without
+    // revoking it: if linked into a persistent keyring (e.g. KEY_SPEC_USER_KEYRING)
+    // or joined as a session keyring it remains reachable and alive; otherwise
+    // `gc_dead_keys` reclaims it.
     if let Some(pos) = store
         .special_rings
         .as_slice()
@@ -2592,15 +2596,11 @@ pub(crate) fn cleanup_process_keyrings(
             ns == user_ns_id && sp == KEY_SPEC_THREAD_KEYRING && ok == pid as u64
         })
     {
-        if let Some((_, _, _, serial)) = store.special_rings.remove(pos) {
-            if let Some(k) = store.find_key_mut(serial) {
-                k.revoked = true;
-            }
-            dirty = true;
-        }
+        let _ = store.special_rings.remove(pos);
+        dirty = true;
     }
 
-    // Remove process keyring binding when the last thread in the thread group exits.
+    // Release process keyring root binding when the last thread in the thread group exits.
     if last_in_group {
         if let Some(pos) = store
             .special_rings
@@ -2610,19 +2610,16 @@ pub(crate) fn cleanup_process_keyrings(
                 ns == user_ns_id && sp == KEY_SPEC_PROCESS_KEYRING && ok == tgid as u64
             })
         {
-            if let Some((_, _, _, serial)) = store.special_rings.remove(pos) {
-                if let Some(k) = store.find_key_mut(serial) {
-                    k.revoked = true;
-                }
-                dirty = true;
-            }
+            let _ = store.special_rings.remove(pos);
+            dirty = true;
         }
     }
 
-    // Revoke session keyring if no other live process references it.
+    // Release session keyring root flag if no other live process references it,
+    // letting reachability from any remaining bindings/links govern its lifetime.
     if old_session_keyring > 0 && !session_still_used {
         if let Some(k) = store.find_key_mut(old_session_keyring) {
-            k.revoked = true;
+            k.is_root = false;
             dirty = true;
         }
     }
@@ -3301,7 +3298,12 @@ pub(super) fn sys_keyctl(
                         })
                         .map(|k| (k.serial, check_key_access(k, caller)));
                     match existing {
-                        Some((s, Ok(()))) => s,
+                        Some((s, Ok(()))) => {
+                            if let Some(k) = store.find_key_mut(s) {
+                                k.is_root = true;
+                            }
+                            s
+                        }
                         Some((_, Err(e))) => return Err(e),
                         None => store.create_keyring(
                             caller.user_ns_id,
@@ -3322,7 +3324,18 @@ pub(super) fn sys_keyctl(
                     )?
                 }
             };
+            let prev_session = caller.session_keyring;
             set_caller_session_keyring(caller.pid, serial);
+            if prev_session > 0
+                && prev_session != serial
+                && !crate::process::any_live_process_uses_session_keyring(prev_session, caller.pid)
+            {
+                let mut store = KEYRING_STORE.lock();
+                if let Some(k) = store.find_key_mut(prev_session) {
+                    k.is_root = false;
+                }
+                store.gc_dead_keys();
+            }
             Ok(serial as usize)
         }
         KEYCTL_UPDATE => {
@@ -3958,5 +3971,73 @@ mod numa_policy_tests {
         );
         // Host UID 1000 can allocate again after GC.
         assert!(store.check_quota(owner.host_uid).is_ok());
+
+        // Review fix #3: A process keyring linked into KEY_SPEC_USER_KEYRING must
+        // survive when its creating process drops its special_rings binding, while
+        // an unlinked process keyring IS reclaimed on GC.
+        let linked_proc_ring = store
+            .ensure_special_ring(
+                owner.user_ns_id,
+                KEY_SPEC_PROCESS_KEYRING,
+                9001,
+                owner.uid,
+                owner.gid,
+                owner.host_uid,
+                true,
+            )
+            .expect("linked proc ring");
+        let unlinked_proc_ring = store
+            .ensure_special_ring(
+                owner.user_ns_id,
+                KEY_SPEC_PROCESS_KEYRING,
+                9002,
+                owner.uid,
+                owner.gid,
+                owner.host_uid,
+                true,
+            )
+            .expect("unlinked proc ring");
+        store
+            .find_key_mut(root_ring)
+            .unwrap()
+            .links
+            .try_push(linked_proc_ring)
+            .expect("link proc ring into user ring");
+        // Drop both process-ring special_rings bindings (simulating process exit).
+        store
+            .special_rings
+            .retain(|&(_, sp, _, _)| sp != KEY_SPEC_PROCESS_KEYRING);
+        store.gc_dead_keys();
+        assert!(
+            store.find_key(linked_proc_ring).is_some(),
+            "process keyring linked into user keyring must survive creator exit"
+        );
+        assert!(
+            store.find_key(unlinked_proc_ring).is_none(),
+            "unlinked process keyring must be reclaimed on creator exit"
+        );
+        // Newly created session keyrings must be rooted so GC does not reap
+        // them while attached to a live process, and must be reclaimed once
+        // detached if unlinked.
+        let sess_ring = store
+            .create_keyring(
+                owner.user_ns_id,
+                owner.uid,
+                owner.gid,
+                owner.host_uid,
+                "_ses",
+            )
+            .expect("session keyring");
+        store.gc_dead_keys();
+        assert!(
+            store.find_key(sess_ring).is_some(),
+            "newly created session keyring must survive GC while rooted"
+        );
+        store.find_key_mut(sess_ring).unwrap().is_root = false;
+        store.gc_dead_keys();
+        assert!(
+            store.find_key(sess_ring).is_none(),
+            "detached unlinked session keyring must be reclaimed on GC"
+        );
     }
 }

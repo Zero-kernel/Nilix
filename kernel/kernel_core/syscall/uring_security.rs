@@ -603,10 +603,13 @@ enum PickedBufOrigin {
 
 /// One selected buffer from either a legacy `PROVIDE_BUFFERS` group or a
 /// memory-mapped `IORING_REGISTER_PBUF_RING`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 struct PickedProvidedBuf {
     buf: IoUringProvidedBuf,
     origin: PickedBufOrigin,
+    /// Preserved registrant owner so `restore_front` on SQPOLL/io-wq rollback
+    /// restores the original user address-space owner rather than the worker kthread.
+    owner: Option<IoUringOwnerCtx>,
 }
 
 /// Kernel metadata for a registered user-mapped provided buffer ring (`IORING_REGISTER_PBUF_RING`).
@@ -749,6 +752,7 @@ impl IoUringProvidedBufTable {
                 origin: PickedBufOrigin::PbufRingReturned {
                     ring_gen: ring.ring_gen,
                 },
+                owner: ring.owner.clone(),
             });
         }
         let mut tail_raw = [0u8; 2];
@@ -793,6 +797,7 @@ impl IoUringProvidedBufTable {
                 ring_gen: ring.ring_gen,
                 consumed_head: old_head,
             },
+            owner: ring.owner.clone(),
         })
     }
 
@@ -824,12 +829,12 @@ impl IoUringProvidedBufTable {
                 }
             }
             PickedBufOrigin::Legacy => {
-                self.restore_front(bgid, picked.buf);
+                self.restore_front(bgid, picked.buf, picked.owner);
             }
         }
     }
 
-    fn commit_picked(&mut self, bgid: u16, picked: PickedProvidedBuf) {
+    fn commit_picked(&mut self, bgid: u16, picked: &PickedProvidedBuf) {
         match picked.origin {
             PickedBufOrigin::PbufRingSlot { ring_gen, .. }
             | PickedBufOrigin::PbufRingReturned { ring_gen } => {
@@ -945,11 +950,24 @@ impl IoUringProvidedBufTable {
         Ok((buf, owner))
     }
 
-    fn restore_front(&mut self, bgid: u16, buf: IoUringProvidedBuf) {
+    fn restore_front(
+        &mut self,
+        bgid: u16,
+        buf: IoUringProvidedBuf,
+        owner: Option<IoUringOwnerCtx>,
+    ) {
         if self.total_count >= IORING_MAX_PROVIDED_BUFFERS {
             return;
         }
-        if self.groups.get(&bgid).is_none() {
+        if let Some(existing) = self.groups.get(&bgid) {
+            // Never mix a restored buffer into a newly re-registered group belonging
+            // to a different address space / exec generation.
+            if let (Some(existing_owner), Some(buf_owner)) = (&existing.owner, &owner) {
+                if !existing_owner.same_mm(buf_owner) {
+                    return;
+                }
+            }
+        } else {
             if self.groups.len() >= IORING_MAX_PROVIDED_GROUPS {
                 return;
             }
@@ -958,7 +976,7 @@ impl IoUringProvidedBufTable {
                 .try_insert(
                     bgid,
                     IoUringProvidedGroup {
-                        owner: IoUringOwnerCtx::capture_current(),
+                        owner,
                         bufs: mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
                     },
                 )
@@ -1083,6 +1101,7 @@ fn pop_provided_or_pbuf_ring(
                             origin: PickedBufOrigin::PbufRingReturned {
                                 ring_gen: ring.ring_gen,
                             },
+                            owner: ring.owner.clone(),
                         },
                         ring.owner.clone(),
                     )
@@ -1110,6 +1129,7 @@ fn pop_provided_or_pbuf_ring(
                             PickedProvidedBuf {
                                 buf,
                                 origin: PickedBufOrigin::Legacy,
+                                owner,
                             },
                         );
                         return Err(SyscallError::ESRCH);
@@ -1118,6 +1138,7 @@ fn pop_provided_or_pbuf_ring(
                 return Ok(PickedProvidedBuf {
                     buf,
                     origin: PickedBufOrigin::Legacy,
+                    owner,
                 });
             }
             Snapshot::PbufReturned(picked, owner) => {
@@ -1192,6 +1213,7 @@ fn pop_provided_or_pbuf_ring(
                             ring_gen,
                             consumed_head: head,
                         },
+                        owner,
                     });
                 }
             }
@@ -1206,7 +1228,7 @@ fn restore_provided_or_pbuf_ring(state: &IoUringState, bgid: u16, picked: Picked
 }
 
 #[inline]
-fn commit_provided_or_pbuf_ring(state: &IoUringState, bgid: u16, picked: PickedProvidedBuf) {
+fn commit_provided_or_pbuf_ring(state: &IoUringState, bgid: u16, picked: &PickedProvidedBuf) {
     state.provided_buffers.lock().commit_picked(bgid, picked);
 }
 
@@ -2539,8 +2561,8 @@ fn finalize_removed_async_req_inner(
     // Release `IO_URING_WQ_JOBS` lock BEFORE dropping/pumping pending jobs
     // (Rust 2021 `if let` would keep the temporary MutexGuard live through the body).
     let removed_job = IO_URING_WQ_JOBS.lock().remove(&entry.req_id);
-    if let Some(job) = removed_job {
-        if let Some((bgid, buf)) = job.picked_buf {
+    if let Some(mut job) = removed_job {
+        if let Some((bgid, buf)) = job.picked_buf.take() {
             restore_provided_or_pbuf_ring(state, bgid, buf);
         }
         let had_slot = job.slot_acquired;
@@ -3316,7 +3338,7 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             break;
                         }
                         Ok(n) => {
-                            commit_provided_or_pbuf_ring(state, bgid, picked);
+                            commit_provided_or_pbuf_ring(state, bgid, &picked);
                             let cqe_flags = IORING_CQE_F_MORE
                                 | IORING_CQE_F_BUFFER
                                 | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
@@ -4797,8 +4819,8 @@ fn try_dispatch_iowq_sqe(
             jobs.insert_unique_reserved(req_id, job).map_err(|(_, j)| j)
         }
     };
-    if let Err(job) = insert_job_res {
-        if let Some((bgid, buf)) = job.picked_buf {
+    if let Err(mut job) = insert_job_res {
+        if let Some((bgid, buf)) = job.picked_buf.take() {
             restore_provided_or_pbuf_ring(state, bgid, buf);
         }
         if slot_acquired {
@@ -4836,8 +4858,8 @@ fn try_dispatch_iowq_sqe(
     };
     if let Err(err) = push_res {
         let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
-        if let Some(j) = removed_job {
-            if let Some((bgid, buf)) = j.picked_buf {
+        if let Some(mut j) = removed_job {
+            if let Some((bgid, buf)) = j.picked_buf.take() {
                 restore_provided_or_pbuf_ring(state, bgid, buf);
             }
             if j.slot_acquired {
@@ -4871,8 +4893,8 @@ fn try_dispatch_iowq_sqe(
                 };
                 if let Some(_entry) = removed {
                     let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
-                    if let Some(j) = removed_job {
-                        if let Some((bgid, buf)) = j.picked_buf {
+                    if let Some(mut j) = removed_job {
+                        if let Some((bgid, buf)) = j.picked_buf.take() {
                             restore_provided_or_pbuf_ring(state, bgid, buf);
                         }
                         if j.slot_acquired {
@@ -4905,8 +4927,8 @@ fn try_dispatch_iowq_sqe(
             };
             if removed.is_some() {
                 let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
-                if let Some(j) = removed_job {
-                    if let Some((bgid, buf)) = j.picked_buf {
+                if let Some(mut j) = removed_job {
+                    if let Some((bgid, buf)) = j.picked_buf.take() {
                         restore_provided_or_pbuf_ring(state, bgid, buf);
                     }
                     if j.slot_acquired {
@@ -4954,7 +4976,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
-            let (dst_addr, count, cqe_flags) = if let Some((_, picked)) = job.picked_buf {
+            let (dst_addr, count, cqe_flags) = if let Some((_, picked)) = &job.picked_buf {
                 let len = if sqe.len == 0 {
                     picked.buf.len as usize
                 } else {
@@ -5333,7 +5355,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
 
 fn io_uring_iowq_run_job(req_id_arg: usize) {
     let req_id = req_id_arg as u64;
-    let Some(job) = IO_URING_WQ_JOBS.lock().remove(&req_id) else {
+    let Some(mut job) = IO_URING_WQ_JOBS.lock().remove(&req_id) else {
         return;
     };
     let state = {
@@ -5362,7 +5384,7 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
         }
     };
     if !claimed_running {
-        if let Some((bgid, buf)) = job.picked_buf {
+        if let Some((bgid, buf)) = job.picked_buf.take() {
             restore_provided_or_pbuf_ring(&state, bgid, buf);
         }
         let had_slot = job.slot_acquired;
@@ -5376,10 +5398,10 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
 
     let (res, cqe_flags) = execute_iowq_job_body(&state, &job);
     if res < 0 {
-        if let Some((bgid, buf)) = job.picked_buf {
+        if let Some((bgid, buf)) = job.picked_buf.take() {
             restore_provided_or_pbuf_ring(&state, bgid, buf);
         }
-    } else if let Some((bgid, buf)) = job.picked_buf {
+    } else if let Some((bgid, ref buf)) = job.picked_buf {
         commit_provided_or_pbuf_ring(&state, bgid, buf);
     }
 
@@ -6998,7 +7020,7 @@ fn execute_io_uring_sqe(
         };
         return match io_res {
             Ok(v) => {
-                commit_provided_or_pbuf_ring(state, sqe.buf_index, picked);
+                commit_provided_or_pbuf_ring(state, sqe.buf_index, &picked);
                 (
                     v as i32,
                     IORING_CQE_F_BUFFER | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT),
@@ -16559,7 +16581,7 @@ mod uring_wave4_tests {
             }
         );
         // Restore on transient error preserves FIFO order and count.
-        tbl.restore_front(7, b0);
+        tbl.restore_front(7, b0, None);
         assert_eq!(tbl.total_count, 3);
         let (b0_again, _) = tbl.pop(7, None).expect("pop restored");
         assert_eq!(b0_again.bid, 10);
@@ -16645,8 +16667,9 @@ mod uring_wave4_tests {
 
         // Empty ring (head == tail == 0) returns ENOBUFS.
         assert_eq!(
-            tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o)),
-            Err(SyscallError::ENOBUFS)
+            tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+                .err(),
+            Some(SyscallError::ENOBUFS)
         );
 
         // Publish 2 entries (tail = 2 at offset 14).
@@ -16694,11 +16717,12 @@ mod uring_wave4_tests {
             .pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
             .expect("pop returned slot 0 a second time");
         assert_eq!(p_returned_again.buf.bid, 100);
-        tbl.commit_picked(9, p1);
-        tbl.commit_picked(9, p_returned_again);
+        tbl.commit_picked(9, &p1);
+        tbl.commit_picked(9, &p_returned_again);
         assert_eq!(
-            tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o)),
-            Err(SyscallError::ENOBUFS)
+            tbl.pop_pbuf_ring_with(9, |a, o| read_mem(&ring_mem, a, o))
+                .err(),
+            Some(SyscallError::ENOBUFS)
         );
         // Verify concurrent multi-slot reservation: publish slots 2 & 3 (tail = 4),
         // pop both concurrently, then roll back both out of order without losing either.
@@ -16724,8 +16748,8 @@ mod uring_wave4_tests {
             .expect("re-pop second restored");
         assert_ne!(r_a.buf.bid, r_b.buf.bid);
         assert!(matches!(r_a.buf.bid, 102 | 103) && matches!(r_b.buf.bid, 102 | 103));
-        tbl.commit_picked(9, r_a);
-        tbl.commit_picked(9, r_b);
+        tbl.commit_picked(9, &r_a);
+        tbl.commit_picked(9, &r_b);
         assert_eq!(tbl.pbuf_rings.get(&9).unwrap().inflight_slots, 0);
 
         // Unregister rejects non-zero addr/entries and succeeds when zeroed.
@@ -18666,7 +18690,7 @@ mod uring_wave4_tests {
         state
             .provided_buffers
             .lock()
-            .provide(7, 0x1000_0000, 64, 1, 1, Some(owner_a))
+            .provide(7, 0x1000_0000, 64, 1, 1, Some(owner_a.clone()))
             .expect("register provided buf");
         assert_eq!(
             pop_provided_or_pbuf_ring(&state, 7, Some(&owner_b)).err(),
@@ -18680,6 +18704,33 @@ mod uring_wave4_tests {
             pop_provided_or_pbuf_ring(&state, 7, None).err(),
             Some(SyscallError::EACCES)
         );
+
+        // Review fix #1: Popping the last buffer removes the empty group, and
+        // restoring it on SQPOLL/io-wq rollback must preserve the original
+        // registrant `owner_a` (NOT capture the worker kthread context).
+        let (buf, orig_owner) = state
+            .provided_buffers
+            .lock()
+            .pop(7, Some(&owner_a))
+            .expect("pop single buffer by registrant");
+        assert!(state.provided_buffers.lock().groups.get(&7).is_none());
+        let picked = PickedProvidedBuf {
+            buf,
+            origin: PickedBufOrigin::Legacy,
+            owner: orig_owner,
+        };
+        restore_provided_or_pbuf_ring(&state, 7, picked);
+        // After restore, registrant `owner_a` can still pop it and `owner_b` is still rejected.
+        assert_eq!(
+            state.provided_buffers.lock().pop(7, Some(&owner_b)).err(),
+            Some(SyscallError::EACCES)
+        );
+        let (restored_buf, _) = state
+            .provided_buffers
+            .lock()
+            .pop(7, Some(&owner_a))
+            .expect("registrant must still match after restore_front");
+        assert_eq!(restored_buf.bid, 1);
     }
 
     #[cfg(feature = "host_harness")]

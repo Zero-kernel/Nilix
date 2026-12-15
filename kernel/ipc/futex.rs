@@ -679,10 +679,11 @@ impl FutexSpace {
 /// One plain (non-PI) waiter, queued in its home bucket's `waiters`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FutexWaiterRecord {
-    /// The address the task called FUTEX_WAIT on. The task sleeps on that
-    /// bucket's queue for the whole wait; a requeue moves this record but not
-    /// the task, so a waker readies the task through this address.
-    origin: usize,
+    /// The `(space_id, addr)` key the task called FUTEX_WAIT on. The task sleeps
+    /// on that bucket's queue for the whole wait; a requeue (including across
+    /// distinct per-object shared spaces) moves this record but not the task, so
+    /// a waker readies the task through this full key.
+    origin: FutexKey,
     /// The waiter's PID (at most `PID_MAX`). A task has at most one futex
     /// wait in flight, and a PID is not recycled before
     /// `cleanup_process_futexes` has removed its records, so the
@@ -697,14 +698,14 @@ struct FutexWaiterRecord {
 /// PI parity: the `bitset` of a FUTEX_WAIT_REQUEUE_PI waiter's record.
 /// Such a record never moves between plain buckets (plain requeues refuse
 /// it), so the task sleeps on the bucket that holds the record, and `origin`
-/// is free to carry the PI futex the waiter expects to be requeued to. An
+/// is free to carry the PI futex key the waiter expects to be requeued to. An
 /// empty mask intersects no wake mask, so bitset wakes skip it by
 /// construction; the plain wake and requeue paths refuse the word first.
 const REQUEUE_PI_RECORD: u32 = 0;
 
 impl FutexWaiterRecord {
     /// A FUTEX_WAIT_REQUEUE_PI waiter that expects to be requeued to `target`.
-    fn requeue_pi(target: usize, pid: u32) -> Self {
+    fn requeue_pi(target: FutexKey, pid: u32) -> Self {
         Self {
             origin: target,
             pid,
@@ -716,14 +717,14 @@ impl FutexWaiterRecord {
         self.bitset == REQUEUE_PI_RECORD
     }
 
-    /// The PI futex a FUTEX_WAIT_REQUEUE_PI waiter named as `uaddr2`.
-    fn requeue_pi_target(&self) -> Option<usize> {
+    /// The PI futex key a FUTEX_WAIT_REQUEUE_PI waiter named as `uaddr2`.
+    fn requeue_pi_target(&self) -> Option<FutexKey> {
         self.is_requeue_pi().then_some(self.origin)
     }
 
-    /// The address of the bucket whose queue the task sleeps on, given the
-    /// address of the bucket that holds the record.
-    fn sleep_origin(&self, home: usize) -> usize {
+    /// The key of the bucket whose queue the task sleeps on, given the key of
+    /// the bucket that holds the record.
+    fn sleep_origin(&self, home: FutexKey) -> FutexKey {
         if self.is_requeue_pi() {
             home
         } else {
@@ -732,18 +733,19 @@ impl FutexWaiterRecord {
     }
 }
 
-// Two words: see FUTEX_PER_WAITER_RAW_BYTES.
-const _: () = assert!(size_of::<FutexWaiterRecord>() <= 2 * size_of::<usize>());
+// Three words: see FUTEX_PER_WAITER_RAW_BYTES.
+const _: () = assert!(size_of::<FutexWaiterRecord>() <= 3 * size_of::<usize>());
 const _: () = assert!(process::PID_MAX <= u32::MAX as usize);
 const _: () = assert!(process::PID_MAX <= FUTEX_TID_MASK as usize);
 
 /// PI parity: one PI waiter, in `FutexBucket::pi_waiters` (keyed by PID).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PiWaiter {
-    /// The address of the bucket whose queue the task sleeps on: the PI
-    /// futex itself for FUTEX_LOCK_PI, the source futex for a
-    /// FUTEX_WAIT_REQUEUE_PI waiter that FUTEX_CMP_REQUEUE_PI moved here.
-    origin: usize,
+    /// The key of the bucket whose queue the task sleeps on: the PI futex
+    /// itself for FUTEX_LOCK_PI, the source futex for a FUTEX_WAIT_REQUEUE_PI
+    /// waiter that FUTEX_CMP_REQUEUE_PI moved here (possibly from another
+    /// futex space).
+    origin: FutexKey,
     /// Arrival order, for FIFO among equal priorities.
     seq: u64,
     /// The waiter's TID as user space sees it: what a hand-off stores in the
@@ -881,7 +883,7 @@ fn clear_wait_marks(pid: ProcessId) {
 const FUTEX_DEFERRED_WAKES: usize = MAX_FUTEX_RECORDS_PER_BUCKET;
 
 struct FutexDeferredWakes<const N: usize = FUTEX_DEFERRED_WAKES> {
-    entries: [(usize, u32); N],
+    entries: [(FutexKey, u32); N],
     len: usize,
     /// `(pid, generation)` pairs readied directly under the home bucket lock,
     /// carrying the exact identity captured at wake time so deferred placement
@@ -899,14 +901,14 @@ impl FutexDeferredWakes {
 impl<const N: usize> FutexDeferredWakes<N> {
     const fn new_bounded() -> Self {
         Self {
-            entries: [(0, 0); N],
+            entries: [((0, 0), 0); N],
             len: 0,
             woken: [(0, 0); N],
             woken_len: 0,
         }
     }
 
-    fn push(&mut self, origin: usize, pid: u32) {
+    fn push(&mut self, origin: FutexKey, pid: u32) {
         // A full batch would mean a bucket held more records than its bound,
         // and dropping the wake would strand a task whose record is gone.
         assert!(
@@ -936,14 +938,14 @@ impl<const N: usize> FutexDeferredWakes<N> {
     /// under the queue lock the arm takes, so a wake that runs after the
     /// task left this wait and started another (on the same word or a newer
     /// bucket for it) does not end the new one.
-    fn run(&self, space: usize) {
+    fn run(&self) {
         let mut any_woken = false;
         for &(pid, generation) in &self.woken[..self.woken_len] {
             kernel_core::wait_kick::note_wake_affine(pid as ProcessId, generation);
             any_woken = true;
         }
         for &(origin, pid) in &self.entries[..self.len] {
-            let bucket = lookup_bucket((space, origin));
+            let bucket = lookup_bucket(origin);
             if let Some(bucket) = bucket {
                 let queue = bucket.lock().queue.clone();
                 let pid = pid as ProcessId;
@@ -981,12 +983,12 @@ fn lookup_bucket(key: FutexKey) -> Option<FutexBucketRef> {
     table.get(&key).cloned()
 }
 
-/// Complete a waker's removal of `record` from `bucket` (whose address is
+/// Complete a waker's removal of `record` from `bucket` (whose key is
 /// `home`): publish the wake mark, then ready the task on its origin queue,
 /// now if that is this bucket's queue, else after the lock is dropped.
 fn dequeue_record_locked<const N: usize>(
     bucket: &FutexBucket,
-    home: usize,
+    home: FutexKey,
     record: FutexWaiterRecord,
     deferred: &mut FutexDeferredWakes<N>,
 ) {
@@ -1008,7 +1010,7 @@ fn dequeue_record_locked<const N: usize>(
 /// bitset intersects `mask`, and wake their tasks. Returns how many.
 fn take_waiters_locked<const N: usize>(
     bucket: &mut FutexBucket,
-    home: usize,
+    home: FutexKey,
     max: usize,
     mask: u32,
     deferred: &mut FutexDeferredWakes<N>,
@@ -1043,7 +1045,7 @@ fn take_waiters_locked<const N: usize>(
 /// it handled beyond `nr_wake`.
 fn requeue_locked(
     source: &mut FutexBucket,
-    source_addr: usize,
+    source_key: FutexKey,
     mut target: Option<&mut FutexBucket>,
     nr_wake: usize,
     nr_requeue: usize,
@@ -1051,7 +1053,7 @@ fn requeue_locked(
 ) -> (usize, usize) {
     let woken = take_waiters_locked(
         source,
-        source_addr,
+        source_key,
         nr_wake,
         FUTEX_BITSET_MATCH_ANY,
         deferred,
@@ -1068,7 +1070,7 @@ fn requeue_locked(
             _ => false,
         };
         if !moved {
-            dequeue_record_locked(source, source_addr, record, deferred);
+            dequeue_record_locked(source, source_key, record, deferred);
         }
         requeued += 1;
     }
@@ -1691,11 +1693,11 @@ fn release_robust_futex(space: usize, uaddr: usize) {
             return;
         }
         // A non-PI robust mutex: wake its oldest FUTEX_WAIT waiter.
-        take_waiters_locked(&mut b, uaddr, 1, FUTEX_BITSET_MATCH_ANY, &mut deferred);
+        take_waiters_locked(&mut b, key, 1, FUTEX_BITSET_MATCH_ANY, &mut deferred);
         b.waiters.take_empty_capacity()
     };
     drop(retired);
-    deferred.run(space);
+    deferred.run();
     cleanup_empty_bucket(key, &bucket);
 }
 
@@ -2211,15 +2213,15 @@ pub fn futex_wait_with_key(
     if pid > process::PID_MAX {
         return Err(FutexError::NoProcess);
     }
+    // futex parity: the key is scoped by `space` (private `MmState` or
+    // per-object shared futex space for cross-process `MAP_SHARED` futexes).
+    let key = (space.id, key_addr);
+
     let record = FutexWaiterRecord {
-        origin: key_addr,
+        origin: key,
         pid: pid as u32,
         bitset,
     };
-
-    // futex parity: the key is scoped by `space` (private `MmState` or
-    // global `SHARED_FUTEX_SPACE_ID` for cross-process `MAP_SHARED` futexes).
-    let key = (space.id, key_addr);
 
     // A mark left by an earlier wait of this task must not end this one. It
     // is cleared before any waker can see the record published below.
@@ -2339,7 +2341,7 @@ pub fn futex_waitv_with_keys(
     }
     let record_pid = pid as u32;
     let origin_space = &entries[0].0;
-    let origin = entries[0].1;
+    let origin: FutexKey = (origin_space.id, entries[0].1);
     let record = FutexWaiterRecord {
         origin,
         pid: record_pid,
@@ -2762,12 +2764,24 @@ fn finish_plain_wait(
     taken_by_waker
 }
 
-/// Find and remove `pid`'s record in any bucket of `space`. A requeue moves
-/// records only while it holds `FUTEX_TABLE`, so this scan, under the same
-/// lock, cannot miss a record that is being moved.
+/// Find and remove `pid`'s record in any bucket, checking `space` first and
+/// falling back across all spaces for cross-object shared requeues. A requeue
+/// moves records only while it holds `FUTEX_TABLE`, so this scan, under the
+/// same lock, cannot miss a record that is being moved.
 fn take_moved_record(space: usize, pid: u32) -> Option<(FutexKey, FutexBucketRef)> {
     let table = FUTEX_TABLE.lock();
     for (key, bucket) in table.range((space, 0)..=(space, usize::MAX)) {
+        let mut b = bucket.lock();
+        if let Some(index) = b.record_position(pid) {
+            b.waiters.remove_retaining_capacity(index);
+            drop(b);
+            return Some((*key, bucket.clone()));
+        }
+    }
+    for (key, bucket) in table.iter() {
+        if key.0 == space {
+            continue;
+        }
         let mut b = bucket.lock();
         if let Some(index) = b.record_position(pid) {
             b.waiters.remove_retaining_capacity(index);
@@ -2831,12 +2845,12 @@ fn wake_key(key: FutexKey, n: usize, mask: u32) -> Result<usize, FutexError> {
         let woken = if plain_op_refused(&b) {
             Err(FutexError::InvalidOperation)
         } else {
-            Ok(take_waiters_locked(&mut b, key.1, n, mask, &mut deferred))
+            Ok(take_waiters_locked(&mut b, key, n, mask, &mut deferred))
         };
         (woken, b.waiters.take_empty_capacity())
     };
     drop(retired);
-    deferred.run(key.0);
+    deferred.run();
     cleanup_empty_bucket(key, &bucket);
     woken
 }
@@ -2883,9 +2897,10 @@ pub fn futex_requeue_with_keys(
     if key1 == key2 {
         return requeue_same_key(key1, user_uaddr1, nr_wake, nr_requeue, compare);
     }
-    // Waiter records encode only their origin address within `key1.0`; do not
-    // move records across distinct key spaces (e.g., mixed shared/private).
-    let effective_requeue = if key1.0 == key2.0 { nr_requeue } else { 0 };
+    // Waiter records encode their full `(space_id, addr)` origin key, so
+    // requeues across distinct key spaces (e.g. two shared mappings or mixed
+    // private/shared futexes) wake through the exact origin bucket.
+    let effective_requeue = nr_requeue;
 
     let mut attempt = 0;
     let mut faults = 0;
@@ -2968,7 +2983,7 @@ pub fn futex_requeue_with_keys(
             Step::Done(Err(FutexError::WordFault)) => Err(FutexError::Fault),
             Step::Done(result) => result,
         };
-        deferred.run(key1.0);
+        deferred.run();
         if let Some(source) = source.as_ref() {
             cleanup_empty_bucket(key1, source);
         }
@@ -3051,7 +3066,7 @@ fn requeue_pass(
     }
     let (woken, requeued) = requeue_locked(
         &mut src,
-        key1.1,
+        key1,
         tgt.as_deref_mut(),
         nr_wake,
         nr_requeue,
@@ -3082,7 +3097,7 @@ fn requeue_same_key(
                 }
                 let woken = take_waiters_locked(
                     &mut b,
-                    key.1,
+                    key,
                     nr_wake,
                     FUTEX_BITSET_MATCH_ANY,
                     &mut deferred,
@@ -3090,7 +3105,7 @@ fn requeue_same_key(
                 Ok(woken + nr_requeue.min(b.waiters.len()))
             })
         };
-        deferred.run(key.0);
+        deferred.run();
         cleanup_empty_bucket(key, &bucket);
         if result != Err(FutexError::WordFault) {
             return result;
@@ -3480,7 +3495,7 @@ fn release_pi_states_of(dead: ProcessId) {
         if handled.is_some() {
             // The dead owner's own boosts go with its PCB.
             refresh_pi_boosts(key, &bucket, None);
-            deferred.run(key.0);
+            deferred.run();
             cleanup_empty_bucket(key, &bucket);
         }
     }
@@ -4109,7 +4124,7 @@ fn pi_lock_locked(
     let priority = process::get_process(caller.pid)
         .map_or(priority, |proc_arc| proc_arc.lock().dynamic_priority);
     let waiter = PiWaiter {
-        origin: key.1,
+        origin: key,
         seq: b.next_pi_seq(),
         tid: caller.tid,
         priority,
@@ -4351,7 +4366,7 @@ pub fn futex_unlock_pi_with_key(
                 // The caller's donation goes; the new owner, if any, gets
                 // the remaining waiters' before it is woken.
                 refresh_pi_boosts(key, &bucket, Some(caller.pid));
-                deferred.run(space);
+                deferred.run();
                 cleanup_empty_bucket(key, &bucket);
                 return Ok(0);
             }
@@ -4458,27 +4473,31 @@ pub fn futex_wait_requeue_pi(
         expected,
         current_value,
         timeout_ns,
+        space,
         uaddr2,
         uaddr2,
         caller,
     )
 }
 
-/// [`futex_wait_requeue_pi`] with separate bucket key addresses and caller user
-/// virtual addresses.
+/// [`futex_wait_requeue_pi`] with separate bucket key spaces/addresses and
+/// caller user virtual addresses.
 #[allow(clippy::too_many_arguments)]
 pub fn futex_wait_requeue_pi_with_keys(
-    space: &FutexSpace,
+    space1: &FutexSpace,
     key_addr: usize,
     user_uaddr: usize,
     expected: u32,
     current_value: u32,
     timeout_ns: Option<u64>,
+    space2: &FutexSpace,
     key_addr2: usize,
     user_uaddr2: usize,
     caller: &PiCaller,
 ) -> Result<usize, FutexError> {
-    if key_addr == key_addr2 {
+    let key: FutexKey = (space1.id, key_addr);
+    let key2: FutexKey = (space2.id, key_addr2);
+    if key == key2 {
         return Err(FutexError::InvalidOperation);
     }
     if current_value != expected {
@@ -4487,8 +4506,6 @@ pub fn futex_wait_requeue_pi_with_keys(
     if !caller.is_valid() {
         return Err(FutexError::NoProcess);
     }
-    let key: FutexKey = (space.id, key_addr);
-    let key2: FutexKey = (space.id, key_addr2);
     let deadline = futex_deadline(timeout_ns);
     let proc_arc = process::get_process(caller.pid).ok_or(FutexError::NoProcess)?;
     // The boost slot needed if this task later owns `uaddr2` with
@@ -4498,7 +4515,7 @@ pub fn futex_wait_requeue_pi_with_keys(
         .try_reserve_pi_boost(key2)
         .map_err(|()| FutexError::TooManyBuckets)?;
     let result = wait_requeue_pi_published(
-        space,
+        space1,
         key,
         user_uaddr,
         key2,
@@ -4525,7 +4542,7 @@ fn wait_requeue_pi_published(
     caller: &PiCaller,
 ) -> Result<usize, FutexError> {
     let pid = caller.pid;
-    let record = FutexWaiterRecord::requeue_pi(key2.1, pid as u32);
+    let record = FutexWaiterRecord::requeue_pi(key2, pid as u32);
     clear_wait_marks(pid);
     let (bucket, queue) = publish_plain_waiter_with(
         key,
@@ -4714,25 +4731,26 @@ pub fn futex_cmp_requeue_pi(
     caller: &PiCaller,
 ) -> Result<usize, FutexError> {
     futex_cmp_requeue_pi_with_keys(
-        space, uaddr1, uaddr1, uaddr2, uaddr2, nr_requeue, expected, caller,
+        space, uaddr1, uaddr1, space, uaddr2, uaddr2, nr_requeue, expected, caller,
     )
 }
 
-/// [`futex_cmp_requeue_pi`] with separate bucket key addresses and caller user
-/// virtual addresses.
+/// [`futex_cmp_requeue_pi`] with separate bucket key spaces/addresses and
+/// caller user virtual addresses.
 #[allow(clippy::too_many_arguments)]
 pub fn futex_cmp_requeue_pi_with_keys(
-    space: &FutexSpace,
+    space1: &FutexSpace,
     key_addr1: usize,
     user_uaddr1: usize,
+    space2: &FutexSpace,
     key_addr2: usize,
     user_uaddr2: usize,
     nr_requeue: usize,
     expected: u32,
     caller: &PiCaller,
 ) -> Result<usize, FutexError> {
-    let key1: FutexKey = (space.id, key_addr1);
-    let key2: FutexKey = (space.id, key_addr2);
+    let key1: FutexKey = (space1.id, key_addr1);
+    let key2: FutexKey = (space2.id, key_addr2);
     if key1 == key2 {
         return Err(FutexError::InvalidOperation);
     }
@@ -4750,7 +4768,7 @@ pub fn futex_cmp_requeue_pi_with_keys(
             None
         };
         let (created, mut prepared) = if wanted > 0 {
-            prepare_requeue_pi_target(space, key2, wanted)?
+            prepare_requeue_pi_target(space2, key2, wanted)?
         } else {
             (None, None)
         };
@@ -4772,7 +4790,7 @@ pub fn futex_cmp_requeue_pi_with_keys(
                 Some(source) => cmp_requeue_pi_pass(
                     (key1, user_uaddr1, source),
                     (key2, user_uaddr2, target.as_ref()),
-                    space.shared_backing,
+                    space2.shared_backing,
                     nr_requeue,
                     expected,
                     (named, resolved),
@@ -4798,7 +4816,7 @@ pub fn futex_cmp_requeue_pi_with_keys(
                 owner,
                 generation,
                 key2,
-                space.shared_backing,
+                space2.shared_backing,
                 caller.pid,
                 None,
             )
@@ -4810,7 +4828,7 @@ pub fn futex_cmp_requeue_pi_with_keys(
             // waiters' donation before a granted waiter is woken.
             refresh_pi_boosts(key2, target, None);
         }
-        deferred.run(space.id);
+        deferred.run();
         if let Some(source) = source.as_ref() {
             cleanup_empty_bucket(key1, source);
         }
@@ -4923,7 +4941,7 @@ fn cmp_requeue_pi_pass(
     let mut lookup = |pid: ProcessId, requeued: bool| requeue_pi_waiter_info(pid, key2, requeued);
     let result = requeue_pi_locked(
         &mut src,
-        key1.1,
+        key1,
         &mut tgt,
         (key2, &LockedUserWord(user_uaddr2)),
         shared_backing,
@@ -4943,7 +4961,7 @@ fn cmp_requeue_pi_pass(
 #[allow(clippy::too_many_arguments)]
 fn requeue_pi_locked(
     src: &mut FutexBucket,
-    uaddr1: usize,
+    key1: FutexKey,
     tgt: &mut FutexBucket,
     (key2, word2): (FutexKey, &dyn LockedWord),
     shared_backing: Option<SharedFutexBacking>,
@@ -4952,8 +4970,7 @@ fn requeue_pi_locked(
     info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, Priority)>,
     deferred: &mut FutexDeferredWakes,
 ) -> RequeuePiStep {
-    let uaddr2 = key2.1;
-    let (top_pid, top_tid, top_priority) = match requeue_pi_top_locked(src, uaddr2, info) {
+    let (top_pid, top_tid, top_priority) = match requeue_pi_top_locked(src, key2, info) {
         Ok(Some(top)) => top,
         Ok(None) => return RequeuePiStep::Done(Ok(0)),
         Err(error) => return RequeuePiStep::Done(Err(error)),
@@ -4977,7 +4994,7 @@ fn requeue_pi_locked(
         Ok(PiTake::Taken) => {
             src.waiters.pop_front_retaining_capacity();
             let waiter = PiWaiter {
-                origin: uaddr1,
+                origin: key1,
                 seq: tgt.next_pi_seq(),
                 tid: top_tid,
                 priority: top_priority,
@@ -5005,24 +5022,24 @@ fn requeue_pi_locked(
     } else {
         nr_requeue.saturating_add(1)
     };
-    let moved = requeue_pi_move_locked(src, uaddr1, tgt, uaddr2, limit, info, deferred);
+    let moved = requeue_pi_move_locked(src, key1, tgt, key2, limit, info, deferred);
     RequeuePiStep::Done(moved.map(|requeued| usize::from(acquired) + requeued))
 }
 
 /// The top waiter of a requeue-PI source: its oldest record, which must be
-/// a FUTEX_WAIT_REQUEUE_PI waiter for `uaddr2` (else EINVAL). Records of
+/// a FUTEX_WAIT_REQUEUE_PI waiter for `key2` (else EINVAL). Records of
 /// tasks that died inside the wait are dropped (reap-time cleanup would drop
 /// them too). Returns its PID, TID and priority.
 fn requeue_pi_top_locked(
     src: &mut FutexBucket,
-    uaddr2: usize,
+    key2: FutexKey,
     info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, Priority)>,
 ) -> Result<Option<(ProcessId, u32, Priority)>, FutexError> {
     loop {
         let Some(record) = src.waiters.front().copied() else {
             return Ok(None);
         };
-        if record.requeue_pi_target() != Some(uaddr2) {
+        if record.requeue_pi_target() != Some(key2) {
             return Err(FutexError::InvalidOperation);
         }
         let pid = record.pid as ProcessId;
@@ -5035,26 +5052,26 @@ fn requeue_pi_top_locked(
     }
 }
 
-/// Wake a requeue-PI waiter whose record was taken off `src` (at `uaddr1`,
+/// Wake a requeue-PI waiter whose record was taken off `src` (at `key1`,
 /// where it sleeps) without making it the owner. The wake runs after every
 /// lock is dropped, like a grant's.
-fn defer_requeue_pi_wake(pid: ProcessId, uaddr1: usize, deferred: &mut FutexDeferredWakes) {
+fn defer_requeue_pi_wake(pid: ProcessId, key1: FutexKey, deferred: &mut FutexDeferredWakes) {
     set_wake_mark(pid);
-    deferred.push(uaddr1, pid as u32);
+    deferred.push(key1, pid as u32);
 }
 
 /// The requeue loop: move up to `limit` FUTEX_WAIT_REQUEUE_PI waiters of
 /// `src`, oldest first, onto `tgt`'s PI waiters (they keep sleeping on
 /// `src`'s queue). Stops with EINVAL at a waiter that is not one for
-/// `uaddr2`, and with EDEADLK at a waiter that owns the PI state (woken with
+/// `key2`, and with EDEADLK at a waiter that owns the PI state (woken with
 /// EDEADLK). A waiter that finds `tgt` at its PI-waiter bound (or without
 /// backing) is woken without the lock (EAGAIN) and still counted, as Linux
 /// counts every waiter it handled. Returns how many it handled.
 fn requeue_pi_move_locked(
     src: &mut FutexBucket,
-    uaddr1: usize,
+    key1: FutexKey,
     tgt: &mut FutexBucket,
-    uaddr2: usize,
+    key2: FutexKey,
     limit: usize,
     info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, Priority)>,
     deferred: &mut FutexDeferredWakes,
@@ -5064,7 +5081,7 @@ fn requeue_pi_move_locked(
         let Some(record) = src.waiters.front().copied() else {
             break;
         };
-        if record.requeue_pi_target() != Some(uaddr2) {
+        if record.requeue_pi_target() != Some(key2) {
             return Err(FutexError::InvalidOperation);
         }
         src.waiters.pop_front_retaining_capacity();
@@ -5072,7 +5089,7 @@ fn requeue_pi_move_locked(
         if tgt.pi_owner.is_some_and(|owner| owner.pid == pid) {
             // It owns the PI futex: Linux wakes it with EDEADLK and stops.
             PI_DEADLOCK_MARKS.set(pid);
-            defer_requeue_pi_wake(pid, uaddr1, deferred);
+            defer_requeue_pi_wake(pid, key1, deferred);
             return Err(FutexError::Deadlock);
         }
         let fits = tgt.pi_owner.is_some()
@@ -5083,14 +5100,14 @@ fn requeue_pi_move_locked(
             continue;
         };
         let waiter = PiWaiter {
-            origin: uaddr1,
+            origin: key1,
             seq: tgt.next_pi_seq(),
             tid,
             priority,
         };
         if !(fits && insert_pi_waiter_locked(&mut tgt.pi_waiters, pid, waiter)) {
             // No room on the PI futex: woken without the lock (EAGAIN).
-            defer_requeue_pi_wake(pid, uaddr1, deferred);
+            defer_requeue_pi_wake(pid, key1, deferred);
         }
         requeued += 1;
     }
@@ -5231,7 +5248,7 @@ pub fn cleanup_process_futexes(pid: ProcessId, tgid: ProcessId, generation: u64)
                 let previous_owner = b.pi_owner.map(|owner| owner.pid);
                 let (removed, retired_pi) = remove_pi_waiter_locked(&mut b, pid);
                 b.settle_pi_state();
-                let attached_pi = removed.is_some_and(|waiter| waiter.origin == key.1);
+                let attached_pi = removed.is_some_and(|waiter| waiter.origin == key);
                 (
                     b.queue.clone(),
                     removed.is_some().then_some(previous_owner).flatten(),
@@ -5845,7 +5862,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
         .try_insert(
             101,
             PiWaiter {
-                origin: 0x2000,
+                origin: key_a,
                 seq: 1,
                 tid: 101,
                 priority: 60,
@@ -5856,7 +5873,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
         .try_insert(
             102,
             PiWaiter {
-                origin: 0x2000,
+                origin: key_a,
                 seq: 3,
                 tid: 102,
                 priority: 20,
@@ -5867,7 +5884,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
         .try_insert(
             103,
             PiWaiter {
-                origin: 0x2000,
+                origin: key_a,
                 seq: 2,
                 tid: 103,
                 priority: 20,
@@ -6032,7 +6049,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
             .try_insert(
                 pid_mid,
                 PiWaiter {
-                    origin: key_a.1,
+                    origin: key_a,
                     seq,
                     tid: pid_mid as u32,
                     priority: 70,
@@ -6064,7 +6081,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
             .try_insert(
                 HIGH_WAITER,
                 PiWaiter {
-                    origin: key_b.1,
+                    origin: key_b,
                     seq,
                     tid: HIGH_WAITER as u32,
                     priority: 15,
@@ -6095,7 +6112,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
             .try_insert(
                 MED_WAITER,
                 PiWaiter {
-                    origin: key_a.1,
+                    origin: key_a,
                     seq,
                     tid: MED_WAITER as u32,
                     priority: 30,
@@ -6554,7 +6571,7 @@ mod tests {
         // Publication installs backing prepared outside the lock.
         let mut prepared = prepare_pi_waiter_growth(0, 0, 1).expect("RF180-47 PI waiter backing");
         let mut installed = None;
-        let waiter = pi_waiter(0x4000, 0, 7);
+        let waiter = pi_waiter((0x1, 0x4000), 0, 7);
         {
             let mut bucket = bucket.lock();
             assert!(ensure_pi_waiter_capacity(
@@ -6669,7 +6686,7 @@ mod tests {
     // are global and the hosted harness runs tests in parallel.
     // ------------------------------------------------------------------
 
-    fn record(origin: usize, pid: u32, bitset: u32) -> FutexWaiterRecord {
+    fn record(origin: FutexKey, pid: u32, bitset: u32) -> FutexWaiterRecord {
         FutexWaiterRecord {
             origin,
             pid,
@@ -6709,11 +6726,11 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const HOME: usize = 0x5000;
+        const HOME: FutexKey = (1, 0x5000);
         // The sleepers were requeued here from ORIGIN, so every wake is
         // deferred: a hosted test cannot run the in-place wake, whose
         // `WaitQueue::wake_specific` disables interrupts.
-        const ORIGIN: usize = 0x4000;
+        const ORIGIN: FutexKey = (1, 0x4000);
         let pids = [0x7101u32, 0x7102, 0x7103, 0x7104];
         let bucket = new_test_bucket();
         {
@@ -6777,11 +6794,12 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const SOURCE: usize = 0x6000;
-        const TARGET: usize = 0x7000;
-        // Sleepers on ORIGIN, requeued to SOURCE earlier: every wake below is
-        // deferred (see futex_parity_bitset_wake_takes_only_intersecting_waiters).
-        const ORIGIN: usize = 0x5800;
+        const SOURCE: FutexKey = (2, 0x6000);
+        const TARGET: FutexKey = (3, 0x7000);
+        // Sleepers on ORIGIN, requeued across distinct key spaces to SOURCE
+        // earlier: every wake below is deferred and must retain the full origin
+        // key `(1, 0x5800)` even after moving into space 3.
+        const ORIGIN: FutexKey = (1, 0x5800);
         let pids = [0x7201u32, 0x7202, 0x7203, 0x7204, 0x7205];
         let bitsets = [0x1u32, 0x2, 0x4, 0x8, 0x10];
         let source = new_test_bucket();
@@ -6789,7 +6807,7 @@ mod tests {
         {
             let mut s = source.lock();
             let mut t = target.lock();
-            let mut queued = [record(0, 0, 0); 5];
+            let mut queued = [record((0, 0), 0, 0); 5];
             for (index, slot) in queued.iter_mut().enumerate() {
                 *slot = record(ORIGIN, pids[index], bitsets[index]);
             }
@@ -6870,7 +6888,7 @@ mod tests {
         // for phase 2. There is consequently no prepared target yet.
         queue_records(
             &mut source.lock(),
-            &[record(0x5800, PID, FUTEX_BITSET_MATCH_ANY)],
+            &[record((0x7249, 0x5800), PID, FUTEX_BITSET_MATCH_ANY)],
         );
         assert_eq!(
             requeue_pass(
@@ -6932,11 +6950,11 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const SOURCE: usize = 0x8000;
-        const TARGET: usize = 0x9000;
+        const SOURCE: FutexKey = (1, 0x8000);
+        const TARGET: FutexKey = (1, 0x9000);
         // Fallback wakes are deferred because the sleepers' origin is not
         // SOURCE (see futex_parity_bitset_wake_takes_only_intersecting_waiters).
-        const ORIGIN: usize = 0x7800;
+        const ORIGIN: FutexKey = (1, 0x7800);
         let movers = [0x7301u32, 0x7302, 0x7303];
         let source = new_test_bucket();
         let target = new_test_bucket();
@@ -6952,7 +6970,7 @@ mod tests {
                 ],
             );
             // A target already at its record bound.
-            let mut full = [record(0, 0, 0); MAX_FUTEX_WAITERS_PER_BUCKET];
+            let mut full = [record((0, 0), 0, 0); MAX_FUTEX_WAITERS_PER_BUCKET];
             for (index, slot) in full.iter_mut().enumerate() {
                 *slot = record(TARGET, 0x7400 + index as u32, FUTEX_BITSET_MATCH_ANY);
             }
@@ -7040,7 +7058,7 @@ mod tests {
             // Without prepared backing, a full list reports a retry.
             while b.waiters.len() < b.waiters.capacity() {
                 b.waiters
-                    .push_back_reserved(record(0xa000, 0x7601, 1))
+                    .push_back_reserved(record((1, 0xa000), 0x7601, 1))
                     .expect("GAP-5 futex test filler");
             }
             let mut none = None;
@@ -7140,17 +7158,17 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const SOURCE: usize = 0xa000;
-        const TARGET: usize = 0xb000;
+        const SOURCE: FutexKey = (1, 0xa000);
+        const TARGET: FutexKey = (1, 0xb000);
         // The sleepers' origin is neither word, so every wake is deferred.
-        const ORIGIN: usize = 0xa800;
+        const ORIGIN: FutexKey = (1, 0xa800);
         const MOVERS: usize = MAX_FUTEX_WAITERS_PER_BUCKET + 4;
         let source = new_test_bucket();
         let target = new_test_bucket();
         {
             let mut s = source.lock();
             let mut t = target.lock();
-            let mut movers = [record(0, 0, 0); MOVERS];
+            let mut movers = [record((0, 0), 0, 0); MOVERS];
             for (index, slot) in movers.iter_mut().enumerate() {
                 *slot = record(ORIGIN, 0x6d00 + index as u32, FUTEX_BITSET_MATCH_ANY);
             }
@@ -7297,7 +7315,7 @@ mod tests {
         PiCaller { pid, tid, ns: None }
     }
 
-    fn pi_waiter(origin: usize, seq: u64, priority: Priority) -> PiWaiter {
+    fn pi_waiter(origin: FutexKey, seq: u64, priority: Priority) -> PiWaiter {
         PiWaiter {
             origin,
             seq,
@@ -7612,9 +7630,9 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const HOME: usize = 0xb000;
+        const HOME: FutexKey = (1, 0xb000);
         // A requeued waiter sleeps on its source futex's queue.
-        const ORIGIN: usize = 0xa000;
+        const ORIGIN: FutexKey = (2, 0xa000);
         let owner: ProcessId = 0x7820;
         let (low, high_old, high_new) = (0x7821, 0x7822, 0x7823);
         let bucket = new_test_bucket();
@@ -7840,8 +7858,8 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const HOME: usize = 0xb100;
-        const ORIGIN: usize = 0xa100;
+        const HOME: FutexKey = (1, 0xb100);
+        const ORIGIN: FutexKey = (2, 0xa100);
         let owner: ProcessId = 0x7830;
         let (pa, pb) = (0x7831, 0x7832);
         let bucket = new_test_bucket();
@@ -7937,9 +7955,9 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const SOURCE: usize = 0xc000;
-        const PI_WORD: usize = 0xd000;
-        const ELSEWHERE: usize = 0xe000;
+        const SOURCE: FutexKey = (1, 0xc000);
+        const PI_WORD: FutexKey = (2, 0xd000);
+        const ELSEWHERE: FutexKey = (3, 0xe000);
         let (rq_pid, plain_pid, pi_pid) = (0x7841u32, 0x7842u32, 0x7843);
 
         // A requeue-PI record names the PI futex and sleeps where it is.
@@ -8000,9 +8018,12 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const SOURCE: usize = 0xc100;
-        const PI_WORD: usize = 0xd100;
-        const OTHER_PI: usize = 0xd200;
+        // Cross-space requeue-PI: SOURCE, PI_WORD, and OTHER_PI live in
+        // distinct futex spaces (with PI_WORD and OTHER_PI sharing the same
+        // intra-object byte offset 0xd100 to verify full FutexKey matching).
+        const SOURCE: FutexKey = (5, 0xc100);
+        const PI_WORD: FutexKey = (9, 0xd100);
+        const OTHER_PI: FutexKey = (13, 0xd100);
         let (top, second, third, other, gone, owner_waiter, crowded) =
             (0x7851, 0x7852, 0x7853, 0x7854, 0x7855, 0x7856, 0x7857);
         let src = new_test_bucket();
@@ -8214,7 +8235,7 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
-        const SOURCE: usize = 0xc300;
+        const SOURCE: FutexKey = (0x7880_0001, 0xc300);
         const PI_WORD: usize = 0xd400;
         let key2: FutexKey = (0x7880_0000, PI_WORD);
         let caller = pi_caller(0x7881, 0x81);
@@ -8225,7 +8246,7 @@ mod tests {
             requeue_pi_wait_state(&source, key2, key2.1, &caller, outcome, signal, give_up)
         };
         clear_wait_marks(pid);
-        let record = FutexWaiterRecord::requeue_pi(PI_WORD, pid as u32);
+        let record = FutexWaiterRecord::requeue_pi(key2, pid as u32);
         queue_records(&mut source.lock(), &[record]);
 
         // Review D2-2, before the requeue: a handler signal keeps the waiter
@@ -8436,7 +8457,7 @@ mod tests {
         let word = TestWord::new(7);
 
         let record = |pid: u32| FutexWaiterRecord {
-            origin: uaddr,
+            origin: key,
             pid,
             bitset: FUTEX_BITSET_MATCH_ANY,
         };
@@ -8535,7 +8556,7 @@ mod tests {
         let uaddr = 0x5000;
         let key = (space, uaddr);
         let record = FutexWaiterRecord {
-            origin: uaddr,
+            origin: key,
             pid: 11,
             bitset: FUTEX_BITSET_MATCH_ANY,
         };
