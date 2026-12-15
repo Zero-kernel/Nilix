@@ -55,14 +55,14 @@ const INO_DEV_CHAR: u64 = 26;
 /// Fixed-capacity stack formatter so sysfs attribute generation never triggers
 /// infallible heap allocations.
 struct StackBuf {
-    data: [u8; 256],
+    data: [u8; 512],
     len: usize,
 }
 
 impl StackBuf {
     const fn new() -> Self {
         Self {
-            data: [0u8; 256],
+            data: [0u8; 512],
             len: 0,
         }
     }
@@ -70,15 +70,18 @@ impl StackBuf {
     fn as_slice(&self) -> &[u8] {
         &self.data[..self.len]
     }
-}
 
-impl fmt::Write for StackBuf {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
+    fn push_bytes(&mut self, bytes: &[u8]) {
         let avail = self.data.len().saturating_sub(self.len);
         let copy_n = bytes.len().min(avail);
         self.data[self.len..self.len + copy_n].copy_from_slice(&bytes[..copy_n]);
         self.len += copy_n;
+    }
+}
+
+impl fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_bytes(s.as_bytes());
         Ok(())
     }
 }
@@ -334,6 +337,113 @@ enum PlatformAttr {
     Event1Uevent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusDeviceAttr {
+    Vendor,
+    Device,
+    Class,
+    Config,
+    Resource,
+    SubsystemVendor,
+    SubsystemDevice,
+    Irq,
+    Uevent,
+}
+
+impl BusDeviceAttr {
+    const ALL: &'static [(&'static str, Self)] = &[
+        ("class", Self::Class),
+        ("config", Self::Config),
+        ("device", Self::Device),
+        ("irq", Self::Irq),
+        ("resource", Self::Resource),
+        ("subsystem_device", Self::SubsystemDevice),
+        ("subsystem_vendor", Self::SubsystemVendor),
+        ("uevent", Self::Uevent),
+        ("vendor", Self::Vendor),
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find_map(|&(n, attr)| (n == name).then_some(attr))
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vendor => "vendor",
+            Self::Device => "device",
+            Self::Class => "class",
+            Self::Config => "config",
+            Self::Resource => "resource",
+            Self::SubsystemVendor => "subsystem_vendor",
+            Self::SubsystemDevice => "subsystem_device",
+            Self::Irq => "irq",
+            Self::Uevent => "uevent",
+        }
+    }
+}
+
+fn parse_hex_range(s: &str, min_len: usize, max_len: usize, max_val: u32) -> bool {
+    if s.len() < min_len || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    u32::from_str_radix(s, 16).is_ok_and(|v| v <= max_val)
+}
+
+fn is_valid_pci_bdf_short(s: &str) -> bool {
+    let Some((bus, dev_fn)) = s.split_once(':') else {
+        return false;
+    };
+    let Some((dev, func)) = dev_fn.split_once('.') else {
+        return false;
+    };
+    parse_hex_range(bus, 2, 2, 0xff)
+        && parse_hex_range(dev, 2, 2, 0x1f)
+        && parse_hex_range(func, 1, 1, 0x7)
+}
+
+fn is_valid_pci_bdf_full(s: &str) -> bool {
+    let Some((dom, rest)) = s.split_once(':') else {
+        return false;
+    };
+    parse_hex_range(dom, 4, 4, 0xffff) && is_valid_pci_bdf_short(rest)
+}
+
+/// Sanitize a registered bus device's `devpath` into a Linux-compatible
+/// single-component sysfs directory name under `/sys/bus/<bus>/devices/`.
+///
+/// For `BusType::Pci`, `libpci`'s `sysfs_scan()` requires `DDDD:BB:DD.F`
+/// (four-part domain:bus:dev.fn) and aborts on shorter `BB:DD.F` or non-hex
+/// names; validate strict hex BDF syntax and normalize `BB:DD.F` by prepending
+/// domain `0000:`.
+fn format_bus_device_name(dev: &drivers::bus::DeviceDescriptor, sb: &mut StackBuf) {
+    let raw = dev.devpath.rsplit('/').next().unwrap_or("");
+    let valid =
+        !raw.is_empty() && raw != "." && raw != ".." && !raw.contains('\0') && raw.len() <= 64;
+    if dev.bus == drivers::bus::BusType::Pci {
+        if valid && is_valid_pci_bdf_full(raw) {
+            let _ = sb.write_str(raw);
+            return;
+        }
+        if valid && is_valid_pci_bdf_short(raw) {
+            let _ = write!(sb, "0000:{}", raw);
+            return;
+        }
+        // Fallback synthetic DDDD:BB:DD.F derived from dev_id so libpci can parse it.
+        let bus = (dev.dev_id >> 8) & 0xff;
+        let slot = (dev.dev_id >> 3) & 0x1f;
+        let func = dev.dev_id & 0x7;
+        let _ = write!(sb, "0000:{:02x}:{:02x}.{}", bus, slot, func);
+        return;
+    }
+    if valid {
+        let _ = sb.write_str(raw);
+    } else {
+        let _ = write!(sb, "dev{}", dev.dev_id);
+    }
+}
+
 enum SysFsKind {
     Root,
     FsDir,
@@ -341,7 +451,16 @@ enum SysFsKind {
     FsBpfDir,
     BusDir,
     BusTypeDir(drivers::bus::BusType),
-    BusDevicesFile(drivers::bus::BusType),
+    BusDevicesDir(drivers::bus::BusType),
+    BusDeviceDir {
+        bus: drivers::bus::BusType,
+        dev_id: u32,
+    },
+    BusDeviceAttrFile {
+        bus: drivers::bus::BusType,
+        dev_id: u32,
+        attr: BusDeviceAttr,
+    },
     PowerDir,
     PowerAttrFile(PowerAttr),
     BlockDir,
@@ -443,7 +562,7 @@ impl SysFsInode {
                 | SysFsKind::CpuAttrFile(_)
                 | SysFsKind::CpuSubAttrFile { .. }
                 | SysFsKind::KernelAttrFile(_)
-                | SysFsKind::BusDevicesFile(_)
+                | SysFsKind::BusDeviceAttrFile { .. }
                 | SysFsKind::PowerAttrFile(_)
                 | SysFsKind::NodeAttrFile(_)
                 | SysFsKind::ImaAttrFile(_)
@@ -620,16 +739,67 @@ impl SysFsInode {
                 }
                 Ok(())
             }
-            SysFsKind::BusDevicesFile(bus_ty) => {
+            SysFsKind::BusDeviceAttrFile { bus, dev_id, attr } => {
                 let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
-                for dev in reg.devices() {
-                    if dev.bus == *bus_ty {
-                        let drv = dev.bound_driver.unwrap_or("unbound");
-                        let _ = writeln!(
-                            out,
-                            "{} {:04x}:{:04x} driver={}",
-                            dev.devpath, dev.vendor_id, dev.product_id, drv
-                        );
+                let Some(dev) = reg
+                    .devices()
+                    .iter()
+                    .find(|d| d.bus == *bus && d.dev_id == *dev_id)
+                else {
+                    return Err(FsError::NotFound);
+                };
+                match attr {
+                    BusDeviceAttr::Vendor => {
+                        let _ = writeln!(out, "0x{:04x}", dev.vendor_id);
+                    }
+                    BusDeviceAttr::Device => {
+                        let _ = writeln!(out, "0x{:04x}", dev.product_id);
+                    }
+                    BusDeviceAttr::Class => {
+                        let _ = writeln!(out, "0x{:06x}", dev.class_code);
+                    }
+                    BusDeviceAttr::Config => {
+                        // 64-byte little-endian PCI Type 0 configuration header
+                        // (vendor/device at 0..4, class/prog-if at 9..12, subsys at 0x2c..0x30).
+                        let mut hdr = [0u8; 64];
+                        hdr[0..2].copy_from_slice(&dev.vendor_id.to_le_bytes());
+                        hdr[2..4].copy_from_slice(&dev.product_id.to_le_bytes());
+                        hdr[9] = (dev.class_code & 0xff) as u8;
+                        hdr[10] = ((dev.class_code >> 8) & 0xff) as u8;
+                        hdr[11] = ((dev.class_code >> 16) & 0xff) as u8;
+                        hdr[0x2c..0x2e].copy_from_slice(&dev.vendor_id.to_le_bytes());
+                        hdr[0x2e..0x30].copy_from_slice(&dev.product_id.to_le_bytes());
+                        let _ = out.push_bytes(&hdr);
+                    }
+                    BusDeviceAttr::Resource => {
+                        for _ in 0..6 {
+                            let _ = writeln!(
+                                out,
+                                "0x0000000000000000 0x0000000000000000 0x0000000000000000"
+                            );
+                        }
+                    }
+                    BusDeviceAttr::SubsystemVendor => {
+                        let _ = writeln!(out, "0x{:04x}", dev.vendor_id);
+                    }
+                    BusDeviceAttr::SubsystemDevice => {
+                        let _ = writeln!(out, "0x{:04x}", dev.product_id);
+                    }
+                    BusDeviceAttr::Irq => {
+                        let _ = writeln!(out, "0");
+                    }
+                    BusDeviceAttr::Uevent => {
+                        if let Some(drv) = dev.bound_driver {
+                            let _ = writeln!(out, "DRIVER={}", drv);
+                        }
+                        if *bus == drivers::bus::BusType::Pci {
+                            let _ = writeln!(out, "PCI_CLASS={:06X}", dev.class_code);
+                            let _ = writeln!(
+                                out,
+                                "PCI_ID={:04X}:{:04X}",
+                                dev.vendor_id, dev.product_id
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -1087,6 +1257,44 @@ impl FileSystem for SysFs {
                 alloc_sysfs_inode(self.fs_id, INO_BUS, SysFsKind::BusDir)?,
                 b.as_str(),
             ),
+            SysFsKind::BusDevicesDir(b) => (
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(12, "bus", b.as_str()),
+                    SysFsKind::BusTypeDir(*b),
+                )?,
+                "devices",
+            ),
+            SysFsKind::BusDeviceDir { bus, dev_id } => {
+                let mut sb = StackBuf::new();
+                let attached = {
+                    let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+                    if let Some(dev) = reg
+                        .devices()
+                        .iter()
+                        .find(|d| d.bus == *bus && d.dev_id == *dev_id)
+                    {
+                        format_bus_device_name(dev, &mut sb);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let name = if attached {
+                    core::str::from_utf8(sb.as_slice()).unwrap_or("")
+                } else {
+                    ""
+                };
+                return Ok(Some(DirectoryParent {
+                    inode: alloc_sysfs_inode(
+                        self.fs_id,
+                        dynamic_ino(13, bus.as_str(), "devices"),
+                        SysFsKind::BusDevicesDir(*bus),
+                    )? as Arc<dyn Inode>,
+                    name: try_copy_str(name)?,
+                    attached,
+                }));
+            }
             SysFsKind::PowerDir => (Arc::clone(&self.root), "power"),
             SysFsKind::CpuUnitDir(cpu_id) => {
                 let mut sb = StackBuf::new();
@@ -1159,7 +1367,7 @@ impl FileSystem for SysFs {
             | SysFsKind::CpuAttrFile(_)
             | SysFsKind::CpuSubAttrFile { .. }
             | SysFsKind::KernelAttrFile(_)
-            | SysFsKind::BusDevicesFile(_)
+            | SysFsKind::BusDeviceAttrFile { .. }
             | SysFsKind::PowerAttrFile(_)
             | SysFsKind::NodeAttrFile(_)
             | SysFsKind::ImaAttrFile(_)
@@ -1265,10 +1473,61 @@ impl FileSystem for SysFs {
                 "devices" => alloc_sysfs_inode(
                     self.fs_id,
                     dynamic_ino(13, bus_ty.as_str(), "devices"),
-                    SysFsKind::BusDevicesFile(*bus_ty),
+                    SysFsKind::BusDevicesDir(*bus_ty),
                 )?,
                 _ => return Err(FsError::NotFound),
             },
+            SysFsKind::BusDevicesDir(bus_ty) => {
+                let found_dev_id = {
+                    let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+                    let mut matched = None;
+                    for dev in reg.devices() {
+                        if dev.bus != *bus_ty {
+                            continue;
+                        }
+                        let mut sb = StackBuf::new();
+                        format_bus_device_name(dev, &mut sb);
+                        if core::str::from_utf8(sb.as_slice()) == Ok(name) {
+                            matched = Some(dev.dev_id);
+                            break;
+                        }
+                    }
+                    matched
+                };
+                let dev_id = found_dev_id.ok_or(FsError::NotFound)?;
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(130, bus_ty.as_str(), name),
+                    SysFsKind::BusDeviceDir {
+                        bus: *bus_ty,
+                        dev_id,
+                    },
+                )?
+            }
+            SysFsKind::BusDeviceDir { bus, dev_id } => {
+                let attr = BusDeviceAttr::from_name(name).ok_or(FsError::NotFound)?;
+                let exists = {
+                    let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+                    reg.devices()
+                        .iter()
+                        .any(|d| d.bus == *bus && d.dev_id == *dev_id)
+                };
+                if !exists {
+                    return Err(FsError::NotFound);
+                }
+                let mut sb = StackBuf::new();
+                let _ = write!(sb, "{}:{}", dev_id, attr.as_str());
+                let key = core::str::from_utf8(sb.as_slice()).unwrap_or(attr.as_str());
+                alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(131, bus.as_str(), key),
+                    SysFsKind::BusDeviceAttrFile {
+                        bus: *bus,
+                        dev_id: *dev_id,
+                        attr,
+                    },
+                )?
+            }
             SysFsKind::PowerDir => match name {
                 "state" => alloc_sysfs_inode(
                     self.fs_id,
@@ -1915,7 +2174,7 @@ impl FileSystem for SysFs {
             | SysFsKind::CpuAttrFile(_)
             | SysFsKind::CpuSubAttrFile { .. }
             | SysFsKind::KernelAttrFile(_)
-            | SysFsKind::BusDevicesFile(_)
+            | SysFsKind::BusDeviceAttrFile { .. }
             | SysFsKind::PowerAttrFile(_)
             | SysFsKind::NodeAttrFile(_)
             | SysFsKind::ImaAttrFile(_)
@@ -2238,12 +2497,80 @@ impl Inode for SysFsInode {
                         dir_entry(
                             "devices",
                             dynamic_ino(13, bus_ty.as_str(), "devices"),
-                            FileType::Regular,
+                            FileType::Directory,
                         )?,
                     )))
                 } else {
                     Ok(None)
                 }
+            }
+            SysFsKind::BusDevicesDir(bus_ty) => {
+                let mut sb = StackBuf::new();
+                let mut found = false;
+                {
+                    let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+                    let devs = reg.devices();
+                    let mut idx = 0usize;
+                    for (pos, dev) in devs.iter().enumerate() {
+                        if dev.bus != *bus_ty {
+                            continue;
+                        }
+                        let mut cur = StackBuf::new();
+                        format_bus_device_name(dev, &mut cur);
+                        // Deduplicate colliding formatted names so `readdir` stays 1-to-1
+                        // with `lookup` (which resolves the first matching entry).
+                        let dup = devs[..pos].iter().any(|prev| {
+                            if prev.bus != *bus_ty {
+                                return false;
+                            }
+                            let mut prev_sb = StackBuf::new();
+                            format_bus_device_name(prev, &mut prev_sb);
+                            prev_sb.as_slice() == cur.as_slice()
+                        });
+                        if dup {
+                            continue;
+                        }
+                        if idx == offset {
+                            let _ = sb.push_bytes(cur.as_slice());
+                            found = true;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                if !found {
+                    return Ok(None);
+                }
+                let name = core::str::from_utf8(sb.as_slice()).unwrap_or("dev0");
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(
+                        name,
+                        dynamic_ino(130, bus_ty.as_str(), name),
+                        FileType::Directory,
+                    )?,
+                )))
+            }
+            SysFsKind::BusDeviceDir { bus, dev_id } => {
+                let exists = {
+                    let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+                    reg.devices()
+                        .iter()
+                        .any(|d| d.bus == *bus && d.dev_id == *dev_id)
+                };
+                if !exists {
+                    return Err(FsError::NotFound);
+                }
+                let Some(&(name, attr)) = BusDeviceAttr::ALL.get(offset) else {
+                    return Ok(None);
+                };
+                let mut sb = StackBuf::new();
+                let _ = write!(sb, "{}:{}", dev_id, attr.as_str());
+                let key = core::str::from_utf8(sb.as_slice()).unwrap_or(name);
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(131, bus.as_str(), key), FileType::Regular)?,
+                )))
             }
             SysFsKind::PowerDir => {
                 if offset == 0 {
@@ -2948,13 +3275,72 @@ mod tests {
         let fs = SysFs::try_new().expect("create sysfs");
         let root = fs.root_inode();
 
-        // /sys/bus/{pci,usb,virtio,platform,i2c}/devices
+        // /sys/bus/{pci,usb,virtio,platform,i2c}/devices must be Linux-compatible
+        // directories (so libpci / Chromium / Electron opendir("/sys/bus/pci/devices")
+        // succeeds instead of failing with ENOTDIR).
         let bus_dir = fs.lookup(&root, "bus").expect("bus dir");
         for bus_name in ["pci", "usb", "virtio", "platform", "i2c"] {
             let sub = fs.lookup(&bus_dir, bus_name).expect("bus subdir");
             let devs = fs.lookup(&sub, "devices").expect("bus devices");
-            let _ = read_to_string(&devs);
+            assert_eq!(
+                devs.stat().expect("stat").mode.file_type,
+                FileType::Directory
+            );
+            let _ = devs.readdir(0).expect("readdir bus devices");
         }
+        // Verify registered PCI device entries expose Linux sysfs attributes
+        // and normalize short BB:DD.F devpaths to DDDD:BB:DD.F for libpci.
+        let pci_id = {
+            let mut reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+            reg.register_device(
+                drivers::bus::BusType::Pci,
+                0x1234,
+                0x1111,
+                0x030000,
+                "/devices/pci/00:02.0",
+            )
+        };
+        let pci_dir = fs.lookup(&bus_dir, "pci").expect("pci dir");
+        let pci_devs = fs.lookup(&pci_dir, "devices").expect("pci devices");
+        let pci_dev = fs
+            .lookup(&pci_devs, "0000:00:02.0")
+            .expect("registered pci device dir");
+        assert_eq!(
+            pci_dev.stat().expect("pci dev stat").mode.file_type,
+            FileType::Directory
+        );
+        assert_eq!(
+            read_to_string(&fs.lookup(&pci_dev, "vendor").expect("vendor")),
+            "0x1234\n"
+        );
+        assert_eq!(
+            read_to_string(&fs.lookup(&pci_dev, "device").expect("device")),
+            "0x1111\n"
+        );
+        assert_eq!(
+            read_to_string(&fs.lookup(&pci_dev, "class").expect("class")),
+            "0x030000\n"
+        );
+        assert!(
+            read_to_string(&fs.lookup(&pci_dev, "uevent").expect("uevent"))
+                .contains("PCI_ID=1234:1111")
+        );
+        let cfg_inode = fs.lookup(&pci_dev, "config").expect("config");
+        let mut cfg_buf = [0u8; 64];
+        assert_eq!(cfg_inode.read_at(0, &mut cfg_buf).expect("read config"), 64);
+        assert_eq!(u16::from_le_bytes([cfg_buf[0], cfg_buf[1]]), 0x1234);
+        assert_eq!(u16::from_le_bytes([cfg_buf[2], cfg_buf[3]]), 0x1111);
+        assert!(pci_id > 0);
+        // Unregistering cleans up GLOBAL_BUS_REGISTRY and turns stale handles into NotFound.
+        {
+            let mut reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+            assert!(reg.unregister_device(pci_id));
+        }
+        assert_eq!(cfg_inode.read_at(0, &mut cfg_buf), Err(FsError::NotFound));
+        assert!(matches!(
+            fs.lookup(&pci_dev, "vendor"),
+            Err(FsError::NotFound)
+        ));
 
         // /sys/power/state (honestly reports no sleep transitions supported yet)
         let power_dir = fs.lookup(&root, "power").expect("power dir");

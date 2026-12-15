@@ -560,6 +560,10 @@ def write_deterministic_tar_gz(src_dir: Path, out_tgz: Path, build_epoch: int) -
                     root_p = Path(root)
                     if root_p != src_dir:
                         entries.append(root_p)
+                    for name in dirs:
+                        dp = root_p / name
+                        if dp.is_symlink():
+                            entries.append(dp)
                     for name in files:
                         entries.append(root_p / name)
                 entries.sort(key=lambda p: p.relative_to(src_dir).as_posix())

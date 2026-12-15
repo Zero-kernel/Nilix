@@ -3669,11 +3669,12 @@ impl Inode for ProcPidTaskDirInode {
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
+        let facts = scan_thread_group(&process, self.identity.viewer_ns.as_ref(), None)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
             mode: FileMode::directory(0o555),
-            nlink: 2,
+            nlink: 2u32.saturating_add(u32::try_from(facts.visible_in_ns).unwrap_or(u32::MAX)),
             uid,
             gid,
             rdev: 0,
@@ -9323,6 +9324,10 @@ struct ThreadGroupFacts {
     /// zombie leader while its group has live threads, which Linux still
     /// lists and counts.
     live: usize,
+    /// Subset of `live` members that have a visible PID in `viewer_ns` (matches
+    /// the subdirectories emitted by `/proc/[pid]/task` `readdir` and therefore
+    /// `st_nlink == 2 + visible_in_ns`).
+    visible_in_ns: usize,
     /// Global pid of the leader's parent while the leader is in the table
     /// (a zombie leader stays there until its group is empty).
     leader_ppid: Option<usize>,
@@ -9382,14 +9387,17 @@ fn scan_thread_group(
             continue;
         }
         facts.live += 1;
-        if let (Some(out), Some(display_tid)) = (members.as_deref_mut(), display) {
-            let member = TaskMember {
-                tid: u32::try_from(pid).map_err(|_| FsError::Invalid)?,
-                display_tid,
-                leader,
-            };
-            // Normally within the reservation; any growth stays fallible.
-            out.try_push(member).map_err(|_| FsError::NoMem)?;
+        if let Some(display_tid) = display {
+            facts.visible_in_ns += 1;
+            if let Some(out) = members.as_deref_mut() {
+                let member = TaskMember {
+                    tid: u32::try_from(pid).map_err(|_| FsError::Invalid)?,
+                    display_tid,
+                    leader,
+                };
+                // Normally within the reservation; any growth stays fallible.
+                out.try_push(member).map_err(|_| FsError::NoMem)?;
+            }
         }
     }
     drop(table);
@@ -10907,8 +10915,26 @@ mod thread_listing_tests {
             second_pid.to_string(),
         ];
         assert_eq!(names(&task_dir), all);
+        // Linux `proc_task_getattr` sets `st_nlink = 2 + nr_threads` (required
+        // by Chromium/Electron `ThreadHelpers::IsSingleThreaded()`).
+        assert_eq!(task_dir.stat().expect("task dir stat").nlink, 2 + 3);
         let via_thread = fs.lookup(&thread_dir, "task").expect("thread's task dir");
         assert_eq!(names(&via_thread), all);
+        assert_eq!(
+            via_thread.stat().expect("via_thread task stat").nlink,
+            2 + 3
+        );
+        let impostor_dir = fs
+            .lookup(&root, &impostor_pid.to_string())
+            .expect("impostor dir");
+        let impostor_task_dir = fs.lookup(&impostor_dir, "task").expect("impostor task dir");
+        assert_eq!(
+            impostor_task_dir
+                .stat()
+                .expect("single-threaded task dir stat")
+                .nlink,
+            3
+        );
         assert!(matches!(
             fs.lookup(&task_dir, &impostor_pid.to_string()),
             Err(FsError::NotFound)

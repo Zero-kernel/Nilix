@@ -24,11 +24,13 @@ const SOCK_RAW: u32 = 3;
 /// Linux `SOCK_DGRAM` socket type constant.
 const SOCK_DGRAM: u32 = 2;
 
-/// Linux `MSG_PEEK` / `MSG_TRUNC` / `MSG_DONTWAIT` / `MSG_NOSIGNAL` flags.
+/// Linux `MSG_PEEK` / `MSG_CTRUNC` / `MSG_TRUNC` / `MSG_DONTWAIT` / `MSG_NOSIGNAL` / `MSG_CMSG_CLOEXEC` flags.
 const NL_MSG_PEEK: u32 = 0x02;
+const NL_MSG_CTRUNC: i32 = 0x08;
 const NL_MSG_TRUNC: u32 = 0x20;
 const NL_MSG_DONTWAIT: u32 = 0x40;
 const NL_MSG_NOSIGNAL: u32 = 0x4000;
+const NL_MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// Resolve the caller's namespace-local TGID (falling back to global `tgid`)
 /// so `nl_pid` / `nlmsg_pid` never leak host PIDs into child PID namespaces.
@@ -561,7 +563,7 @@ pub(super) fn sys_netlink_recvmsg(
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
-    if flags & !(NL_MSG_PEEK | NL_MSG_TRUNC | NL_MSG_DONTWAIT) != 0 {
+    if flags & !(NL_MSG_PEEK | NL_MSG_TRUNC | NL_MSG_DONTWAIT | NL_MSG_CMSG_CLOEXEC) != 0 {
         return Err(SyscallError::EINVAL);
     }
     let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
@@ -580,6 +582,9 @@ pub(super) fn sys_netlink_recvmsg(
     let peek = (flags & NL_MSG_PEEK) != 0;
     let trunc_ret = (flags & NL_MSG_TRUNC) != 0;
     let dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
+    let caller_user_ns = current_pid()
+        .and_then(get_process)
+        .map(|p| Arc::clone(&p.lock().user_ns));
 
     netlink_recv_with_commit_blocking(&sock, peek, dontwait, |data, src_groups| {
         let full_len = data.len();
@@ -616,12 +621,46 @@ pub(super) fn sys_netlink_recvmsg(
         } else {
             None
         };
-        let out_flags = if copied < full_len {
+        let mut out_flags = if copied < full_len {
             NL_MSG_TRUNC as i32
         } else {
             0
         };
-        write_msghdr_out_fields(msg, out_namelen, out_flags)?;
+        let mut out_controllen = 0usize;
+        if sock.passcred() {
+            // Linux x86-64 `struct cmsghdr` (16B) + `struct ucred { pid: 0, uid, gid }` (12B),
+            // padded to `CMSG_SPACE(12) == 32` bytes. Translate kernel GLOBAL_ROOT_UID/GID (0)
+            // through the receiver's UserNamespace (overflowid 65534 if unmapped).
+            const CMSG_LEN_UCRED: usize = 28;
+            const CMSG_SPACE_UCRED: usize = 32;
+            const SCM_CREDENTIALS: i32 = 2;
+            if hdr.msg_controllen >= CMSG_LEN_UCRED {
+                if hdr.msg_control.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                let (ns_uid, ns_gid) = match caller_user_ns.as_ref() {
+                    Some(uns) => (
+                        uns.map_uid_to_ns(0).unwrap_or(65534),
+                        uns.map_gid_to_ns(0).unwrap_or(65534),
+                    ),
+                    None => (65534, 65534),
+                };
+                let mut cmsg = [0u8; CMSG_SPACE_UCRED];
+                cmsg[0..8].copy_from_slice(&(CMSG_LEN_UCRED as u64).to_ne_bytes());
+                cmsg[8..12].copy_from_slice(&(SOL_SOCKET as i32).to_ne_bytes());
+                cmsg[12..16].copy_from_slice(&SCM_CREDENTIALS.to_ne_bytes());
+                // ucred.pid = 0 (kernel sender) at bytes 16..20
+                cmsg[20..24].copy_from_slice(&ns_uid.to_ne_bytes());
+                cmsg[24..28].copy_from_slice(&ns_gid.to_ne_bytes());
+                let write_len = hdr.msg_controllen.min(CMSG_SPACE_UCRED);
+                validate_user_ptr_mut(hdr.msg_control, write_len)?;
+                copy_to_user(hdr.msg_control, &cmsg[..write_len])?;
+                out_controllen = write_len;
+            } else {
+                out_flags |= NL_MSG_CTRUNC;
+            }
+        }
+        unix_sock::write_msghdr_out_fields_full(msg, out_namelen, out_controllen, out_flags)?;
 
         Ok(if trunc_ret { full_len } else { copied })
     })
@@ -649,13 +688,18 @@ pub(super) fn sys_netlink_setsockopt(
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
     lsm::hook_net_setsockopt(&task_ctx, &lsm_ctx, level, optname).map_err(lsm_error_to_syscall)?;
 
-    // Accept standard SOL_SOCKET buffer sizing and SOL_NETLINK option flags cleanly
-    // so standard netlink client libraries (`iproute2`, `netlink`, musl) succeed.
+    // Accept standard SOL_SOCKET buffer sizing, SO_PASSCRED, BPF filters, and SOL_NETLINK
+    // option flags cleanly so standard netlink/udev client libraries (`iproute2`, `libudev`/
+    // `sd-device`, `netlink`, musl, glibc) succeed.
     const SOL_SOCKET: i32 = 1;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
+    const SO_PASSCRED: i32 = 16;
+    const SO_ATTACH_FILTER: i32 = 26;
+    const SO_DETACH_BPF: i32 = 27;
     const SO_SNDBUFFORCE: i32 = 32;
     const SO_RCVBUFFORCE: i32 = 33;
+    const SO_ATTACH_BPF: i32 = 50;
     match level {
         SOL_SOCKET
             if matches!(
@@ -667,6 +711,38 @@ pub(super) fn sys_netlink_setsockopt(
                 return Err(SyscallError::EINVAL);
             }
             Ok(0)
+        }
+        SOL_SOCKET if optname == SO_PASSCRED => {
+            if (optlen as usize) < 4 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user(&mut raw, optval)?;
+            sock.set_passcred(i32::from_ne_bytes(raw) != 0);
+            Ok(0)
+        }
+        SOL_SOCKET if optname == SO_ATTACH_FILTER => {
+            let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
+            sock.set_bpf_filter(filter);
+            Ok(0)
+        }
+        SOL_SOCKET if optname == SO_ATTACH_BPF => {
+            if (optlen as usize) < 4 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut raw = [0u8; 4];
+            copy_from_user(&mut raw, optval)?;
+            let prog_fd = i32::from_ne_bytes(raw);
+            let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
+            sock.set_bpf_filter(filter);
+            Ok(0)
+        }
+        SOL_SOCKET if optname == SO_DETACH_BPF => {
+            if sock.detach_bpf_filter() {
+                Ok(0)
+            } else {
+                Err(SyscallError::ENOENT)
+            }
         }
         SOL_NETLINK => {
             if (optlen as usize) < 4 {
@@ -721,6 +797,7 @@ pub(super) fn sys_netlink_getsockopt(
     const SO_ERROR: i32 = 4;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
+    const SO_PASSCRED: i32 = 16;
     const SO_PROTOCOL: i32 = 38;
     const SO_DOMAIN: i32 = 39;
     let val: i32 = match (level, optname) {
@@ -728,6 +805,7 @@ pub(super) fn sys_netlink_getsockopt(
         (SOL_SOCKET, SO_ERROR) => 0,
         (SOL_SOCKET, SO_SNDBUF) => 16 * 1024,
         (SOL_SOCKET, SO_RCVBUF) => 128 * 1024,
+        (SOL_SOCKET, SO_PASSCRED) => i32::from(sock.passcred()),
         (SOL_SOCKET, SO_PROTOCOL) => sock.protocol as i32,
         (SOL_SOCKET, SO_DOMAIN) => crate::netlink::AF_NETLINK as i32,
         _ => return Err(SyscallError::ENOPROTOOPT),
