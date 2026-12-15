@@ -571,7 +571,7 @@ impl WaitQueue {
 
         loop {
             // Reserve and physically allocate both possible
-            // backings before taking WaitQueue/TIMED_WAITERS/PCB locks. A race
+            // backings before taking WaitQueue/PCB/TIMED_WAITERS locks. A race
             // can consume the snapshot capacity; that case publishes nothing,
             // drops the detached owners after IRQs are restored, and retries.
             // When `allow_grow == false`, skip pre-allocation and return `None`
@@ -617,23 +617,42 @@ impl WaitQueue {
                 }
 
                 if let (Some(deadline_tick), Some(seq)) = (deadline_tick, wait_seq) {
-                    let mut timers = TIMED_WAITERS.lock();
-                    let timer_pos = timers.iter().position(|timer| timer.pid == pid);
-                    if timer_pos.is_none()
-                        && !Self::ensure_timer_capacity_locked(&mut timers, &mut capacity)
-                    {
-                        Self::retire_empty_queue_locked(&mut queue, &mut capacity.queue);
-                        Self::retire_empty_timer_locked(&mut timers, &mut capacity);
-                        return ArmAttempt::RetryCapacity;
-                    }
-
+                    // Lock order: `WaitQueue.waiters -> PCB -> TIMED_WAITERS` (strict leaf).
+                    // `waitqueue_timer_tick` acquires `TIMED_WAITERS` from hardirq context,
+                    // while scheduler/syscall paths hold PCB locks with IF=1; nesting
+                    // `TIMED_WAITERS -> PCB` would AB-BA deadlock across a timer IRQ.
                     let mut proc = process.lock();
                     if Self::arm_must_abort(&proc, killable) {
                         Self::retire_empty_queue_locked(&mut queue, &mut capacity.queue);
-                        Self::retire_empty_timer_locked(&mut timers, &mut capacity);
                         return ArmAttempt::Complete(Ok(PrepareWait::Immediate(
                             WaitOutcome::Interrupted,
                         )));
+                    }
+
+                    {
+                        let mut timers = TIMED_WAITERS.lock();
+                        let timer_pos = timers.iter().position(|timer| timer.pid == pid);
+                        if timer_pos.is_none()
+                            && !Self::ensure_timer_capacity_locked(&mut timers, &mut capacity)
+                        {
+                            Self::retire_empty_queue_locked(&mut queue, &mut capacity.queue);
+                            Self::retire_empty_timer_locked(&mut timers, &mut capacity);
+                            return ArmAttempt::RetryCapacity;
+                        }
+
+                        let timer = TimedWaiter {
+                            pid,
+                            deadline_tick,
+                            seq,
+                            generation,
+                        };
+                        if let Some(pos) = timer_pos {
+                            timers[pos] = timer;
+                        } else {
+                            timers.push_back_reserved(timer).unwrap_or_else(|_| {
+                                panic!("RF180-42 timer capacity vanished under lock")
+                            });
+                        }
                     }
 
                     if let Some(pos) = queue_pos {
@@ -650,19 +669,6 @@ impl WaitQueue {
                     proc.active_wait_seq.store(seq, Ordering::Relaxed);
                     proc.enter_blocked_at(kernel_core::get_ticks());
 
-                    let timer = TimedWaiter {
-                        pid,
-                        deadline_tick,
-                        seq,
-                        generation,
-                    };
-                    if let Some(pos) = timer_pos {
-                        timers[pos] = timer;
-                    } else {
-                        timers.push_back_reserved(timer).unwrap_or_else(|_| {
-                            panic!("RF180-42 timer capacity vanished under lock")
-                        });
-                    }
                     ArmAttempt::Complete(Ok(PrepareWait::Armed(WaitTicket {
                         pid,
                         generation,

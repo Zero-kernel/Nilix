@@ -980,7 +980,7 @@ def _configure_glibc_rootfs(
             "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
             "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
+            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
             "chmod 1777 /dev/shm 2>/dev/null || true\n"
             "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
             "    /usr/bin/startx-nilix\n"
@@ -1039,7 +1039,7 @@ def _configure_glibc_rootfs(
             "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
             "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
+            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
             "chmod 1777 /dev/shm 2>/dev/null || true\n"
             "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
             "    /usr/bin/start-weston-nilix\n"
@@ -1056,7 +1056,7 @@ def _configure_glibc_rootfs(
             "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
             "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
+            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
             "chmod 1777 /dev/shm 2>/dev/null || true\n"
             "exec /bin/bash -l\n",
             0o755,
