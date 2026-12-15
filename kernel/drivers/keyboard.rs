@@ -657,6 +657,21 @@ impl MouseRing {
 
 static MOUSE_RING: Mutex<MouseRing> = Mutex::new(MouseRing::new());
 
+/// Run `f` while holding `MOUSE_RING` with local hardware interrupts disabled,
+/// preventing IRQ12 (PS/2 aux) or xHCI MSI handlers on the same CPU from
+/// contending with process-context readers/writers and dropping raw PS/2 bytes.
+#[inline]
+fn with_mouse_ring<R>(f: impl FnOnce(&mut MouseRing) -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| f(&mut MOUSE_RING.lock()))
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f(&mut MOUSE_RING.lock())
+    }
+}
+
 /// Push a complete mouse packet (from USB HID or aggregated pointer state) into the
 /// `/dev/input/mice` pointer ring (IRQ-safe non-blocking). Returns `true` if queued,
 /// or `false` if `MOUSE_RING` was currently contended.
@@ -669,9 +684,9 @@ pub fn push_mouse_packet(pkt: MousePacket) -> bool {
     }
 }
 
-/// Push a complete mouse packet into `/dev/input/mice` from process context (blocking lock).
+/// Push a complete mouse packet into `/dev/input/mice` from process context (IRQ-safe blocking lock).
 pub fn push_mouse_packet_blocking(pkt: MousePacket) {
-    MOUSE_RING.lock().push(pkt);
+    with_mouse_ring(|ring| ring.push(pkt));
 }
 
 /// Feed one raw PS/2 auxiliary byte from IRQ12; returns `Some(MousePacket)` when a 3-byte
@@ -718,14 +733,14 @@ pub fn push_ps2_mouse_byte(byte: u8) -> Option<MousePacket> {
     }
 }
 
-/// Pop one mouse packet (non-blocking).
+/// Pop one mouse packet (non-blocking, IRQ-safe).
 pub fn pop_mouse_packet() -> Option<MousePacket> {
-    MOUSE_RING.lock().pop()
+    with_mouse_ring(|ring| ring.pop())
 }
 
-/// Returns `true` if at least one mouse packet is queued.
+/// Returns `true` if at least one mouse packet is queued (IRQ-safe).
 pub fn has_mouse_input() -> bool {
-    MOUSE_RING.lock().count > 0
+    with_mouse_ring(|ring| ring.count > 0)
 }
 
 /// Initialize the i8042 PS/2 auxiliary mouse port and enable IRQ12 streaming.

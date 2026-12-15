@@ -9,23 +9,19 @@ use super::*;
 pub(super) use alloc::collections::VecDeque;
 pub(super) use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-/// stdin 等待队列
+/// stdin 等待队列 (`(pid, wait_gen)` tokens matched against `Process::active_stdin_wait_gen`)
 ///
 /// 当 sys_read(fd=0) 没有数据时，进程会被加入此队列并阻塞。
 /// 键盘/串口中断通过 wake_stdin_waiters() 唤醒等待者。
-pub(super) static STDIN_WAITERS: spin::Mutex<VecDeque<ProcessId>> =
+pub(super) static STDIN_WAITERS: spin::Mutex<VecDeque<(ProcessId, u64)>> =
     spin::Mutex::new(VecDeque::new());
 
 /// R2 (LEG-2): bound on live entries in each blocking-wait registry
-/// (STDIN_WAITERS, SocketWaiters). Chosen for the unledgered-waiter byte budget
-/// (see the SocketWaiters `const _` assertion): 96 × 320 B = 30,720 B, strictly
-/// under NORMAL_UNADMITTED_RESERVE_BYTES/2 = 32 KiB. Each registry dedups per pid,
-/// so live entries are bounded by resident tasks (each PCB charges
-/// `arc_charge_bytes::<Mutex<Process>>()` to CoreProcess via `try_new_pcb`, so the
-/// resident count is CoreProcess-admission-bounded). Beyond this cap the gates
-/// degrade to a SAFE bounded spurious-wake / busy-retry — never a lost wakeup or
-/// unbounded memory.
-pub(crate) const WAITER_REGISTRY_MAX_ENTRIES: usize = 96;
+/// (STDIN_WAITERS, SocketWaiters). `SOCKET_WAITERS` lives in `.bss` (zero heap,
+/// 512 × 56 B = 28 KiB) and `STDIN_WAITERS` pre-reserves `512 × 16 B = 8 KiB` at
+/// boot, comfortably supporting desktop/IDE/browser/runtime workloads with >96
+/// concurrently blocked threads without degrading to busy-yield retries.
+pub(crate) const WAITER_REGISTRY_MAX_ENTRIES: usize = 512;
 
 /// R2: outcome of `stdin_prepare_to_wait`. Replaces the old `bool` so the
 /// registry-full case can decline to publish Blocked (a Blocked publish without a
@@ -48,7 +44,7 @@ pub(super) enum StdinWaitPrepare {
 /// residual and the alloc-under-spinlock hard-rule tension for stdin. Boot-only,
 /// called once pre-scheduler; failure is a broken-partition condition (fail-closed).
 pub fn init_blocking_waiter_registries() -> Result<(), ()> {
-    let mut fresh: VecDeque<ProcessId> = VecDeque::new();
+    let mut fresh: VecDeque<(ProcessId, u64)> = VecDeque::new();
     fresh
         .try_reserve_exact(WAITER_REGISTRY_MAX_ENTRIES)
         .map_err(|_| ())?;
@@ -83,59 +79,76 @@ pub(super) fn stdin_prepare_to_wait() -> StdinWaitPrepare {
         Some(p) => p,
         None => return StdinWaitPrepare::NoProcess,
     };
+    let Some(proc_arc) = get_process(pid) else {
+        return StdinWaitPrepare::NoProcess;
+    };
 
-    // 在关中断状态下操作
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    let wait_gen = crate::process::alloc_wait_seq();
+
+    // Publish `active_stdin_wait_gen` + `Blocked` BEFORE inserting into
+    // `STDIN_WAITERS` (with IF=1, no `PROCESS_TABLE` lock under
+    // `without_interrupts`, and `STDIN_WAITERS` kept a strict leaf lock).
+    // Nilix kernel mode is non-preemptive, so this CPU cannot be scheduled
+    // away before completing the leaf insertion below.
+    let should_block = {
+        let mut proc = proc_arc.lock();
+        if !crate::signal::should_abort_pending_block(&proc) {
+            proc.active_stdin_wait_gen
+                .store(wait_gen, AtomicOrdering::Release);
+            proc.enter_blocked_at(crate::get_ticks());
+            true
+        } else {
+            proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+            false
+        }
+    };
+
+    let enqueued = x86_64::instructions::interrupts::without_interrupts(|| {
         let mut waiters = STDIN_WAITERS.lock();
-
-        // 避免重复添加：检查是否已经在等待队列中
-        // 这防止了当 force_reschedule 返回（因没有其他进程）时
-        // 进程在循环中反复将自己添加到队列导致内存耗尽
-        if !waiters.iter().any(|&p| p == pid) {
-            // R2: bound + allocation-free (capacity was pre-reserved to
-            // WAITER_REGISTRY_MAX_ENTRIES). Refuse a NEW pid at the cap WITHOUT
-            // publishing Blocked — the caller busy-retries; never a lost wakeup.
-            if waiters.len() >= WAITER_REGISTRY_MAX_ENTRIES {
-                debug_assert!(false, "stdin waiter registry full (resident tasks > cap)");
-                return StdinWaitPrepare::RegistryFull;
-            }
-            waiters.push_back(pid);
+        if let Some(entry) = waiters.iter_mut().find(|(p, _)| *p == pid) {
+            entry.1 = wait_gen;
+            return true;
         }
+        if waiters.len() >= WAITER_REGISTRY_MAX_ENTRIES {
+            debug_assert!(false, "stdin waiter registry full (resident tasks > cap)");
+            return false;
+        }
+        waiters.push_back((pid, wait_gen));
+        true
+    });
 
-        // 将进程状态设为阻塞
-        if let Some(proc_arc) = get_process(pid) {
+    if !enqueued {
+        if should_block {
             let mut proc = proc_arc.lock();
-            // close the gate->commit lost-wakeup window — do NOT publish Blocked
-            // if a kill/handler-signal raced in under the proc lock the wakers take (the bare
-            // state-flip wake fires only on state==Blocked, so it would be lost). Leaving the
-            // task Running makes stdin_finish_wait's HLT loop recheck wait_should_abort /
-            // has_deliverable_signal on its first iteration and return EINTR. Keeping the
-            // `Enqueued` return preserves the EOF/EINTR distinction at the caller (a `NoProcess`
-            // return is EOF, not EINTR — RISK-1).
-            if !crate::signal::should_abort_pending_block(&proc) {
-                proc.enter_blocked_at(crate::get_ticks());
+            if proc.active_stdin_wait_gen.load(AtomicOrdering::Relaxed) == wait_gen {
+                proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+            }
+            if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                proc.enter_running_at(crate::get_ticks());
             }
         }
+        return StdinWaitPrepare::RegistryFull;
+    }
 
-        StdinWaitPrepare::Enqueued
-    })
+    StdinWaitPrepare::Enqueued
 }
 
 /// Cancel a prepared wait when data arrives on the double-check path.
-/// Removes PID from STDIN_WAITERS and resets state to Ready.
+/// Removes PID from STDIN_WAITERS and clears `active_stdin_wait_gen`.
 pub(super) fn stdin_cancel_wait() {
     if let Some(pid) = current_pid() {
+        let proc_arc = get_process(pid);
         x86_64::instructions::interrupts::without_interrupts(|| {
             let mut waiters = STDIN_WAITERS.lock();
-            waiters.retain(|&p| p != pid);
-
-            if let Some(proc_arc) = get_process(pid) {
-                let mut proc = proc_arc.lock();
-                if proc.state == ProcessState::Blocked {
-                    proc.enter_ready_at(crate::get_ticks());
-                }
-            }
+            waiters.retain(|&(p, _)| p != pid);
         });
+        if let Some(proc_arc) = proc_arc {
+            let mut proc = proc_arc.lock();
+            proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+            if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                proc.enter_running_at(crate::get_ticks());
+            }
+        }
     }
 }
 
@@ -146,6 +159,13 @@ pub(super) fn stdin_cancel_wait() {
 pub(super) fn stdin_finish_wait() -> bool {
     // 尝试切换到其他进程
     crate::force_reschedule();
+
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
 
     // Track whether a pending kill or signal ended the wait.
     let mut aborted_by_kill = false;
@@ -161,80 +181,89 @@ pub(super) fn stdin_finish_wait() -> bool {
         // only progress path is draining the flag here after HLT returns.
         drain_deferred_stdin_wakes();
 
-        // 必须在关中断状态下检查进程状态，避免与中断处理程序竞争
-        // enable_and_hlt 后中断是开启的，需要先关闭再检查
-        let should_continue = x86_64::instructions::interrupts::without_interrupts(|| {
-            // A pending kill interrupts the blocking stdin read.
-            // Dequeue from STDIN_WAITERS + mark Ready, flag aborted, and break so
-            // the caller returns EINTR instead of HLT-looping unkillably.
-            if let Some(pid) = current_pid() {
-                if wait_should_abort(pid) {
-                    STDIN_WAITERS.lock().retain(|&p| p != pid);
-                    if let Some(proc_arc) = get_process(pid) {
-                        let mut proc = proc_arc.lock();
-                        if proc.state == ProcessState::Blocked {
-                            proc.enter_ready_at(crate::get_ticks());
-                        }
-                    }
-                    aborted_by_kill = true;
-                    return false;
-                }
-                // sub-slice 1b: same EINTR cleanup for a deliverable handler signal
-                // (the canonical Ctrl-C-during-read site). SEPARATE from the kill gate
-                // (kill-first); the caller already maps `aborted` -> EINTR.
-                if crate::signal::has_deliverable_signal(pid) {
-                    STDIN_WAITERS.lock().retain(|&p| p != pid);
-                    if let Some(proc_arc) = get_process(pid) {
-                        let mut proc = proc_arc.lock();
-                        if proc.state == ProcessState::Blocked {
-                            proc.enter_ready_at(crate::get_ticks());
-                        }
-                    }
-                    aborted_by_signal = true;
-                    return false;
-                }
-            }
-            if let Some(pid) = current_pid() {
-                if let Some(proc_arc) = get_process(pid) {
-                    let proc = proc_arc.lock();
-                    if proc.state != ProcessState::Blocked {
-                        // 已被唤醒（可能是键盘中断），退出等待
-                        return false;
-                    }
-                }
-            }
-            true // 继续等待
-        });
+        let snapshot = crate::wait_kick::snapshot();
 
-        if !should_continue {
-            break;
+        // Check kill/signal/state with IF=1 using the pre-resolved `proc_arc`
+        // (zero `PROCESS_TABLE` or `PCB` locks under `without_interrupts`).
+        enum StdinLoopCheck {
+            AbortKill,
+            AbortSignal,
+            Woken,
+            Continue,
         }
 
-        // 启用中断并等待（HLT 会在下一个中断时唤醒）
-        // 键盘/串口中断会调用 wake_stdin_waiters() 将进程设为 Ready
-        x86_64::instructions::interrupts::enable_and_hlt();
+        let check = {
+            let proc = proc_arc.lock();
+            if crate::process::wait_abort_locked(&proc) {
+                StdinLoopCheck::AbortKill
+            } else if crate::signal::should_abort_pending_block(&proc) {
+                StdinLoopCheck::AbortSignal
+            } else if proc.state != ProcessState::Blocked {
+                proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+                StdinLoopCheck::Woken
+            } else {
+                StdinLoopCheck::Continue
+            }
+        };
+
+        match check {
+            StdinLoopCheck::AbortKill => {
+                x86_64::instructions::interrupts::without_interrupts(|| {
+                    STDIN_WAITERS.lock().retain(|&(p, _)| p != pid);
+                });
+                let mut proc = proc_arc.lock();
+                proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+                if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                    proc.enter_running_at(crate::get_ticks());
+                }
+                aborted_by_kill = true;
+                break;
+            }
+            StdinLoopCheck::AbortSignal => {
+                x86_64::instructions::interrupts::without_interrupts(|| {
+                    STDIN_WAITERS.lock().retain(|&(p, _)| p != pid);
+                });
+                let mut proc = proc_arc.lock();
+                proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+                if matches!(proc.state, ProcessState::Blocked | ProcessState::Ready) {
+                    proc.enter_running_at(crate::get_ticks());
+                }
+                aborted_by_signal = true;
+                break;
+            }
+            StdinLoopCheck::Woken => break,
+            StdinLoopCheck::Continue => {}
+        }
+
+        if STDIN_WAKE_PENDING.load(AtomicOrdering::Acquire) {
+            continue;
+        }
+
+        // Dekker-ordered halt with cross-CPU IPI wakeup and hardware IRQ exit.
+        crate::wait_kick::halt_blocked_wait(snapshot);
     }
 
     if aborted_by_kill {
         return true;
     }
     if aborted_by_signal {
-        if let Some(pid) = current_pid() {
-            return !matches!(
-                super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
-                super::ptrace::WaitPtraceAction::ContinueWait
-            );
-        }
-        return true;
+        return !matches!(
+            super::ptrace::maybe_handle_ptrace_stop_in_wait(pid),
+            super::ptrace::WaitPtraceAction::ContinueWait
+        );
     }
-    if let Some(pid) = current_pid() {
-        if super::ptrace::has_pending_ptrace_wait_stop(pid) {
-            STDIN_WAITERS.lock().retain(|&p| p != pid);
-            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                super::ptrace::WaitPtraceAction::AbortToSyscallExit => return true,
-                super::ptrace::WaitPtraceAction::ContinueWait
-                | super::ptrace::WaitPtraceAction::None => {}
-            }
+    if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            STDIN_WAITERS.lock().retain(|&(p, _)| p != pid);
+        });
+        proc_arc
+            .lock()
+            .active_stdin_wait_gen
+            .store(0, AtomicOrdering::Release);
+        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+            super::ptrace::WaitPtraceAction::AbortToSyscallExit => return true,
+            super::ptrace::WaitPtraceAction::ContinueWait
+            | super::ptrace::WaitPtraceAction::None => {}
         }
     }
 
@@ -252,24 +281,32 @@ pub(super) fn wake_all_stdin_waiters_on_handoff() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
     let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
 
-    let mut pids = [0usize; WAITER_REGISTRY_MAX_ENTRIES];
-    let mut count = 0usize;
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut waiters = STDIN_WAITERS.lock();
-        while let Some(pid) = waiters.pop_front() {
-            if count < pids.len() {
-                pids[count] = pid;
+    let now = crate::get_ticks();
+    loop {
+        let mut batch = [(0usize, 0u64); 64];
+        let mut count = 0usize;
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut waiters = STDIN_WAITERS.lock();
+            while count < batch.len() {
+                let Some(entry) = waiters.pop_front() else {
+                    break;
+                };
+                batch[count] = entry;
                 count += 1;
             }
+        });
+        if count == 0 {
+            break;
         }
-    });
-
-    let now = crate::get_ticks();
-    for &pid in &pids[..count] {
-        if let Some(proc_arc) = get_process(pid) {
-            let mut proc = proc_arc.lock();
-            if proc.state == ProcessState::Blocked {
-                proc.enter_ready_at(now);
+        for &(pid, wait_gen) in &batch[..count] {
+            if let Some(proc_arc) = get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc.state == ProcessState::Blocked
+                    && proc.active_stdin_wait_gen.load(AtomicOrdering::Relaxed) == wait_gen
+                {
+                    proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+                    proc.enter_ready_at(now);
+                }
             }
         }
     }
@@ -330,25 +367,35 @@ pub fn drain_deferred_stdin_wakes() {
     };
 
     // 清理已退出的进程并唤醒第一个有效等待者
-    while let Some(pid) = waiters.pop_front() {
+    while let Some((pid, wait_gen)) = waiters.pop_front() {
         // Use try_get_process to avoid blocking on PROCESS_TABLE
         match crate::process::try_get_process(pid) {
             Some(Some(proc_arc)) => {
                 // Use try_lock on PCB to avoid deadlock
                 if let Some(mut proc) = proc_arc.try_lock() {
-                    if proc.state == ProcessState::Blocked {
+                    if proc.state == ProcessState::Blocked
+                        && proc.active_stdin_wait_gen.load(AtomicOrdering::Relaxed) == wait_gen
+                    {
+                        proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
                         proc.enter_ready_at(crate::get_ticks());
                         return; // 只唤醒一个
                     }
+                } else {
+                    // PCB contended - re-queue and defer so we never lose a wakeup
+                    waiters.push_front((pid, wait_gen));
+                    STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+                    crate::scheduler_hook::notify_deferred_work(
+                        crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+                    );
+                    return;
                 }
-                // PCB contended - skip this waiter, continue to next
             }
             Some(None) => {
                 // Process gone - continue to next waiter
             }
             None => {
                 // PROCESS_TABLE contended - re-queue this PID and defer
-                waiters.push_front(pid);
+                waiters.push_front((pid, wait_gen));
                 STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
                 crate::scheduler_hook::notify_deferred_work(
                     crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,

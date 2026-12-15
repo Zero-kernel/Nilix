@@ -1186,6 +1186,59 @@ pub fn record_system_psi_stall(resource: PsiResource, some_ns: u64, full_ns: u64
 /// Propagate a PSI stall hierarchically from `origin` up through all ancestors
 /// (including `ROOT_CGROUP`, which backs `/proc/pressure/*` and `/sys/fs/cgroup/*.pressure`).
 /// Lock-free and IRQ-safe.
+///
+/// When `registry` is `Some`, walks `parent_id` directly through borrowed
+/// `&CgroupNode` references under the caller's held `CGROUP_REGISTRY` read
+/// guard so hard-IRQ callers never upgrade `Weak<CgroupNode>` or risk running
+/// `CgroupArcAllocator::deallocate` inside a timer interrupt.
+fn record_psi_stall_hierarchical_borrowed(
+    registry: Option<&AdmittedMap<CgroupId, CgroupArc>>,
+    origin: &CgroupNode,
+    resource: PsiResource,
+    some_ns: u64,
+    full_ns: u64,
+) {
+    let origin_full = if origin.id == 0 && resource == PsiResource::Cpu {
+        0
+    } else {
+        full_ns
+    };
+    origin
+        .stats
+        .psi
+        .resource(resource)
+        .record_stall(some_ns, origin_full);
+    let mut depth: u32 = 0;
+    let mut next_parent_id = origin.parent_id;
+    while let Some(pid) = next_parent_id {
+        let ancestor: &CgroupNode = if pid == 0 {
+            &ROOT_CGROUP
+        } else if let Some(reg) = registry {
+            let Some(arc) = reg.get(&pid) else {
+                break;
+            };
+            arc
+        } else {
+            break;
+        };
+        let anc_full = if ancestor.id == 0 && resource == PsiResource::Cpu {
+            0
+        } else {
+            full_ns
+        };
+        ancestor
+            .stats
+            .psi
+            .resource(resource)
+            .record_stall(some_ns, anc_full);
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        next_parent_id = ancestor.parent_id;
+    }
+}
+
 fn record_psi_stall_hierarchical(
     origin: &CgroupNode,
     resource: PsiResource,
@@ -2457,6 +2510,10 @@ pub struct CgroupNode {
     /// Unique identifier for this cgroup.
     id: CgroupId,
 
+    /// Immutable parent cgroup ID (`None` for root), enabling zero-refcount
+    /// ancestor walks under a held `CGROUP_REGISTRY` read guard in hard-IRQ.
+    parent_id: Option<CgroupId>,
+
     /// Weak reference to parent (None for root).
     parent: Option<CgroupWeak>,
 
@@ -2545,6 +2602,7 @@ impl CgroupNode {
         match Arc::try_new_in(
             Self {
                 id: 0,
+                parent_id: None,
                 parent: None,
                 children: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 depth: 0,
@@ -2965,6 +3023,7 @@ impl CgroupNode {
         let node = match Arc::try_new_in(
             CgroupNode {
                 id,
+                parent_id: Some(parent.id),
                 parent: Some(Arc::downgrade(parent)),
                 children: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 depth: next_depth,
@@ -5068,18 +5127,33 @@ pub fn check_fork_allowed(cgroup_id: CgroupId) -> bool {
 /// the missing tick self-corrects on the next one.
 /// Records CPU time hierarchically for a cgroup and its CPU-enabled ancestors.
 ///
-/// Invoked from `on_clock_tick` in timer-IRQ context (`IF=0`), so it uses
-/// `try_lookup_cgroup` + `Weak::upgrade` with zero mutex acquisitions.
+/// Invoked from `on_clock_tick` in timer-IRQ context (`IF=0`).
+///
+/// Borrows `&CgroupNode` directly under `CGROUP_REGISTRY.try_read()` (or
+/// `&ROOT_CGROUP` for `id == 0`) so hard-IRQ execution performs ZERO
+/// `Arc::clone`, `Weak::upgrade`, or `CgroupArc::drop` (preventing
+/// `CgroupArcAllocator::deallocate` / `CGROUP_ARC_CHARGES.lock()` inside ISR).
 pub fn account_cpu_time(cgroup_id: CgroupId, delta_ns: u64) {
     if delta_ns == 0 {
         return;
     }
-    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
+    if cgroup_id == 0 {
+        ROOT_CGROUP.stats.add_cpu_time(delta_ns);
+        return;
+    }
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
         return;
     };
     let mut depth: u32 = 0;
-    let mut cursor = Some(origin);
-    while let Some(cgroup) = cursor {
+    let mut cur_id = Some(cgroup_id);
+    while let Some(id) = cur_id {
+        let cgroup: &CgroupNode = if id == 0 {
+            &ROOT_CGROUP
+        } else if let Some(arc) = registry.get(&id) {
+            arc
+        } else {
+            break;
+        };
         if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
             cgroup.stats.add_cpu_time(delta_ns);
         }
@@ -5087,7 +5161,7 @@ pub fn account_cpu_time(cgroup_id: CgroupId, delta_ns: u64) {
             break;
         }
         depth = depth.saturating_add(1);
-        cursor = cgroup.parent();
+        cur_id = cgroup.parent_id;
     }
 }
 
@@ -6727,17 +6801,28 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Allowed;
     }
 
-    // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): NON-blocking entry lookup.
-    let origin = match try_lookup_cgroup(cgroup_id) {
-        Some(c) => c,
-        None => {
-            return CpuQuotaStatus::ContentionDeferred(
-                now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
-            );
-        }
+    // Fast path for root cgroup (id=0): borrow `&ROOT_CGROUP` directly without
+    // touching `CGROUP_REGISTRY` or cloning/dropping any `CgroupArc`.
+    if cgroup_id == 0 {
+        return charge_cpu_quota_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns);
+    }
+
+    // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): hold `CGROUP_REGISTRY.try_read()`
+    // across the entire IRQ-context quota walk so every `&CgroupNode` stays
+    // pinned in the registry with ZERO `Arc::clone`, `Weak::upgrade`, or
+    // `CgroupArc::drop` (avoiding `CgroupArcAllocator::deallocate` in ISR).
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return CpuQuotaStatus::ContentionDeferred(
+            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+        );
+    };
+    let Some(origin) = registry.get(&cgroup_id) else {
+        return CpuQuotaStatus::ContentionDeferred(
+            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+        );
     };
 
-    charge_cpu_quota_for_origin(origin, delta_ns, now_ns)
+    charge_cpu_quota_borrowed(Some(&registry), origin, delta_ns, now_ns)
 }
 
 // Keep the snapshot/charge phases separate from registry admission. This also
@@ -6745,6 +6830,124 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
 // registry writer obscuring which phase is exercised.
 const LOCK_CONTENTION_THROTTLE_NS: u64 = 10_000_000; // 10ms retry hint
 
+fn charge_cpu_quota_borrowed(
+    registry: Option<&AdmittedMap<CgroupId, CgroupArc>>,
+    origin: &CgroupNode,
+    delta_ns: u64,
+    now_ns: u64,
+) -> CpuQuotaStatus {
+    // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
+    // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
+    // IRQ context, no heap, zero `CgroupArc` refcount mutations.
+    let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
+    let mut is_frozen = false;
+    let mut chain: [Option<(&CgroupNode, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
+        [None; (MAX_CGROUP_DEPTH as usize) + 1];
+    let mut chain_len: usize = 0;
+    {
+        let mut depth: u32 = 0;
+        let mut cur: Option<&CgroupNode> = Some(origin);
+        while let Some(cgroup) = cur {
+            if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
+                is_frozen = true;
+            }
+            if cgroup.controllers.contains(CgroupControllers::CPU) {
+                // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
+                // ContentionDeferred contract — the caller preempts AND defers
+                // the delta instead of dropping it).
+                let cpu_max = match cgroup.limits.try_lock() {
+                    Some(limits) => limits.cpu_max,
+                    None => {
+                        return CpuQuotaStatus::ContentionDeferred(
+                            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+                        );
+                    }
+                };
+                if let Some((max_us, period_us)) = cpu_max {
+                    // u64::MAX means "max" (no quota) - mirrors Linux semantics
+                    if max_us != u64::MAX {
+                        chain[chain_len] = Some((cgroup, max_us, period_us));
+                        chain_len += 1;
+                    }
+                }
+            }
+            if depth >= MAX_CGROUP_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cur = match cgroup.parent_id {
+                Some(0) => Some(&ROOT_CGROUP),
+                Some(pid) => registry.and_then(|reg| reg.get(&pid).map(|arc| &**arc)),
+                None => None,
+            };
+        }
+    }
+
+    if chain_len == 0 {
+        return if is_frozen {
+            CpuQuotaStatus::Throttled(u64::MAX)
+        } else {
+            CpuQuotaStatus::Unlimited
+        };
+    }
+
+    // Phase C: pre-acquire ALL `chain_len` leaf `CpuQuotaState::inner` locks
+    // in child-to-parent order before mutating any node. Any contention drops
+    // all guards with ZERO partial accumulation and returns `ContentionDeferred`.
+    let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
+        core::array::from_fn(|_| None);
+    for (idx, slot) in chain.iter().take(chain_len).enumerate() {
+        let Some((cgroup, _max_us, _period_us)) = slot else {
+            continue;
+        };
+        match cgroup.cpu_quota.inner.try_lock() {
+            Some(g) => guards[idx] = Some(g),
+            None => {
+                drop(guards);
+                return CpuQuotaStatus::ContentionDeferred(
+                    now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
+                );
+            }
+        }
+    }
+
+    let mut overall_throttle_until: u64 = 0;
+    for (idx, slot) in chain.iter().take(chain_len).enumerate() {
+        let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
+        else {
+            continue;
+        };
+        let until = cgroup
+            .cpu_quota
+            .charge_under_guard(inner, delta_ns, now_ns, false);
+        if until != 0 {
+            note_throttle_expiry(until);
+            overall_throttle_until = overall_throttle_until.max(until);
+        }
+    }
+    drop(guards);
+
+    if overall_throttle_until != 0 {
+        record_psi_stall_hierarchical_borrowed(
+            registry,
+            origin,
+            PsiResource::Cpu,
+            delta_ns,
+            delta_ns,
+        );
+        CpuQuotaStatus::Throttled(if is_frozen {
+            u64::MAX
+        } else {
+            overall_throttle_until
+        })
+    } else if is_frozen {
+        CpuQuotaStatus::Throttled(u64::MAX)
+    } else {
+        CpuQuotaStatus::Allowed
+    }
+}
+
+#[cfg(test)]
 fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
     // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
     // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —

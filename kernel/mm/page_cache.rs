@@ -16,7 +16,7 @@
 use alloc::collections::TryReserveError;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
 use x86_64::{structures::paging::PhysFrame, PhysAddr};
 
@@ -136,6 +136,15 @@ pub type MemcgProtectionFn = fn(u64) -> MemcgProtection;
 /// Callback recording a `memory.low` protection breach for `owner_cgroup_id`.
 pub type MemcgLowBreachFn = fn(u64);
 
+/// Lock-free mirror of a `PageCacheEntry`'s 2-list LRU residency & reference
+/// state so `PageCache::find_get_page` can service Active-list hits without
+/// acquiring the global `self.lru` spinlock.
+const LRU_STATE_NONE: u8 = 0;
+const LRU_STATE_INACTIVE_UNREF: u8 = 1;
+const LRU_STATE_INACTIVE_REF: u8 = 2;
+const LRU_STATE_ACTIVE_UNREF: u8 = 3;
+const LRU_STATE_ACTIVE_REF: u8 = 4;
+
 /// A cached page entry
 ///
 /// Contains a physical page frame along with metadata for cache management.
@@ -171,6 +180,9 @@ pub struct PageCacheEntry {
 
     /// LRU list node index (for O(1) removal)
     lru_index: AtomicU64,
+
+    /// Lock-free mirror of 2-list LRU membership/reference bit (`LRU_STATE_*`).
+    lru_state: AtomicU8,
 
     /// Cgroup that caused this cache page to be allocated. Ownership
     /// is origin-bound rather than re-read during eviction.
@@ -212,6 +224,7 @@ impl PageCacheEntry {
             state: AtomicU32::new(PageState::Invalid as u32),
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
+            lru_state: AtomicU8::new(LRU_STATE_NONE),
             owner_cgroup_id,
             cgroup_charge_bytes,
             uncharge_cgroup,
@@ -238,6 +251,7 @@ impl PageCacheEntry {
             state: AtomicU32::new(PageState::Invalid as u32),
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
+            lru_state: AtomicU8::new(LRU_STATE_NONE),
             owner_cgroup_id,
             cgroup_charge_bytes,
             uncharge_cgroup,
@@ -798,11 +812,51 @@ impl LruList {
 
         self.entries[idx as usize].referenced = false;
         self.link_front(idx, activate);
+        page.lru_state.store(
+            if activate {
+                LRU_STATE_ACTIVE_UNREF
+            } else {
+                LRU_STATE_INACTIVE_UNREF
+            },
+            Ordering::Release,
+        );
         page.lru_index.store(idx, Ordering::Release);
         self.entries[idx as usize].entry = Some(page);
         self.clear_exhausted();
 
         Ok(Some(idx))
+    }
+
+    #[inline]
+    fn encode_lru_state(active: bool, referenced: bool) -> u8 {
+        match (active, referenced) {
+            (false, false) => LRU_STATE_INACTIVE_UNREF,
+            (false, true) => LRU_STATE_INACTIVE_REF,
+            (true, false) => LRU_STATE_ACTIVE_UNREF,
+            (true, true) => LRU_STATE_ACTIVE_REF,
+        }
+    }
+
+    #[inline]
+    fn sync_entry_lru_state(&self, idx_usize: usize) {
+        if let Some(page) = self.entries[idx_usize].entry.as_ref() {
+            let state = Self::encode_lru_state(
+                self.entries[idx_usize].active,
+                self.entries[idx_usize].referenced,
+            );
+            page.lru_state.store(state, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn is_entry_referenced(&self, idx_usize: usize) -> bool {
+        if self.entries[idx_usize].referenced {
+            return true;
+        }
+        self.entries[idx_usize]
+            .entry
+            .as_ref()
+            .is_some_and(|p| p.lru_state.load(Ordering::Acquire) == LRU_STATE_ACTIVE_REF)
     }
 
     /// Record a cache hit on `idx` with Linux second-chance promotion:
@@ -819,7 +873,7 @@ impl LruList {
 
         let idx_usize = idx as usize;
         let was_active = self.entries[idx_usize].active;
-        let was_ref = self.entries[idx_usize].referenced;
+        let was_ref = self.is_entry_referenced(idx_usize);
         self.unlink_node(idx);
         if was_active {
             self.entries[idx_usize].referenced = true;
@@ -831,6 +885,7 @@ impl LruList {
             self.entries[idx_usize].referenced = true;
             self.link_front(idx, false);
         }
+        self.sync_entry_lru_state(idx_usize);
     }
 
     /// Age up to `nr_to_scan` pages from the tail of the Active list:
@@ -846,7 +901,7 @@ impl LruList {
             if idx == u64::MAX {
                 break;
             }
-            let was_ref = self.entries[idx as usize].referenced;
+            let was_ref = self.is_entry_referenced(idx as usize);
             self.unlink_node(idx);
             if was_ref {
                 self.entries[idx as usize].referenced = false;
@@ -857,6 +912,7 @@ impl LruList {
                 let _ = self.workingset.bump_age();
                 demoted += 1;
             }
+            self.sync_entry_lru_state(idx as usize);
         }
         (scan, demoted)
     }
@@ -882,7 +938,8 @@ impl LruList {
         self.entries[idx_usize].active = false;
         self.entries[idx_usize].referenced = false;
 
-        // Clear index in page entry
+        // Clear state and index in page entry
+        entry.lru_state.store(LRU_STATE_NONE, Ordering::Release);
         entry.lru_index.store(u64::MAX, Ordering::Release);
 
         Some((entry, was_active))
@@ -902,6 +959,14 @@ impl LruList {
 
         self.entries[idx_usize].referenced = false;
         self.link_front(idx, to_active);
+        page.lru_state.store(
+            if to_active {
+                LRU_STATE_ACTIVE_UNREF
+            } else {
+                LRU_STATE_INACTIVE_UNREF
+            },
+            Ordering::Release,
+        );
         page.lru_index.store(idx, Ordering::Release);
         self.entries[idx_usize].entry = Some(page);
     }
@@ -944,12 +1009,13 @@ impl LruList {
         while scanned < scan_budget {
             let idx = self.inactive_tail;
             if idx != u64::MAX {
-                if self.entries[idx as usize].referenced {
+                if self.is_entry_referenced(idx as usize) {
                     scanned += 1;
                     promoted += 1;
                     self.unlink_node(idx);
                     self.entries[idx as usize].referenced = false;
                     self.link_front(idx, true);
+                    self.sync_entry_lru_state(idx as usize);
                     continue;
                 }
                 return (
@@ -964,7 +1030,7 @@ impl LruList {
             }
             // Inactive is empty and active demotion is permitted: age one Active tail node.
             let act_idx = self.active_tail;
-            let was_ref = self.entries[act_idx as usize].referenced;
+            let was_ref = self.is_entry_referenced(act_idx as usize);
             self.unlink_node(act_idx);
             if was_ref {
                 scanned += 1;
@@ -975,6 +1041,7 @@ impl LruList {
                 self.link_front(act_idx, false);
                 let _ = self.workingset.bump_age();
             }
+            self.sync_entry_lru_state(act_idx as usize);
         }
         (None, scanned, promoted)
     }
@@ -993,11 +1060,12 @@ impl LruList {
             if act_idx == u64::MAX {
                 return (None, scanned);
             }
-            if self.entries[act_idx as usize].referenced {
+            if self.is_entry_referenced(act_idx as usize) {
                 scanned += 1;
                 self.unlink_node(act_idx);
                 self.entries[act_idx as usize].referenced = false;
                 self.link_front(act_idx, true);
+                self.sync_entry_lru_state(act_idx as usize);
                 continue;
             }
             return (
@@ -1054,12 +1122,13 @@ impl LruList {
                 cur = prev_idx;
                 continue;
             }
-            if self.entries[cur as usize].referenced {
+            if self.is_entry_referenced(cur as usize) {
                 scanned += 1;
                 cleared_ref = true;
                 self.unlink_node(cur);
                 self.entries[cur as usize].referenced = false;
                 self.link_front(cur, true);
+                self.sync_entry_lru_state(cur as usize);
                 cur = prev_idx;
                 continue;
             }
@@ -1661,12 +1730,31 @@ impl GlobalPageCache {
         let cache_index = self.index.read();
 
         if let Some(page) = cache_index.get(&(inode_id, index)) {
-            // Second-chance promotion inside the authoritative 2-list LRU.
-            let lru_idx = page.lru_index.load(Ordering::Acquire);
-            if lru_idx != u64::MAX {
-                let mut lru = self.lru.lock();
-                lru.touch(lru_idx);
-                self.sync_lru_counts(&lru);
+            // Lock-free fast path for hot Active pages: avoids bouncing the
+            // global `self.lru` spinlock across CPUs on repeated page-cache hits
+            // while preserving exact 2-list Inactive->Active promotion semantics.
+            let lru_state = page.lru_state.load(Ordering::Acquire);
+            if lru_state == LRU_STATE_ACTIVE_REF {
+                // Already Active & referenced: pure read-only hit.
+            } else if lru_state == LRU_STATE_ACTIVE_UNREF
+                && page
+                    .lru_state
+                    .compare_exchange(
+                        LRU_STATE_ACTIVE_UNREF,
+                        LRU_STATE_ACTIVE_REF,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                // Lock-free second-chance mark on an Active page.
+            } else {
+                let lru_idx = page.lru_index.load(Ordering::Acquire);
+                if lru_idx != u64::MAX {
+                    let mut lru = self.lru.lock();
+                    lru.touch(lru_idx);
+                    self.sync_lru_counts(&lru);
+                }
             }
 
             Some(page.clone())
@@ -5575,5 +5663,53 @@ mod tests {
         assert!(evicted_small > 0 || cache.next_inode_page(inode, 0, 256 * 10).is_none());
         cache.retire_inode(inode);
         assert!(cache.next_inode_page(inode, 0, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn find_get_page_active_hit_skips_lru_lock_and_preserves_second_chance() {
+        let cache = GlobalPageCache::new(16);
+        let inode = 0x7700_0001;
+
+        let p =
+            find_or_create_page_in(&cache, inode, 0, 0, |_, _| true, |_, _| {}, || Some(0x9001))
+                .expect("insert");
+        p.set_state(PageState::Uptodate);
+        drop(p);
+
+        // Two hits promote Inactive -> Active (state becomes ACTIVE_UNREF).
+        assert_eq!(cache.active_inactive_counts(), (0, 1));
+        assert!(cache.find_get_page(inode, 0).is_some());
+        assert_eq!(cache.active_inactive_counts(), (0, 1));
+        assert!(cache.find_get_page(inode, 0).is_some());
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+
+        // Hold `cache.lru.lock()` externally: both ACTIVE_UNREF -> ACTIVE_REF
+        // and subsequent ACTIVE_REF hits MUST succeed without touching `lru.lock()`.
+        {
+            let _held_lru = cache.lru.lock();
+            let hit1 = cache.find_get_page(inode, 0).expect("ACTIVE_UNREF hit");
+            assert_eq!(hit1.lru_state.load(Ordering::Acquire), LRU_STATE_ACTIVE_REF);
+            let hit2 = cache.find_get_page(inode, 0).expect("ACTIVE_REF hit");
+            assert_eq!(hit2.lru_state.load(Ordering::Acquire), LRU_STATE_ACTIVE_REF);
+        }
+
+        // First `age_active` must honor the lock-free `ACTIVE_REF` mark (rotate,
+        // not demote) and clear it back to `ACTIVE_UNREF`.
+        {
+            let mut lru = cache.lru.lock();
+            let (scanned, demoted) = lru.age_active(1);
+            assert_eq!((scanned, demoted), (1, 0));
+            cache.sync_lru_counts(&lru);
+        }
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+
+        // Second `age_active` with no intervening hit demotes to Inactive.
+        {
+            let mut lru = cache.lru.lock();
+            let (scanned, demoted) = lru.age_active(1);
+            assert_eq!((scanned, demoted), (1, 1));
+            cache.sync_lru_counts(&lru);
+        }
+        assert_eq!(cache.active_inactive_counts(), (0, 1));
     }
 }

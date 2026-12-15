@@ -8461,6 +8461,17 @@ pub struct Process {
     /// is the synchronizing edge).
     pub active_wait_seq: AtomicU64,
 
+    /// Globally-unique generation (`alloc_wait_seq`) of the active socket wait
+    /// (`SOCKET_WAITERS`) this PCB is currently blocked in; `0` = none.
+    /// Validated under the proc lock by leaf-popping wakers (`wake_one`,
+    /// `wake_all`, `check_timeouts`) so a popped waiter cannot wake a later
+    /// unrelated wait or a recycled PID.
+    pub active_socket_wait_gen: AtomicU64,
+
+    /// Globally-unique generation (`alloc_wait_seq`) of the active console
+    /// stdin wait (`STDIN_WAITERS`) this PCB is currently blocked in; `0` = none.
+    pub active_stdin_wait_gen: AtomicU64,
+
     /// A lock-free "this task's `context` is not
     /// yet durable / its kernel stack may still be aliased by an in-flight switch"
     /// gate, composed AND with `state == Ready` by EVERY scheduler claimant
@@ -9212,6 +9223,8 @@ impl Process {
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
+                active_socket_wait_gen: _,
+                active_stdin_wait_gen: _,
                 on_cpu: _,
                 switch_reap_pending: _,
                 #[cfg(feature = "kcov")]
@@ -9294,6 +9307,8 @@ impl Process {
         addr_of_mut!((*dst).socket_timeout_marker).write(AtomicU64::new(0)); // born-clean
         addr_of_mut!((*dst).wq_timeout_marker).write(AtomicU64::new(0)); // born-clean
         addr_of_mut!((*dst).active_wait_seq).write(AtomicU64::new(0)); // born-clean
+        addr_of_mut!((*dst).active_socket_wait_gen).write(AtomicU64::new(0)); // born-clean
+        addr_of_mut!((*dst).active_stdin_wait_gen).write(AtomicU64::new(0)); // born-clean
         addr_of_mut!((*dst).on_cpu).write(AtomicBool::new(false)); // Born off-CPU
         addr_of_mut!((*dst).switch_reap_pending).write(AtomicBool::new(false));
         addr_of_mut!((*dst).pi_boosts).write(crate::fallible_map::FallibleOrderedMap::new());
@@ -12780,6 +12795,8 @@ fn try_pop_recycled_pcb_for_fork(
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
+                active_socket_wait_gen: _,
+                active_stdin_wait_gen: _,
                 on_cpu: _,
                 switch_reap_pending: _,
                 #[cfg(feature = "kcov")]
@@ -12941,6 +12958,8 @@ fn try_pop_recycled_pcb_for_fork(
         proc.socket_timeout_marker.store(0, Ordering::Release);
         proc.wq_timeout_marker.store(0, Ordering::Release);
         proc.active_wait_seq.store(0, Ordering::Release);
+        proc.active_socket_wait_gen.store(0, Ordering::Release);
+        proc.active_stdin_wait_gen.store(0, Ordering::Release);
         proc.on_cpu.store(false, Ordering::Release);
         proc.switch_reap_pending.store(false, Ordering::Release);
     }
