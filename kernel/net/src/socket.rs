@@ -2207,11 +2207,16 @@ pub struct ZeroCopyNotification {
 ///
 /// Adjacent notification IDs (`tail.hi.wrapping_add(1) == id`) are coalesced
 /// into a single `[lo..=hi]` range entry (matching Linux `sock_zerocopy_callback`).
+const ZERO_COPY_ERRQUEUE_OVERFLOW_CAP: usize = 256;
+
 #[derive(Debug)]
 pub struct ZeroCopyErrQueue {
     entries: [ZeroCopyNotification; ZERO_COPY_ERRQUEUE_CAP],
     head: usize,
     len: usize,
+    /// Bounded overflow FIFO so neither `push` nor `push_front` (on `EFAULT`
+    /// rollback) silently drops completion notifications when the fixed ring is full.
+    overflow: mm::AdmittedDeque<ZeroCopyNotification>,
 }
 
 impl ZeroCopyErrQueue {
@@ -2225,12 +2230,34 @@ impl ZeroCopyErrQueue {
             }; ZERO_COPY_ERRQUEUE_CAP],
             head: 0,
             len: 0,
+            overflow: mm::AdmittedDeque::new(HeapClass::SocketObject),
         }
     }
 
     /// Push one completion ID, coalescing contiguous ranges onto the tail entry.
-    /// Returns `false` only if the ring is full and `id` is non-contiguous with the tail.
+    /// Spills into the bounded overflow queue if the fixed ring is full and
+    /// `id` is non-contiguous; returns `false` only if overflow is also at cap/OOM.
     pub fn push(&mut self, id: u32, copied: bool) -> bool {
+        if !self.overflow.is_empty() {
+            if let Some(tail) = self.overflow.iter_mut().next_back() {
+                if tail.hi.wrapping_add(1) == id {
+                    tail.hi = id;
+                    tail.copied |= copied;
+                    return true;
+                }
+            }
+            if self.overflow.len() >= ZERO_COPY_ERRQUEUE_OVERFLOW_CAP {
+                return false;
+            }
+            return self
+                .overflow
+                .try_push_back(ZeroCopyNotification {
+                    lo: id,
+                    hi: id,
+                    copied,
+                })
+                .is_ok();
+        }
         if self.len > 0 {
             let tail_idx = (self.head + self.len - 1) % ZERO_COPY_ERRQUEUE_CAP;
             let tail = &mut self.entries[tail_idx];
@@ -2240,34 +2267,60 @@ impl ZeroCopyErrQueue {
                 return true;
             }
         }
-        if self.len >= ZERO_COPY_ERRQUEUE_CAP {
+        if self.len < ZERO_COPY_ERRQUEUE_CAP {
+            let slot = (self.head + self.len) % ZERO_COPY_ERRQUEUE_CAP;
+            self.entries[slot] = ZeroCopyNotification {
+                lo: id,
+                hi: id,
+                copied,
+            };
+            self.len += 1;
+            return true;
+        }
+        if self.overflow.len() >= ZERO_COPY_ERRQUEUE_OVERFLOW_CAP {
             return false;
         }
-        let slot = (self.head + self.len) % ZERO_COPY_ERRQUEUE_CAP;
-        self.entries[slot] = ZeroCopyNotification {
-            lo: id,
-            hi: id,
-            copied,
-        };
-        self.len += 1;
-        true
+        self.overflow
+            .try_push_back(ZeroCopyNotification {
+                lo: id,
+                hi: id,
+                copied,
+            })
+            .is_ok()
     }
 
     /// Pop the oldest pending zero-copy notification range.
     pub fn pop(&mut self) -> Option<ZeroCopyNotification> {
         if self.len == 0 {
-            return None;
+            return self.overflow.pop_front_retaining_capacity();
         }
         let entry = self.entries[self.head];
         self.head = (self.head + 1) % ZERO_COPY_ERRQUEUE_CAP;
         self.len -= 1;
+        if let Some(next_ov) = self.overflow.pop_front_retaining_capacity() {
+            let slot = (self.head + self.len) % ZERO_COPY_ERRQUEUE_CAP;
+            self.entries[slot] = next_ov;
+            self.len += 1;
+        }
         Some(entry)
     }
 
     /// Re-insert a previously popped notification at the head (rollback on `EFAULT`).
+    /// Coalesces with the current head when contiguous, or spills the ring tail into
+    /// `overflow` if full so a rolled-back notification is never silently dropped.
     pub fn push_front(&mut self, entry: ZeroCopyNotification) -> bool {
+        if self.len > 0 && entry.hi.wrapping_add(1) == self.entries[self.head].lo {
+            self.entries[self.head].lo = entry.lo;
+            self.entries[self.head].copied |= entry.copied;
+            return true;
+        }
         if self.len >= ZERO_COPY_ERRQUEUE_CAP {
-            return false;
+            let tail_idx = (self.head + self.len - 1) % ZERO_COPY_ERRQUEUE_CAP;
+            let displaced = self.entries[tail_idx];
+            if self.overflow.try_push_front(displaced).is_err() {
+                return false;
+            }
+            self.len -= 1;
         }
         self.head = (self.head + ZERO_COPY_ERRQUEUE_CAP - 1) % ZERO_COPY_ERRQUEUE_CAP;
         self.entries[self.head] = entry;
@@ -2275,26 +2328,37 @@ impl ZeroCopyErrQueue {
         true
     }
 
-    /// Return `true` if pushing `next_id` can succeed (either by coalescing or free slot).
+    /// Return `true` if pushing `next_id` can succeed (by coalescing, free ring slot, or overflow).
     #[inline]
     pub fn can_accept(&self, next_id: u32) -> bool {
-        if self.len < ZERO_COPY_ERRQUEUE_CAP {
+        if self.overflow.is_empty() {
+            if self.len < ZERO_COPY_ERRQUEUE_CAP {
+                return true;
+            }
+            let tail_idx = (self.head + self.len - 1) % ZERO_COPY_ERRQUEUE_CAP;
+            if self.entries[tail_idx].hi.wrapping_add(1) == next_id {
+                return true;
+            }
+        } else if self
+            .overflow
+            .back()
+            .is_some_and(|t| t.hi.wrapping_add(1) == next_id)
+        {
             return true;
         }
-        let tail_idx = (self.head + self.len - 1) % ZERO_COPY_ERRQUEUE_CAP;
-        self.entries[tail_idx].hi.wrapping_add(1) == next_id
+        self.overflow.len() < ZERO_COPY_ERRQUEUE_OVERFLOW_CAP
     }
 
     /// True when no completion notifications are pending.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len == 0 && self.overflow.is_empty()
     }
 
     /// Number of queued notification ranges.
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.len + self.overflow.len()
     }
 }
 
@@ -4155,6 +4219,9 @@ impl SocketState {
 /// dropped with unread datagrams still in its rx_queue.
 impl Drop for SocketState {
     fn drop(&mut self) {
+        if self.counted_in_active.swap(false, Ordering::AcqRel) {
+            dec_active_conn();
+        }
         if self.bpf_filter.get_mut().take().is_some() {
             let _ = ACTIVE_SOCKET_BPF_FILTERS.fetch_update(
                 Ordering::AcqRel,
@@ -5792,6 +5859,95 @@ impl SocketTable {
         // Transfer the passive-open count exactly once with the
         // registration ownership. Repeated close/cleanup attempts and stale
         // tuple owners cannot decrement the replacement's global admission.
+        if sock.counted_in_active.swap(false, Ordering::AcqRel) {
+            dec_active_conn();
+        }
+        true
+    }
+
+    /// N-6: Prune dead-Weak `v6_tcp_conns` entries and uncharge their per-namespace
+    /// connection counts (mirrors `conns_retain_accounted` for IPv4).
+    fn v6_conns_retain_accounted(
+        &self,
+        conns: &mut AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>,
+    ) {
+        let mut counts = self.per_ns_conn_counts.lock();
+        conns.retain(|key, weak| {
+            let keep = weak.strong_count() > 0;
+            if !keep && key.0 != NamespaceId(0) {
+                if let Some(c) = counts.get_mut(&key.0) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+            keep
+        });
+        counts.retain(|_, v| *v != 0);
+    }
+
+    /// N-6: Insert an IPv6 TCP connection into `v6_tcp_conns` while enforcing
+    /// BOTH global `TCP_MAX_ACTIVE_CONNECTIONS` and per-namespace `MAX_CONNS_PER_NS`.
+    ///
+    /// `count_active` is `true` for active client connects (which never go through
+    /// `queue_accept`) and `false` for passive SYN children (which are counted in
+    /// `GLOBAL_HALF_OPEN_COUNT` until `queue_accept` promotes them to `GLOBAL_ACTIVE_CONN_COUNT`).
+    fn try_insert_v6_tcp_conn_accounted(
+        &self,
+        key: (NamespaceId, [u8; 16], u16, [u8; 16], u16),
+        sock: &SocketArc,
+        count_active: bool,
+    ) -> Result<(), SocketError> {
+        let mut v6c = self.v6_tcp_conns.lock();
+        self.v6_conns_retain_accounted(&mut v6c);
+        if v6c.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+            return Err(SocketError::NoPorts);
+        }
+        if v6c.get(&key).and_then(|w| w.upgrade()).is_some() {
+            return Err(SocketError::PortInUse);
+        }
+        v6c.ensure_capacity_for(1)
+            .map_err(|_| SocketError::NoMemory)?;
+        if count_active && !try_inc_active_conn() {
+            return Err(SocketError::NoPorts);
+        }
+        if let Err(err) = self.try_inc_ns_conn(key.0) {
+            if count_active {
+                dec_active_conn();
+            }
+            return Err(err);
+        }
+        let _ = v6c.remove(&key);
+        if v6c
+            .insert_unique_reserved(key, Arc::downgrade(sock))
+            .is_err()
+        {
+            self.dec_ns_conn(key.0);
+            if count_active {
+                dec_active_conn();
+            }
+            return Err(SocketError::PortInUse);
+        }
+        if count_active {
+            sock.counted_in_active.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// N-6: Remove an IPv6 TCP connection ONLY if `sock` still owns `key`,
+    /// symmetrically releasing per-namespace and global active connection budgets.
+    fn remove_v6_tcp_conn_exact_owner(
+        &self,
+        key: (NamespaceId, [u8; 16], u16, [u8; 16], u16),
+        sock: &SocketArc,
+    ) -> bool {
+        let mut v6c = self.v6_tcp_conns.lock();
+        let owns_entry = v6c
+            .get(&key)
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|owner| Arc::ptr_eq(&owner, sock));
+        if !owns_entry || v6c.remove(&key).is_none() {
+            return false;
+        }
+        self.dec_ns_conn(key.0);
         if sock.counted_in_active.swap(false, Ordering::AcqRel) {
             dec_active_conn();
         }
@@ -12098,14 +12254,7 @@ impl SocketTable {
                             (meta.local_ip6, meta.remote_ip6, meta.remote_port)
                         {
                             let ckey = (sock.net_ns_id, lip6, lport, rip6, rport);
-                            let mut v6c = self.v6_tcp_conns.lock();
-                            if v6c
-                                .get(&ckey)
-                                .and_then(|w| w.upgrade())
-                                .is_some_and(|s| Arc::ptr_eq(&s, &sock))
-                            {
-                                v6c.remove(&ckey);
-                            }
+                            self.remove_v6_tcp_conn_exact_owner(ckey, &sock);
                         }
                     }
                     if let Some(cgid) = v6_uncharge {
@@ -19193,14 +19342,7 @@ impl SocketTable {
                 meta.remote_port,
             ) {
                 let ckey = (sock.net_ns_id, lip6, lport, rip6, rport);
-                let mut v6c = self.v6_tcp_conns.lock();
-                if v6c
-                    .get(&ckey)
-                    .and_then(|w| w.upgrade())
-                    .is_some_and(|s| Arc::ptr_eq(&s, sock))
-                {
-                    v6c.remove(&ckey);
-                }
+                self.remove_v6_tcp_conn_exact_owner(ckey, sock);
             }
         }
 
@@ -19222,6 +19364,7 @@ impl SocketTable {
         {
             let mut meta = sock.meta.lock();
             meta.remote_ip = None;
+            meta.remote_ip6 = None;
             meta.remote_port = None;
         }
 
@@ -20557,16 +20700,13 @@ impl SocketTable {
         sock.set_remote_v6(dst_ip6, dst_port);
 
         let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
-        {
-            let mut v6c = self.v6_tcp_conns.lock();
-            v6c.ensure_capacity_for(1)
-                .map_err(|_| SocketError::NoMemory)?;
-            let _ = v6c.remove(&ckey);
-            let _ = v6c.insert_unique_reserved(ckey, Arc::downgrade(sock));
+        if let Err(err) = self.try_insert_v6_tcp_conn_accounted(ckey, sock, true) {
+            *sock.tcp.lock() = None;
+            return Err(err);
         }
 
         // Build real RFC 8200 IPv6 + TCP SYN packet and drive the iterative loopback chain.
-        let syn_seg = crate::tcp::build_tcp_segment_v6(
+        let syn_seg = match crate::tcp::build_tcp_segment_v6(
             src_ip6,
             dst_ip6,
             src_port,
@@ -20576,8 +20716,14 @@ impl SocketTable {
             TCP_FLAG_SYN,
             TCP_DEFAULT_WINDOW,
             &[],
-        )
-        .map_err(|_| SocketError::NoMemory)?;
+        ) {
+            Ok(seg) => seg,
+            Err(_) => {
+                self.remove_v6_tcp_conn_exact_owner(ckey, sock);
+                *sock.tcp.lock() = None;
+                return Err(SocketError::NoMemory);
+            }
+        };
         let hops = sock.ipv6_unicast_hops();
         let tc = sock.ipv6_tclass();
         let _ = crate::stack::deliver_loopback_v6_chain(
@@ -20593,7 +20739,7 @@ impl SocketTable {
         match sock.tcp_state() {
             Some(TcpState::Established) => Ok(()),
             _ => {
-                self.v6_tcp_conns.lock().remove(&ckey);
+                self.remove_v6_tcp_conn_exact_owner(ckey, sock);
                 *sock.tcp.lock() = None;
                 Err(SocketError::InvalidState)
             }
@@ -20696,30 +20842,29 @@ impl SocketTable {
                     } else {
                         104
                     }); // ECONNREFUSED / ECONNRESET
-                    {
-                        let mut conns = self.v6_tcp_conns.lock();
-                        if conns
-                            .get(&conn_key)
-                            .and_then(|w| w.upgrade())
-                            .is_some_and(|cur| Arc::ptr_eq(&cur, &sock))
-                        {
-                            let _ = conns.remove(&conn_key);
-                        }
-                    }
-                    if old_state == TcpState::SynReceived {
-                        if let Some(lid) = owning_listener_id {
-                            let listener_opt = self.sockets.read().get(&lid).cloned();
-                            if let Some(listener) = listener_opt {
-                                if let Some(ref mut lstate) = *listener.listen.lock() {
+                        // N-7: Detach half-open or unaccepted passive children from their
+                        // owning listener so a reset socket can never be returned by accept(),
+                        // then run full `cleanup_tcp_connection` (mirroring IPv4) to release
+                        // v6_tcp_conns accounting, TCB buffers, and per-ns byte quotas.
+                    if let Some(lid) = owning_listener_id {
+                        let listener_opt = self.sockets.read().get(&lid).cloned();
+                        if let Some(listener) = listener_opt {
+                            if let Some(ref mut lstate) = *listener.listen.lock() {
+                                if old_state == TcpState::SynReceived {
                                     let _ = lstate.take_syn_v6_matching(&conn_key, &sock, self);
+                                    sock.mark_closed();
+                                } else if let Some(pos) = lstate
+                                    .accept_queue
+                                    .iter()
+                                    .position(|c| Arc::ptr_eq(c, &sock))
+                                {
+                                    let _ = lstate.accept_queue.remove(pos);
+                                    sock.mark_closed();
                                 }
                             }
                         }
-                        sock.mark_closed();
-                        if self.sockets.write().remove(&sock.id).is_some() {
-                            self.dec_ns_count(sock.net_ns_id);
-                        }
                     }
+                    self.cleanup_tcp_connection(&sock);
                     sock.wake_tcp_waiters();
                     return None;
                 }
@@ -21065,15 +21210,7 @@ impl SocketTable {
                     // Also wake general socket waiters / WaitKey epoll subscribers.
                     owner.waiters.wake_all();
                 } else {
-                    let mut conns = self.v6_tcp_conns.lock();
-                    if conns
-                        .get(&conn_key)
-                        .and_then(|w| w.upgrade())
-                        .is_some_and(|cur| Arc::ptr_eq(&cur, &sock))
-                    {
-                        let _ = conns.remove(&conn_key);
-                    }
-                    drop(conns);
+                    self.remove_v6_tcp_conn_exact_owner(conn_key, &sock);
                     self.close(sock.id);
                     return None;
                 }
@@ -21194,17 +21331,9 @@ impl SocketTable {
                             }
                             child.bind_local_v6(dst_ip6, header.dst_port, false);
                             child.set_remote_v6(src_ip6, header.src_port);
-                            let inserted_conn = {
-                                let mut v6c = self.v6_tcp_conns.lock();
-                                if v6c.ensure_capacity_for(1).is_ok() {
-                                    let _ = v6c.remove(&conn_key);
-                                    let _ = v6c
-                                        .insert_unique_reserved(conn_key, Arc::downgrade(&child));
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
+                            let inserted_conn = self
+                                .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
+                                .is_ok();
                             if inserted_conn {
                                 if let Ok(syn_ack) = crate::tcp::build_tcp_segment_v6(
                                     dst_ip6,
@@ -21230,14 +21359,14 @@ impl SocketTable {
                                     if published {
                                         syn_ack_reply = Some(syn_ack);
                                     } else {
-                                        self.v6_tcp_conns.lock().remove(&conn_key);
+                                        self.remove_v6_tcp_conn_exact_owner(conn_key, &child);
                                         created_child = Some(child);
                                     }
                                 } else {
                                     if let Some(l) = listen_guard.as_mut() {
                                         l.cancel_syn_slot(net_ns_id, self);
                                     }
-                                    self.v6_tcp_conns.lock().remove(&conn_key);
+                                    self.remove_v6_tcp_conn_exact_owner(conn_key, &child);
                                     created_child = Some(child);
                                 }
                             } else {
@@ -25734,7 +25863,10 @@ mod tests {
         assert!(table
             .handle_tcp_v6_segment(ns, peer_ip, server_ip, &exact_rst, &[])
             .is_none());
-        assert_eq!(accepted.tcp_state(), Some(TcpState::Closed));
+        // N-7: Exact-seq RST tears down the IPv6 TCB (mirroring IPv4 cleanup_tcp_connection)
+        // and records ECONNRESET (104).
+        assert_eq!(accepted.tcp_state(), None);
+        assert_eq!(accepted.take_pending_error(), 104);
 
         table.close(accepted.id);
         table.close(listener.id);
@@ -25823,5 +25955,178 @@ mod tests {
         let _ = tcb.recv_buffer.try_extend_from_slice(&[0u8; 10 * 1440]);
         tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(10 * 1440);
         assert_eq!(SocketTable::current_adv_window(&tcb), 65_535 - 10 * 1440);
+    }
+
+    #[test]
+    fn ipv6_tcp_passive_budget_and_rst_reclaims_state_and_counters() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7401);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let server_ip = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let peer_ip = crate::ipv6::Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let server_port = 18_701u16;
+        let peer_port = 48_701u16;
+
+        let listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create v6 listener");
+        table
+            .bind_tcp_v6(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                server_ip,
+                Some(server_port),
+                true,
+            )
+            .expect("bind v6 listener");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6");
+
+        let before_ns_conns = table
+            .per_ns_conn_counts
+            .lock()
+            .get(&ns)
+            .copied()
+            .unwrap_or(0);
+        let before_v6_conns = table.v6_tcp_conns.lock().len();
+
+        // Passive 3-way handshake -> child sits unaccepted in listener's accept_queue.
+        let syn = TcpHeader {
+            src_port: peer_port,
+            dst_port: server_port,
+            seq_num: 1000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_raw) = table
+            .handle_tcp_v6_segment(ns, peer_ip, server_ip, &syn, &[])
+            .expect("SYN-ACK");
+        let syn_ack = crate::tcp::parse_tcp_header(&syn_ack_raw).expect("parse SYN-ACK");
+        assert!(
+            table
+                .per_ns_conn_counts
+                .lock()
+                .get(&ns)
+                .copied()
+                .unwrap_or(0)
+                > before_ns_conns,
+            "N-6: IPv6 passive connection must charge per-ns connection quota"
+        );
+        assert_eq!(table.v6_tcp_conns.lock().len(), before_v6_conns + 1);
+
+        let ack = TcpHeader {
+            src_port: peer_port,
+            dst_port: server_port,
+            seq_num: 1001,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        assert!(table
+            .handle_tcp_v6_segment(ns, peer_ip, server_ip, &ack, &[])
+            .is_none());
+
+        // N-7: Exact-seq RST while child is still unaccepted in listener accept_queue
+        // must detach the child, mark it closed, drop its TCB, and release v6_tcp_conns + quotas.
+        let rst = TcpHeader {
+            src_port: peer_port,
+            dst_port: server_port,
+            seq_num: 1001,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_RST,
+            window: 0,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        assert!(table
+            .handle_tcp_v6_segment(ns, peer_ip, server_ip, &rst, &[])
+            .is_none());
+        assert_eq!(
+            table.v6_tcp_conns.lock().len(),
+            before_v6_conns,
+            "N-7: RST must remove IPv6 connection from v6_tcp_conns"
+        );
+        assert_eq!(
+            table
+                .per_ns_conn_counts
+                .lock()
+                .get(&ns)
+                .copied()
+                .unwrap_or(0),
+            before_ns_conns,
+            "N-6/N-7: RST must release per-ns IPv6 connection quota"
+        );
+        assert_eq!(
+            test_get_active_conn_count(),
+            0,
+            "N-6/N-7: RST must release GLOBAL_ACTIVE_CONN_COUNT"
+        );
+        // Listener accept_queue must not hand out the reset child.
+        assert!(
+            listener
+                .listen
+                .lock()
+                .as_mut()
+                .unwrap()
+                .accept_queue
+                .pop_front()
+                .is_none(),
+            "N-7: reset unaccepted IPv6 child must not remain in accept_queue"
+        );
+
+        table.close(listener.id);
+    }
+
+    #[test]
+    fn zerocopy_errqueue_overflow_retains_entries_on_full_ring_and_rollback() {
+        mm::publish_heap_budgets();
+        let mut q = ZeroCopyErrQueue::new();
+        // Push non-contiguous IDs past ZERO_COPY_ERRQUEUE_CAP so they do not coalesce.
+        let total = ZERO_COPY_ERRQUEUE_CAP + 12;
+        for i in 0..total {
+            let id = (i * 2) as u32;
+            q.push(id, (i & 1) == 0);
+        }
+        // Roll back an extra non-contiguous entry via push_front (simulating EFAULT on recvmsg).
+        let rolled = ZeroCopyNotification {
+            lo: 9999,
+            hi: 9999,
+            copied: true,
+        };
+        assert!(q.push_front(rolled));
+
+        // First pop must return the rolled-back head entry.
+        assert_eq!(q.pop(), Some(rolled));
+        // Every single subsequent entry must be preserved in strict FIFO order (no silent drops).
+        for i in 0..total {
+            let id = (i * 2) as u32;
+            assert_eq!(
+                q.pop(),
+                Some(ZeroCopyNotification {
+                    lo: id,
+                    hi: id,
+                    copied: (i & 1) == 0,
+                }),
+                "N-17: entry {i} lost from ZeroCopyErrQueue"
+            );
+        }
+        assert_eq!(q.pop(), None);
+        assert!(q.is_empty());
     }
 }

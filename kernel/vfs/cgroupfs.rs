@@ -751,7 +751,7 @@ impl FileSystem for CgroupFs {
             .downcast_ref::<CgroupDirInode>()
             .ok_or(FsError::NotDir)?;
 
-        // Require root or delegated subtree owner on parent cgroup
+        // Require root-ns CAP_SYS_ADMIN / CapRights::ADMIN or delegated subtree owner
         if !is_privileged_or_delegate(dir.cgroup_id, context.uid) {
             return Err(FsError::PermDenied);
         }
@@ -837,7 +837,7 @@ impl FileSystem for CgroupFs {
             return Err(FsError::NotFound);
         }
 
-        // Require root or delegated subtree owner on parent cgroup
+        // Require root-ns CAP_SYS_ADMIN / CapRights::ADMIN or delegated subtree owner
         if !is_privileged_or_delegate(dir.cgroup_id, context.uid) {
             return Err(FsError::PermDenied);
         }
@@ -1134,10 +1134,16 @@ impl CgroupCtrlInode {
     /// syscalls. Recheck on every read, including inherited or already-open FDs.
     fn authorized_cgroup(&self) -> Result<CgroupArc, FsError> {
         let cgroup = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
+        let Some(auth) =
+            kernel_core::process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN)
+        else {
+            return Err(FsError::PermDenied);
+        };
         if !can_access_control(
             &cgroup,
-            kernel_core::current_host_euid(),
-            kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN),
+            auth.host_euid,
+            auth.is_host_root,
+            auth.has_cap_rights,
         ) {
             return Err(FsError::PermDenied);
         }
@@ -1526,20 +1532,24 @@ impl CgroupCtrlInode {
         }
 
         // Determine caller identity and delegation status.
-        // Use host-mapped root check for cgroup governance gate.
-        // Use host-mapped euid for delegation identity matching.
-        // Namespace-relative euid can collide across user namespaces.
-        let euid = kernel_core::current_host_euid();
-        let is_root = euid == Some(0);
+        // N-5: Cgroup governance requires root-ns CAP_SYS_ADMIN or root-ns
+        // CapRights::ADMIN, never bare host euid == 0 without capabilities.
+        let Some(auth) =
+            kernel_core::process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN)
+        else {
+            return Err(FsError::PermDenied);
+        };
+        let euid = auth.host_euid;
+        let has_governance = auth.is_host_root;
+        let has_cap_admin = auth.has_cap_rights;
         let cgroup = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
-        let is_delegate = !is_root && euid.is_some_and(|uid| cgroup.is_delegated_to(uid));
-        let has_cap_admin = kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_delegate = !has_governance
+            && !has_cap_admin
+            && euid.is_some_and(|uid| cgroup.is_delegated_to(uid));
 
-        // Root, CAP_SYS_ADMIN, and delegation are a union of
-        // independent grants.  The old outer gate rejected CAP-only callers
-        // before the shared migration authorizer could apply its descendant
-        // rule.
-        if !can_access_control(&cgroup, euid, has_cap_admin) {
+        // Root-ns CAP_SYS_ADMIN, root-ns CapRights::ADMIN, and delegation are a
+        // union of independent grants.
+        if !can_access_control(&cgroup, euid, has_governance, has_cap_admin) {
             return Err(FsError::PermDenied);
         }
 
@@ -1581,7 +1591,7 @@ impl CgroupCtrlInode {
                     old_cgroup_id,
                     self.cgroup_id,
                     euid,
-                    is_root,
+                    has_governance,
                     has_cap_admin,
                 )
                 .map_err(|e| match e {
@@ -1692,7 +1702,7 @@ impl CgroupCtrlInode {
                     from_id,
                     self.cgroup_id,
                     euid,
-                    is_root,
+                    has_governance,
                     has_cap_admin,
                 )
                 .map_err(|e| match e {
@@ -2245,10 +2255,13 @@ fn write_psi_to<W: core::fmt::Write>(w: &mut W, snap: &cgroup::PsiSnapshot, incl
     }
 }
 
-fn can_access_control(cgroup: &CgroupArc, host_euid: Option<u32>, has_cap_admin: bool) -> bool {
-    host_euid == Some(0)
-        || has_cap_admin
-        || host_euid.is_some_and(|uid| cgroup.is_delegated_to(uid))
+fn can_access_control(
+    cgroup: &CgroupArc,
+    host_euid: Option<u32>,
+    has_governance: bool,
+    has_cap_admin: bool,
+) -> bool {
+    has_governance || has_cap_admin || host_euid.is_some_and(|uid| cgroup.is_delegated_to(uid))
 }
 
 /// Resolve the effective owner UID for a cgroup inode.
@@ -2281,17 +2294,25 @@ fn effective_owner(cgroup_id: CgroupId) -> u32 {
     0
 }
 
-/// Check if current process is host root OR owns the delegated subtree
-/// containing `cgroup_id`.
-///
-/// Use host-mapped root check and host-mapped euid for delegation
-/// identity. Namespace euid==0 is not equivalent to host root.
-fn is_privileged_or_delegate(cgroup_id: CgroupId, euid: u32) -> bool {
-    if euid == 0 {
-        return true;
+/// Check if current process holds root-ns `CAP_SYS_ADMIN` / `CapRights::ADMIN`
+/// OR owns the delegated subtree containing `cgroup_id` (N-5).
+fn is_privileged_or_delegate(cgroup_id: CgroupId, uid: u32) -> bool {
+    if let Some(auth) =
+        kernel_core::process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN)
+    {
+        if auth.is_host_root || auth.has_cap_rights {
+            return true;
+        }
+        return auth
+            .host_euid
+            .and_then(|host_uid| {
+                cgroup::lookup_cgroup(cgroup_id).map(|cg| cg.is_delegated_to(host_uid))
+            })
+            .unwrap_or(false);
     }
+    // Kernel/init context without a current process: fall back to uid delegation.
     cgroup::lookup_cgroup(cgroup_id)
-        .map(|cg| cg.is_delegated_to(euid))
+        .map(|cg| cg.is_delegated_to(uid))
         .unwrap_or(false)
 }
 

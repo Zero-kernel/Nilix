@@ -298,6 +298,12 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
     let (parent_root, parent_pid, parent_tgid, parent_prio, child_name, parent_ns, parent_exe) = {
         let parent = parent_process.lock();
+        // N-2: Reject fork() / non-CLONE_VM clone() while a seccomp TSYNC
+        // installation is in progress on this thread group so a sibling cannot
+        // spawn an unfiltered child inside the install window.
+        if parent.seccomp_installing || parent.thread_group.is_seccomp_installing() {
+            return Err(ForkError::CredentialBusy);
+        }
         if clone_config.clone_parent {
             let owning_entry = parent.pid_ns_chain.last();
             let is_ns_init = owning_entry.is_some_and(|m| m.pid == 1);
@@ -2413,6 +2419,11 @@ fn fork_prepare_child_state(
     // - SeccompState.filters: Vec<Arc<SeccompFilter>> 通过 Arc 共享，避免深拷贝
     // - no_new_privs: 粘滞标志，一旦设置不可清除，必须继承
     // - pledge_state: 包含 promises 和 exec_promises（exec 后生效）
+    // N-2: Re-check thread-group seccomp installation under `parent` lock right
+    // before cloning `seccomp_state` so TSYNC cannot race with sibling fork().
+    if parent.seccomp_installing || parent.thread_group.is_seccomp_installing() {
+        return Err(ForkError::CredentialBusy);
+    }
     // Use fallible try_clone to avoid OOM panic (R161-3 regression)
     child.seccomp_state = parent
         .seccomp_state
@@ -2540,6 +2551,13 @@ fn fork_inner(
         child_credentials,
         clone_config,
     )?;
+
+    // N-2: Final recheck before the parent-PTE COW commit point: if a sibling
+    // began seccomp TSYNC while we prepared child state, abort cleanly so the
+    // child cannot escape the filter.
+    if parent.seccomp_installing || parent.thread_group.is_seccomp_installing() {
+        return Err(ForkError::CredentialBusy);
+    }
 
     // The parent-PTE COW transition is the COMMIT point.
     // Every heap allocation, namespace/capability/credential clone, cgroup
@@ -6075,8 +6093,23 @@ pub fn has_active_secretmem() -> bool {
     ACTIVE_SECRETMEM_COUNT.load(Ordering::Acquire) != 0
 }
 
+/// Monotonic allocator for unique odd `FutexSpace` IDs for `SharedAnonPages`
+/// backings (`id & 0b11 == 0b01`, starting at `5`, incrementing by `4`).
+/// Disjoint from 8-byte-aligned `Arc<MmLock>` pointers (`id & 0b11 == 0b00`),
+/// `SHARED_FUTEX_SPACE_ID` (`1`), and file-backed shared futex spaces
+/// (`id & 0b11 == 0b11`).
+static NEXT_SHARED_ANON_FUTEX_ID: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(5);
+
+#[inline]
+fn alloc_shared_anon_futex_id() -> usize {
+    // lint-fetch-add: allow (monotonic 64-bit shared anon futex space ID, +4 step)
+    NEXT_SHARED_ANON_FUTEX_ID.fetch_add(4, Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct SharedAnonPages {
+    futex_space_id: usize,
     page_count: usize,
     /// `true` for `memfd_secret(447)` backing whose physical frames are unmapped
     /// from the kernel direct map until final teardown + zero-scrub.
@@ -6103,6 +6136,7 @@ impl SharedAnonPages {
             .commit()
             .map_err(|_| ())?;
         Arc::try_new(Self {
+            futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret: false,
             pages: Mutex::new(Vec::new()),
@@ -6150,6 +6184,7 @@ impl SharedAnonPages {
             ACTIVE_SECRETMEM_COUNT.fetch_add(1, Ordering::AcqRel);
         }
         Arc::try_new(Self {
+            futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret,
             pages: Mutex::new(pages),
@@ -6158,6 +6193,11 @@ impl SharedAnonPages {
             _metadata_charge: charge,
         })
         .map_err(|_| ())
+    }
+
+    #[inline]
+    pub fn futex_space_id(&self) -> usize {
+        self.futex_space_id
     }
 
     #[inline]
@@ -6579,6 +6619,11 @@ pub struct SharedAnonRegion {
 }
 
 impl SharedAnonRegion {
+    #[inline]
+    pub fn backing_futex_space_id(&self) -> usize {
+        self.backing.futex_space_id()
+    }
+
     #[inline]
     pub fn prot(&self) -> i32 {
         self.prot.load(Ordering::Acquire)

@@ -1529,7 +1529,7 @@ fn rcu_walk_components(
             };
         }
         if euid != 0
-            && !crate::manager::permission_bits_allow_dac(
+            && !crate::manager::permission_bits_allow_strict(
                 euid,
                 egid,
                 groups,
@@ -3175,7 +3175,7 @@ fn resolve_from_start_fast_tracked(
         }
         if euid != 0 {
             let dac = current.inode.dac_meta()?;
-            if !crate::manager::permission_bits_allow_dac(
+            if !crate::manager::permission_bits_allow_strict(
                 euid,
                 egid,
                 &[],
@@ -3237,7 +3237,7 @@ fn resolve_from_start_fast_tracked(
                     };
                     if current.inode.is_dir() && euid != 0 {
                         let dac = current.inode.dac_meta()?;
-                        if !crate::manager::permission_bits_allow_dac(
+                        if !crate::manager::permission_bits_allow_strict(
                             euid,
                             egid,
                             &[],
@@ -3311,7 +3311,7 @@ pub(crate) fn resolve_parent_abs_root_fast<'a>(
     }
     if euid != 0 {
         let dac = parent.inode.dac_meta()?;
-        if !crate::manager::permission_bits_allow_dac(
+        if !crate::manager::permission_bits_allow_strict(
             euid,
             egid,
             &[],

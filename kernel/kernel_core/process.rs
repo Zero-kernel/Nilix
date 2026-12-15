@@ -1496,15 +1496,17 @@ impl SharedFilePages {
     }
 
     /// Harvest hardware PTE `DIRTY` bits for `[range_start, range_end)` of a
-    /// writable `MAP_SHARED` file VMA anchored at `vma_base` in address space
-    /// `root_phys`, transferring each dirty PTE into `PAGE_CACHE.mark_dirty`.
-    /// When `clear_dirty` is true (e.g. `msync`), clears `PageTableFlags::DIRTY`
-    /// on the harvested PTEs and flushes the local TLB so subsequent Ring-3
-    /// writes re-mark the page dirty.
+    /// writable `MAP_SHARED` file VMA anchored at `(vma_base, vma_file_offset)`
+    /// in address space `root_phys`, transferring each dirty PTE into
+    /// `PAGE_CACHE.mark_dirty`. Computes the `self.pages` slot offset from
+    /// `vma_file_offset - self.base_file_page * 0x1000` (so split child VMAs
+    /// sharing one `SharedFilePages` remain aligned, N-19) and verifies the
+    /// mapped PTE physical frame matches `page.physical_address()`.
     pub fn harvest_dirty_ptes_for_root(
         &self,
         root_phys: u64,
         vma_base: usize,
+        vma_file_offset: u64,
         range_start: usize,
         range_end: usize,
         clear_dirty: bool,
@@ -1512,8 +1514,18 @@ impl SharedFilePages {
         if root_phys == 0 || !self.writable.load(Ordering::Acquire) || range_start >= range_end {
             return;
         }
+        let vma_file_page = vma_file_offset / 0x1000;
+        let Some(base_slot_u64) = vma_file_page.checked_sub(self.base_file_page) else {
+            return;
+        };
+        let base_slot = base_slot_u64 as usize;
+        if base_slot >= self.pages.len() {
+            return;
+        }
+        let avail_pages = self.pages.len() - base_slot;
         let clipped_start = range_start.max(vma_base);
-        let clipped_end = range_end.min(vma_base.saturating_add(self.pages.len() * 0x1000));
+        let clipped_end =
+            range_end.min(vma_base.saturating_add(avail_pages.saturating_mul(0x1000)));
         if clipped_start >= clipped_end {
             return;
         }
@@ -1522,11 +1534,13 @@ impl SharedFilePages {
             mm::page_table::with_user_root_manager(root_phys, |mgr| {
                 let mut va = clipped_start & !0xfff;
                 while va < clipped_end {
-                    let slot_idx = (va - vma_base) / 0x1000;
+                    let slot_idx = base_slot + (va - vma_base) / 0x1000;
                     if let Some(Some(ref page)) = self.pages.get(slot_idx) {
                         let vaddr = x86_64::VirtAddr::new(va as u64);
-                        if let Some((_phys, flags)) = mgr.translate_with_flags(vaddr) {
-                            if flags.contains(x86_64::structures::paging::PageTableFlags::DIRTY) {
+                        if let Some((phys, flags)) = mgr.translate_with_flags(vaddr) {
+                            if (phys.as_u64() & !0xfff) == page.physical_address()
+                                && flags.contains(x86_64::structures::paging::PageTableFlags::DIRTY)
+                            {
                                 mm::PAGE_CACHE.mark_dirty(page);
                                 if clear_dirty {
                                     let p =
@@ -1610,19 +1624,25 @@ impl SharedFilePages {
         Ok(())
     }
 
-    /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
+    /// Build a new `SharedFilePages` retaining `[start_file_page, start_file_page + page_count)`
     /// (acquiring one extra `PAGE_REF_COUNT` owner pin per retained frame).
-    pub fn try_clone_prefix(&self, prefix_pages: usize) -> Result<Arc<Self>, SyscallError> {
-        let count = prefix_pages.min(self.pages.len());
+    pub fn try_clone_subrange(
+        &self,
+        start_file_page: u64,
+        page_count: usize,
+    ) -> Result<Arc<Self>, SyscallError> {
+        let start_slot = start_file_page
+            .checked_sub(self.base_file_page)
+            .ok_or(SyscallError::EINVAL)? as usize;
+        if start_slot > self.pages.len() {
+            return Err(SyscallError::EINVAL);
+        }
+        let avail = self.pages.len() - start_slot;
+        let count = page_count.min(avail);
         let writable = self.writable.load(Ordering::Acquire);
-        let mut next = Self::try_new(
-            Arc::clone(&self.backing),
-            writable,
-            self.base_file_page,
-            count,
-        )?;
+        let mut next = Self::try_new(Arc::clone(&self.backing), writable, start_file_page, count)?;
         for idx in 0..count {
-            if let Some(ref page) = self.pages[idx] {
+            if let Some(ref page) = self.pages[start_slot + idx] {
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
@@ -1631,6 +1651,12 @@ impl SharedFilePages {
             }
         }
         Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+    }
+
+    /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
+    /// (acquiring one extra `PAGE_REF_COUNT` owner pin per retained frame).
+    pub fn try_clone_prefix(&self, prefix_pages: usize) -> Result<Arc<Self>, SyscallError> {
+        self.try_clone_subrange(self.base_file_page, prefix_pages)
     }
 
     /// Build a new `SharedFilePages` concatenating `self.pages` followed by
@@ -10526,8 +10552,15 @@ impl Process {
     }
 
     /// Check whether this process's capability table holds `rights`.
+    ///
+    /// N-18: `CapRights::ADMIN` is only honored in the initial (root) user
+    /// namespace so a delegated or future ADMIN capability in a child user
+    /// namespace can never bypass host-global admin gates.
     #[inline]
     pub(crate) fn has_cap_rights(&self, rights: cap::CapRights) -> bool {
+        if rights.allows(cap::CapRights::ADMIN) && !self.user_ns.is_root() {
+            return false;
+        }
         self.cap_table.has_rights(rights)
     }
 
@@ -14853,6 +14886,28 @@ pub fn collect_thread_group_siblings(
     Ok(siblings)
 }
 
+/// Return true if any live process other than `exclude_pid` currently references
+/// `session_serial` as its `session_keyring`.
+pub fn any_live_process_uses_session_keyring(session_serial: i32, exclude_pid: ProcessId) -> bool {
+    if session_serial <= 0 {
+        return false;
+    }
+    let table = PROCESS_TABLE.lock();
+    for slot in table.iter() {
+        if let Some(p_arc) = slot {
+            let p = p_arc.lock();
+            if p.pid != exclude_pid
+                && p.session_keyring == session_serial
+                && p.state != ProcessState::Zombie
+                && p.state != ProcessState::Terminated
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Count tasks sharing the same address space (CLONE_VM siblings).
 ///
 /// Returns 0 if no valid memory_space is set.
@@ -18118,8 +18173,19 @@ pub fn syscall_entry_prepare(
                     },
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
+                let has_dac_override = (cap_effective & (1u64 << CAP_DAC_OVERRIDE)) != 0;
+                let has_dac_read_search = (cap_effective & (1u64 << CAP_DAC_READ_SEARCH)) != 0;
+                let has_fowner = (cap_effective & (1u64 << CAP_FOWNER)) != 0;
+                let dac_caps_match_euid = if c.euid == 0 {
+                    has_dac_override && has_dac_read_search && has_fowner
+                } else {
+                    !has_dac_override && !has_dac_read_search && !has_fowner
+                };
                 let root_abs_fast = is_root_user_ns
                     && groups_empty
+                    && fsuid_eq_euid
+                    && fsgid_eq_egid
+                    && dac_caps_match_euid
                     && proc.mount_ns.id() == crate::mount_namespace::ROOT_MNT_NAMESPACE.id()
                     && proc.fs.has_default_root_and_cwd();
                 let ext = SyscallEntryFastCache {
@@ -19159,6 +19225,10 @@ pub fn current_cgroup_id_fast() -> crate::cgroup::CgroupId {
 // ========== 进程凭证访问 (DAC支持) ==========
 
 /// Linux x86_64 POSIX capability bit numbers and validity mask.
+pub const CAP_DAC_OVERRIDE: u32 = 1;
+pub const CAP_DAC_READ_SEARCH: u32 = 2;
+pub const CAP_FOWNER: u32 = 3;
+pub const CAP_KILL: u32 = 5;
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SETPCAP: u32 = 8;
@@ -20452,21 +20522,30 @@ pub fn current_cgroup_governance_auth_with_proc(
     cached_proc: Option<&ProcessArc>,
 ) -> Option<CgroupGovernanceAuth> {
     let pid = current_pid()?;
-    let (ns_euid, ns_egid, has_cap_rights, root_host_euid, non_root_user_ns) =
+    let (ns_euid, ns_egid, has_cap_rights, has_root_sys_admin, root_host_euid, non_root_user_ns) =
         if let Some(proc_arc) = cached_proc {
             let proc = proc_arc.lock();
             let creds = proc.credentials.try_read()?;
             let ns_euid = creds.euid;
             let ns_egid = creds.egid;
+            let has_sys_admin = creds.has_cap(CAP_SYS_ADMIN);
             drop(creds);
-            let has_cap_rights = proc.cap_table.has_rights(rights);
+            let has_cap_rights = proc.has_cap_rights(rights);
             if proc.user_ns.is_root() {
-                (ns_euid, ns_egid, has_cap_rights, Some(ns_euid), None)
+                (
+                    ns_euid,
+                    ns_egid,
+                    has_cap_rights,
+                    has_sys_admin,
+                    Some(ns_euid),
+                    None,
+                )
             } else {
                 (
                     ns_euid,
                     ns_egid,
                     has_cap_rights,
+                    false,
                     None,
                     Some(proc.user_ns.clone()),
                 )
@@ -20477,15 +20556,24 @@ pub fn current_cgroup_governance_auth_with_proc(
             let creds = proc.credentials.try_read()?;
             let ns_euid = creds.euid;
             let ns_egid = creds.egid;
+            let has_sys_admin = creds.has_cap(CAP_SYS_ADMIN);
             drop(creds);
-            let has_cap_rights = proc.cap_table.has_rights(rights);
+            let has_cap_rights = proc.has_cap_rights(rights);
             if proc.user_ns.is_root() {
-                (ns_euid, ns_egid, has_cap_rights, Some(ns_euid), None)
+                (
+                    ns_euid,
+                    ns_egid,
+                    has_cap_rights,
+                    has_sys_admin,
+                    Some(ns_euid),
+                    None,
+                )
             } else {
                 (
                     ns_euid,
                     ns_egid,
                     has_cap_rights,
+                    false,
                     None,
                     Some(proc.user_ns.clone()),
                 )
@@ -20495,7 +20583,8 @@ pub fn current_cgroup_governance_auth_with_proc(
         Some(user_ns) => user_ns.map_uid_from_ns(ns_euid),
         None => root_host_euid,
     };
-    let is_host_root = host_euid == Some(0);
+    // N-5: Cgroup governance requires root-ns CAP_SYS_ADMIN (not bare euid == 0).
+    let is_host_root = has_root_sys_admin;
     Some(CgroupGovernanceAuth {
         pid,
         ns_euid,
@@ -20506,46 +20595,26 @@ pub fn current_cgroup_governance_auth_with_proc(
     })
 }
 
-/// Fast cgroup read-governance check: returns `Some(true)` iff caller is host
-/// root OR holds `rights`, avoiding `user_ns` `Arc::clone()` in the root
-/// namespace and skipping `cap_table.has_rights()` scan when already host root.
+/// Fast cgroup read-governance check: returns `Some(true)` iff caller holds
+/// root-ns `CAP_SYS_ADMIN` OR root-ns `rights` (`CapRights::ADMIN`).
 pub fn current_has_cgroup_governance_with_proc(
     rights: cap::CapRights,
     cached_proc: Option<&ProcessArc>,
 ) -> Option<bool> {
     let pid = current_pid()?;
-    let (ns_euid, fast_allowed, non_root_user_ns) = if let Some(proc_arc) = cached_proc {
+    if let Some(proc_arc) = cached_proc {
         let proc = proc_arc.lock();
         let creds = proc.credentials.try_read()?;
-        let ns_euid = creds.euid;
+        let has_sys_admin = creds.has_cap(CAP_SYS_ADMIN);
         drop(creds);
-        if proc.user_ns.is_root() {
-            let allowed = ns_euid == 0 || proc.cap_table.has_rights(rights);
-            (ns_euid, allowed, None)
-        } else if proc.cap_table.has_rights(rights) {
-            (ns_euid, true, None)
-        } else {
-            (ns_euid, false, Some(proc.user_ns.clone()))
-        }
-    } else {
-        let table = PROCESS_TABLE.read();
-        let proc = table.get(pid)?.as_ref()?.lock();
-        let creds = proc.credentials.try_read()?;
-        let ns_euid = creds.euid;
-        drop(creds);
-        if proc.user_ns.is_root() {
-            let allowed = ns_euid == 0 || proc.cap_table.has_rights(rights);
-            (ns_euid, allowed, None)
-        } else if proc.cap_table.has_rights(rights) {
-            (ns_euid, true, None)
-        } else {
-            (ns_euid, false, Some(proc.user_ns.clone()))
-        }
-    };
-    if fast_allowed {
-        return Some(true);
+        return Some(proc.user_ns.is_root() && (has_sys_admin || proc.has_cap_rights(rights)));
     }
-    Some(non_root_user_ns.and_then(|ns| ns.map_uid_from_ns(ns_euid)) == Some(0))
+    let table = PROCESS_TABLE.read();
+    let proc = table.get(pid)?.as_ref()?.lock();
+    let creds = proc.credentials.try_read()?;
+    let has_sys_admin = creds.has_cap(CAP_SYS_ADMIN);
+    drop(creds);
+    Some(proc.user_ns.is_root() && (has_sys_admin || proc.has_cap_rights(rights)))
 }
 
 /// 获取当前进程的有效组ID
@@ -20945,7 +21014,7 @@ pub fn current_has_cap_rights(rights: cap::CapRights) -> bool {
     let Some(Some(process)) = table.get(pid) else {
         return false;
     };
-    let authorized = process.lock().cap_table.has_rights(rights);
+    let authorized = process.lock().has_cap_rights(rights);
     authorized
 }
 
@@ -23924,6 +23993,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut captured_exit_uid: Option<u32> = None;
         let had_ptrace_attachments: bool;
         let has_robust_list: bool;
+        let exit_user_ns_id: u64;
+        let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
 
         {
@@ -24021,6 +24092,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // 获取 clear_child_tid 信息用于线程退出通知
             clear_child_tid = proc.clear_child_tid;
             has_robust_list = proc.robust_list_head != 0;
+            exit_user_ns_id = proc.user_ns.id().raw();
+            exit_session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
             tgid = proc.tgid;
             generation = proc.generation;
             robust_owner_tid =
@@ -24242,6 +24315,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         if has_robust_list {
             notify_robust_futex_cleanup(pid, tgid, generation, robust_owner_tid);
         }
+
+        // N-8: Reclaim thread, process, and unshared session keyrings on exit.
+        crate::syscall::cleanup_process_keyrings(
+            pid,
+            tgid,
+            last_live,
+            exit_user_ns_id,
+            exit_session_keyring,
+        );
 
         // Land the taken contention-deferred quota debt on its
         // origin cgroup (process context — the blocking walk is legal here).
@@ -27285,6 +27367,7 @@ impl DeferredProcessTeardown {
                                 sfp.harvest_dirty_ptes_for_root(
                                     self.memory_space as u64,
                                     base,
+                                    fr.file_offset,
                                     base,
                                     base.saturating_add(fr.len),
                                     false,

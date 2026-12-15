@@ -557,7 +557,7 @@ impl LoopBlockDevice {
             let old_offset = backing.offset;
             let old_sizelimit = backing.sizelimit;
             let geom_changed = old_offset != info.lo_offset || old_sizelimit != info.lo_sizelimit;
-            if geom_changed && BlockMountLease::slots_contain_tree(slots, dev_key) {
+            if BlockMountLease::slots_contain_tree(slots, dev_key) {
                 return Err(FsError::Busy);
             }
 
@@ -604,26 +604,32 @@ impl LoopBlockDevice {
         Ok(())
     }
 
-    pub fn refresh_capacity(&self) -> Result<(), FsError> {
-        let _ctl = self.ctl_lock.lock();
+    pub fn refresh_capacity(self_arc: &Arc<Self>) -> Result<(), FsError> {
+        let _ctl = self_arc.ctl_lock.lock();
         let inode = {
-            let guard = self.state.read();
+            let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
             backing.inode.clone()
         };
         let file_size = inode.stat()?.size;
-        let mut guard = self.state.write();
-        let backing = guard.as_mut().ok_or(FsError::NoDevice)?;
-        if !Arc::ptr_eq(&backing.inode, &inode) {
-            return Err(FsError::Again);
-        }
-        backing.capacity_sectors = LoopBacking::compute_sectors(
-            file_size,
-            backing.offset,
-            backing.sizelimit,
-            backing.block_size,
-        );
-        Ok(())
+        let dev_key = Self::device_lease_key(self_arc);
+        BlockMountLease::with_table_lock(|slots| {
+            if BlockMountLease::slots_contain_tree(slots, dev_key) {
+                return Err(FsError::Busy);
+            }
+            let mut guard = self_arc.state.write();
+            let backing = guard.as_mut().ok_or(FsError::NoDevice)?;
+            if !Arc::ptr_eq(&backing.inode, &inode) {
+                return Err(FsError::Again);
+            }
+            backing.capacity_sectors = LoopBacking::compute_sectors(
+                file_size,
+                backing.offset,
+                backing.sizelimit,
+                backing.block_size,
+            );
+            Ok(())
+        })
     }
 
     pub fn set_block_size(self_arc: &Arc<Self>, block_size: u32) -> Result<(), FsError> {
@@ -1602,9 +1608,7 @@ fn dispatch_block_and_loop_ioctl(
 
     match cmd {
         LOOP_SET_FD => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             let backing_fd = i32::try_from(arg as i64).map_err(|_| SyscallError::EBADF)?;
             let backing_handle = clone_process_file_handle(backing_fd)?;
             if backing_handle.flags().is_path() || !backing_handle.flags().is_readable() {
@@ -1626,9 +1630,7 @@ fn dispatch_block_and_loop_ioctl(
             Ok(0)
         }
         LOOP_CONFIGURE => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -1667,9 +1669,7 @@ fn dispatch_block_and_loop_ioctl(
             Ok(0)
         }
         LOOP_CLR_FD => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             LoopBlockDevice::clear_backing(&loop_dev).map_err(fs_error_to_syscall)?;
             Ok(0)
         }
@@ -1682,9 +1682,7 @@ fn dispatch_block_and_loop_ioctl(
             Ok(0)
         }
         LOOP_SET_STATUS64 => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -1700,32 +1698,24 @@ fn dispatch_block_and_loop_ioctl(
             Ok(0)
         }
         LOOP_SET_STATUS => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             let info = read_loop_info_legacy(arg)?;
             LoopBlockDevice::set_status64(&loop_dev, &info).map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_SET_CAPACITY => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
-            loop_dev.refresh_capacity().map_err(fs_error_to_syscall)?;
+            require_cap_sys_admin()?;
+            LoopBlockDevice::refresh_capacity(&loop_dev).map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_SET_BLOCK_SIZE => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             let bs = u32::try_from(arg).map_err(|_| SyscallError::EINVAL)?;
             LoopBlockDevice::set_block_size(&loop_dev, bs).map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_SET_DIRECT_IO => {
-            if !dev_handle.flags().is_writable() {
-                require_cap_sys_admin()?;
-            }
+            require_cap_sys_admin()?;
             loop_dev
                 .set_direct_io(arg != 0)
                 .map_err(fs_error_to_syscall)?;

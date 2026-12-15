@@ -208,6 +208,9 @@ struct HrTimerQueue {
     running_id: u64,
     /// Set by `hrtimer_try_to_cancel` if a cancel arrived while `running_id` was executing.
     running_cancel_requested: bool,
+    /// N-25: Earliest hard-expiry deadline for reschedule wakeup timers that
+    /// overflowed `HRTIMERS_PER_CPU` slots (`u64::MAX` when none pending).
+    overflow_earliest_ns: u64,
     started: u64,
     expired: u64,
     cancelled: u64,
@@ -225,6 +228,7 @@ impl HrTimerQueue {
             heap_len: 0,
             running_id: 0,
             running_cancel_requested: false,
+            overflow_earliest_ns: u64::MAX,
             started: 0,
             expired: 0,
             cancelled: 0,
@@ -330,7 +334,7 @@ impl HrTimerQueue {
     /// coalescing: when the interrupt fires at `min(hard_expires_ns)`, every
     /// timer whose `soft_expires_ns <= now_ns` expires in the same IRQ.
     fn compute_next_hard_expiry_ns(&self) -> u64 {
-        let mut earliest = u64::MAX;
+        let mut earliest = self.overflow_earliest_ns;
         for &slot_u16 in &self.heap[..self.heap_len] {
             let h = self.slots[slot_u16 as usize].hard_expires_ns;
             if h < earliest {
@@ -733,6 +737,22 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
         });
     }
 
+    // N-25: Fire coalesced overflow reschedule wakeup if its deadline elapsed.
+    let overflow_fired = with_irq_disabled(|| {
+        let mut q = base.queue.lock();
+        if q.overflow_earliest_ns <= now_mono_ns {
+            q.overflow_earliest_ns = u64::MAX;
+            let next_hard = q.compute_next_hard_expiry_ns();
+            base.next_expiry_ns.store(next_hard, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    });
+    if overflow_fired {
+        crate::request_resched_from_irq();
+    }
+
     if fired_in_pass > 1 {
         with_irq_disabled(|| {
             let mut q = base.queue.lock();
@@ -745,6 +765,66 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
         None
     } else {
         Some(next_hard)
+    }
+}
+
+/// Arm a reschedule wakeup timer on `target_cpu`, falling back to the per-CPU
+/// `overflow_earliest_ns` coalesced deadline if all `HRTIMERS_PER_CPU` slab slots
+/// are occupied so a wakeup timer is never silently dropped (N-25).
+pub fn hrtimer_arm_wakeup_on_cpu(
+    target_cpu: usize,
+    soft_expires_ns: u64,
+    slack_ns: u64,
+    now_mono_ns: u64,
+) -> Result<Option<HrTimerId>, HrTimerError> {
+    match hrtimer_start_on_cpu(
+        target_cpu,
+        soft_expires_ns,
+        slack_ns,
+        hrtimer_resched_wakeup_cb,
+        0,
+        now_mono_ns,
+    ) {
+        Ok(id) => Ok(Some(id)),
+        Err(HrTimerError::NoSpace) => {
+            if target_cpu >= cpu_local::MAX_CPUS {
+                return Err(HrTimerError::InvalidCpu);
+            }
+            let hard_expires_ns = soft_expires_ns.saturating_add(slack_ns);
+            let (reprogram_delta_ns, kick_remote) = with_irq_disabled(|| {
+                let base = &HRTIMER_BASES[target_cpu];
+                let mut q = base.queue.lock();
+                let prev_next = base.next_expiry_ns.load(Ordering::Relaxed);
+                if hard_expires_ns < q.overflow_earliest_ns {
+                    q.overflow_earliest_ns = hard_expires_ns;
+                }
+                let new_next = q.compute_next_hard_expiry_ns();
+                base.next_expiry_ns.store(new_next, Ordering::Release);
+                let moved_earlier = new_next < prev_next;
+                let local_cpu = current_cpu_index();
+                let mut reprogram_delta = None;
+                let mut need_remote_kick = false;
+                if moved_earlier {
+                    if target_cpu == local_cpu {
+                        reprogram_delta = Some(new_next.saturating_sub(now_mono_ns));
+                        q.reprogram_calls = q.reprogram_calls.saturating_add(1);
+                    } else {
+                        need_remote_kick = true;
+                        q.remote_kicks = q.remote_kicks.saturating_add(1);
+                    }
+                }
+                (reprogram_delta, need_remote_kick)
+            });
+            if let Some(hooks) = ARCH_HOOKS.get() {
+                if let Some(delta_ns) = reprogram_delta_ns {
+                    let _ = (hooks.program_oneshot_ns)(target_cpu, delta_ns);
+                } else if kick_remote {
+                    (hooks.kick_remote_cpu)(target_cpu);
+                }
+            }
+            Ok(None)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -782,24 +862,22 @@ impl HrTimerSleepGuard {
 
     /// Publish `sleep_until_ns` (making this task ineligible to the scheduler
     /// until `deadline_mono_ns`) and arm a local one-shot wakeup hrtimer BEFORE
-    /// invoking `force_reschedule()`.
-    pub fn arm_before_yield(&mut self, deadline_mono_ns: u64, slack_ns: u64) {
+    /// invoking `force_reschedule()`. Returns `true` when an hrtimer (or
+    /// coalesced overflow deadline) was armed.
+    pub fn arm_before_yield(&mut self, deadline_mono_ns: u64, slack_ns: u64) -> bool {
         self.disarm();
         if !is_highres_active() {
-            return;
+            return false;
         }
-        self.set_sleep_until_ns(deadline_mono_ns);
         let now_mono = crate::time::monotonic_ns();
         let cpu = current_cpu_index();
-        if let Ok(id) = hrtimer_start_on_cpu(
-            cpu,
-            deadline_mono_ns,
-            slack_ns,
-            hrtimer_resched_wakeup_cb,
-            0,
-            now_mono,
-        ) {
-            self.armed = Some(id);
+        match hrtimer_arm_wakeup_on_cpu(cpu, deadline_mono_ns, slack_ns, now_mono) {
+            Ok(id_opt) => {
+                self.armed = id_opt;
+                self.set_sleep_until_ns(deadline_mono_ns);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -825,15 +903,8 @@ impl HrTimerSleepGuard {
             self.armed = None;
         }
         let now_mono = crate::time::monotonic_ns();
-        if let Ok(id) = hrtimer_start_on_cpu(
-            cpu,
-            deadline_mono_ns,
-            slack_ns,
-            hrtimer_resched_wakeup_cb,
-            0,
-            now_mono,
-        ) {
-            self.armed = Some(id);
+        if let Ok(id_opt) = hrtimer_arm_wakeup_on_cpu(cpu, deadline_mono_ns, slack_ns, now_mono) {
+            self.armed = id_opt;
         }
     }
 
@@ -1054,6 +1125,52 @@ mod tests {
         assert_eq!(next_expiry_ns(cpu), 500_000);
         assert!(hrtimer_cancel(reused));
         for &id in &ids[1..] {
+            assert!(hrtimer_cancel(id));
+        }
+        assert_eq!(next_expiry_ns(cpu), u64::MAX);
+    }
+
+    #[test]
+    fn hrtimer_wakeup_overflow_coalesces_earliest_deadline_when_slab_full() {
+        let _guard = TEST_LOCK.lock();
+        let cpu = 6;
+        reset_cpu_base(cpu);
+
+        // Fill all 64 slots on this CPU with far-future timers (10s+).
+        let mut ids = [HrTimerId(0); HRTIMERS_PER_CPU];
+        for (i, slot) in ids.iter_mut().enumerate() {
+            *slot = hrtimer_start_on_cpu(
+                cpu,
+                10_000_000_000 + (i as u64) * 10_000,
+                0,
+                record_cb,
+                i as u64,
+                0,
+            )
+            .unwrap();
+        }
+        // Regular hrtimer_start_on_cpu fails closed with NoSpace.
+        assert_eq!(
+            hrtimer_start_on_cpu(cpu, 500_000, 0, record_cb, 999, 0),
+            Err(HrTimerError::NoSpace)
+        );
+        // N-25: Wakeup arming when slab is full must coalesce into overflow_earliest_ns
+        // and reprogram next_expiry_ns so the sleeping task wakes on time.
+        let armed = hrtimer_arm_wakeup_on_cpu(cpu, 500_000, 100_000, 0);
+        assert_eq!(armed, Ok(None));
+        assert_eq!(next_expiry_ns(cpu), 600_000);
+        // An even earlier overflow deadline pulls next_expiry_ns forward.
+        let armed2 = hrtimer_arm_wakeup_on_cpu(cpu, 300_000, 50_000, 0);
+        assert_eq!(armed2, Ok(None));
+        assert_eq!(next_expiry_ns(cpu), 350_000);
+
+        // Firing at 350_000 fires the coalesced overflow wakeup and returns the next
+        // regular slot's expiry (10_000_000_000).
+        let next = hrtimer_interrupt(cpu, 350_000);
+        assert_eq!(next, Some(10_000_000_000));
+        assert_eq!(next_expiry_ns(cpu), 10_000_000_000);
+
+        for &id in &ids {
             assert!(hrtimer_cancel(id));
         }
         assert_eq!(next_expiry_ns(cpu), u64::MAX);

@@ -242,6 +242,8 @@ const IORING_SETUP_SUPPORTED_FLAGS: u32 = IORING_SETUP_SQPOLL
     | IORING_SETUP_DEFER_TASKRUN;
 
 const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+const IORING_MAX_CQ_OVERFLOW: usize = 4096;
 
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_FEAT_NODROP: u32 = 1 << 1;
@@ -625,8 +627,13 @@ struct IoUringPbufRing {
     returned: mm::AdmittedDeque<IoUringProvidedBuf>,
 }
 
+struct IoUringProvidedGroup {
+    owner: Option<IoUringOwnerCtx>,
+    bufs: mm::AdmittedDeque<IoUringProvidedBuf>,
+}
+
 struct IoUringProvidedBufTable {
-    groups: mm::AdmittedMap<u16, mm::AdmittedDeque<IoUringProvidedBuf>>,
+    groups: mm::AdmittedMap<u16, IoUringProvidedGroup>,
     pbuf_rings: mm::AdmittedMap<u16, IoUringPbufRing>,
     next_pbuf_gen: u64,
     total_count: usize,
@@ -843,6 +850,7 @@ impl IoUringProvidedBufTable {
         buf_len: u32,
         nr: usize,
         start_bid: u16,
+        owner: Option<IoUringOwnerCtx>,
     ) -> Result<(), SyscallError> {
         if self.pbuf_rings.get(&bgid).is_some() {
             return Err(SyscallError::EEXIST);
@@ -861,30 +869,45 @@ impl IoUringProvidedBufTable {
             .checked_add(total_span)
             .ok_or(SyscallError::EFAULT)?;
 
-        let inserted_new = self.groups.get(&bgid).is_none();
-        if inserted_new {
+        let inserted_new = if let Some(existing) = self.groups.get(&bgid) {
+            if let (Some(existing_owner), Some(new_owner)) =
+                (existing.owner.as_ref(), owner.as_ref())
+            {
+                if !existing_owner.same_mm(new_owner) {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            false
+        } else {
             if self.groups.len() >= IORING_MAX_PROVIDED_GROUPS {
                 return Err(SyscallError::ENOMEM);
             }
             self.groups
-                .try_insert(bgid, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess))
+                .try_insert(
+                    bgid,
+                    IoUringProvidedGroup {
+                        owner,
+                        bufs: mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
+                    },
+                )
                 .map_err(|_| SyscallError::ENOMEM)?;
-        }
+            true
+        };
         let reserve_res = self
             .groups
             .get_mut(&bgid)
             .ok_or(SyscallError::ENOMEM)
-            .and_then(|deque| deque.try_reserve(nr).map_err(|_| SyscallError::ENOMEM));
+            .and_then(|grp| grp.bufs.try_reserve(nr).map_err(|_| SyscallError::ENOMEM));
         if let Err(err) = reserve_res {
             if inserted_new {
                 let _ = self.groups.remove(&bgid);
             }
             return Err(err);
         }
-        let deque = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOMEM)?;
+        let grp = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOMEM)?;
         for i in 0..nr {
             let addr = base_addr + (i as u64) * u64::from(buf_len);
-            deque
+            grp.bufs
                 .push_back_reserved(IoUringProvidedBuf {
                     addr,
                     len: buf_len,
@@ -896,19 +919,30 @@ impl IoUringProvidedBufTable {
         Ok(())
     }
 
-    fn pop(&mut self, bgid: u16) -> Result<IoUringProvidedBuf, SyscallError> {
-        let (buf, remove_empty) = {
-            let deque = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOBUFS)?;
-            let buf = deque
+    fn pop(
+        &mut self,
+        bgid: u16,
+        caller_owner: Option<&IoUringOwnerCtx>,
+    ) -> Result<(IoUringProvidedBuf, Option<IoUringOwnerCtx>), SyscallError> {
+        let (buf, owner, remove_empty) = {
+            let grp = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOBUFS)?;
+            if let Some(ref grp_owner) = grp.owner {
+                match caller_owner {
+                    Some(c) if grp_owner.same_mm(c) => {}
+                    _ => return Err(SyscallError::EACCES),
+                }
+            }
+            let buf = grp
+                .bufs
                 .pop_front_retaining_capacity()
                 .ok_or(SyscallError::ENOBUFS)?;
-            (buf, deque.is_empty())
+            (buf, grp.owner.clone(), grp.bufs.is_empty())
         };
         self.total_count = self.total_count.saturating_sub(1);
         if remove_empty {
             let _ = self.groups.remove(&bgid);
         }
-        Ok(buf)
+        Ok((buf, owner))
     }
 
     fn restore_front(&mut self, bgid: u16, buf: IoUringProvidedBuf) {
@@ -921,19 +955,25 @@ impl IoUringProvidedBufTable {
             }
             if self
                 .groups
-                .try_insert(bgid, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess))
+                .try_insert(
+                    bgid,
+                    IoUringProvidedGroup {
+                        owner: IoUringOwnerCtx::capture_current(),
+                        bufs: mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
+                    },
+                )
                 .is_err()
             {
                 return;
             }
         }
-        if let Some(deque) = self.groups.get_mut(&bgid) {
-            match deque.push_front_reserved(buf) {
+        if let Some(grp) = self.groups.get_mut(&bgid) {
+            match grp.bufs.push_front_reserved(buf) {
                 Ok(()) => self.total_count += 1,
                 Err(b) => {
-                    if deque.try_push_front(b).is_ok() {
+                    if grp.bufs.try_push_front(b).is_ok() {
                         self.total_count += 1;
-                    } else if deque.is_empty() {
+                    } else if grp.bufs.is_empty() {
                         let _ = self.groups.remove(&bgid);
                     }
                 }
@@ -947,15 +987,15 @@ impl IoUringProvidedBufTable {
         }
         let mut removed = 0usize;
         let remove_empty = {
-            let deque = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOENT)?;
+            let grp = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOENT)?;
             while removed < max_nr {
-                if deque.pop_front_retaining_capacity().is_some() {
+                if grp.bufs.pop_front_retaining_capacity().is_some() {
                     removed += 1;
                 } else {
                     break;
                 }
             }
-            deque.is_empty()
+            grp.bufs.is_empty()
         };
         self.total_count = self.total_count.saturating_sub(removed);
         if remove_empty {
@@ -967,24 +1007,57 @@ impl IoUringProvidedBufTable {
             Ok(removed)
         }
     }
+
+    fn purge_owner_mm(&mut self, pid: crate::process::ProcessId, old_mm_ptr: usize) {
+        let mut drop_pbufs: mm::AdmittedVec<u16> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for (&bgid, ring) in self.pbuf_rings.iter() {
+            if ring
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.pid == pid || o.mm_ptr == old_mm_ptr)
+            {
+                let _ = drop_pbufs.try_push(bgid);
+            }
+        }
+        for &bgid in drop_pbufs.as_slice() {
+            let _ = self.pbuf_rings.remove(&bgid);
+        }
+        let mut drop_groups: mm::AdmittedVec<u16> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for (&bgid, grp) in self.groups.iter() {
+            if grp
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.pid == pid || o.mm_ptr == old_mm_ptr)
+            {
+                let _ = drop_groups.try_push(bgid);
+            }
+        }
+        for &bgid in drop_groups.as_slice() {
+            if let Some(grp) = self.groups.remove(&bgid) {
+                self.total_count = self.total_count.saturating_sub(grp.bufs.len());
+            }
+        }
+    }
 }
 
 /// Pop one buffer from either a registered `IORING_REGISTER_PBUF_RING` or a legacy
 /// `IORING_OP_PROVIDE_BUFFERS` group without ever holding `state.provided_buffers`
 /// across user-memory reads.
 ///
-/// For `PBUF_RING`, descriptor-table reads (`tail` and `IoUringBufEntry`) always
-/// use the address space of the process that registered the ring (`ring.owner`),
-/// never a different SQE submitter on a shared ring.
+/// Enforces that the registrant's address space (`ring.owner` / group owner)
+/// matches the SQE submitter/execution owner (`caller_owner`) and is still at
+/// the same `mm_exec_gen`, eliminating cross-process descriptor/payload mismatch.
 fn pop_provided_or_pbuf_ring(
     state: &IoUringState,
     bgid: u16,
+    caller_owner: Option<&IoUringOwnerCtx>,
 ) -> Result<PickedProvidedBuf, SyscallError> {
     const MAX_PBUF_CAS_RETRIES: usize = 16;
     for _ in 0..MAX_PBUF_CAS_RETRIES {
         enum Snapshot {
-            Legacy(IoUringProvidedBuf),
-            PbufReturned(PickedProvidedBuf),
+            Legacy(IoUringProvidedBuf, Option<IoUringOwnerCtx>),
+            PbufReturned(PickedProvidedBuf, Option<IoUringOwnerCtx>),
             PbufRead {
                 ring_gen: u64,
                 ring_addr: u64,
@@ -996,14 +1069,23 @@ fn pop_provided_or_pbuf_ring(
         let snap = {
             let mut tbl = state.provided_buffers.lock();
             if let Some(ring) = tbl.pbuf_rings.get_mut(&bgid) {
+                if let Some(ref ring_owner) = ring.owner {
+                    match caller_owner {
+                        Some(c) if ring_owner.same_mm(c) => {}
+                        _ => return Err(SyscallError::EACCES),
+                    }
+                }
                 if let Some(buf) = ring.returned.pop_front_retaining_capacity() {
                     ring.inflight_slots = ring.inflight_slots.saturating_add(1);
-                    Snapshot::PbufReturned(PickedProvidedBuf {
-                        buf,
-                        origin: PickedBufOrigin::PbufRingReturned {
-                            ring_gen: ring.ring_gen,
+                    Snapshot::PbufReturned(
+                        PickedProvidedBuf {
+                            buf,
+                            origin: PickedBufOrigin::PbufRingReturned {
+                                ring_gen: ring.ring_gen,
+                            },
                         },
-                    })
+                        ring.owner.clone(),
+                    )
                 } else {
                     Snapshot::PbufRead {
                         ring_gen: ring.ring_gen,
@@ -1014,17 +1096,39 @@ fn pop_provided_or_pbuf_ring(
                     }
                 }
             } else {
-                Snapshot::Legacy(tbl.pop(bgid)?)
+                let (buf, owner) = tbl.pop(bgid, caller_owner)?;
+                Snapshot::Legacy(buf, owner)
             }
         };
         match snap {
-            Snapshot::Legacy(buf) => {
+            Snapshot::Legacy(buf, owner) => {
+                if let Some(ref ctx) = owner {
+                    if ctx.verify_live().is_err() {
+                        restore_provided_or_pbuf_ring(
+                            state,
+                            bgid,
+                            PickedProvidedBuf {
+                                buf,
+                                origin: PickedBufOrigin::Legacy,
+                            },
+                        );
+                        return Err(SyscallError::ESRCH);
+                    }
+                }
                 return Ok(PickedProvidedBuf {
                     buf,
                     origin: PickedBufOrigin::Legacy,
                 });
             }
-            Snapshot::PbufReturned(picked) => return Ok(picked),
+            Snapshot::PbufReturned(picked, owner) => {
+                if let Some(ref ctx) = owner {
+                    if ctx.verify_live().is_err() {
+                        restore_provided_or_pbuf_ring(state, bgid, picked);
+                        return Err(SyscallError::ESRCH);
+                    }
+                }
+                return Ok(picked);
+            }
             Snapshot::PbufRead {
                 ring_gen,
                 ring_addr,
@@ -1135,6 +1239,31 @@ impl IoUringOwnerCtx {
         })
     }
 
+    #[inline]
+    fn same_mm(&self, other: &Self) -> bool {
+        self.mm_ptr == other.mm_ptr
+            && self.root_phys == other.root_phys
+            && self.mm_exec_gen == other.mm_exec_gen
+    }
+
+    #[inline]
+    fn matches_proc(&self, proc: &crate::process::Process) -> bool {
+        Arc::as_ptr(&proc.mm) as usize == self.mm_ptr
+            && proc.memory_space as u64 == self.root_phys
+            && proc.mm.lock().mm_exec_gen == self.mm_exec_gen
+    }
+
+    fn verify_live(&self) -> Result<crate::process::ProcessArc, SyscallError> {
+        let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
+        {
+            let proc = proc_arc.lock();
+            if !self.matches_proc(&proc) {
+                return Err(SyscallError::ESRCH);
+            }
+        }
+        Ok(proc_arc)
+    }
+
     fn copy_from_user_bytes(&self, remote_addr: usize, out: &mut [u8]) -> Result<(), SyscallError> {
         if out.is_empty() {
             return Ok(());
@@ -1143,6 +1272,7 @@ impl IoUringOwnerCtx {
             return Err(SyscallError::EFAULT);
         }
         if current_pid() == Some(self.pid) {
+            let _ = self.verify_live()?;
             return copy_from_user(out, remote_addr as *const u8);
         }
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
@@ -1165,6 +1295,7 @@ impl IoUringOwnerCtx {
             return Err(SyscallError::EFAULT);
         }
         if current_pid() == Some(self.pid) {
+            let _ = self.verify_live()?;
             return copy_to_user(remote_addr as *mut u8, src);
         }
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
@@ -1184,12 +1315,15 @@ impl IoUringOwnerCtx {
     fn clone_fd(&self, fd: i32) -> Result<FileDescriptor, SyscallError> {
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
+        if !self.matches_proc(&proc) {
+            return Err(SyscallError::ESRCH);
+        }
         let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)
     }
 
     fn close_fd(&self, fd: i32) -> Result<(), SyscallError> {
-        let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
+        let proc_arc = self.verify_live()?;
         sys_close(fd, Some(&proc_arc)).map(|_| ())
     }
 
@@ -1214,6 +1348,9 @@ impl IoUringOwnerCtx {
     ) -> Result<(super::poll::FdKind, FileDescriptor, Option<cap::CapEntry>), SyscallError> {
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
+        if !self.matches_proc(&proc) {
+            return Err(SyscallError::ESRCH);
+        }
         let desc = match fixed_desc {
             Some(d) => d,
             None => proc
@@ -1783,6 +1920,12 @@ pub struct IoUringState {
     /// Single-atomic completion drain state (`DRAIN_IDLE` / `DRAIN_ACTIVE` / `DRAIN_NEEDED`)
     /// providing an atomic lock-free handoff with O(1) stack depth and no lost wakeups.
     completion_drain_state: AtomicU8,
+    /// Authoritative shadow of `RING_OFF_SQ_FLAGS` so `IORING_SQ_NEED_WAKEUP` and
+    /// `IORING_SQ_CQ_OVERFLOW` updates never race on read-modify-write.
+    sq_flags_shadow: AtomicU32,
+    /// Software CQ overflow FIFO ensuring `IORING_FEAT_NODROP` never drops
+    /// completions while the shared CQ ring is full (guarded by `submit_lock`).
+    cq_overflow: spin::Mutex<mm::AdmittedDeque<(u64, i32, u32)>>,
     /// True if this ring holds one slot in `ACTIVE_SQPOLL_RINGS`.
     sqpoll_quota_held: bool,
     sqpoll_ctrl: Option<Arc<SqpollControl>>,
@@ -1812,6 +1955,14 @@ impl Drop for IoUringState {
         }
         self.pending_iowq.lock().clear();
         self.pending_deferred_chains.lock().clear();
+        let drained_overflow = {
+            let mut overflow = self.cq_overflow.lock();
+            core::mem::replace(
+                &mut *overflow,
+                mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
+            )
+        };
+        drop(drained_overflow);
         let drained = {
             let mut reqs = self.async_reqs.lock();
             core::mem::replace(&mut *reqs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
@@ -1883,6 +2034,7 @@ impl Drop for IoUringState {
 impl IoUringState {
     #[inline]
     fn has_pending_cqes(&self) -> bool {
+        flush_cq_overflow(self);
         let cq_head = self
             .ring_pages
             .load_u32_acquire(RING_OFF_CQ_HEAD)
@@ -1891,7 +2043,7 @@ impl IoUringState {
             .ring_pages
             .load_u32_acquire(RING_OFF_CQ_TAIL)
             .unwrap_or(0);
-        cq_tail != cq_head
+        cq_tail != cq_head || !self.cq_overflow.lock().is_empty()
     }
 
     #[inline]
@@ -1908,17 +2060,23 @@ impl IoUringState {
     }
 
     #[inline]
-    fn set_sq_need_wakeup(&self, need_wakeup: bool) {
-        let cur = self
-            .ring_pages
-            .load_u32_acquire(RING_OFF_SQ_FLAGS)
-            .unwrap_or(0);
-        let next = if need_wakeup {
-            cur | IORING_SQ_NEED_WAKEUP
+    fn update_sq_flag_bit(&self, bit: u32, set: bool) {
+        let next = if set {
+            self.sq_flags_shadow.fetch_or(bit, Ordering::AcqRel) | bit
         } else {
-            cur & !IORING_SQ_NEED_WAKEUP
+            self.sq_flags_shadow.fetch_and(!bit, Ordering::AcqRel) & !bit
         };
         let _ = self.ring_pages.store_u32_release(RING_OFF_SQ_FLAGS, next);
+    }
+
+    #[inline]
+    fn set_sq_need_wakeup(&self, need_wakeup: bool) {
+        self.update_sq_flag_bit(IORING_SQ_NEED_WAKEUP, need_wakeup);
+    }
+
+    #[inline]
+    fn set_sq_cq_overflow(&self, overflow: bool) {
+        self.update_sq_flag_bit(IORING_SQ_CQ_OVERFLOW, overflow);
     }
 
     #[inline]
@@ -1934,14 +2092,74 @@ impl IoUringState {
     }
 }
 
+/// Drain buffered `IORING_FEAT_NODROP` overflow CQEs into the shared CQ ring
+/// while holding `state.submit_lock`. Returns `true` when `overflow` is empty.
+fn flush_cq_overflow_locked(
+    state: &IoUringState,
+    overflow: &mut mm::AdmittedDeque<(u64, i32, u32)>,
+) -> bool {
+    if overflow.is_empty() {
+        return true;
+    }
+    let cq_mask = state.cq_entries - 1;
+    let cq_head = state
+        .ring_pages
+        .load_u32_acquire(RING_OFF_CQ_HEAD)
+        .unwrap_or(0);
+    let mut cq_tail = state
+        .ring_pages
+        .load_u32_acquire(RING_OFF_CQ_TAIL)
+        .unwrap_or(0);
+    let mut wrote_any = false;
+    while cq_tail.wrapping_sub(cq_head) < state.cq_entries {
+        let Some((ud, res, flags)) = overflow.pop_front_retaining_capacity() else {
+            break;
+        };
+        let cqe_slot = (cq_tail & cq_mask) as usize;
+        let mut cqe_raw = [0u8; 16];
+        cqe_raw[0..8].copy_from_slice(&ud.to_ne_bytes());
+        cqe_raw[8..12].copy_from_slice(&res.to_ne_bytes());
+        cqe_raw[12..16].copy_from_slice(&flags.to_ne_bytes());
+        let _ = state
+            .ring_pages
+            .write_bytes(RING_OFF_CQES + cqe_slot * 16, &cqe_raw);
+        cq_tail = cq_tail.wrapping_add(1);
+        wrote_any = true;
+    }
+    if wrote_any {
+        let _ = state
+            .ring_pages
+            .store_u32_release(RING_OFF_CQ_TAIL, cq_tail);
+    }
+    let empty = overflow.is_empty();
+    if empty {
+        state.set_sq_cq_overflow(false);
+    }
+    empty
+}
+
+/// Flush any pending software overflow CQEs into the shared CQ ring.
+fn flush_cq_overflow(state: &IoUringState) {
+    if (state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW) == 0 {
+        return;
+    }
+    let _guard = state.submit_lock.lock();
+    let mut overflow = state.cq_overflow.lock();
+    let _ = flush_cq_overflow_locked(state, &mut overflow);
+}
+
 /// Write one CQE into `state`'s completion ring under `submit_lock` and advance
-/// `cq_posted_seq`, returning `Some(new_cq_seq)` when posted. Does NOT invoke
-/// wait-key/eventfd wakeups (call [`notify_cqe_published`] outside all locks).
+/// `cq_posted_seq`, returning `Some(new_cq_seq)` when posted (either directly
+/// into the CQ ring or buffered in `cq_overflow` per `IORING_FEAT_NODROP`).
+/// Does NOT invoke wait-key/eventfd wakeups (call [`notify_cqe_published`]
+/// outside all locks).
 ///
-/// Lock order: may be called while holding `state.async_reqs` (`async_reqs` -> `submit_lock`).
+/// Lock order: may be called while holding `state.async_reqs` (`async_reqs` -> `submit_lock` -> `cq_overflow`).
 fn write_cqe_slot(state: &IoUringState, user_data: u64, res: i32, cqe_flags: u32) -> Option<u64> {
     let cq_mask = state.cq_entries - 1;
     let _guard = state.submit_lock.lock();
+    let mut overflow = state.cq_overflow.lock();
+    let overflow_empty = flush_cq_overflow_locked(state, &mut overflow);
     let cq_head = state
         .ring_pages
         .load_u32_acquire(RING_OFF_CQ_HEAD)
@@ -1950,16 +2168,7 @@ fn write_cqe_slot(state: &IoUringState, user_data: u64, res: i32, cqe_flags: u32
         .ring_pages
         .load_u32_acquire(RING_OFF_CQ_TAIL)
         .unwrap_or(0);
-    if cq_tail.wrapping_sub(cq_head) >= state.cq_entries {
-        let ov = state
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
-            .unwrap_or(0);
-        let _ = state
-            .ring_pages
-            .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
-        None
-    } else {
+    if overflow_empty && cq_tail.wrapping_sub(cq_head) < state.cq_entries {
         let cqe_slot = (cq_tail & cq_mask) as usize;
         let mut cqe_raw = [0u8; 16];
         cqe_raw[0..8].copy_from_slice(&user_data.to_ne_bytes());
@@ -1975,6 +2184,22 @@ fn write_cqe_slot(state: &IoUringState, user_data: u64, res: i32, cqe_flags: u32
         // 64-bit monotonic posted-CQE counter serialized by `submit_lock`. lint-fetch-add: allow
         let next_seq = state.cq_posted_seq.fetch_add(1, Ordering::AcqRel) + 1;
         Some(next_seq)
+    } else if overflow.len() < IORING_MAX_CQ_OVERFLOW
+        && overflow.try_push_back((user_data, res, cqe_flags)).is_ok()
+    {
+        state.set_sq_cq_overflow(true);
+        // 64-bit monotonic posted-CQE counter serialized by `submit_lock`. lint-fetch-add: allow
+        let next_seq = state.cq_posted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Some(next_seq)
+    } else {
+        let ov = state
+            .ring_pages
+            .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
+            .unwrap_or(0);
+        let _ = state
+            .ring_pages
+            .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
+        None
     }
 }
 
@@ -2468,20 +2693,27 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     // cannot remove the entry and write its terminal CQE before
                     // this `MORE` CQE lands in the CQ ring.
                     let posted = {
-                        let reqs = state.async_reqs.lock();
-                        if let Some(user_data) = reqs
-                            .as_slice()
-                            .iter()
-                            .find(|r| r.req_id == req_id)
-                            .map(|r| r.user_data)
+                        let mut reqs = state.async_reqs.lock();
+                        if let Some(entry) =
+                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                         {
-                            write_cqe_slot(
+                            let ok = write_cqe_slot(
                                 state,
-                                user_data,
+                                entry.user_data,
                                 (revents as u16) as i32,
                                 IORING_CQE_F_MORE,
                             )
-                            .is_some()
+                            .is_some();
+                            if !ok {
+                                if let AsyncReqKind::Poll {
+                                    ref mut notify_pending,
+                                    ..
+                                } = entry.kind
+                                {
+                                    *notify_pending = true;
+                                }
+                            }
+                            ok
                         } else {
                             false
                         }
@@ -2516,6 +2748,10 @@ fn check_async_polls(state: &IoUringState) -> usize {
 
 #[inline]
 fn cq_has_free_slot(state: &IoUringState) -> bool {
+    flush_cq_overflow(state);
+    if (state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW) != 0 {
+        return false;
+    }
     let head = state
         .ring_pages
         .load_u32_acquire(RING_OFF_CQ_HEAD)
@@ -2534,8 +2770,7 @@ fn cq_has_free_slot(state: &IoUringState) -> bool {
 fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
     let mut flushed = 0usize;
     loop {
-        let mut to_finalize: [Option<(AsyncReqEntry, i32)>; 16] = [const { None }; 16];
-        let mut fin_len = 0usize;
+        let mut to_finalize: Option<(AsyncReqEntry, i32)> = None;
         let mut flushed_active = 0usize;
         {
             let mut reqs = state.async_reqs.lock();
@@ -2566,7 +2801,7 @@ fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
                                     pending.flags
                                 };
                                 let terminal = (eff_flags & IORING_CQE_F_MORE) == 0;
-                                if terminal && fin_len == to_finalize.len() {
+                                if terminal && to_finalize.is_some() {
                                     break;
                                 }
                                 if write_cqe_slot(state, user_data, pending.res, eff_flags)
@@ -2585,9 +2820,8 @@ fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
                 match flush_action {
                     Some((true, res)) => {
                         if let Some(entry) = reqs.remove(idx) {
-                            to_finalize[fin_len] = Some((entry, res));
-                            fin_len += 1;
-                            continue;
+                            to_finalize = Some((entry, res));
+                            break;
                         }
                     }
                     Some((false, _)) => {
@@ -2603,13 +2837,12 @@ fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
             complete_count_reached_timeouts(state);
             flushed += flushed_active;
         }
-        for slot in to_finalize.iter_mut().take(fin_len) {
-            if let Some((entry, res)) = slot.take() {
-                finalize_removed_async_req_already_posted(state, entry, res);
-                flushed += 1;
-            }
+        let had_terminal = to_finalize.is_some();
+        if let Some((entry, res)) = to_finalize {
+            finalize_removed_async_req_already_posted(state, entry, res);
+            flushed += 1;
         }
-        if fin_len < to_finalize.len() {
+        if !had_terminal {
             break;
         }
     }
@@ -2753,10 +2986,8 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
     let mut cursor_req_id: u64 = 0;
 
     loop {
-        let mut snap: [Option<ShotSnap>; 16] = [const { None }; 16];
-        let mut snap_len = 0usize;
-        let mut idle_canceled: [Option<AsyncReqEntry>; 16] = [const { None }; 16];
-        let mut idle_canceled_len = 0usize;
+        let mut snap: Option<ShotSnap> = None;
+        let mut idle_canceled: Option<AsyncReqEntry> = None;
         {
             let mut reqs = state.async_reqs.lock();
             let mut idx = 0usize;
@@ -2785,16 +3016,14 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             continue;
                         }
                         if cancel_pending {
-                            if idle_canceled_len < idle_canceled.len() {
-                                remove_for_cancel = true;
-                            }
+                            remove_for_cancel = true;
                         } else if !*notify_pending {
                             idx += 1;
                             continue;
                         } else if let Some(ref f) = file {
                             *shot_in_progress = true;
                             *notify_pending = false;
-                            snap[snap_len] = Some(ShotSnap::Accept {
+                            snap = Some(ShotSnap::Accept {
                                 req_id,
                                 accept_flags,
                                 file: Arc::clone(f),
@@ -2803,7 +3032,6 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                                 }),
                                 owner: owner.clone(),
                             });
-                            snap_len += 1;
                             snapped = true;
                         }
                     }
@@ -2825,16 +3053,14 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                             continue;
                         }
                         if cancel_pending {
-                            if idle_canceled_len < idle_canceled.len() {
-                                remove_for_cancel = true;
-                            }
+                            remove_for_cancel = true;
                         } else if !*notify_pending {
                             idx += 1;
                             continue;
                         } else if let Some(ref f) = file {
                             *shot_in_progress = true;
                             *notify_pending = false;
-                            snap[snap_len] = Some(ShotSnap::Recv {
+                            snap = Some(ShotSnap::Recv {
                                 req_id,
                                 recv_flags,
                                 bgid,
@@ -2845,7 +3071,6 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                                 }),
                                 owner: owner.clone(),
                             });
-                            snap_len += 1;
                             snapped = true;
                         }
                     }
@@ -2853,157 +3078,78 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                 }
                 if remove_for_cancel {
                     if let Some(entry) = reqs.remove(idx) {
-                        idle_canceled[idle_canceled_len] = Some(entry);
-                        idle_canceled_len += 1;
-                        continue;
+                        idle_canceled = Some(entry);
+                        break;
                     }
                 }
-                idx += 1;
-                if snapped && snap_len == snap.len() {
+                if snapped {
                     break;
                 }
+                idx += 1;
             }
         }
-        for slot in idle_canceled.iter_mut().take(idle_canceled_len) {
-            if let Some(entry) = slot.take() {
-                finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
-                completed += 1;
-            }
+        if let Some(entry) = idle_canceled {
+            finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
+            completed += 1;
+            continue;
         }
-        if snap_len == 0 {
+        let Some(shot) = snap else {
             break;
-        }
-        for item in snap.iter_mut().take(snap_len) {
-            let Some(shot) = item.take() else {
-                continue;
-            };
-            match shot {
-                ShotSnap::Accept {
-                    req_id,
-                    accept_flags,
-                    file,
-                    cap_entry,
-                    owner,
-                } => {
-                    cursor_req_id = req_id;
-                    let mut shots_this_pass = 0usize;
-                    let mut shot_released = false;
-                    let mut rearm_notify = false;
-                    let Some(target_proc) = owner.proc_weak.upgrade() else {
-                        match commit_multishot_shot(
-                            state,
-                            req_id,
-                            SyscallError::ESRCH as i32,
-                            0,
-                            None,
-                        ) {
+        };
+        match shot {
+            ShotSnap::Accept {
+                req_id,
+                accept_flags,
+                file,
+                cap_entry,
+                owner,
+            } => {
+                cursor_req_id = req_id;
+                let mut shots_this_pass = 0usize;
+                let mut shot_released = false;
+                let mut rearm_notify = false;
+                let Ok(target_proc) = owner.verify_live() else {
+                    match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
+                        MultishotCommit::PostedAndFinalized(entry, res) => {
+                            finalize_removed_async_req_already_posted(state, entry, res);
+                            completed += 1;
+                        }
+                        MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
+                    }
+                    continue;
+                };
+                while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
+                    if owner.verify_live().is_err() {
+                        match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
                             MultishotCommit::PostedAndFinalized(entry, res) => {
                                 finalize_removed_async_req_already_posted(state, entry, res);
                                 completed += 1;
                             }
                             MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
                         }
-                        continue;
-                    };
-                    while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
-                        if !cq_has_free_slot(state) {
-                            rearm_notify = true;
-                            break;
-                        }
-                        match sys_accept4_file_nonblock_for_proc(
-                            &target_proc,
-                            &file,
-                            cap_entry.as_ref(),
-                            accept_flags,
-                        ) {
-                            Ok((new_fd, new_cap)) => {
+                        shot_released = true;
+                        break;
+                    }
+                    if !cq_has_free_slot(state) {
+                        rearm_notify = true;
+                        break;
+                    }
+                    match sys_accept4_file_nonblock_for_proc(
+                        &target_proc,
+                        &file,
+                        cap_entry.as_ref(),
+                        accept_flags,
+                    ) {
+                        Ok((new_fd, new_cap)) => {
+                            // Close TOCTOU window: if the target process exec'd
+                            // concurrently while accept installed `new_fd`, immediately
+                            // revoke that exact FD by unique `new_cap` and cancel.
+                            if owner.verify_live().is_err() {
+                                owner.close_fd_if_cap_matches(new_fd as i32, new_cap);
                                 match commit_multishot_shot(
                                     state,
                                     req_id,
-                                    new_fd as i32,
-                                    IORING_CQE_F_MORE,
-                                    Some(new_cap),
-                                ) {
-                                    MultishotCommit::PostedActive => {
-                                        notify_cqe_published(state, true);
-                                        complete_count_reached_timeouts(state);
-                                        completed += 1;
-                                        shots_this_pass += 1;
-                                    }
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                        shot_released = true;
-                                        break;
-                                    }
-                                    MultishotCommit::RetainedPending => {
-                                        shot_released = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(SyscallError::EAGAIN) => {
-                                break;
-                            }
-                            Err(err) => {
-                                match commit_multishot_shot(state, req_id, err as i32, 0, None) {
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                    }
-                                    MultishotCommit::RetainedPending
-                                    | MultishotCommit::PostedActive => {}
-                                }
-                                shot_released = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !shot_released {
-                        if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
-                            rearm_notify = true;
-                        }
-                        if let Some(canceled_entry) =
-                            release_claimed_multishot_shot(state, req_id, rearm_notify)
-                        {
-                            finalize_removed_async_req(
-                                state,
-                                canceled_entry,
-                                IORING_ERR_ECANCELED,
-                                0,
-                            );
-                            completed += 1;
-                        }
-                    }
-                }
-                ShotSnap::Recv {
-                    req_id,
-                    recv_flags,
-                    bgid,
-                    is_stream,
-                    file,
-                    cap_entry,
-                    owner,
-                } => {
-                    cursor_req_id = req_id;
-                    let mut shots_this_pass = 0usize;
-                    let mut shot_released = false;
-                    let mut rearm_notify = false;
-                    let in_owner_ctx = cur_pid == Some(owner.pid);
-                    let target_proc = if in_owner_ctx {
-                        None
-                    } else {
-                        match owner.proc_weak.upgrade() {
-                            Some(p) => Some(p),
-                            None => {
-                                match commit_multishot_shot(
-                                    state,
-                                    req_id,
-                                    SyscallError::ESRCH as i32,
+                                    IORING_ERR_ECANCELED,
                                     0,
                                     None,
                                 ) {
@@ -3016,146 +3162,214 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                                     MultishotCommit::RetainedPending
                                     | MultishotCommit::PostedActive => {}
                                 }
-                                continue;
+                                shot_released = true;
+                                break;
+                            }
+                            match commit_multishot_shot(
+                                state,
+                                req_id,
+                                new_fd as i32,
+                                IORING_CQE_F_MORE,
+                                Some(new_cap),
+                            ) {
+                                MultishotCommit::PostedActive => {
+                                    notify_cqe_published(state, true);
+                                    complete_count_reached_timeouts(state);
+                                    completed += 1;
+                                    shots_this_pass += 1;
+                                }
+                                MultishotCommit::PostedAndFinalized(entry, res) => {
+                                    finalize_removed_async_req_already_posted(state, entry, res);
+                                    completed += 1;
+                                    shot_released = true;
+                                    break;
+                                }
+                                MultishotCommit::RetainedPending => {
+                                    shot_released = true;
+                                    break;
+                                }
                             }
                         }
-                    };
-                    while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
-                        if !cq_has_free_slot(state) {
-                            rearm_notify = true;
+                        Err(SyscallError::EAGAIN) => {
                             break;
                         }
-                        let picked = match pop_provided_or_pbuf_ring(state, bgid) {
-                            Ok(b) => b,
-                            Err(err) => {
-                                match commit_multishot_shot(state, req_id, err as i32, 0, None) {
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                    }
-                                    MultishotCommit::RetainedPending
-                                    | MultishotCommit::PostedActive => {}
+                        Err(err) => {
+                            match commit_multishot_shot(state, req_id, err as i32, 0, None) {
+                                MultishotCommit::PostedAndFinalized(entry, res) => {
+                                    finalize_removed_async_req_already_posted(state, entry, res);
+                                    completed += 1;
                                 }
-                                shot_released = true;
-                                break;
+                                MultishotCommit::RetainedPending
+                                | MultishotCommit::PostedActive => {}
                             }
-                        };
-                        let recv_res: SyscallResult = if in_owner_ctx {
-                            sys_recvfrom_file_nonblock(
-                                &file,
-                                cap_entry.as_ref(),
-                                picked.buf.addr as *mut u8,
-                                picked.buf.len as usize,
-                                recv_flags,
-                            )
-                        } else {
-                            let proc_arc = target_proc.as_ref().unwrap();
-                            let buf_len = picked.buf.len as usize;
-                            let mut dst_off = 0usize;
-                            sys_recvfrom_file_nonblock_with_commit(
-                                proc_arc,
-                                &file,
-                                cap_entry.as_ref(),
-                                buf_len,
-                                recv_flags,
-                                |chunk| {
-                                    let dst_addr = (picked.buf.addr as usize)
-                                        .checked_add(dst_off)
-                                        .ok_or(SyscallError::EFAULT)?;
-                                    owner.copy_to_user_bytes(dst_addr, chunk)?;
-                                    dst_off = dst_off.saturating_add(chunk.len());
-                                    Ok(())
-                                },
-                            )
-                        };
-                        match recv_res {
-                            Ok(0) if is_stream => {
-                                restore_provided_or_pbuf_ring(state, bgid, picked);
-                                match commit_multishot_shot(state, req_id, 0, 0, None) {
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                    }
-                                    MultishotCommit::RetainedPending
-                                    | MultishotCommit::PostedActive => {}
-                                }
-                                shot_released = true;
-                                break;
-                            }
-                            Ok(n) => {
-                                commit_provided_or_pbuf_ring(state, bgid, picked);
-                                let cqe_flags = IORING_CQE_F_MORE
-                                    | IORING_CQE_F_BUFFER
-                                    | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
-                                match commit_multishot_shot(
-                                    state, req_id, n as i32, cqe_flags, None,
-                                ) {
-                                    MultishotCommit::PostedActive => {
-                                        notify_cqe_published(state, true);
-                                        complete_count_reached_timeouts(state);
-                                        completed += 1;
-                                        shots_this_pass += 1;
-                                    }
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                        shot_released = true;
-                                        break;
-                                    }
-                                    MultishotCommit::RetainedPending => {
-                                        shot_released = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(SyscallError::EAGAIN) => {
-                                restore_provided_or_pbuf_ring(state, bgid, picked);
-                                break;
-                            }
-                            Err(err) => {
-                                restore_provided_or_pbuf_ring(state, bgid, picked);
-                                match commit_multishot_shot(state, req_id, err as i32, 0, None) {
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                    }
-                                    MultishotCommit::RetainedPending
-                                    | MultishotCommit::PostedActive => {}
-                                }
-                                shot_released = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !shot_released {
-                        if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
-                            rearm_notify = true;
-                        }
-                        if let Some(canceled_entry) =
-                            release_claimed_multishot_shot(state, req_id, rearm_notify)
-                        {
-                            finalize_removed_async_req(
-                                state,
-                                canceled_entry,
-                                IORING_ERR_ECANCELED,
-                                0,
-                            );
-                            completed += 1;
+                            shot_released = true;
+                            break;
                         }
                     }
                 }
+                if !shot_released {
+                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+                        rearm_notify = true;
+                    }
+                    if let Some(canceled_entry) =
+                        release_claimed_multishot_shot(state, req_id, rearm_notify)
+                    {
+                        finalize_removed_async_req(state, canceled_entry, IORING_ERR_ECANCELED, 0);
+                        completed += 1;
+                    }
+                }
             }
-        }
-        if snap_len < snap.len() {
-            break;
+            ShotSnap::Recv {
+                req_id,
+                recv_flags,
+                bgid,
+                is_stream,
+                file,
+                cap_entry,
+                owner,
+            } => {
+                cursor_req_id = req_id;
+                let mut shots_this_pass = 0usize;
+                let mut shot_released = false;
+                let mut rearm_notify = false;
+                let Ok(verified_proc) = owner.verify_live() else {
+                    match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
+                        MultishotCommit::PostedAndFinalized(entry, res) => {
+                            finalize_removed_async_req_already_posted(state, entry, res);
+                            completed += 1;
+                        }
+                        MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
+                    }
+                    continue;
+                };
+                let in_owner_ctx = cur_pid == Some(owner.pid);
+                while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
+                    if owner.verify_live().is_err() {
+                        match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
+                            MultishotCommit::PostedAndFinalized(entry, res) => {
+                                finalize_removed_async_req_already_posted(state, entry, res);
+                                completed += 1;
+                            }
+                            MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
+                        }
+                        shot_released = true;
+                        break;
+                    }
+                    if !cq_has_free_slot(state) {
+                        rearm_notify = true;
+                        break;
+                    }
+                    let picked = match pop_provided_or_pbuf_ring(state, bgid, Some(&owner)) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            match commit_multishot_shot(state, req_id, err as i32, 0, None) {
+                                MultishotCommit::PostedAndFinalized(entry, res) => {
+                                    finalize_removed_async_req_already_posted(state, entry, res);
+                                    completed += 1;
+                                }
+                                MultishotCommit::RetainedPending
+                                | MultishotCommit::PostedActive => {}
+                            }
+                            shot_released = true;
+                            break;
+                        }
+                    };
+                    let recv_res: SyscallResult = if in_owner_ctx {
+                        sys_recvfrom_file_nonblock(
+                            &file,
+                            cap_entry.as_ref(),
+                            picked.buf.addr as *mut u8,
+                            picked.buf.len as usize,
+                            recv_flags,
+                        )
+                    } else {
+                        let buf_len = picked.buf.len as usize;
+                        let mut dst_off = 0usize;
+                        sys_recvfrom_file_nonblock_with_commit(
+                            &verified_proc,
+                            &file,
+                            cap_entry.as_ref(),
+                            buf_len,
+                            recv_flags,
+                            |chunk| {
+                                let dst_addr = (picked.buf.addr as usize)
+                                    .checked_add(dst_off)
+                                    .ok_or(SyscallError::EFAULT)?;
+                                owner.copy_to_user_bytes(dst_addr, chunk)?;
+                                dst_off = dst_off.saturating_add(chunk.len());
+                                Ok(())
+                            },
+                        )
+                    };
+                    match recv_res {
+                        Ok(0) if is_stream => {
+                            restore_provided_or_pbuf_ring(state, bgid, picked);
+                            match commit_multishot_shot(state, req_id, 0, 0, None) {
+                                MultishotCommit::PostedAndFinalized(entry, res) => {
+                                    finalize_removed_async_req_already_posted(state, entry, res);
+                                    completed += 1;
+                                }
+                                MultishotCommit::RetainedPending
+                                | MultishotCommit::PostedActive => {}
+                            }
+                            shot_released = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            commit_provided_or_pbuf_ring(state, bgid, picked);
+                            let cqe_flags = IORING_CQE_F_MORE
+                                | IORING_CQE_F_BUFFER
+                                | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
+                            match commit_multishot_shot(state, req_id, n as i32, cqe_flags, None) {
+                                MultishotCommit::PostedActive => {
+                                    notify_cqe_published(state, true);
+                                    complete_count_reached_timeouts(state);
+                                    completed += 1;
+                                    shots_this_pass += 1;
+                                }
+                                MultishotCommit::PostedAndFinalized(entry, res) => {
+                                    finalize_removed_async_req_already_posted(state, entry, res);
+                                    completed += 1;
+                                    shot_released = true;
+                                    break;
+                                }
+                                MultishotCommit::RetainedPending => {
+                                    shot_released = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(SyscallError::EAGAIN) => {
+                            restore_provided_or_pbuf_ring(state, bgid, picked);
+                            break;
+                        }
+                        Err(err) => {
+                            restore_provided_or_pbuf_ring(state, bgid, picked);
+                            match commit_multishot_shot(state, req_id, err as i32, 0, None) {
+                                MultishotCommit::PostedAndFinalized(entry, res) => {
+                                    finalize_removed_async_req_already_posted(state, entry, res);
+                                    completed += 1;
+                                }
+                                MultishotCommit::RetainedPending
+                                | MultishotCommit::PostedActive => {}
+                            }
+                            shot_released = true;
+                            break;
+                        }
+                    }
+                }
+                if !shot_released {
+                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+                        rearm_notify = true;
+                    }
+                    if let Some(canceled_entry) =
+                        release_claimed_multishot_shot(state, req_id, rearm_notify)
+                    {
+                        finalize_removed_async_req(state, canceled_entry, IORING_ERR_ECANCELED, 0);
+                        completed += 1;
+                    }
+                }
+            }
         }
     }
     completed
@@ -3183,13 +3397,11 @@ fn check_async_timeouts_at_inner(
 ) -> usize {
     let mut total_expired = 0usize;
     loop {
-        let mut expired: [Option<(AsyncReqEntry, Option<AsyncReqEntry>, i32)>; 16] =
-            [const { None }; 16];
-        let mut expired_len = 0usize;
+        let mut expired: Option<(AsyncReqEntry, Option<AsyncReqEntry>, i32)> = None;
         {
             let mut reqs = state.async_reqs.lock();
             let mut idx = 0usize;
-            while idx < reqs.len() && expired_len < expired.len() {
+            while idx < reqs.len() {
                 let is_expired = match reqs.as_slice()[idx].kind {
                     AsyncReqKind::Timeout { deadline_ns, .. } => now_ns >= deadline_ns,
                     _ => false,
@@ -3238,9 +3450,6 @@ fn check_async_timeouts_at_inner(
                                             None
                                         }
                                         _ => {
-                                            if pos < idx {
-                                                idx = idx.saturating_sub(1);
-                                            }
                                             let mut target = reqs.remove(pos);
                                             if let Some(ref mut t) = target {
                                                 t.linked_timeout_id = None;
@@ -3256,31 +3465,183 @@ fn check_async_timeouts_at_inner(
                             }
                             _ => None,
                         };
-                        expired[expired_len] = Some((t_entry, target_entry, timeout_res));
-                        expired_len += 1;
+                        expired = Some((t_entry, target_entry, timeout_res));
+                        break;
                     }
+                }
+                idx += 1;
+            }
+        }
+        let Some((t_entry, target_opt, timeout_res)) = expired else {
+            break;
+        };
+        if let Some(target) = target_opt {
+            finalize_removed_async_req(state, target, IORING_ERR_ECANCELED, 0);
+        }
+        finalize_removed_async_req(state, t_entry, timeout_res, 0);
+        total_expired += 1;
+    }
+    total_expired
+}
+
+/// Cancel all io_uring async requests, deferred chains, provided buffers, and
+/// ring SQPOLL/ring state belonging to a process that is committing `execve`.
+///
+/// Called from `exec.rs` immediately after `mm_exec_gen` has been incremented
+/// (and outside `proc.lock()`) so pre-exec multishot accept/recv/io-wq work
+/// cannot inject file descriptors or copy into the post-exec process image.
+pub(super) fn cancel_io_uring_for_exec(
+    pid: crate::process::ProcessId,
+    old_mm_ptr: usize,
+    old_mm_exec_gen: u64,
+) {
+    let mut rings: mm::AdmittedVec<Arc<IoUringState>> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    {
+        let reg = IO_URING_RINGS.lock();
+        for (_, weak) in reg.iter() {
+            if let Some(st) = weak.upgrade() {
+                let _ = rings.try_push(st);
+            }
+        }
+    }
+
+    for state in rings.as_slice() {
+        let ring_owned_by_exec = state.owner.as_ref().is_some_and(|o| {
+            o.pid == pid || (o.mm_ptr == old_mm_ptr && o.mm_exec_gen == old_mm_exec_gen)
+        });
+        if ring_owned_by_exec {
+            state.disabled.store(true, Ordering::Release);
+            if let Some(ref ctrl) = state.sqpoll_ctrl {
+                ctrl.closing.store(true, Ordering::Release);
+                ctrl.waitq.wake_all();
+            }
+            if let Some(handle) = state.sqpoll_handle.lock().take() {
+                if current_pid() != Some(handle.pid()) {
+                    let _ = crate::kthread::kthread_stop(handle);
                 } else {
+                    drop(handle);
+                }
+            }
+        }
+
+        // Purge any provided buffer groups or pbuf rings registered by the pre-exec mm.
+        state
+            .provided_buffers
+            .lock()
+            .purge_owner_mm(pid, old_mm_ptr);
+
+        // Drop any queued deferred link chains owned by the exec'ing process.
+        {
+            let mut chains = state.pending_deferred_chains.lock();
+            let mut idx = 0usize;
+            while idx < chains.len() {
+                let matches = ring_owned_by_exec
+                    || chains.as_slice()[idx].0.owner.as_ref().is_some_and(|o| {
+                        o.pid == pid || (o.mm_ptr == old_mm_ptr && o.mm_exec_gen == old_mm_exec_gen)
+                    });
+                if matches {
+                    if let Some((dropped_chain, _)) = chains.remove(idx) {
+                        drop(dropped_chain);
+                        if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(
+                                state.id,
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        // Cancel all matching async requests on this ring, waiting briefly for
+        // any nonblocking in-flight multishot shot to exit before exec returns.
+        for _attempt in 0..64 {
+            let mut removed_one: Option<AsyncReqEntry> = None;
+            let mut saw_in_progress = false;
+            {
+                let mut reqs = state.async_reqs.lock();
+                let mut idx = 0usize;
+                while idx < reqs.len() {
+                    let matches = ring_owned_by_exec
+                        || match reqs.as_slice()[idx].kind {
+                            AsyncReqKind::MultishotAccept { ref owner, .. }
+                            | AsyncReqKind::MultishotRecv { ref owner, .. } => {
+                                owner.pid == pid
+                                    || (owner.mm_ptr == old_mm_ptr
+                                        && owner.mm_exec_gen == old_mm_exec_gen)
+                            }
+                            AsyncReqKind::IoWq { .. } => {
+                                let req_id = reqs.as_slice()[idx].req_id;
+                                IO_URING_WQ_JOBS.lock().get(&req_id).is_some_and(|j| {
+                                    j.owner.as_ref().is_some_and(|o| {
+                                        o.pid == pid
+                                            || (o.mm_ptr == old_mm_ptr
+                                                && o.mm_exec_gen == old_mm_exec_gen)
+                                    })
+                                })
+                            }
+                            _ => false,
+                        };
+                    if !matches {
+                        idx += 1;
+                        continue;
+                    }
+                    let in_progress = match reqs.as_mut_slice()[idx].kind {
+                        AsyncReqKind::MultishotAccept {
+                            shot_in_progress,
+                            ref mut cancel_pending,
+                            ref mut notify_pending,
+                            ..
+                        }
+                        | AsyncReqKind::MultishotRecv {
+                            shot_in_progress,
+                            ref mut cancel_pending,
+                            ref mut notify_pending,
+                            ..
+                        } if shot_in_progress => {
+                            *cancel_pending = true;
+                            *notify_pending = true;
+                            true
+                        }
+                        AsyncReqKind::IoWq { running: true, .. } => true,
+                        _ => false,
+                    };
+                    if in_progress {
+                        saw_in_progress = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some(entry) = reqs.remove(idx) {
+                        removed_one = Some(entry);
+                        break;
+                    }
                     idx += 1;
                 }
             }
-        }
-        if expired_len == 0 {
-            break;
-        }
-        for slot in expired.iter_mut().take(expired_len) {
-            if let Some((t_entry, target_opt, timeout_res)) = slot.take() {
-                if let Some(target) = target_opt {
-                    finalize_removed_async_req(state, target, IORING_ERR_ECANCELED, 0);
+            if let Some(entry) = removed_one {
+                if let AsyncReqKind::MultishotAccept {
+                    pending_cqe: Some(pending),
+                    ref owner,
+                    ..
+                } = entry.kind
+                {
+                    if pending.res >= 0 {
+                        if let Some(expected_cap_id) = pending.accept_cap_id {
+                            owner.close_fd_if_cap_matches(pending.res, expected_cap_id);
+                        }
+                    }
                 }
-                finalize_removed_async_req(state, t_entry, timeout_res, 0);
+                finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
+                continue;
             }
-        }
-        total_expired += expired_len;
-        if expired_len < expired.len() {
-            break;
+            if !saw_in_progress {
+                break;
+            }
+            crate::scheduler_hook::force_reschedule();
         }
     }
-    total_expired
 }
 
 /// Check both armed async polls and expired timeouts on `state`.
@@ -4375,7 +4736,7 @@ fn try_dispatch_iowq_sqe(
     let picked_buf = if buf_select {
         Some((
             sqe.buf_index,
-            pop_provided_or_pbuf_ring(state, sqe.buf_index)?,
+            pop_provided_or_pbuf_ring(state, sqe.buf_index, owner_ctx)?,
         ))
     } else {
         None
@@ -5060,6 +5421,13 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
     if state.disabled.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
         return 0;
     }
+    if let Some(ref owner) = state.owner {
+        if owner.verify_live().is_err() {
+            state.disabled.store(true, Ordering::Release);
+            return 0;
+        }
+    }
+    flush_cq_overflow(state);
     let async_done = check_async_polls_and_timeouts(state);
     if !state.has_pending_sqes() {
         return async_done;
@@ -5851,6 +6219,7 @@ fn submit_sqe_batch_inner(
                                     sqe.len,
                                     nr,
                                     sqe.off as u16,
+                                    owner_ctx.cloned(),
                                 )?;
                                 Ok(0)
                             })
@@ -5883,7 +6252,7 @@ fn submit_sqe_batch_inner(
                 _ => (SyscallError::EOPNOTSUPP as i32, 0),
             }
         } else {
-            execute_io_uring_sqe(state, sqe)
+            execute_io_uring_sqe(state, sqe, owner_ctx)
         };
         if r < 0 && is_link && !is_hardlink {
             link_broken = true;
@@ -6213,6 +6582,12 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+        sq_flags_shadow: AtomicU32::new(if sqpoll_enabled {
+            IORING_SQ_NEED_WAKEUP
+        } else {
+            0
+        }),
+        cq_overflow: spin::Mutex::new(mm::AdmittedDeque::new(mm::HeapClass::CoreProcess)),
         sqpoll_quota_held: sqpoll_quota.map_or(false, SqpollQuotaGuard::into_held),
         sqpoll_ctrl: sqpoll_ctrl.clone(),
         sqpoll_handle: spin::Mutex::new(None),
@@ -6560,7 +6935,11 @@ fn update_registered_files_from_user(
     Ok(count)
 }
 
-fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
+fn execute_io_uring_sqe(
+    state: &IoUringState,
+    sqe: &IoUringSqe,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> (i32, u32) {
     if (sqe.flags & !IOSQE_SUPPORTED_FLAGS) != 0 {
         return (SyscallError::EOPNOTSUPP as i32, 0);
     }
@@ -6573,7 +6952,13 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
         return (execute_io_uring_timeout(state, sqe), 0);
     }
     if buf_select {
-        let picked = match pop_provided_or_pbuf_ring(state, sqe.buf_index) {
+        let fallback_owner = if owner_ctx.is_none() {
+            IoUringOwnerCtx::capture_current()
+        } else {
+            None
+        };
+        let eff_owner = owner_ctx.or(fallback_owner.as_ref());
+        let picked = match pop_provided_or_pbuf_ring(state, sqe.buf_index, eff_owner) {
             Ok(b) => b,
             Err(e) => return (e as i32, 0),
         };
@@ -7062,12 +7447,14 @@ fn execute_io_uring_sqe(state: &IoUringState, sqe: &IoUringSqe) -> (i32, u32) {
                         }
                         validate_user_ptr_mut(sqe.addr as *mut u8, tb)?;
                     }
+                    let eff_owner = owner_ctx.cloned().or_else(IoUringOwnerCtx::capture_current);
                     state.provided_buffers.lock().provide(
                         sqe.buf_index,
                         sqe.addr,
                         sqe.len,
                         nr,
                         sqe.off as u16,
+                        eff_owner,
                     )?;
                     Ok(0)
                 })
@@ -7254,6 +7641,19 @@ pub(super) fn sys_io_uring_enter(
     if state.disabled.load(Ordering::Acquire) {
         return Err(SyscallError::EBADF);
     }
+
+    // N-13: An SQPOLL ring executes SQEs in the creator's mm/FD context;
+    // reject submissions/wakeups from any other address space or post-exec image.
+    if state.sqpoll_enabled {
+        if let Some(ref ring_owner) = state.owner {
+            let caller_ctx = IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?;
+            if !ring_owner.same_mm(&caller_ctx) {
+                return Err(SyscallError::EACCES);
+            }
+        }
+    }
+
+    flush_cq_overflow(&state);
 
     if state.sqpoll_enabled && ((flags & IORING_ENTER_SQ_WAKEUP) != 0 || to_submit > 0) {
         state.wake_sqpoll();
@@ -7457,8 +7857,12 @@ pub(super) fn sys_io_uring_enter(
     }
 
     // Non-blocking reap on `IORING_ENTER_GETEVENTS` with `min_complete == 0`.
-    if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete == 0 && state.has_active_async_reqs() {
-        let _ = check_async_polls_and_timeouts(&state);
+    if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete == 0 {
+        flush_cq_overflow(&state);
+        if state.has_active_async_reqs() {
+            let _ = check_async_polls_and_timeouts(&state);
+        }
+        flush_cq_overflow(&state);
     }
 
     // Honor `min_complete` when `IORING_ENTER_GETEVENTS` is requested (event-driven wait).
@@ -7470,8 +7874,10 @@ pub(super) fn sys_io_uring_enter(
             if let Some(ref g) = guard {
                 g.prepare_scan();
             }
+            flush_cq_overflow(&state);
             if state.has_active_async_reqs() {
                 let _ = check_async_polls_and_timeouts(&state);
+                flush_cq_overflow(&state);
             }
             let cq_head = state
                 .ring_pages
@@ -7602,6 +8008,15 @@ pub(super) fn sys_io_uring_register(
         Ok(Arc::clone(&uring.state))
     })
     .ok_or(SyscallError::ESRCH)??;
+
+    if state.sqpoll_enabled && opcode != IORING_REGISTER_PROBE {
+        if let Some(ref ring_owner) = state.owner {
+            let caller_ctx = IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?;
+            if !ring_owner.same_mm(&caller_ctx) {
+                return Err(SyscallError::EACCES);
+            }
+        }
+    }
 
     match opcode {
         IORING_REGISTER_PROBE => {
@@ -11810,7 +12225,7 @@ fn build_vmlinux_btf_blob() -> Result<mm::AdmittedVec<u8>, SyscallError> {
     Ok(blob)
 }
 
-static BPF_BTF_REGISTRY: spin::Mutex<mm::AdmittedVec<Arc<BpfBtfState>>> =
+static BPF_BTF_REGISTRY: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<BpfBtfState>)>> =
     spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
 static VMLINUX_BTF: spin::Mutex<Option<Arc<BpfBtfState>>> = spin::Mutex::new(None);
 
@@ -11837,8 +12252,13 @@ fn ensure_vmlinux_btf_registered() -> Option<Arc<BpfBtfState>> {
     .ok()?;
     {
         let mut reg = BPF_BTF_REGISTRY.lock();
-        if !reg.as_slice().iter().any(|b| b.id == VMLINUX_BTF_ID)
-            && reg.try_push(Arc::clone(&state)).is_err()
+        if !reg
+            .as_slice()
+            .iter()
+            .any(|(id, w)| *id == VMLINUX_BTF_ID && w.strong_count() > 0)
+            && reg
+                .try_push((VMLINUX_BTF_ID, Arc::downgrade(&state)))
+                .is_err()
         {
             return None;
         }
@@ -11862,19 +12282,56 @@ fn register_bpf_btf_blob(raw: mm::AdmittedVec<u8>) -> Result<Arc<BpfBtfState>, S
         types,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
-    let mut reg = BPF_BTF_REGISTRY.lock();
-    if reg.len() >= BPF_MAX_BTF_OBJECTS {
-        return Err(SyscallError::ENOSPC);
+    let weak = Arc::downgrade(&state);
+    loop {
+        let mut pruned: [Option<(u32, alloc::sync::Weak<BpfBtfState>)>; 16] =
+            core::array::from_fn(|_| None);
+        let mut pruned_cnt = 0usize;
+        let mut more_dead = false;
+        let res = {
+            let mut reg = BPF_BTF_REGISTRY.lock();
+            let mut i = 0usize;
+            while i < reg.len() {
+                if reg.as_slice()[i].1.strong_count() == 0 {
+                    if pruned_cnt < pruned.len() {
+                        if let Some(dead) = reg.remove_retaining_capacity(i) {
+                            pruned[pruned_cnt] = Some(dead);
+                            pruned_cnt += 1;
+                            continue;
+                        }
+                    } else {
+                        more_dead = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if more_dead {
+                None
+            } else if reg.len() >= BPF_MAX_BTF_OBJECTS {
+                Some(Err(SyscallError::ENOSPC))
+            } else {
+                Some(
+                    reg.try_push((id, weak.clone()))
+                        .map_err(|_| SyscallError::ENOMEM),
+                )
+            }
+        };
+        drop(pruned);
+        if let Some(done) = res {
+            done?;
+            return Ok(state);
+        }
     }
-    reg.try_push(Arc::clone(&state))
-        .map_err(|_| SyscallError::ENOMEM)?;
-    Ok(state)
 }
 
 fn lookup_bpf_btf_by_id(id: u32) -> Option<Arc<BpfBtfState>> {
     let _ = ensure_vmlinux_btf_registered();
     let reg = BPF_BTF_REGISTRY.lock();
-    reg.as_slice().iter().find(|b| b.id == id).map(Arc::clone)
+    reg.as_slice()
+        .iter()
+        .find(|(bid, _)| *bid == id)
+        .and_then(|(_, w)| w.upgrade())
 }
 
 fn next_bpf_btf_id(start_id: u32) -> Option<u32> {
@@ -11882,8 +12339,8 @@ fn next_bpf_btf_id(start_id: u32) -> Option<u32> {
     let reg = BPF_BTF_REGISTRY.lock();
     reg.as_slice()
         .iter()
-        .filter(|b| b.id > start_id)
-        .map(|b| b.id)
+        .filter(|(bid, w)| *bid > start_id && w.strong_count() > 0)
+        .map(|(bid, _)| *bid)
         .min()
 }
 
@@ -12429,6 +12886,8 @@ pub struct BpfMapState {
     pub uref: AtomicUsize,
     /// Pinned `prog_type` for `BPF_MAP_TYPE_PROG_ARRAY` (`0` until first program bound/inserted).
     pub owner_prog_type: AtomicU32,
+    /// Network namespace ID in which this map was created (enforced for `DEVMAP`).
+    pub owner_net_ns_id: u64,
     pub entries: spin::Mutex<mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>>,
     pub prog_slots: spin::Mutex<mm::AdmittedVec<Option<Arc<BpfProgState>>>>,
     pub ringbuf: spin::Once<BpfRingBufBacking>,
@@ -13724,6 +14183,8 @@ pub struct BpfProgState {
     pub attach_btf_id: u32,
     /// Resolved kernel direct-trampoline site for `BPF_PROG_TYPE_TRACING`.
     pub trampoline_site: Option<BpfTrampolineSite>,
+    /// Network namespace ID in which this program was loaded (enforced for XDP).
+    pub owner_net_ns_id: u64,
 }
 
 impl BpfProgState {
@@ -13761,20 +14222,33 @@ impl BpfProgState {
             crate::ebpf::interpret_ebpf(&self.verified, &ctx_buf, &mut env)
         };
         let action = ret as u32;
-        let redirect = if action == net::XDP_REDIRECT {
+        if action == net::XDP_REDIRECT {
             match env.xdp_redirect() {
                 (crate::ebpf::BPF_XDP_REDIRECT_DEV, ifindex) => {
-                    net::XdpRedirectTarget::Dev(ifindex)
+                    // N-26: Enforce owner netns isolation on every XDP_REDIRECT device target.
+                    if !xdp_ifindex_valid_in_netns(self.owner_net_ns_id, ifindex) {
+                        return net::XdpVerdict::simple(net::XDP_ABORTED);
+                    }
+                    net::XdpVerdict {
+                        action,
+                        redirect: net::XdpRedirectTarget::Dev(ifindex),
+                    }
                 }
-                (crate::ebpf::BPF_XDP_REDIRECT_CPU, cpu) => {
-                    net::XdpRedirectTarget::Cpu(cpu as usize)
-                }
-                _ => net::XdpRedirectTarget::None,
+                (crate::ebpf::BPF_XDP_REDIRECT_CPU, cpu) => net::XdpVerdict {
+                    action,
+                    redirect: net::XdpRedirectTarget::Cpu(cpu as usize),
+                },
+                _ => net::XdpVerdict {
+                    action,
+                    redirect: net::XdpRedirectTarget::None,
+                },
             }
         } else {
-            net::XdpRedirectTarget::None
-        };
-        net::XdpVerdict { action, redirect }
+            net::XdpVerdict {
+                action,
+                redirect: net::XdpRedirectTarget::None,
+            }
+        }
     }
 
     /// Execute this verified/JIT'd tracing/probe eBPF program (`KPROBE`, `TRACEPOINT`,
@@ -13897,6 +14371,7 @@ pub(super) fn build_socket_cbpf_filter_from_user(
         expected_attach_type: 0,
         attach_btf_id: 0,
         trampoline_site: None,
+        owner_net_ns_id: 0,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
     let adapter =
@@ -14357,7 +14832,24 @@ impl net::BpfNetHooks for KernelBpfNetHooks {
                     .map(|e| Arc::clone(&e.prog))
             };
             if let Some(prog) = prog {
-                prog.execute_packet_verdict(frame, &[0, 0, ifindex], 0)
+                if prog.owner_net_ns_id != net_ns_id {
+                    net::XdpVerdict::simple(net::XDP_ABORTED)
+                } else {
+                    let v = prog.execute_packet_verdict(frame, &[0, 0, ifindex], 0);
+                    if v.action == net::XDP_REDIRECT {
+                        if let net::XdpRedirectTarget::Dev(dst_ifindex) = v.redirect {
+                            if !xdp_ifindex_valid_in_netns(prog.owner_net_ns_id, dst_ifindex) {
+                                net::XdpVerdict::simple(net::XDP_ABORTED)
+                            } else {
+                                v
+                            }
+                        } else {
+                            v
+                        }
+                    } else {
+                        v
+                    }
+                }
             } else {
                 net::XdpVerdict::simple(net::XDP_PASS)
             }
@@ -14458,17 +14950,15 @@ pub fn register_bpf_net_hooks() {
     trace::ring::register_perf_tracepoint_hook(perf_on_tracepoint_hit);
 }
 
-fn validate_xdp_ifindex_in_caller_netns(ifindex: u32) -> Result<u64, SyscallError> {
+fn xdp_ifindex_valid_in_netns(ns_id: u64, ifindex: u32) -> bool {
     if ifindex == 0 {
-        return Err(SyscallError::EINVAL);
+        return false;
     }
-    let net_ns = crate::net_namespace::current_or_root_net_ns();
-    let ns_id = net_ns.id().raw();
     if ifindex == net::route::IFINDEX_LO {
-        return Ok(ns_id);
+        return true;
     }
     if ifindex == net::route::IFINDEX_ETH0 && ns_id == 0 {
-        return Ok(ns_id);
+        return true;
     }
     if net::is_virtual_ifindex(ifindex) {
         if net::veth::lookup_veth_by_index(ns_id, ifindex).is_ok()
@@ -14476,8 +14966,20 @@ fn validate_xdp_ifindex_in_caller_netns(ifindex: u32) -> Result<u64, SyscallErro
             || net::tuntap::lookup_tuntap_by_index(ns_id, ifindex).is_ok()
             || net::vlan::lookup_vlan_by_index(ns_id, ifindex).is_ok()
         {
-            return Ok(ns_id);
+            return true;
         }
+    }
+    false
+}
+
+fn validate_xdp_ifindex_in_caller_netns(ifindex: u32) -> Result<u64, SyscallError> {
+    if ifindex == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let net_ns = crate::net_namespace::current_or_root_net_ns();
+    let ns_id = net_ns.id().raw();
+    if xdp_ifindex_valid_in_netns(ns_id, ifindex) {
+        return Ok(ns_id);
     }
     Err(SyscallError::ENODEV)
 }
@@ -14780,6 +15282,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 ringbuf_once.call_once(|| rb_backing);
             }
             let id = next_bpf_id()?;
+            let owner_net_ns_id = crate::net_namespace::current_or_root_net_ns().id().raw();
             let state = Arc::try_new(BpfMapState {
                 id,
                 map_type,
@@ -14791,6 +15294,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 num_cpus,
                 uref: AtomicUsize::new(0),
                 owner_prog_type: AtomicU32::new(0),
+                owner_net_ns_id,
                 entries: spin::Mutex::new(entries),
                 prog_slots: spin::Mutex::new(prog_slots),
                 ringbuf: ringbuf_once,
@@ -14861,6 +15365,13 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             copy_from_user(key.as_mut_slice(), key_ptr)?;
             copy_from_user(val.as_mut_slice(), val_ptr)?;
             if st.map_type == BPF_MAP_TYPE_DEVMAP {
+                if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                    return Err(SyscallError::EPERM);
+                }
+                let caller_ns_id = crate::net_namespace::current_or_root_net_ns().id().raw();
+                if caller_ns_id != st.owner_net_ns_id {
+                    return Err(SyscallError::EPERM);
+                }
                 let target_ifindex = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
                 if target_ifindex != 0 {
                     let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
@@ -15092,11 +15603,17 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let allow_probe_read = is_tracing_prog
                 && (current_has_root_cap(CAP_PERFMON)? || current_has_root_cap(CAP_SYS_ADMIN)?);
             let allow_xdp_redirect = prog_type == BPF_PROG_TYPE_XDP;
+            let prog_net_ns_id = crate::net_namespace::current_or_root_net_ns().id().raw();
 
             let verify_res = crate::ebpf::verify_ebpf_program_with_options(
                 insns.as_slice(),
                 |map_fd| {
                     let (map_state, can_read, can_write) = get_bpf_map_file_access(map_fd)?;
+                    if map_state.map_type == BPF_MAP_TYPE_DEVMAP
+                        && map_state.owner_net_ns_id != prog_net_ns_id
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
                     if map_state.map_type == BPF_MAP_TYPE_PROG_ARRAY {
                         // Read-only compatibility check during verification; latch
                         // `owner_prog_type` only after verification succeeds (P2-3).
@@ -15211,6 +15728,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     0
                 },
                 trampoline_site,
+                owner_net_ns_id: prog_net_ns_id,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
             register_weak_bpf_obj(&BPF_PROG_REGISTRY, id, &state)?;
@@ -15417,6 +15935,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         return Err(SyscallError::EINVAL);
                     }
                     let net_ns_id = validate_xdp_ifindex_in_caller_netns(target_raw)?;
+                    if prog.owner_net_ns_id != net_ns_id {
+                        return Err(SyscallError::EPERM);
+                    }
                     BpfAttachTarget::Xdp {
                         net_ns_id,
                         ifindex: target_raw,
@@ -15508,6 +16029,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         return Err(SyscallError::EINVAL);
                     }
                     let net_ns_id = validate_xdp_ifindex_in_caller_netns(target_raw)?;
+                    if prog.owner_net_ns_id != net_ns_id {
+                        return Err(SyscallError::EPERM);
+                    }
                     (
                         BPF_LINK_TYPE_XDP,
                         BpfAttachTarget::Xdp {
@@ -16018,14 +16542,14 @@ mod uring_wave4_tests {
     #[test]
     fn io_uring_provided_buffers_lifecycle_and_limits() {
         let mut tbl = IoUringProvidedBufTable::new();
-        assert_eq!(tbl.pop(7), Err(SyscallError::ENOBUFS));
+        assert_eq!(tbl.pop(7, None).map(|(b, _)| b), Err(SyscallError::ENOBUFS));
         assert_eq!(tbl.remove(7, 1), Err(SyscallError::ENOENT));
 
-        tbl.provide(7, 0x1000_0000, 256, 3, 10)
+        tbl.provide(7, 0x1000_0000, 256, 3, 10, None)
             .expect("provide 3 buffers");
         assert_eq!(tbl.total_count, 3);
 
-        let b0 = tbl.pop(7).expect("pop first");
+        let (b0, _) = tbl.pop(7, None).expect("pop first");
         assert_eq!(
             b0,
             IoUringProvidedBuf {
@@ -16037,17 +16561,17 @@ mod uring_wave4_tests {
         // Restore on transient error preserves FIFO order and count.
         tbl.restore_front(7, b0);
         assert_eq!(tbl.total_count, 3);
-        let b0_again = tbl.pop(7).expect("pop restored");
+        let (b0_again, _) = tbl.pop(7, None).expect("pop restored");
         assert_eq!(b0_again.bid, 10);
 
         let removed = tbl.remove(7, 10).expect("remove remaining");
         assert_eq!(removed, 2);
         assert_eq!(tbl.total_count, 0);
-        assert_eq!(tbl.pop(7), Err(SyscallError::ENOBUFS));
+        assert_eq!(tbl.pop(7, None).map(|(b, _)| b), Err(SyscallError::ENOBUFS));
 
         // Enforces global cap.
         assert_eq!(
-            tbl.provide(1, 0x2000_0000, 64, IORING_MAX_PROVIDED_BUFFERS + 1, 0),
+            tbl.provide(1, 0x2000_0000, 64, IORING_MAX_PROVIDED_BUFFERS + 1, 0, None),
             Err(SyscallError::EINVAL)
         );
     }
@@ -16231,13 +16755,13 @@ mod uring_wave4_tests {
         tbl.register_pbuf_ring(&reg, None).expect("register bgid 4");
         // Legacy PROVIDE_BUFFERS and REMOVE_BUFFERS cannot touch a registered pbuf ring.
         assert_eq!(
-            tbl.provide(4, 0x7000_0000, 128, 2, 0),
+            tbl.provide(4, 0x7000_0000, 128, 2, 0, None),
             Err(SyscallError::EEXIST)
         );
         assert_eq!(tbl.remove(4, 1), Err(SyscallError::EINVAL));
 
         // Legacy group on bgid 5 blocks registering a pbuf ring on bgid 5.
-        tbl.provide(5, 0x7000_0000, 128, 1, 0)
+        tbl.provide(5, 0x7000_0000, 128, 1, 0, None)
             .expect("provide bgid 5");
         let reg5 = IoUringBufReg {
             ring_addr: 0x6000_1000,
@@ -16373,6 +16897,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -16415,6 +16940,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -16525,6 +17051,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -16641,6 +17168,7 @@ mod uring_wave4_tests {
             num_cpus: 2,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -16681,6 +17209,7 @@ mod uring_wave4_tests {
             num_cpus: 2,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -16715,6 +17244,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(slots),
             ringbuf: spin::Once::new(),
@@ -16737,6 +17267,7 @@ mod uring_wave4_tests {
             expected_attach_type: 0,
             attach_btf_id: 0,
             trampoline_site: None,
+            owner_net_ns_id: 0,
         })
         .expect("prog a");
         let verified_b =
@@ -16754,6 +17285,7 @@ mod uring_wave4_tests {
             expected_attach_type: 0,
             attach_btf_id: 0,
             trampoline_site: None,
+            owner_net_ns_id: 0,
         })
         .expect("prog b");
 
@@ -16797,6 +17329,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: rb_once,
@@ -16889,6 +17422,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(1),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             entries: spin::Mutex::new(init_entries),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -16950,6 +17484,7 @@ mod uring_wave4_tests {
                 jited_len: 0,
                 expected_attach_type: 0,
                 attach_btf_id: 0,
+                owner_net_ns_id: 0,
                 trampoline_site: None,
             })
             .expect("bpf prog")
@@ -17212,6 +17747,8 @@ mod uring_wave4_tests {
                 mm::HeapClass::CoreProcess,
             )),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+            sq_flags_shadow: AtomicU32::new(0),
+            cq_overflow: spin::Mutex::new(mm::AdmittedDeque::new(mm::HeapClass::CoreProcess)),
             sqpoll_quota_held: false,
             sqpoll_ctrl: None,
             sqpoll_handle: spin::Mutex::new(None),
@@ -17825,6 +18362,7 @@ mod uring_wave4_tests {
             entries: spin::Mutex::new(entries),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
         })
@@ -17889,6 +18427,7 @@ mod uring_wave4_tests {
                 expected_attach_type: attach_type,
                 attach_btf_id: 11,
                 trampoline_site: Some(BpfTrampolineSite::VfsRead),
+                owner_net_ns_id: 0,
             })
             .expect("tramp prog")
         };
@@ -17963,13 +18502,15 @@ mod uring_wave4_tests {
                 entries: spin::Mutex::new(entries),
                 prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
                 owner_prog_type: AtomicU32::new(0),
+                owner_net_ns_id: 0,
                 ringbuf: spin::Once::new(),
                 ringbuf_bytes: AtomicU64::new(0),
             })
             .expect("redirect map")
         };
 
-        let devmap = make_redirect_map(9501, BPF_MAP_TYPE_DEVMAP, (1, 9));
+        let devmap = make_redirect_map(9501, BPF_MAP_TYPE_DEVMAP, (1, net::route::IFINDEX_ETH0));
+        let bad_devmap = make_redirect_map(9503, BPF_MAP_TYPE_DEVMAP, (1, 9));
         let cpumap = make_redirect_map(9502, BPF_MAP_TYPE_CPUMAP, (2, 64));
 
         // XDP program: bpf_redirect_map(map_fd=0, key=*(u32*)(ctx+16), flags=XDP_PASS(2))
@@ -18023,23 +18564,28 @@ mod uring_wave4_tests {
                 jited_len: 0,
                 expected_attach_type: 0,
                 attach_btf_id: 0,
+                owner_net_ns_id: 0,
                 trampoline_site: None,
             })
             .expect("xdp prog")
         };
 
         let dev_prog = build_xdp(9510, devmap);
+        let bad_dev_prog = build_xdp(9512, bad_devmap);
         let cpu_prog = build_xdp(9511, cpumap);
 
-        // DEVMAP hit on key 1 -> XDP_REDIRECT to ifindex 9; miss on key 0 -> fallback XDP_PASS.
+        // DEVMAP hit on key 1 -> XDP_REDIRECT to valid root-ns IFINDEX_ETH0; miss on key 0 -> fallback XDP_PASS.
         let v_hit = dev_prog.execute_packet_verdict(&1u32.to_ne_bytes(), &[0, 0, 2], 0);
         assert_eq!(
             v_hit,
             net::XdpVerdict {
                 action: net::XDP_REDIRECT,
-                redirect: net::XdpRedirectTarget::Dev(9),
+                redirect: net::XdpRedirectTarget::Dev(net::route::IFINDEX_ETH0),
             }
         );
+        // N-26: DEVMAP redirect to an ifindex absent from owner's netns must be aborted.
+        let v_bad = bad_dev_prog.execute_packet_verdict(&1u32.to_ne_bytes(), &[0, 0, 2], 0);
+        assert_eq!(v_bad, net::XdpVerdict::simple(net::XDP_ABORTED));
         let v_miss = dev_prog.execute_packet_verdict(&0u32.to_ne_bytes(), &[0, 0, 2], 0);
         assert_eq!(v_miss, net::XdpVerdict::simple(net::XDP_PASS));
 
@@ -18054,5 +18600,164 @@ mod uring_wave4_tests {
         );
         let c_miss = cpu_prog.execute_packet_verdict(&3u32.to_ne_bytes(), &[0, 0, 2], 0);
         assert_eq!(c_miss, net::XdpVerdict::simple(net::XDP_PASS));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_owner_ctx_rejects_cross_mm_pbuf_and_exec_gen_mismatch() {
+        mm::publish_heap_budgets();
+
+        let proc_a = crate::process::Process::try_new_pcb(
+            700,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-a", ""),
+            120,
+        )
+        .expect("proc_a");
+        let proc_b = crate::process::Process::try_new_pcb(
+            701,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-b", ""),
+            120,
+        )
+        .expect("proc_b");
+        proc_a.lock().memory_space = 0x2000;
+        proc_b.lock().memory_space = 0x3000;
+        let mm_a_ptr = Arc::as_ptr(&proc_a.lock().mm) as usize;
+        let mm_b_ptr = Arc::as_ptr(&proc_b.lock().mm) as usize;
+        let mm_a_gen = proc_a.lock().mm.lock().mm_exec_gen;
+        let mm_b_gen = proc_b.lock().mm.lock().mm_exec_gen;
+
+        let owner_a = IoUringOwnerCtx {
+            pid: 700,
+            proc_weak: Arc::downgrade(&proc_a),
+            mm_ptr: mm_a_ptr,
+            root_phys: 0x2000,
+            mm_exec_gen: mm_a_gen,
+            user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+        };
+        let owner_a_post_exec = IoUringOwnerCtx {
+            mm_exec_gen: mm_a_gen.wrapping_add(1),
+            ..owner_a.clone()
+        };
+        let owner_b = IoUringOwnerCtx {
+            pid: 701,
+            proc_weak: Arc::downgrade(&proc_b),
+            mm_ptr: mm_b_ptr,
+            root_phys: 0x3000,
+            mm_exec_gen: mm_b_gen,
+            user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+        };
+
+        // N-1 / N-12: same_mm and matches_proc require matching mm_ptr AND mm_exec_gen.
+        assert!(owner_a.same_mm(&owner_a));
+        assert!(!owner_a.same_mm(&owner_a_post_exec));
+        assert!(!owner_a.same_mm(&owner_b));
+        assert!(owner_a.matches_proc(&proc_a.lock()));
+        assert!(!owner_a.matches_proc(&proc_b.lock()));
+        // Simulate execve() incrementing mm_exec_gen -> stale owner_a immediately rejected.
+        proc_a.lock().mm.lock().mm_exec_gen = mm_a_gen.wrapping_add(1);
+        assert!(!owner_a.matches_proc(&proc_a.lock()));
+        assert!(owner_a_post_exec.matches_proc(&proc_a.lock()));
+
+        // N-3: Legacy provided buffer group registered by owner_a must reject
+        // pop from owner_b (cross-mm) and from owner_a_post_exec (stale exec gen).
+        let state = make_test_io_uring_state(98_001, 4, 8);
+        state
+            .provided_buffers
+            .lock()
+            .provide(7, 0x1000_0000, 64, 1, 1, Some(owner_a))
+            .expect("register provided buf");
+        assert_eq!(
+            pop_provided_or_pbuf_ring(&state, 7, Some(&owner_b)).err(),
+            Some(SyscallError::EACCES)
+        );
+        assert_eq!(
+            pop_provided_or_pbuf_ring(&state, 7, Some(&owner_a_post_exec)).err(),
+            Some(SyscallError::EACCES)
+        );
+        assert_eq!(
+            pop_provided_or_pbuf_ring(&state, 7, None).err(),
+            Some(SyscallError::EACCES)
+        );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_cq_overflow_nodrop_preserves_fifo_and_flushes() {
+        mm::publish_heap_budgets();
+
+        // Small CQ ring of 4 slots: write 7 CQEs without draining so 3 overflow.
+        let state = make_test_io_uring_state(98_002, 4, 4);
+        for i in 1u64..=7 {
+            assert!(
+                write_cqe_slot(&state, i, i as i32, 0).is_some(),
+                "N-16: IORING_FEAT_NODROP must buffer overflow CQE #{i}"
+            );
+        }
+        assert_ne!(
+            state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
+            0,
+            "N-16: IORING_SQ_CQ_OVERFLOW flag must be published on overflow"
+        );
+        assert_eq!(state.cq_overflow.lock().len(), 3);
+
+        // Drain first 4 from CQ ring -> flush_cq_overflow moves the 3 buffered CQEs in FIFO order.
+        for expected in 1u64..=4 {
+            assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+        }
+        flush_cq_overflow(&state);
+        assert!(state.cq_overflow.lock().is_empty());
+        assert_eq!(
+            state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
+            0,
+            "N-16: IORING_SQ_CQ_OVERFLOW must clear once overflow queue empties"
+        );
+        for expected in 5u64..=7 {
+            assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+        }
+        assert_eq!(pop_test_cqe(&state), None);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn bpf_btf_registry_uses_weak_refs_and_prunes_dead_entries() {
+        mm::publish_heap_budgets();
+
+        // Minimal valid BTF header (24 bytes, magic 0xeb9f, version 1, empty types + "\0" str).
+        let mut raw = [0u8; 25];
+        raw[0..2].copy_from_slice(&0xeb9fu16.to_le_bytes());
+        raw[2] = 1; // version
+        raw[4..8].copy_from_slice(&24u32.to_le_bytes()); // hdr_len
+        raw[16..20].copy_from_slice(&0u32.to_le_bytes()); // str_off
+        raw[20..24].copy_from_slice(&1u32.to_le_bytes()); // str_len = 1 ("\0")
+        raw[24] = 0;
+
+        let blob1 = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &raw)
+            .expect("btf blob 1");
+        let btf1 = register_bpf_btf_blob(blob1).expect("register btf 1");
+        let id1 = btf1.id;
+        assert!(lookup_bpf_btf_by_id(id1).is_some());
+
+        // N-27: Dropping the last FD/Arc must immediately invalidate registry lookup.
+        drop(btf1);
+        assert!(
+            lookup_bpf_btf_by_id(id1).is_none(),
+            "N-27: dead BTF must not be kept alive by BPF_BTF_REGISTRY"
+        );
+
+        // Registering another BTF prunes the dead Weak entry from BPF_BTF_REGISTRY.
+        let blob2 = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &raw)
+            .expect("btf blob 2");
+        let btf2 = register_bpf_btf_blob(blob2).expect("register btf 2");
+        assert!(
+            !BPF_BTF_REGISTRY
+                .lock()
+                .as_slice()
+                .iter()
+                .any(|(id, _)| *id == id1),
+            "N-27: dead Weak entry must be pruned on subsequent registration"
+        );
+        drop(btf2);
     }
 }

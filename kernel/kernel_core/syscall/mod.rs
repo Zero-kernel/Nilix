@@ -56,6 +56,7 @@ const MAX_ARG_COUNT: usize = 1024;
 mod abi;
 mod aio_legacy_compat;
 mod cgroups;
+pub(crate) use compat_keyring_numa::cleanup_process_keyrings;
 mod compat_keyring_numa;
 mod epoll;
 mod event_fd;

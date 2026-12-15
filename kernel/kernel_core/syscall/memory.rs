@@ -6686,9 +6686,11 @@ fn sys_munmap_impl(
         let unmap_sfp = if (committed_flags & (MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
             == (MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE)
         {
-            mm.file_regions
-                .get(&addr)
-                .and_then(|fr| fr.shared_pages.as_ref().map(Arc::clone))
+            mm.file_regions.get(&addr).and_then(|fr| {
+                fr.shared_pages
+                    .as_ref()
+                    .map(|sp| (Arc::clone(sp), fr.file_offset))
+            })
         } else {
             None
         };
@@ -6709,10 +6711,11 @@ fn sys_munmap_impl(
 
     // Harvest hardware PTE `DIRTY` bits before tearing down leaf PTEs so
     // `SharedFilePages::drop` writes back only modified pages.
-    if let Some(ref sfp) = unmap_sfp {
+    if let Some((ref sfp, file_offset)) = unmap_sfp {
         sfp.harvest_dirty_ptes_for_root(
             mm_root_phys,
             addr,
+            file_offset,
             addr,
             addr.saturating_add(recorded_length),
             false,
@@ -9707,6 +9710,7 @@ fn sys_mremap_shared_file(
             old_sfp.harvest_dirty_ptes_for_root(
                 mm_root_phys,
                 old_base,
+                file_offset,
                 old_base,
                 old_base.saturating_add(old_len),
                 false,
@@ -9724,7 +9728,7 @@ fn sys_mremap_shared_file(
             (new_pt, old_pt, new_sfp)
         }
         SharedFileMremapMode::ShrinkInPlace => {
-            let new_sfp = match old_sfp.try_clone_prefix(new_len / 0x1000) {
+            let new_sfp = match old_sfp.try_clone_subrange(file_offset / 0x1000, new_len / 0x1000) {
                 Ok(s) => s,
                 Err(err) => {
                     rollback_phase1(vec::Vec::new());
@@ -9736,6 +9740,7 @@ fn sys_mremap_shared_file(
             old_sfp.harvest_dirty_ptes_for_root(
                 mm_root_phys,
                 old_base,
+                file_offset,
                 tail_start,
                 tail_start.saturating_add(tail_len),
                 false,
@@ -12160,7 +12165,12 @@ fn evict_map_fixed_overlaps(
         split_mmap_boundaries(&mut mm, base, end, true)?;
 
         let mut fast_remove: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
-        let mut live_unmap: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
+        let mut live_unmap: vec::Vec<(
+            usize,
+            usize,
+            usize,
+            Option<(Arc<crate::process::SharedFilePages>, u64)>,
+        )> = vec::Vec::new();
         for (&rb, &re) in mm.mmap_regions.range(base..end) {
             let rlen = mmap_region_len(re);
             let rflags = re.flags();
@@ -12171,10 +12181,23 @@ fn evict_map_fixed_overlaps(
                     .map_err(|_| SyscallError::ENOMEM)?;
                 fast_remove.push((rb, rlen, rflags));
             } else {
+                // N-20: Capture shared file pages + file_offset so we harvest PTE
+                // dirty bits before `unmap_vma_pt_range` tears down the page tables.
+                let sfp_info = if (rflags & (MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
+                    == (MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE)
+                {
+                    mm.file_regions.get(&rb).and_then(|fr| {
+                        fr.shared_pages
+                            .as_ref()
+                            .map(|sp| (Arc::clone(sp), fr.file_offset))
+                    })
+                } else {
+                    None
+                };
                 live_unmap
                     .try_reserve(1)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                live_unmap.push((rb, rlen, rflags));
+                live_unmap.push((rb, rlen, rflags, sfp_info));
             }
         }
 
@@ -12217,7 +12240,7 @@ fn evict_map_fixed_overlaps(
             mm.reclaim_empty_shared_fault_pt_capacity();
         }
 
-        for &(rb, rlen, rflags) in &live_unmap {
+        for &(rb, rlen, rflags, _) in &live_unmap {
             mm.mmap_regions
                 .try_insert(
                     rb,
@@ -12244,7 +12267,19 @@ fn evict_map_fixed_overlaps(
     }
 
     for idx in 0..live_unmap.len() {
-        let (vma_base, vma_len, vma_flags) = live_unmap[idx];
+        let (vma_base, vma_len, vma_flags, ref sfp_info) = live_unmap[idx];
+        // N-20: Harvest hardware PTE DIRTY bits before `unmap_vma_pt_range` tears
+        // down page tables for overwritten MAP_SHARED file VMAs.
+        if let Some((ref sfp, file_offset)) = *sfp_info {
+            sfp.harvest_dirty_ptes_for_root(
+                mm_root_phys,
+                vma_base,
+                file_offset,
+                vma_base,
+                vma_base.saturating_add(vma_len),
+                false,
+            );
+        }
         // P0-2 / Round-5 P0-3: Disarm and restore any uprobes in this `PENDING_UNMAP`
         // range BEFORE `unmap_vma_pt_range` unmaps PTEs and frees physical frames.
         crate::probes::cleanup_uprobes_for_range(
@@ -12261,7 +12296,7 @@ fn evict_map_fixed_overlaps(
                     // Pre-split failed before any leaves of this or subsequent VMAs were cleared;
                     // clear PENDING_UNMAP on every remaining claimed VMA so none wedge.
                     let mut mm = mm_arc.lock();
-                    for &(rb, rlen, rflags) in &live_unmap[idx..] {
+                    for &(rb, rlen, rflags, _) in &live_unmap[idx..] {
                         if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
                             *slot = MmapEntry::from_len_flags(rlen, rflags);
                         }
@@ -14756,6 +14791,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     struct SyncSlice {
         shared_pages: Arc<crate::process::SharedFilePages>,
         vma_base: usize,
+        vma_file_offset: u64,
         va_start: usize,
         va_end: usize,
         file_page_start: u64,
@@ -14799,6 +14835,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
                                 out.push(SyncSlice {
                                     shared_pages: Arc::clone(sp),
                                     vma_base: pb,
+                                    vma_file_offset: fr.file_offset,
                                     va_start: addr,
                                     va_end: clip_end,
                                     file_page_start: fp_start,
@@ -14838,6 +14875,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
                             out.push(SyncSlice {
                                 shared_pages: Arc::clone(sp),
                                 vma_base: rb,
+                                vma_file_offset: fr.file_offset,
                                 va_start: clip_start,
                                 va_end: clip_end,
                                 file_page_start: fp_start,
@@ -14867,6 +14905,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         slice.shared_pages.harvest_dirty_ptes_for_root(
             mm_root_phys,
             slice.vma_base,
+            slice.vma_file_offset,
             slice.va_start,
             slice.va_end,
             true,

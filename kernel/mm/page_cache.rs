@@ -2431,21 +2431,43 @@ impl GlobalPageCache {
 
     /// Reclaim clean cached pages charged to any cgroup in `cgroup_ids`
     /// (supporting hierarchical cgroup v2 `memory.reclaim` and `memory.high`
-    /// subtree reclaim without disturbing unrelated tenants).
-    pub fn shrink_subtree(&self, cgroup_ids: &[u64], nr_to_reclaim: usize) -> usize {
+    /// subtree reclaim without disturbing unrelated tenants), honoring child
+    /// `memory.min` unconditionally and `memory.low` unless `ignore_low_protection`
+    /// is set. Returns `(reclaimed, low_protected_skipped)`.
+    pub fn shrink_subtree_with_low(
+        &self,
+        cgroup_ids: &[u64],
+        nr_to_reclaim: usize,
+        ignore_low_protection: bool,
+    ) -> (usize, usize) {
         if cgroup_ids.is_empty() || nr_to_reclaim == 0 {
-            return 0;
+            return (0, 0);
         }
-        self.shrink_matching(
+        let outcome = self.shrink_matching(
             nr_to_reclaim,
             None,
             Some(cgroup_ids),
             false,
             true,
             false,
-            true,
-        )
-        .reclaimed
+            ignore_low_protection,
+        );
+        (outcome.reclaimed, outcome.low_protected_skipped)
+    }
+
+    /// Reclaim clean cached pages charged to any cgroup in `cgroup_ids`
+    /// (pass 1 respects `memory.min` and `memory.low`; pass 2 only reclaims
+    /// `memory.low` if pass 1 fell short and skipped low-protected pages).
+    pub fn shrink_subtree(&self, cgroup_ids: &[u64], nr_to_reclaim: usize) -> usize {
+        let (reclaimed, low_skipped) =
+            self.shrink_subtree_with_low(cgroup_ids, nr_to_reclaim, false);
+        if reclaimed < nr_to_reclaim && low_skipped > 0 {
+            let (extra, _) =
+                self.shrink_subtree_with_low(cgroup_ids, nr_to_reclaim - reclaimed, true);
+            reclaimed.saturating_add(extra)
+        } else {
+            reclaimed
+        }
     }
 
     /// Check whether `pfn` currently belongs to a clean, `Uptodate`, unpinned
@@ -2712,11 +2734,9 @@ impl GlobalPageCache {
             let owner_matches = owner_cgroup_ids
                 .map(|owners| owners.contains(&page.owner_cgroup_id))
                 .unwrap_or(true);
-            let prot = if owner_cgroup_ids.is_none() {
-                self.query_memcg_protection(page.owner_cgroup_id)
-            } else {
-                MemcgProtection::None
-            };
+            // N-23: Always enforce child cgroup memory.min/memory.low protection
+            // even during hierarchical subtree reclaim (`owner_cgroup_ids.is_some()`).
+            let prot = self.query_memcg_protection(page.owner_cgroup_id);
             let blocked_by_prot = match prot {
                 MemcgProtection::Min => true,
                 MemcgProtection::Low if !ignore_low_protection => {
@@ -4318,6 +4338,16 @@ pub fn reclaim_cgroup_subtree_pages(cgroup_ids: &[u64], nr_to_reclaim: usize) ->
     PAGE_CACHE.shrink_subtree(cgroup_ids, nr_to_reclaim)
 }
 
+/// Reclaim up to `nr_to_reclaim` clean cached pages owned by any cgroup in `cgroup_ids`,
+/// returning `(reclaimed, low_protected_skipped)` with explicit `memory.low` control.
+pub fn reclaim_cgroup_subtree_pages_with_low(
+    cgroup_ids: &[u64],
+    nr_to_reclaim: usize,
+    ignore_low_protection: bool,
+) -> (usize, usize) {
+    PAGE_CACHE.shrink_subtree_with_low(cgroup_ids, nr_to_reclaim, ignore_low_protection)
+}
+
 /// Nonblocking allocator/OOM reclaim returning `(reclaimed_pages, contended)`.
 ///
 /// When `contended` is `true`, clean evictable pages may remain behind a held
@@ -5527,9 +5557,51 @@ mod tests {
             "memory.low reclaimed on pass 2"
         );
 
-        // Targeted subtree reclaim can reclaim even a memory.min-protected cgroup explicitly.
-        assert_eq!(cache.shrink_subtree(&[101, 200], 4), 1);
-        assert!(cache.find_get_page(1, 0).is_none());
+        // N-23: Targeted subtree reclaim must strictly honor `memory.min`
+        // (and respect `memory.low` on pass 1 before breaching on pass 2).
+        let p_low = find_or_create_page_in(
+            &cache,
+            2,
+            0,
+            102,
+            |_, _| true,
+            |_, _| {},
+            || {
+                let cur = pfn;
+                pfn += 1;
+                Some(cur)
+            },
+        )
+        .expect("re-insert memory.low page");
+        p_low.set_state(PageState::Uptodate);
+        drop(p_low);
+
+        // Pass 1 (breach_low = false): both memory.min (101) and memory.low (102) spared.
+        let (reclaimed1, low_skipped1) = cache.shrink_subtree_with_low(&[101, 102, 200], 4, false);
+        assert_eq!(reclaimed1, 0);
+        assert!(low_skipped1 >= 1, "memory.low skip counted on pass 1");
+        assert!(
+            cache.find_get_page(1, 0).is_some(),
+            "memory.min spared in subtree"
+        );
+        assert!(
+            cache.find_get_page(2, 0).is_some(),
+            "memory.low spared on subtree pass 1"
+        );
+
+        // Pass 2 (breach_low = true): memory.low (102) reclaimed, memory.min (101) still spared.
+        let (reclaimed2, _) = cache.shrink_subtree_with_low(&[101, 102, 200], 4, true);
+        assert_eq!(reclaimed2, 1);
+        assert!(
+            cache.find_get_page(1, 0).is_some(),
+            "memory.min strictly spared on subtree pass 2"
+        );
+        assert!(
+            cache.find_get_page(2, 0).is_none(),
+            "memory.low reclaimed on subtree pass 2"
+        );
+        assert_eq!(cache.shrink_subtree(&[101, 200], 4), 0);
+        assert!(cache.find_get_page(1, 0).is_some());
     }
 
     #[test]
