@@ -5458,54 +5458,93 @@ pub fn translate_cbpf_to_ebpf(
         return Err(SyscallError::EINVAL);
     }
 
-    // First pass: decode and compute emitted instruction counts per cBPF instruction.
-    let mut starts: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    starts
-        .try_reserve(raw_cbpf.len() + 1)
+    // First pass: validate every classic BPF instruction (even unreachable ones,
+    // matching Linux `bpf_check_classic`) and mark forward-reachable instructions
+    // so dead trailing instructions (e.g. systemd/libudev fallback `RET`) are
+    // pruned before eBPF translation without weakening the eBPF verifier's
+    // unreachable-instruction rejection.
+    let mut cbpf_reachable =
+        mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, raw_cbpf.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+    cbpf_reachable.as_mut_slice()[0] = 1;
+
+    let mut emit_counts: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    emit_counts
+        .try_reserve(raw_cbpf.len())
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut cursor: usize = 3; // Prologue: R6=R1, R0=0, R7=0
     let mut has_abs_load = false;
     for (idx, raw) in raw_cbpf.iter().enumerate() {
-        starts.try_push(cursor).map_err(|_| SyscallError::ENOMEM)?;
         let code = u16::from_ne_bytes([raw[0], raw[1]]);
         let jt = raw[2] as usize;
         let jf = raw[3] as usize;
         let k = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let is_reach = cbpf_reachable.as_slice()[idx] != 0;
         let emit_cnt = match code {
             // LD/LDX immediate or LEN, MISC TAX/TXA
-            0x00 | 0x01 | 0x80 | 0x81 | 0x07 | 0x87 => 1,
-            // LD ABS byte (pkt.len bounds check + load)
-            0x30 => {
-                if k >= 48 {
+            0x00 | 0x01 | 0x80 | 0x81 | 0x07 | 0x87 => {
+                if idx + 1 >= raw_cbpf.len() {
                     return Err(SyscallError::EINVAL);
                 }
-                has_abs_load = true;
+                if is_reach {
+                    cbpf_reachable.as_mut_slice()[idx + 1] = 1;
+                }
+                1
+            }
+            // LD ABS byte (pkt.len bounds check + load)
+            0x30 => {
+                if k >= 48 || idx + 1 >= raw_cbpf.len() {
+                    return Err(SyscallError::EINVAL);
+                }
+                if is_reach {
+                    has_abs_load = true;
+                    cbpf_reachable.as_mut_slice()[idx + 1] = 1;
+                }
                 3
             }
             // LD ABS half/word (pkt.len bounds check + load + big-endian byte swap)
             0x28 => {
-                if k > 46 {
+                if k > 46 || idx + 1 >= raw_cbpf.len() {
                     return Err(SyscallError::EINVAL);
                 }
-                has_abs_load = true;
+                if is_reach {
+                    has_abs_load = true;
+                    cbpf_reachable.as_mut_slice()[idx + 1] = 1;
+                }
                 4
             }
             0x20 => {
-                if k > 44 {
+                if k > 44 || idx + 1 >= raw_cbpf.len() {
                     return Err(SyscallError::EINVAL);
                 }
-                has_abs_load = true;
+                if is_reach {
+                    has_abs_load = true;
+                    cbpf_reachable.as_mut_slice()[idx + 1] = 1;
+                }
                 4
             }
             // ALU_K / ALU_X (ADD, SUB, MUL, DIV, OR, AND, LSH, RSH, XOR, MOD)
             0x04 | 0x14 | 0x24 | 0x34 | 0x44 | 0x54 | 0x64 | 0x74 | 0x94 | 0xa4 | 0x0c | 0x1c
-            | 0x2c | 0x3c | 0x4c | 0x5c | 0x6c | 0x7c | 0x9c | 0xac => 1,
+            | 0x2c | 0x3c | 0x4c | 0x5c | 0x6c | 0x7c | 0x9c | 0xac => {
+                if idx + 1 >= raw_cbpf.len() {
+                    return Err(SyscallError::EINVAL);
+                }
+                if matches!(code, 0x34 | 0x94) && k == 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                if is_reach {
+                    cbpf_reachable.as_mut_slice()[idx + 1] = 1;
+                }
+                1
+            }
             // JMP JA
             0x05 => {
                 let target = idx.checked_add(1).and_then(|v| v.checked_add(k as usize));
-                if target.is_none_or(|t| t >= raw_cbpf.len()) {
+                let Some(t) = target.filter(|&t| t < raw_cbpf.len()) else {
                     return Err(SyscallError::EINVAL);
+                };
+                if is_reach {
+                    cbpf_reachable.as_mut_slice()[t] = 1;
                 }
                 1
             }
@@ -5513,10 +5552,15 @@ pub fn translate_cbpf_to_ebpf(
             0x15 | 0x25 | 0x35 | 0x45 | 0x1d | 0x2d | 0x3d | 0x4d => {
                 let t_true = idx.checked_add(1).and_then(|v| v.checked_add(jt));
                 let t_false = idx.checked_add(1).and_then(|v| v.checked_add(jf));
-                if t_true.is_none_or(|t| t >= raw_cbpf.len())
-                    || t_false.is_none_or(|t| t >= raw_cbpf.len())
-                {
+                let (Some(tt), Some(tf)) = (
+                    t_true.filter(|&t| t < raw_cbpf.len()),
+                    t_false.filter(|&t| t < raw_cbpf.len()),
+                ) else {
                     return Err(SyscallError::EINVAL);
+                };
+                if is_reach {
+                    cbpf_reachable.as_mut_slice()[tt] = 1;
+                    cbpf_reachable.as_mut_slice()[tf] = 1;
                 }
                 if jf > 0 {
                     2
@@ -5530,7 +5574,19 @@ pub fn translate_cbpf_to_ebpf(
             0x16 => 1,
             _ => return Err(SyscallError::EINVAL),
         };
-        cursor = cursor.checked_add(emit_cnt).ok_or(SyscallError::EINVAL)?;
+        emit_counts
+            .try_push(if is_reach { emit_cnt } else { 0 })
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    let mut starts: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    starts
+        .try_reserve(raw_cbpf.len() + 1)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let mut cursor: usize = 3; // Prologue: R6=R1, R0=0, R7=0
+    for &cnt in emit_counts.as_slice() {
+        starts.try_push(cursor).map_err(|_| SyscallError::ENOMEM)?;
+        cursor = cursor.checked_add(cnt).ok_or(SyscallError::EINVAL)?;
         if cursor > BPF_MAX_INSNS {
             return Err(SyscallError::EINVAL);
         }
@@ -5559,6 +5615,9 @@ pub fn translate_cbpf_to_ebpf(
         .map_err(|_| SyscallError::ENOMEM)?;
 
     for (idx, raw) in raw_cbpf.iter().enumerate() {
+        if cbpf_reachable.as_slice()[idx] == 0 {
+            continue;
+        }
         let code = u16::from_ne_bytes([raw[0], raw[1]]);
         let jt = raw[2] as usize;
         let jf = raw[3] as usize;
@@ -6959,5 +7018,74 @@ mod tests {
         let mut env_cpu = BpfExecEnv::new(&cmaps, 0, 1, 0);
         assert_eq!(interpret_ebpf(&v_cpu, &ctx_cpu, &mut env_cpu), 4);
         assert_eq!(env_cpu.xdp_redirect(), (BPF_XDP_REDIRECT_CPU, 2));
+    }
+
+    #[test]
+    fn cbpf_prunes_unreachable_trailing_ret_like_systemd_udev() {
+        fn cbpf(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
+            let mut out = [0u8; 8];
+            out[0..2].copy_from_slice(&code.to_ne_bytes());
+            out[2] = jt;
+            out[3] = jf;
+            out[4..8].copy_from_slice(&k.to_ne_bytes());
+            out
+        }
+
+        // Exact 8-instruction classic BPF filter installed by systemd/libudev1
+        // on NETLINK_KOBJECT_UEVENT sockets, including the unreachable fallback
+        // RET at index 7.
+        let udev_prog = [
+            cbpf(0x0020, 0, 0, 0x8),         // LD W [8] (magic)
+            cbpf(0x0015, 1, 0, 0xfeed_cafe), // JEQ 0xfeedcafe -> [3], else [2]
+            cbpf(0x0006, 0, 0, 0xffff_ffff), // RET 0xffffffff (pass non-libudev)
+            cbpf(0x0020, 0, 0, 0x18),        // LD W [24] (subsystem hash)
+            cbpf(0x0015, 0, 1, 0xc1a2_8470), // JEQ hash -> [5], else [6]
+            cbpf(0x0006, 0, 0, 0xffff_ffff), // RET 0xffffffff (match)
+            cbpf(0x0006, 0, 0, 0x0),         // RET 0 (drop)
+            cbpf(0x0006, 0, 0, 0xffff_ffff), // Unreachable fallback RET
+        ];
+        let ebpf = translate_cbpf_to_ebpf(&udev_prog).expect("udev cBPF translates");
+        let verified = verify_ebpf_program(ebpf.as_slice(), |_| Err(SyscallError::EBADF), None)
+            .expect("pruned udev cBPF verifies cleanly");
+        let _ = jit_compile_x86_64(&verified).expect("udev cBPF JIT compiles");
+
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        // 1. Matching libudev header -> accept (0xffffffff).
+        let mut ctx_match = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_match[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        ctx_match[16 + 8..16 + 12].copy_from_slice(&0xfeed_cafeu32.to_be_bytes());
+        ctx_match[16 + 24..16 + 28].copy_from_slice(&0xc1a2_8470u32.to_be_bytes());
+        assert_eq!(
+            interpret_ebpf(&verified, &ctx_match, &mut env) as u32,
+            u32::MAX
+        );
+
+        // 2. Mismatched subsystem hash -> drop (0).
+        let mut ctx_drop = ctx_match;
+        ctx_drop[16 + 24..16 + 28].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        assert_eq!(interpret_ebpf(&verified, &ctx_drop, &mut env), 0);
+
+        // 3. Unreachable invalid opcode is still rejected fail-closed.
+        let bad_dead = [cbpf(0x0006, 0, 0, 0xffff_ffff), cbpf(0xffff, 0, 0, 0)];
+        assert_eq!(
+            translate_cbpf_to_ebpf(&bad_dead).err(),
+            Some(SyscallError::EINVAL)
+        );
+
+        // 4. Missing RET fallthrough (even with has_abs_load) and dead DIV/MOD by 0 are rejected.
+        let missing_ret = [cbpf(0x0030, 0, 0, 0), cbpf(0x0000, 0, 0, 42)];
+        assert_eq!(
+            translate_cbpf_to_ebpf(&missing_ret).err(),
+            Some(SyscallError::EINVAL)
+        );
+        let dead_div_zero = [
+            cbpf(0x0006, 0, 0, 1),
+            cbpf(0x0034, 0, 0, 0),
+            cbpf(0x0006, 0, 0, 0),
+        ];
+        assert_eq!(
+            translate_cbpf_to_ebpf(&dead_div_zero).err(),
+            Some(SyscallError::EINVAL)
+        );
     }
 }

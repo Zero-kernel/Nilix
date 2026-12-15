@@ -405,6 +405,9 @@ pub struct NetlinkSocketState {
     pub bound: AtomicBool,
     bind_lock: Mutex<()>,
     pub file_status_flags: Arc<AtomicU32>,
+    passcred: AtomicBool,
+    has_bpf_filter: AtomicBool,
+    bpf_filter: Mutex<Option<Arc<dyn net::SocketBpfFilter>>>,
     refcount: AtomicU32,
     rx_queue: Mutex<NetlinkRxQueue>,
     _heap_charge: HeapCharge,
@@ -445,6 +448,51 @@ impl NetlinkSocketState {
     #[inline]
     pub fn set_file_status_flags(&self, flags: u32) {
         self.file_status_flags.store(flags, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn passcred(&self) -> bool {
+        self.passcred.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_passcred(&self, enabled: bool) {
+        self.passcred.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_bpf_filter(&self, filter: Arc<dyn net::SocketBpfFilter>) {
+        // Drop any displaced filter strictly outside `self.bpf_filter.lock()` because
+        // `KernelJitExecRegion::drop` acquires kernel PT lock + cross-CPU TLB shootdown.
+        let old = {
+            let mut guard = self.bpf_filter.lock();
+            let prev = guard.replace(filter);
+            self.has_bpf_filter.store(true, Ordering::Release);
+            prev
+        };
+        drop(old);
+    }
+
+    #[inline]
+    pub fn detach_bpf_filter(&self) -> bool {
+        let old = {
+            let mut guard = self.bpf_filter.lock();
+            let prev = guard.take();
+            self.has_bpf_filter.store(false, Ordering::Release);
+            prev
+        };
+        let had = old.is_some();
+        drop(old);
+        had
+    }
+
+    #[inline]
+    pub fn eval_bpf_filter(&self, pkt: &[u8]) -> Option<usize> {
+        if !self.has_bpf_filter.load(Ordering::Acquire) {
+            return None;
+        }
+        let filter = self.bpf_filter.lock().clone()?;
+        Some(filter.filter_packet(pkt, &net::BpfPktMeta::default()))
     }
 
     /// Increment FD reference count using checked arithmetic (prevents wraparound
@@ -528,8 +576,33 @@ impl NetlinkSocketState {
     /// Atomically enqueue a multi-part dump batch and wake waiters (all-or-nothing).
     fn enqueue_response_batch(
         &self,
-        chunks: AdmittedVec<AdmittedVec<u8>>,
+        mut chunks: AdmittedVec<AdmittedVec<u8>>,
     ) -> Result<(), SyscallError> {
+        if self.has_bpf_filter.load(Ordering::Acquire) {
+            let mut filtered = AdmittedVec::new(HeapClass::SocketPayload);
+            filtered
+                .try_reserve(chunks.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for mut chunk in chunks.into_iter() {
+                if let Some(keep) = self.eval_bpf_filter(chunk.as_slice()) {
+                    if keep == 0 {
+                        continue;
+                    }
+                    if keep < chunk.len() {
+                        chunk = AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            &chunk.as_slice()[..keep],
+                        )
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+                filtered.try_push(chunk).map_err(|_| SyscallError::ENOMEM)?;
+            }
+            chunks = filtered;
+        }
+        if chunks.is_empty() {
+            return Ok(());
+        }
         self.rx_queue.lock().push_batch(chunks)?;
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(self.id));
         Ok(())
@@ -538,9 +611,21 @@ impl NetlinkSocketState {
     /// Enqueue a message with optional multicast group bitmask and wake waiters.
     fn enqueue_with_group(
         &self,
-        msg: AdmittedVec<u8>,
+        mut msg: AdmittedVec<u8>,
         src_groups: u32,
     ) -> Result<(), SyscallError> {
+        if let Some(keep) = self.eval_bpf_filter(msg.as_slice()) {
+            if keep == 0 {
+                return Ok(());
+            }
+            if keep < msg.len() {
+                msg = AdmittedVec::try_copy_from_slice(
+                    HeapClass::SocketPayload,
+                    &msg.as_slice()[..keep],
+                )
+                .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
         self.rx_queue.lock().push(msg, src_groups)?;
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(self.id));
         Ok(())
@@ -809,6 +894,9 @@ pub fn create_netlink_socket_in_user_ns(
         bound: AtomicBool::new(false),
         bind_lock: Mutex::new(()),
         file_status_flags: status_arc,
+        passcred: AtomicBool::new(false),
+        has_bpf_filter: AtomicBool::new(false),
+        bpf_filter: Mutex::new(None),
         refcount: AtomicU32::new(1),
         rx_queue: Mutex::new(NetlinkRxQueue::new()),
         _heap_charge: charge,
@@ -6242,5 +6330,57 @@ mod tests {
 
         close_netlink_socket(nf_sock.id);
         netfilter_drain_ns(ns_id);
+    }
+
+    #[test]
+    fn netlink_passcred_and_bpf_filter_support() {
+        struct PrefixFilter(u8);
+        impl net::SocketBpfFilter for PrefixFilter {
+            fn filter_packet(&self, pkt: &[u8], _meta: &net::BpfPktMeta) -> usize {
+                if pkt.first().copied() == Some(self.0) {
+                    pkt.len()
+                } else {
+                    0
+                }
+            }
+        }
+
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("netns");
+        let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_KOBJECT_UEVENT, 0)
+            .expect("create uevent sock");
+        assert!(!sock.passcred());
+        sock.set_passcred(true);
+        assert!(sock.passcred());
+        assert!(!sock.detach_bpf_filter());
+
+        sock.bind(0, UEVENT_MCAST_GROUP_BIT, 123).expect("bind");
+        sock.set_bpf_filter(Arc::new(PrefixFilter(b'a')));
+
+        // Dropped by filter ('r' != 'a').
+        broadcast_netlink_group(
+            NETLINK_KOBJECT_UEVENT,
+            ns.id().0,
+            UEVENT_MCAST_GROUP_BIT,
+            b"remove@/devices/test\0",
+        );
+        assert!(sock.peek_message_len().is_none());
+
+        // Accepted by filter ('a' == 'a').
+        broadcast_netlink_group(
+            NETLINK_KOBJECT_UEVENT,
+            ns.id().0,
+            UEVENT_MCAST_GROUP_BIT,
+            b"add@/devices/test\0",
+        );
+        let got = sock
+            .recv_with_commit(false, |b, grp| Ok((b.to_vec(), grp)))
+            .expect("filtered message received");
+        assert_eq!(got.0, b"add@/devices/test\0");
+        assert_eq!(got.1, UEVENT_MCAST_GROUP_BIT);
+
+        assert!(sock.detach_bpf_filter());
+        assert!(!sock.detach_bpf_filter());
+        close_netlink_socket(sock.id);
     }
 }
