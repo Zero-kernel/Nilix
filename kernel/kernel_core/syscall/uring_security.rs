@@ -1943,8 +1943,12 @@ pub struct IoUringState {
     /// providing an atomic lock-free handoff with O(1) stack depth and no lost wakeups.
     completion_drain_state: AtomicU8,
     /// Authoritative shadow of `RING_OFF_SQ_FLAGS` so `IORING_SQ_NEED_WAKEUP` and
-    /// `IORING_SQ_CQ_OVERFLOW` updates never race on read-modify-write.
+    /// `IORING_SQ_CQ_OVERFLOW` reads stay lock-free on hot paths.
     sq_flags_shadow: AtomicU32,
+    /// Leaf lock serializing `sq_flags_shadow` mutation with publication into
+    /// the mapped `RING_OFF_SQ_FLAGS` word so concurrent SQPOLL/overflow flag
+    /// updates cannot overwrite each other out of order.
+    sq_flags_lock: spin::Mutex<()>,
     /// Software CQ overflow FIFO ensuring `IORING_FEAT_NODROP` never drops
     /// completions while the shared CQ ring is full (guarded by `submit_lock`).
     cq_overflow: spin::Mutex<mm::AdmittedDeque<(u64, i32, u32)>>,
@@ -2083,6 +2087,7 @@ impl IoUringState {
 
     #[inline]
     fn update_sq_flag_bit(&self, bit: u32, set: bool) {
+        let _guard = self.sq_flags_lock.lock();
         let next = if set {
             self.sq_flags_shadow.fetch_or(bit, Ordering::AcqRel) | bit
         } else {
@@ -6609,6 +6614,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         } else {
             0
         }),
+        sq_flags_lock: spin::Mutex::new(()),
         cq_overflow: spin::Mutex::new(mm::AdmittedDeque::new(mm::HeapClass::CoreProcess)),
         sqpoll_quota_held: sqpoll_quota.map_or(false, SqpollQuotaGuard::into_held),
         sqpoll_ctrl: sqpoll_ctrl.clone(),
@@ -17772,6 +17778,7 @@ mod uring_wave4_tests {
             )),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
+            sq_flags_lock: spin::Mutex::new(()),
             cq_overflow: spin::Mutex::new(mm::AdmittedDeque::new(mm::HeapClass::CoreProcess)),
             sqpoll_quota_held: false,
             sqpoll_ctrl: None,
@@ -18753,6 +18760,15 @@ mod uring_wave4_tests {
         );
         assert_eq!(state.cq_overflow.lock().len(), 3);
 
+        // Simulate SQPOLL setting NEED_WAKEUP while CQ overflow is active;
+        // flushing the overflow queue must clear only CQ_OVERFLOW and leave
+        // NEED_WAKEUP published in both shadow and mapped SQ flags.
+        state.set_sq_need_wakeup(true);
+        assert_eq!(
+            state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
+            Some(IORING_SQ_CQ_OVERFLOW | IORING_SQ_NEED_WAKEUP)
+        );
+
         // Drain first 4 from CQ ring -> flush_cq_overflow moves the 3 buffered CQEs in FIFO order.
         for expected in 1u64..=4 {
             assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
@@ -18763,6 +18779,11 @@ mod uring_wave4_tests {
             state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
             0,
             "N-16: IORING_SQ_CQ_OVERFLOW must clear once overflow queue empties"
+        );
+        assert_eq!(
+            state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
+            Some(IORING_SQ_NEED_WAKEUP),
+            "serialized SQ flag update must preserve IORING_SQ_NEED_WAKEUP when clearing overflow"
         );
         for expected in 5u64..=7 {
             assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));

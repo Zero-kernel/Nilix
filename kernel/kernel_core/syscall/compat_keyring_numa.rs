@@ -2579,8 +2579,6 @@ pub(crate) fn cleanup_process_keyrings(
     if !KEYRING_ANY_CREATED.load(Ordering::Acquire) {
         return;
     }
-    let session_still_used = old_session_keyring > 0
-        && crate::process::any_live_process_uses_session_keyring(old_session_keyring, pid);
     let mut store = KEYRING_STORE.lock();
     let mut dirty = false;
 
@@ -2615,9 +2613,13 @@ pub(crate) fn cleanup_process_keyrings(
         }
     }
 
-    // Release session keyring root flag if no other live process references it,
-    // letting reachability from any remaining bindings/links govern its lifetime.
-    if old_session_keyring > 0 && !session_still_used {
+    // Check live session references WHILE holding KEYRING_STORE (lock order:
+    // KEYRING_STORE -> PROCESS_TABLE -> PCB) so a concurrent
+    // KEYCTL_JOIN_SESSION_KEYRING cannot join and publish `old_session_keyring`
+    // between the scan and root release / GC.
+    if old_session_keyring > 0
+        && !crate::process::any_live_process_uses_session_keyring(old_session_keyring, pid)
+    {
         if let Some(k) = store.find_key_mut(old_session_keyring) {
             k.is_root = false;
             dirty = true;
@@ -2633,6 +2635,12 @@ fn set_caller_session_keyring(pid: ProcessId, serial: i32) {
     let _ = crate::process::with_process_ref(pid, |process| {
         process.lock().session_keyring = serial;
     });
+}
+
+fn swap_caller_session_keyring(pid: ProcessId, serial: i32) -> Option<i32> {
+    crate::process::with_process_ref(pid, |process| {
+        core::mem::replace(&mut process.lock().session_keyring, serial)
+    })
 }
 
 fn resolve_ring_serial(
@@ -2685,7 +2693,10 @@ fn resolve_ring_serial(
                 "_ses",
             )?;
             caller.session_keyring = serial;
-            Ok((serial, Some(serial)))
+            // Publish under KEYRING_STORE so concurrent exit/join scans always
+            // observe this binding before the lock is released.
+            set_caller_session_keyring(caller.pid, serial);
+            Ok((serial, None))
         }
         KEY_SPEC_USER_KEYRING | KEY_SPEC_USER_SESSION_KEYRING => Ok((
             store.ensure_special_ring(
@@ -3284,7 +3295,7 @@ pub(super) fn sys_keyctl(
             };
             let serial = {
                 let mut store = KEYRING_STORE.lock();
-                if let Some(ref name) = req_name {
+                let serial = if let Some(ref name) = req_name {
                     // Join existing accessible named keyring if present; otherwise create it.
                     let existing = store
                         .keys
@@ -3322,20 +3333,27 @@ pub(super) fn sys_keyctl(
                         caller.host_uid,
                         "_ses",
                     )?
+                };
+                // Publish `proc.session_keyring` AND check/release the displaced
+                // session keyring atomically under KEYRING_STORE (lock order:
+                // KEYRING_STORE -> PROCESS_TABLE -> PCB) so a concurrent join
+                // or exit cannot race with `gc_dead_keys`.
+                let prev_session = swap_caller_session_keyring(caller.pid, serial)
+                    .unwrap_or(caller.session_keyring);
+                if prev_session > 0
+                    && prev_session != serial
+                    && !crate::process::any_live_process_uses_session_keyring(
+                        prev_session,
+                        caller.pid,
+                    )
+                {
+                    if let Some(k) = store.find_key_mut(prev_session) {
+                        k.is_root = false;
+                    }
+                    store.gc_dead_keys();
                 }
+                serial
             };
-            let prev_session = caller.session_keyring;
-            set_caller_session_keyring(caller.pid, serial);
-            if prev_session > 0
-                && prev_session != serial
-                && !crate::process::any_live_process_uses_session_keyring(prev_session, caller.pid)
-            {
-                let mut store = KEYRING_STORE.lock();
-                if let Some(k) = store.find_key_mut(prev_session) {
-                    k.is_root = false;
-                }
-                store.gc_dead_keys();
-            }
             Ok(serial as usize)
         }
         KEYCTL_UPDATE => {
@@ -3649,7 +3667,7 @@ pub(super) fn sys_keyctl(
         }
         KEYCTL_INVALIDATE => {
             let id = arg2 as i32;
-            let clear_session = {
+            {
                 let mut store = KEYRING_STORE.lock();
                 let serial = if id == KEY_SPEC_SESSION_KEYRING {
                     if caller.session_keyring > 0 {
@@ -3682,11 +3700,10 @@ pub(super) fn sys_keyctl(
                         j += 1;
                     }
                 }
+                if serial == caller.session_keyring {
+                    set_caller_session_keyring(caller.pid, 0);
+                }
                 store.gc_dead_keys();
-                serial == caller.session_keyring
-            };
-            if clear_session {
-                set_caller_session_keyring(caller.pid, 0);
             }
             Ok(0)
         }
