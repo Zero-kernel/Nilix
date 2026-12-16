@@ -53,6 +53,8 @@ GPT_TYPE_LINUX_FS = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 # Pre-installed persistent disk geometry (P1 rolling kernel architecture):
 #   256 MiB FAT32 ESP (default retention: 5 generations) + 256 MiB Ext3 JBD2 rootfs.
 #   Legacy 48 MiB ESP layout remains supported via automatic capacity degradation (keep=2).
+#   FAT32 requires >= 65,525 data clusters (36 MiB minimum at 512-byte sectors).
+MIN_ESP_MB = 36
 LEGACY_ESP_MB = 48
 INSTALLED_ESP_MB = 256
 INSTALLED_ROOT_MB = 256
@@ -263,8 +265,8 @@ def build_installed_esp_image(
     if not (mformat and mmd and mcopy):
         raise RuntimeError("mtools (mformat, mmd, mcopy) not found in PATH")
 
-    if size_mb < 32:
-        raise ValueError(f"ESP size must be >= 32 MiB, got {size_mb}")
+    if size_mb < MIN_ESP_MB:
+        raise ValueError(f"ESP size must be >= {MIN_ESP_MB} MiB for compliant FAT32, got {size_mb}")
     size_bytes = size_mb * 1024 * 1024
     with esp_img.open("wb") as f:
         f.truncate(size_bytes)
@@ -803,8 +805,8 @@ def build_all_release_images(
     reuse_prebuilt_dist: bool = False,
     esp_mb: int = INSTALLED_ESP_MB,
 ) -> dict[str, object]:
-    if esp_mb < 32:
-        raise ValueError(f"--esp-mb must be >= 32, got {esp_mb}")
+    if esp_mb < MIN_ESP_MB:
+        raise ValueError(f"--esp-mb must be >= {MIN_ESP_MB} for compliant FAT32, got {esp_mb}")
     ver = build_live_iso.validate_release_version(version)
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"

@@ -420,8 +420,17 @@ class NkpkgTests(unittest.TestCase):
 
 class RollingImageBuilderTests(unittest.TestCase):
     def test_esp_defaults_and_retention_policy(self) -> None:
+        self.assertEqual(build_release_images.MIN_ESP_MB, 36)
         self.assertEqual(build_release_images.INSTALLED_ESP_MB, 256)
         self.assertEqual(build_release_images.LEGACY_ESP_MB, 48)
+        with tempfile.TemporaryDirectory(prefix="nilix-esp-min-") as td:
+            td_p = Path(td)
+            dummy = td_p / "dummy"
+            dummy.write_bytes(b"x")
+            with self.assertRaises(ValueError):
+                build_release_images.build_installed_esp_image(
+                    td_p / "tiny.img", dummy, dummy, dummy, size_mb=32, build_epoch=1765843200
+                )
         self.assertEqual(build_release_images.keep_generations_for_esp_mb(48), 2)
         self.assertEqual(build_release_images.keep_generations_for_esp_mb(127), 2)
         self.assertEqual(build_release_images.keep_generations_for_esp_mb(128), 3)
