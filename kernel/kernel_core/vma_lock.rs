@@ -811,6 +811,9 @@ pub struct MmLock {
     /// Transitions from null to non-null at most once while `self.inner` is
     /// exclusively held in process context; freed only in `Drop for MmLock`.
     vma_table: AtomicPtr<VmaLockTable>,
+    /// Lock-free Release/Acquire mirror of `MmState::mm_exec_gen`, published
+    /// automatically whenever a mutable `MmLockGuard` drops.
+    exec_gen: AtomicU64,
 }
 
 impl Drop for MmLock {
@@ -828,10 +831,19 @@ impl Drop for MmLock {
 
 impl MmLock {
     pub fn new(state: MmState) -> Self {
+        let exec_gen = state.mm_exec_gen;
         Self {
             inner: OwnerCpuMutex::new(state),
             vma_table: AtomicPtr::new(ptr::null_mut()),
+            exec_gen: AtomicU64::new(exec_gen),
         }
+    }
+
+    /// Lock-free read of `MmState::mm_exec_gen` (synchronized with every
+    /// `execve` update published on `MmLockGuard::drop`).
+    #[inline]
+    pub fn exec_gen(&self) -> u64 {
+        self.exec_gen.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1062,6 +1074,9 @@ impl Drop for MmLockGuard<'_> {
         if !self.write_active {
             return;
         }
+        self.mm
+            .exec_gen
+            .store(self.guard.mm_exec_gen, Ordering::Release);
         if self.table_quiesced {
             if let Some(table) = self.mm.vma_table() {
                 if self.needs_republish {

@@ -1330,17 +1330,20 @@ pub(super) fn sys_mq_getsetattr_fast_on_cpu(
     Some(Ok(0))
 }
 
-/// Fast-leaf `mq_notify(244)` via `files_ptr` (zero `Arc` clone/drop + `on_cpu` usercopy).
+/// Fast-leaf `mq_notify(244)` via `files_ptr` (zero `PROCESS_TABLE` / `Arc` clone / `MmLock`).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sys_mq_notify_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     files_ptr: usize,
+    tg_ptr: usize,
+    proc_ptr: usize,
     tgid: usize,
     mqdes: i32,
     sevp: *const u8,
 ) -> Option<SyscallResult> {
-    if files_ptr == 0 || mqdes < 0 {
+    if files_ptr == 0 || tg_ptr == 0 || proc_ptr == 0 || mqdes < 0 {
         return None;
     }
     let ev: Option<SigEvent> = if sevp.is_null() {
@@ -1353,17 +1356,20 @@ pub(super) fn sys_mq_notify_fast_on_cpu(
         // lint-repr-c-copy: allow (SigEvent is 64B Linux ABI struct)
         Some(unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<SigEvent>()) })
     };
-    // Snapshot signal identity BEFORE acquiring the files lock (canonical lock order).
-    let sig_id = crate::process::process_signal_identity(pid)?;
+    // Lock-free ThreadGroup::id() read; only touch proc_ptr (without PROCESS_TABLE
+    // or MmLock) when registering a new notification (`ev.is_some()`).
+    let group_id = unsafe { crate::process::thread_group_id_from_ptr(tg_ptr) };
+    let mm_exec_gen = if ev.is_some() {
+        unsafe { crate::process::mm_exec_gen_from_proc_ptr(proc_ptr) }
+    } else {
+        0
+    };
     let res = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let desc = files.get_fd_direct(mqdes)?;
             let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
             let mq = mq_file.mq.as_ref()?;
-            Some(
-                mq.set_notify(tgid, sig_id.group_id, sig_id.mm_exec_gen, ev)
-                    .map(|()| 0),
-            )
+            Some(mq.set_notify(tgid, group_id, mm_exec_gen, ev).map(|()| 0))
         })
     }?;
     Some(res)

@@ -884,13 +884,18 @@ pub(super) fn alarm_remaining_secs(remaining_ns: u64) -> usize {
 /// sys_alarm - set a one-shot `SIGALRM` delivery timer in seconds (syscall 37, N2.6b).
 pub(super) fn sys_alarm(seconds: u32) -> SyscallResult {
     let tgid = current_tgid()?;
-    sys_alarm_with_tgid(tgid, seconds)
+    sys_alarm_with_tgid(tgid, None, seconds)
 }
 
 #[inline]
-pub(super) fn sys_alarm_with_tgid(tgid: ProcessId, seconds: u32) -> SyscallResult {
+pub(super) fn sys_alarm_with_tgid(
+    tgid: ProcessId,
+    group_id: Option<u64>,
+    seconds: u32,
+) -> SyscallResult {
     let value_ns = (seconds as u64).saturating_mul(1_000_000_000);
-    let (_prev_iv, prev_rem) = crate::time::set_real_itimer(tgid, 0, value_ns)?;
+    let (_prev_iv, prev_rem) =
+        crate::time::set_real_itimer_with_group(tgid, group_id, 0, value_ns)?;
     Ok(alarm_remaining_secs(prev_rem))
 }
 
@@ -944,12 +949,13 @@ pub(super) fn sys_setitimer(
     } else {
         0
     };
-    sys_setitimer_with_tgid(tgid, which, new_value, old_value)
+    sys_setitimer_with_tgid(tgid, None, which, new_value, old_value)
 }
 
 #[inline]
 pub(super) fn sys_setitimer_with_tgid(
     tgid: ProcessId,
+    group_id: Option<u64>,
     which: i32,
     new_value: *const ITimerVal,
     old_value: *mut ITimerVal,
@@ -981,7 +987,9 @@ pub(super) fn sys_setitimer_with_tgid(
     }
 
     let (prev_iv, prev_rem) = match which {
-        ITIMER_REAL => crate::time::set_real_itimer(tgid, interval_ns, value_ns)?,
+        ITIMER_REAL => {
+            crate::time::set_real_itimer_with_group(tgid, group_id, interval_ns, value_ns)?
+        }
         ITIMER_VIRTUAL | ITIMER_PROF => {
             if value_ns != 0 || interval_ns != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
@@ -1018,11 +1026,13 @@ pub(super) fn sys_timer_create(
     verify_user_memory(timerid_out as *const u8, core::mem::size_of::<i32>(), true)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (tgid, owning_ns) = {
+    let (tgid, group_id, mm_exec_gen, owning_ns) = {
         let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
         (
             proc.tgid,
+            proc.thread_group.id(),
+            proc.mm.exec_gen(),
             crate::pid_namespace::owning_namespace(&proc.pid_ns_chain),
         )
     };
@@ -1088,7 +1098,13 @@ pub(super) fn sys_timer_create(
         }
     };
 
-    let id = crate::time::create_posix_timer(tgid, clock, notify)?;
+    let id = crate::time::create_posix_timer_with_identity(
+        tgid,
+        group_id,
+        Some(mm_exec_gen),
+        clock,
+        notify,
+    )?;
     if copy_to_user(timerid_out as *mut u8, &id.to_ne_bytes()).is_err() {
         let _ = crate::time::delete_posix_timer(tgid, id);
         return Err(SyscallError::EFAULT);

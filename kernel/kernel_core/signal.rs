@@ -2581,7 +2581,7 @@ fn send_signal_inner_with_arc(
                 }
             }
             if let Some(exp_mm_exec_gen) = pin.expected_mm_exec_gen {
-                if proc.mm.lock().mm_exec_gen != exp_mm_exec_gen {
+                if proc.mm.exec_gen() != exp_mm_exec_gen {
                     return Err(SignalError::NoSuchProcess);
                 }
             }
@@ -3280,6 +3280,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
     let next_gen = process::next_mm_exec_gen();
     assert_ne!(next_gen, mm_exec_gen);
     proc_arc.lock().mm.lock().mm_exec_gen = next_gen;
+    assert_eq!(proc_arc.lock().mm.exec_gen(), next_gen);
 
     let stale_after_exec = send_signal_inner_with_arc(
         88_100,

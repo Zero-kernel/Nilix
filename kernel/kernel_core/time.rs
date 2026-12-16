@@ -1120,6 +1120,9 @@ pub(crate) fn compute_timer_deadline_ns(
 
 /// Read the current `ITIMER_REAL` `(interval_ns, remaining_ns)` for `tgid`.
 pub(crate) fn get_real_itimer(tgid: crate::process::ProcessId) -> (u64, u64) {
+    if ACTIVE_TIMERS.load(Ordering::Acquire) == 0 {
+        return (0, 0);
+    }
     let now = monotonic_ns();
     let reg = TIMER_REGISTRY.lock();
     match reg.itimers.iter().find(|e| e.tgid == tgid) {
@@ -1135,12 +1138,29 @@ pub(crate) fn set_real_itimer(
     interval_ns: u64,
     value_ns: u64,
 ) -> Result<(u64, u64), crate::syscall::SyscallError> {
+    set_real_itimer_with_group(tgid, None, interval_ns, value_ns)
+}
+
+/// Fast-path `ITIMER_REAL` setter accepting an optional pre-captured `group_id`
+/// (from `FastLeafSlot::thread_group_ptr()`) and bypassing both identity lookup
+/// and `TIMER_REGISTRY` when disarming with no active timers.
+pub(crate) fn set_real_itimer_with_group(
+    tgid: crate::process::ProcessId,
+    group_id_opt: Option<u64>,
+    interval_ns: u64,
+    value_ns: u64,
+) -> Result<(u64, u64), crate::syscall::SyscallError> {
+    if value_ns == 0 && ACTIVE_TIMERS.load(Ordering::Acquire) == 0 {
+        return Ok((0, 0));
+    }
     let now = monotonic_ns();
-    // Snapshot non-reusable thread-group identity BEFORE acquiring TIMER_REGISTRY
-    // (canonical lock order: never acquire PCB lock under TIMER_REGISTRY).
-    let group_id = crate::process::process_signal_identity(tgid)
-        .map(|id| id.group_id)
-        .unwrap_or(0);
+    // Only resolve thread-group identity when arming (`value_ns != 0`), and
+    // never acquire `MmLock` (ITIMER_REAL survives execve and pins group_id only).
+    let group_id = if value_ns == 0 {
+        0
+    } else {
+        group_id_opt.unwrap_or_else(|| crate::process::process_group_id(tgid).unwrap_or(0))
+    };
     let new_expiry = if value_ns == 0 {
         None
     } else {
@@ -1192,6 +1212,18 @@ pub(crate) fn create_posix_timer(
     let (group_id, mm_exec_gen) = crate::process::process_signal_identity(tgid)
         .map(|id| (id.group_id, Some(id.mm_exec_gen)))
         .unwrap_or((0, None));
+    create_posix_timer_with_identity(tgid, group_id, mm_exec_gen, clock, notify_opt)
+}
+
+/// Create a POSIX per-process timer with pre-captured `(group_id, mm_exec_gen)`
+/// to avoid a redundant `PROCESS_TABLE` + PCB lock roundtrip in `sys_timer_create`.
+pub(crate) fn create_posix_timer_with_identity(
+    tgid: crate::process::ProcessId,
+    group_id: u64,
+    mm_exec_gen: Option<u64>,
+    clock: TimerClock,
+    notify_opt: Option<PosixTimerNotify>,
+) -> Result<i32, crate::syscall::SyscallError> {
     let mut reg = TIMER_REGISTRY.lock();
     let owned = reg.posix.iter().filter(|e| e.tgid == tgid).count();
     if owned >= MAX_POSIX_TIMERS_PER_PROCESS {

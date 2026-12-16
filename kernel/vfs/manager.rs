@@ -152,6 +152,7 @@ fn try_join_two(prefix: &str, rest: &str) -> Result<String, FsError> {
 /// Pure host-ID DAC decision using explicit capabilities (`CAP_DAC_OVERRIDE` /
 /// `CAP_DAC_READ_SEARCH`) rather than an implicit `uid == 0` bypass (N-5).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn permission_bits_allow_with_caps(
     fsuid: u32,
     fsgid: u32,
@@ -229,7 +230,21 @@ pub(crate) fn permission_bits_allow_dac(
     can_dac_read_search: bool,
     is_dir: bool,
 ) -> bool {
-    if permission_bits_allow_strict(
+    // N-5: Never treat bare `uid == 0` as an unconditional DAC bypass; honor
+    // explicit `CAP_DAC_READ_SEARCH` and `CAP_DAC_OVERRIDE` matching Linux
+    // `generic_permission`. Check capability fast-paths first (pure boolean
+    // disjunction with strict DAC below) to avoid owner/group/supplementary
+    // scans on privileged root-with-caps paths.
+    if is_dir {
+        if can_dac_override || (!need_write && can_dac_read_search) {
+            return true;
+        }
+    } else if (!need_write && !need_exec && can_dac_read_search)
+        || (can_dac_override && (!need_exec || (perm & 0o111) != 0))
+    {
+        return true;
+    }
+    permission_bits_allow_strict(
         fsuid,
         fsgid,
         supplementary,
@@ -239,25 +254,7 @@ pub(crate) fn permission_bits_allow_dac(
         need_read,
         need_write,
         need_exec,
-    ) {
-        return true;
-    }
-    // N-5: Never treat bare `uid == 0` as an unconditional DAC bypass; honor
-    // explicit `CAP_DAC_READ_SEARCH` and `CAP_DAC_OVERRIDE` matching Linux
-    // `generic_permission`.
-    if is_dir {
-        if !need_write && can_dac_read_search {
-            return true;
-        }
-        return can_dac_override;
-    }
-    if !need_write && !need_exec && can_dac_read_search {
-        return true;
-    }
-    if need_exec && (perm & 0o111) == 0 {
-        return false;
-    }
-    can_dac_override
+    )
 }
 
 /// Global VFS registry; namespace identities own tables through their destruction hook.
