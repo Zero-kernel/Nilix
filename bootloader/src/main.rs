@@ -925,27 +925,37 @@ fn read_bounded_file(root_dir: &mut Directory, rel_path: &str, max_size: usize) 
     FileReadOutcome::Ok(data)
 }
 
-fn write_small_file(root_dir: &mut Directory, rel_path: &str, payload: &[u8]) -> bool {
+enum TriesWriteOutcome {
+    Persisted,
+    ReadOnlyMedia,
+    Failed(Status),
+}
+
+fn write_small_file(
+    root_dir: &mut Directory,
+    rel_path: &str,
+    payload: &[u8],
+) -> Result<(), Status> {
     let mut path_buf = [0u16; 64];
-    let Ok(path) = CStr16::from_str_with_buf(rel_path, &mut path_buf) else {
-        return false;
-    };
+    let path = CStr16::from_str_with_buf(rel_path, &mut path_buf)
+        .map_err(|_| Status::INVALID_PARAMETER)?;
     // Delete any existing file first so shorter updates never leave trailing bytes on FAT32.
-    if let Ok(existing) = root_dir.open(path, FileMode::ReadWrite, FileAttribute::empty()) {
-        if existing.delete().is_err() {
-            return false;
+    match root_dir.open(path, FileMode::ReadWrite, FileAttribute::empty()) {
+        Ok(existing) => {
+            existing.delete().map_err(|e| e.status())?;
         }
+        Err(err) if err.status() == Status::NOT_FOUND => {}
+        Err(err) => return Err(err.status()),
     }
-    let Ok(created) = root_dir.open(path, FileMode::CreateReadWrite, FileAttribute::empty()) else {
-        return false;
+    let created = root_dir
+        .open(path, FileMode::CreateReadWrite, FileAttribute::empty())
+        .map_err(|e| e.status())?;
+    let mut reg = match created.into_type().map_err(|e| e.status())? {
+        FileType::Regular(f) => f,
+        _ => return Err(Status::UNSUPPORTED),
     };
-    let Ok(FileType::Regular(mut reg)) = created.into_type() else {
-        return false;
-    };
-    if reg.write(payload).is_err() {
-        return false;
-    }
-    reg.flush().is_ok()
+    reg.write(payload).map_err(|e| e.status())?;
+    reg.flush().map_err(|e| e.status())
 }
 
 fn read_boot_tries_from_volume(root_dir: &mut Directory) -> BootTriesState {
@@ -971,24 +981,39 @@ fn read_boot_tries_from_volume(root_dir: &mut Directory) -> BootTriesState {
 /// Durable best-effort persistence of `\loader\boot-tries.cfg` on a writable ESP.
 /// Copies any valid existing state to `\loader\boot-tries.cfg.bak` BEFORE replacing
 /// the primary file so an interrupted write never resets exhausted retry counters.
-/// Silently returns `false` on read-only media (e.g. El Torito Live ISO).
-fn write_boot_tries_to_volume(root_dir: &mut Directory, state: &BootTriesState) -> bool {
+/// Explicitly distinguishes read-only media (`WRITE_PROTECTED` / `ACCESS_DENIED`)
+/// from writable-ESP errors (`VOLUME_FULL`, I/O failure) so callers can fail over
+/// to `known_good` instead of looping a failing staged kernel indefinitely.
+fn write_boot_tries_to_volume(
+    root_dir: &mut Directory,
+    state: &BootTriesState,
+) -> TriesWriteOutcome {
     let serialized = state.serialize();
     let payload = serialized.as_bytes();
     if payload.is_empty() || payload.len() > MAX_BOOT_TRIES_SIZE {
-        return false;
+        return TriesWriteOutcome::Failed(Status::INVALID_PARAMETER);
     }
+    let classify = |st: Status| -> TriesWriteOutcome {
+        if st == Status::WRITE_PROTECTED || st == Status::ACCESS_DENIED {
+            TriesWriteOutcome::ReadOnlyMedia
+        } else {
+            TriesWriteOutcome::Failed(st)
+        }
+    };
     // Preserve the previous valid primary state in `.bak` before deleting primary.
     if let FileReadOutcome::Ok(prev_bytes) =
         read_bounded_file(root_dir, "loader\\boot-tries.cfg", MAX_BOOT_TRIES_SIZE)
     {
-        if BootTriesState::parse_strict(&prev_bytes).is_some()
-            && !write_small_file(root_dir, "loader\\boot-tries.cfg.bak", &prev_bytes)
-        {
-            return false;
+        if BootTriesState::parse_strict(&prev_bytes).is_some() {
+            if let Err(st) = write_small_file(root_dir, "loader\\boot-tries.cfg.bak", &prev_bytes) {
+                return classify(st);
+            }
         }
     }
-    write_small_file(root_dir, "loader\\boot-tries.cfg", payload)
+    match write_small_file(root_dir, "loader\\boot-tries.cfg", payload) {
+        Ok(()) => TriesWriteOutcome::Persisted,
+        Err(st) => classify(st),
+    }
 }
 
 fn parse_and_apply_boot_config(
@@ -2130,14 +2155,24 @@ fn load_and_verify_kernel_bytes(
     if elf.header.pt1.magic != [0x7f, 0x45, 0x4c, 0x46] {
         return Err("invalid ELF magic");
     }
+    if elf.header.pt1.class() != xmas_elf::header::Class::SixtyFour {
+        return Err("ELF is not 64-bit");
+    }
 
-    // Validate program header table and all high-half PT_LOAD segment bounds
-    // BEFORE accepting this candidate so a truncated/corrupt kernel fails over
-    // cleanly instead of panicking during segment loading.
+    // Validate program header table entry size, alignment, and bounds BEFORE
+    // calling `program_iter()` (prevents panics inside `xmas_elf`/`zero::read`).
     let ph_off =
         usize::try_from(elf.header.pt2.ph_offset()).map_err(|_| "ELF ph_offset overflow")?;
     let ph_size = usize::from(elf.header.pt2.ph_entry_size());
     let ph_count = usize::from(elf.header.pt2.ph_count());
+    let expected_ph_size = core::mem::size_of::<xmas_elf::program::ProgramHeader64>();
+    let expected_ph_align = core::mem::align_of::<xmas_elf::program::ProgramHeader64>();
+    if ph_size != expected_ph_size
+        || !ph_off.is_multiple_of(expected_ph_align)
+        || !(data.as_ptr() as usize + ph_off).is_multiple_of(expected_ph_align)
+    {
+        return Err("ELF program header table layout incompatible");
+    }
     let ph_table_bytes = ph_size
         .checked_mul(ph_count)
         .ok_or("ELF program header table size overflow")?;
@@ -2205,6 +2240,105 @@ fn load_and_verify_kernel_bytes(
         .ok_or("ELF kernel allocation bytes overflow")?;
     if alloc_bytes as u64 >= KERNEL_PHYS_WINDOW_END {
         return Err("ELF kernel image exceeds high-half physical window");
+    }
+
+    // Validate the declared section header table, string table, and `.rela.dyn`
+    // relocation data BEFORE accepting the candidate so `apply_rela_dyn_relocations`
+    // cannot panic on a partially copied kernel when KASLR applies a nonzero slide.
+    let sh_count = usize::from(elf.header.pt2.sh_count());
+    let sh_off =
+        usize::try_from(elf.header.pt2.sh_offset()).map_err(|_| "ELF sh_offset overflow")?;
+    let sh_size = usize::from(elf.header.pt2.sh_entry_size());
+    if sh_count > 0 || sh_off > 0 {
+        let expected_sh_size: usize = 64; // sizeof(Elf64_Shdr)
+        let expected_sh_align: usize = 8; // alignof(Elf64_Shdr)
+        if sh_count == 0
+            || sh_size != expected_sh_size
+            || !sh_off.is_multiple_of(expected_sh_align)
+            || !(data.as_ptr() as usize + sh_off).is_multiple_of(expected_sh_align)
+        {
+            return Err("ELF section header table layout incompatible");
+        }
+        let sh_table_bytes = sh_size
+            .checked_mul(sh_count)
+            .ok_or("ELF section header table size overflow")?;
+        let sh_end = sh_off
+            .checked_add(sh_table_bytes)
+            .ok_or("ELF section header table end overflow")?;
+        if sh_end > data.len() {
+            return Err("ELF section header table truncated");
+        }
+        let sh_str_idx = usize::from(elf.header.pt2.sh_str_index());
+        if sh_str_idx >= sh_count {
+            return Err("ELF sh_str_index out of bounds");
+        }
+        let str_sh = elf
+            .section_header(sh_str_idx as u16)
+            .map_err(|_| "ELF section string table unreadable")?;
+        let str_end = str_sh
+            .offset()
+            .checked_add(str_sh.size())
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("ELF section string table bounds overflow")?;
+        if str_end > data.len() {
+            return Err("ELF section string table truncated");
+        }
+
+        let mut found_rela_dyn = false;
+        for sh in elf.section_iter() {
+            let Ok(name) = sh.get_name(&elf) else {
+                continue;
+            };
+            if name == ".rela.dyn" {
+                found_rela_dyn = true;
+                let rela_end = sh
+                    .offset()
+                    .checked_add(sh.size())
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("ELF .rela.dyn bounds overflow")?;
+                if rela_end > data.len() {
+                    return Err("ELF .rela.dyn section truncated");
+                }
+                let rela_size =
+                    usize::try_from(sh.size()).map_err(|_| "ELF .rela.dyn size overflow")?;
+                let rela_entry_sz = core::mem::size_of::<xmas_elf::sections::Rela<u64>>();
+                let rela_align = core::mem::align_of::<xmas_elf::sections::Rela<u64>>();
+                let rela_off =
+                    usize::try_from(sh.offset()).map_err(|_| "ELF .rela.dyn offset overflow")?;
+                if !rela_size.is_multiple_of(rela_entry_sz)
+                    || !(data.as_ptr() as usize + rela_off).is_multiple_of(rela_align)
+                {
+                    return Err("ELF .rela.dyn layout incompatible");
+                }
+                let SectionData::Rela64(relas) =
+                    sh.get_data(&elf).map_err(|_| "ELF .rela.dyn unreadable")?
+                else {
+                    return Err("ELF .rela.dyn unexpected format");
+                };
+                for rela in relas {
+                    if rela.get_type() != 8 {
+                        return Err("ELF .rela.dyn contains unsupported relocation type");
+                    }
+                    let va = rela.get_offset();
+                    let off = va
+                        .checked_sub(min_addr)
+                        .ok_or("ELF .rela.dyn target below kernel base")?;
+                    if off.checked_add(8).is_none_or(|end| end > kernel_span) {
+                        return Err("ELF .rela.dyn target exceeds kernel image bounds");
+                    }
+                }
+                break;
+            }
+        }
+        #[cfg(feature = "kaslr")]
+        if !found_rela_dyn {
+            return Err("ELF missing .rela.dyn required for PIE/KASLR");
+        }
+        #[cfg(not(feature = "kaslr"))]
+        let _ = found_rela_dyn;
+    } else {
+        #[cfg(feature = "kaslr")]
+        return Err("ELF missing section headers required for PIE/KASLR");
     }
 
     Ok(data)
@@ -2600,30 +2734,50 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
             // Decrement and persist boot-try counter before attempting a staged boot.
             // Prune obsolete volume IDs first and confirm the decrement was recorded.
+            // If persistence fails on a writable ESP (e.g. VOLUME_FULL or I/O error),
+            // refuse to boot the uncounted staged kernel and fail over to `known_good`.
             if let Some((ref id, new_tries)) = cand.decrement_tries {
                 let active_refs: Vec<&str> = cand.prune_ids.iter().map(String::as_str).collect();
-                if cand.fs_handle.is_none() {
+                let outcome = if cand.fs_handle.is_none() {
                     if !active_refs.is_empty() {
                         boot_tries_state.prune_to_active_ids(&active_refs);
                     }
                     let recorded = boot_tries_state.set(id, new_tries)
                         && boot_tries_state.get(id) == Some(new_tries);
-                    if recorded && write_boot_tries_to_volume(&mut root_dir, &boot_tries_state) {
-                        info!("Boot tries updated for {}: remaining={}", id, new_tries);
+                    if !recorded {
+                        TriesWriteOutcome::Failed(Status::OUT_OF_RESOURCES)
                     } else {
-                        warn!(
-                            "Could not persist \\loader\\boot-tries.cfg for {} (recorded={})",
-                            id, recorded
-                        );
+                        write_boot_tries_to_volume(&mut root_dir, &boot_tries_state)
                     }
                 } else {
                     let mut foreign_tries = read_boot_tries_from_volume(&mut root_dir);
                     if !active_refs.is_empty() {
                         foreign_tries.prune_to_active_ids(&active_refs);
                     }
-                    if foreign_tries.set(id, new_tries) && foreign_tries.get(id) == Some(new_tries)
-                    {
-                        let _ = write_boot_tries_to_volume(&mut root_dir, &foreign_tries);
+                    let recorded = foreign_tries.set(id, new_tries)
+                        && foreign_tries.get(id) == Some(new_tries);
+                    if !recorded {
+                        TriesWriteOutcome::Failed(Status::OUT_OF_RESOURCES)
+                    } else {
+                        write_boot_tries_to_volume(&mut root_dir, &foreign_tries)
+                    }
+                };
+                match outcome {
+                    TriesWriteOutcome::Persisted => {
+                        info!("Boot tries updated for {}: remaining={}", id, new_tries);
+                    }
+                    TriesWriteOutcome::ReadOnlyMedia => {
+                        warn!(
+                            "Skipping \\loader\\boot-tries.cfg update for {} on read-only media",
+                            id
+                        );
+                    }
+                    TriesWriteOutcome::Failed(st) => {
+                        error!(
+                            "Failed to persist \\loader\\boot-tries.cfg for {} ({:?}); failing over to known_good",
+                            id, st
+                        );
+                        continue;
                     }
                 }
             }

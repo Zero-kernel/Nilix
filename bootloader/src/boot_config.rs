@@ -98,19 +98,15 @@ pub struct BootTriesState {
 
 impl BootTriesState {
     /// Strict parser used to distinguish a valid persisted `boot-tries.cfg`
-    /// from an empty or corrupted file so the bootloader can fall back to
-    /// `boot-tries.cfg.bak` when primary persistence was interrupted.
+    /// from an empty, comment-only, or corrupted file so the bootloader can
+    /// fall back to `boot-tries.cfg.bak` when primary persistence was interrupted.
     pub fn parse_strict(raw: &[u8]) -> Option<Self> {
         let text = core::str::from_utf8(raw).ok()?;
         let mut out = Self::default();
-        let mut saw_header_or_entry = false;
+        let mut saw_entry = false;
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('#') {
-                saw_header_or_entry = true;
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let mut parts = line.split_ascii_whitespace();
@@ -121,9 +117,9 @@ impl BootTriesState {
             }
             let count = val_str.parse::<u8>().ok()?;
             let _ = out.set(id, count.min(MAX_BOOT_TRIES));
-            saw_header_or_entry = true;
+            saw_entry = true;
         }
-        if saw_header_or_entry {
+        if saw_entry {
             Some(out)
         } else {
             None
@@ -771,6 +767,7 @@ entry Staged Self KG
     fn boot_tries_parse_strict_rejects_corrupt_or_empty() {
         assert!(BootTriesState::parse_strict(b"").is_none());
         assert!(BootTriesState::parse_strict(b"   \n").is_none());
+        assert!(BootTriesState::parse_strict(b"# comment-only truncated header\n").is_none());
         assert!(BootTriesState::parse_strict(b"bad line extra\n").is_none());
         assert!(BootTriesState::parse_strict(b"g0042 notanumber\n").is_none());
         let ok = BootTriesState::parse_strict(b"# header\ng0042 2\n").unwrap();

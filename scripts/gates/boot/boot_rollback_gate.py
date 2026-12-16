@@ -239,8 +239,11 @@ def boot_once_qemu(
 
 
 def assert_boot_ok(scenario: str, log: str, required_substrings: list[str]) -> None:
-    if "BOOTLOADER PANIC" in log:
-        raise AssertionError(f"[{scenario}] unexpected BOOTLOADER PANIC!\n--- LOG ---\n{log}")
+    for fatal in ("BOOTLOADER PANIC", "KERNEL PANIC", "panicked at", "triple fault"):
+        if fatal in log:
+            raise AssertionError(
+                f"[{scenario}] unexpected fatal marker {fatal!r}!\n--- LOG ---\n{log}"
+            )
     if "Kernel _start entered" not in log:
         raise AssertionError(
             f"[{scenario}] control did not reach kernel (missing 'Kernel _start entered')!\n"
