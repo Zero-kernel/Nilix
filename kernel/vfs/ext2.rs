@@ -754,6 +754,8 @@ pub fn run_ext2_mutation_scratch_self_test() {
             dirty_pages_total: AtomicUsize::new(0),
             dirty_inodes: Mutex::new(Vec::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
+            nobarrier: false,
+            nojournal: false,
             _mount_lease: None,
         })
         .expect("trace ext2 filesystem");
@@ -6426,6 +6428,8 @@ pub fn run_ext2_inode_cache_self_test() {
         dirty_pages_total: AtomicUsize::new(0),
         dirty_inodes: Mutex::new(Vec::new()),
         group_desc_size: size_of::<Ext2GroupDesc>(),
+        nobarrier: false,
+        nojournal: false,
         _mount_lease: None,
     })
     .expect("synthetic ext2 filesystem");
@@ -8529,6 +8533,23 @@ impl Drop for BlockMountLease {
     }
 }
 
+/// Mount options for `ext2`/`ext3`/`ext4`.
+///
+/// Defaults preserve full JBD2 ordered-data journaling with per-transaction
+/// hardware flush barriers. Callers with `CAP_SYS_ADMIN` may opt into
+/// `nobarrier` (`barrier=0`) and/or `nojournal` (`noload`) for bulk installation
+/// onto freshly formatted media; explicit `sync()`/`umount()` still flushes all
+/// metadata home blocks and issues a real hardware durability barrier.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ext2MountOptions {
+    /// Skip intermediate per-transaction hardware flush barriers (`barrier=0` / `nobarrier`).
+    pub nobarrier: bool,
+    /// Bypass the JBD2 redo ring on a clean filesystem (`noload` / `nojournal`),
+    /// coalescing metadata post-images in `pending_checkpoint` and flushing them
+    /// directly to home blocks in sorted runs while leaving the on-disk journal clean.
+    pub nojournal: bool,
+}
+
 /// Ext2 filesystem instance
 pub struct Ext2Fs {
     fs_id: u64,
@@ -8596,6 +8617,11 @@ pub struct Ext2Fs {
     dirty_inodes: Mutex<Vec<DirtyInodeEntry>>,
     /// On-disk block group descriptor stride (32 bytes for ext2/ext3, 64 bytes for ext4 64bit).
     group_desc_size: usize,
+    /// Skip per-transaction hardware flush barriers (`-o nobarrier` / `barrier=0`).
+    nobarrier: bool,
+    /// Bypass JBD2 journal ring writes on a clean filesystem (`-o nojournal` / `noload`),
+    /// coalescing dirty metadata in `pending_checkpoint` and flushing directly to home blocks.
+    nojournal: bool,
     /// Exclusive mount lease on the backing block device (prevents double-mount
     /// split-brain corruption; released on Drop).
     _mount_lease: Option<BlockMountLease>,
@@ -8659,6 +8685,20 @@ impl Ext2Fs {
         dev: Arc<dyn BlockDevice>,
         lease_key: usize,
         parent_lease_key: usize,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::mount_with_options(
+            dev,
+            lease_key,
+            parent_lease_key,
+            Ext2MountOptions::default(),
+        )
+    }
+
+    pub fn mount_with_options(
+        dev: Arc<dyn BlockDevice>,
+        lease_key: usize,
+        parent_lease_key: usize,
+        opts: Ext2MountOptions,
     ) -> Result<Arc<Self>, FsError> {
         let mount_lease = BlockMountLease::acquire_for_device(&dev, lease_key, parent_lease_key)?;
         // Read superblock
@@ -8745,6 +8785,8 @@ impl Ext2Fs {
             dirty_pages_total: AtomicUsize::new(0),
             dirty_inodes: Mutex::new(Vec::new()),
             group_desc_size,
+            nobarrier: opts.nobarrier,
+            nojournal: opts.nojournal,
             _mount_lease: Some(mount_lease),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -8974,6 +9016,13 @@ impl Ext2Fs {
         let journal_inode = self.read_inode_raw(sb.journal_inum)?;
         let mut journal = self.load_internal_journal(&sb, &journal_inode)?;
         let active_recovery = journal.start != 0;
+        if self.nojournal && !self.dev.is_read_only() {
+            // Fail closed: never bypass journaling on a filesystem with an active
+            // or unrecovered journal that requires crash replay.
+            if active_recovery || (sb.feature_incompat & EXT3_FEATURE_INCOMPAT_RECOVER) != 0 {
+                return Err(FsError::Invalid);
+            }
+        }
         if active_recovery {
             if journal.feature_incompat & JBD2_FEATURE_INCOMPAT_ZERO_INTENT == 0 {
                 return Err(FsError::NotSupported);
@@ -8982,6 +9031,7 @@ impl Ext2Fs {
                 return Err(FsError::Invalid);
             }
         } else if !self.dev.is_read_only()
+            && !self.nojournal
             && journal.feature_incompat & JBD2_FEATURE_INCOMPAT_ZERO_INTENT == 0
         {
             let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
@@ -9109,7 +9159,7 @@ impl Ext2Fs {
         self.validate_recovery_overlay(&journal, &[], &[], None, &mut verification)?;
         let (mapping_bytes, links_verified) =
             self.validate_block_ownership_with_links(&journal, &[], &[], true)?;
-        if !active_recovery {
+        if !active_recovery && !self.nojournal {
             self.ensure_recovery_feature()?;
         }
         self.mapping_bytes.store(mapping_bytes, Ordering::Release);
@@ -9363,7 +9413,7 @@ impl Ext2Fs {
             self.validate_block_ownership(journal, merged_overlay.as_slice(), &final_post_images)?;
 
         // Pass 4: replay deduplicated D_m homes, verify on-disk state, clear journal.
-        if !active_recovery {
+        if !active_recovery && !self.nojournal {
             self.ensure_recovery_feature()?;
         }
         let merged_plan = JournalRecoveryPlan {
@@ -14513,6 +14563,17 @@ impl Ext2Fs {
         self.dev.flush().map_err(|_| FsError::Io)
     }
 
+    /// Intermediate per-transaction durability barrier, elided only when the
+    /// mount explicitly requested `-o nobarrier` / `barrier=0`. Explicit
+    /// `sync()`, `shutdown_sync()`, and `Drop` always issue a real device flush.
+    #[inline]
+    fn flush_tx_barrier(&self) -> Result<(), FsError> {
+        if self.nobarrier {
+            return Ok(());
+        }
+        self.flush_device()
+    }
+
     /// Device barrier for fsync. Transient resource exhaustion is retried
     /// a bounded number of times. No failure here poisons the mount: writes flush
     /// before they return, so a failed barrier cannot have lost pending data.
@@ -16232,6 +16293,117 @@ impl Ext2Fs {
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), JournalTxFailure> {
         let metadata_blocks = plan.metadata_blocks();
+        let block_len = self.block_size as usize;
+
+        if self.nojournal {
+            let use_staged_images = journal.tx_images.len() >= (metadata_blocks + 2) * block_len;
+            let mut homes = [0u32; JOURNAL_MAX_METADATA_BLOCKS];
+            for index in 0..metadata_blocks {
+                homes[index] =
+                    self.build_metadata_image(plan, index, scratch)
+                        .map_err(|error| JournalTxFailure {
+                            error,
+                            committed: false,
+                            poison: false,
+                        })?;
+                if use_staged_images {
+                    let dst =
+                        &mut journal.tx_images[(2 + index) * block_len..(3 + index) * block_len];
+                    dst.copy_from_slice(&scratch.block()[..block_len]);
+                }
+            }
+            if let Some((data_block, data_bytes)) = ordered_data {
+                if let Err(error) = self.write_block(data_block, data_bytes) {
+                    return Err(JournalTxFailure {
+                        error,
+                        committed: false,
+                        poison: error != FsError::NoMem,
+                    });
+                }
+            }
+            if block_len == PAGE_SIZE && use_staged_images {
+                if journal.pending_txs > 0
+                    && !self
+                        .pending_checkpoint
+                        .lock()
+                        .can_accept(&homes[..metadata_blocks])
+                {
+                    if let Err(error) = self.checkpoint_pending_journal(journal, scratch) {
+                        return Err(JournalTxFailure {
+                            error,
+                            committed: false,
+                            poison: true,
+                        });
+                    }
+                }
+                if let Err(error) = self
+                    .pending_checkpoint
+                    .lock()
+                    .prepare_slots(&homes[..metadata_blocks])
+                {
+                    return Err(JournalTxFailure {
+                        error,
+                        committed: false,
+                        poison: ordered_data.is_some(),
+                    });
+                }
+                {
+                    let mut pending = self.pending_checkpoint.lock();
+                    for index in 0..metadata_blocks {
+                        let staged =
+                            &journal.tx_images[(2 + index) * block_len..(3 + index) * block_len];
+                        pending.record_committed(homes[index], staged);
+                    }
+                    self.pending_checkpoint_count
+                        .store(pending.len, Ordering::Release);
+                }
+                if self.meta_cache_enabled.load(Ordering::Acquire) {
+                    let mut cache = self.meta_cache.lock();
+                    for index in 0..metadata_blocks {
+                        let staged =
+                            &journal.tx_images[(2 + index) * block_len..(3 + index) * block_len];
+                        cache.update_if_present(homes[index], staged);
+                    }
+                }
+                journal.pending_txs = journal.pending_txs.saturating_add(1);
+                return Ok(());
+            }
+            for index in 0..metadata_blocks {
+                let res = if use_staged_images {
+                    let staged =
+                        &journal.tx_images[(2 + index) * block_len..(3 + index) * block_len];
+                    self.write_physical_block(homes[index], staged)
+                } else {
+                    let home = match self.build_metadata_image(plan, index, scratch) {
+                        Ok(home) => home,
+                        Err(error) => {
+                            return Err(JournalTxFailure {
+                                error,
+                                committed: false,
+                                poison: index > 0 || ordered_data.is_some(),
+                            })
+                        }
+                    };
+                    self.write_physical_block(home, scratch.block())
+                };
+                if let Err(error) = res {
+                    return Err(JournalTxFailure {
+                        error,
+                        committed: false,
+                        poison: true,
+                    });
+                }
+            }
+            if let Err(error) = self.flush_tx_barrier() {
+                return Err(JournalTxFailure {
+                    error,
+                    committed: true,
+                    poison: true,
+                });
+            }
+            return Ok(());
+        }
+
         let transaction_blocks = u32::try_from(metadata_blocks)
             .ok()
             .and_then(|blocks| blocks.checked_add(2))
@@ -16257,7 +16429,6 @@ impl Ext2Fs {
             });
         }
 
-        let block_len = self.block_size as usize;
         let use_staged_images = journal.tx_images.len() >= (metadata_blocks + 2) * block_len;
         let coalesce_device = self.dev.supports_coalesced_write();
         let tx_allows_delayed = coalesce_device
@@ -16541,7 +16712,7 @@ impl Ext2Fs {
                     }
                 }
             }
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_tx_barrier() {
                 return Err(JournalTxFailure {
                     error,
                     committed: false,
@@ -16745,7 +16916,7 @@ impl Ext2Fs {
                         }
                     }
                 }
-                if let Err(error) = self.flush_device() {
+                if let Err(error) = self.flush_tx_barrier() {
                     let mut failure =
                         self.abort_uncommitted_journal(journal, sequence, error, scratch);
                     if ordered_data.is_some() {
@@ -16885,7 +17056,7 @@ impl Ext2Fs {
                         return Err(abort_after_data(journal, error, scratch));
                     }
                 }
-                if let Err(error) = self.flush_device() {
+                if let Err(error) = self.flush_tx_barrier() {
                     return Err(abort_after_data(journal, error, scratch));
                 }
             }
@@ -16934,7 +17105,7 @@ impl Ext2Fs {
                 poison: true,
             });
         }
-        if let Err(error) = self.flush_device() {
+        if let Err(error) = self.flush_tx_barrier() {
             return Err(JournalTxFailure {
                 error,
                 committed: false,
@@ -17086,7 +17257,7 @@ impl Ext2Fs {
                 }
             }
         }
-        if let Err(error) = self.flush_device() {
+        if let Err(error) = self.flush_tx_barrier() {
             return Err(JournalTxFailure {
                 error,
                 committed: true,
@@ -17114,7 +17285,7 @@ impl Ext2Fs {
                 JournalMetadataPlan::Tree(t) if t.kind == tree::DETACH && t.edge.level != 0
             );
         if must_flush_clear {
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_tx_barrier() {
                 return Err(JournalTxFailure {
                     error,
                     committed: true,
@@ -17377,21 +17548,26 @@ impl Ext2Fs {
                     self.write_physical_block(home, scratch.block())?;
                 }
             }
-            self.flush_device()?;
+            self.flush_tx_barrier()?;
         }
 
-        // Homes are now durable on media (and updated in meta_cache by the
+        // Homes are now written to media (and updated in meta_cache by the
         // physical write helpers above), so clear the pending buffer before
-        // durably resetting `s_start = 0`.
+        // durably resetting `s_start = 0` (skipped when `nojournal` left the
+        // on-disk journal clean).
         {
             let mut pending = self.pending_checkpoint.lock();
             pending.clear();
             self.pending_checkpoint_count.store(0, Ordering::Release);
         }
+        if self.nojournal {
+            journal.pending_txs = 0;
+            return Ok(());
+        }
         self.write_journal_state(journal, journal.next_sequence, 0, scratch)?;
         // Persist `s_start = 0` before any future epoch can reuse J[1..] so
         // device write reordering cannot tear an older multi-tx epoch.
-        self.flush_device()?;
+        self.flush_tx_barrier()?;
         journal.start = 0;
         journal.tail_logical = journal.first;
         journal.pending_txs = 0;
@@ -17518,6 +17694,9 @@ impl Drop for Ext2Fs {
             let _ = self.flush_all_dirty_inodes();
             let _ = self.checkpoint_pending_journal_locked();
             let _ = self.flush_volatile_journal_clear();
+            if self.nobarrier || self.nojournal {
+                let _ = self.flush_with_retry();
+            }
         }
         crate::cache::invalidate_fs(self.fs_id);
     }
@@ -18478,18 +18657,20 @@ impl FileSystem for Ext2Fs {
         let prev_ms = self.last_sync_ms.swap(now_ms, Ordering::AcqRel);
         let in_sync_burst =
             prev_ms != 0 && now_ms != 0 && now_ms.saturating_sub(prev_ms) <= SYNC_BURST_WINDOW_MS;
-        let checkpointed =
-            if !in_sync_burst && self.pending_checkpoint_count.load(Ordering::Acquire) != 0 {
-                self.checkpoint_pending_journal_locked()?;
-                true
-            } else {
-                false
-            };
+        let checkpointed = if (self.nojournal || !in_sync_burst)
+            && self.pending_checkpoint_count.load(Ordering::Acquire) != 0
+        {
+            self.checkpoint_pending_journal_locked()?;
+            true
+        } else {
+            false
+        };
         // If `flush_all_dirty_inodes()` or `checkpoint_pending_journal_locked()`
         // already completed a device flush barrier after this `sync()` entered,
-        // all written data and metadata are already stable on media. Otherwise
-        // issue a standalone ST-K4 barrier.
-        if !flushed_tx && !checkpointed {
+        // all written data and metadata are already stable on media. Under
+        // `nobarrier`/`nojournal`, intermediate barriers were elided, so always
+        // issue a real ST-K4 durability barrier here.
+        if self.nobarrier || self.nojournal || (!flushed_tx && !checkpointed) {
             self.flush_with_retry()?;
         }
         // A concurrent writer may have poisoned the mount during the barrier.
@@ -18500,6 +18681,9 @@ impl FileSystem for Ext2Fs {
         self.sync()?;
         self.checkpoint_pending_journal_locked()?;
         self.flush_volatile_journal_clear()?;
+        if self.nobarrier || self.nojournal {
+            self.flush_with_retry()?;
+        }
         self.ensure_io_healthy()
     }
 
@@ -22342,7 +22526,7 @@ impl Ext2Inode {
             }
         }
 
-        if let Err(error) = fs.flush_device() {
+        if let Err(error) = fs.flush_tx_barrier() {
             fs.io_faulted.store(true, Ordering::Release);
             return Err(error);
         }
@@ -22468,7 +22652,8 @@ impl Ext2Inode {
             // to the single-block `DirectAllocation` path so a pre-submission
             // `NoMem` on an otherwise-unnecessary checkpoint cannot poison the
             // mount and drop buffered writes.
-            if mapping_block.is_none()
+            if !fs.nojournal
+                && mapping_block.is_none()
                 && journal_ref.pending_txs > 0
                 && journal_ref.pending_txs < PENDING_CHECKPOINT_MAX_TXS
                 && journal_ref
@@ -22608,7 +22793,8 @@ impl Ext2Inode {
         // can still absorb a direct transaction without checkpointing, fall
         // back so an eager batch checkpoint cannot poison the mount on a
         // pre-submission `NoMem` and drop the remaining direct writes.
-        if mapping_block.is_none()
+        if !fs.nojournal
+            && mapping_block.is_none()
             && alloc_count < pages.len()
             && (pages[alloc_count].block_index as usize) < EXT2_NDIR_BLOCKS
             && u64::from(pages[alloc_count].block_index) * (PAGE_SIZE as u64) < saved_logical_size
@@ -22893,7 +23079,7 @@ impl Ext2Inode {
                         }
                         return fail(error, written);
                     }
-                    if let Err(error) = fs.flush_device() {
+                    if let Err(error) = fs.flush_tx_barrier() {
                         fs.io_faulted.store(true, Ordering::Release);
                         return fail(error, written);
                     }
@@ -23953,6 +24139,8 @@ mod barrier_tests {
             dirty_pages_total: AtomicUsize::new(0),
             dirty_inodes: Mutex::new(Vec::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
+            nobarrier: false,
+            nojournal: false,
             _mount_lease: None,
         })
         .expect("synthetic ext2 filesystem");
@@ -26279,6 +26467,99 @@ mod ext2_fastpath_tests {
             ),
             Err(FsError::Invalid),
             "fallback link-count scan must reject unlinking a mismatched inode"
+        );
+    }
+
+    #[test]
+    fn ext3_nojournal_nobarrier_coalesces_metadata_and_remounts_cleanly() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let base_image = synthetic_4k_ext3_image();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(base_image)).unwrap();
+        let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+        let opts = Ext2MountOptions {
+            nobarrier: true,
+            nojournal: true,
+        };
+        let fs = Ext2Fs::mount_with_options(dev.clone(), lease_key, 0, opts)
+            .expect("mount clean ext3 with nojournal+nobarrier");
+
+        let flushes_after_mount = dev.flushes.load(Ordering::Acquire);
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+
+        for i in 0..8usize {
+            let name = alloc::format!("bulk_{}.txt", i);
+            let payload = alloc::format!("nilix-fast-install-payload-{}\n", i);
+            let f = fs
+                .create(&root, &name, FileMode::regular(0o644), &ctx)
+                .expect("create bulk file");
+            assert_eq!(f.write_at(0, payload.as_bytes()).unwrap(), payload.len());
+            f.setattr(
+                &crate::types::SetAttr {
+                    mode: Some(0o755),
+                    ..crate::types::SetAttr::default()
+                },
+                &ctx,
+            )
+            .expect("chmod bulk file");
+        }
+
+        assert_eq!(
+            dev.flushes.load(Ordering::Acquire),
+            flushes_after_mount,
+            "nojournal+nobarrier must elide intermediate per-tx hardware flush barriers"
+        );
+        assert!(
+            fs.pending_checkpoint_count.load(Ordering::Acquire) > 0,
+            "metadata home updates must coalesce in pending_checkpoint before sync"
+        );
+
+        FileSystem::shutdown_sync(&*fs).expect("shutdown_sync flushes all homes + barrier");
+        assert!(
+            dev.flushes.load(Ordering::Acquire) > flushes_after_mount,
+            "shutdown_sync must still issue a real durability barrier"
+        );
+        assert_eq!(
+            fs.pending_checkpoint_count.load(Ordering::Acquire),
+            0,
+            "shutdown_sync must drain all pending home blocks"
+        );
+        drop(root);
+        drop(fs);
+
+        // Remount the exact same durable image with DEFAULT full JBD2 journaling
+        // and verify every file survived cleanly.
+        let durable = dev.durable_snapshot();
+        let dev_full = Arc::try_new(CoalescingCrashDevice::new(durable.clone())).unwrap();
+        let fs_full = Ext2Fs::mount(dev_full.clone())
+            .expect("remount with full JBD2 journaling after clean install");
+        let root_full = fs_full.root_inode();
+        for i in 0..8usize {
+            let name = alloc::format!("bulk_{}.txt", i);
+            let expected = alloc::format!("nilix-fast-install-payload-{}\n", i);
+            let f = fs_full.lookup(&root_full, &name).expect("lookup bulk file");
+            let mut buf = [0u8; 64];
+            let n = f.read_at(0, &mut buf).unwrap();
+            assert_eq!(&buf[..n], expected.as_bytes());
+            assert_eq!(f.stat().unwrap().mode.perm, 0o755);
+        }
+        drop(root_full);
+        drop(fs_full);
+
+        // Fail-closed check: mounting an image whose superblock carries
+        // EXT3_FEATURE_INCOMPAT_RECOVER (needs recovery) with `nojournal` must fail.
+        let dirty_img = dev_full.durable_snapshot();
+        let dev_dirty = Arc::try_new(CoalescingCrashDevice::new(dirty_img)).unwrap();
+        let dirty_key = Arc::as_ptr(&dev_dirty) as *const () as usize;
+        assert!(
+            matches!(
+                Ext2Fs::mount_with_options(dev_dirty, dirty_key, 0, opts),
+                Err(FsError::Invalid)
+            ),
+            "nojournal must reject filesystems with EXT3_FEATURE_INCOMPAT_RECOVER set"
         );
     }
 }
