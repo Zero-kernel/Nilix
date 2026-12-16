@@ -2001,13 +2001,10 @@ def build_glibc_edition(
                 if edition in ("x11", "wayland", "workstation", "gnome", "kde")
                 else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
             )
-            build_release_images.seed_rolling_kernel_rootfs(
+            # Keep the portable rootfs tarball free of disk-specific generation state
+            # (`root_partuuid` / `g0001`); only seed portable channel policy + dev.pub here.
+            build_release_images.seed_rolling_kernel_policy(
                 rootfs,
-                version=version,
-                root_uuid=root_uuid,
-                kernel_sha256=staged_kernel_sha256,
-                base_cmdline=glibc_base_cmdline,
-                build_epoch=build_epoch,
                 esp_mb=build_release_images.INSTALLED_ESP_MB,
             )
             build_live_iso._set_tree_mtime(rootfs, build_epoch)
@@ -2017,6 +2014,17 @@ def build_glibc_edition(
 
             layout: dict[str, object] | None = None
             if not rootfs_only:
+                # Seed disk-specific generation index only for the matched GPT disk image.
+                build_release_images.seed_rolling_kernel_generation_index(
+                    rootfs,
+                    version=version,
+                    root_uuid=root_uuid,
+                    kernel_sha256=staged_kernel_sha256,
+                    base_cmdline=glibc_base_cmdline,
+                    build_epoch=build_epoch,
+                )
+                build_live_iso._set_tree_mtime(rootfs, build_epoch)
+
                 # 2. Deterministic FAT32 ESP (256 MiB default for rolling kernel generations)
                 nilix_cfg = tmp / "nilix.cfg"
                 nilix_cfg.write_text(

@@ -304,26 +304,19 @@ def build_installed_esp_image(
     os.utime(esp_img, (build_epoch, build_epoch))
 
 
-def seed_rolling_kernel_rootfs(
+def seed_rolling_kernel_policy(
     installed_rootfs: Path,
-    version: str,
-    root_uuid: uuid.UUID,
-    kernel_sha256: str,
-    base_cmdline: str,
-    build_epoch: int,
     *,
-    timeout_secs: int = 3,
     esp_mb: int = INSTALLED_ESP_MB,
     channel: str = DEFAULT_KERNEL_CHANNEL,
     userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
 ) -> None:
-    """Seed `/etc/nilix/kernel.toml`, `dev.pub`, and `g0001` generation state."""
+    """Seed portable `/etc/nilix/kernel.toml` and `dev.pub` (safe for installer tarballs)."""
     if not DEV_PUBKEY_PATH.is_file():
         raise FileNotFoundError(f"missing development public key: {DEV_PUBKEY_PATH}")
 
     keys_dir = installed_rootfs / "etc/nilix/keys"
-    state_dir = installed_rootfs / "var/lib/nilix/generations"
-    for d in (installed_rootfs / "etc/nilix", keys_dir, installed_rootfs / "var/lib/nilix", state_dir):
+    for d in (installed_rootfs / "etc/nilix", keys_dir):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o755)
 
@@ -343,6 +336,25 @@ def seed_rolling_kernel_rootfs(
     toml_dst = installed_rootfs / "etc/nilix/kernel.toml"
     toml_dst.write_text(kernel_toml, encoding="utf-8")
     os.chmod(toml_dst, 0o644)
+
+
+def seed_rolling_kernel_generation_index(
+    installed_rootfs: Path,
+    version: str,
+    root_uuid: uuid.UUID,
+    kernel_sha256: str,
+    base_cmdline: str,
+    build_epoch: int,
+    *,
+    timeout_secs: int = 3,
+    channel: str = DEFAULT_KERNEL_CHANNEL,
+    userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
+) -> None:
+    """Seed disk-specific `/var/lib/nilix/generations/index.json` for a matched GPT disk."""
+    state_dir = installed_rootfs / "var/lib/nilix/generations"
+    for d in (installed_rootfs / "var/lib/nilix", state_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
 
     published_at = datetime.fromtimestamp(build_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     index_obj = {
@@ -374,6 +386,39 @@ def seed_rolling_kernel_rootfs(
     index_dst = state_dir / "index.json"
     index_dst.write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
     os.chmod(index_dst, 0o644)
+
+
+def seed_rolling_kernel_rootfs(
+    installed_rootfs: Path,
+    version: str,
+    root_uuid: uuid.UUID,
+    kernel_sha256: str,
+    base_cmdline: str,
+    build_epoch: int,
+    *,
+    timeout_secs: int = 3,
+    esp_mb: int = INSTALLED_ESP_MB,
+    channel: str = DEFAULT_KERNEL_CHANNEL,
+    userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
+) -> None:
+    """Seed `/etc/nilix/kernel.toml`, `dev.pub`, and `g0001` generation state for a matched disk."""
+    seed_rolling_kernel_policy(
+        installed_rootfs,
+        esp_mb=esp_mb,
+        channel=channel,
+        userspace_channel=userspace_channel,
+    )
+    seed_rolling_kernel_generation_index(
+        installed_rootfs,
+        version=version,
+        root_uuid=root_uuid,
+        kernel_sha256=kernel_sha256,
+        base_cmdline=base_cmdline,
+        build_epoch=build_epoch,
+        timeout_secs=timeout_secs,
+        channel=channel,
+        userspace_channel=userspace_channel,
+    )
 
 
 def stage_installed_rootfs(

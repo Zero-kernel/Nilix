@@ -430,6 +430,14 @@ class RollingImageBuilderTests(unittest.TestCase):
         digest = "b" * 64
         with tempfile.TemporaryDirectory(prefix="nilix-seed-test-") as td:
             td_p = Path(td)
+            # Portable policy helper must NOT create disk-specific generation index.json.
+            portable_rootfs = td_p / "portable-rootfs"
+            portable_rootfs.mkdir()
+            build_release_images.seed_rolling_kernel_policy(portable_rootfs, esp_mb=256)
+            self.assertTrue((portable_rootfs / "etc/nilix/keys/dev.pub").is_file())
+            self.assertTrue((portable_rootfs / "etc/nilix/kernel.toml").is_file())
+            self.assertFalse((portable_rootfs / "var/lib/nilix/generations/index.json").exists())
+
             rootfs = td_p / "rootfs"
             rootfs.mkdir()
             build_release_images.seed_rolling_kernel_rootfs(

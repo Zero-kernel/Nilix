@@ -21,7 +21,9 @@ Scenarios:
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -30,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -80,12 +83,14 @@ def run_cmd(
     *,
     input_bytes: bytes | None = None,
     check: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     res = subprocess.run(
         cmd,
         input=input_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=env,
         check=False,
     )
     if check and res.returncode != 0:
@@ -272,8 +277,26 @@ def run_nilixctl(
     sub_args: list[str],
     *,
     check: bool = True,
+    empty_path: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
-    return run_cmd([str(nilixctl), "kernel", *sub_args, *common_args], check=check)
+    env = None
+    if empty_path:
+        env = {**os.environ, "PATH": ""}
+    return run_cmd([str(nilixctl), "kernel", *sub_args, *common_args], check=check, env=env)
+
+
+class _QuietHTTPHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def start_local_mirror_server(directory: Path) -> tuple[ThreadingHTTPServer, str]:
+    handler = partial(_QuietHTTPHandler, directory=str(directory))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}"
 
 
 def seed_initial_g0001(
@@ -540,13 +563,19 @@ def run_all_scenarios(
         assert not (esp_dir / "nilix/gen/g0002").exists(), "failed update must leave ESP clean"
         print("      PASS: all 5 invalid/attack updates rejected cleanly.")
 
-        # ---- Scenario 2: g0001 -> g0002 update + 256 MiB QEMU/OVMF boot + confirm ----
-        print("[2/5] Staging g0002 via nilixctl, booting 256 MiB GPT/FAT32 ESP in QEMU/OVMF, then confirming...")
-        run_nilixctl(
-            nilixctl,
-            common_256,
-            ["update", "--index", str(mirrors[2] / "index.json"), "--tries", "3"],
-        )
+        # ---- Scenario 2: g0001 -> g0002 remote HTTP update (PATH="" -> no curl/zstd) + 256 MiB QEMU/OVMF boot + confirm ----
+        print("[2/5] Staging g0002 over HTTP with PATH='' (built-in pure-Rust HTTP + zstd + relative URL), booting 256 MiB ESP in QEMU/OVMF...")
+        server, base_url = start_local_mirror_server(mirrors[2])
+        try:
+            run_nilixctl(
+                nilixctl,
+                common_256,
+                ["update", "--index", f"{base_url}/index.json", "--tries", "3"],
+                empty_path=True,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
         assert (esp_dir / "nilix/gen/g0002/kernel.elf").is_file()
         assert sha256_file(esp_dir / "nilix/gen/g0002/kernel.elf") == sha256_file(kernels[2])
         tries_text = (esp_dir / "loader/boot-tries.cfg").read_text(encoding="utf-8")
@@ -645,13 +674,30 @@ def run_all_scenarios(
         # Pin g0001 so GC must protect it even under legacy 48 MiB retention.
         run_nilixctl(nilixctl, common_256, ["pin", "g0001"])
 
-        # 256 MiB GC (keep=5): keeps 5 newest unpinned (g0007..g0003) + pinned g0001; prunes g0002.
-        run_nilixctl(nilixctl, common_256, ["gc"])
+        # Policy check without --esp-mb: honor seeded `keep_generations = 5` in kernel.toml
+        # AND verify GC preserves an existing decremented boot-tries.cfg!
+        common_policy = [
+            "--esp",
+            str(esp_dir),
+            "--state",
+            str(state_dir),
+            "--keys",
+            str(keys_dir),
+            "--config",
+            str(config_path),
+        ]
+        tries_guard = esp_dir / "loader/boot-tries.cfg"
+        tries_guard.write_text("# decremented by bootloader\ng0007 0\n", encoding="utf-8")
+        run_nilixctl(nilixctl, common_policy, ["gc"])
+        assert tries_guard.read_text(encoding="utf-8") == "# decremented by bootloader\ng0007 0\n", (
+            "GC must preserve existing boot-tries.cfg without restoring tries"
+        )
+        tries_guard.unlink()
         st_256 = json.loads((state_dir / "index.json").read_text(encoding="utf-8"))
         ids_256 = {g["id"] for g in st_256["generations"]}
         assert "g0002" not in ids_256, f"oldest unpinned g0002 should have been GC'd: {ids_256}"
         assert ids_256 == {"g0001", "g0003", "g0004", "g0005", "g0006", "g0007"}, (
-            f"256 MiB ESP should retain 5 newest + pinned g0001, got {ids_256}"
+            f"kernel.toml keep_generations=5 should retain 5 newest + pinned g0001, got {ids_256}"
         )
         assert not (esp_dir / "nilix/gen/g0002").exists()
 
