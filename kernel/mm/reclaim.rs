@@ -993,6 +993,41 @@ pub(crate) fn lru_anon_account_remove_sync(phys_addr: u64, debit_pages: usize) {
     });
 }
 
+/// Synchronously apply a batch of 4 KiB anonymous subpage LRU additions and
+/// removals under a single `GLOBAL_LRU` lock acquisition (used by batched THP
+/// 2 MiB splits and subpage reconciliation to avoid ~1,000 lock round-trips).
+pub(crate) fn lru_anon_account_batch_sync(
+    add_phys: &[u64],
+    remove_phys: &[u64],
+    active_hint: bool,
+) {
+    if add_phys.is_empty() && remove_phys.is_empty() {
+        return;
+    }
+    with_global_lru(|g| {
+        if !add_phys.is_empty() {
+            g.core.total_resident_anon = g.core.total_resident_anon.saturating_add(add_phys.len());
+            for &phys_addr in add_phys {
+                g.core.upsert_page(
+                    &mut g.nodes,
+                    &mut g.buckets,
+                    phys_addr,
+                    LruPageKind::Anon,
+                    false,
+                    active_hint,
+                );
+            }
+        }
+        if !remove_phys.is_empty() {
+            g.core.total_resident_anon =
+                g.core.total_resident_anon.saturating_sub(remove_phys.len());
+            for &phys_addr in remove_phys {
+                let _ = g.core.remove_page(&mut g.nodes, &mut g.buckets, phys_addr);
+            }
+        }
+    });
+}
+
 /// Synchronously demote or remove a 2 MiB anonymous huge head node under the
 /// IRQ-safe leaf lock when its last covering 2 MiB rmap entry disappears.
 /// Debits `total_resident_anon` by 511 (if `keep_page0_4k`) or 512 (otherwise).

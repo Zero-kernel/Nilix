@@ -311,6 +311,117 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         }
     }
 
+    /// Ensure `free_frames`, `checked_out`, and `hugetlbfs_frames` have enough
+    /// spare capacity for the requested additions by allocating larger backing
+    /// `Vec<u64>`s strictly OUTSIDE `with_state()` (with `IF == 1`) and swapping
+    /// them in under the lock, dropping old buffers strictly OUTSIDE the lock.
+    fn ensure_vec_headroom_outside_lock(
+        &self,
+        free_extra: usize,
+        checked_total_extra: usize,
+        hugetlbfs_extra: usize,
+    ) -> bool {
+        let (need_free, need_checked, need_hl) = self.with_state(|st| {
+            let want_free = st.free_frames.len().saturating_add(free_extra);
+            let want_checked = if checked_total_extra > 0 {
+                st.free_frames
+                    .len()
+                    .saturating_add(st.checked_out.len())
+                    .saturating_add(checked_total_extra)
+            } else {
+                0
+            };
+            let want_hl = st.hugetlbfs_frames.len().saturating_add(hugetlbfs_extra);
+            (
+                if want_free > st.free_frames.capacity() {
+                    want_free
+                        .max(st.free_frames.capacity().saturating_mul(2))
+                        .max(16)
+                } else {
+                    0
+                },
+                if want_checked > st.checked_out.capacity() {
+                    want_checked
+                        .max(st.checked_out.capacity().saturating_mul(2))
+                        .max(16)
+                } else {
+                    0
+                },
+                if want_hl > st.hugetlbfs_frames.capacity() {
+                    want_hl
+                        .max(st.hugetlbfs_frames.capacity().saturating_mul(2))
+                        .max(16)
+                } else {
+                    0
+                },
+            )
+        });
+
+        if need_free == 0 && need_checked == 0 && need_hl == 0 {
+            return true;
+        }
+
+        let alloc_buf = |cap: usize| -> Result<Option<Vec<u64>>, ()> {
+            if cap == 0 {
+                return Ok(None);
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(cap).map_err(|_| ())?;
+            Ok(Some(v))
+        };
+
+        let Ok(mut new_free) = alloc_buf(need_free) else {
+            return false;
+        };
+        let Ok(mut new_checked) = alloc_buf(need_checked) else {
+            return false;
+        };
+        let Ok(mut new_hl) = alloc_buf(need_hl) else {
+            return false;
+        };
+
+        let (old_free, old_checked, old_hl) = self.with_state(|st| {
+            let mut old_f = None;
+            if let Some(mut buf) = new_free.take() {
+                if buf.capacity() > st.free_frames.capacity()
+                    && buf.capacity() >= st.free_frames.len()
+                {
+                    buf.extend_from_slice(&st.free_frames);
+                    old_f = Some(core::mem::replace(&mut st.free_frames, buf));
+                } else {
+                    old_f = Some(buf);
+                }
+            }
+            let mut old_c = None;
+            if let Some(mut buf) = new_checked.take() {
+                if buf.capacity() > st.checked_out.capacity()
+                    && buf.capacity() >= st.checked_out.len()
+                {
+                    buf.extend_from_slice(&st.checked_out);
+                    old_c = Some(core::mem::replace(&mut st.checked_out, buf));
+                } else {
+                    old_c = Some(buf);
+                }
+            }
+            let mut old_h = None;
+            if let Some(mut buf) = new_hl.take() {
+                if buf.capacity() > st.hugetlbfs_frames.capacity()
+                    && buf.capacity() >= st.hugetlbfs_frames.len()
+                {
+                    buf.extend_from_slice(&st.hugetlbfs_frames);
+                    old_h = Some(core::mem::replace(&mut st.hugetlbfs_frames, buf));
+                } else {
+                    old_h = Some(buf);
+                }
+            }
+            (old_f, old_c, old_h)
+        });
+        drop(old_free);
+        drop(old_checked);
+        drop(old_hl);
+        true
+    }
+
     pub fn stats(&self) -> HugeTlbPoolStats {
         self.with_state(|st| st.stats())
     }
@@ -354,45 +465,61 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
                 let Ok(phys) = self.backend.alloc_2m() else {
                     return Ok(self.with_state(|st| st.total));
                 };
-                let mut excess = None;
-                let done_total = self.with_state(|st| {
-                    let cur_target = st.target_nr.min(self.cap);
-                    // Pre-reserve both `free_frames` and `checked_out` so nonblocking
-                    // `#PF` pop later never allocates heap.
-                    let need_checked_cap = st
-                        .free_frames
-                        .len()
-                        .saturating_add(st.checked_out.len())
-                        .saturating_add(1);
-                    let checked_ok = st
-                        .checked_out
-                        .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
-                        .is_ok();
-                    if st.persistent_total() < cur_target
-                        && st.persistent_total() < self.cap
-                        && checked_ok
-                        && st.free_frames.try_reserve(1).is_ok()
-                    {
-                        st.free_frames.push(phys);
-                        st.total += 1;
-                        if st.persistent_total() >= cur_target || st.persistent_total() >= self.cap
-                        {
-                            Some(st.total)
-                        } else {
-                            None
-                        }
-                    } else {
-                        excess = Some(phys);
-                        Some(st.total)
-                    }
-                });
-                if let Some(p) = excess {
-                    unsafe {
-                        self.backend.free_2m(p);
-                    }
+                // Pre-grow `free_frames` and `checked_out` strictly OUTSIDE `with_state()`
+                // so neither heap allocation nor deallocation runs with `IF == 0`.
+                // Retry on concurrent capacity races; stop on genuine heap OOM.
+                enum GrowStep {
+                    RetryHeadroom,
+                    NextPage,
+                    Done(usize),
+                    ExcessDone(usize),
                 }
-                if let Some(total) = done_total {
-                    return Ok(total);
+                let step = loop {
+                    let grew = self.ensure_vec_headroom_outside_lock(1, 1, 0);
+                    let outcome = self.with_state(|st| {
+                        let cur_target = st.target_nr.min(self.cap);
+                        let need_checked_cap = st
+                            .free_frames
+                            .len()
+                            .saturating_add(st.checked_out.len())
+                            .saturating_add(1);
+                        let checked_ok = st.checked_out.capacity() >= need_checked_cap;
+                        if st.persistent_total() < cur_target && st.persistent_total() < self.cap {
+                            if !checked_ok || st.free_frames.len() >= st.free_frames.capacity() {
+                                return if grew {
+                                    GrowStep::RetryHeadroom
+                                } else {
+                                    GrowStep::ExcessDone(st.total)
+                                };
+                            }
+                            st.free_frames.push(phys);
+                            st.total += 1;
+                            if st.persistent_total() >= cur_target
+                                || st.persistent_total() >= self.cap
+                            {
+                                GrowStep::Done(st.total)
+                            } else {
+                                GrowStep::NextPage
+                            }
+                        } else {
+                            GrowStep::ExcessDone(st.total)
+                        }
+                    });
+                    if matches!(outcome, GrowStep::RetryHeadroom) {
+                        continue;
+                    }
+                    break outcome;
+                };
+                match step {
+                    GrowStep::RetryHeadroom => unreachable!(),
+                    GrowStep::NextPage => {}
+                    GrowStep::Done(total) => return Ok(total),
+                    GrowStep::ExcessDone(total) => {
+                        unsafe {
+                            self.backend.free_2m(phys);
+                        }
+                        return Ok(total);
+                    }
                 }
             }
         } else {
@@ -480,31 +607,44 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             }
         }
 
-        // Commit reservation under lock; return any unused surplus frames outside lock.
+        // Pre-grow `free_frames` strictly OUTSIDE `with_state()` before committing,
+        // retrying on concurrent capacity races until committed or genuine heap OOM.
         let mut excess: Vec<u64> = Vec::new();
-        let res = self.with_state(|st| {
-            let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
-            let avail_overcommit = st.max_overcommit.saturating_sub(st.surplus);
-            let from_pool = count.min(avail_pool);
-            let from_surplus = count - from_pool;
-            if from_surplus > avail_overcommit || from_surplus > acquired.len() {
-                excess = acquired;
-                Err(())
-            } else if st.free_frames.try_reserve(from_surplus).is_err() {
-                excess = acquired;
-                Err(())
-            } else {
-                for phys in acquired.drain(..from_surplus) {
-                    st.free_frames.push(phys);
+        let res = loop {
+            let grew = self.ensure_vec_headroom_outside_lock(acquired.len(), 0, 0);
+            let outcome = self.with_state(|st| {
+                let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
+                let avail_overcommit = st.max_overcommit.saturating_sub(st.surplus);
+                let from_pool = count.min(avail_pool);
+                let from_surplus = count - from_pool;
+                if from_surplus > avail_overcommit || from_surplus > acquired.len() {
+                    excess = core::mem::take(&mut acquired);
+                    Some(Err(()))
+                } else if st.free_frames.len().saturating_add(from_surplus)
+                    > st.free_frames.capacity()
+                {
+                    if grew {
+                        None
+                    } else {
+                        excess = core::mem::take(&mut acquired);
+                        Some(Err(()))
+                    }
+                } else {
+                    for phys in acquired.drain(..from_surplus) {
+                        st.free_frames.push(phys);
+                    }
+                    excess = core::mem::take(&mut acquired);
+                    st.surplus += from_surplus;
+                    st.free_surplus += from_surplus;
+                    st.total += from_surplus;
+                    st.reserved += count;
+                    Some(Ok(()))
                 }
-                excess = acquired;
-                st.surplus += from_surplus;
-                st.free_surplus += from_surplus;
-                st.total += from_surplus;
-                st.reserved += count;
-                Ok(())
+            });
+            if let Some(done) = outcome {
+                break done;
             }
-        });
+        };
 
         for phys in excess {
             unsafe {
@@ -619,51 +759,81 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
     /// `max_overcommit`). One `hugetlbfs` huge page therefore consumes exactly
     /// one physical 2 MiB allocation.
     pub fn acquire_hugetlbfs_frame(&self) -> Result<u64, ()> {
-        // Fast path: take an unreserved pre-allocated frame straight from static pool.
-        let fast = self.with_state(|st| {
-            let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
-            if avail_pool > 0 {
-                if st.hugetlbfs_frames.try_reserve(1).is_err() {
-                    return Some(Err(()));
+        // Fast path: take an unreserved pre-allocated frame straight from static pool,
+        // retrying outside-lock headroom growth on concurrent capacity races.
+        enum FastStep {
+            RetryHeadroom,
+            NeedSurplus,
+            Done(Result<u64, ()>),
+        }
+        loop {
+            let grew = self.ensure_vec_headroom_outside_lock(0, 0, 1);
+            match self.with_state(|st| {
+                let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
+                if avail_pool > 0 {
+                    if st.hugetlbfs_frames.len() >= st.hugetlbfs_frames.capacity() {
+                        return if grew {
+                            FastStep::RetryHeadroom
+                        } else {
+                            FastStep::Done(Err(()))
+                        };
+                    }
+                    let Some(phys) = st.free_frames.pop() else {
+                        return FastStep::NeedSurplus;
+                    };
+                    st.hugetlbfs_frames.push(phys);
+                    st.reserved += 1;
+                    return FastStep::Done(Ok(phys));
                 }
-                let phys = st.free_frames.pop()?;
-                st.hugetlbfs_frames.push(phys);
-                st.reserved += 1;
-                return Some(Ok(phys));
+                if st.surplus >= st.max_overcommit {
+                    return FastStep::Done(Err(()));
+                }
+                FastStep::NeedSurplus
+            }) {
+                FastStep::RetryHeadroom => continue,
+                FastStep::Done(res) => return res,
+                FastStep::NeedSurplus => break,
             }
-            if st.surplus >= st.max_overcommit {
-                return Some(Err(()));
-            }
-            None
-        });
-        if let Some(res) = fast {
-            return res;
         }
 
         // Slow path: allocate 1 physical surplus 2 MiB frame strictly OUTSIDE lock.
         let phys = self.backend.alloc_2m().map_err(|_| ())?;
         let mut excess = None;
-        let res = self.with_state(|st| {
-            let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
-            if avail_pool > 0 && st.hugetlbfs_frames.try_reserve(1).is_ok() {
-                if let Some(pooled) = st.free_frames.pop() {
-                    st.hugetlbfs_frames.push(pooled);
-                    st.reserved += 1;
+        let res = loop {
+            let grew = self.ensure_vec_headroom_outside_lock(0, 0, 1);
+            let outcome = self.with_state(|st| {
+                let avail_pool = st.free_frames.len().saturating_sub(st.unclaimed_reserved());
+                let hl_ok = st.hugetlbfs_frames.len() < st.hugetlbfs_frames.capacity();
+                if (avail_pool > 0 || st.surplus < st.max_overcommit) && !hl_ok {
+                    if grew {
+                        return None;
+                    }
                     excess = Some(phys);
-                    return Ok(pooled);
+                    return Some(Err(()));
                 }
+                if avail_pool > 0 && hl_ok {
+                    if let Some(pooled) = st.free_frames.pop() {
+                        st.hugetlbfs_frames.push(pooled);
+                        st.reserved += 1;
+                        excess = Some(phys);
+                        return Some(Ok(pooled));
+                    }
+                }
+                if st.surplus < st.max_overcommit && hl_ok {
+                    st.hugetlbfs_frames.push(phys);
+                    st.surplus += 1;
+                    st.total += 1;
+                    st.reserved += 1;
+                    Some(Ok(phys))
+                } else {
+                    excess = Some(phys);
+                    Some(Err(()))
+                }
+            });
+            if let Some(done) = outcome {
+                break done;
             }
-            if st.surplus < st.max_overcommit && st.hugetlbfs_frames.try_reserve(1).is_ok() {
-                st.hugetlbfs_frames.push(phys);
-                st.surplus += 1;
-                st.total += 1;
-                st.reserved += 1;
-                Ok(phys)
-            } else {
-                excess = Some(phys);
-                Err(())
-            }
-        });
+        };
         if let Some(p) = excess {
             unsafe {
                 self.backend.free_2m(p);
@@ -714,28 +884,31 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             }
             Action::ScrubAndReturn => {
                 self.backend.zero_2m(phys_base);
-                let kept = self.with_state(|st| {
-                    let need_checked_cap = st
-                        .free_frames
-                        .len()
-                        .saturating_add(st.checked_out.len())
-                        .saturating_add(1);
-                    let checked_ok = st
-                        .checked_out
-                        .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
-                        .is_ok();
-                    if st.persistent_total() < st.target_nr
-                        && st.persistent_total() < self.cap
-                        && checked_ok
-                        && st.free_frames.try_reserve(1).is_ok()
-                    {
-                        st.free_frames.push(phys_base);
-                        st.total += 1;
-                        true
-                    } else {
-                        false
+                let kept = loop {
+                    let grew = self.ensure_vec_headroom_outside_lock(1, 1, 0);
+                    let outcome = self.with_state(|st| {
+                        let need_checked_cap = st
+                            .free_frames
+                            .len()
+                            .saturating_add(st.checked_out.len())
+                            .saturating_add(1);
+                        let checked_ok = st.checked_out.capacity() >= need_checked_cap;
+                        if st.persistent_total() < st.target_nr && st.persistent_total() < self.cap
+                        {
+                            if !checked_ok || st.free_frames.len() >= st.free_frames.capacity() {
+                                return if grew { None } else { Some(false) };
+                            }
+                            st.free_frames.push(phys_base);
+                            st.total += 1;
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    });
+                    if let Some(done) = outcome {
+                        break done;
                     }
-                });
+                };
                 if !kept {
                     self.backend.free_2m(phys_base);
                 }
@@ -747,16 +920,27 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
     /// in O(1) for a `MAP_HUGETLB` mapping, recording it in `checked_out` so
     /// `HugePages_Total` stays constant and full `munmap`/exit returns it scrubbed.
     pub fn pop_pooled(&self) -> Option<u64> {
-        self.with_state(|st| {
-            let pinned = st.pinned_in_free();
-            if st.free_frames.len() > pinned && st.checked_out.try_reserve(1).is_ok() {
-                let phys = st.free_frames.pop()?;
-                st.checked_out.push(phys);
-                Some(phys)
-            } else {
-                None
+        loop {
+            let grew = self.ensure_vec_headroom_outside_lock(0, 1, 0);
+            let outcome = self.with_state(|st| {
+                let pinned = st.pinned_in_free();
+                if st.free_frames.len() > pinned {
+                    if st.checked_out.len() >= st.checked_out.capacity() {
+                        return if grew { None } else { Some(None) };
+                    }
+                    let phys = st.free_frames.pop();
+                    if let Some(phys) = phys {
+                        st.checked_out.push(phys);
+                    }
+                    Some(phys)
+                } else {
+                    Some(None)
+                }
+            });
+            if let Some(done) = outcome {
+                return done;
             }
-        })
+        }
     }
 
     /// Nonblocking variant of [`Self::pop_pooled`] safe inside `#PF`.
@@ -839,40 +1023,48 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         if phys_base & ((HugePageSize::Size2M.bytes() as u64) - 1) != 0 {
             return false;
         }
-        self.with_state(|st| {
-            if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
-                st.checked_out.swap_remove(pos);
-                if st.persistent_total() <= st.target_nr
-                    && st.persistent_total() <= self.cap
-                    && st.free_frames.try_reserve(1).is_ok()
-                {
-                    st.free_frames.push(phys_base);
-                    return true;
+        loop {
+            let grew = self.ensure_vec_headroom_outside_lock(1, 1, 0);
+            let outcome = self.with_state(|st| {
+                if let Some(pos) = st.checked_out.iter().position(|&p| p == phys_base) {
+                    if st.persistent_total() <= st.target_nr && st.persistent_total() <= self.cap {
+                        if st.free_frames.len() >= st.free_frames.capacity() {
+                            if grew {
+                                return None;
+                            }
+                            st.checked_out.swap_remove(pos);
+                            st.total = st.total.saturating_sub(1);
+                            return Some(false);
+                        }
+                        st.checked_out.swap_remove(pos);
+                        st.free_frames.push(phys_base);
+                        return Some(true);
+                    }
+                    st.checked_out.swap_remove(pos);
+                    st.total = st.total.saturating_sub(1);
+                    return Some(false);
                 }
-                st.total = st.total.saturating_sub(1);
-                return false;
+                let need_checked_cap = st
+                    .free_frames
+                    .len()
+                    .saturating_add(st.checked_out.len())
+                    .saturating_add(1);
+                let checked_ok = st.checked_out.capacity() >= need_checked_cap;
+                if st.persistent_total() < st.target_nr && st.persistent_total() < self.cap {
+                    if !checked_ok || st.free_frames.len() >= st.free_frames.capacity() {
+                        return if grew { None } else { Some(false) };
+                    }
+                    st.free_frames.push(phys_base);
+                    st.total += 1;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            });
+            if let Some(done) = outcome {
+                return done;
             }
-            let need_checked_cap = st
-                .free_frames
-                .len()
-                .saturating_add(st.checked_out.len())
-                .saturating_add(1);
-            let checked_ok = st
-                .checked_out
-                .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
-                .is_ok();
-            if st.persistent_total() < st.target_nr
-                && st.persistent_total() < self.cap
-                && checked_ok
-                && st.free_frames.try_reserve(1).is_ok()
-            {
-                st.free_frames.push(phys_base);
-                st.total += 1;
-                true
-            } else {
-                false
-            }
-        })
+        }
     }
 
     /// Nonblocking, zero-allocation counterpart to [`Self::try_return_prezeroed`]
@@ -948,28 +1140,30 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
         }
         // Scrub all 2 MiB strictly outside `self.state.lock()`.
         self.backend.zero_2m(phys_base);
-        self.with_state(|st| {
-            let need_checked_cap = st
-                .free_frames
-                .len()
-                .saturating_add(st.checked_out.len())
-                .saturating_add(1);
-            let checked_ok = st
-                .checked_out
-                .try_reserve(need_checked_cap.saturating_sub(st.checked_out.len()))
-                .is_ok();
-            if st.persistent_total() < st.target_nr
-                && st.persistent_total() < self.cap
-                && checked_ok
-                && st.free_frames.try_reserve(1).is_ok()
-            {
-                st.free_frames.push(phys_base);
-                st.total += 1;
-                true
-            } else {
-                false
+        loop {
+            let grew = self.ensure_vec_headroom_outside_lock(1, 1, 0);
+            let outcome = self.with_state(|st| {
+                let need_checked_cap = st
+                    .free_frames
+                    .len()
+                    .saturating_add(st.checked_out.len())
+                    .saturating_add(1);
+                let checked_ok = st.checked_out.capacity() >= need_checked_cap;
+                if st.persistent_total() < st.target_nr && st.persistent_total() < self.cap {
+                    if !checked_ok || st.free_frames.len() >= st.free_frames.capacity() {
+                        return if grew { None } else { Some(false) };
+                    }
+                    st.free_frames.push(phys_base);
+                    st.total += 1;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            });
+            if let Some(done) = outcome {
+                return done;
             }
-        })
+        }
     }
 }
 

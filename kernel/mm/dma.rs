@@ -492,14 +492,28 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
 
 /// Securely zero a physical memory range using volatile writes.
 ///
-/// Uses volatile writes and a compiler fence to ensure the zeroing is not
-/// optimized away by the compiler.
+/// Uses 8-byte volatile writes for aligned spans (falling back to byte writes
+/// for unaligned edges) plus a compiler fence so zeroing is never elided.
 #[inline]
 fn scrub_range(phys: u64, bytes: usize) {
-    let virt = (phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+    let mut ptr = (phys + PHYSICAL_MEMORY_OFFSET) as *mut u8;
+    let mut rem = bytes;
     unsafe {
-        for i in 0..bytes {
-            ptr::write_volatile(virt.add(i), 0);
+        while rem > 0 && (ptr as usize) & 7 != 0 {
+            ptr::write_volatile(ptr, 0);
+            ptr = ptr.add(1);
+            rem -= 1;
+        }
+        let mut ptr64 = ptr as *mut u64;
+        let qwords = rem / 8;
+        for _ in 0..qwords {
+            ptr::write_volatile(ptr64, 0u64);
+            ptr64 = ptr64.add(1);
+        }
+        ptr = ptr64 as *mut u8;
+        rem &= 7;
+        for i in 0..rem {
+            ptr::write_volatile(ptr.add(i), 0);
         }
     }
     compiler_fence(Ordering::SeqCst);

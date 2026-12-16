@@ -1041,11 +1041,14 @@ impl BuddyAllocator {
             return Err(AllocError::MetadataCorrupt);
         }
 
-        let mut allowed = [None; ORDER_COUNT];
-        allowed[0] = Some(source);
-        if self.has_unexpected_free_overlap(source.block_idx, source_pages, &allowed) {
-            self.poisoned = true;
-            return Err(AllocError::MetadataCorrupt);
+        #[cfg(any(debug_assertions, test, feature = "host_harness"))]
+        {
+            let mut allowed = [None; ORDER_COUNT];
+            allowed[0] = Some(source);
+            if self.has_unexpected_free_overlap(source.block_idx, source_pages, &allowed) {
+                self.poisoned = true;
+                return Err(AllocError::MetadataCorrupt);
+            }
         }
 
         let target_pages = 1usize << order;
@@ -1175,11 +1178,14 @@ impl BuddyAllocator {
             self.poisoned = true;
             return Err(AllocError::MetadataCorrupt);
         }
-        let mut allowed = [None; ORDER_COUNT];
-        allowed[0] = Some(source);
-        if self.has_unexpected_free_overlap(source.block_idx, source_pages, &allowed) {
-            self.poisoned = true;
-            return Err(AllocError::MetadataCorrupt);
+        #[cfg(any(debug_assertions, test, feature = "host_harness"))]
+        {
+            let mut allowed = [None; ORDER_COUNT];
+            allowed[0] = Some(source);
+            if self.has_unexpected_free_overlap(source.block_idx, source_pages, &allowed) {
+                self.poisoned = true;
+                return Err(AllocError::MetadataCorrupt);
+            }
         }
         let new_free_pages = self.free_pages.checked_sub(1).ok_or_else(|| {
             self.poisoned = true;
@@ -1241,6 +1247,61 @@ impl BuddyAllocator {
         self.page_state.store(target_idx, PAGE_ALLOC_ORDER0);
         self.free_pages = new_free_pages;
         Ok((frame, was_zeroed))
+    }
+
+    /// Allocate a block of `order` pages strictly below `max_phys_exclusive`
+    /// (`phys + (1 << order) * PAGE_SIZE <= max_phys_exclusive`), scanning from
+    /// page index 0 rather than `search_cursor[order]` so advancing ordinary
+    /// allocations never cause spurious exhaustion.
+    pub fn try_alloc_pages_below(
+        &mut self,
+        order: usize,
+        max_phys_exclusive: u64,
+    ) -> Result<PhysFrame, AllocError> {
+        if self.poisoned {
+            return Err(AllocError::AllocatorPoisoned);
+        }
+        if order >= ORDER_COUNT {
+            return Err(AllocError::InvalidOrder);
+        }
+        let zone_start = self.base_addr.as_u64();
+        let target_pages = 1usize << order;
+        let block_bytes = (target_pages as u64).saturating_mul(PAGE_SIZE as u64);
+        if max_phys_exclusive <= zone_start || max_phys_exclusive - zone_start < block_bytes {
+            return Err(AllocError::Exhausted);
+        }
+        let max_end_pages =
+            (((max_phys_exclusive - zone_start) / PAGE_SIZE as u64) as usize).min(self.total_pages);
+        if max_end_pages < target_pages {
+            return Err(AllocError::Exhausted);
+        }
+        // `commit_alloc_from_source` always allocates the lowest `target_pages`
+        // prefix `[source.block_idx, source.block_idx + target_pages)` and splits
+        // off upper buddies, so any free block with `block_idx < max_start_exclusive`
+        // yields a block strictly below `max_phys_exclusive`.
+        let max_start_exclusive = max_end_pages - target_pages + 1;
+        let mut source = None;
+        for current_order in order..ORDER_COUNT {
+            if self.free_map.count_for_order(current_order).unwrap_or(0) == 0 {
+                continue;
+            }
+            if let Some(bit) =
+                self.free_map
+                    .find_first_overlapping(current_order, 0, max_start_exclusive)
+            {
+                if bit
+                    .block_idx
+                    .checked_add(target_pages)
+                    .is_some_and(|end| end <= max_end_pages)
+                {
+                    source = Some(bit);
+                    break;
+                }
+            }
+        }
+        let source = source.ok_or(AllocError::Exhausted)?;
+        let (frame, _) = self.commit_alloc_from_source(order, source)?;
+        Ok(frame)
     }
 
     /// Allocate a single order-0 frame strictly contained inside physical range
@@ -1734,10 +1795,13 @@ impl BuddyAllocator {
             }
         }
 
-        let no_allowed_bits = [None; ORDER_COUNT];
-        if self.has_unexpected_free_overlap(block_idx, pages, &no_allowed_bits) {
-            self.poisoned = true;
-            return Err(FreeError::MetadataCorrupt);
+        #[cfg(any(debug_assertions, test, feature = "host_harness"))]
+        {
+            let no_allowed_bits = [None; ORDER_COUNT];
+            if self.has_unexpected_free_overlap(block_idx, pages, &no_allowed_bits) {
+                self.poisoned = true;
+                return Err(FreeError::MetadataCorrupt);
+            }
         }
 
         let mut merge_bits = [None; ORDER_COUNT];
@@ -1783,6 +1847,7 @@ impl BuddyAllocator {
             }
         }
 
+        #[cfg(any(debug_assertions, test, feature = "host_harness"))]
         if self.has_unexpected_free_overlap(merged_start, 1usize << final_order, &merge_bits) {
             self.poisoned = true;
             return Err(FreeError::MetadataCorrupt);
@@ -2743,6 +2808,9 @@ impl BuddyZoneSet {
         if self.len == 0 {
             return Err(AllocError::AllocatorUnavailable);
         }
+        if order >= ORDER_COUNT {
+            return Err(AllocError::InvalidOrder);
+        }
         let block_bytes = (1u64 << order) * PAGE_SIZE as u64;
         // Scan lowest-to-highest so constrained callers draw from low zones first.
         for idx in 0..self.len {
@@ -2753,16 +2821,13 @@ impl BuddyZoneSet {
             if base >= max_phys_exclusive {
                 continue;
             }
-            match z.try_alloc_pages(order) {
+            match z.try_alloc_pages_below(order, max_phys_exclusive) {
                 Ok(frame) => {
                     let phys = frame.start_address().as_u64();
-                    if phys
+                    debug_assert!(phys
                         .checked_add(block_bytes)
-                        .is_some_and(|e| e <= max_phys_exclusive)
-                    {
-                        return Ok(frame);
-                    }
-                    let _ = z.try_free_pages(frame, order);
+                        .is_some_and(|e| e <= max_phys_exclusive));
+                    return Ok(frame);
                 }
                 Err(AllocError::Exhausted) => {}
                 Err(err) => {
@@ -3263,9 +3328,11 @@ impl PcpBuddyPool {
         }
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
             oom_killer::on_allocation_failure(1);
-            oom_killer::poll_and_handle_oom();
-            let _ = self.drain_all_pcp(cpu_limit);
-            refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+            if oom_killer::oom_context_safe() {
+                oom_killer::poll_and_handle_oom();
+                let _ = self.drain_all_pcp(cpu_limit);
+                refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+            }
         }
 
         let (count, zeroed_mask) = refill_result?;
@@ -3323,13 +3390,14 @@ impl PcpBuddyPool {
     /// Non-blocking pre-zeroed order-0 allocation for `#PF` / exception context.
     ///
     /// Pops a pre-zeroed frame from this CPU's PCP magazine via `try_lock` (zero
-    /// buddy lock, zero memset). When the magazine is empty, refills up to
-    /// `PCP_REFILL_BATCH` frames under a single `buddy.try_lock()`, scrubs any
-    /// unzeroed frames strictly outside the buddy lock, caches the extras in
-    /// PCP, and returns `batch[0]`. Never blocks and never runs OOM reclaim.
+    /// buddy lock, zero memset). When the local magazine is empty, allocates a
+    /// single order-0 frame under `buddy.try_lock()` (draining remote CPUs' PCP
+    /// magazines non-blockingly if global buddy is empty) and scrubs it strictly
+    /// outside the buddy lock if needed. Never blocks and never runs OOM reclaim.
     fn try_alloc_zeroed_order0_nonblocking_with<FScrub>(
         &self,
         cpu_id: usize,
+        cpu_limit: usize,
         scrub: FScrub,
     ) -> Result<PhysFrame, AllocError>
     where
@@ -3384,22 +3452,32 @@ impl PcpBuddyPool {
             }
         }
 
-        // Cold path: refill a batch under a single non-blocking `buddy.try_lock()`.
-        let mut batch = [PhysFrame::containing_address(PhysAddr::new(0)); PCP_REFILL_BATCH];
-        let (count, zeroed_mask) = {
+        // Cold path: allocate a single order-0 frame directly under a non-blocking
+        // `buddy.try_lock()`. Never refill extra PCP frames on the `#PF` path so
+        // magazine contention can never force a blocking `return_pcp_frames_to_buddy`
+        // (`self.buddy.lock()`) call while `IF == 0`. If global buddy is empty,
+        // drain remote CPUs' PCP magazines non-blockingly before reporting
+        // `Exhausted` (or `Busy` if any magazine lock was contended).
+        let mut single = [PhysFrame::containing_address(PhysAddr::new(0)); 1];
+        let (_, zeroed_mask) = {
             let Some(mut guard) = self.buddy.try_lock() else {
                 return Err(AllocError::Busy);
             };
-            let res = guard.try_alloc_pcp_batch(&mut batch);
+            let mut res = guard.try_alloc_pcp_batch(&mut single);
+            let mut pcp_contended = false;
+            if matches!(res, Err(AllocError::Exhausted)) {
+                pcp_contended = self.drain_pcp_into_locked_zones(&mut guard, cpu_limit);
+                if self.poisoned.load(Ordering::Acquire) {
+                    self.sync_buddy_free_pages(&guard);
+                    return Err(AllocError::AllocatorPoisoned);
+                }
+                res = guard.try_alloc_pcp_batch(&mut single);
+            }
             self.sync_buddy_free_pages(&guard);
             match res {
-                Ok((count, zeroed_mask)) => {
-                    if count > 1 {
-                        self.pcp[cpu]
-                            .cached_count
-                            .fetch_add(count - 1, Ordering::AcqRel);
-                    }
-                    (count, zeroed_mask)
+                Ok(ok) => ok,
+                Err(AllocError::Exhausted) if pcp_contended => {
+                    return Err(AllocError::Busy);
                 }
                 Err(err) => {
                     if matches!(
@@ -3416,41 +3494,12 @@ impl PcpBuddyPool {
         self.stat_misses.fetch_add(1, Ordering::Relaxed);
         self.stat_refills.fetch_add(1, Ordering::Relaxed);
 
-        // Invariant S2: scrub every unzeroed frame strictly outside buddy/PT locks.
-        for (i, &frame) in batch[..count].iter().enumerate() {
-            if (zeroed_mask & (1u32 << i)) == 0 {
-                scrub(frame);
-            }
+        // Invariant S2: scrub unzeroed frame strictly outside buddy/PT locks.
+        if (zeroed_mask & 1u32) == 0 {
+            scrub(single[0]);
         }
 
-        if count > 1 {
-            let extra = count - 1;
-            let mut extra_phys = [0u64; PCP_REFILL_BATCH];
-            for (i, frame) in batch[1..count].iter().enumerate() {
-                extra_phys[i] = frame.start_address().as_u64();
-            }
-
-            let pushed = with_irqs_disabled(|| {
-                let Some(mut mag) = self.pcp[cpu].lock.try_lock() else {
-                    return 0;
-                };
-                let space = PCP_HIGH_WATERMARK.saturating_sub(mag.len);
-                let to_push = core::cmp::min(extra, space);
-                let mut idx = mag.len;
-                for &phys in &extra_phys[..to_push] {
-                    mag.frames[idx] = phys;
-                    idx += 1;
-                }
-                mag.len = idx;
-                to_push
-            });
-
-            if pushed < extra {
-                self.return_pcp_frames_to_buddy(cpu, &extra_phys[pushed..extra], true);
-            }
-        }
-
-        Ok(batch[0])
+        Ok(single[0])
     }
 
     /// Return a freshly allocated, untouched, still-zeroed order-0 frame to this
@@ -3690,9 +3739,11 @@ impl PcpBuddyPool {
             }
             if matches!(result, Err(AllocError::Exhausted)) && run_oom {
                 oom_killer::on_allocation_failure(remaining);
-                oom_killer::poll_and_handle_oom();
-                let _ = self.drain_all_pcp(cpu_limit);
-                result = alloc_direct(target);
+                if oom_killer::oom_context_safe() {
+                    oom_killer::poll_and_handle_oom();
+                    let _ = self.drain_all_pcp(cpu_limit);
+                    result = alloc_direct(target);
+                }
             }
 
             match result {
@@ -3967,6 +4018,9 @@ impl PcpBuddyPool {
         }
 
         oom_killer::on_allocation_failure(pages_needed);
+        if !oom_killer::oom_context_safe() {
+            return Err(AllocError::Exhausted);
+        }
         // Run reclaim only after releasing BUDDY_ALLOCATOR so recovery
         // cannot recursively acquire the allocator guard.
         oom_killer::poll_and_handle_oom();
@@ -5248,7 +5302,11 @@ pub fn alloc_physical_pages_batch_best_effort(out: &mut [PhysFrame]) -> usize {
 /// Hits this CPU's pre-zeroed PCP magazine with zero buddy-lock contention and
 /// zero memset; refills a batch via `buddy.try_lock()` on miss.
 pub fn try_alloc_zeroed_order0_nonblocking() -> Result<PhysFrame, AllocError> {
-    GLOBAL_BUDDY.try_alloc_zeroed_order0_nonblocking_with(current_pcp_cpu_id(), scrub_frame_phys)
+    GLOBAL_BUDDY.try_alloc_zeroed_order0_nonblocking_with(
+        current_pcp_cpu_id(),
+        cpu_local::max_cpus(),
+        scrub_frame_phys,
+    )
 }
 
 /// Tag all registered buddy zones with their primary NUMA proximity domain after
@@ -6961,5 +7019,33 @@ mod tests {
             ),
             Err(AllocError::Exhausted)
         ));
+    }
+
+    #[test]
+    fn alloc_pages_below_ignores_high_search_cursor() {
+        let base = 0x0100_0000u64; // 16 MiB
+        let total_pages = 256usize; // 1 MiB zone
+        let mut alloc =
+            BuddyAllocator::new(PhysAddr::new(base), total_pages * PAGE_SIZE).expect("buddy");
+        let cutoff = base + 64 * PAGE_SIZE as u64; // low 64 pages
+
+        // Allocate order-2 (4-page) blocks past `cutoff` so `search_cursor[2]`
+        // advances well above `cutoff`.
+        let mut held = Vec::new();
+        for _ in 0..24 {
+            held.push(alloc.try_alloc_pages(2).expect("order-2 alloc"));
+        }
+        assert!(held.last().unwrap().start_address().as_u64() >= cutoff);
+
+        // Free the very first low order-2 block below `cutoff`.
+        let low_block = held.remove(0);
+        assert!(low_block.start_address().as_u64() + 4 * PAGE_SIZE as u64 <= cutoff);
+        alloc.try_free_pages(low_block, 2).expect("free low block");
+
+        // `try_alloc_pages_below` must locate the low block despite high `search_cursor[2]`.
+        let got = alloc
+            .try_alloc_pages_below(2, cutoff)
+            .expect("must find free block below cutoff");
+        assert_eq!(got, low_block);
     }
 }

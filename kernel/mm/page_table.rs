@@ -573,7 +573,19 @@ fn lock_slot(slot: &'static PtLockSlot, kind: PtLockKind) -> PtLockGuard {
     let counters = pt_lock_counters_for(cpu);
     counters.contended.fetch_add(1, Ordering::Relaxed);
     let start = read_tsc();
-    let guard = slot.lock.lock();
+    // Poll local TLB shootdown mailbox when spinning with IF == 0 so a peer
+    // CPU holding this PT lock (or another lock waiting on us) while waiting
+    // for our shootdown ACK cannot deadlock.
+    let guard = loop {
+        if let Some(guard) = slot.lock.try_lock() {
+            break guard;
+        }
+        #[cfg(not(feature = "host_harness"))]
+        if !interrupts::are_enabled() {
+            crate::tlb_shootdown::drain_local_mailbox_while_waiting();
+        }
+        core::hint::spin_loop();
+    };
     let waited = read_tsc().saturating_sub(start);
     counters.wait_tsc.fetch_add(waited, Ordering::Relaxed);
     counters.wait_tsc_max.fetch_max(waited, Ordering::Relaxed);
@@ -5203,29 +5215,44 @@ impl PageTableManager {
 
         unsafe {
             let p4_entry = &self.mapper.level_4_table()[l4_idx];
-            if p4_entry.is_unused() {
+            let p4_flags = p4_entry.flags();
+            if !p4_flags.contains(PageTableFlags::PRESENT) {
                 return Err(UpdateFlagsError::PageNotMapped);
             }
-            if p4_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            if p4_flags.contains(PageTableFlags::HUGE_PAGE) {
                 return Err(UpdateFlagsError::ParentEntryHugePage);
             }
-            let p3 = &*((p4_entry.addr().as_u64() + phys_off) as *const PageTable);
+            let p4_addr = p4_entry.addr().as_u64();
+            if !page_table_frame_address_valid(p4_addr) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            let p3 = &*((p4_addr + phys_off) as *const PageTable);
             let p3_entry = &p3[l3_idx];
-            if p3_entry.is_unused() {
+            let p3_flags = p3_entry.flags();
+            if !p3_flags.contains(PageTableFlags::PRESENT) {
                 return Err(UpdateFlagsError::PageNotMapped);
             }
-            if p3_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            if p3_flags.contains(PageTableFlags::HUGE_PAGE) {
                 return Err(UpdateFlagsError::ParentEntryHugePage);
             }
-            let p2 = &*((p3_entry.addr().as_u64() + phys_off) as *const PageTable);
+            let p3_addr = p3_entry.addr().as_u64();
+            if !page_table_frame_address_valid(p3_addr) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            let p2 = &*((p3_addr + phys_off) as *const PageTable);
             let p2_entry = &p2[l2_idx];
-            if p2_entry.is_unused() {
+            let p2_flags = p2_entry.flags();
+            if !p2_flags.contains(PageTableFlags::PRESENT) {
                 return Err(UpdateFlagsError::PageNotMapped);
             }
-            if p2_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+            if p2_flags.contains(PageTableFlags::HUGE_PAGE) {
                 return Err(UpdateFlagsError::ParentEntryHugePage);
             }
-            let p1 = &mut *((p2_entry.addr().as_u64() + phys_off) as *mut PageTable);
+            let p2_addr = p2_entry.addr().as_u64();
+            if !page_table_frame_address_valid(p2_addr) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            let p1 = &mut *((p2_addr + phys_off) as *mut PageTable);
             let p1_entry = &mut p1[l1_idx];
             let current_flags = p1_entry.flags();
             if !current_flags.contains(PageTableFlags::PRESENT) {
@@ -5846,12 +5873,21 @@ pub unsafe fn split_2m_entry(
     // Zero the new page table
     core::ptr::write_bytes(pt_ptr as *mut u8, 0, 4096);
 
-    // Get base physical address from the huge page entry
-    let base = pd_entry.addr().as_u64();
+    // Mask off the 2 MiB offset bits including bit 12 (the 2 MiB PSE PAT bit) so
+    // PAT=1 never shifts every split 4 KiB frame by +4 KiB, and translate 2 MiB
+    // PAT (bit 12) onto 4 KiB PTE PAT (bit 7 = PageTableFlags::HUGE_PAGE).
+    let raw_addr = pd_entry.addr().as_u64();
+    let pat_set = (raw_addr & 0x1000) != 0;
+    let base = raw_addr & !0x1f_ffffu64;
 
-    // Prepare flags: remove HUGE_PAGE, ensure PRESENT
-    let mut flags = pd_entry.flags();
+    // Prepare 4 KiB leaf flags: remove HUGE_PAGE (bit 7), re-apply PAT at bit 7
+    // if the 2 MiB leaf carried PAT bit 12, and ensure PRESENT.
+    let orig_flags = pd_entry.flags();
+    let mut flags = orig_flags;
     flags.remove(PageTableFlags::HUGE_PAGE);
+    if pat_set {
+        flags.insert(PageTableFlags::HUGE_PAGE);
+    }
     flags.insert(PageTableFlags::PRESENT);
 
     // Fill 512 PTEs, each mapping a 4KB page
@@ -5861,14 +5897,18 @@ pub unsafe fn split_2m_entry(
         pt[i].set_addr(phys, flags);
     }
 
-    // Update PD entry to point to new page table (not a huge page anymore)
-    // Preserve original flags (USER, NO_CACHE, etc.) minus leaf-only bits
-    // HUGE_PAGE and DIRTY are leaf-only - must remove for PDE pointing to PT
-    let mut pd_flags = pd_entry.flags();
-    pd_flags.remove(PageTableFlags::HUGE_PAGE);
-    pd_flags.remove(PageTableFlags::DIRTY);
-    pd_flags.insert(PageTableFlags::PRESENT);
-    pd_entry.set_addr(pt_frame.start_address(), pd_flags);
+    // Publish the non-leaf PDE strictly with PRESENT | WRITABLE (+ USER_ACCESSIBLE
+    // if originally set), stripping leaf-only HUGE_PAGE, DIRTY, GLOBAL, ACCESSED,
+    // and NO_EXECUTE (a non-leaf PDE carrying NX would force all 512 child 4 KiB
+    // pages non-executable), using a single Release store so concurrent walkers
+    // observe all 512 initialized PTEs before the new PDE.
+    let mut pd_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    if orig_flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+        pd_flags.insert(PageTableFlags::USER_ACCESSIBLE);
+    }
+    let new_pde_raw = pt_frame.start_address().as_u64() | pd_flags.bits();
+    let pde_atomic = &*(pd_entry as *mut PageTableEntry as *const AtomicU64);
+    pde_atomic.store(new_pde_raw, Ordering::Release);
 
     Ok(&mut *pt_ptr)
 }
@@ -6884,13 +6924,13 @@ unsafe fn map_mmio_with_fault(
 ) -> Result<(), MapError> {
     let pages = checked_mmio_page_count(virt, phys, size)?;
     let mapped_len = pages * MMIO_PAGE_BYTES;
-    let _pt_guard = lock_pt();
     let mut tracked = [None; MAX_MMIO_TRACKED_TABLES];
     let mut tracked_len = 0usize;
     let mut reclaimed = [None; MAX_MMIO_TRACKED_TABLES];
     let mut mapped_pages = 0usize;
 
     let result = interrupts::without_interrupts(|| {
+        let _pt_guard = lock_pt();
         let phys_offset = get_phys_offset();
         let root_phys = active_root();
         let level_4_table = active_level_4_table(phys_offset);
@@ -6969,16 +7009,13 @@ unsafe fn map_mmio_with_fault(
         Ok(())
     });
 
-    // rollback_tracked_leaf_tables issued the paging-structure shootdown before
-    // returning reclaimed frames. Return them only while PT_LOCK still excludes
-    // another mapper from observing/reusing the detached hierarchy.
+    // Issue #109 §1.2 (H3): MMIO lives in the shared kernel high-half; match
+    // `unmap_mmio` by broadcasting across all address spaces AFTER releasing
+    // `KERNEL_PT_LOCK` and BEFORE freeing any detached page-table frames.
+    crate::tlb_shootdown::flush_all_address_spaces();
     for frame in reclaimed.into_iter().flatten() {
         frame_allocator.deallocate_frame(frame);
     }
-    drop(_pt_guard);
-    // Issue #109 §1.2 (H3): MMIO lives in the shared kernel high-half; match
-    // `unmap_mmio` by broadcasting across all address spaces.
-    crate::tlb_shootdown::flush_all_address_spaces();
     result
 }
 
@@ -7001,11 +7038,11 @@ pub unsafe fn unmap_mmio(
     let pages = checked_mmio_page_count(virt, PhysAddr::new(0), size)
         .map_err(|_| UnmapError::InvalidRange)?;
     let mapped_len = pages * MMIO_PAGE_BYTES;
-    let _pt_guard = lock_pt();
     let mut reclaimed = [None; MAX_MMIO_TRACKED_TABLES];
     let mut reclaimed_len = 0usize;
 
     interrupts::without_interrupts(|| {
+        let _pt_guard = lock_pt();
         let phys_offset = get_phys_offset();
         let root_phys = active_root();
         let level_4_table = active_level_4_table(phys_offset);
@@ -7046,11 +7083,12 @@ pub unsafe fn unmap_mmio(
         Ok(())
     })?;
 
+    // Broadcast global shootdown strictly AFTER releasing `KERNEL_PT_LOCK` and
+    // BEFORE returning detached table frames to the buddy allocator.
     crate::tlb_shootdown::flush_all_address_spaces();
     for frame in reclaimed.into_iter().take(reclaimed_len).flatten() {
         frame_allocator.deallocate_frame(frame);
     }
-    drop(_pt_guard);
     Ok(())
 }
 
@@ -7346,8 +7384,8 @@ pub fn unmap_direct_map_page(phys: PhysAddr) -> Result<u8, MapError> {
             return Err(MapError::InvalidRange);
         }
         let alias_mask = unsafe {
-            let mut mask = 0u8;
-            {
+            let mask = interrupts::without_interrupts(|| -> Result<u8, MapError> {
+                let mut mask = 0u8;
                 let _pt_guard = lock_kernel_pt();
                 let root_phys = edit_root(kpti_root_pair());
                 let mut frame_alloc = crate::memory::FrameAllocator::new();
@@ -7412,8 +7450,9 @@ pub fn unmap_direct_map_page(phys: PhysAddr) -> Result<u8, MapError> {
                         mask |= SECRET_ALIAS_BOOT_ID;
                     }
                 }
-            }
-            // Drop KERNEL_PT_LOCK before broadcasting the global TLB shootdown.
+                Ok(mask)
+            })?;
+            // Drop KERNEL_PT_LOCK and re-enable IRQs before broadcasting the global TLB shootdown.
             crate::tlb_shootdown::flush_all_address_spaces();
             mask
         };
@@ -7439,7 +7478,7 @@ pub fn remap_direct_map_page(phys: PhysAddr, alias_mask: u8) -> Result<(), MapEr
     #[cfg(target_os = "none")]
     {
         unsafe {
-            {
+            interrupts::without_interrupts(|| -> Result<(), MapError> {
                 let _pt_guard = lock_kernel_pt();
                 let root_phys = edit_root(kpti_root_pair());
                 let rw_nx =
@@ -7463,7 +7502,8 @@ pub fn remap_direct_map_page(phys: PhysAddr, alias_mask: u8) -> Result<(), MapEr
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
             crate::tlb_shootdown::flush_all_address_spaces();
         }
         Ok(())
@@ -7480,11 +7520,11 @@ pub fn is_direct_map_page_present(phys: PhysAddr) -> bool {
 
     #[cfg(target_os = "none")]
     {
-        unsafe {
+        interrupts::without_interrupts(|| unsafe {
             let _pt_guard = lock_kernel_pt();
             let root_phys = edit_root(kpti_root_pair());
             is_va_mapped_present_on_root(root_phys, phys_to_virt(phys))
-        }
+        })
     }
 }
 
@@ -7568,69 +7608,55 @@ pub fn map_bpf_jit_code(code: &[u8]) -> Result<KernelJitExecRegion, MapError> {
         };
         let virt_base = BPF_JIT_REGION_BASE + (start_slot as u64) * 4096;
 
-        // Phase 1: materialize 4 KiB PTEs for direct-map alias, optional <1 GiB kernel
-        // image alias, and the target BPF_JIT_REGION RX slots on the canonical kernel root
-        // before flipping any leaf flags.
-        let map_result: Result<(), MapError> = unsafe {
-            let _pt_guard = lock_kernel_pt();
-            let root_phys = edit_root(kpti_root_pair());
-            let mut frame_alloc = crate::memory::FrameAllocator::new();
-            let mut prep_err: Option<MapError> = None;
-            for i in 0..pages {
-                let phys = phys_frames[i];
-                let direct_va = phys_to_virt(PhysAddr::new(phys));
-                if let Err(e) = ensure_pte_level_on_root(
-                    root_phys,
-                    Page::<Size4KiB>::containing_address(direct_va),
-                    &mut frame_alloc,
-                ) {
-                    prep_err = Some(e);
-                    break;
-                }
-                if phys < DEFAULT_DIRECT_MAP_LIMIT {
-                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
-                    if is_va_mapped_writable_on_root(root_phys, low_alias_va) {
-                        if let Err(e) = ensure_pte_level_on_root(
-                            root_phys,
-                            Page::<Size4KiB>::containing_address(low_alias_va),
-                            &mut frame_alloc,
-                        ) {
-                            prep_err = Some(e);
-                            break;
+        // Phase 1 & 2: materialize 4 KiB PTEs and revoke WRITABLE on linear aliases
+        // under `without_interrupts` + `KERNEL_PT_LOCK`, then drop `KERNEL_PT_LOCK`
+        // BEFORE broadcasting the global TLB shootdown, then map RX in Phase 3.
+        let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let (mut demoted_pages, mut phase_err): (usize, Option<MapError>) =
+            interrupts::without_interrupts(|| unsafe {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                let mut frame_alloc = crate::memory::FrameAllocator::new();
+                for i in 0..pages {
+                    let phys = phys_frames[i];
+                    let direct_va = phys_to_virt(PhysAddr::new(phys));
+                    if let Err(e) = ensure_pte_level_on_root(
+                        root_phys,
+                        Page::<Size4KiB>::containing_address(direct_va),
+                        &mut frame_alloc,
+                    ) {
+                        return (0, Some(e));
+                    }
+                    if phys < DEFAULT_DIRECT_MAP_LIMIT {
+                        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                        if is_va_mapped_writable_on_root(root_phys, low_alias_va) {
+                            if let Err(e) = ensure_pte_level_on_root(
+                                root_phys,
+                                Page::<Size4KiB>::containing_address(low_alias_va),
+                                &mut frame_alloc,
+                            ) {
+                                return (0, Some(e));
+                            }
+                            demoted_low_alias[i] = true;
                         }
-                        demoted_low_alias[i] = true;
+                    }
+                    let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                    if let Err(e) = ensure_pte_level_on_root(
+                        root_phys,
+                        Page::<Size4KiB>::containing_address(jit_va),
+                        &mut frame_alloc,
+                    ) {
+                        return (0, Some(e));
                     }
                 }
-                let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
-                if let Err(e) = ensure_pte_level_on_root(
-                    root_phys,
-                    Page::<Size4KiB>::containing_address(jit_va),
-                    &mut frame_alloc,
-                ) {
-                    prep_err = Some(e);
-                    break;
-                }
-            }
-            if let Some(err) = prep_err {
-                Err(err)
-            } else {
-                // Phase 2: revoke WRITABLE on all linear aliases BEFORE mapping RX.
-                let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
-                let rw_nx =
-                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-                let mut demoted_pages = 0usize;
-                let mut mapped_rx_pages = 0usize;
-                let mut phase_err: Option<MapError> = None;
-
+                let mut demoted = 0usize;
                 for i in 0..pages {
                     let phys = phys_frames[i];
                     let direct_va = phys_to_virt(PhysAddr::new(phys));
                     match pte_entry_mut_4k_on_root(root_phys, direct_va) {
                         Ok(pte) => pte.set_addr(PhysAddr::new(phys), ro_nx),
-                        Err(e) => {
-                            phase_err = Some(e);
-                            break;
-                        }
+                        Err(e) => return (demoted, Some(e)),
                     }
                     if demoted_low_alias[i] {
                         let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
@@ -7640,69 +7666,83 @@ pub fn map_bpf_jit_code(code: &[u8]) -> Result<KernelJitExecRegion, MapError> {
                                 if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
                                     pte.set_addr(PhysAddr::new(phys), rw_nx);
                                 }
-                                phase_err = Some(e);
-                                break;
+                                return (demoted, Some(e));
                             }
                         }
                     }
-                    demoted_pages = i + 1;
+                    demoted = i + 1;
                 }
+                (demoted, None)
+            });
 
-                if phase_err.is_none() {
-                    crate::tlb_shootdown::flush_all_address_spaces();
+        let mut mapped_rx_pages = 0usize;
+        if phase_err.is_none() {
+            crate::tlb_shootdown::flush_all_address_spaces();
 
-                    // Phase 3: map the JIT pages strictly R-X (PRESENT only: no W, no U, no NX).
-                    let rx_flags = PageTableFlags::PRESENT;
-                    for i in 0..pages {
-                        let phys = phys_frames[i];
+            // Phase 3: map the JIT pages strictly R-X (PRESENT only: no W, no U, no NX).
+            let (mapped, err) = interrupts::without_interrupts(|| unsafe {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                let rx_flags = PageTableFlags::PRESENT;
+                let mut mapped = 0usize;
+                for i in 0..pages {
+                    let phys = phys_frames[i];
+                    let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                    match pte_entry_mut_4k_on_root(root_phys, jit_va) {
+                        Ok(jit_pte) => {
+                            jit_pte.set_addr(PhysAddr::new(phys), rx_flags);
+                            mapped = i + 1;
+                        }
+                        Err(e) => return (mapped, Some(e)),
+                    }
+                }
+                (mapped, None)
+            });
+            mapped_rx_pages = mapped;
+            phase_err = err;
+        }
+
+        let map_result: Result<(), MapError> = if let Some(err) = phase_err {
+            // Full W^X-safe rollback: unmap any RX pages -> flush -> restore RW+NX -> flush,
+            // never holding `KERNEL_PT_LOCK` across shootdowns.
+            if mapped_rx_pages > 0 {
+                interrupts::without_interrupts(|| unsafe {
+                    let _pt_guard = lock_kernel_pt();
+                    let root_phys = edit_root(kpti_root_pair());
+                    for i in 0..mapped_rx_pages {
                         let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
-                        match pte_entry_mut_4k_on_root(root_phys, jit_va) {
-                            Ok(jit_pte) => {
-                                jit_pte.set_addr(PhysAddr::new(phys), rx_flags);
-                                mapped_rx_pages = i + 1;
-                            }
-                            Err(e) => {
-                                phase_err = Some(e);
-                                break;
-                            }
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, jit_va) {
+                            pte.set_unused();
                         }
                     }
-                }
-
-                if let Some(err) = phase_err {
-                    // Full W^X-safe rollback: unmap any RX pages -> flush -> restore RW+NX -> flush.
-                    if mapped_rx_pages > 0 {
-                        for i in 0..mapped_rx_pages {
-                            let jit_va = VirtAddr::new(virt_base + (i as u64) * 4096);
-                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, jit_va) {
-                                pte.set_unused();
-                            }
-                        }
-                        crate::tlb_shootdown::flush_all_address_spaces();
-                    }
-                    if demoted_pages > 0 {
-                        for i in 0..demoted_pages {
-                            let phys = phys_frames[i];
-                            let direct_va = phys_to_virt(PhysAddr::new(phys));
-                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
-                                pte.set_addr(PhysAddr::new(phys), rw_nx);
-                            }
-                            if demoted_low_alias[i] {
-                                let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
-                                if let Ok(low_pte) =
-                                    pte_entry_mut_4k_on_root(root_phys, low_alias_va)
-                                {
-                                    low_pte.set_addr(PhysAddr::new(phys), rw_nx);
-                                }
-                            }
-                        }
-                        crate::tlb_shootdown::flush_all_address_spaces();
-                    }
-                    Err(err)
-                } else {
-                    Ok(())
-                }
+                });
+                crate::tlb_shootdown::flush_all_address_spaces();
             }
+            if demoted_pages > 0 {
+                interrupts::without_interrupts(|| unsafe {
+                    let _pt_guard = lock_kernel_pt();
+                    let root_phys = edit_root(kpti_root_pair());
+                    for i in 0..demoted_pages {
+                        let phys = phys_frames[i];
+                        let direct_va = phys_to_virt(PhysAddr::new(phys));
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                            pte.set_addr(PhysAddr::new(phys), rw_nx);
+                        }
+                        if demoted_low_alias[i] {
+                            let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                            if let Ok(low_pte) = pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                                low_pte.set_addr(PhysAddr::new(phys), rw_nx);
+                            }
+                        }
+                    }
+                });
+                crate::tlb_shootdown::flush_all_address_spaces();
+            }
+            demoted_pages = 0;
+            let _ = demoted_pages;
+            Err(err)
+        } else {
+            Ok(())
         };
 
         if let Err(err) = map_result {
@@ -7736,19 +7776,24 @@ impl Drop for KernelJitExecRegion {
     fn drop(&mut self) {
         #[cfg(target_os = "none")]
         unsafe {
-            {
+            // Step 1: unmap all RX pages under `without_interrupts` + `KERNEL_PT_LOCK`,
+            // then drop `KERNEL_PT_LOCK` before broadcasting the global TLB shootdown.
+            interrupts::without_interrupts(|| {
                 let _pt_guard = lock_kernel_pt();
                 let root_phys = edit_root(kpti_root_pair());
-                // Step 1: unmap all RX pages first so no CPU can execute them once writable.
                 for i in 0..self.page_count {
                     let jit_va = VirtAddr::new(self.virt_base + (i as u64) * 4096);
                     if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, jit_va) {
                         pte.set_unused();
                     }
                 }
-                crate::tlb_shootdown::flush_all_address_spaces();
+            });
+            crate::tlb_shootdown::flush_all_address_spaces();
 
-                // Step 2: restore linear aliases to RW+NX.
+            // Step 2: restore linear aliases to RW+NX under `without_interrupts` + `KERNEL_PT_LOCK`.
+            interrupts::without_interrupts(|| {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
                 let rw_nx =
                     PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
                 for i in 0..self.page_count {
@@ -7764,7 +7809,7 @@ impl Drop for KernelJitExecRegion {
                         }
                     }
                 }
-            }
+            });
             crate::tlb_shootdown::flush_all_address_spaces();
 
             // Step 3: wipe JIT machine code and return frames & virtual slots.
@@ -8622,5 +8667,22 @@ mod tests {
         // Clean up rmap entries from this test.
         mgr.unmap_user_range_no_flush(va_2m, 2 * 1024 * 1024, |_, _| {});
         assert_eq!(crate::rmap::rmap_mapping_count(huge_phys), 0);
+    }
+
+    #[test]
+    fn update_user_page_flags_rejects_nonpresent_nonzero_intermediate() {
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let va = VirtAddr::new(0x0040_0000);
+        // Install a non-zero, non-PRESENT PML4E pointing at an invalid/unmapped
+        // physical address: `is_unused()` would be false, so `update_user_page_flags_no_flush`
+        // must fail closed on `!PRESENT` without dereferencing the address.
+        mgr.mapper.level_4_table_mut()[va.p4_index()]
+            .set_addr(PhysAddr::new(0xdead_0000), PageTableFlags::USER_ACCESSIBLE);
+        let page = Page::<Size4KiB>::containing_address(va);
+        assert!(matches!(
+            mgr.update_user_page_flags_no_flush(page, |f| Some(f)),
+            Err(UpdateFlagsError::PageNotMapped)
+        ));
     }
 }
