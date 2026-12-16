@@ -83,6 +83,14 @@ fn classify_epoll_target_from_files(
     target_fd: i32,
 ) -> Result<(ProcessId, WaitKey, EpollTarget), SyscallError> {
     let fd_obj = files.get_fd_direct(target_fd).ok_or(SyscallError::EBADF)?;
+    // Linux `fs/eventpoll.c`: `O_PATH` descriptors are rejected with `EBADF`, not `EPERM`.
+    const O_PATH_FLAG: u32 = 0o10000000;
+    if fd_obj
+        .status_flags()
+        .is_ok_and(|flags| (flags & O_PATH_FLAG) != 0)
+    {
+        return Err(SyscallError::EBADF);
+    }
 
     if let Some(console) = fd_obj
         .as_any()
@@ -392,6 +400,14 @@ fn classify_epoll_target_locked(
 ) -> Result<(ProcessId, WaitKey, EpollTarget), SyscallError> {
     let owner_tgid = proc.tgid;
     let fd_obj = proc.get_fd(target_fd).ok_or(SyscallError::EBADF)?;
+    // Linux `fs/eventpoll.c`: `O_PATH` descriptors are rejected with `EBADF`, not `EPERM`.
+    const O_PATH_FLAG: u32 = 0o10000000;
+    if fd_obj
+        .status_flags()
+        .is_ok_and(|flags| (flags & O_PATH_FLAG) != 0)
+    {
+        return Err(SyscallError::EBADF);
+    }
 
     if let Some(console) = fd_obj
         .as_any()

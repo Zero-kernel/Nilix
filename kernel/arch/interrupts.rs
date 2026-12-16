@@ -918,11 +918,9 @@ macro_rules! define_paranoid_idt_stub_err {
     };
 }
 
-// Normal exceptions without hardware error code (8 vectors; #BP uses paranoid GPR stub below)
-define_idt_stub_no_err!(divide_error_stub, divide_error_handler);
+// Normal exceptions without hardware error code (#DE/#DB/#BP/#UD use paranoid GPR stubs below)
 define_idt_stub_no_err!(overflow_stub, overflow_handler);
 define_idt_stub_no_err!(bound_range_exceeded_stub, bound_range_exceeded_handler);
-define_idt_stub_no_err!(invalid_opcode_stub, invalid_opcode_handler);
 define_idt_stub_no_err!(device_not_available_stub, device_not_available_handler);
 define_idt_stub_no_err!(x87_floating_point_stub, x87_floating_point_handler);
 define_idt_stub_no_err!(simd_floating_point_stub, simd_floating_point_handler);
@@ -932,10 +930,6 @@ define_idt_stub_no_err!(virtualization_stub, virtualization_handler);
 define_idt_stub_err!(invalid_tss_stub, invalid_tss_handler);
 define_idt_stub_err!(segment_not_present_stub, segment_not_present_handler);
 define_idt_stub_err!(stack_segment_fault_stub, stack_segment_fault_handler);
-define_idt_stub_err!(
-    general_protection_fault_stub,
-    general_protection_fault_handler
-);
 define_idt_stub_err!(alignment_check_stub, alignment_check_handler);
 
 macro_rules! define_idt_stub_err_with_gprs {
@@ -1064,6 +1058,10 @@ macro_rules! define_idt_stub_err_with_gprs {
 }
 
 define_idt_stub_err_with_gprs!(page_fault_stub, page_fault_handler);
+define_idt_stub_err_with_gprs!(
+    general_protection_fault_stub,
+    general_protection_fault_handler
+);
 
 /// Saved GPR frame layout pushed by `define_paranoid_idt_stub_no_err_with_gprs!`.
 #[repr(C)]
@@ -1222,9 +1220,11 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
     };
 }
 
-// Paranoid exceptions: NMI, #DB, #BP, #MC (no error code) and #DF (with error code)
+// Paranoid / GPR-preserving exceptions: #DE, #DB, #BP, #UD, NMI, #MC (no error code) and #DF (with error code)
+define_paranoid_idt_stub_no_err_with_gprs!(divide_error_stub, divide_error_handler);
 define_paranoid_idt_stub_no_err_with_gprs!(debug_stub, debug_handler);
 define_paranoid_idt_stub_no_err_with_gprs!(breakpoint_stub, breakpoint_handler);
+define_paranoid_idt_stub_no_err_with_gprs!(invalid_opcode_stub, invalid_opcode_handler);
 define_paranoid_idt_stub_no_err!(nmi_stub, nmi_handler);
 define_paranoid_idt_stub_no_err!(machine_check_stub, machine_check_handler);
 define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
@@ -1894,14 +1894,70 @@ fn check_pending_kill_on_exception_return(stack_frame: &InterruptStackFrameValue
 
 /// #DE - Divide Error (除法错误)
 ///
-/// Check user-mode origin before panicking. User-mode divide-by-zero
-/// terminates the process with SIGFPE (exit code 136) instead of crashing the kernel.
-extern "C" fn divide_error_handler(stack_frame: &mut InterruptStackFrameValue) {
+/// Delivers `SIGFPE` (`FPE_INTDIV`) to a user-installed handler when triggered in
+/// Ring 3, falling back to group-fatal termination (exit code 136).
+extern "C" fn divide_error_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     INTERRUPT_STATS.divide_error.fetch_add(1, Ordering::Relaxed);
-    // User-mode #DE → terminate process with SIGFPE (128 + 8 = 136)
-    if handle_user_exception(stack_frame, 136) {
-        return;
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            crate::syscall::assert_kernel_gs_base();
+            let fpu_state = unsafe {
+                irq_save_fpu();
+                let state = capture_irq_sigframe_fpu(pid);
+                irq_restore_fpu();
+                state
+            };
+            const FPE_INTDIV: i32 = 1;
+            const X86_TRAP_DE: u64 = 0;
+            let fault_rip = stack_frame.instruction_pointer.as_u64();
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
+                pid as u64,
+                kernel_core::signal::Signal::SIGFPE,
+                FPE_INTDIV,
+                X86_TRAP_DE,
+                fault_rip,
+                fault_rip,
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                }
+            }
+        }
+        if handle_user_exception(stack_frame, 136) {
+            return;
+        }
     }
     panic!("Divide by zero or division overflow");
 }
@@ -2426,16 +2482,74 @@ extern "C" fn bound_range_exceeded_handler(stack_frame: &mut InterruptStackFrame
 
 /// #UD - Invalid Opcode (无效操作码)
 ///
-/// User-mode invalid opcode terminates process with SIGILL instead of kernel panic.
-/// Serial output guarded by `#[cfg(debug_assertions)]` to prevent KASLR bypass.
-extern "C" fn invalid_opcode_handler(stack_frame: &mut InterruptStackFrameValue) {
+/// Delivers `SIGILL` (`ILL_ILLOPC`) to a user-installed signal handler when triggered
+/// in Ring 3 (allowing runtime ISA probes in `stress-ng`, OpenSSL, OpenJDK, etc. to
+/// recover via `sigsetjmp`/`siglongjmp`), falling back to group-fatal termination
+/// (exit code 132) when unhandled or blocked.
+extern "C" fn invalid_opcode_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     INTERRUPT_STATS
         .invalid_opcode
         .fetch_add(1, Ordering::Relaxed);
-    // User-mode #UD → terminate process with SIGILL (128 + 4 = 132)
-    if handle_user_exception(stack_frame, 132) {
-        return;
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            crate::syscall::assert_kernel_gs_base();
+            let fpu_state = unsafe {
+                irq_save_fpu();
+                let state = capture_irq_sigframe_fpu(pid);
+                irq_restore_fpu();
+                state
+            };
+            const ILL_ILLOPC: i32 = 1;
+            const X86_TRAP_UD: u64 = 6;
+            let fault_rip = stack_frame.instruction_pointer.as_u64();
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
+                pid as u64,
+                kernel_core::signal::Signal::SIGILL,
+                ILL_ILLOPC,
+                X86_TRAP_UD,
+                fault_rip,
+                fault_rip,
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, 132);
+                }
+            }
+        }
+        if handle_user_exception(stack_frame, 132) {
+            return;
+        }
     }
     // Only output RIP/RSP in debug builds to avoid leaking kernel addresses
     #[cfg(debug_assertions)]
@@ -2683,12 +2797,14 @@ extern "C" fn stack_segment_fault_handler(
 
 /// #GP - General Protection Fault (一般保护错误)
 ///
-/// User-mode #GP (e.g., `cli`/`hlt` in Ring 3) terminates the process
-/// with SIGSEGV instead of crashing the kernel.
+/// User-mode #GP (e.g., privileged instructions, non-canonical pointers, unaligned SSE,
+/// or UMIP traps) delivers `SIGSEGV` (`SI_KERNEL`) to user handlers when installed,
+/// falling back to fatal group termination (exit code 139).
 /// Serial output guarded by `#[cfg(debug_assertions)]` to prevent KASLR bypass.
 extern "C" fn general_protection_fault_handler(
     stack_frame: &mut InterruptStackFrameValue,
     error_code: u64,
+    gprs: &mut ParanoidGprFrame,
 ) {
     // Immediately restore SMAP protection
     clac_if_smap();
@@ -2696,9 +2812,63 @@ extern "C" fn general_protection_fault_handler(
     INTERRUPT_STATS
         .general_protection_fault
         .fetch_add(1, Ordering::Relaxed);
-    // User-mode #GP → terminate process with SIGSEGV (128 + 11 = 139)
-    if handle_user_exception(stack_frame, 139) {
-        return;
+    // User-mode #GP → deliver SIGSEGV (SI_KERNEL=0x80, trap=13) to user handler,
+    // falling back to group-fatal termination (128 + 11 = 139).
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            crate::syscall::assert_kernel_gs_base();
+            let fpu_state = unsafe {
+                irq_save_fpu();
+                let state = capture_irq_sigframe_fpu(pid);
+                irq_restore_fpu();
+                state
+            };
+            const SI_KERNEL: i32 = 0x80;
+            const X86_TRAP_GP: u64 = 13;
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
+                pid as u64,
+                kernel_core::signal::Signal::SIGSEGV,
+                SI_KERNEL,
+                X86_TRAP_GP,
+                0,
+                stack_frame.instruction_pointer.as_u64(),
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, 139);
+                }
+            }
+        }
+        if handle_user_exception(stack_frame, 139) {
+            return;
+        }
     }
 
     // Address-bearing details are enabled only in the dedicated CI image.

@@ -2478,6 +2478,8 @@ pub struct SocketState {
     opt_tcp_defer_accept: AtomicU32,
     /// Socket option: TCP_WINDOW_CLAMP in bytes (default 0 = unclamped)
     opt_tcp_window_clamp: AtomicU32,
+    /// Socket option: TCP_MAXSEG user-configured MSS (0 = default effective MSS)
+    opt_tcp_user_mss: AtomicU32,
     /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
     owner_host_uid: AtomicU32,
     /// Socket option: SO_BINDTODEVICE bound interface index (0 = unbound)
@@ -2612,6 +2614,7 @@ impl SocketState {
             opt_tcp_linger2: AtomicI32::new(60),
             opt_tcp_defer_accept: AtomicU32::new(0),
             opt_tcp_window_clamp: AtomicU32::new(0),
+            opt_tcp_user_mss: AtomicU32::new(0),
             owner_host_uid: AtomicU32::new(u32::MAX),
             opt_bind_ifindex: AtomicU32::new(0),
             opt_bind_ifname: Mutex::new(([0u8; 16], 0)),
@@ -2864,6 +2867,33 @@ impl SocketState {
     #[inline]
     pub fn set_tcp_window_clamp(&self, clamp: u32) {
         self.opt_tcp_window_clamp.store(clamp, Ordering::Relaxed);
+    }
+
+    /// `TCP_MAXSEG` effective maximum segment size (bytes).
+    /// Returns negotiated/user-clamped MSS when connected, else user hint or Ethernet default (1460),
+    /// matching Linux `TCP_MAXSEG` (never 0 on a TCP socket).
+    #[inline]
+    pub fn tcp_maxseg(&self) -> u32 {
+        let user = self.opt_tcp_user_mss.load(Ordering::Relaxed);
+        if let Some(guard) = self.tcp.try_lock() {
+            if let Some(ref st) = *guard {
+                if st.control.snd_mss >= 88 {
+                    let eff = u32::from(st.control.snd_mss);
+                    return if user >= 88 { eff.min(user) } else { eff };
+                }
+            }
+        }
+        if user >= 88 {
+            user
+        } else {
+            u32::from(crate::tcp::TCP_ETHERNET_MSS)
+        }
+    }
+
+    /// Set `TCP_MAXSEG` user MSS hint.
+    #[inline]
+    pub fn set_tcp_user_mss(&self, mss: u32) {
+        self.opt_tcp_user_mss.store(mss, Ordering::Relaxed);
     }
 
     /// `SO_BINDTODEVICE` bound interface index (`0` = unbound).
@@ -4517,6 +4547,33 @@ impl PortBinding {
                 return true;
             }
             existing.reuseport() && existing.label.creator.euid == candidate_euid
+        };
+        if !check_member(&self.sock) {
+            return false;
+        }
+        self.peers.iter().all(|entry| check_member(&entry.sock))
+    }
+
+    /// Check whether a UDP `candidate` may share this port binding via either
+    /// `SO_REUSEPORT` or Linux-compatible `SO_REUSEADDR` (both candidate and
+    /// all live peers have `SO_REUSEADDR` enabled with matching effective UID,
+    /// required by `iperf3 -u` connected-socket + listener handoff and mDNS).
+    fn can_share_udp_reuse(&self, candidate: &SocketArc) -> bool {
+        if self.can_share_reuseport(candidate) {
+            return true;
+        }
+        if !candidate.reuseaddr() {
+            return false;
+        }
+        let candidate_euid = candidate.label.creator.euid;
+        let check_member = |weak: &SocketWeak| -> bool {
+            let Some(existing) = weak.upgrade() else {
+                return true;
+            };
+            if existing.is_closed() {
+                return true;
+            }
+            existing.reuseaddr() && existing.label.creator.euid == candidate_euid
         };
         if !check_member(&self.sock) {
             return false;
@@ -8671,7 +8728,7 @@ impl SocketTable {
             let mut bindings = self.udp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_reuseport(sock) {
+                    if pb.can_share_udp_reuse(sock) {
                         if let Err(err) = pb.try_add_peer(sock, charged_cgroup, policy.kind()) {
                             if matches!(err, SocketError::PortInUse) {
                                 port_in_use = true;
@@ -8881,7 +8938,7 @@ impl SocketTable {
             let mut bindings = self.tcp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_reuseport(sock) {
+                    if pb.can_share_udp_reuse(sock) {
                         if let Err(err) = pb.try_add_peer(sock, charged_cgroup, policy.kind()) {
                             if matches!(err, SocketError::PortInUse) {
                                 port_in_use = true;
@@ -10254,6 +10311,37 @@ impl SocketTable {
         current: &ProcessCtx,
         cap_id: CapId,
         timeout_ns: Option<u64>,
+        commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&PendingDatagram) -> Result<usize, E>,
+    {
+        self.recv_from_udp_with_commit_inner(sock, current, cap_id, timeout_ns, false, commit)
+    }
+
+    /// Peek or consume the front UDP datagram transactionally (`peek == true` for `MSG_PEEK`).
+    pub fn recv_from_udp_with_commit_peek<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        timeout_ns: Option<u64>,
+        peek: bool,
+        commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&PendingDatagram) -> Result<usize, E>,
+    {
+        self.recv_from_udp_with_commit_inner(sock, current, cap_id, timeout_ns, peek, commit)
+    }
+
+    fn recv_from_udp_with_commit_inner<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        timeout_ns: Option<u64>,
+        peek: bool,
         mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
@@ -10285,6 +10373,9 @@ impl SocketTable {
                     let copied = commit(pkt).map_err(RecvTransactionError::Commit)?;
                     if copied > pkt.data.len() {
                         return Err(RecvTransactionError::Socket(SocketError::InvalidState));
+                    }
+                    if peek {
+                        return Ok(copied);
                     }
                     let packet_len = pkt.data.len();
                     let removed = queue.pop_front();
@@ -11029,7 +11120,28 @@ impl SocketTable {
     where
         F: FnMut(&[u8]) -> Result<(), E>,
     {
-        self.tcp_recv_with_commit_inner(sock, current, cap_id, max_len, timeout_ns, false, commit)
+        self.tcp_recv_with_commit_inner(
+            sock, current, cap_id, max_len, timeout_ns, false, false, commit,
+        )
+    }
+
+    /// Transactional TCP receive with optional `MSG_PEEK` (non-consuming copy).
+    pub fn tcp_recv_with_commit_peek<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        max_len: usize,
+        timeout_ns: Option<u64>,
+        peek: bool,
+        commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        self.tcp_recv_with_commit_inner(
+            sock, current, cap_id, max_len, timeout_ns, false, peek, commit,
+        )
     }
 
     /// Non-blocking transactional TCP receive that releases `sock.tcp` before
@@ -11047,7 +11159,16 @@ impl SocketTable {
     where
         F: FnMut(&[u8]) -> Result<(), E>,
     {
-        self.tcp_recv_with_commit_inner(sock, current, cap_id, max_len, Some(0), true, commit)
+        self.tcp_recv_with_commit_inner(
+            sock,
+            current,
+            cap_id,
+            max_len,
+            Some(0),
+            true,
+            false,
+            commit,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11059,6 +11180,7 @@ impl SocketTable {
         max_len: usize,
         timeout_ns: Option<u64>,
         unlock_during_commit: bool,
+        peek: bool,
         mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
@@ -11180,6 +11302,9 @@ impl SocketTable {
                             guard
                         }
                     };
+                    if peek {
+                        return Ok(actual);
+                    }
                     let tcp_state = guard
                         .as_mut()
                         .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
@@ -11669,7 +11794,13 @@ impl SocketTable {
             return None;
         }
 
-        // Respect explicit local IP binding (0.0.0.0 / unbound matches any local dst_ip).
+        // Respect explicit local IP binding (0.0.0.0 / unbound matches any local dst_ip)
+        // and prefer connected UDP sockets matching `(src_ip, src_port)` over unconnected
+        // listeners (matching Linux `udp4_lib_lookup2` score precedence, required for
+        // `iperf3 -u` where connected stream sockets share the server port via SO_REUSEADDR).
+        let mut connected: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
+            [const { None }; MAX_REUSEPORT_SLOTS];
+        let mut connected_count = 0usize;
         let mut matched: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
         let mut match_count = 0usize;
@@ -11677,16 +11808,36 @@ impl SocketTable {
             let Some(sock) = slot.take() else {
                 continue;
             };
+            let (bound_ip, rem_ip, rem_port) = {
+                let meta = sock.meta.lock();
+                (meta.local_ip, meta.remote_ip, meta.remote_port)
+            };
             if !dst_ip.is_unspecified() {
-                if let Some(bound_ip) = sock.local_ip() {
+                if let Some(bound_ip) = bound_ip {
                     let bound = Ipv4Addr(bound_ip);
                     if !bound.is_unspecified() && bound != dst_ip {
                         continue;
                     }
                 }
             }
+            if let (Some(rip), Some(rport)) = (rem_ip, rem_port) {
+                if Ipv4Addr(rip) == src_ip && rport == src_port {
+                    connected[connected_count] = Some(sock);
+                    connected_count += 1;
+                }
+                continue;
+            }
             matched[match_count] = Some(sock);
             match_count += 1;
+        }
+        if connected_count > 0 {
+            let idx = if connected_count == 1 {
+                0
+            } else {
+                (reuseport_flow_hash_v4(src_ip, src_port, dst_ip, dst_port) as usize)
+                    % connected_count
+            };
+            return connected[idx].take();
         }
         if match_count == 0 {
             return None;
@@ -19808,7 +19959,7 @@ impl SocketTable {
                 let mut v6u = self.v6_udp_bindings.lock();
                 if let Some(pb) = v6u.get_mut(&key) {
                     if pb.prune_dead(self) {
-                        if pb.can_share_reuseport(sock) {
+                        if pb.can_share_udp_reuse(sock) {
                             if let Err(err) = pb.try_add_peer(sock, 0, BindKind::Ephemeral) {
                                 drop(v6u);
                                 let cg = {
@@ -19903,7 +20054,7 @@ impl SocketTable {
             let mut v6u = self.v6_udp_bindings.lock();
             if let Some(pb) = v6u.get_mut(&key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_reuseport(sock) {
+                    if pb.can_share_udp_reuse(sock) {
                         if let Err(err) = pb.try_add_peer(sock, cgid, kind) {
                             drop(v6u);
                             uncharge_port_cgroup(cgid, 1);
@@ -26128,5 +26279,145 @@ mod tests {
         }
         assert_eq!(q.pop(), None);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn tcp_maxseg_udp_reuseaddr_connected_priority_and_udp_peek() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(77_099);
+        let uid1000 = ProcessCtx::new(20, 20, 1000, 1000, 1000, 1000);
+        let uid2000 = ProcessCtx::new(21, 21, 2000, 2000, 2000, 2000);
+        let lbl1000 = SocketLabel {
+            creator: uid1000,
+            secmark: 0,
+        };
+        let lbl2000 = SocketLabel {
+            creator: uid2000,
+            secmark: 0,
+        };
+
+        // 1. TCP_MAXSEG default & user MSS hint.
+        let tcp_s = table.create_tcp_socket(lbl1000, ns).expect("tcp socket");
+        assert_eq!(tcp_s.tcp_maxseg(), u32::from(crate::tcp::TCP_ETHERNET_MSS));
+        tcp_s.set_tcp_user_mss(1200);
+        assert_eq!(tcp_s.tcp_maxseg(), 1200);
+        table.close(tcp_s.id);
+
+        // 2. UDP SO_REUSEADDR sharing (same EUID succeeds, different EUID rejected)
+        //    and connected-UDP 4-tuple priority over unconnected listener.
+        let lo = Ipv4Addr([127, 0, 0, 1]);
+        let port = 19_201;
+        let connected = table.create_udp_socket(lbl1000, ns).expect("connected");
+        let listener = table.create_udp_socket(lbl1000, ns).expect("listener");
+        let foreign = table.create_udp_socket(lbl2000, ns).expect("foreign");
+        connected.set_reuseaddr(true);
+        listener.set_reuseaddr(true);
+        foreign.set_reuseaddr(true);
+
+        table
+            .bind_udp(
+                &connected,
+                &uid1000,
+                CapId::INVALID,
+                lo,
+                Some(port),
+                false,
+                BindCharge::Explicit,
+            )
+            .expect("bind connected");
+        {
+            let mut meta = connected.meta.lock();
+            meta.remote_ip = Some(lo.0);
+            meta.remote_port = Some(44_444);
+        }
+        table
+            .bind_udp(
+                &listener,
+                &uid1000,
+                CapId::INVALID,
+                lo,
+                Some(port),
+                false,
+                BindCharge::Explicit,
+            )
+            .expect("bind second UDP listener with SO_REUSEADDR");
+        assert_eq!(
+            table.bind_udp(
+                &foreign,
+                &uid2000,
+                CapId::INVALID,
+                lo,
+                Some(port),
+                false,
+                BindCharge::Explicit,
+            ),
+            Err(SocketError::PortInUse)
+        );
+
+        // Matching remote peer routes to `connected`, other peers route to `listener`.
+        assert!(table.deliver_udp_for_dst(ns, lo, port, lo, 44_444, b"CONN_PKT", 1));
+        assert!(table.deliver_udp_for_dst(ns, lo, port, lo, 55_555, b"NEW_CLI", 2));
+
+        // 3. UDP MSG_PEEK reads without consuming, followed by consuming recv.
+        let mut buf1 = [0u8; 16];
+        let mut buf2 = [0u8; 16];
+        let n1 = table
+            .recv_from_udp_with_commit_peek(
+                &connected,
+                &uid1000,
+                CapId::INVALID,
+                Some(0),
+                true,
+                |pkt| {
+                    let s = pkt.data.as_slice();
+                    let n = s.len().min(buf1.len());
+                    buf1[..n].copy_from_slice(&s[..n]);
+                    Ok::<usize, SocketError>(n)
+                },
+            )
+            .expect("peek connected");
+        assert_eq!(&buf1[..n1], b"CONN_PKT");
+        let n2 = table
+            .recv_from_udp_with_commit_peek(
+                &connected,
+                &uid1000,
+                CapId::INVALID,
+                Some(0),
+                false,
+                |pkt| {
+                    let s = pkt.data.as_slice();
+                    let n = s.len().min(buf2.len());
+                    buf2[..n].copy_from_slice(&s[..n]);
+                    Ok::<usize, SocketError>(n)
+                },
+            )
+            .expect("recv connected");
+        assert_eq!(&buf2[..n2], b"CONN_PKT");
+
+        let mut buf3 = [0u8; 16];
+        let mut p3 = 0u16;
+        let n3 = table
+            .recv_from_udp_with_commit_peek(
+                &listener,
+                &uid1000,
+                CapId::INVALID,
+                Some(0),
+                false,
+                |pkt| {
+                    p3 = pkt.src_port;
+                    let s = pkt.data.as_slice();
+                    let n = s.len().min(buf3.len());
+                    buf3[..n].copy_from_slice(&s[..n]);
+                    Ok::<usize, SocketError>(n)
+                },
+            )
+            .expect("recv listener");
+        assert_eq!(p3, 55_555);
+        assert_eq!(&buf3[..n3], b"NEW_CLI");
+
+        table.close(connected.id);
+        table.close(listener.id);
+        table.close(foreign.id);
     }
 }

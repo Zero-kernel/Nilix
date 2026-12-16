@@ -1213,7 +1213,17 @@ pub(super) fn sys_rt_sigprocmask(
             let old = proc.blocked;
             let next = crate::signal::apply_sigprocmask(old, how, s);
             proc.blocked = next;
-            if next != old {
+            if proc.in_signal_handler
+                && (how == SIG_SETMASK || (how == SIG_UNBLOCK && (old & !next) != 0))
+            {
+                // `siglongjmp()` restores the pre-signal mask via
+                // `rt_sigprocmask(SIG_SETMASK, ...)` without calling `rt_sigreturn`.
+                // Clearing `in_signal_handler` matches Linux (which gates nested
+                // delivery via the signal mask) so subsequent signals and synchronous
+                // fault probes (`SIGSEGV`/`SIGILL`/`SIGFPE`) are deliverable again.
+                proc.in_signal_handler = false;
+                crate::process::bump_syscall_slow_event_seq();
+            } else if next != old {
                 crate::process::bump_syscall_slow_event_seq();
             }
             // G7 (review D3): group signals this task now blocks are left
@@ -4487,6 +4497,67 @@ pub fn deliver_forced_page_fault_on_exception_return(
         fpu_state,
         Some((sig, siginfo)),
         Some((raw_error_code, X86_TRAP_PF, fault_addr)),
+    )
+}
+
+/// Deliver a synchronous Ring-3 CPU exception (`#UD` -> `SIGILL`, `#DE` -> `SIGFPE`)
+/// to a user-installed signal handler with Linux x86-64 `siginfo_t` (`si_addr = RIP`,
+/// `si_code = ILL_ILLOPC / FPE_INTDIV`) and `ucontext_t` (`REG_TRAPNO`).
+///
+/// Mirrors Linux `force_sig_fault()` so userspace runtime ISA probes (`stress-ng`,
+/// OpenSSL, OpenJDK, LLVM) using `SIGILL` + `sigsetjmp`/`siglongjmp` recover cleanly
+/// instead of being unconditionally terminated.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_forced_trap_signal_on_exception_return(
+    pid: u64,
+    sig: crate::signal::Signal,
+    si_code: i32,
+    trap_nr: u64,
+    fault_addr: u64,
+    interrupted_rip: u64,
+    interrupted_rsp: u64,
+    interrupted_rflags: u64,
+    interrupted_rax: u64,
+    interrupted_rbx: u64,
+    interrupted_rcx: u64,
+    interrupted_rdx: u64,
+    interrupted_rsi: u64,
+    interrupted_rdi: u64,
+    interrupted_rbp: u64,
+    interrupted_r8: u64,
+    interrupted_r9: u64,
+    interrupted_r10: u64,
+    interrupted_r11: u64,
+    interrupted_r12: u64,
+    interrupted_r13: u64,
+    interrupted_r14: u64,
+    interrupted_r15: u64,
+    fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
+) -> ExceptionSignalOutcome {
+    let siginfo = crate::signal::SigInfo::for_fault(sig, si_code, fault_addr);
+    deliver_exception_signal_on_return_inner(
+        pid,
+        interrupted_rip,
+        interrupted_rsp,
+        interrupted_rflags,
+        interrupted_rax,
+        interrupted_rbx,
+        interrupted_rcx,
+        interrupted_rdx,
+        interrupted_rsi,
+        interrupted_rdi,
+        interrupted_rbp,
+        interrupted_r8,
+        interrupted_r9,
+        interrupted_r10,
+        interrupted_r11,
+        interrupted_r12,
+        interrupted_r13,
+        interrupted_r14,
+        interrupted_r15,
+        fpu_state,
+        Some((sig, siginfo)),
+        Some((0, trap_nr, 0)),
     )
 }
 

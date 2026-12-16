@@ -4742,17 +4742,16 @@ pub(super) fn sys_sendto_resolved(
                 return Err(SyscallError::EDESTADDRREQ);
             }
 
-            // Cap TCP send size pre-copy to avoid large allocations.
-            // tcp_send() also enforces this limit as the canonical check point.
-            if len > net::tcp::TCP_MAX_SEND_SIZE {
-                return Err(SyscallError::EMSGSIZE);
-            }
+            // POSIX/Linux SOCK_STREAM: clamp large stream writes to a single
+            // bounded chunk (`TCP_MAX_SEND_SIZE`) and return the bytes sent
+            // instead of failing with `EMSGSIZE` (fixes `iperf3` 128 KiB blocks).
+            let send_len = len.min(net::tcp::TCP_MAX_SEND_SIZE);
 
             // REVIEW FIX: zero-length TCP send is successful only after
             // flags, fd kind, capability generation, namespace, rights, socket
             // type, connection state, and LSM validation. The net-layer connected
             // fast path remains allocation-free and does not mutate TCP state.
-            if len == 0 {
+            if send_len == 0 {
                 if is_native_v6_peer(&socket) {
                     return net::socket_table()
                         .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
@@ -4769,14 +4768,14 @@ pub(super) fn sys_sendto_resolved(
             // Copy payload from user space.
             // Use a stack buffer for <= 4 KiB payloads to avoid per-write heap
             // allocation and global admission-ledger contention on hot stream paths.
-            validate_user_ptr(buf, len)?;
+            validate_user_ptr(buf, send_len)?;
             const TCP_SEND_STACK_BUF: usize = 4096;
-            if len <= TCP_SEND_STACK_BUF {
+            if send_len <= TCP_SEND_STACK_BUF {
                 let mut stack_raw = core::mem::MaybeUninit::<[u8; TCP_SEND_STACK_BUF]>::uninit();
-                // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
+                // SAFETY: `copy_from_user` writes all `send_len` bytes before returning `Ok(())`.
                 // lint-repr-c-copy: allow (u8 byte staging buffer written by copy_from_user, no struct padding)
                 let dst = unsafe {
-                    core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, len)
+                    core::slice::from_raw_parts_mut(stack_raw.as_mut_ptr() as *mut u8, send_len)
                 };
                 copy_from_user(dst, buf)?;
                 return send_tcp_payload(&socket, &ctx, cap_id, dst, nonblock, tx_flags);
@@ -4784,7 +4783,7 @@ pub(super) fn sys_sendto_resolved(
             // Syscall copy staging competes with retained socket payloads
             // in the same aggregate class. Its owner releases only after the net
             // send path returns and the Vec backing has been deallocated.
-            let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, len)?;
+            let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, send_len)?;
             copy_from_user(&mut data, buf)?;
 
             return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, tx_flags);
@@ -5575,13 +5574,14 @@ pub(super) fn sys_recvfrom_resolved(
         return Err(SyscallError::EOPNOTSUPP);
     }
     let allowed_flags = if is_udp {
-        MSG_DONTWAIT | MSG_TRUNC
+        MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC
     } else {
-        MSG_DONTWAIT
+        MSG_DONTWAIT | MSG_PEEK
     };
     if flag_bits & !allowed_flags != 0 {
         return Err(SyscallError::EINVAL);
     }
+    let is_peek = (flag_bits & MSG_PEEK) != 0;
     let is_trunc = (flag_bits & MSG_TRUNC) != 0;
 
     // Clamp to MAX_RW_SIZE, matching sys_read/sys_write. Keep
@@ -5621,7 +5621,7 @@ pub(super) fn sys_recvfrom_resolved(
     // TCP: recv() semantics when src_addr is NULL (connected socket)
     if is_tcp {
         let copied = net::socket_table()
-            .tcp_recv_with_commit(&socket, &ctx, cap_id, len, timeout, |data| {
+            .tcp_recv_with_commit_peek(&socket, &ctx, cap_id, len, timeout, is_peek, |data| {
                 if !data.is_empty() {
                     copy_to_user(buf, data)?;
                 }
@@ -5636,7 +5636,7 @@ pub(super) fn sys_recvfrom_resolved(
     // bytes, but retry observes the same source packet instead of data loss.
     let mut orig_len = 0usize;
     let copied = net::socket_table()
-        .recv_from_udp_with_commit(&socket, &ctx, cap_id, timeout, |pkt| {
+        .recv_from_udp_with_commit_peek(&socket, &ctx, cap_id, timeout, is_peek, |pkt| {
             if !src_addr.is_null() {
                 if socket.domain == net::SocketDomain::Inet6 {
                     let src6 = pkt
@@ -5839,9 +5839,10 @@ pub(super) fn recv_socket_into_iovecs(
         net::RecvTransactionError::Commit(error) => error,
     };
 
+    let is_peek = (flag_bits & MSG_PEEK) != 0;
     if is_tcp {
         let copied = net::socket_table()
-            .tcp_recv_with_commit(&socket, &ctx, cap_id, total_cap, timeout, |data| {
+            .tcp_recv_with_commit_peek(&socket, &ctx, cap_id, total_cap, timeout, is_peek, |data| {
                 if !data.is_empty() {
                     copy_slice_to_iovecs(iovs, data)?;
                 }
@@ -5855,7 +5856,7 @@ pub(super) fn recv_socket_into_iovecs(
     }
 
     net::socket_table()
-        .recv_from_udp_with_commit(&socket, &ctx, cap_id, timeout, |pkt| {
+        .recv_from_udp_with_commit_peek(&socket, &ctx, cap_id, timeout, is_peek, |pkt| {
             let mut out_namelen: Option<u32> = None;
             if let Some((name_ptr, name_cap)) = msg_name_out {
                 if !name_ptr.is_null() {
@@ -6165,11 +6166,10 @@ fn sys_sendmsg_inner(
             if (tx_flags & MSG_FASTOPEN) != 0 {
                 return Err(SyscallError::EDESTADDRREQ);
             }
-            let data = gather_iovecs_from_user(
+            let data = gather_iovecs_from_user_clamped(
                 &iov_array,
                 mm::HeapClass::SocketPayload,
                 net::tcp::TCP_MAX_SEND_SIZE,
-                SyscallError::EMSGSIZE,
             )?;
             if data.is_empty() {
                 if is_native_v6_peer(&socket) {
@@ -6188,11 +6188,10 @@ fn sys_sendmsg_inner(
         }
 
         if is_tcp && (tx_flags & MSG_FASTOPEN) != 0 {
-            let data = gather_iovecs_from_user(
+            let data = gather_iovecs_from_user_clamped(
                 &iov_array,
                 mm::HeapClass::SocketPayload,
                 net::tcp::TCP_MAX_SEND_SIZE,
-                SyscallError::EMSGSIZE,
             )?;
             return send_tcp_fastopen_to_addr(
                 &entry,
@@ -6355,7 +6354,7 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
             Some(msg),
         );
     }
-    if flag_bits & !(MSG_DONTWAIT | MSG_ERRQUEUE) != 0 {
+    if flag_bits & !(MSG_DONTWAIT | MSG_PEEK | MSG_ERRQUEUE) != 0 {
         return Err(SyscallError::EINVAL);
     }
 
@@ -7625,6 +7624,7 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
         ) | (
             IPPROTO_TCP,
             TCP_NODELAY
+                | TCP_MAXSEG
                 | TCP_CORK
                 | TCP_SYNCNT
                 | TCP_LINGER2
@@ -7765,6 +7765,14 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
                     TCP_NODELAY => read_i32_opt().map(|val| {
                         socket.set_nodelay(val != 0);
                         0
+                    }),
+                    TCP_MAXSEG => read_i32_opt().and_then(|val| {
+                        if !(88..=65535).contains(&val) {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_user_mss(val as u32);
+                            Ok(0)
+                        }
                     }),
                     TCP_CORK => read_i32_opt().map(|val| {
                         socket.set_tcp_cork(val != 0);
@@ -8026,6 +8034,17 @@ pub(super) fn sys_setsockopt(
             }
             let val = read_i32_opt()?;
             socket.set_nodelay(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_MAXSEG) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(88..=65535).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_user_mss(val as u32);
             Ok(0)
         }
         (IPPROTO_TCP, TCP_CORK) => {
@@ -8547,7 +8566,13 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
                 | SO_SNDTIMEO
         ) | (
             IPPROTO_TCP,
-            TCP_NODELAY | TCP_CORK | TCP_SYNCNT | TCP_LINGER2 | TCP_DEFER_ACCEPT | TCP_WINDOW_CLAMP
+            TCP_NODELAY
+                | TCP_MAXSEG
+                | TCP_CORK
+                | TCP_SYNCNT
+                | TCP_LINGER2
+                | TCP_DEFER_ACCEPT
+                | TCP_WINDOW_CLAMP
         )
     );
     if !is_fast_opt {
@@ -8658,6 +8683,7 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
             } else {
                 match optname {
                     TCP_NODELAY => write_i32(i32::from(socket.nodelay())),
+                    TCP_MAXSEG => write_i32(socket.tcp_maxseg() as i32),
                     TCP_CORK => write_i32(i32::from(socket.tcp_cork())),
                     TCP_SYNCNT => write_i32(socket.tcp_syncnt() as i32),
                     TCP_LINGER2 => write_i32(socket.tcp_linger2()),
@@ -8796,6 +8822,12 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(i32::from(socket.nodelay()))
+        }
+        (IPPROTO_TCP, TCP_MAXSEG) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_maxseg() as i32)
         }
         (IPPROTO_TCP, TCP_CORK) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
@@ -9602,11 +9634,12 @@ impl ResolvedSocketFd {
                     return Err(SyscallError::EOPNOTSUPP);
                 }
                 let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                let send_len = data.len().min(net::tcp::TCP_MAX_SEND_SIZE);
                 let res = send_tcp_payload(
                     socket,
                     ctx,
                     *cap_id,
-                    data,
+                    &data[..send_len],
                     *nonblock || nonblock_override,
                     flags,
                 );

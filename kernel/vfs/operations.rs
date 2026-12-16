@@ -6960,6 +6960,34 @@ impl Vfs {
                         None,
                     )
                 }
+                (Resolution::Missing { .. }, Resolution::Found(found_path))
+                    if authorize_is_noop =>
+                {
+                    // Another thread/process raced and created the file between
+                    // pass 1 and pass 2 (e.g. concurrent `creat()` in `stress-ng --fcntl`).
+                    // Enforce `O_EXCL`, validate permissions/landlock, and open the
+                    // existing inode directly instead of leaking spurious `EAGAIN`.
+                    if flags.is_exclusive() {
+                        return Err(FsError::Exists);
+                    }
+                    found_path.mount.clear_expire_mark();
+                    let (found_stat, guard) = check_file(&found_path)?;
+                    if !flags.is_path() {
+                        let required = Self::landlock_open_access(flags, found_stat.is_dir());
+                        Self::landlock_check_path(&context, &view, &found_path, None, required)?;
+                        landlock_allow_truncate = Self::landlock_check_path(
+                            &context,
+                            &view,
+                            &found_path,
+                            None,
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                        )
+                        .is_ok();
+                    }
+                    authorized_stat_summary =
+                        Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
+                    (found_path, false, None, guard)
+                }
                 _ => return Err(FsError::Again),
             }
         };
@@ -8676,9 +8704,6 @@ impl Vfs {
     pub fn change_directory(&self, name: &str, change_root: bool) -> Result<(), FsError> {
         const CAP_SYS_CHROOT: u32 = 18;
         let context = OperationContext::current()?;
-        if change_root && !context.has_root_cap(CAP_SYS_CHROOT) {
-            return Err(FsError::NotPermitted);
-        }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         // Single-pass fast path when LSM is permissive-noop: no unlocked LSM hook
         // runs between lookup and publication, and chdir/chroot never mutate the
@@ -8706,6 +8731,9 @@ impl Vfs {
                 }
                 if !context.permits(&stat, false, false, true) {
                     return Err(FsError::PermDenied);
+                }
+                if change_root && !context.has_root_cap(CAP_SYS_CHROOT) {
+                    return Err(FsError::NotPermitted);
                 }
                 // Fast no-op when `chdir` targets the current working directory.
                 if !change_root {
@@ -8776,6 +8804,9 @@ impl Vfs {
         }
         if !context.permits(&stat, false, false, true) {
             return Err(FsError::PermDenied);
+        }
+        if change_root && !context.has_root_cap(CAP_SYS_CHROOT) {
+            return Err(FsError::NotPermitted);
         }
         lsm::hook_file_permission(&context.subject, stat.ino, 1)
             .map_err(|_| FsError::PermDenied)?;

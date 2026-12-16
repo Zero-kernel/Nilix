@@ -256,10 +256,11 @@ pub(crate) use ptrace::{
 pub(crate) use signal::reset_sigactions_for_exec;
 pub use signal::{
     default_fxsave_area, deliver_forced_page_fault_on_exception_return,
-    deliver_forced_sigtrap_on_exception_return, deliver_ptrace_handler_on_exception_return,
-    run_exec_signal_safepoint_self_test, run_irq_signal_delivery_self_test,
-    run_sigframe_stack_locator_self_test, sanitize_fxsave_for_export,
-    try_deliver_signal_on_irq_return, ExceptionSignalOutcome, IrqSignalRedirect,
+    deliver_forced_sigtrap_on_exception_return, deliver_forced_trap_signal_on_exception_return,
+    deliver_ptrace_handler_on_exception_return, run_exec_signal_safepoint_self_test,
+    run_irq_signal_delivery_self_test, run_sigframe_stack_locator_self_test,
+    sanitize_fxsave_for_export, try_deliver_signal_on_irq_return, ExceptionSignalOutcome,
+    IrqSignalRedirect,
 };
 pub(crate) use socket::wait_queue_uninterruptible_since;
 pub use socket::{

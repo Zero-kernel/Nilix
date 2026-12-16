@@ -363,6 +363,7 @@ pub(super) const SO_EE_CODE_ZEROCOPY_COPIED: u8 = 1;
 
 /// IPPROTO_TCP option names (Linux x86_64 ABI)
 pub(super) const TCP_NODELAY: i32 = 1;
+pub(super) const TCP_MAXSEG: i32 = 2;
 pub(super) const TCP_CORK: i32 = 3;
 pub(super) const TCP_SYNCNT: i32 = 7;
 pub(super) const TCP_LINGER2: i32 = 8;
