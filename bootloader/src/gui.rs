@@ -34,6 +34,8 @@ const COL_PILL_DIM_BG: u32 = 0x1B253A;
 const COL_PILL_DIM_FG: u32 = 0x94A3B8;
 const COL_CHIP_BG: u32 = 0x16384C;
 const COL_CHIP_FG: u32 = 0x67E8F9;
+const COL_INSTALLED_BG: u32 = 0x123B2B;
+const COL_INSTALLED_FG: u32 = 0x6EE7B7;
 const COL_AMBER_BG: u32 = 0x422B0D;
 const COL_AMBER_FG: u32 = 0xFCD34D;
 const COL_TEXT_BRIGHT: u32 = 0xF8FAFC;
@@ -583,10 +585,24 @@ impl GuiCanvas {
                         if active { COL_BG_TOP } else { COL_PILL_DIM_FG },
                     );
                     let text_y = ry + row_h.saturating_sub(19) / 2;
+                    let badge_reserve = if entry.fs_handle.is_some() {
+                        let badge = "LOCAL DISK";
+                        let bw = (badge.len() as u32) * CHAR_W + 16;
+                        self.draw_pill(
+                            inner_x + inner_w - bw - 10,
+                            pill_y,
+                            badge,
+                            COL_INSTALLED_BG,
+                            COL_INSTALLED_FG,
+                        );
+                        bw + 20
+                    } else {
+                        0
+                    };
                     self.draw_text_truncated(
                         inner_x + 12 + tag_w + 12,
                         text_y,
-                        inner_w.saturating_sub(tag_w + 36),
+                        inner_w.saturating_sub(tag_w + 36 + badge_reserve),
                         &entry.title,
                         if active {
                             COL_TEXT_BRIGHT
@@ -607,10 +623,18 @@ impl GuiCanvas {
                 self.draw_rect_outline(inner_x, det_y, inner_w, details_h, det_border);
 
                 let entry = &cfg.entries[selected];
-                let kern_line = if let Some(ref initrd) = entry.initramfs {
-                    format!("Kernel: \\{}   |   Initramfs: \\{}", entry.kernel, initrd)
+                let source_suffix = if entry.fs_handle.is_some() {
+                    "   |   Source: Local Disk ESP"
                 } else {
-                    format!("Kernel: \\{}", entry.kernel)
+                    ""
+                };
+                let kern_line = if let Some(ref initrd) = entry.initramfs {
+                    format!(
+                        "Kernel: \\{}   |   Initramfs: \\{}{}",
+                        entry.kernel, initrd, source_suffix
+                    )
+                } else {
+                    format!("Kernel: \\{}{}", entry.kernel, source_suffix)
                 };
                 self.draw_text_truncated(
                     inner_x + 12,

@@ -78,8 +78,9 @@ const KERNEL_MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Maximum accepted `\loader\nilix.cfg` size (16 KiB).
 const MAX_BOOT_CFG_SIZE: usize = 16 * 1024;
-/// Maximum number of menu entries parsed from `\loader\nilix.cfg`.
-const MAX_BOOT_ENTRIES: usize = 8;
+/// Maximum number of menu entries parsed from `\loader\nilix.cfg` (plus optional
+/// auto-detected local installed OS entry).
+const MAX_BOOT_ENTRIES: usize = 9;
 /// Maximum number of selectable software components parsed from `\loader\nilix.cfg`.
 const MAX_BOOT_COMPONENTS: usize = 12;
 /// Maximum cmdline byte length passed via `BootInfo::cmdline` (`[u8; 256]`).
@@ -788,6 +789,22 @@ fn open_boot_fs(
         .expect("Failed to open file system protocol")
 }
 
+/// Open a specific `SimpleFileSystem` volume when selected (e.g. an installed
+/// local-disk ESP discovered while booting from Live media), otherwise open the
+/// boot volume that `BOOTX64.EFI` was loaded from.
+fn open_selected_fs(
+    selected_fs: Option<Handle>,
+    boot_image_handle: Handle,
+    boot_services: &BootServices,
+) -> ScopedProtocol<'_, SimpleFileSystem> {
+    if let Some(fs_handle) = selected_fs {
+        return boot_services
+            .open_protocol_exclusive::<SimpleFileSystem>(fs_handle)
+            .expect("Failed to open selected file system protocol");
+    }
+    open_boot_fs(boot_image_handle, boot_services)
+}
+
 /// Normalize a boot configuration path into a UEFI relative backslash path
 /// (e.g. `/boot/kernel.elf` or `\kernel.elf` -> `boot\kernel.elf` / `kernel.elf`).
 fn normalize_uefi_path(raw: &str) -> Option<String> {
@@ -819,6 +836,10 @@ pub(crate) struct BootEntry {
     pub(crate) kernel: String,
     pub(crate) initramfs: Option<String>,
     pub(crate) cmdline: String,
+    /// Optional foreign `SimpleFileSystem` handle (e.g. an installed local-disk
+    /// ESP detected when booting from Live ISO/USB media). `None` loads from
+    /// the current boot volume.
+    pub(crate) fs_handle: Option<Handle>,
 }
 
 pub(crate) struct BootComponent {
@@ -913,6 +934,7 @@ fn parse_boot_config(raw: &[u8]) -> Option<BootConfig> {
                         kernel: "kernel.elf".to_string(),
                         initramfs: None,
                         cmdline: String::new(),
+                        fs_handle: None,
                     });
                     active_entry = Some(idx);
                 } else {
@@ -1012,6 +1034,159 @@ fn try_read_boot_config(root_dir: &mut Directory) -> Option<BootConfig> {
         parse_boot_config(&data)
             .expect("\\loader\\nilix.cfg is malformed or contains no valid boot entries"),
     )
+}
+
+/// Best-effort, non-panicking `\loader\nilix.cfg` reader used when probing
+/// secondary UEFI `SimpleFileSystem` volumes for an installed Nilix OS.
+fn try_read_boot_config_best_effort(root_dir: &mut Directory) -> Option<BootConfig> {
+    let mut name_buf = [0u16; 32];
+    let path = CStr16::from_str_with_buf("loader\\nilix.cfg", &mut name_buf).ok()?;
+    let file_handle = root_dir
+        .open(path, FileMode::Read, FileAttribute::empty())
+        .ok()?;
+    let mut reg = match file_handle.into_type().ok()? {
+        FileType::Regular(f) => f,
+        _ => return None,
+    };
+    let info = reg.get_boxed_info::<FileInfo>().ok()?;
+    let file_size = usize::try_from(info.file_size()).ok()?;
+    if file_size == 0 || file_size > MAX_BOOT_CFG_SIZE {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(file_size).ok()?;
+    data.resize(file_size, 0);
+    let mut read_total = 0usize;
+    while read_total < file_size {
+        let n = reg.read(&mut data[read_total..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        read_total += n;
+    }
+    parse_boot_config(&data)
+}
+
+/// Non-panicking check that a relative UEFI file path exists on `root_dir`,
+/// is a regular file, and has a valid size within `1..=max_size`.
+fn regular_file_exists_nonempty(root_dir: &mut Directory, rel_path: &str, max_size: usize) -> bool {
+    let mut path_buf = [0u16; 256];
+    let Ok(uefi_path) = CStr16::from_str_with_buf(rel_path, &mut path_buf) else {
+        return false;
+    };
+    let Ok(file_handle) = root_dir.open(uefi_path, FileMode::Read, FileAttribute::empty()) else {
+        return false;
+    };
+    let Ok(FileType::Regular(mut reg)) = file_handle.into_type() else {
+        return false;
+    };
+    let Ok(info) = reg.get_boxed_info::<FileInfo>() else {
+        return false;
+    };
+    let Ok(size) = usize::try_from(info.file_size()) else {
+        return false;
+    };
+    size > 0 && size <= max_size
+}
+
+fn is_installed_os_entry(entry: &BootEntry) -> bool {
+    let mut has_disk_root = false;
+    for tok in entry.cmdline.split_ascii_whitespace() {
+        if tok == "root=live" {
+            return false;
+        }
+        if tok.starts_with("root=PARTUUID=")
+            || tok.starts_with("root=UUID=")
+            || tok.starts_with("root=LABEL=")
+            || tok.starts_with("root=/dev/")
+        {
+            has_disk_root = true;
+        }
+    }
+    has_disk_root
+}
+
+fn is_live_boot_config(cfg: &BootConfig) -> bool {
+    if cfg.entries.is_empty() {
+        return false;
+    }
+    let mut any_live = false;
+    for entry in &cfg.entries {
+        if is_installed_os_entry(entry) {
+            return false;
+        }
+        if entry
+            .cmdline
+            .split_ascii_whitespace()
+            .any(|tok| tok == "root=live")
+        {
+            any_live = true;
+        }
+    }
+    any_live
+}
+
+/// When booted from Live ISO/USB media (`root=live`), scan all other UEFI
+/// `SimpleFileSystem` handles for an installed Nilix OS ESP containing a valid
+/// `\loader\nilix.cfg` (`root=PARTUUID=...`) and non-empty `\kernel.elf`.
+///
+/// This guarantees that rebooting after installation boots straight into the
+/// installed local disk even when the Live ISO/USB remains attached ahead of
+/// the hard disk in firmware boot order.
+fn discover_installed_os_entry(
+    boot_image_handle: Handle,
+    boot_services: &BootServices,
+) -> Option<BootEntry> {
+    let boot_dev_handle = boot_services
+        .open_protocol_exclusive::<LoadedImage>(boot_image_handle)
+        .ok()
+        .and_then(|li| li.device());
+
+    let fs_handles = boot_services
+        .locate_handle_buffer(uefi::table::boot::SearchType::ByProtocol(
+            &SimpleFileSystem::GUID,
+        ))
+        .ok()?;
+
+    for &fs_handle in fs_handles.iter() {
+        if Some(fs_handle) == boot_dev_handle {
+            continue;
+        }
+        let Ok(mut fs) = boot_services.open_protocol_exclusive::<SimpleFileSystem>(fs_handle)
+        else {
+            continue;
+        };
+        let Ok(mut root_dir) = fs.open_volume() else {
+            continue;
+        };
+        let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir) else {
+            continue;
+        };
+        let candidate = other_cfg
+            .entries
+            .get(other_cfg.default_index)
+            .filter(|e| is_installed_os_entry(e))
+            .or_else(|| other_cfg.entries.iter().find(|e| is_installed_os_entry(e)));
+        let Some(entry) = candidate else {
+            continue;
+        };
+        if !regular_file_exists_nonempty(&mut root_dir, &entry.kernel, KERNEL_MAX_FILE_SIZE) {
+            continue;
+        }
+        if let Some(ref initrd) = entry.initramfs {
+            if !regular_file_exists_nonempty(&mut root_dir, initrd, INITRAMFS_MAX_FILE_SIZE) {
+                continue;
+            }
+        }
+        return Some(BootEntry {
+            title: alloc::format!("Boot Installed Nilix OS (Local Disk) - {}", entry.title),
+            kernel: entry.kernel.clone(),
+            initramfs: entry.initramfs.clone(),
+            cmdline: entry.cmdline.clone(),
+            fs_handle: Some(fs_handle),
+        });
+    }
+    None
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1472,7 +1647,7 @@ fn run_boot_menu(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
-                            comp_customized,
+                            comp_customized && cfg.entries[selected].fs_handle.is_none(),
                             max_cmdline_bytes,
                         );
                         dirty = true;
@@ -1484,7 +1659,7 @@ fn run_boot_menu(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
-                            comp_customized,
+                            comp_customized && cfg.entries[selected].fs_handle.is_none(),
                             max_cmdline_bytes,
                         );
                         dirty = true;
@@ -1504,12 +1679,13 @@ fn run_boot_menu(
                             dirty = true;
                         } else if (raw == b'c' as u16 || raw == b'C' as u16)
                             && !cfg.components.is_empty()
+                            && cfg.entries[selected].fs_handle.is_none()
                         {
                             remaining_secs = None;
                             comp_backup = comp_enabled.clone();
                             mode = MenuMode::SelectComponents;
                             dirty = true;
-                        } else if (b'1' as u16..=b'8' as u16).contains(&raw) {
+                        } else if (b'1' as u16..=b'9' as u16).contains(&raw) {
                             let idx = (raw - b'1' as u16) as usize;
                             if idx < cfg.entries.len() {
                                 remaining_secs = None;
@@ -1518,7 +1694,7 @@ fn run_boot_menu(
                                     &cfg.entries[selected].cmdline,
                                     cfg,
                                     &comp_enabled,
-                                    comp_customized,
+                                    comp_customized && cfg.entries[selected].fs_handle.is_none(),
                                     max_cmdline_bytes,
                                 );
                                 dirty = true;
@@ -1831,13 +2007,34 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     info!("Initializing...");
 
     // Discover optional `\loader\nilix.cfg` on the image's boot volume and,
-    // when present with a non-zero timeout, show the interactive boot menu.
-    let boot_cfg = {
+    // when booted from Live ISO/USB media (`root=live`), also probe other UEFI
+    // filesystems for an installed Nilix OS on local disk so rebooting after
+    // installation seamlessly defaults to the installed system.
+    let mut boot_cfg = {
         let boot_services = system_table.boot_services();
         let mut fs = open_boot_fs(handle, boot_services);
         let mut root_dir = fs.open_volume().expect("Failed to open root directory");
         try_read_boot_config(&mut root_dir)
     };
+    if let Some(ref mut cfg) = boot_cfg {
+        if is_live_boot_config(cfg) {
+            let boot_services = system_table.boot_services();
+            if let Some(installed) = discover_installed_os_entry(handle, boot_services) {
+                info!(
+                    "Detected installed Nilix OS on local disk; defaulting boot entry [1] to {}",
+                    installed.title
+                );
+                if cfg.entries.len() >= MAX_BOOT_ENTRIES {
+                    cfg.entries.truncate(MAX_BOOT_ENTRIES - 1);
+                }
+                cfg.entries.insert(0, installed);
+                cfg.default_index = 0;
+                if cfg.timeout_secs > 5 {
+                    cfg.timeout_secs = 5;
+                }
+            }
+        }
+    }
 
     let (uefi_extra_len, uefi_extra_buf) = read_uefi_load_options(handle, &system_table);
     let extra_trimmed_len = core::str::from_utf8(&uefi_extra_buf[..uefi_extra_len])
@@ -1850,20 +2047,26 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         MAX_CMDLINE_BYTES.saturating_sub(extra_trimmed_len.saturating_add(1))
     };
 
-    let (selected_kernel_path, selected_initramfs_path, menu_cmdline, has_boot_cfg) =
-        if let Some(ref cfg) = boot_cfg {
-            let (idx, cmd) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
-            let entry = &cfg.entries[idx];
-            info!("Selected boot entry [{}]: {}", idx + 1, entry.title);
-            (
-                entry.kernel.clone(),
-                entry.initramfs.clone(),
-                Some(cmd),
-                true,
-            )
-        } else {
-            ("kernel.elf".to_string(), None, None, false)
-        };
+    let (
+        selected_kernel_path,
+        selected_initramfs_path,
+        selected_fs_handle,
+        menu_cmdline,
+        has_boot_cfg,
+    ) = if let Some(ref cfg) = boot_cfg {
+        let (idx, cmd) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
+        let entry = &cfg.entries[idx];
+        info!("Selected boot entry [{}]: {}", idx + 1, entry.title);
+        (
+            entry.kernel.clone(),
+            entry.initramfs.clone(),
+            entry.fs_handle,
+            Some(cmd),
+            true,
+        )
+    } else {
+        ("kernel.elf".to_string(), None, None, None, false)
+    };
 
     // Get entry, relocation slide, image size, provenance, and optional initramfs span.
     let (
@@ -1877,7 +2080,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         initramfs_phys_size,
     ) = {
         let boot_services = system_table.boot_services();
-        let mut fs = open_boot_fs(handle, boot_services);
+        let mut fs = open_selected_fs(selected_fs_handle, handle, boot_services);
         let mut root_dir = fs.open_volume().expect("Failed to open root directory");
 
         info!("Loading kernel \\{}...", selected_kernel_path);
