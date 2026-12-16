@@ -300,6 +300,22 @@ def find_offline_payload(edition: str) -> str | None:
     return None
 
 
+def detect_default_edition() -> str:
+    valid_ids = {ed[0] for ed in EDITIONS}
+    try:
+        for tok in Path("/proc/cmdline").read_text(encoding="utf-8").split():
+            if tok.startswith("nilix.install="):
+                cand = tok.split("=", 1)[1].strip()
+                if cand in valid_ids:
+                    return cand
+    except OSError:
+        pass
+    for ed_id, *_ in EDITIONS:
+        if find_offline_payload(ed_id) is not None:
+            return ed_id
+    return "glibc-wayland"
+
+
 def discover_disks() -> list[dict[str, object]]:
     disks: list[dict[str, object]] = []
     sys_block = Path("/sys/block")
@@ -418,7 +434,7 @@ class NilixDesktopHub(Gtk.Window):
         self.header.pack_start(self.home_btn)
 
         # Installer state
-        self.selected_edition = "glibc-wayland"
+        self.selected_edition = detect_default_edition()
         self.disks = discover_disks()
         self.selected_disk = str(self.disks[0]["path"]) if self.disks else ""
         self.hostname_val = "nilix"
@@ -544,6 +560,7 @@ class NilixDesktopHub(Gtk.Window):
             ("Files (PCManFM)", ["/usr/bin/pcmanfm", "/"]),
             ("Text Editor", ["/usr/bin/mousepad"]),
             ("System Monitor", ["/usr/bin/lxtask"]),
+            ("Terminal (Konsole)", ["/usr/bin/konsole"]),
             ("Terminal (Foot)", ["/usr/bin/foot"]),
         ]
         for label, cmd in quick_apps:

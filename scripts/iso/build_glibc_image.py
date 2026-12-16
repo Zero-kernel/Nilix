@@ -58,7 +58,7 @@ DEFAULT_CACHE_DIR = REPO_ROOT / "build" / ".cache" / f"debian-{DEFAULT_SUITE}"
 
 VALID_EDITIONS = ("base", "x11", "wayland", "workstation", "gnome", "kde")
 ROOT_SIZE_MB = {
-    "base": 320,
+    "base": 448,
     "x11": 896,
     "wayland": 1600,
     "workstation": 3200,
@@ -66,24 +66,10 @@ ROOT_SIZE_MB = {
     "kde": 3200,
 }
 
-# Shared Fedora-style GTK3 desktop apps + Rescue Disk (抢救盘) toolkit bundled into
-# `wayland` and `workstation` editions so both the Live Desktop ISO and installed
-# systems include polished Adwaita-Dark GUI apps, Firefox ESR, and full repair tools.
-DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
-    # GTK3 + Python GI runtime + Adwaita Dark theme & icons
-    "python3",
-    "python3-gi",
-    "gir1.2-gtk-3.0",
-    "gir1.2-gdkpixbuf-2.0",
-    "gir1.2-pango-1.0",
-    "adwaita-icon-theme",
-    "gnome-themes-extra",
-    # Preinstalled desktop GUI apps
-    "firefox-esr",
-    "pcmanfm",
-    "mousepad",
-    "lxtask",
-    # Live Rescue Disk (抢救盘) & system repair utilities
+# Shared Live Rescue Disk (抢救盘) & system repair CLI toolkit included in ALL editions
+# (including `base` / Server CLI) so every Nilix OS ISO and installed system works as
+# a self-contained rescue & repair environment out of the box.
+RESCUE_CLI_PACKAGES: tuple[str, ...] = (
     "e2fsprogs",
     "dosfstools",
     "parted",
@@ -99,6 +85,26 @@ DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
     "netcat-openbsd",
 )
 
+# Shared Fedora-style GTK3 desktop apps + Rescue Disk (抢救盘) toolkit bundled into
+# `wayland`, `workstation`, `gnome`, and `kde` editions so both the Live Desktop ISOs
+# and installed systems include polished Adwaita-Dark GUI apps, Firefox ESR, and repair tools.
+DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
+    # GTK3 + Python GI runtime + Adwaita Dark theme & icons
+    "python3",
+    "python3-gi",
+    "gir1.2-gtk-3.0",
+    "gir1.2-gdkpixbuf-2.0",
+    "gir1.2-pango-1.0",
+    "adwaita-icon-theme",
+    "gnome-themes-extra",
+    # Preinstalled desktop GUI apps
+    "firefox-esr",
+    "pcmanfm",
+    "mousepad",
+    "lxtask",
+    *RESCUE_CLI_PACKAGES,
+)
+
 POLISHED_WESTON_INI = """[core]
 backend=drm-backend.so
 renderer=pixman
@@ -110,7 +116,7 @@ background-image=/usr/share/backgrounds/nilix-aurora.png
 background-type=scale-crop
 background-color=0xff0f172a
 panel-color=0xee0f172a
-panel-position=top
+panel-position=bottom
 clock-format=minutes-24h
 locking=false
 
@@ -222,6 +228,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "ncurses-bin",
         "less",
         "nano",
+        *RESCUE_CLI_PACKAGES,
     ),
     "x11": (
         "base-files",
@@ -1647,6 +1654,7 @@ def build_glibc_edition(
     skip_glib_schemas: bool = False,
     compress_raw_xz: bool = False,
     drop_raw: bool = False,
+    rootfs_only: bool = False,
 ) -> dict[str, object]:
     if edition not in VALID_EDITIONS:
         raise ValueError(f"unsupported glibc edition: {edition!r} (expected one of {VALID_EDITIONS})")
@@ -1658,15 +1666,15 @@ def build_glibc_edition(
             )
 
     qemu_img: str | None = None
-    if with_qcow2:
+    if not rootfs_only and with_qcow2:
         qemu_img = shutil.which("qemu-img")
         if not qemu_img:
             raise RuntimeError(
                 "qemu-img not found in PATH (install qemu-utils or pass --no-qcow2)"
             )
-    if compress_raw_xz and not shutil.which("xz"):
+    if not rootfs_only and compress_raw_xz and not shutil.which("xz"):
         raise RuntimeError("xz not found in PATH (install xz-utils or omit --compress-raw-xz)")
-    if edition in ("x11", "wayland", "workstation") and not skip_glib_schemas:
+    if edition in ("x11", "wayland", "workstation", "gnome", "kde") and not skip_glib_schemas:
         if not shutil.which("glib-compile-schemas"):
             raise RuntimeError(
                 "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
@@ -1752,89 +1760,93 @@ def build_glibc_edition(
             # 1. Deterministic rootfs tarball
             build_release_images.write_deterministic_tar_gz(rootfs, rootfs_tar, build_epoch)
 
-            # 2. Deterministic FAT32 ESP
-            nilix_cfg = tmp / "nilix.cfg"
-            nilix_cfg.write_text(
-                build_glibc_nilix_cfg(edition, version, root_uuid),
-                encoding="utf-8",
-            )
-            esp_img = tmp / "esp.img"
-            build_release_images.build_installed_esp_image(
-                esp_img=esp_img,
-                efi_bin=staged_efi,
-                kernel_elf=staged_kernel,
-                nilix_cfg=nilix_cfg,
-                size_mb=build_release_images.INSTALLED_ESP_MB,
-                build_epoch=build_epoch,
-            )
+            layout: dict[str, object] | None = None
+            if not rootfs_only:
+                # 2. Deterministic FAT32 ESP
+                nilix_cfg = tmp / "nilix.cfg"
+                nilix_cfg.write_text(
+                    build_glibc_nilix_cfg(edition, version, root_uuid),
+                    encoding="utf-8",
+                )
+                esp_img = tmp / "esp.img"
+                build_release_images.build_installed_esp_image(
+                    esp_img=esp_img,
+                    efi_bin=staged_efi,
+                    kernel_elf=staged_kernel,
+                    nilix_cfg=nilix_cfg,
+                    size_mb=build_release_images.INSTALLED_ESP_MB,
+                    build_epoch=build_epoch,
+                )
 
-            # 3. Deterministic Ext3 JBD2 rootfs partition
-            eff_root_mb = root_size_mb if root_size_mb is not None else ROOT_SIZE_MB[edition]
-            root_img = tmp / "root.img"
-            build_release_images.build_installed_ext3_image(
-                root_img=root_img,
-                installed_rootfs=rootfs,
-                size_mb=eff_root_mb,
-                fs_uuid=fs_uuid,
-                hash_seed=hash_seed,
-                build_epoch=build_epoch,
-            )
-            # Reclaim unpacked rootfs staging before assembling the full raw GPT disk
-            # so peak disk usage stays bounded on CI runners.
-            shutil.rmtree(rootfs)
+                # 3. Deterministic Ext3 JBD2 rootfs partition
+                eff_root_mb = root_size_mb if root_size_mb is not None else ROOT_SIZE_MB[edition]
+                root_img = tmp / "root.img"
+                build_release_images.build_installed_ext3_image(
+                    root_img=root_img,
+                    installed_rootfs=rootfs,
+                    size_mb=eff_root_mb,
+                    fs_uuid=fs_uuid,
+                    hash_seed=hash_seed,
+                    build_epoch=build_epoch,
+                )
+                # Reclaim unpacked rootfs staging before assembling the full raw GPT disk
+                # so peak disk usage stays bounded on CI runners.
+                shutil.rmtree(rootfs)
 
-            # 4. Assemble UEFI GPT raw disk
-            layout = build_release_images.assemble_gpt_disk(
-                out_img=raw_img,
-                disk_guid=disk_guid,
-                partitions=[
-                    (build_release_images.GPT_TYPE_ESP, esp_uuid, "NILIX_ESP", esp_img),
-                    (build_release_images.GPT_TYPE_LINUX_FS, root_uuid, "NILIX_ROOT", root_img),
-                ],
-            )
-            root_img.unlink(missing_ok=True)
-            esp_img.unlink(missing_ok=True)
+                # 4. Assemble UEFI GPT raw disk
+                layout = build_release_images.assemble_gpt_disk(
+                    out_img=raw_img,
+                    disk_guid=disk_guid,
+                    partitions=[
+                        (build_release_images.GPT_TYPE_ESP, esp_uuid, "NILIX_ESP", esp_img),
+                        (build_release_images.GPT_TYPE_LINUX_FS, root_uuid, "NILIX_ROOT", root_img),
+                    ],
+                )
+                root_img.unlink(missing_ok=True)
+                esp_img.unlink(missing_ok=True)
 
         artifacts: list[Path] = [rootfs_tar]
-        if with_qcow2:
-            assert qemu_img is not None
-            subprocess.run(
-                [
-                    qemu_img,
-                    "convert",
-                    "-f",
-                    "raw",
-                    "-O",
-                    "qcow2",
-                    "-c",
-                    "-m",
-                    "1",
-                    str(raw_img),
-                    str(qcow2_img),
-                ],
-                check=True,
-            )
-            subprocess.run([qemu_img, "check", "-q", str(qcow2_img)], check=True)
-            artifacts.append(qcow2_img)
-        if compress_raw_xz:
-            raw_xz = out_dir / f"{prefix}.img.xz"
-            # Fixed --block-size with >=2 threads uses xz's deterministic
-            # multi-threaded block encoder (identical SHA-256 across 2..8 cores)
-            # while cutting multi-GiB workstation compression from ~20m to ~1-2m.
-            xz_threads = max(2, min(os.cpu_count() or 2, 8))
-            build_release_images.compress_xz_deterministic(
-                raw_img,
-                raw_xz,
-                level=3,
-                block_size="16MiB",
-                threads=xz_threads,
-            )
-            artifacts.append(raw_xz)
-        raw_mib = raw_img.stat().st_size // (1024 * 1024)
-        if drop_raw:
-            raw_img.unlink()
-        else:
-            artifacts.append(raw_img)
+        raw_mib = 0
+        if not rootfs_only:
+            if with_qcow2:
+                assert qemu_img is not None
+                subprocess.run(
+                    [
+                        qemu_img,
+                        "convert",
+                        "-f",
+                        "raw",
+                        "-O",
+                        "qcow2",
+                        "-c",
+                        "-m",
+                        "1",
+                        str(raw_img),
+                        str(qcow2_img),
+                    ],
+                    check=True,
+                )
+                subprocess.run([qemu_img, "check", "-q", str(qcow2_img)], check=True)
+                artifacts.append(qcow2_img)
+            if compress_raw_xz:
+                raw_xz = out_dir / f"{prefix}.img.xz"
+                # Fixed --block-size with >=2 threads uses xz's deterministic
+                # multi-threaded block encoder (identical SHA-256 across 2..8 cores)
+                # while cutting multi-GiB workstation compression from ~20m to ~1-2m.
+                xz_threads = max(2, min(os.cpu_count() or 2, 8))
+                build_release_images.compress_xz_deterministic(
+                    raw_img,
+                    raw_xz,
+                    level=3,
+                    block_size="16MiB",
+                    threads=xz_threads,
+                )
+                artifacts.append(raw_xz)
+            raw_mib = raw_img.stat().st_size // (1024 * 1024)
+            if drop_raw:
+                raw_img.unlink()
+            else:
+                artifacts.append(raw_img)
 
         checksum_lines: list[str] = []
         artifact_meta: list[dict[str, object]] = []
@@ -1858,7 +1870,11 @@ def build_glibc_edition(
         (out_dir / "MANIFEST.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        print(f"Built glibc-{edition} image: {prefix} ({raw_mib} MiB raw)")
+        if rootfs_only:
+            tar_mib = rootfs_tar.stat().st_size / (1024 * 1024)
+            print(f"Built glibc-{edition} rootfs tarball: {rootfs_tar.name} ({tar_mib:.1f} MiB)")
+        else:
+            print(f"Built glibc-{edition} image: {prefix} ({raw_mib} MiB raw)")
         return manifest
     finally:
         os.umask(old_umask)
@@ -1888,6 +1904,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--skip-glib-schemas", action="store_true")
     ap.add_argument("--compress-raw-xz", action="store_true")
     ap.add_argument("--drop-raw", action="store_true")
+    ap.add_argument(
+        "--rootfs-only",
+        action="store_true",
+        help="Build only the deterministic -rootfs.tar.gz payload + SHA256SUMS.txt + MANIFEST.json (skip GPT/Ext3/QCOW2 disk creation)",
+    )
     return ap.parse_args(argv)
 
 
@@ -1912,6 +1933,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_glib_schemas=args.skip_glib_schemas,
         compress_raw_xz=args.compress_raw_xz,
         drop_raw=args.drop_raw,
+        rootfs_only=args.rootfs_only,
     )
     return 0
 
