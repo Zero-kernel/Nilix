@@ -1,4 +1,4 @@
-.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
+.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check boot-rollback-gate musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
 
 OVMF_PATH = $(shell \
 	if [ -f /usr/share/qemu/OVMF.fd ]; then \
@@ -600,6 +600,13 @@ iso-install-gate: build
 iso-cdrom-gate: build
 	@echo "=== Running Nilix CD-ROM ISO9660 -> SquashFS + OverlayFS QEMU gate ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_cdrom_gate.py --esp esp
+
+# P0 Bootloader Schema v2, 16-entry menu, SHA-256 verification & fail-safe rollback QEMU/OVMF gate.
+boot-rollback-gate:
+	@echo "=== Building UEFI Bootloader (KASLR) ==="
+	cd bootloader && CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
+	@echo "=== Running Nilix P0 Bootloader Rollback QEMU/OVMF Gate ==="
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/boot/boot_rollback_gate.py
 
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm
