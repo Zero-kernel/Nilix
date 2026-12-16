@@ -1064,11 +1064,22 @@ pub(super) fn sys_timer_create(
                     None => ev.sigev_notify_tid as ProcessId,
                 };
                 let target_arc = get_process(target_tid).ok_or(SyscallError::EINVAL)?;
-                if target_arc.lock().tgid != tgid {
-                    return Err(SyscallError::EINVAL);
-                }
+                let tid_generation = {
+                    let target = target_arc.lock();
+                    if target.tgid != tgid
+                        || matches!(
+                            target.state,
+                            crate::process::ProcessState::Zombie
+                                | crate::process::ProcessState::Terminated
+                        )
+                    {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    target.generation
+                };
                 Some(crate::time::PosixTimerNotify::ThreadSignal {
                     tid: target_tid,
+                    tid_generation,
                     sig,
                     sival: ev.sigev_value,
                 })

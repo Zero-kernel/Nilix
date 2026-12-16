@@ -6872,10 +6872,37 @@ impl FdState {
     }
 }
 
+static NEXT_THREAD_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MM_EXEC_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_thread_group_id() -> u64 {
+    NEXT_THREAD_GROUP_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .expect("NEXT_THREAD_GROUP_ID overflow")
+}
+
+/// Allocate a globally monotonic address-space exec generation counter.
+///
+/// Used on every `execve()` (including `vfork` detachment onto a fresh
+/// `MmState`) so deferred cross-process notifications (`mq_notify`,
+/// `F_SETLEASE`, POSIX timers, `io_uring`, `userfaultfd`) cannot match a
+/// post-exec image even when a fresh `MmState` replaces the parent's `mm`.
+#[inline]
+pub fn next_mm_exec_gen() -> u64 {
+    NEXT_MM_EXEC_GEN
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .expect("NEXT_MM_EXEC_GEN overflow")
+}
+
 /// State shared by every task of one thread group. The `Arc`
 /// identity is the group identity: a tgid is a reusable number.
 #[derive(Debug)]
 pub struct ThreadGroup {
+    /// Globally unique, non-reusable thread-group identity rotated on PCB
+    /// recycle so deferred kernel notifications can reject PID reuse without
+    /// pinning an `Arc<ThreadGroup>`.
+    id: AtomicU64,
     /// Threads share the local ceiling and all groups of the host real UID
     /// share an aggregate ceiling. Fork/clone inherit that host principal;
     /// exec and user-namespace changes retain it. Charges pin both after exit.
@@ -6954,6 +6981,7 @@ impl ThreadGroup {
 
     fn with_heap_owner(heap_owner: Arc<mm::heap_admission::HeapOwner>) -> Self {
         Self {
+            id: AtomicU64::new(next_thread_group_id()),
             heap_owner,
             exiting: AtomicBool::new(false),
             exec_draining: AtomicBool::new(false),
@@ -6976,10 +7004,17 @@ impl ThreadGroup {
         }
     }
 
+    /// Globally unique monotonic ID for this thread-group lifetime.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id.load(Ordering::Acquire)
+    }
+
     /// Reset a uniquely owned `ThreadGroup` (whose `heap_owner` has zero live
     /// charges and `strong_count == 1`) back to clean single-member birth state
     /// before parking its PCB in the recycle pool.
     fn reset_for_recycle(&self) {
+        self.id.store(next_thread_group_id(), Ordering::Release);
         self.exiting.store(false, Ordering::Release);
         self.exec_draining.store(false, Ordering::Release);
         self.members.store(1, Ordering::Release);
@@ -19232,10 +19267,15 @@ pub const CAP_KILL: u32 = 5;
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SETPCAP: u32 = 8;
+pub const CAP_NET_BIND_SERVICE: u32 = 10;
 pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
 pub const CAP_IPC_LOCK: u32 = 14;
+pub const CAP_SYS_CHROOT: u32 = 18;
+pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_NICE: u32 = 23;
+pub const CAP_LEASE: u32 = 28;
 pub const CAP_AUDIT_WRITE: u32 = 29;
 pub const CAP_AUDIT_CONTROL: u32 = 30;
 pub const CAP_AUDIT_READ: u32 = 37;
@@ -20486,6 +20526,95 @@ pub(crate) fn clear_session_ctty(sid: ProcessId, expected_ctty: u64) {
             proc.thread_group.clear_ctty_if_matches(expected_ctty);
         }
     }
+}
+
+/// Returns the host-mapped `fsuid` of the current process, or `None` if no
+/// process is running or its `fsuid` is unmapped in its user namespace.
+///
+/// Unlike `current_host_fsuid_fsgid()`, unmapped UIDs return `None` rather than
+/// `OVERFLOW_UID (65534)` so ownership checks cannot spuriously match files
+/// owned by UID 65534.
+pub fn current_host_fsuid_mapped() -> Option<u32> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let (creds_arc, user_ns) = {
+        let proc = proc_arc.lock();
+        (proc.shared_credentials(), proc.user_ns.clone())
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    user_ns.map_uid_from_ns(creds.fsuid)
+}
+
+/// Snapshot of a process's non-reusable signal-delivery identity:
+/// `(tgid, thread_group_id, mm_exec_gen)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SignalIdentity {
+    pub tgid: ProcessId,
+    pub group_id: u64,
+    pub mm_exec_gen: u64,
+}
+
+/// Capture `(tgid, thread_group_id, mm_exec_gen)` for the current task under
+/// canonical `PCB -> MmState` lock order.
+pub fn current_signal_identity() -> Option<SignalIdentity> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let proc = proc_arc.lock();
+    let mm_exec_gen = proc.mm.lock().mm_exec_gen;
+    Some(SignalIdentity {
+        tgid: proc.tgid,
+        group_id: proc.thread_group.id(),
+        mm_exec_gen,
+    })
+}
+
+/// Capture `(tgid, thread_group_id, mm_exec_gen)` for process `pid`.
+pub fn process_signal_identity(pid: ProcessId) -> Option<SignalIdentity> {
+    let proc_arc = get_process(pid)?;
+    let proc = proc_arc.lock();
+    let mm_exec_gen = proc.mm.lock().mm_exec_gen;
+    Some(SignalIdentity {
+        tgid: proc.tgid,
+        group_id: proc.thread_group.id(),
+        mm_exec_gen,
+    })
+}
+
+/// Returns `true` iff the current process lives in the root user namespace and
+/// holds POSIX effective capability bit `cap_bit`.
+pub fn current_has_root_cap(cap_bit: u32) -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let proc = proc_arc.lock();
+    if !proc.user_ns.is_root() {
+        return false;
+    }
+    proc.try_credentials_read()
+        .is_some_and(|creds| creds.has_cap(cap_bit))
+}
+
+/// Returns `true` iff the current process lives in the root user namespace and
+/// holds either POSIX effective capability bit `cap_bit` or `CapRights::ADMIN`.
+pub fn current_has_root_cap_or_admin(cap_bit: u32) -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let proc = proc_arc.lock();
+    if !proc.user_ns.is_root() {
+        return false;
+    }
+    let has_cap = proc
+        .try_credentials_read()
+        .is_some_and(|creds| creds.has_cap(cap_bit));
+    has_cap || proc.has_cap_rights(cap::CapRights::ADMIN)
 }
 
 /// 判断当前进程是否为 host root（host-mapped euid == 0）。
@@ -24410,17 +24539,22 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // G8: the cascade belongs to the init *process*: it runs when its
         // last live member exits, under the group id (an init is always a group
         // leader), never when the first of several threads does.
-        // Clean up any per-thread pending uprobe single-step state on every thread exit,
-        // and disarm all process-scoped uprobes only once the last live thread exits (P1-1).
+        // Clean up any per-thread pending uprobe single-step state and
+        // SIGEV_THREAD_ID POSIX timers targeting this thread on every thread exit,
+        // and disarm process-scoped uprobes/timers/mq_notify once the last live
+        // thread exits (P1-1, P-1, P-3).
         crate::probes::cleanup_pending_uprobe_step_for_tid(pid);
+        crate::time::cleanup_thread_posix_timers(pid, generation);
         if last_live {
             crate::probes::cleanup_uprobes_for_tgid(tgid);
             // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
             if crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
             }
-            // Reclaim all interval timers and POSIX timers owned by this process.
+            // Reclaim all interval timers, POSIX timers, and POSIX MQ notifications
+            // owned by this process.
             crate::time::cleanup_all_timers_for_process(tgid);
+            crate::ipc_sysv::cleanup_mq_notify_for_process(tgid, own_group.id());
             // Clear unreported stop/continue events and release console ctty
             // if the exiting process was the controlling session leader.
             own_group.clear_job_wait_events();

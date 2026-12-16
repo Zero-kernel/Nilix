@@ -1207,11 +1207,19 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             let (start, end) = validate_range(range.start, range.len)?;
             let mut changed_wp = false;
             if let Ok(proc_arc) = target_process_for_uffd(st) {
-                let proc = proc_arc.lock();
-                let mut mm = proc.mm.lock();
-                mm.remove_uffd_range(start, end, Some(st.id));
-                // Clear any remaining PTE_UFFD_WP markers in the unregistered range.
-                changed_wp = clear_uffd_wp_range_locked(&proc, &mm, start, end);
+                if let Some(expected_mm) = st.owner_mm.upgrade() {
+                    let proc = proc_arc.lock();
+                    if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && Arc::ptr_eq(&proc.mm, &expected_mm)
+                    {
+                        let mut mm = proc.mm.lock();
+                        if mm.mm_exec_gen == st.owner_mm_gen {
+                            mm.remove_uffd_range(start, end, Some(st.id));
+                            // Clear any remaining PTE_UFFD_WP markers in the unregistered range.
+                            changed_wp = clear_uffd_wp_range_locked(&proc, &mm, start, end);
+                        }
+                    }
+                }
             }
             if changed_wp {
                 mm::tlb_shootdown::flush_all_address_spaces();
@@ -1322,10 +1330,14 @@ fn handle_uffd_copy_or_zero(st: &Arc<UserfaultfdState>, arg: u64, is_zero: bool)
         core::sync::atomic::compiler_fence(Ordering::Release);
 
         // Install the page into the target process's page table.
-        let install_res: Result<bool, SyscallError> = {
+        let install_res: Result<bool, SyscallError> = 'install: {
+            let Some(expected_mm) = st.owner_mm.upgrade() else {
+                break 'install Err(SyscallError::ESRCH);
+            };
             let proc = proc_arc.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
                 || proc.memory_space == 0
+                || !Arc::ptr_eq(&proc.mm, &expected_mm)
             {
                 Err(SyscallError::ESRCH)
             } else {
@@ -1334,7 +1346,9 @@ fn handle_uffd_copy_or_zero(st: &Arc<UserfaultfdState>, arg: u64, is_zero: bool)
                 let is_current_as =
                     is_current_address_space(proc.memory_space, proc.user_memory_space);
                 let mut mm = proc.mm.lock();
-                if mm.fork_in_progress {
+                if mm.mm_exec_gen != st.owner_mm_gen {
+                    Err(SyscallError::ESRCH)
+                } else if mm.fork_in_progress {
                     Err(SyscallError::EAGAIN)
                 } else {
                     let set_wp = !is_zero && (mode & UFFDIO_COPY_MODE_WP) != 0;
@@ -1512,9 +1526,13 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
 
     while cur < end {
         let pass = 'pass: {
+            let Some(expected_mm) = st.owner_mm.upgrade() else {
+                break 'pass WpPassOutcome::Err(SyscallError::ESRCH);
+            };
             let proc = proc_arc.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
                 || proc.memory_space == 0
+                || !Arc::ptr_eq(&proc.mm, &expected_mm)
             {
                 WpPassOutcome::Err(SyscallError::ESRCH)
             } else {
@@ -1524,7 +1542,9 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                     is_current_address_space(proc.memory_space, proc.user_memory_space);
                 last_is_current_as = is_current_as;
                 let mm = proc.mm.lock();
-                if mm.fork_in_progress {
+                if mm.mm_exec_gen != st.owner_mm_gen {
+                    WpPassOutcome::Err(SyscallError::ESRCH)
+                } else if mm.fork_in_progress {
                     WpPassOutcome::Err(SyscallError::EAGAIN)
                 } else if mm.swap_out_in_progress {
                     WpPassOutcome::WaitSwapOut

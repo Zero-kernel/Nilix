@@ -2043,11 +2043,12 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     // Get current process context for LSM check
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
-    // Compute privileged port binding permission
-    // Use host-mapped root check instead of namespace euid==0.
-    // Namespace root must NOT be able to bind privileged ports on the host network.
+    // P-7: Privileged port binding requires root-ns CAP_NET_BIND_SERVICE or
+    // CapRights::NET_BIND_SERVICE (never bare euid == 0).
     let has_net_bind_cap = current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
-    let can_bind_privileged = crate::current_is_host_root() || has_net_bind_cap;
+    let can_bind_privileged =
+        crate::process::current_has_root_cap(crate::process::CAP_NET_BIND_SERVICE)
+            || has_net_bind_cap;
     const PRIVILEGED_PORT_LIMIT: u16 = 1024;
 
     if socket.domain == net::SocketDomain::Inet6 {
@@ -2317,6 +2318,7 @@ pub(super) fn sys_listen_fast_on_cpu(
     tgid: ProcessId,
     uid_gid: u64,
     euid_egid: u64,
+    has_root_net_bind_service: bool,
     files_ptr: usize,
     cap_ptr: usize,
     caller_ns_id: cap::NamespaceId,
@@ -2368,7 +2370,7 @@ pub(super) fn sys_listen_fast_on_cpu(
         caller_ns_id,
         backlog,
         &ctx,
-        euid == 0,
+        has_root_net_bind_service,
     ))
 }
 
@@ -2380,7 +2382,7 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
         return super::vsock_sock::sys_vsock_listen(&vsock, backlog);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (target, caller_ns_id, ctx, ns_euid, non_root_user_ns) =
+    let (target, caller_ns_id, ctx, has_root_net_bind_service) =
         crate::process::with_process_ref(pid, |process_arc| {
             let proc = process_arc.lock();
             let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
@@ -2396,25 +2398,22 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
                 || proc.has_cap_rights(cap::CapRights::NET_BIND_SERVICE),
             )?;
             let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-            let ns_euid = creds.euid;
+            let has_root_net_bind_service =
+                proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_NET_BIND_SERVICE);
             let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
             drop(creds);
             let caller_ns_id = proc.net_ns.id();
-            let non_root_user_ns = if proc.user_ns.is_root() {
-                None
-            } else {
-                Some(Arc::clone(&proc.user_ns))
-            };
-            Ok::<_, SyscallError>((target, caller_ns_id, ctx, ns_euid, non_root_user_ns))
+            Ok::<_, SyscallError>((target, caller_ns_id, ctx, has_root_net_bind_service))
         })
         .ok_or(SyscallError::ESRCH)??;
 
-    // Resolve host root strictly outside `Process.lock()` to preserve `PCB -> user_ns` order.
-    let is_host_root = match non_root_user_ns {
-        None => ns_euid == 0,
-        Some(user_ns) => user_ns.map_uid_from_ns(ns_euid) == Some(0),
-    };
-    execute_listen_target(target, caller_ns_id, backlog, &ctx, is_host_root)
+    execute_listen_target(
+        target,
+        caller_ns_id,
+        backlog,
+        &ctx,
+        has_root_net_bind_service,
+    )
 }
 
 /// sys_accept - Accept a pending TCP connection (syscall 43, R51-1).

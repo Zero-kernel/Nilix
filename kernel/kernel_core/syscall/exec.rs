@@ -1551,6 +1551,7 @@ pub(super) fn exec_from_bytes(
         old_elf_demand_segments,
         old_uffd_ranges,
         exec_tgid,
+        exec_group_id,
         displaced_exe_path,
         displaced_environ,
         displaced_cmdline,
@@ -1625,6 +1626,10 @@ pub(super) fn exec_from_bytes(
             let cgroup_id = proc.cgroup_id;
             {
                 let mut mm = proc.mm.lock();
+                // P-12: assign a globally unique mm_exec_gen to the freshly
+                // detached MmState so it can never collide with the parent's
+                // pre-exec mm_exec_gen (e.g., 0 == 0).
+                mm.mm_exec_gen = crate::process::next_mm_exec_gen();
                 let new_pt_bytes = (load_result.pt_frames.len() as u64).saturating_mul(0x1000);
                 if new_pt_bytes > 0 {
                     cgroup::charge_memory_forced(cgroup_id, new_pt_bytes);
@@ -1680,9 +1685,12 @@ pub(super) fn exec_from_bytes(
                 );
                 old_mm_ptr_for_uring = Arc::as_ptr(old_mm_arc) as usize;
                 old_mm_exec_gen_for_uring = old_mm.mm_exec_gen;
-                old_mm.mm_exec_gen = old_mm.mm_exec_gen.wrapping_add(1);
+                old_mm.mm_exec_gen = crate::process::next_mm_exec_gen();
             } else {
-                old_mm_ptr_for_uring = Arc::as_ptr(&proc.mm) as usize;
+                // P-12: parent still owns the shared MmState; only cancel
+                // io_uring state belonging to this child PID, never match the
+                // child's newly allocated `proc.mm` pointer or parent's mm.
+                old_mm_ptr_for_uring = 0;
                 old_mm_exec_gen_for_uring = 0;
                 old_shared_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
                 old_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
@@ -1776,7 +1784,7 @@ pub(super) fn exec_from_bytes(
             );
             old_mm_ptr_for_uring = Arc::as_ptr(&proc.mm) as usize;
             old_mm_exec_gen_for_uring = mm.mm_exec_gen;
-            mm.mm_exec_gen = mm.mm_exec_gen.wrapping_add(1);
+            mm.mm_exec_gen = crate::process::next_mm_exec_gen();
             mm.mmap_regions.clear();
             mm.madv_flags.clear();
             mm.mbind_policies.clear();
@@ -1997,6 +2005,7 @@ pub(super) fn exec_from_bytes(
             None
         };
         let vfork_parent_to_wake = proc.vfork_parent.take();
+        let exec_group_id = proc.thread_group.id();
 
         (
             cloexec_cgroup_id,
@@ -2006,6 +2015,7 @@ pub(super) fn exec_from_bytes(
             old_elf_demand_segments,
             old_uffd_ranges,
             exec_tgid,
+            exec_group_id,
             displaced_exe_path,
             displaced_environ,
             displaced_cmdline,
@@ -2029,6 +2039,10 @@ pub(super) fn exec_from_bytes(
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
     );
+    // P-1: Disarm any POSIX mq_notify registrations owned by this process
+    // before committing post-exec credentials so an unprivileged pre-exec
+    // registration cannot deliver signals across a setuid/execve boundary.
+    crate::ipc_sysv::cleanup_mq_notify_for_process(exec_tgid, exec_group_id);
 
     // Commit post-exec saved/effective setuid/setgid credentials outside
     // the Process lock (past the point of no return, so failed execs never

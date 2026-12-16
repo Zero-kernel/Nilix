@@ -917,14 +917,23 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
 
     // Snapshot caller identity & authority BEFORE locking target (never hold
     // two PCB locks simultaneously).
-    let (caller_group, caller_user_ns, caller_ruid, caller_rgid, cap_authority, credentials) = {
+    let (
+        caller_group,
+        caller_user_ns,
+        caller_ruid,
+        caller_rgid,
+        caller_has_cap_ptrace,
+        cap_authority,
+        credentials,
+    ) = {
         let proc = caller_process.lock();
         let creds = proc.shared_credentials();
-        let (ruid, rgid) = {
+        let (ruid, rgid, has_cap_ptrace) = {
             let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
             (
                 proc.user_ns.map_uid_from_ns(c.uid),
                 proc.user_ns.map_gid_from_ns(c.gid),
+                c.has_cap(crate::process::CAP_SYS_PTRACE),
             )
         };
         (
@@ -932,11 +941,14 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             proc.user_ns.clone(),
             ruid,
             rgid,
+            has_cap_ptrace,
             proc.capability_table_authority(),
             creds,
         )
     };
-    let privileged = current_has_cap_rights(cap::CapRights::ADMIN) || crate::current_is_host_root();
+    // P-5: Do not allow bare euid == 0 to bypass PTRACE_MODE_ATTACH_REALCREDS;
+    // require root-ns CapRights::ADMIN or namespace-scoped CAP_SYS_PTRACE.
+    let root_admin = caller_user_ns.is_root() && current_has_cap_rights(cap::CapRights::ADMIN);
 
     let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
 
@@ -980,20 +992,17 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             (mm.dumpable, Arc::clone(&mm.user_ns))
         };
         let mm_ptr = Arc::as_ptr(&t.mm) as usize;
-        let dac_ok = if same_group || privileged {
+        let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
+            || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns))
+            && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &mm_user_ns));
+        let dac_ok = if same_group || root_admin || (caller_has_cap_ptrace && ns_ok) {
             true
         } else {
             // Linux PTRACE_MODE_ATTACH_REALCREDS requires:
             // 1) target mm is dumpable,
             // 2) caller user_ns is same or strict ancestor of BOTH target.user_ns and mm.user_ns,
             // 3) caller real UID/GID match target's real, effective, and saved IDs.
-            let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
-                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns))
-                && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
-                    || crate::signal::user_namespace_is_strict_ancestor(
-                        &caller_user_ns,
-                        &mm_user_ns,
-                    ));
             if !mm_dumpable || !ns_ok {
                 false
             } else {

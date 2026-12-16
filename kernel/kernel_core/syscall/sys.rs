@@ -1546,9 +1546,11 @@ fn capture_priority_caller_context() -> Result<PriorityCallerContext, SyscallErr
     let caller_host_euid = caller_user_ns
         .map_uid_from_ns(ns_euid)
         .ok_or(SyscallError::EPERM)?;
-    let privileged = crate::current_is_host_root()
-        || (caller_user_ns.is_root() && (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
-        || current_has_cap_rights(cap::CapRights::ADMIN);
+    // P-6: Lowering nice / reprioritizing foreign tasks requires root-ns
+    // CAP_SYS_NICE or root-ns CapRights::ADMIN (never bare euid == 0).
+    let privileged = caller_user_ns.is_root()
+        && ((cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+            || current_has_cap_rights(cap::CapRights::ADMIN));
 
     Ok(PriorityCallerContext {
         caller_pid,
@@ -1714,10 +1716,11 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                 if new_nice < p.nice {
                     let creds = p.shared_credentials();
                     let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
-                    let euid = p.user_ns.map_uid_from_ns(c.euid);
-                    let privileged = euid == Some(0)
-                        || (p.user_ns.is_root() && (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
-                        || p.has_cap_rights(cap::CapRights::ADMIN);
+                    // P-6: Lowering nice requires root-ns CAP_SYS_NICE or
+                    // root-ns CapRights::ADMIN (never bare euid == 0).
+                    let privileged = p.user_ns.is_root()
+                        && ((c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+                            || p.has_cap_rights(cap::CapRights::ADMIN));
                     if !privileged {
                         return Err(SyscallError::EACCES);
                     }
@@ -2026,10 +2029,10 @@ fn sched_caller_privilege() -> Result<(u32, bool), SyscallError> {
             caller.user_ns.is_root(),
         )
     };
-    // Honor POSIX CAP_SYS_NICE (in root user_ns) alongside host root and CapRights::ADMIN.
-    let privileged = crate::current_is_host_root()
-        || (is_root_ns && (cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
-        || current_has_cap_rights(cap::CapRights::ADMIN);
+    // P-6: Honor POSIX CAP_SYS_NICE or CapRights::ADMIN in root user_ns (never bare euid == 0).
+    let privileged = is_root_ns
+        && ((cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+            || current_has_cap_rights(cap::CapRights::ADMIN));
     Ok((host_euid.unwrap_or(u32::MAX), privileged))
 }
 
@@ -2539,9 +2542,10 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                 let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
                 let host_euid = t.user_ns.map_uid_from_ns(c.euid);
                 let is_root_ns = t.user_ns.is_root();
-                let priv_ok = host_euid == Some(0)
-                    || (is_root_ns && (c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0)
-                    || t.has_cap_rights(cap::CapRights::ADMIN);
+                // P-6: Require root-ns CAP_SYS_NICE or root-ns CapRights::ADMIN (never bare euid == 0).
+                let priv_ok = is_root_ns
+                    && ((c.cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
+                        || t.has_cap_rights(cap::CapRights::ADMIN));
                 (host_euid.unwrap_or(u32::MAX), priv_ok)
             };
             sched_check_set_permission(

@@ -8912,12 +8912,11 @@ fn can_access_process(pid: u32, target: &BoundProcess) -> bool {
             return true;
         }
     }
-    // Root check must use euid, not uid, matching POSIX semantics.
-    // A process with euid==0 (via setuid) should have root-level /proc access.
-    // Use host-mapped euid for the root bypass. Namespace root
-    // (ns-euid==0) must not get host-wide /proc access — same class as R135-1.
-    let cur_host_euid = kernel_core::current_host_euid().unwrap_or(u32::MAX);
-    if cur_host_euid == 0 {
+    // P-11 (N-5): Privileged cross-process /proc access requires root-ns
+    // CAP_SYS_PTRACE, CAP_DAC_OVERRIDE, or root-ns CapRights::ADMIN (never bare euid == 0).
+    if kernel_core::process::current_has_root_cap_or_admin(kernel_core::process::CAP_SYS_PTRACE)
+        || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_DAC_OVERRIDE)
+    {
         return true;
     }
     // Only same UID can access; same GID is NOT sufficient

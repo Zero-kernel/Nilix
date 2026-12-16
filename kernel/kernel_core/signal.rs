@@ -1906,6 +1906,20 @@ pub fn send_signal_queueinfo_to_group(
     send_process_signal(pid, signal, true, Some(info), true, Some(expected_group))
 }
 
+/// Optional identity pin checked atomically under the target PCB lock before
+/// queueing a signal. Prevents PID-reuse and post-exec cross-privilege signal
+/// injection for deferred kernel notifications (`mq_notify`, `F_SETLEASE`,
+/// `ITIMER_REAL`, and POSIX timers).
+#[derive(Clone, Copy, Debug)]
+struct SignalTargetPin {
+    /// Expected `ThreadGroup::id()` (shared by all threads in one process lifetime).
+    expected_group_id: Option<u64>,
+    /// Expected task `Process::generation` (for thread-directed timers).
+    expected_generation: Option<u64>,
+    /// Expected `MmState::mm_exec_gen` (rejects delivery across `execve`).
+    expected_mm_exec_gen: Option<u64>,
+}
+
 /// G7 (review D3): the member is chosen without its lock, so it can
 /// exit before the signal is queued. Choose again rather than report ESRCH for
 /// a live process (a chosen member that is gone makes the next choice skip it).
@@ -1917,11 +1931,31 @@ fn send_process_signal(
     fail_on_queue_full: bool,
     expected_group: Option<&Arc<process::ThreadGroup>>,
 ) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned(
+        pid,
+        signal,
+        enforce_permissions,
+        info,
+        fail_on_queue_full,
+        expected_group,
+        None,
+    )
+}
+
+fn send_process_signal_pinned(
+    pid: ProcessId,
+    signal: Signal,
+    enforce_permissions: bool,
+    info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
+) -> Result<SignalAction, SignalError> {
     const ATTEMPTS: usize = 4;
     let mut last = Err(SignalError::NoSuchProcess);
     for _ in 0..ATTEMPTS {
         let target = process::select_process_directed_target(pid, signal.bit());
-        last = send_signal_inner(
+        last = send_signal_inner_pinned(
             target,
             signal,
             enforce_permissions,
@@ -1929,6 +1963,7 @@ fn send_process_signal(
             info,
             fail_on_queue_full,
             expected_group,
+            target_pin,
         );
         if last != Err(SignalError::NoSuchProcess) || target == pid {
             return last;
@@ -2022,6 +2057,83 @@ pub fn send_signal_kernel_with_info(
     info: SigInfo,
 ) -> Result<SignalAction, SignalError> {
     send_process_signal(pid, signal, false, Some(info), false, None)
+}
+
+/// Kernel-authoritative process-directed signal pinned to a non-reusable
+/// `ThreadGroup::id()` and optional `MmState::mm_exec_gen` (e.g. `mq_notify`,
+/// `F_SETLEASE`). Fails with `NoSuchProcess` if the PID was recycled or the
+/// target executed a new image via `execve(2)`.
+pub fn send_signal_kernel_for_identity(
+    pid: ProcessId,
+    signal: Signal,
+    expected_group_id: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned(
+        pid,
+        signal,
+        false,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: None,
+            expected_mm_exec_gen,
+        }),
+    )
+}
+
+/// Kernel-authoritative process-directed signal with explicit `SigInfo`,
+/// pinned to `expected_group_id` and optional `expected_mm_exec_gen`
+/// (e.g. `ITIMER_REAL` and POSIX `SIGEV_SIGNAL` timers).
+pub fn send_signal_kernel_with_info_for_identity(
+    pid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group_id: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned(
+        pid,
+        signal,
+        false,
+        Some(info),
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: None,
+            expected_mm_exec_gen,
+        }),
+    )
+}
+
+/// Kernel-authoritative thread-directed signal with explicit `SigInfo`,
+/// pinned to `(expected_group_id, expected_generation, expected_mm_exec_gen)`
+/// (e.g. POSIX `SIGEV_THREAD_ID` timers).
+pub fn send_signal_kernel_thread_with_info_for_identity(
+    tid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group_id: u64,
+    expected_generation: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_signal_inner_pinned(
+        tid,
+        signal,
+        false,
+        SignalScope::Thread,
+        Some(info),
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: Some(expected_generation),
+            expected_mm_exec_gen,
+        }),
+    )
 }
 
 /// Kernel-authoritative thread-directed signal with explicit `SigInfo`
@@ -2247,6 +2359,7 @@ pub(crate) fn send_signal_self_fast(
         explicit_info,
         fail_on_queue_full,
         expected_group,
+        None,
     )
 }
 
@@ -2264,6 +2377,29 @@ fn send_signal_inner(
     fail_on_queue_full: bool,
     expected_group: Option<&Arc<process::ThreadGroup>>,
 ) -> Result<SignalAction, SignalError> {
+    send_signal_inner_pinned(
+        pid,
+        signal,
+        enforce_permissions,
+        scope,
+        explicit_info,
+        fail_on_queue_full,
+        expected_group,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_signal_inner_pinned(
+    pid: ProcessId,
+    signal: Signal,
+    enforce_permissions: bool,
+    scope: SignalScope,
+    explicit_info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
+) -> Result<SignalAction, SignalError> {
     let process_arc = process::get_process(pid).ok_or(SignalError::NoSuchProcess)?;
     send_signal_inner_with_arc(
         pid,
@@ -2275,6 +2411,7 @@ fn send_signal_inner(
         explicit_info,
         fail_on_queue_full,
         expected_group,
+        target_pin,
     )
 }
 
@@ -2289,6 +2426,7 @@ fn send_signal_inner_with_arc(
     explicit_info: Option<SigInfo>,
     fail_on_queue_full: bool,
     expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
 ) -> Result<SignalAction, SignalError> {
     // 注意：我们需要调用调度器的 resume_stopped，它在 sched crate 中
     // 由于循环依赖的限制，我们通过回调机制实现
@@ -2366,7 +2504,8 @@ fn send_signal_inner_with_arc(
                     (Arc::clone(&sender.user_ns), same, ancestor)
                 };
                 let sender_has_admin = process::current_has_cap_rights(CapRights::ADMIN);
-                let sender_is_host_root = process::current_is_host_root();
+                // P-5: Namespace-init supervision requires root-ns CAP_KILL (not bare euid == 0).
+                let sender_is_host_root = process::current_has_root_cap(process::CAP_KILL);
                 let allowed = namespace_init_authorized(
                     false,
                     same_pid_namespace,
@@ -2428,6 +2567,23 @@ fn send_signal_inner_with_arc(
         if let Some(exp_group) = expected_group {
             if !Arc::ptr_eq(&proc.thread_group, exp_group) {
                 return Err(SignalError::NoSuchProcess);
+            }
+        }
+        if let Some(pin) = target_pin {
+            if let Some(exp_group_id) = pin.expected_group_id {
+                if proc.thread_group.id() != exp_group_id {
+                    return Err(SignalError::NoSuchProcess);
+                }
+            }
+            if let Some(exp_gen) = pin.expected_generation {
+                if proc.generation != exp_gen {
+                    return Err(SignalError::NoSuchProcess);
+                }
+            }
+            if let Some(exp_mm_exec_gen) = pin.expected_mm_exec_gen {
+                if proc.mm.lock().mm_exec_gen != exp_mm_exec_gen {
+                    return Err(SignalError::NoSuchProcess);
+                }
             }
         }
         target_generation = proc.generation;
@@ -3037,6 +3193,129 @@ fn sigurg_default_ignore_and_fault_siginfo() {
         u64::from_ne_bytes(wire[16..24].try_into().unwrap()),
         0x1234_5000
     );
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
+    mm::publish_heap_budgets();
+
+    let proc_arc = process::Process::try_new_pcb(
+        88_100,
+        0,
+        process::ProcessNameSnapshot::from_parts("sigpin", ""),
+        120,
+    )
+    .expect("create pcb");
+    let (group_id, task_gen, mm_exec_gen) = {
+        let mut p = proc_arc.lock();
+        p.state = ProcessState::Ready;
+        let gid = p.thread_group.id();
+        let gen = p.generation;
+        let exec_gen = p.mm.lock().mm_exec_gen;
+        (gid, gen, exec_gen)
+    };
+    assert!(group_id >= 1);
+
+    // Mismatched group_id (PID reuse) must be rejected atomically under PCB lock.
+    let wrong_group = send_signal_inner_with_arc(
+        88_100,
+        Arc::clone(&proc_arc),
+        Signal::SIGURG,
+        false,
+        false,
+        SignalScope::Process,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(group_id.wrapping_add(1)),
+            expected_generation: None,
+            expected_mm_exec_gen: Some(mm_exec_gen),
+        }),
+    );
+    assert_eq!(wrong_group, Err(SignalError::NoSuchProcess));
+
+    // Mismatched task generation (TID reuse for SIGEV_THREAD_ID) must be rejected.
+    let wrong_gen = send_signal_inner_with_arc(
+        88_100,
+        Arc::clone(&proc_arc),
+        Signal::SIGURG,
+        false,
+        false,
+        SignalScope::Thread,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(group_id),
+            expected_generation: Some(task_gen.wrapping_add(1)),
+            expected_mm_exec_gen: Some(mm_exec_gen),
+        }),
+    );
+    assert_eq!(wrong_gen, Err(SignalError::NoSuchProcess));
+
+    // Exact identity pin succeeds before execve.
+    let ok_before_exec = send_signal_inner_with_arc(
+        88_100,
+        Arc::clone(&proc_arc),
+        Signal::SIGURG,
+        false,
+        false,
+        SignalScope::Process,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(group_id),
+            expected_generation: None,
+            expected_mm_exec_gen: Some(mm_exec_gen),
+        }),
+    );
+    assert!(ok_before_exec.is_ok());
+
+    // Simulate execve() rotating mm_exec_gen via next_mm_exec_gen(): stale
+    // exec-pinned delivery (mq_notify / F_SETLEASE / POSIX timer) is rejected,
+    // while ITIMER_REAL (expected_mm_exec_gen: None) still delivers.
+    let next_gen = process::next_mm_exec_gen();
+    assert_ne!(next_gen, mm_exec_gen);
+    proc_arc.lock().mm.lock().mm_exec_gen = next_gen;
+
+    let stale_after_exec = send_signal_inner_with_arc(
+        88_100,
+        Arc::clone(&proc_arc),
+        Signal::SIGURG,
+        false,
+        false,
+        SignalScope::Process,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(group_id),
+            expected_generation: None,
+            expected_mm_exec_gen: Some(mm_exec_gen),
+        }),
+    );
+    assert_eq!(stale_after_exec, Err(SignalError::NoSuchProcess));
+
+    let itimer_after_exec = send_signal_inner_with_arc(
+        88_100,
+        Arc::clone(&proc_arc),
+        Signal::SIGURG,
+        false,
+        false,
+        SignalScope::Process,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(group_id),
+            expected_generation: None,
+            expected_mm_exec_gen: None,
+        }),
+    );
+    assert!(itimer_after_exec.is_ok());
 }
 
 /// Get signal name for debugging

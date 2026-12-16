@@ -250,8 +250,13 @@ impl CpusetAdmin {
     pub fn authorize() -> Result<Self, CpusetError> {
         match lsm::ProcessCtx::from_current() {
             Some(subject) => {
-                if kernel_core::current_is_host_root()
-                    || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
+                // P-4 (N-5): Cpuset governance matches cgroup governance — requires
+                // root-ns CAP_SYS_ADMIN or root-ns CapRights::ADMIN (never bare euid == 0).
+                if kernel_core::process::current_has_cgroup_governance_with_proc(
+                    kernel_core::CapRights::ADMIN,
+                    None,
+                )
+                .unwrap_or(false)
                 {
                     Ok(Self { subject })
                 } else {
