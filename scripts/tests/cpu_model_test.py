@@ -20,6 +20,7 @@ LAUNCHERS = {
     '.github/workflows/release-iso.yml': 2,
     'Makefile': 1,
     'scripts/gates/boot/boot_check.sh': 1,
+    'scripts/gates/boot/boot_rollback_gate.py': 1,
     'scripts/gates/boot/extended_smp_test.sh': 1,
     'scripts/gates/boot/kernel_test.sh': 1,
     'scripts/gates/boot/musl_check.sh': 1,
