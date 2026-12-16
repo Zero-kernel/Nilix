@@ -1,4 +1,4 @@
-.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
+.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-megatest test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
 
 OVMF_PATH = $(shell \
 	if [ -f /usr/share/qemu/OVMF.fd ]; then \
@@ -1174,6 +1174,18 @@ stress-test-extended: build-stress ensure-ext3-image
 
 # Performance regression gate - prevents accidental slowdowns
 test-perf: perf-baseline
+
+# KVM megatest & regression gate (Dimensions 1-7: ABI/P0/P1 regressions,
+# headless UEFI, fio/fsx/fsstress/OverlayFS, 2-round power-cut Ext3 recovery,
+# micro-benchmarks, Trinity fuzzing, and optional upstream Linux kselftest).
+MEGATEST_SUITES ?= regression,headless,storage,powercut,bench,trinity
+MEGATEST_ARGS ?=
+test-megatest: build
+	@echo "=== Running Nilix OS KVM Megatest & Regression Gate ($(MEGATEST_SUITES)) ==="
+	@test -x target/userspace-dist/sbin/nilix-init || bash userspace/system/build-musl.sh target/userspace-dist
+	@python3 scripts/gates/conformance/megatest_gate.py \
+		--suites "$(MEGATEST_SUITES)" \
+		$(MEGATEST_ARGS)
 
 # Build a dedicated workload, kernel and ESP. The recorded argv/env plan is the
 # plan actually executed; status becomes 0 only after builds and packaging match.
