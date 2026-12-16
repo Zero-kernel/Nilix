@@ -821,15 +821,23 @@ pub(super) fn exec_from_bytes(
     if !via_handoff {
         // A missing subject fails closed, never skips.
         let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-        if let Err(err) = lsm::hook_task_exec(&exec_ctx, bin_hash) {
-            return Err(lsm_error_to_syscall(err));
-        }
-        // IMA/EVM measurement & appraisal hook (fast-path zero-overhead when Disabled).
+        // Run IMA/EVM measurement & appraisal BEFORE `hook_task_exec` so
+        // `ImaPolicy::task_exec` observes the synchronous appraisal result
+        // under the same canonical path-hash domain (zero-overhead when Disabled).
         let ima_path = prepared_exe_path
             .as_ref()
             .map(|p| p.as_str())
+            .filter(|p| !p.is_empty())
             .unwrap_or_else(|| core::str::from_utf8(&execfn).unwrap_or(""));
         appraise_exec_image_ima(&elf_data, ima_path)?;
+        let exec_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled {
+            lsm::hash_ima_path(ima_path)
+        } else {
+            bin_hash
+        };
+        if let Err(err) = lsm::hook_task_exec(&exec_ctx, exec_hash) {
+            return Err(lsm_error_to_syscall(err));
+        }
     }
 
     // (gap g1, Codex Fix): build the comm-style process name HERE — BEFORE
@@ -883,14 +891,19 @@ pub(super) fn exec_from_bytes(
                         )
                     });
                     let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-                    if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_hash) {
-                        return Err(lsm_error_to_syscall(err));
-                    }
                     let interp_ima_path = interp_canonical
                         .as_deref()
                         .filter(|p| !p.is_empty())
                         .unwrap_or(interp_path.as_str());
                     appraise_exec_image_ima(&interp_img, interp_ima_path)?;
+                    let interp_exec_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled {
+                        lsm::hash_ima_path(interp_ima_path)
+                    } else {
+                        interp_hash
+                    };
+                    if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_exec_hash) {
+                        return Err(lsm_error_to_syscall(err));
+                    }
                     crate::elf_loader::validate_exec_image(&interp_img)
                         .map_err(|_| SyscallError::ENOEXEC)?;
                     // Reject nested PT_INTERP inside the interpreter itself (Linux fs/binfmt_elf.c).

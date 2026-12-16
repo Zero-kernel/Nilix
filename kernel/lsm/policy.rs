@@ -880,6 +880,24 @@ impl LsmPolicy for DenyAllPolicy {
         Err(LsmError::Denied)
     }
 
+    fn net_control(&self, _ctx: &NetControlCtx) -> LsmResult {
+        Err(LsmError::Denied)
+    }
+
+    fn net_device_move(
+        &self,
+        _task: &ProcessCtx,
+        _device_idx: u32,
+        _from_ns: u64,
+        _to_ns: u64,
+    ) -> LsmResult {
+        Err(LsmError::Denied)
+    }
+
+    fn syscall_exit(&self, _ctx: &SyscallCtx, _ret: isize) -> LsmResult {
+        Err(LsmError::Denied)
+    }
+
     // Livepatch hooks
     fn sched_cpuset(&self, _task: &ProcessCtx, _op: u32, _cpuset_id: u64, _cpus: u64) -> LsmResult {
         Err(LsmError::Denied)
@@ -998,6 +1016,10 @@ impl LsmPolicy for SecureBaselinePolicy {
         deny_user_wx(prot)
     }
 
+    fn file_mmap(&self, _task: &ProcessCtx, _inode: u64, prot: u32, _flags: u32) -> LsmResult {
+        deny_user_wx(prot)
+    }
+
     fn task_setuid(&self, task: &ProcessCtx, new_uid: u32, new_gid: u32) -> LsmResult {
         if task.euid != 0 && (new_uid == 0 || new_gid == 0) {
             Err(LsmError::Denied)
@@ -1028,17 +1050,14 @@ impl LsmPolicy for SecureBaselinePolicy {
         task: &ProcessCtx,
         attr: u32,
         _lsm_id: u64,
-        value: &[u8],
+        _value: &[u8],
     ) -> LsmResult {
         if attr == LSM_ATTR_PREV {
             return Err(LsmError::Denied);
         }
-        // Prevent non-host-root tasks from resetting their active or post-exec
-        // security label back to "unconfined".
-        if matches!(attr, LSM_ATTR_CURRENT | LSM_ATTR_EXEC)
-            && task.euid != 0
-            && value == b"unconfined"
-        {
+        // Fail closed for non-root self-label mutations on CURRENT/EXEC:
+        // preventing arbitrary label spoofing (e.g. `"unconfined "`, `"root"`).
+        if matches!(attr, LSM_ATTR_CURRENT | LSM_ATTR_EXEC) && task.euid != 0 {
             return Err(LsmError::Denied);
         }
         Ok(())

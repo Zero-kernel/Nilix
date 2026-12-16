@@ -1038,6 +1038,69 @@ pub fn is_permissive_noop() -> bool {
 #[cfg(feature = "lsm")]
 static USER_POLICY_SLOT: Mutex<Option<&'static PolicySlot>> = Mutex::new(None);
 
+/// One-shot seal preventing post-boot policy downgrades via `lsm::init()` or
+/// `lsm::set_policy()` once boot installs its authoritative policy (e.g.
+/// `SECURE_BASELINE` under the Secure profile).
+#[cfg(feature = "lsm")]
+static POLICY_SEALED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Execute `f` with hardware interrupts masked on bare-metal x86-64.
+#[cfg(feature = "lsm")]
+#[inline]
+fn with_policy_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        let rflags: u64;
+        // Omit `nomem`: `pushfq`/`pop` touch the stack, and omitting `nomem`
+        // acts as a compiler memory barrier so lock ops cannot cross `cli`/`sti`.
+        unsafe {
+            core::arch::asm!(
+                "pushfq",
+                "pop {0}",
+                "cli",
+                out(reg) rflags,
+                options(preserves_flags)
+            );
+        }
+        let result = f();
+        if (rflags & (1 << 9)) != 0 {
+            unsafe {
+                core::arch::asm!("sti", options(nostack, preserves_flags));
+            }
+        }
+        result
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    {
+        f()
+    }
+}
+
+/// Seal the active LSM policy so subsequent calls to [`init`] or [`set_policy`]
+/// cannot downgrade or replace it until reboot.
+pub fn seal_policy() {
+    #[cfg(feature = "lsm")]
+    {
+        with_policy_irqs_disabled(|| {
+            let _guard = USER_POLICY_SLOT.lock();
+            POLICY_SEALED.store(true, Ordering::Release);
+        });
+    }
+}
+
+/// Return whether the LSM policy slot has been sealed against runtime changes.
+#[inline]
+pub fn is_policy_sealed() -> bool {
+    #[cfg(feature = "lsm")]
+    {
+        POLICY_SEALED.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        false
+    }
+}
+
 /// Set the active security policy.
 ///
 /// # Arguments
@@ -1046,14 +1109,16 @@ static USER_POLICY_SLOT: Mutex<Option<&'static PolicySlot>> = Mutex::new(None);
 ///
 /// # Note
 ///
-/// This function should ideally be called only during boot.
-/// If called while hooks are executing, the old policy may still be
-/// called until the next hook invocation. This is intentional to avoid
-/// requiring locks on the hot path.
+/// This function should ideally be called only during boot. Once
+/// [`seal_policy`] is called, subsequent calls become no-ops to prevent
+/// post-boot policy downgrades.
 ///
 /// This is a no-op when the `lsm` feature is disabled.
 #[cfg(feature = "lsm")]
 pub fn set_policy(policy: &'static dyn LsmPolicy) {
+    if POLICY_SEALED.load(Ordering::Acquire) {
+        return;
+    }
     // Allocate the PolicySlot on the heap and leak it for a stable
     // 'static address. No `static mut`, no UB.
     let slot: &'static PolicySlot =
@@ -1062,11 +1127,14 @@ pub fn set_policy(policy: &'static dyn LsmPolicy) {
     let has_syscall_hooks = policy.has_syscall_hooks();
 
     // Store reference for bookkeeping (previous slot is intentionally leaked)
-    {
+    with_policy_irqs_disabled(|| {
         let mut guard = USER_POLICY_SLOT.lock();
+        if POLICY_SEALED.load(Ordering::Acquire) {
+            return;
+        }
         *guard = Some(slot);
         publish_policy_slot(slot_ptr, has_syscall_hooks, false);
-    }
+    });
 }
 
 #[cfg(not(feature = "lsm"))]
@@ -2485,11 +2553,19 @@ pub fn hook_kpatch_unload(task: &ProcessCtx, patch_id: u64) -> LsmResult {
 pub fn init() {
     #[cfg(feature = "lsm")]
     {
+        if POLICY_SEALED.load(Ordering::Acquire) {
+            return;
+        }
         // Initialize the policy registry with the permissive policy
         // This ensures policy() never returns from the null branch after init
         let slot_ptr = &PERMISSIVE_SLOT as *const PolicySlot as *mut PolicySlot;
-        let _guard = USER_POLICY_SLOT.lock();
-        publish_policy_slot(slot_ptr, PERMISSIVE.has_syscall_hooks(), true);
+        with_policy_irqs_disabled(|| {
+            let _guard = USER_POLICY_SLOT.lock();
+            if POLICY_SEALED.load(Ordering::Acquire) {
+                return;
+            }
+            publish_policy_slot(slot_ptr, PERMISSIVE.has_syscall_hooks(), true);
+        });
     }
     #[cfg(not(feature = "lsm"))]
     {

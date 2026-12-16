@@ -873,7 +873,7 @@ pub mod sha256 {
                         "pushfq",
                         "pop {}",
                         out(reg) rflags,
-                        options(nomem, preserves_flags),
+                        options(preserves_flags),
                     );
                 }
                 if (rflags & (1 << 9)) != 0 {
@@ -1005,10 +1005,10 @@ pub mod sha256 {
                             "pushfq",
                             "pop {}",
                             out(reg) rflags,
-                            options(nomem, preserves_flags),
+                            options(preserves_flags),
                         );
                         if (rflags & (1 << 9)) != 0 {
-                            core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+                            core::arch::asm!("cli", options(nostack, preserves_flags));
                         }
                         core::arch::asm!(
                             "mov {}, cr0",
@@ -1019,7 +1019,7 @@ pub mod sha256 {
                     if (cr0 & (1 << 2)) != 0 {
                         if (rflags & (1 << 9)) != 0 {
                             unsafe {
-                                core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                                core::arch::asm!("sti", options(nostack, preserves_flags));
                             }
                         }
                         if compressed_bytes != 0 {
@@ -1298,7 +1298,7 @@ pub mod sha256 {
                     }
                     if (rflags_saved & (1 << 9)) != 0 {
                         unsafe {
-                            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                            core::arch::asm!("sti", options(nostack, preserves_flags));
                         }
                     }
                 }
@@ -1340,6 +1340,18 @@ pub mod sha256 {
 
     #[cfg(not(target_arch = "x86_64"))]
     impl ShaNiBatchToken<'_> {
+        #[inline]
+        pub fn try_hmac_from_midstates_padded_into(
+            &self,
+            _ipad_state: &[u32; 8],
+            _opad_state: &[u32; 8],
+            _padded_blocks: &[u8],
+            _out: &mut [u8; 32],
+            _scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
+        ) -> bool {
+            false
+        }
+
         #[inline]
         pub fn try_hmac_from_midstates_padded(
             &self,
@@ -1612,6 +1624,27 @@ pub mod sha256 {
             opad_state: &[u32; 8],
             data: &[u8],
         ) -> [u8; 32] {
+            // Fast path: when SHA-NI is verified across all CPUs and `data`
+            // fits in a 4-block (256-byte) padded stack buffer, delegate to the
+            // fused SHA-NI HMAC path and volatile-zero the stack buffer.
+            #[cfg(target_arch = "x86_64")]
+            if data.len() <= 247 && sha_ni::is_available() {
+                let padded_len = (data.len() + 9 + 63) & !63;
+                let mut padded = [0u8; 256];
+                padded[..data.len()].copy_from_slice(data);
+                padded[data.len()] = 0x80;
+                let inner_bits = (64u64).wrapping_add(data.len() as u64).wrapping_mul(8);
+                padded[padded_len - 8..padded_len].copy_from_slice(&inner_bits.to_be_bytes());
+                let out =
+                    Self::hmac_from_midstates_padded(ipad_state, opad_state, &padded[..padded_len]);
+                let ptr = padded.as_mut_ptr().cast::<u64>();
+                for i in 0..(padded_len / 8) {
+                    unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+                }
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                return out;
+            }
+
             #[repr(align(8))]
             struct AlignedState([u32; 8]);
             #[repr(align(8))]
@@ -1685,9 +1718,14 @@ pub mod sha256 {
                 &mut scratch,
                 false,
             );
+            // On bare metal (`target_os = "none"`), `hmac_from_midstates_padded_asm_into`
+            // leaves `scratch` untouched because `Cr0TsRestoreGuard` owns XMM save/restore/scrub.
+            #[cfg(not(target_os = "none"))]
             if used_sha_ni {
                 ShaNiScratch::scrub(&mut scratch);
             }
+            #[cfg(target_os = "none")]
+            let _ = used_sha_ni;
             out
         }
 
@@ -1931,7 +1969,10 @@ pub mod sha256 {
             #[repr(align(8))]
             struct AlignedSchedule([u32; 64]);
 
-            debug_assert!(!padded_blocks.is_empty() && padded_blocks.len() % 64 == 0);
+            assert!(
+                !padded_blocks.is_empty() && padded_blocks.len().is_multiple_of(64),
+                "hmac_from_midstates_padded_sw requires non-empty 64-byte-aligned padded_blocks"
+            );
             let mut inner_state = AlignedState([0u32; 8]);
             inner_state.0.copy_from_slice(ipad_state);
             let mut w = AlignedSchedule([0u32; 64]);
@@ -2383,5 +2424,14 @@ mod tests {
             ShaNiScratch::scrub(&mut scratch);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "64-byte-aligned")]
+    fn hmac_from_midstates_padded_rejects_unaligned_at_runtime() {
+        let ipad_state = [0x6a09e667u32; 8];
+        let opad_state = [0xbb67ae85u32; 8];
+        let bad_buf = [0u8; 63];
+        let _ = Sha256::hmac_from_midstates_padded(&ipad_state, &opad_state, &bad_buf);
     }
 }
