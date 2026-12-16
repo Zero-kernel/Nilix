@@ -212,14 +212,13 @@ def boot_once_qemu(
                     break
                 chunks.append(data)
                 acc = (acc[-2048:] + data) if len(acc) > 2048 else (acc + data)
-                # Once bootloader finishes jumping to kernel (or panics), capture a brief
-                # tail so we also observe kernel handoff / cmdline logging, then exit cleanly.
+                # Wait for real kernel entry (after ExitBootServices + CR3 switch) or panic.
                 if grace_deadline is None and (
-                    b"U55-6: Boot page tables verified" in acc
+                    b"Kernel _start entered" in acc
                     or b"BOOTLOADER PANIC" in acc
-                    or b"Boot cmdline (" in acc
+                    or b"KERNEL PANIC" in acc
                 ):
-                    grace_deadline = time.monotonic() + 1.5
+                    grace_deadline = time.monotonic() + 0.5
             elif proc.poll() is not None:
                 while True:
                     rest = os.read(fd, 4096)
@@ -242,6 +241,11 @@ def boot_once_qemu(
 def assert_boot_ok(scenario: str, log: str, required_substrings: list[str]) -> None:
     if "BOOTLOADER PANIC" in log:
         raise AssertionError(f"[{scenario}] unexpected BOOTLOADER PANIC!\n--- LOG ---\n{log}")
+    if "Kernel _start entered" not in log:
+        raise AssertionError(
+            f"[{scenario}] control did not reach kernel (missing 'Kernel _start entered')!\n"
+            f"--- LOG ---\n{log}"
+        )
     for needle in required_substrings:
         if needle not in log:
             raise AssertionError(
@@ -268,7 +272,7 @@ def run_all_scenarios(
         # Scenario 1: Schema v2 + 16 entries + ID default + SHA-256 (48 MiB ESP)
         # Uses timeout=1 so OVMF exercises both text & GOP 16-entry scrolling UI.
         # ------------------------------------------------------------------
-        print("[1/5] Testing Schema v2 with 16 entries + scrolling menu + kernel_sha256 (48 MiB legacy ESP)...")
+        print("[1/7] Testing Schema v2 with 16 entries + scrolling menu + kernel_sha256 (48 MiB legacy ESP)...")
         cfg_lines = [
             "schema 2",
             "timeout 1",
@@ -315,7 +319,7 @@ def run_all_scenarios(
         # ------------------------------------------------------------------
         # Scenario 2: Corrupt nilix.cfg -> fail-safe recovery via nilix.cfg.bak
         # ------------------------------------------------------------------
-        print("[2/5] Testing corrupt \\loader\\nilix.cfg -> .bak fail-safe recovery...")
+        print("[2/7] Testing corrupt \\loader\\nilix.cfg -> .bak fail-safe recovery...")
         bak_cfg = (
             "schema 2\n"
             "timeout 0\n"
@@ -353,7 +357,7 @@ def run_all_scenarios(
         # ------------------------------------------------------------------
         # Scenario 3: Tampered kernel_sha256 -> instant failover to known_good
         # ------------------------------------------------------------------
-        print("[3/5] Testing tampered kernel_sha256 -> instant failover to known_good...")
+        print("[3/7] Testing tampered kernel_sha256 -> instant failover to known_good...")
         cfg3 = (
             "schema 2\n"
             "timeout 0\n"
@@ -401,7 +405,7 @@ def run_all_scenarios(
         # Scenario 4: Persistent boot-tries.cfg (2 -> 1 -> 0 -> auto-rollback)
         #             on a 256 MiB default ESP across 3 real QEMU boots
         # ------------------------------------------------------------------
-        print("[4/5] Testing persistent boot-tries decrement (2->1->0->rollback) on 256 MiB ESP...")
+        print("[4/7] Testing persistent boot-tries decrement (2->1->0->rollback) on 256 MiB ESP...")
         cfg4 = (
             "schema 2\n"
             "timeout 0\n"
@@ -478,7 +482,7 @@ def run_all_scenarios(
         # ------------------------------------------------------------------
         # Scenario 5: Both nilix.cfg & nilix.cfg.bak corrupt -> fallback kernel
         # ------------------------------------------------------------------
-        print("[5/5] Testing dual-config corruption -> \\nilix\\fallback\\kernel.elf recovery...")
+        print("[5/7] Testing dual-config corruption -> \\nilix\\fallback\\kernel.elf recovery...")
         disk5, _ = create_gpt_esp_image(
             tmp / "s5.img",
             esp_mb=48,
@@ -497,6 +501,101 @@ def run_all_scenarios(
                 "synthesizing emergency recovery entry for \\nilix\\fallback\\kernel.elf",
                 "Selected boot entry [1]: Nilix OS Emergency Recovery (Fallback Kernel)",
                 "nilix.mode=recovery",
+                "U55-6: Boot page tables verified",
+            ],
+        )
+        print("      PASS")
+
+        # ------------------------------------------------------------------
+        # Scenario 6: Truncated ELF (valid header, PT_LOAD past EOF) -> failover
+        # ------------------------------------------------------------------
+        print("[6/7] Testing truncated ELF (PT_LOAD past EOF) -> clean failover to known_good...")
+        full_kernel_bytes = kernel_elf.read_bytes()
+        truncated_kernel = full_kernel_bytes[:8192]
+        cfg6 = (
+            "schema 2\n"
+            "timeout 0\n"
+            "default g0050\n"
+            "known_good g0049\n\n"
+            "entry Nilix Truncated Kernel\n"
+            "    id g0050\n"
+            "    role staged\n"
+            "    tries 2\n"
+            "    kernel \\nilix\\gen\\g0050\\kernel.elf\n"
+            "    cmdline console=ttyS0 selftest=0 nilix.gen=g0050\n\n"
+            "entry Nilix Healthy Known Good\n"
+            "    id g0049\n"
+            "    role known-good\n"
+            "    kernel \\nilix\\gen\\g0049\\kernel.elf\n"
+            f"    kernel_sha256 {kernel_digest}\n"
+            "    cmdline console=ttyS0 selftest=0 nilix.gen=g0049\n"
+        ).encode("utf-8")
+        disk6, _ = create_gpt_esp_image(
+            tmp / "s6.img",
+            esp_mb=48,
+            efi_bin=efi_bin,
+            files={
+                "loader/nilix.cfg": cfg6,
+                "nilix/gen/g0050/kernel.elf": truncated_kernel,
+                "nilix/gen/g0049/kernel.elf": kernel_elf,
+            },
+        )
+        log6 = boot_once_qemu(qemu, ovmf, accel, disk6, timeout_secs)
+        assert_boot_ok(
+            "s6_truncated_elf_failover",
+            log6,
+            [
+                "ELF PT_LOAD segment extends past EOF",
+                "P0 fail-safe rollback: attempting known_good (Nilix Healthy Known Good)",
+                "nilix.gen=g0049 nilix.rollback_from=g0050",
+                "U55-6: Boot page tables verified",
+            ],
+        )
+        print("      PASS")
+
+        # ------------------------------------------------------------------
+        # Scenario 7: Corrupt primary boot-tries.cfg -> recover from .bak
+        # ------------------------------------------------------------------
+        print("[7/7] Testing corrupt boot-tries.cfg -> recover exhausted state from .bak...")
+        cfg7 = (
+            "schema 2\n"
+            "timeout 0\n"
+            "default g0060\n"
+            "known_good g0059\n\n"
+            "entry Nilix Staged Exhausted In Bak\n"
+            "    id g0060\n"
+            "    role staged\n"
+            "    tries 3\n"
+            "    kernel \\nilix\\gen\\g0060\\kernel.elf\n"
+            f"    kernel_sha256 {kernel_digest}\n"
+            "    cmdline console=ttyS0 selftest=0 nilix.gen=g0060\n\n"
+            "entry Nilix Stable Gen 59\n"
+            "    id g0059\n"
+            "    role known-good\n"
+            "    kernel \\nilix\\gen\\g0059\\kernel.elf\n"
+            f"    kernel_sha256 {kernel_digest}\n"
+            "    cmdline console=ttyS0 selftest=0 nilix.gen=g0059\n"
+        ).encode("utf-8")
+        disk7, _ = create_gpt_esp_image(
+            tmp / "s7.img",
+            esp_mb=48,
+            efi_bin=efi_bin,
+            files={
+                "loader/nilix.cfg": cfg7,
+                "loader/boot-tries.cfg": b"CORRUPT GARBAGE\n",
+                "loader/boot-tries.cfg.bak": b"# backup\ng0060 0\n",
+                "nilix/gen/g0060/kernel.elf": kernel_elf,
+                "nilix/gen/g0059/kernel.elf": kernel_elf,
+            },
+        )
+        log7 = boot_once_qemu(qemu, ovmf, accel, disk7, timeout_secs)
+        assert_boot_ok(
+            "s7_boot_tries_bak_recovery",
+            log7,
+            [
+                "Recovered retry counters from \\loader\\boot-tries.cfg.bak",
+                "P0 auto-rollback triggered: g0060 exhausted tries",
+                "nilix.gen=g0059 nilix.rollback_from=g0060",
                 "U55-6: Boot page tables verified",
             ],
         )
@@ -538,9 +637,9 @@ def main() -> int:
         raise RuntimeError("qemu-system-x86_64 not found in PATH")
     accel = choose_accel(args.accel)
 
-    print(f"=== Nilix P0 Bootloader Rollback Gate ({accel}, efi={args.efi.name}, kernel={kernel.relative_to(ROOT)}) ===")
+    print(f"=== Nilix P0 Bootloader Rollback Gate ({accel}, efi={args.efi}, kernel={kernel}) ===")
     run_all_scenarios(qemu, ovmf, accel, args.efi, kernel, args.timeout)
-    print("=== ALL 5 P0 BOOTLOADER ROLLBACK SCENARIOS PASSED ===")
+    print("=== ALL 7 P0 BOOTLOADER ROLLBACK SCENARIOS PASSED ===")
     return 0
 
 

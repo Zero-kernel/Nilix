@@ -7,6 +7,7 @@ mod font8x16;
 mod gui;
 mod sha256;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -822,6 +823,13 @@ pub(crate) struct BootEntry {
     /// ESP detected when booting from Live ISO/USB media). `None` loads from
     /// the current boot volume.
     pub(crate) fs_handle: Option<Handle>,
+    /// Optional rollback target residing on the same volume as a discovered
+    /// foreign-disk entry (so a digest/ELF failure rolls back to the installed
+    /// disk's own `known_good` rather than Live media).
+    pub(crate) fallback_entry: Option<Box<BootEntry>>,
+    /// Active entry IDs on a foreign volume (used to prune obsolete retry
+    /// counters before updating `\loader\boot-tries.cfg`).
+    pub(crate) volume_entry_ids: Vec<String>,
 }
 
 pub(crate) struct BootConfig {
@@ -853,6 +861,8 @@ impl BootConfig {
                     effective_tries,
                     cmdline: e.cmdline,
                     fs_handle: None,
+                    fallback_entry: None,
+                    volume_entry_ids: Vec::new(),
                 }
             })
             .collect();
@@ -915,23 +925,9 @@ fn read_bounded_file(root_dir: &mut Directory, rel_path: &str, max_size: usize) 
     FileReadOutcome::Ok(data)
 }
 
-fn read_boot_tries_from_volume(root_dir: &mut Directory) -> BootTriesState {
-    match read_bounded_file(root_dir, "loader\\boot-tries.cfg", MAX_BOOT_TRIES_SIZE) {
-        FileReadOutcome::Ok(bytes) => BootTriesState::parse(&bytes),
-        FileReadOutcome::NotFound | FileReadOutcome::Error => BootTriesState::default(),
-    }
-}
-
-/// Best-effort persistence of `\loader\boot-tries.cfg` on a writable ESP.
-/// Silently returns `false` on read-only media (e.g. El Torito Live ISO).
-fn write_boot_tries_to_volume(root_dir: &mut Directory, state: &BootTriesState) -> bool {
-    let serialized = state.serialize();
-    let payload = serialized.as_bytes();
-    if payload.is_empty() || payload.len() > MAX_BOOT_TRIES_SIZE {
-        return false;
-    }
+fn write_small_file(root_dir: &mut Directory, rel_path: &str, payload: &[u8]) -> bool {
     let mut path_buf = [0u16; 64];
-    let Ok(path) = CStr16::from_str_with_buf("loader\\boot-tries.cfg", &mut path_buf) else {
+    let Ok(path) = CStr16::from_str_with_buf(rel_path, &mut path_buf) else {
         return false;
     };
     // Delete any existing file first so shorter updates never leave trailing bytes on FAT32.
@@ -950,6 +946,49 @@ fn write_boot_tries_to_volume(root_dir: &mut Directory, state: &BootTriesState) 
         return false;
     }
     reg.flush().is_ok()
+}
+
+fn read_boot_tries_from_volume(root_dir: &mut Directory) -> BootTriesState {
+    if let FileReadOutcome::Ok(bytes) =
+        read_bounded_file(root_dir, "loader\\boot-tries.cfg", MAX_BOOT_TRIES_SIZE)
+    {
+        if let Some(parsed) = BootTriesState::parse_strict(&bytes) {
+            return parsed;
+        }
+        warn!("Primary \\loader\\boot-tries.cfg is corrupt; checking \\loader\\boot-tries.cfg.bak");
+    }
+    if let FileReadOutcome::Ok(bak_bytes) =
+        read_bounded_file(root_dir, "loader\\boot-tries.cfg.bak", MAX_BOOT_TRIES_SIZE)
+    {
+        if let Some(parsed) = BootTriesState::parse_strict(&bak_bytes) {
+            warn!("Recovered retry counters from \\loader\\boot-tries.cfg.bak");
+            return parsed;
+        }
+    }
+    BootTriesState::default()
+}
+
+/// Durable best-effort persistence of `\loader\boot-tries.cfg` on a writable ESP.
+/// Copies any valid existing state to `\loader\boot-tries.cfg.bak` BEFORE replacing
+/// the primary file so an interrupted write never resets exhausted retry counters.
+/// Silently returns `false` on read-only media (e.g. El Torito Live ISO).
+fn write_boot_tries_to_volume(root_dir: &mut Directory, state: &BootTriesState) -> bool {
+    let serialized = state.serialize();
+    let payload = serialized.as_bytes();
+    if payload.is_empty() || payload.len() > MAX_BOOT_TRIES_SIZE {
+        return false;
+    }
+    // Preserve the previous valid primary state in `.bak` before deleting primary.
+    if let FileReadOutcome::Ok(prev_bytes) =
+        read_bounded_file(root_dir, "loader\\boot-tries.cfg", MAX_BOOT_TRIES_SIZE)
+    {
+        if BootTriesState::parse_strict(&prev_bytes).is_some()
+            && !write_small_file(root_dir, "loader\\boot-tries.cfg.bak", &prev_bytes)
+        {
+            return false;
+        }
+    }
+    write_small_file(root_dir, "loader\\boot-tries.cfg", payload)
 }
 
 fn parse_and_apply_boot_config(
@@ -1011,6 +1050,8 @@ fn synthesize_emergency_fallback_config(
             effective_tries: None,
             cmdline: "console=ttyS0 selftest=0 nilix.mode=recovery".to_string(),
             fs_handle: None,
+            fallback_entry: None,
+            volume_entry_ids: Vec::new(),
         }],
         components: Vec::new(),
         warning: Some(reason.to_string()),
@@ -1196,14 +1237,16 @@ fn discover_installed_os_entry(
         let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir) else {
             continue;
         };
-        let candidate = other_cfg
+        let selected_idx = other_cfg
             .entries
             .get(other_cfg.default_index)
             .filter(|e| is_installed_os_entry(e))
-            .or_else(|| other_cfg.entries.iter().find(|e| is_installed_os_entry(e)));
-        let Some(entry) = candidate else {
+            .map(|_| other_cfg.default_index)
+            .or_else(|| other_cfg.entries.iter().position(is_installed_os_entry));
+        let Some(sel_idx) = selected_idx else {
             continue;
         };
+        let entry = &other_cfg.entries[sel_idx];
         if !regular_file_exists_nonempty(&mut root_dir, &entry.kernel, KERNEL_MAX_FILE_SIZE) {
             continue;
         }
@@ -1212,6 +1255,42 @@ fn discover_installed_os_entry(
                 continue;
             }
         }
+        let volume_entry_ids: Vec<String> = other_cfg
+            .entries
+            .iter()
+            .filter_map(|e| e.id.clone())
+            .collect();
+        let fallback_entry = other_cfg.known_good_index.and_then(|kg_idx| {
+            if kg_idx == sel_idx || kg_idx >= other_cfg.entries.len() {
+                return None;
+            }
+            let kg = &other_cfg.entries[kg_idx];
+            if !is_installed_os_entry(kg)
+                || !regular_file_exists_nonempty(&mut root_dir, &kg.kernel, KERNEL_MAX_FILE_SIZE)
+            {
+                return None;
+            }
+            if let Some(ref initrd) = kg.initramfs {
+                if !regular_file_exists_nonempty(&mut root_dir, initrd, INITRAMFS_MAX_FILE_SIZE) {
+                    return None;
+                }
+            }
+            Some(Box::new(BootEntry {
+                title: kg.title.clone(),
+                id: kg.id.clone(),
+                role: kg.role,
+                kernel: kg.kernel.clone(),
+                kernel_sha256: kg.kernel_sha256,
+                initramfs: kg.initramfs.clone(),
+                initramfs_sha256: kg.initramfs_sha256,
+                tries: kg.tries,
+                effective_tries: kg.effective_tries,
+                cmdline: kg.cmdline.clone(),
+                fs_handle: Some(fs_handle),
+                fallback_entry: None,
+                volume_entry_ids: Vec::new(),
+            }))
+        });
         return Some(BootEntry {
             title: alloc::format!("Boot Installed Nilix OS (Local Disk) - {}", entry.title),
             id: entry.id.clone(),
@@ -1224,6 +1303,8 @@ fn discover_installed_os_entry(
             effective_tries: entry.effective_tries,
             cmdline: entry.cmdline.clone(),
             fs_handle: Some(fs_handle),
+            fallback_entry,
+            volume_entry_ids,
         });
     }
     None
@@ -2049,6 +2130,83 @@ fn load_and_verify_kernel_bytes(
     if elf.header.pt1.magic != [0x7f, 0x45, 0x4c, 0x46] {
         return Err("invalid ELF magic");
     }
+
+    // Validate program header table and all high-half PT_LOAD segment bounds
+    // BEFORE accepting this candidate so a truncated/corrupt kernel fails over
+    // cleanly instead of panicking during segment loading.
+    let ph_off =
+        usize::try_from(elf.header.pt2.ph_offset()).map_err(|_| "ELF ph_offset overflow")?;
+    let ph_size = usize::from(elf.header.pt2.ph_entry_size());
+    let ph_count = usize::from(elf.header.pt2.ph_count());
+    let ph_table_bytes = ph_size
+        .checked_mul(ph_count)
+        .ok_or("ELF program header table size overflow")?;
+    let ph_end = ph_off
+        .checked_add(ph_table_bytes)
+        .ok_or("ELF program header table end overflow")?;
+    if ph_count == 0 || ph_end > data.len() {
+        return Err("ELF program header table truncated or missing");
+    }
+
+    let mut min_addr = u64::MAX;
+    let mut max_addr = 0u64;
+    for ph in elf.program_iter() {
+        if ph.get_type() != Ok(Type::Load) {
+            continue;
+        }
+        let virt_addr = ph.virtual_addr();
+        if virt_addr < KERNEL_VIRT_BASE {
+            continue;
+        }
+        let mem_size = ph.mem_size();
+        let file_size = ph.file_size();
+        let file_offset = ph.offset();
+        let end_addr = virt_addr
+            .checked_add(mem_size)
+            .ok_or("ELF PT_LOAD virt_addr + mem_size overflow")?;
+        if virt_addr < min_addr {
+            min_addr = virt_addr;
+        }
+        if end_addr > max_addr {
+            max_addr = end_addr;
+        }
+        if mem_size == 0 {
+            continue;
+        }
+        if file_size > mem_size {
+            return Err("ELF PT_LOAD file_size exceeds mem_size");
+        }
+        let file_end = file_offset
+            .checked_add(file_size)
+            .ok_or("ELF PT_LOAD file_offset + file_size overflow")?;
+        let file_end_usize =
+            usize::try_from(file_end).map_err(|_| "ELF PT_LOAD file_end overflow")?;
+        if file_end_usize > data.len() {
+            return Err("ELF PT_LOAD segment extends past EOF");
+        }
+        if ph.flags().is_write() && ph.flags().is_execute() {
+            return Err("ELF PT_LOAD segment violates W^X");
+        }
+    }
+
+    let kernel_span = max_addr
+        .checked_sub(min_addr)
+        .ok_or("ELF has no valid high-half PT_LOAD segments")?;
+    let kernel_span_usize = usize::try_from(kernel_span).map_err(|_| "ELF kernel span overflow")?;
+    if kernel_span_usize == 0 {
+        return Err("ELF kernel span is zero");
+    }
+    let pages = kernel_span_usize
+        .checked_add(0xFFF)
+        .ok_or("ELF kernel page alignment overflow")?
+        / 0x1000;
+    let alloc_bytes = pages
+        .checked_mul(0x1000)
+        .ok_or("ELF kernel allocation bytes overflow")?;
+    if alloc_bytes as u64 >= KERNEL_PHYS_WINDOW_END {
+        return Err("ELF kernel image exceeds high-half physical window");
+    }
+
     Ok(data)
 }
 
@@ -2061,6 +2219,7 @@ struct BootCandidate {
     fs_handle: Option<Handle>,
     cmdline: Option<String>,
     decrement_tries: Option<(String, u8)>,
+    prune_ids: Vec<String>,
     is_fallback: bool,
 }
 
@@ -2302,6 +2461,18 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             _ => None,
         };
 
+        let boot_volume_ids: Vec<String> = cfg
+            .entries
+            .iter()
+            .filter(|e| e.fs_handle.is_none())
+            .filter_map(|e| e.id.clone())
+            .collect();
+        let cand_prune_ids = if entry.fs_handle.is_some() {
+            entry.volume_entry_ids.clone()
+        } else {
+            boot_volume_ids
+        };
+
         let mut list = Vec::new();
         list.push(BootCandidate {
             label: entry.title.clone(),
@@ -2312,25 +2483,44 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             fs_handle: entry.fs_handle,
             cmdline: Some(cmd),
             decrement_tries,
+            prune_ids: cand_prune_ids,
             is_fallback: false,
         });
 
-        // Candidate 2: explicit `known_good` entry if distinct from the chosen entry.
-        if let Some(kg_idx) = cfg.known_good_index {
-            if kg_idx != idx && kg_idx < cfg.entries.len() {
-                let kg = &cfg.entries[kg_idx];
-                let kg_cmd = append_cmdline_token(&kg.cmdline, &rollback_tok, max_menu_bytes);
-                list.push(BootCandidate {
-                    label: format!("known_good ({})", kg.title),
-                    kernel_path: kg.kernel.clone(),
-                    kernel_sha256: kg.kernel_sha256,
-                    initramfs_path: kg.initramfs.clone(),
-                    initramfs_sha256: kg.initramfs_sha256,
-                    fs_handle: kg.fs_handle,
-                    cmdline: Some(kg_cmd),
-                    decrement_tries: None,
-                    is_fallback: true,
-                });
+        // Candidate 2: rollback target on the SAME volume (`fallback_entry` for a
+        // discovered foreign local disk, or `cfg.known_good_index` for boot volume).
+        if let Some(ref foreign_kg) = entry.fallback_entry {
+            let kg_cmd = append_cmdline_token(&foreign_kg.cmdline, &rollback_tok, max_menu_bytes);
+            list.push(BootCandidate {
+                label: format!("local-disk known_good ({})", foreign_kg.title),
+                kernel_path: foreign_kg.kernel.clone(),
+                kernel_sha256: foreign_kg.kernel_sha256,
+                initramfs_path: foreign_kg.initramfs.clone(),
+                initramfs_sha256: foreign_kg.initramfs_sha256,
+                fs_handle: foreign_kg.fs_handle,
+                cmdline: Some(kg_cmd),
+                decrement_tries: None,
+                prune_ids: Vec::new(),
+                is_fallback: true,
+            });
+        } else if entry.fs_handle.is_none() {
+            if let Some(kg_idx) = cfg.known_good_index {
+                if kg_idx != idx && kg_idx < cfg.entries.len() {
+                    let kg = &cfg.entries[kg_idx];
+                    let kg_cmd = append_cmdline_token(&kg.cmdline, &rollback_tok, max_menu_bytes);
+                    list.push(BootCandidate {
+                        label: format!("known_good ({})", kg.title),
+                        kernel_path: kg.kernel.clone(),
+                        kernel_sha256: kg.kernel_sha256,
+                        initramfs_path: kg.initramfs.clone(),
+                        initramfs_sha256: kg.initramfs_sha256,
+                        fs_handle: kg.fs_handle,
+                        cmdline: Some(kg_cmd),
+                        decrement_tries: None,
+                        prune_ids: Vec::new(),
+                        is_fallback: true,
+                    });
+                }
             }
         }
 
@@ -2354,6 +2544,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                     fs_handle: None,
                     cmdline: Some(fb_cmd),
                     decrement_tries: None,
+                    prune_ids: Vec::new(),
                     is_fallback: true,
                 });
             }
@@ -2371,6 +2562,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 fs_handle: None,
                 cmdline: None,
                 decrement_tries: None,
+                prune_ids: Vec::new(),
                 is_fallback: false,
             }],
             false,
@@ -2407,21 +2599,32 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             };
 
             // Decrement and persist boot-try counter before attempting a staged boot.
+            // Prune obsolete volume IDs first and confirm the decrement was recorded.
             if let Some((ref id, new_tries)) = cand.decrement_tries {
+                let active_refs: Vec<&str> = cand.prune_ids.iter().map(String::as_str).collect();
                 if cand.fs_handle.is_none() {
-                    boot_tries_state.set(id, new_tries);
-                    if write_boot_tries_to_volume(&mut root_dir, &boot_tries_state) {
+                    if !active_refs.is_empty() {
+                        boot_tries_state.prune_to_active_ids(&active_refs);
+                    }
+                    let recorded = boot_tries_state.set(id, new_tries)
+                        && boot_tries_state.get(id) == Some(new_tries);
+                    if recorded && write_boot_tries_to_volume(&mut root_dir, &boot_tries_state) {
                         info!("Boot tries updated for {}: remaining={}", id, new_tries);
                     } else {
                         warn!(
-                            "Could not persist \\loader\\boot-tries.cfg for {} (read-only media?)",
-                            id
+                            "Could not persist \\loader\\boot-tries.cfg for {} (recorded={})",
+                            id, recorded
                         );
                     }
                 } else {
                     let mut foreign_tries = read_boot_tries_from_volume(&mut root_dir);
-                    foreign_tries.set(id, new_tries);
-                    let _ = write_boot_tries_to_volume(&mut root_dir, &foreign_tries);
+                    if !active_refs.is_empty() {
+                        foreign_tries.prune_to_active_ids(&active_refs);
+                    }
+                    if foreign_tries.set(id, new_tries) && foreign_tries.get(id) == Some(new_tries)
+                    {
+                        let _ = write_boot_tries_to_volume(&mut root_dir, &foreign_tries);
+                    }
                 }
             }
 

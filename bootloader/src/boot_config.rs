@@ -97,31 +97,37 @@ pub struct BootTriesState {
 }
 
 impl BootTriesState {
-    pub fn parse(raw: &[u8]) -> Self {
+    /// Strict parser used to distinguish a valid persisted `boot-tries.cfg`
+    /// from an empty or corrupted file so the bootloader can fall back to
+    /// `boot-tries.cfg.bak` when primary persistence was interrupted.
+    pub fn parse_strict(raw: &[u8]) -> Option<Self> {
+        let text = core::str::from_utf8(raw).ok()?;
         let mut out = Self::default();
-        let Ok(text) = core::str::from_utf8(raw) else {
-            return out;
-        };
+        let mut saw_header_or_entry = false;
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('#') {
+                saw_header_or_entry = true;
                 continue;
             }
             let mut parts = line.split_ascii_whitespace();
-            let Some(id) = parts.next() else {
-                continue;
-            };
-            let Some(val_str) = parts.next() else {
-                continue;
-            };
-            if !is_valid_entry_id(id) {
-                continue;
+            let id = parts.next()?;
+            let val_str = parts.next()?;
+            if parts.next().is_some() || !is_valid_entry_id(id) {
+                return None;
             }
-            if let Ok(count) = val_str.parse::<u8>() {
-                out.set(id, count.min(MAX_BOOT_TRIES));
-            }
+            let count = val_str.parse::<u8>().ok()?;
+            let _ = out.set(id, count.min(MAX_BOOT_TRIES));
+            saw_header_or_entry = true;
         }
-        out
+        if saw_header_or_entry {
+            Some(out)
+        } else {
+            None
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<u8> {
@@ -131,16 +137,31 @@ impl BootTriesState {
             .map(|(_, count)| *count)
     }
 
-    pub fn set(&mut self, id: &str, count: u8) {
+    /// Retain only retry counters whose IDs still appear in the active volume's
+    /// `\loader\nilix.cfg` so obsolete historical generations never crowd out
+    /// newly staged ones.
+    pub fn prune_to_active_ids(&mut self, active_ids: &[&str]) {
+        self.entries
+            .retain(|(id, _)| active_ids.contains(&id.as_str()));
+    }
+
+    /// Record `count` for `id`, returning `true` only if `id` is valid and the
+    /// counter is guaranteed present in the state table.
+    pub fn set(&mut self, id: &str, count: u8) -> bool {
         if !is_valid_entry_id(id) {
-            return;
+            return false;
         }
         let clamped = count.min(MAX_BOOT_TRIES);
         if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == id) {
             *existing = clamped;
-        } else if self.entries.len() < MAX_BOOT_ENTRIES {
-            self.entries.push((id.to_string(), clamped));
+            return true;
         }
+        if self.entries.len() >= MAX_BOOT_ENTRIES {
+            // Evict the oldest tracked ID if the table is still saturated.
+            self.entries.remove(0);
+        }
+        self.entries.push((id.to_string(), clamped));
+        true
     }
 
     pub fn serialize(&self) -> String {
@@ -400,6 +421,18 @@ pub fn parse_boot_config(raw: &[u8]) -> Option<ParsedBootConfig> {
         .and_then(|spec| entries.iter().position(|e| e.id.as_deref() == Some(spec)))
         .or_else(|| entries.iter().position(|e| e.role == BootRole::KnownGood));
 
+    // Fail-closed rollback prerequisite validation: a tracked default (`role staged`
+    // or explicit `tries`) MUST have a valid `id` AND a distinct `known_good` target;
+    // otherwise a broken generation could boot indefinitely without rolling back.
+    let def_entry = &entries[default_index];
+    if def_entry.role == BootRole::Staged || def_entry.tries.is_some() {
+        let has_valid_id = def_entry.id.is_some();
+        let has_distinct_known_good = known_good_index.is_some_and(|kg| kg != default_index);
+        if !has_valid_id || !has_distinct_known_good {
+            return None;
+        }
+    }
+
     Some(ParsedBootConfig {
         schema_version,
         timeout_secs,
@@ -630,7 +663,7 @@ entry Stable
     cmdline console=ttyS0 nilix.gen=g0041
 ";
         let mut cfg = parse_boot_config(cfg_txt).unwrap();
-        let state = BootTriesState::parse(b"g0042 0\n");
+        let state = BootTriesState::parse_strict(b"g0042 0\n").unwrap();
         let rolled = apply_boot_tries_policy(&mut cfg, &state);
         assert_eq!(rolled.as_deref(), Some("g0042"));
         assert_eq!(cfg.default_index, 1);
@@ -648,7 +681,7 @@ entry Stable
         state.set("g0042", 2);
         state.set("g0041", 0);
         let serialized = state.serialize();
-        let reparsed = BootTriesState::parse(serialized.as_bytes());
+        let reparsed = BootTriesState::parse_strict(serialized.as_bytes()).unwrap();
         assert_eq!(reparsed.get("g0042"), Some(2));
         assert_eq!(reparsed.get("g0041"), Some(0));
     }
@@ -666,5 +699,81 @@ entry Stable
         let clamped = append_cmdline_token("console=ttyS0", "nilix.rollback_from=g0042", 20);
         assert_eq!(clamped, "console=ttyS0");
         assert!(clamped.len() <= 20);
+    }
+
+    #[test]
+    fn reject_tracked_default_without_id_or_distinct_known_good() {
+        // Missing id on staged default -> fail-closed.
+        let missing_id = b"\
+schema 2
+default 0
+known_good g0001
+entry Staged Without ID
+    role staged
+    tries 1
+    kernel \\kernel.elf
+entry Known Good
+    id g0001
+    role known-good
+    kernel \\kernel.elf
+";
+        assert!(parse_boot_config(missing_id).is_none());
+
+        // Missing known_good -> fail-closed.
+        let missing_kg = b"\
+schema 2
+default g0002
+entry Staged Without Known Good
+    id g0002
+    role staged
+    tries 2
+    kernel \\kernel.elf
+";
+        assert!(parse_boot_config(missing_kg).is_none());
+
+        // known_good pointing at the staged default itself -> fail-closed.
+        let self_kg = b"\
+schema 2
+default g0002
+known_good g0002
+entry Staged Self KG
+    id g0002
+    role staged
+    tries 2
+    kernel \\kernel.elf
+";
+        assert!(parse_boot_config(self_kg).is_none());
+    }
+
+    #[test]
+    fn boot_tries_prunes_obsolete_ids_and_records_seventeenth() {
+        let mut state = BootTriesState::default();
+        for i in 1..=16 {
+            assert!(state.set(&format!("g{i:04}"), 0));
+        }
+        // Only g0016 and g0017 remain active in the menu; obsolete g0001..g0015 pruned.
+        state.prune_to_active_ids(&["g0016", "g0017"]);
+        assert_eq!(state.get("g0001"), None);
+        assert_eq!(state.get("g0016"), Some(0));
+        assert!(state.set("g0017", 2));
+        assert_eq!(state.get("g0017"), Some(2));
+
+        // Even without explicit pruning, inserting a 17th distinct ID succeeds via eviction.
+        let mut full = BootTriesState::default();
+        for i in 1..=16 {
+            assert!(full.set(&format!("h{i:04}"), 1));
+        }
+        assert!(full.set("h0017", 2));
+        assert_eq!(full.get("h0017"), Some(2));
+    }
+
+    #[test]
+    fn boot_tries_parse_strict_rejects_corrupt_or_empty() {
+        assert!(BootTriesState::parse_strict(b"").is_none());
+        assert!(BootTriesState::parse_strict(b"   \n").is_none());
+        assert!(BootTriesState::parse_strict(b"bad line extra\n").is_none());
+        assert!(BootTriesState::parse_strict(b"g0042 notanumber\n").is_none());
+        let ok = BootTriesState::parse_strict(b"# header\ng0042 2\n").unwrap();
+        assert_eq!(ok.get("g0042"), Some(2));
     }
 }
