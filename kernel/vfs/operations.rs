@@ -3266,7 +3266,8 @@ impl Vfs {
                 );
                 return Ok(());
             }
-            "ext2" | "ext4" => {
+            "ext2" | "ext3" | "ext4" => {
+                let mut ext_opts = crate::ext2::Ext2MountOptions::default();
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         match tok {
@@ -3280,6 +3281,9 @@ impl Vfs {
                             "nosuid" => mount_flags |= MS_NOSUID,
                             "nodev" => mount_flags |= MS_NODEV,
                             "noexec" => mount_flags |= MS_NOEXEC,
+                            "nobarrier" | "barrier=0" => ext_opts.nobarrier = true,
+                            "barrier" | "barrier=1" => ext_opts.nobarrier = false,
+                            "nojournal" | "noload" => ext_opts.nojournal = true,
                             _ => return Err(SyscallError::EINVAL),
                         }
                     }
@@ -3309,8 +3313,13 @@ impl Vfs {
                 } else {
                     blk_dev
                 };
-                crate::ext2::Ext2Fs::mount_with_lease_keys(mount_dev, lease_key, parent_lease_key)
-                    .map_err(crate::manager::fs_error_to_syscall)?
+                crate::ext2::Ext2Fs::mount_with_options(
+                    mount_dev,
+                    lease_key,
+                    parent_lease_key,
+                    ext_opts,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
             }
             "vfat" | "fat32" | "msdos" => {
                 let mut fat_opts = crate::fat32::Fat32MountOptions::default();

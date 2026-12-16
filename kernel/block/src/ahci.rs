@@ -114,8 +114,10 @@ const SCSI_CMD_READ_10: u8 = 0x28;
 const AHCI_SECTOR_SIZE: u32 = 512;
 const ATAPI_SECTOR_SIZE: u32 = 2048;
 const AHCI_PAGE_SIZE: usize = 4096;
-/// Bounce buffer size (16 KiB = 32 SATA sectors or 8 ATAPI 2048-byte sectors).
-const AHCI_IO_BOUNCE_BYTES: usize = 16 * 1024;
+/// Bounce buffer size (128 KiB = 256 SATA sectors or 64 ATAPI 2048-byte sectors).
+/// Fits inside a single AHCI PRDT entry (max 4 MiB) and cuts optical/SATA I/O
+/// command overhead by 8x during large offline ISO reads.
+const AHCI_IO_BOUNCE_BYTES: usize = 128 * 1024;
 const AHCI_MAX_SECTORS_PER_CMD: u32 = (AHCI_IO_BOUNCE_BYTES / AHCI_SECTOR_SIZE as usize) as u32;
 const ATAPI_MAX_SECTORS_PER_CMD: u32 = (AHCI_IO_BOUNCE_BYTES / ATAPI_SECTOR_SIZE as usize) as u32;
 

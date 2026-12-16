@@ -937,7 +937,7 @@ def build_live_desktop_ext2(
             "background-type=scale-crop",
             "background-color=0xff0f172a",
             "panel-color=0xee0f172a",
-            "panel-position=top",
+            "panel-position=bottom",
             "clock-format=minutes-24h",
             "locking=false",
             "",
