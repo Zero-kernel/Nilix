@@ -165,17 +165,17 @@ impl WatchdogSlot {
     }
 
     /// Clear slot for reuse.
-    /// Clear data BEFORE marking inactive to prevent races.
+    /// Mark inactive FIRST so concurrent `poll_watchdogs` never observes
+    /// `active == true` paired with zeroed `last_seen_ms` / `task_id`.
     /// Caller must hold alloc_guard to serialize with registration.
     fn clear(&self) {
-        // Clear data fields first (while slot is still considered "ours")
+        self.active.store(false, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         self.task_id.store(0, Ordering::Relaxed);
         self.timeout_ms.store(0, Ordering::Relaxed);
         self.last_seen_ms.store(0, Ordering::Relaxed);
         self.last_cpu.store(0, Ordering::Relaxed);
         self.tripped.store(false, Ordering::Relaxed);
-        // Mark inactive LAST to publish cleared state atomically
-        self.active.store(false, Ordering::Release);
         // Note: generation is NOT cleared - it monotonically increases
     }
 }
@@ -198,6 +198,8 @@ struct WatchdogState {
     next_generation: AtomicU64,
     /// O(1) slot search hint (updated under `alloc_guard`).
     next_slot_hint: core::sync::atomic::AtomicUsize,
+    /// Active watchdog count for O(1) skip in `poll_watchdogs`.
+    active_count: core::sync::atomic::AtomicUsize,
 }
 
 impl WatchdogState {
@@ -210,6 +212,7 @@ impl WatchdogState {
             alloc_guard: Mutex::new(()),
             next_generation: AtomicU64::new(1), // Start at 1 so 0 is never valid
             next_slot_hint: core::sync::atomic::AtomicUsize::new(0),
+            active_count: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -291,6 +294,7 @@ pub fn register_watchdog(
 
             // Publish slot as active (must be last)
             slot.active.store(true, Ordering::Release);
+            st.active_count.fetch_add(1, Ordering::Release);
             st.next_slot_hint
                 .store((idx + 1) % slot_count, Ordering::Relaxed);
 
@@ -337,6 +341,7 @@ pub fn unregister_watchdog(handle: &WatchdogHandle) -> Result<(), WatchdogError>
 
     // Now safe to clear (we hold alloc_guard, serializing with registration)
     slot.clear();
+    st.active_count.fetch_sub(1, Ordering::Release);
     st.next_slot_hint.store(handle.slot, Ordering::Relaxed);
     Ok(())
 }
@@ -383,47 +388,35 @@ pub fn heartbeat(handle: &WatchdogHandle, now_ms: u64) -> Result<(), WatchdogErr
         return Err(WatchdogError::StaleHandle);
     }
 
-    // Clear trip flag if set (task recovered)
+    // Update timestamp and CPU, then re-verify handle generation to guard
+    // against concurrent unregister + reuse.
+    slot.last_seen_ms.store(now_ms, Ordering::Release);
+    slot.last_cpu
+        .store(cpu_local::current_cpu_id() as u32, Ordering::Relaxed);
+    if slot.generation.load(Ordering::Acquire) != handle.generation
+        || !slot.active.load(Ordering::Acquire)
+    {
+        return Err(WatchdogError::StaleHandle);
+    }
+
+    // Clear trip flag if set (task recovered) only while generation matches.
     let was_tripped = slot.tripped.swap(false, Ordering::AcqRel);
     if was_tripped {
         increment_counter(TraceCounter::WatchdogRecoveries, 1);
     }
 
-    // Update timestamp and CPU
-    slot.last_seen_ms.store(now_ms, Ordering::Release);
-    slot.last_cpu
-        .store(cpu_local::current_cpu_id() as u32, Ordering::Relaxed);
-
     Ok(())
 }
 
 /// Poll all active watchdogs and fire tracepoints for overdue tasks.
-///
-/// This function should be called periodically from the timer tick handler.
-/// It iterates all active slots and checks if any have exceeded their timeout.
-/// Overdue tasks trigger the `watchdog.hung_task` tracepoint.
-///
-/// # Arguments
-///
-/// * `now_ms` - Current monotonic timestamp (ms since boot)
-///
-/// # Returns
-///
-/// Number of newly tripped watchdogs (excluding already-tripped ones).
-///
-/// # IRQ Safety
-///
-/// This function is lock-free and safe to call from IRQ context.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// // In timer interrupt handler:
-/// trace::poll_watchdogs(kernel_core::time::current_timestamp_ms());
-/// ```
 #[inline]
 pub fn poll_watchdogs(now_ms: u64) -> usize {
     let st = state();
+    // O(1) fast-path when no watchdogs are registered (eliminates 512-slot
+    // scan on every timer tick on every CPU).
+    if st.active_count.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let mut tripped_count = 0;
 
     for slot in st.slots.iter() {
@@ -431,9 +424,20 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
         if !slot.active.load(Ordering::Acquire) {
             continue;
         }
-
+        let gen_before = slot.generation.load(Ordering::Acquire);
         let last = slot.last_seen_ms.load(Ordering::Acquire);
         let timeout = slot.timeout_ms.load(Ordering::Relaxed);
+        let task_id = slot.task_id.load(Ordering::Relaxed);
+        let last_cpu = slot.last_cpu.load(Ordering::Relaxed) as u64;
+
+        // Re-verify active + generation so a concurrent `clear()` or slot reuse
+        // cannot produce a spurious `hung_task` trip for `task_id = 0`.
+        core::sync::atomic::fence(Ordering::Acquire);
+        if !slot.active.load(Ordering::Acquire)
+            || slot.generation.load(Ordering::Acquire) != gen_before
+        {
+            continue;
+        }
 
         // Skip slots with zero timeout (defensive)
         if timeout == 0 {
@@ -448,6 +452,11 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
                 // Already tripped, skip to avoid log flooding
                 continue;
             }
+            if !slot.active.load(Ordering::Acquire)
+                || slot.generation.load(Ordering::Acquire) != gen_before
+            {
+                continue;
+            }
 
             tripped_count += 1;
             increment_counter(TraceCounter::WatchdogTrips, 1);
@@ -455,12 +464,7 @@ pub fn poll_watchdogs(now_ms: u64) -> usize {
             // Fire the hung_task tracepoint (timestamp normalized to nanoseconds)
             let _ = TRACE_WATCHDOG_HANG.emit(
                 now_ms.saturating_mul(1_000_000),
-                &[
-                    slot.task_id.load(Ordering::Relaxed),
-                    overdue,
-                    timeout,
-                    slot.last_cpu.load(Ordering::Relaxed) as u64,
-                ],
+                &[task_id, overdue, timeout, last_cpu],
             );
         }
     }

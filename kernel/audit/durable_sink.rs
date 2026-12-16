@@ -17,10 +17,14 @@ use crate::AuditEvent;
 
 /// Magic header (`"AUDT"` in little-endian) identifying a durable audit wire frame.
 pub const AUDIT_FRAME_MAGIC: u32 = 0x5444_5541;
-/// Wire format version for durable audit frames.
-pub const AUDIT_FRAME_VERSION: u16 = 1;
+/// Wire format version for durable audit frames (v2 carries all HMAC-covered fields).
+pub const AUDIT_FRAME_VERSION: u16 = 2;
 /// Fixed size in bytes of a serialized durable audit record frame.
-pub const AUDIT_FRAME_SIZE: usize = 128;
+///
+/// Sized at 256 bytes so every field covered by the HMAC-SHA256 integrity chain
+/// (`cap_id`, `arg_count`, `args[0..7]`, full `AuditObject`, `prev_hash`, `hash`)
+/// is preserved verbatim for offline cryptographic verification.
+pub const AUDIT_FRAME_SIZE: usize = 256;
 
 /// Error returned by a durable audit backend or export pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,10 +95,19 @@ pub trait AuditDurableBackend: Send + Sync {
 
     /// Flush buffered frames to durable media.
     fn sync(&self) -> Result<(), AuditSinkError>;
+
+    /// Evict the oldest retained segment to reclaim space under
+    /// [`BackpressurePolicy::DropOldest`]. Returns `Ok(true)` if space was
+    /// reclaimed, `Ok(false)` if eviction is unsupported or nothing remains.
+    fn evict_oldest(&self) -> Result<bool, AuditSinkError> {
+        Ok(false)
+    }
 }
 
-/// Serialize an [`AuditEvent`] into a fixed 128-byte deterministic wire frame
-/// carrying the full `R35-AUDIT-1` HMAC chain linkage (`prev_hash`, `hash`).
+/// Serialize an [`AuditEvent`] into a fixed 256-byte deterministic wire frame
+/// carrying the full `R35-AUDIT-1` HMAC chain linkage (`prev_hash`, `hash`)
+/// AND every HMAC-covered payload field (`cap_id`, `arg_count`, `args[0..7]`,
+/// full `AuditObject`) so offline verifiers can recompute `hash` verbatim.
 pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
     let mut buf = [0u8; AUDIT_FRAME_SIZE];
     buf[0..4].copy_from_slice(&AUDIT_FRAME_MAGIC.to_le_bytes());
@@ -106,12 +119,77 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
     buf[24..28].copy_from_slice(&event.subject.pid.to_le_bytes());
     buf[28..32].copy_from_slice(&event.subject.uid.to_le_bytes());
     buf[32..36].copy_from_slice(&event.subject.gid.to_le_bytes());
-    buf[36..40].copy_from_slice(&event.errno.to_le_bytes());
+    buf[36..40].copy_from_slice(&(event.errno as u32).to_le_bytes());
     buf[40..48].copy_from_slice(&event.dropped.to_le_bytes());
-    buf[48..56].copy_from_slice(&event.args[0].to_le_bytes());
-    buf[56..64].copy_from_slice(&event.args[1].to_le_bytes());
+    buf[48..56].copy_from_slice(&event.subject.cap_id.unwrap_or(0).to_le_bytes());
+    buf[56] = event.arg_count;
+    // [57..64] reserved zero padding
     buf[64..96].copy_from_slice(&event.prev_hash);
     buf[96..128].copy_from_slice(&event.hash);
+    // [128..184] all 7 arguments (7 * 8 = 56 bytes)
+    for (i, &arg) in event.args.iter().enumerate() {
+        let off = 128 + i * 8;
+        buf[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+    }
+    // [184..206] canonical AuditObject encoding (matches HMAC serializer)
+    match &event.object {
+        crate::AuditObject::None => {
+            buf[184] = 0;
+        }
+        crate::AuditObject::Path {
+            inode,
+            mode,
+            path_hash,
+        } => {
+            buf[184] = 1;
+            buf[185..193].copy_from_slice(&inode.to_le_bytes());
+            buf[193..197].copy_from_slice(&mode.to_le_bytes());
+            buf[197..205].copy_from_slice(&path_hash.to_le_bytes());
+        }
+        crate::AuditObject::Endpoint { id } => {
+            buf[184] = 2;
+            buf[185..193].copy_from_slice(&id.to_le_bytes());
+        }
+        crate::AuditObject::Process { pid, signal } => {
+            buf[184] = 3;
+            buf[185..189].copy_from_slice(&pid.to_le_bytes());
+            buf[189..193].copy_from_slice(&signal.unwrap_or(0).to_le_bytes());
+        }
+        crate::AuditObject::Capability { cap_id } => {
+            buf[184] = 4;
+            buf[185..193].copy_from_slice(&cap_id.to_le_bytes());
+        }
+        crate::AuditObject::Socket {
+            proto,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+        } => {
+            buf[184] = 5;
+            buf[185] = *proto;
+            buf[186..194].copy_from_slice(&local_addr.to_le_bytes());
+            buf[194..196].copy_from_slice(&local_port.to_le_bytes());
+            buf[196..204].copy_from_slice(&remote_addr.to_le_bytes());
+            buf[204..206].copy_from_slice(&remote_port.to_le_bytes());
+        }
+        crate::AuditObject::Memory { vaddr, size, prot } => {
+            buf[184] = 6;
+            buf[185..193].copy_from_slice(&vaddr.to_le_bytes());
+            buf[193..201].copy_from_slice(&size.to_le_bytes());
+            buf[201..205].copy_from_slice(&prot.to_le_bytes());
+        }
+        crate::AuditObject::Namespace {
+            ns_id,
+            ns_type,
+            parent_id,
+        } => {
+            buf[184] = 7;
+            buf[185..193].copy_from_slice(&ns_id.to_le_bytes());
+            buf[193..197].copy_from_slice(&ns_type.to_le_bytes());
+            buf[197..205].copy_from_slice(&parent_id.to_le_bytes());
+        }
+    }
     buf
 }
 
@@ -173,26 +251,35 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
             stats.rotations = stats.rotations.saturating_add(1);
         }
 
-        match self.backend.write_frame(stats.current_segment_id, &frame) {
-            Ok(()) => {
-                stats.records_exported = stats.records_exported.saturating_add(1);
-                stats.bytes_written = stats.bytes_written.saturating_add(frame.len() as u64);
-                stats.current_segment_bytes = stats
-                    .current_segment_bytes
-                    .saturating_add(frame.len() as u64);
-                Ok(())
+        loop {
+            match self.backend.write_frame(stats.current_segment_id, &frame) {
+                Ok(()) => {
+                    stats.records_exported = stats.records_exported.saturating_add(1);
+                    stats.bytes_written = stats.bytes_written.saturating_add(frame.len() as u64);
+                    stats.current_segment_bytes = stats
+                        .current_segment_bytes
+                        .saturating_add(frame.len() as u64);
+                    return Ok(());
+                }
+                Err(AuditSinkError::Full) => match self.config.backpressure {
+                    BackpressurePolicy::DropNewest => {
+                        stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
+                        return Ok(());
+                    }
+                    BackpressurePolicy::DropOldest => {
+                        stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
+                        if self.backend.evict_oldest()? {
+                            continue;
+                        }
+                        return Err(AuditSinkError::Full);
+                    }
+                    BackpressurePolicy::FailClosed => {
+                        stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
+                        return Err(AuditSinkError::Full);
+                    }
+                },
+                Err(e) => return Err(e),
             }
-            Err(AuditSinkError::Full) => match self.config.backpressure {
-                BackpressurePolicy::DropNewest => {
-                    stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
-                    Ok(())
-                }
-                BackpressurePolicy::DropOldest | BackpressurePolicy::FailClosed => {
-                    stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
-                    Err(AuditSinkError::Full)
-                }
-            },
-            Err(e) => Err(e),
         }
     }
 
@@ -240,9 +327,23 @@ impl MemorySegmentSink {
         }
     }
 
-    /// Snapshot all retained `(segment_id, bytes)` segments in chronological order.
+    /// Snapshot all retained `(segment_id, bytes)` segments in chronological order
+    /// using fallible heap reservations so OOM never panics under lock.
     pub fn snapshot_segments(&self) -> Vec<(u64, Vec<u8>)> {
-        self.segments.lock().iter().cloned().collect()
+        let segs = self.segments.lock();
+        let mut out = Vec::new();
+        if out.try_reserve_exact(segs.len()).is_err() {
+            return out;
+        }
+        for (id, bytes) in segs.iter() {
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(bytes.len()).is_err() {
+                break;
+            }
+            copy.extend_from_slice(bytes);
+            out.push((*id, copy));
+        }
+        out
     }
 
     /// Number of successful `sync()` calls observed.
@@ -264,13 +365,18 @@ impl AuditDurableBackend for MemorySegmentSink {
         let mut segs = self.segments.lock();
         if let Some((last_id, buf)) = segs.back_mut() {
             if *last_id == segment_id {
+                buf.try_reserve(frame.len())
+                    .map_err(|_| AuditSinkError::IoError)?;
                 buf.extend_from_slice(frame);
                 *total += frame.len();
                 return Ok(());
             }
         }
-        let mut buf = Vec::with_capacity(frame.len());
+        let mut buf = Vec::new();
+        buf.try_reserve(frame.len())
+            .map_err(|_| AuditSinkError::IoError)?;
         buf.extend_from_slice(frame);
+        segs.try_reserve(1).map_err(|_| AuditSinkError::IoError)?;
         segs.push_back((segment_id, buf));
         *total += frame.len();
         Ok(())
@@ -279,6 +385,7 @@ impl AuditDurableBackend for MemorySegmentSink {
     fn rotate(&self, new_segment_id: u64, max_retained: usize) -> Result<(), AuditSinkError> {
         let mut total = self.total_bytes.lock();
         let mut segs = self.segments.lock();
+        segs.try_reserve(1).map_err(|_| AuditSinkError::IoError)?;
         segs.push_back((new_segment_id, Vec::new()));
         let keep = max_retained.max(1);
         while segs.len() > keep {
@@ -287,6 +394,25 @@ impl AuditDurableBackend for MemorySegmentSink {
             }
         }
         Ok(())
+    }
+
+    fn evict_oldest(&self) -> Result<bool, AuditSinkError> {
+        let mut total = self.total_bytes.lock();
+        let mut segs = self.segments.lock();
+        if segs.len() > 1 {
+            if let Some((_, evicted)) = segs.pop_front() {
+                *total = total.saturating_sub(evicted.len());
+                return Ok(!evicted.is_empty() || !segs.is_empty());
+            }
+        } else if let Some((_, only)) = segs.front_mut() {
+            if !only.is_empty() {
+                let freed = only.len();
+                only.clear();
+                *total = total.saturating_sub(freed);
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn sync(&self) -> Result<(), AuditSinkError> {
@@ -395,10 +521,10 @@ mod tests {
 
     #[test]
     fn durable_audit_sink_rotation_hash_chain_and_backpressure() {
-        // Each frame is 128 bytes; rotate every 256 bytes (2 frames/segment), keep 2 segments.
-        let sink = MemorySegmentSink::new(512);
+        // Each frame is 256 bytes; rotate every 2 frames/segment, keep 2 segments (4 frames total).
+        let sink = MemorySegmentSink::new(4 * AUDIT_FRAME_SIZE);
         let cfg = AuditRotationConfig {
-            max_segment_bytes: 256,
+            max_segment_bytes: 2 * AUDIT_FRAME_SIZE as u64,
             max_retained_segments: 2,
             backpressure: BackpressurePolicy::FailClosed,
         };
@@ -441,6 +567,28 @@ mod tests {
         }
         assert_eq!(prev_id, 6);
 
+        // Verify v2 wire frame preserves cap_id, arg_count, args[0..7], and AuditObject.
+        let mut rich = make_chained_event(99, prev);
+        rich.subject.cap_id = Some(0xdead_beef_cafe_1234);
+        rich.arg_count = 5;
+        rich.args[4] = 0x1122_3344_5566_7788;
+        rich.object = crate::AuditObject::Capability { cap_id: 0x9999 };
+        let frame = encode_audit_event_frame(&rich);
+        assert_eq!(
+            u64::from_le_bytes(frame[48..56].try_into().unwrap()),
+            0xdead_beef_cafe_1234
+        );
+        assert_eq!(frame[56], 5);
+        assert_eq!(
+            u64::from_le_bytes(frame[128 + 4 * 8..128 + 5 * 8].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(frame[184], 4); // AuditObject::Capability tag
+        assert_eq!(
+            u64::from_le_bytes(frame[185..193].try_into().unwrap()),
+            0x9999
+        );
+
         // Saturate a small FailClosed sink to verify backpressure rejects without silent drop.
         let tight = MemorySegmentSink::new(AUDIT_FRAME_SIZE);
         let tight_pipe = AuditSinkPipeline::new(
@@ -456,5 +604,20 @@ mod tests {
         assert!(tight_pipe.export_event(&ev1).is_ok());
         assert_eq!(tight_pipe.export_event(&ev2), Err(AuditSinkError::Full));
         assert_eq!(tight_pipe.stats().dropped_backpressure, 1);
+
+        // DropOldest evicts oldest segment/records instead of wedging export.
+        let drop_oldest = MemorySegmentSink::new(AUDIT_FRAME_SIZE);
+        let drop_pipe = AuditSinkPipeline::new(
+            drop_oldest,
+            AuditRotationConfig {
+                max_segment_bytes: 4096,
+                max_retained_segments: 2,
+                backpressure: BackpressurePolicy::DropOldest,
+            },
+        );
+        assert!(drop_pipe.export_event(&ev1).is_ok());
+        assert!(drop_pipe.export_event(&ev2).is_ok());
+        assert_eq!(drop_pipe.stats().dropped_backpressure, 1);
+        assert_eq!(drop_pipe.stats().records_exported, 2);
     }
 }

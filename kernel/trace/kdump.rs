@@ -331,6 +331,11 @@ pub fn capture_crash_context(info: &PanicInfo) -> &'static CrashDump {
         // Use raw pointer to avoid `static mut` reference UB.
         return unsafe { &*core::ptr::addr_of!(KDUMP_STORAGE) };
     }
+    if state >= 3 {
+        // Storage has already been scrubbed after emission; never hand out a
+        // reference to scrubbed/mutated static storage.
+        return &KDUMP_EMPTY;
+    }
 
     // Try to be the capturing CPU
     if KDUMP_STATE
@@ -656,23 +661,89 @@ fn read_tsc() -> u64 {
 // Stack Capture
 // ============================================================================
 
+/// Walk the active CR3 page table (via direct physical map `0xffff_8880_0000_0000`)
+/// to verify that `vaddr` is backed by a PRESENT mapping before dereferencing it
+/// in panic context (prevents `#PF` -> double/triple-fault on stack-overflow guard pages).
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+fn is_kernel_vaddr_mapped_present(vaddr: u64) -> bool {
+    const DIRECT_MAP_BASE: u64 = 0xffff_8880_0000_0000;
+    const DIRECT_MAP_LIMIT: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB conservative bound
+    const PTE_PRESENT: u64 = 1 << 0;
+    const PTE_HUGE: u64 = 1 << 7;
+    const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+    let cr3: u64;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    let mut table_phys = cr3 & PTE_ADDR_MASK;
+    if table_phys == 0 || table_phys >= DIRECT_MAP_LIMIT {
+        return false;
+    }
+
+    let indices = [
+        ((vaddr >> 39) & 0x1ff) as usize,
+        ((vaddr >> 30) & 0x1ff) as usize,
+        ((vaddr >> 21) & 0x1ff) as usize,
+        ((vaddr >> 12) & 0x1ff) as usize,
+    ];
+
+    for (level, &idx) in indices.iter().enumerate() {
+        let entry_va = DIRECT_MAP_BASE.wrapping_add(table_phys) + (idx as u64) * 8;
+        let entry = unsafe { core::ptr::read_volatile(entry_va as *const u64) };
+        if (entry & PTE_PRESENT) == 0 {
+            return false;
+        }
+        // 1 GiB (level 1) or 2 MiB (level 2) huge page leaf.
+        if (level == 1 || level == 2) && (entry & PTE_HUGE) != 0 {
+            return true;
+        }
+        if level == 3 {
+            return true;
+        }
+        table_phys = entry & PTE_ADDR_MASK;
+        if table_phys == 0 || table_phys >= DIRECT_MAP_LIMIT {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+fn is_kernel_vaddr_mapped_present(_vaddr: u64) -> bool {
+    true
+}
+
 /// Capture stack bytes from the given RSP.
 ///
-/// Returns the number of bytes captured, or 0 if RSP is invalid.
-/// Avoids crossing page boundary to reduce risk of faulting
-/// near unmapped stack top/guard pages.
+/// Requires a high-half kernel address (`is_kernel_address`), aligns up to an
+/// 8-byte boundary so `redact_stack_words` (`chunks_exact_mut(8)`) never misses
+/// straddling kernel pointers, verifies the page is mapped in CR3 (guard-page
+/// safe), and never crosses a 4 KiB page boundary.
 fn capture_stack_bytes(dst: &mut [u8], rsp: u64) -> usize {
-    if rsp == 0 || !is_canonical_address(rsp) {
+    if rsp == 0 || !is_kernel_address(rsp) {
         return 0;
     }
 
-    // Best-effort page boundary check to avoid faulting if RSP
-    // is near an unmapped guard page. Only read within the current page.
     const PAGE_SIZE: usize = 4096;
-    let page_off = (rsp as usize) & (PAGE_SIZE - 1);
-    let to_read = dst.len().min(PAGE_SIZE - page_off);
+    let Some(aligned_rsp) = rsp.checked_add(7).map(|v| v & !7) else {
+        return 0;
+    };
+    // Stay within the original 4 KiB page (do not cross into an adjacent guard page).
+    if (aligned_rsp & !0xFFF) != (rsp & !0xFFF) {
+        return 0;
+    }
+    if !is_kernel_vaddr_mapped_present(aligned_rsp) {
+        return 0;
+    }
 
-    let src = rsp as *const u8;
+    let page_off = (aligned_rsp as usize) & (PAGE_SIZE - 1);
+    let to_read = (dst.len().min(PAGE_SIZE - page_off)) & !7;
+    if to_read == 0 {
+        return 0;
+    }
+
+    let src = aligned_rsp as *const u8;
     for (i, b) in dst.iter_mut().take(to_read).enumerate() {
         // Use volatile read to prevent optimization
         *b = unsafe { core::ptr::read_volatile(src.add(i)) };
@@ -1026,40 +1097,20 @@ fn secure_bzero(buf: &mut [u8]) {
 /// has been attempted. Uses volatile writes to ensure the compiler does
 /// not optimize away the zeroing.
 fn scrub_kdump_storage_if_captured() {
-    // Only scrub if state indicates capture was completed
-    if KDUMP_STATE.load(Ordering::Acquire) == 2 {
+    // Transition `2 (captured) -> 3 (scrubbed)` atomically so no future caller
+    // can obtain `&'static CrashDump` to `KDUMP_STORAGE`, and wipe raw bytes
+    // directly through a `*mut u8` pointer without materializing `&mut CrashDump`
+    // (avoiding Rust aliasing UB with any earlier `&'static` reference).
+    if KDUMP_STATE
+        .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
         unsafe {
-            // Zero all sensitive fields in KDUMP_STORAGE
-            // Use raw mut pointer to avoid `static mut` reference UB.
-            let storage = &mut *core::ptr::addr_of_mut!(KDUMP_STORAGE);
-
-            // Zero registers
-            let regs_ptr = &mut storage.regs as *mut CpuRegs as *mut u8;
-            for i in 0..core::mem::size_of::<CpuRegs>() {
-                core::ptr::write_volatile(regs_ptr.add(i), 0);
+            let base = core::ptr::addr_of_mut!(KDUMP_STORAGE).cast::<u8>();
+            let len = core::mem::size_of::<CrashDump>();
+            for i in 0..len {
+                core::ptr::write_volatile(base.add(i), 0);
             }
-
-            // Zero panic file path
-            for b in storage.panic_file.iter_mut() {
-                core::ptr::write_volatile(b, 0);
-            }
-            core::ptr::write_volatile(&mut storage.panic_file_len, 0);
-
-            // Zero panic message
-            for b in storage.panic_msg.iter_mut() {
-                core::ptr::write_volatile(b, 0);
-            }
-            core::ptr::write_volatile(&mut storage.panic_msg_len, 0);
-
-            // Zero stack dump (most sensitive)
-            for b in storage.stack.iter_mut() {
-                core::ptr::write_volatile(b, 0);
-            }
-            core::ptr::write_volatile(&mut storage.stack_len, 0);
-            core::ptr::write_volatile(&mut storage.stack_addr, 0);
-
-            // Zero other metadata
-            core::ptr::write_volatile(&mut storage.tsc, 0);
         }
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
@@ -1155,17 +1206,38 @@ pub fn build_vmcore_elf64(
         vmcoreinfo.as_bytes(),
     );
 
-    // 2. Compute layout: Ehdr + (1 + segments.len()) Phdrs + notes + segment data.
-    let phnum = 1 + segments.len();
-    let notes_offset = EHDR_SIZE + phnum * PHDR_SIZE;
-    let mut cur_off = notes_offset + notes.len();
-    let mut seg_offsets = alloc::vec::Vec::with_capacity(segments.len());
+    // 2. Compute layout with overflow and `u16` program-header bounds checks.
+    let Some(phnum) = 1usize.checked_add(segments.len()) else {
+        return alloc::vec::Vec::new();
+    };
+    if phnum > u16::MAX as usize {
+        return alloc::vec::Vec::new();
+    }
+    let Some(phdr_bytes) = phnum.checked_mul(PHDR_SIZE) else {
+        return alloc::vec::Vec::new();
+    };
+    let Some(notes_offset) = EHDR_SIZE.checked_add(phdr_bytes) else {
+        return alloc::vec::Vec::new();
+    };
+    let Some(mut cur_off) = notes_offset.checked_add(notes.len()) else {
+        return alloc::vec::Vec::new();
+    };
+    let mut seg_offsets = alloc::vec::Vec::new();
+    if seg_offsets.try_reserve_exact(segments.len()).is_err() {
+        return alloc::vec::Vec::new();
+    }
     for seg in segments {
         seg_offsets.push(cur_off);
-        cur_off += seg.data.len();
+        match cur_off.checked_add(seg.data.len()) {
+            Some(next) => cur_off = next,
+            None => return alloc::vec::Vec::new(),
+        }
     }
 
-    let mut out = alloc::vec::Vec::with_capacity(cur_off);
+    let mut out = alloc::vec::Vec::new();
+    if out.try_reserve_exact(cur_off).is_err() {
+        return alloc::vec::Vec::new();
+    }
     // ELF64 header (64 bytes)
     out.extend_from_slice(&[
         0x7f, b'E', b'L', b'F', // e_ident[0..4]
@@ -1215,7 +1287,12 @@ pub fn build_vmcore_elf64(
 
     out.extend_from_slice(&notes);
     for seg in segments {
+        let seg_start = out.len();
         out.extend_from_slice(seg.data);
+        if redact_kptrs {
+            // Scrub any 8-byte kernel virtual addresses embedded in memory segments.
+            redact_stack_words(&mut out[seg_start..]);
+        }
     }
     out
 }

@@ -588,6 +588,7 @@ pub fn tracepoints() -> Result<Vec<TracepointInfo>, TraceError> {
 ///
 /// Returns [`TraceError::NotFound`] if the ID is not registered.
 pub fn enable_tracepoint(id: TraceId) -> Result<(), TraceError> {
+    ensure_metrics_read_allowed()?;
     match lookup_tracepoint(id) {
         Some(tp) => {
             tp.enable();
@@ -603,6 +604,7 @@ pub fn enable_tracepoint(id: TraceId) -> Result<(), TraceError> {
 ///
 /// Returns [`TraceError::NotFound`] if the ID is not registered.
 pub fn disable_tracepoint(id: TraceId) -> Result<(), TraceError> {
+    ensure_metrics_read_allowed()?;
     match lookup_tracepoint(id) {
         Some(tp) => {
             tp.disable();

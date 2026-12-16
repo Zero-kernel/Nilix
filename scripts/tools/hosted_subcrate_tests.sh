@@ -172,7 +172,7 @@ CARGO_TARGET_DIR="${target_root}/cpu-local" cargo +nightly-2025-12-08 test "${pr
     --manifest-path kernel/cpu_local/Cargo.toml \
     --target x86_64-unknown-linux-gnu --features host_harness --doc --locked
 
-run_suite livepatch 3 0 \
+run_suite livepatch 4 0 \
     --manifest-path kernel/livepatch/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked
 
@@ -193,7 +193,7 @@ run_suite compliance 2 0 \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
 
-run_suite seccomp 23 0 \
+run_suite seccomp 26 0 \
     --manifest-path kernel/seccomp/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \

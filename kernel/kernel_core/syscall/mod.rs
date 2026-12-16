@@ -6308,19 +6308,14 @@ fn syscall_dispatcher_full(
     };
 
     match verdict.action {
-        seccomp::SeccompAction::Kill => {
+        seccomp::SeccompAction::Kill | seccomp::SeccompAction::KillProcess => {
             increment_counter(TraceCounter::SyscallDenied, 1);
-            // Kill process with SIGSYS semantics and NEVER return
-            //
-            // SECURITY: After terminating the process, we must not return to userspace.
-            // The process state is now invalid (PCB cleaned up, memory potentially freed).
-            // Returning would cause UAF and complete seccomp bypass.
+            // Kill offending thread (Kill / SECCOMP_RET_KILL_THREAD) or entire
+            // thread group (KillProcess / SECCOMP_RET_KILL_PROCESS) with SIGSYS
+            // semantics and NEVER return.
             let pid = match entry_pid {
                 Some(pid) => pid,
                 None => {
-                    // No current PID is an internal invariant failure.  Do
-                    // not enter an unbounded spin with interrupts enabled;
-                    // panic routes through the kernel's safe halt path.
                     panic!("seccomp Kill without a current process");
                 }
             };
@@ -6339,10 +6334,11 @@ fn syscall_dispatcher_full(
             // Release cached ProcessArc before abandoning the syscall stack so
             // reaping can reclaim the PCB allocation and its admission slot.
             drop(entry_proc);
-            // Use centralized terminate_self_and_halt() which disables
-            // interrupts and switches to boot CR3 before halting, preventing timer
-            // IRQ UAF on the zombie's stack/CR3.
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            if matches!(verdict.action, seccomp::SeccompAction::KillProcess) {
+                crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            } else {
+                terminate_self_and_halt(pid, 128 + 31);
+            }
         }
         seccomp::SeccompAction::Trap(trap_data) => {
             increment_counter(TraceCounter::SyscallDenied, 1);

@@ -61,7 +61,7 @@ extern crate klog;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::RwLock;
+use spin::Once;
 
 // Audit integration for violation logging
 use audit::{emit_seccomp_violation, AuditSeccompAction, AuditSubject};
@@ -93,10 +93,10 @@ pub type SeccompEvaluator = fn(u64, &[u64; 6]) -> SeccompVerdict;
 /// Callback type for checking if current process has seccomp enabled.
 pub type SeccompEnabledCheck = fn() -> bool;
 
-/// Registered evaluator callback (set by kernel_core during init).
-static CURRENT_EVALUATOR: RwLock<Option<SeccompEvaluator>> = RwLock::new(None);
-/// Registered enabled-check callback (set by kernel_core during init).
-static CURRENT_ENABLED_CHECK: RwLock<Option<SeccompEnabledCheck>> = RwLock::new(None);
+/// Registered evaluator callback (set once by kernel_core during init).
+static CURRENT_EVALUATOR: Once<SeccompEvaluator> = Once::new();
+/// Registered enabled-check callback (set once by kernel_core during init).
+static CURRENT_ENABLED_CHECK: Once<SeccompEnabledCheck> = Once::new();
 
 /// Track whether seccomp has been properly initialized.
 ///
@@ -120,8 +120,8 @@ static SECCOMP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// After this point, if the evaluator is somehow unset, syscalls will be
 /// denied rather than allowed (fail-closed behavior).
 pub fn register_current_hooks(evaluator: SeccompEvaluator, enabled_check: SeccompEnabledCheck) {
-    *CURRENT_EVALUATOR.write() = Some(evaluator);
-    *CURRENT_ENABLED_CHECK.write() = Some(enabled_check);
+    CURRENT_EVALUATOR.call_once(|| evaluator);
+    CURRENT_ENABLED_CHECK.call_once(|| enabled_check);
     // Mark seccomp as initialized - fail-closed after this point
     SECCOMP_INITIALIZED.store(true, Ordering::SeqCst);
     klog!(
@@ -290,17 +290,14 @@ pub fn pledge_to_filter(promises: PledgePromises) -> SeccompFilter {
 ///    Failing closed prevents a security bypass.
 #[inline]
 pub fn evaluate_current(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
-    // Use registered callback if available
-    if let Some(evaluator) = *CURRENT_EVALUATOR.read() {
+    // Lock-free `spin::Once` read: zero RMW cache-line bouncing and no lock
+    // guard held across the evaluator callback.
+    if let Some(&evaluator) = CURRENT_EVALUATOR.get() {
         return evaluator(syscall_nr, args);
     }
 
     // Fail-closed after initialization
-    // If seccomp is initialized but evaluator is None, something is wrong
-    // (bug or attack that cleared the callback). Fail-closed to prevent bypass.
     if SECCOMP_INITIALIZED.load(Ordering::SeqCst) {
-        // Log this critical error - evaluator should never be None after init
-        // Using Kill action with filter_id 0 to indicate internal error
         return SeccompVerdict::kill(0);
     }
 
@@ -309,18 +306,11 @@ pub fn evaluate_current(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
 }
 
 /// Check if current process has seccomp enabled.
-///
-/// # R29-2 FIX
-///
-/// Previously this always returned false. Now it delegates to the
-/// registered callback from kernel_core.
 #[inline]
 pub fn is_enabled() -> bool {
-    // Use registered callback if available
-    if let Some(check) = *CURRENT_ENABLED_CHECK.read() {
+    if let Some(&check) = CURRENT_ENABLED_CHECK.get() {
         return check();
     }
-    // Fallback: no callback registered yet
     false
 }
 
@@ -334,7 +324,7 @@ fn action_to_audit(action: &SeccompAction) -> AuditSeccompAction {
             AuditSeccompAction::Errno
         }
         SeccompAction::Trap(_) => AuditSeccompAction::Trap,
-        SeccompAction::Kill => AuditSeccompAction::Kill,
+        SeccompAction::Kill | SeccompAction::KillProcess => AuditSeccompAction::Kill,
     }
 }
 
@@ -370,8 +360,8 @@ pub fn notify_violation(
     // Extract errno from action if applicable
     let errno = match verdict.action {
         SeccompAction::Errno(e) => e as i32,
-        SeccompAction::Kill => 9,     // SIGKILL-like
-        SeccompAction::Trap(_) => 31, // SIGSYS
+        SeccompAction::Kill | SeccompAction::KillProcess => 9, // SIGKILL-like
+        SeccompAction::Trap(_) => 31,                          // SIGSYS
         _ => 0,
     };
 

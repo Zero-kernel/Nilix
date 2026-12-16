@@ -394,9 +394,15 @@ fn on_tracefs_kprobe_remove(name: &str) {
     let _ = remove_int3_kprobe_by_name(name);
 }
 
-fn on_tracefs_uprobe_install(_name: &str, _binary_path: &str, _offset: u64, _kind: ProbeKind) {
+fn on_tracefs_uprobe_install(
+    _name: &str,
+    _binary_path: &str,
+    _offset: u64,
+    _kind: ProbeKind,
+) -> Result<(), ProbeError> {
     // Process-scoped `int3` uprobes are installed via `perf_event_open(PERF_TYPE_UPROBE)`;
     // tracefs entries remain active for `dispatch_uprobe`.
+    Ok(())
 }
 
 fn on_tracefs_uprobe_remove(name: &str) {

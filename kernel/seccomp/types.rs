@@ -43,6 +43,8 @@ struct SeccompArcChargeSlot {
 static SECCOMP_ARC_CHARGES: Mutex<[Option<SeccompArcChargeSlot>; SECCOMP_ARC_CHARGE_SLOTS]> =
     Mutex::new([const { None }; SECCOMP_ARC_CHARGE_SLOTS]);
 static NEXT_SECCOMP_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
+static SECCOMP_ARC_SEARCH_HINT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Allocator capability carried by every strong and weak filter handle.
 ///
@@ -69,13 +71,17 @@ impl SeccompArcAllocator {
 
         let mut charge = Some(charge);
         let mut slots = SECCOMP_ARC_CHARGES.lock();
-        for (index, slot) in slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(SeccompArcChargeSlot {
+        let start = SECCOMP_ARC_SEARCH_HINT.load(Ordering::Relaxed) % SECCOMP_ARC_CHARGE_SLOTS;
+        for step in 0..SECCOMP_ARC_CHARGE_SLOTS {
+            let index = (start + step) % SECCOMP_ARC_CHARGE_SLOTS;
+            if slots[index].is_none() {
+                slots[index] = Some(SeccompArcChargeSlot {
                     generation,
                     allocated: false,
                     charge: charge.take().expect("seccomp Arc charge moved once"),
                 });
+                SECCOMP_ARC_SEARCH_HINT
+                    .store((index + 1) % SECCOMP_ARC_CHARGE_SLOTS, Ordering::Relaxed);
                 return Ok(Self {
                     slot: index as u16,
                     generation,
@@ -95,9 +101,12 @@ impl SeccompArcAllocator {
             Some(_) => panic!("RF180-28 stale seccomp Arc allocator generation"),
             None => panic!("RF180-28 seccomp Arc charge released twice"),
         }
-        slot.take()
+        let charge = slot
+            .take()
             .expect("validated seccomp Arc charge disappeared")
-            .charge
+            .charge;
+        SECCOMP_ARC_SEARCH_HINT.store(self.slot as usize, Ordering::Relaxed);
+        charge
     }
 
     fn cancel_failed_allocation(self) {
@@ -201,7 +210,7 @@ pub(crate) use crate::syscall_table::*;
 
 /// Action to take when a seccomp filter matches.
 ///
-/// Actions have a severity ordering: Kill > Trap > Errno > UserNotif > Trace > Log > Allow.
+/// Actions have a severity ordering: KillProcess > Kill > Trap > Errno > UserNotif > Trace > Log > Allow.
 /// When multiple filters are stacked, the most restrictive action wins (and among
 /// equal-precedence actions, the newest filter wins, matching Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,8 +227,10 @@ pub enum SeccompAction {
     Errno(i32),
     /// Trigger a trap (SIGSYS with 16-bit `SECCOMP_RET_DATA` -> `si_errno`).
     Trap(u16),
-    /// Kill the process with SIGSYS.
+    /// Kill the offending thread with SIGSYS (`SECCOMP_RET_KILL_THREAD`).
     Kill,
+    /// Kill the entire thread group with SIGSYS (`SECCOMP_RET_KILL_PROCESS`).
+    KillProcess,
 }
 
 impl SeccompAction {
@@ -234,6 +245,7 @@ impl SeccompAction {
             SeccompAction::Errno(_) => 4,
             SeccompAction::Trap(_) => 5,
             SeccompAction::Kill => 6,
+            SeccompAction::KillProcess => 7,
         }
     }
 
@@ -421,6 +433,13 @@ pub const MAX_LINUX_FILTER_INSNS_TOTAL: usize = 32768;
 /// Maximum number of stacked filters when Linux cBPF filters are present.
 pub const MAX_LINUX_FILTER_CHAIN_DEPTH: usize = 64;
 
+/// Maximum number of stacked native filters per process (matches Linux depth cap).
+pub const MAX_NATIVE_FILTER_CHAIN_DEPTH: usize = 64;
+
+/// Maximum Linux cBPF program length eligible for install-time `FastAllowSet`
+/// precomputation (bounds install-time CPU cost to `<= 512 * 256` steps).
+const MAX_FAST_ALLOW_CBPF_INSNS: usize = 256;
+
 /// Linux `AUDIT_ARCH_X86_64` value stored at `seccomp_data.arch` (offset 4).
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 
@@ -456,8 +475,9 @@ pub fn decode_linux_seccomp_action(ret: u32) -> SeccompAction {
         SECCOMP_RET_USER_NOTIF => SeccompAction::UserNotif,
         SECCOMP_RET_TRACE => SeccompAction::Trace((ret & SECCOMP_RET_DATA) as u16),
         SECCOMP_RET_TRAP => SeccompAction::Trap((ret & SECCOMP_RET_DATA) as u16),
-        SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS => SeccompAction::Kill,
-        _ => SeccompAction::Kill,
+        SECCOMP_RET_KILL_THREAD => SeccompAction::Kill,
+        SECCOMP_RET_KILL_PROCESS => SeccompAction::KillProcess,
+        _ => SeccompAction::KillProcess,
     }
 }
 
@@ -1323,6 +1343,7 @@ fn interpret_linux_cbpf(
 fn compute_fast_allow_linux_cbpf(prog: &[LinuxSockFilter]) -> FastAllowSet {
     let mut set = FastAllowSet::empty();
     if prog.is_empty()
+        || prog.len() > MAX_FAST_ALLOW_CBPF_INSNS
         || prog
             .iter()
             .any(|insn| insn.code == CBPF_LD_W_ABS && insn.k >= 8)
@@ -1569,8 +1590,10 @@ impl SeccompState {
                 };
             }
 
-            // Early exit on Kill (can't be more restrictive)
-            if matches!(result.action, SeccompAction::Kill) {
+            // Early exit on KillProcess (highest severity — can't be more restrictive).
+            // Do NOT exit early on Kill (KillThread) because a newer stacked filter
+            // may return KillProcess (severity 7 > 6).
+            if matches!(result.action, SeccompAction::KillProcess) {
                 break;
             }
         }
@@ -1603,10 +1626,15 @@ impl SeccompState {
         let filter_arc = prepared_filter.0;
         let has_linux_cbpf =
             filter_arc.is_linux_cbpf() || self.filters.iter().any(|f| f.is_linux_cbpf());
+        let max_depth = if has_linux_cbpf {
+            MAX_LINUX_FILTER_CHAIN_DEPTH
+        } else {
+            MAX_NATIVE_FILTER_CHAIN_DEPTH
+        };
+        if self.filters.len() >= max_depth {
+            return Err(PreparedSeccompFilter(filter_arc));
+        }
         let max_total = if has_linux_cbpf {
-            if self.filters.len() >= MAX_LINUX_FILTER_CHAIN_DEPTH {
-                return Err(PreparedSeccompFilter(filter_arc));
-            }
             MAX_LINUX_FILTER_INSNS_TOTAL
         } else {
             MAX_FILTER_INSNS_TOTAL
@@ -1655,7 +1683,8 @@ impl SeccompState {
     }
 
     /// Returns `true` iff `self`'s filter stack is a prefix (ancestor) of `target`'s stack,
-    /// matching Linux `is_ancestor()` so `SECCOMP_FILTER_FLAG_TSYNC` never weakens a sibling.
+    /// matching Linux `kernel/seccomp.c:is_ancestor()` via exact `Arc::ptr_eq` identity so
+    /// FNV-1a hash collisions or flag differences can never spoof `TSYNC` ancestry.
     pub fn is_ancestor_of(&self, target: &Self) -> bool {
         if self.filters.len() > target.filters.len() {
             return false;
@@ -1663,7 +1692,7 @@ impl SeccompState {
         self.filters
             .iter()
             .zip(target.filters.iter())
-            .all(|(a, b)| a.id == b.id && a.notif_id == b.notif_id)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     /// Return `true` if any filter in this chain currently carries a listener ID
@@ -1946,6 +1975,7 @@ fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
                 }
             }
             SeccompAction::Kill => fnv_byte(hash, 4),
+            SeccompAction::KillProcess => fnv_byte(hash, 7),
         }
     }
 
@@ -2056,6 +2086,7 @@ fn promise_allows_syscall(promises: PledgePromises, syscall_nr: u64, args: &[u64
 fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &[u64; 6]) -> bool {
     // File open flag bits (must match VFS)
     const O_ACCMODE: u64 = 0x3;
+    const O_RDONLY: u64 = 0x0;
     const O_WRONLY: u64 = 0x1;
     const O_RDWR: u64 = 0x2;
     const O_CREAT: u64 = 0o100;
@@ -2095,9 +2126,19 @@ fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &
                 args[2]
             };
             let accmode = flags & O_ACCMODE;
+            // Reject invalid O_ACCMODE (3) fail-closed.
+            if accmode == O_ACCMODE {
+                return false;
+            }
+            let wants_read = accmode == O_RDONLY || accmode == O_RDWR;
             let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
             let wants_create = (flags & (O_CREAT | O_TRUNC)) != 0;
             let wants_append = (flags & O_APPEND) != 0;
+
+            // Reading (O_RDONLY / O_RDWR) requires RPATH or TMPPATH.
+            if wants_read && !promises.intersects(PledgePromises::RPATH | PledgePromises::TMPPATH) {
+                return false;
+            }
 
             // Writing (including append/truncate) requires WPATH/CPATH/TMPPATH
             if (wants_write || wants_append)
@@ -2361,7 +2402,7 @@ mod invariant_tests {
             SeccompAction::Errno(1)
         );
         assert_eq!(filter.evaluate(39, &[0; 6]), SeccompAction::Allow);
-        assert_eq!(filter.evaluate(59, &[0; 6]), SeccompAction::Kill);
+        assert_eq!(filter.evaluate(59, &[0; 6]), SeccompAction::KillProcess);
     }
 
     #[test]
@@ -2471,7 +2512,10 @@ mod invariant_tests {
         assert!(big_filter.fast_allows(119));
         assert!(!big_filter.fast_allows(120));
         assert_eq!(big_filter.evaluate(119, &[0; 6]), SeccompAction::Allow);
-        assert_eq!(big_filter.evaluate(120, &[0; 6]), SeccompAction::Kill);
+        assert_eq!(
+            big_filter.evaluate(120, &[0; 6]),
+            SeccompAction::KillProcess
+        );
     }
 
     #[test]
@@ -2512,5 +2556,151 @@ mod invariant_tests {
             .add_filter(SeccompFilter::new_linux_cbpf(&errno_newer, SeccompFlags::empty()).unwrap())
             .unwrap();
         assert_eq!(state.evaluate(39, &[0; 6]).action, SeccompAction::Errno(13));
+    }
+
+    #[test]
+    fn pledge_open_enforces_rpath_and_rejects_accmode_3() {
+        // WPATH alone must NOT allow O_RDONLY (0), O_RDWR (2), or O_ACCMODE (3).
+        let wpath_only = PledgePromises::WPATH;
+        assert!(!promise_allows_syscall(
+            wpath_only,
+            SYS_OPEN,
+            &[0, 0, 0, 0, 0, 0]
+        ));
+        assert!(!promise_allows_syscall(
+            wpath_only,
+            SYS_OPEN,
+            &[0, 2, 0, 0, 0, 0]
+        ));
+        assert!(!promise_allows_syscall(
+            wpath_only,
+            SYS_OPEN,
+            &[0, 3, 0, 0, 0, 0]
+        ));
+        assert!(promise_allows_syscall(
+            wpath_only,
+            SYS_OPEN,
+            &[0, 1, 0, 0, 0, 0]
+        ));
+        assert!(!promise_allows_syscall(
+            wpath_only,
+            SYS_OPENAT,
+            &[0, 0, 0, 0, 0, 0]
+        ));
+        assert!(promise_allows_syscall(
+            wpath_only,
+            SYS_OPENAT,
+            &[0, 0, 1, 0, 0, 0]
+        ));
+
+        // RPATH alone allows O_RDONLY, denies O_WRONLY/O_RDWR/O_ACCMODE.
+        let rpath_only = PledgePromises::RPATH;
+        assert!(promise_allows_syscall(
+            rpath_only,
+            SYS_OPEN,
+            &[0, 0, 0, 0, 0, 0]
+        ));
+        assert!(!promise_allows_syscall(
+            rpath_only,
+            SYS_OPEN,
+            &[0, 1, 0, 0, 0, 0]
+        ));
+        assert!(!promise_allows_syscall(
+            rpath_only,
+            SYS_OPEN,
+            &[0, 2, 0, 0, 0, 0]
+        ));
+        assert!(!promise_allows_syscall(
+            rpath_only,
+            SYS_OPEN,
+            &[0, 3, 0, 0, 0, 0]
+        ));
+
+        // RPATH | WPATH allows O_RDWR, still rejects O_ACCMODE (3).
+        let rw = PledgePromises::RPATH | PledgePromises::WPATH;
+        assert!(promise_allows_syscall(rw, SYS_OPEN, &[0, 2, 0, 0, 0, 0]));
+        assert!(!promise_allows_syscall(rw, SYS_OPEN, &[0, 3, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn tsync_is_ancestor_uses_arc_identity_not_hash() {
+        let prog = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        }];
+        let mut s1 = SeccompState::new();
+        let mut s2 = SeccompState::new();
+        // Two independently constructed filters with identical bytecode/hash must
+        // NOT satisfy `is_ancestor_of` (matching Linux pointer-identity semantics).
+        s1.add_filter(SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        s2.add_filter(SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        assert!(!s1.is_ancestor_of(&s2));
+        assert!(!s2.is_ancestor_of(&s1));
+
+        // Cloning an existing chain shares `Arc` pointers and IS an ancestor.
+        let mut child = s1.try_clone().unwrap();
+        assert!(s1.is_ancestor_of(&child));
+        child
+            .add_filter(SeccompFilter::new_linux_cbpf(&prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        assert!(s1.is_ancestor_of(&child));
+        assert!(!child.is_ancestor_of(&s1));
+    }
+
+    #[test]
+    fn kill_process_outranks_kill_thread_and_large_cbpf_skips_fast_allow() {
+        let kill_thread = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_THREAD,
+        }];
+        let kill_process = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        }];
+        let mut state = SeccompState::new();
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&kill_thread, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        assert_eq!(state.evaluate(39, &[0; 6]).action, SeccompAction::Kill);
+
+        // Stacking KILL_PROCESS over KILL_THREAD must not short-circuit on Kill.
+        state
+            .add_filter(
+                SeccompFilter::new_linux_cbpf(&kill_process, SeccompFlags::empty()).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            state.evaluate(39, &[0; 6]).action,
+            SeccompAction::KillProcess
+        );
+
+        // Programs > MAX_FAST_ALLOW_CBPF_INSNS (256) skip install-time 512x
+        // precomputation (bounded CPU cost) while still evaluating accurately.
+        let mut long_prog = Vec::with_capacity(300);
+        for _ in 0..299 {
+            long_prog.push(LinuxSockFilter {
+                code: CBPF_LD_IMM,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            });
+        }
+        long_prog.push(LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        let f = SeccompFilter::new_linux_cbpf(&long_prog, SeccompFlags::empty()).unwrap();
+        assert!(!f.fast_allows(39));
+        assert_eq!(f.evaluate(39, &[0; 6]), SeccompAction::Allow);
     }
 }

@@ -1774,6 +1774,7 @@ mod tests {
     fn tracefs_probes_funcgraph_and_kdump_vmcore_elf64() {
         // Both tracefs tests mutate the same global trace ring.
         let _serial = crate::HEAP_TEST_LOCK.lock();
+        let _ = trace::install_read_guard(|| true);
         // 1. Dynamic kprobe/kretprobe + uprobe/uretprobe registration, dispatch, and formatting.
         trace::probes::clear_kprobes();
         trace::probes::clear_uprobes();
