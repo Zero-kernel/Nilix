@@ -1268,12 +1268,13 @@ fn discover_installed_os_entry(
         let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir) else {
             continue;
         };
+        let is_eligible = |e: &BootEntry| is_installed_os_entry(e) && e.effective_tries != Some(0);
         let selected_idx = other_cfg
             .entries
             .get(other_cfg.default_index)
-            .filter(|e| is_installed_os_entry(e))
+            .filter(|e| is_eligible(e))
             .map(|_| other_cfg.default_index)
-            .or_else(|| other_cfg.entries.iter().position(is_installed_os_entry));
+            .or_else(|| other_cfg.entries.iter().position(is_eligible));
         let Some(sel_idx) = selected_idx else {
             continue;
         };
@@ -2189,6 +2190,8 @@ fn load_and_verify_kernel_bytes(
         return Err("ELF program header table truncated or missing");
     }
 
+    let entry_point = elf.header.pt2.entry_point();
+    let mut entry_point_valid = false;
     let mut min_addr = u64::MAX;
     let mut max_addr = 0u64;
     for ph in elf.program_iter() {
@@ -2228,6 +2231,18 @@ fn load_and_verify_kernel_bytes(
         if ph.flags().is_write() && ph.flags().is_execute() {
             return Err("ELF PT_LOAD segment violates W^X");
         }
+        if ph.flags().is_execute() && file_size > 0 {
+            let exec_file_end = virt_addr
+                .checked_add(file_size)
+                .ok_or("ELF PT_LOAD exec range overflow")?;
+            if entry_point >= virt_addr && entry_point < exec_file_end {
+                entry_point_valid = true;
+            }
+        }
+    }
+
+    if !entry_point_valid {
+        return Err("ELF entry point outside executable high-half PT_LOAD segment");
     }
 
     let kernel_span = max_addr
