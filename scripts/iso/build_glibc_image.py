@@ -58,7 +58,7 @@ DEFAULT_CACHE_DIR = REPO_ROOT / "build" / ".cache" / f"debian-{DEFAULT_SUITE}"
 
 VALID_EDITIONS = ("base", "x11", "wayland", "workstation", "gnome", "kde")
 ROOT_SIZE_MB = {
-    "base": 320,
+    "base": 448,
     "x11": 896,
     "wayland": 1600,
     "workstation": 3200,
@@ -66,24 +66,10 @@ ROOT_SIZE_MB = {
     "kde": 3200,
 }
 
-# Shared Fedora-style GTK3 desktop apps + Rescue Disk (抢救盘) toolkit bundled into
-# `wayland` and `workstation` editions so both the Live Desktop ISO and installed
-# systems include polished Adwaita-Dark GUI apps, Firefox ESR, and full repair tools.
-DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
-    # GTK3 + Python GI runtime + Adwaita Dark theme & icons
-    "python3",
-    "python3-gi",
-    "gir1.2-gtk-3.0",
-    "gir1.2-gdkpixbuf-2.0",
-    "gir1.2-pango-1.0",
-    "adwaita-icon-theme",
-    "gnome-themes-extra",
-    # Preinstalled desktop GUI apps
-    "firefox-esr",
-    "pcmanfm",
-    "mousepad",
-    "lxtask",
-    # Live Rescue Disk (抢救盘) & system repair utilities
+# Shared Live Rescue Disk (抢救盘) & system repair CLI toolkit included in ALL editions
+# (including `base` / Server CLI) so every Nilix OS ISO and installed system works as
+# a self-contained rescue & repair environment out of the box.
+RESCUE_CLI_PACKAGES: tuple[str, ...] = (
     "e2fsprogs",
     "dosfstools",
     "parted",
@@ -99,6 +85,26 @@ DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
     "netcat-openbsd",
 )
 
+# Shared Fedora-style GTK3 desktop apps + Rescue Disk (抢救盘) toolkit bundled into
+# `wayland`, `workstation`, `gnome`, and `kde` editions so both the Live Desktop ISOs
+# and installed systems include polished Adwaita-Dark GUI apps, Firefox ESR, and repair tools.
+DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
+    # GTK3 + Python GI runtime + Adwaita Dark theme & icons
+    "python3",
+    "python3-gi",
+    "gir1.2-gtk-3.0",
+    "gir1.2-gdkpixbuf-2.0",
+    "gir1.2-pango-1.0",
+    "adwaita-icon-theme",
+    "gnome-themes-extra",
+    # Preinstalled desktop GUI apps
+    "firefox-esr",
+    "pcmanfm",
+    "mousepad",
+    "lxtask",
+    *RESCUE_CLI_PACKAGES,
+)
+
 POLISHED_WESTON_INI = """[core]
 backend=drm-backend.so
 renderer=pixman
@@ -110,7 +116,7 @@ background-image=/usr/share/backgrounds/nilix-aurora.png
 background-type=scale-crop
 background-color=0xff0f172a
 panel-color=0xee0f172a
-panel-position=top
+panel-position=bottom
 clock-format=minutes-24h
 locking=false
 
@@ -148,15 +154,37 @@ gtk-font-name=DejaVu Sans 10
 gtk-cursor-theme-size=24
 """
 
-FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering defaults for smooth Firefox ESR UX
+FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering compatibility defaults for Firefox ESR
 pref("gfx.webrender.software", true);
 pref("layers.acceleration.disabled", true);
+pref("widget.dmabuf.force-enabled", false);
+pref("widget.dmabuf.webgl.enabled", false);
+pref("webgl.disabled", true);
 pref("media.hardware-video-decoding.enabled", false);
-pref("security.sandbox.content.level", 0);
+pref("network.dns.disableIPv6", true);
 pref("browser.shell.checkDefaultBrowser", false);
-pref("browser.startup.homepage_override.mstone", "ignore");
-pref("datareporting.policy.dataSubmissionEnabled", false);
 """
+
+FIREFOX_NILIX_WRAPPER = (
+    "#!/bin/sh\n"
+    "export HOME=/root\n"
+    "export MOZ_ENABLE_WAYLAND=1\n"
+    "export GDK_BACKEND=wayland\n"
+    "export MOZ_DISABLE_WAYLAND_PROXY=1\n"
+    "export MOZ_DISABLE_DMABUF=1\n"
+    "export LIBGL_ALWAYS_SOFTWARE=1\n"
+    "export NO_AT_BRIDGE=1\n"
+    "PROFILE=/root/.mozilla/nilix-profile\n"
+    "mkdir -p \"$PROFILE\"\n"
+    "if [ -f /etc/firefox-esr/nilix.js ]; then\n"
+    "    sed 's/^pref(/user_pref(/' /etc/firefox-esr/nilix.js > \"$PROFILE/user.js\" 2>/dev/null || true\n"
+    "fi\n"
+    "# Prevent repeated Dock clicks during cold startup from spawning duplicate 70-thread instances.\n"
+    "if [ -f \"$PROFILE/.startup-incomplete\" ] && pgrep -f '/usr/lib/firefox-esr/firefox-esr' >/dev/null 2>&1; then\n"
+    "    exit 0\n"
+    "fi\n"
+    'exec /usr/bin/firefox-esr --profile "$PROFILE" "$@"\n'
+)
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -222,6 +250,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "ncurses-bin",
         "less",
         "nano",
+        *RESCUE_CLI_PACKAGES,
     ),
     "x11": (
         "base-files",
@@ -485,6 +514,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "fontconfig-config",
         "xwayland",
         "foot",
+        "gnome-shell-extension-dashtodock",
         *DESKTOP_APPS_AND_RESCUE_PACKAGES,
     ),
     "kde": (
@@ -991,19 +1021,46 @@ def _build_ca_bundle(rootfs: Path) -> None:
 
 
 def _compile_glib_schemas(rootfs: Path, skip_glib_schemas: bool) -> None:
-    """Compile GLib GSettings schemas deterministically (fail-closed unless skipped)."""
+    """Compile GLib GSettings schemas, MIME database, and GTK icon caches deterministically."""
     schemas_dir = _safe_dest_path(rootfs, "usr/share/glib-2.0/schemas")
-    if not (schemas_dir.is_dir() and not schemas_dir.is_symlink()) or skip_glib_schemas:
-        return
-    glib_compile = shutil.which("glib-compile-schemas")
-    if not glib_compile:
-        raise RuntimeError(
-            "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
-        )
-    subprocess.run([glib_compile, str(schemas_dir)], check=True)
-    compiled = schemas_dir / "gschemas.compiled"
-    if compiled.is_file() and not compiled.is_symlink():
-        os.chmod(compiled, 0o644)
+    if (schemas_dir.is_dir() and not schemas_dir.is_symlink()) and not skip_glib_schemas:
+        glib_compile = shutil.which("glib-compile-schemas")
+        if not glib_compile:
+            raise RuntimeError(
+                "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
+            )
+        subprocess.run([glib_compile, str(schemas_dir)], check=True)
+        compiled = schemas_dir / "gschemas.compiled"
+        if compiled.is_file() and not compiled.is_symlink():
+            os.chmod(compiled, 0o644)
+
+    # Compile freedesktop.org shared-mime-info database (`mime.cache`, `globs2`, `magic`).
+    # Without this, GIO/GdkPixbuf/GNOME Shell fail to recognize SVG icons and PNG wallpapers!
+    mime_dir = _safe_dest_path(rootfs, "usr/share/mime")
+    mime_pkgs = mime_dir / "packages"
+    if mime_pkgs.is_dir() and not mime_pkgs.is_symlink():
+        update_mime = shutil.which("update-mime-database")
+        if update_mime:
+            subprocess.run(
+                [update_mime, str(mime_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    # Pre-generate icon-theme.cache for installed GTK/GNOME/KDE icon themes.
+    icon_cache_tool = shutil.which("gtk-update-icon-cache") or shutil.which("gtk4-update-icon-cache")
+    icons_root = _safe_dest_path(rootfs, "usr/share/icons")
+    if icon_cache_tool and icons_root.is_dir() and not icons_root.is_symlink():
+        for theme in ("Adwaita", "hicolor", "breeze", "breeze-dark"):
+            tdir = icons_root / theme
+            if tdir.is_dir() and not tdir.is_symlink() and (tdir / "index.theme").is_file():
+                subprocess.run(
+                    [icon_cache_tool, "-f", "-q", str(tdir)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
 
 def _configure_glibc_rootfs(
@@ -1359,19 +1416,13 @@ def _configure_glibc_rootfs(
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
         _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
-        _write_text(
-            rootfs,
-            "usr/bin/firefox-nilix",
-            "#!/bin/sh\n"
-            "export MOZ_ENABLE_WAYLAND=1\n"
-            "export GDK_BACKEND=wayland\n"
-            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
-            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
-            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
-            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
-            "exec /usr/bin/firefox-esr --no-remote \"$@\"\n",
-            0o755,
-        )
+        if _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir():
+            _write_text(
+                rootfs,
+                "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
+                FIREFOX_NILIX_PREFS_JS,
+            )
+        _write_text(rootfs, "usr/bin/firefox-nilix", FIREFOX_NILIX_WRAPPER, 0o755)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
@@ -1435,26 +1486,180 @@ def _configure_glibc_rootfs(
             0o755,
         )
     elif edition in ("gnome", "kde"):
+        sys.path.insert(0, str(SCRIPT_DIR / "assets"))
+        import generate_desktop_assets  # noqa: E402
+
+        generate_desktop_assets.generate_aurora_wallpaper(
+            rootfs / "usr/share/backgrounds/nilix-aurora.png"
+        )
+        generate_desktop_assets.generate_panel_icons(rootfs / "usr/share/nilix/icons")
+        _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
         _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
-        _write_text(
-            rootfs,
-            "usr/bin/firefox-nilix",
-            "#!/bin/sh\n"
-            "export MOZ_ENABLE_WAYLAND=1\n"
-            "export GDK_BACKEND=wayland\n"
-            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
-            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
-            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
-            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
-            "exec /usr/bin/firefox-esr --no-remote \"$@\"\n",
-            0o755,
-        )
+        if _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir():
+            _write_text(
+                rootfs,
+                "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
+                FIREFOX_NILIX_PREFS_JS,
+            )
+        _write_text(rootfs, "usr/bin/firefox-nilix", FIREFOX_NILIX_WRAPPER, 0o755)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
+
+        # Register first-class desktop launchers so GNOME Dash/Overview and KDE Plasma
+        # expose Nilix Welcome/Installer, System Rescue Center, and Wayland-tuned Firefox.
+        _write_text(
+            rootfs,
+            "usr/share/applications/nilix-desktop-hub.desktop",
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Nilix Welcome & Installer\n"
+            "Comment=Install Nilix OS to Hard Drive or open Live Welcome Hub\n"
+            "Exec=/usr/bin/python3 -B /usr/bin/nilix-desktop-hub --welcome\n"
+            "Icon=/usr/share/nilix/icons/install.png\n"
+            "Terminal=false\n"
+            "Categories=System;Settings;\n",
+        )
+        _write_text(
+            rootfs,
+            "usr/share/applications/nilix-rescue.desktop",
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Nilix System Rescue Center\n"
+            "Comment=Disk inspection, e2fsck/fsck.vfat repair, chroot & bootloader recovery\n"
+            "Exec=/usr/bin/python3 -B /usr/bin/nilix-desktop-hub --rescue\n"
+            "Icon=/usr/share/nilix/icons/rescue.png\n"
+            "Terminal=false\n"
+            "Categories=System;Utility;\n",
+        )
+        _write_text(
+            rootfs,
+            "usr/share/applications/nilix-firefox.desktop",
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Firefox Browser\n"
+            "Comment=Browse the World Wide Web (Wayland-tuned)\n"
+            "Exec=/usr/bin/firefox-nilix %u\n"
+            "Icon=firefox-esr\n"
+            "StartupWMClass=firefox-esr\n"
+            "Terminal=false\n"
+            "Categories=Network;WebBrowser;\n",
+        )
+        # Hide duplicate upstream firefox-esr.desktop so GNOME/KDE menus launch firefox-nilix
+        ff_upstream = _safe_dest_path(rootfs, "usr/share/applications/firefox-esr.desktop")
+        if ff_upstream.is_file():
+            ff_text = ff_upstream.read_text(encoding="utf-8", errors="ignore")
+            if "NoDisplay=true" not in ff_text:
+                _write_text(
+                    rootfs,
+                    "usr/share/applications/firefox-esr.desktop",
+                    ff_text.rstrip("\n") + "\nNoDisplay=true\n",
+                )
+        # Patch lxtask.desktop icon (utilities-system-monitor is absent from Adwaita)
+        lxtask_desktop = _safe_dest_path(rootfs, "usr/share/applications/lxtask.desktop")
+        if lxtask_desktop.is_file():
+            lx_text = lxtask_desktop.read_text(encoding="utf-8", errors="ignore")
+            if "Icon=utilities-system-monitor" in lx_text:
+                _write_text(
+                    rootfs,
+                    "usr/share/applications/lxtask.desktop",
+                    lx_text.replace(
+                        "Icon=utilities-system-monitor",
+                        "Icon=/usr/share/nilix/icons/monitor.png",
+                    ),
+                )
+
+        if edition == "gnome":
+            _write_text(
+                rootfs,
+                "usr/share/glib-2.0/schemas/99-nilix-gnome.gschema.override",
+                "[org.gnome.desktop.background]\n"
+                "picture-uri='file:///usr/share/backgrounds/nilix-aurora.png'\n"
+                "picture-uri-dark='file:///usr/share/backgrounds/nilix-aurora.png'\n"
+                "picture-options='zoom'\n"
+                "primary-color='#0f172a'\n"
+                "secondary-color='#1e3a5f'\n"
+                "\n"
+                "[org.gnome.desktop.interface]\n"
+                "color-scheme='prefer-dark'\n"
+                "gtk-theme='Adwaita-dark'\n"
+                "icon-theme='Adwaita'\n"
+                "clock-show-date=true\n"
+                "clock-show-weekday=true\n"
+                "\n"
+                "[org.gnome.shell]\n"
+                "disable-user-extensions=false\n"
+                "enabled-extensions=['dash-to-dock@micxgx.gmail.com']\n"
+                "favorite-apps=['nilix-desktop-hub.desktop', 'nilix-firefox.desktop', 'pcmanfm.desktop', 'foot.desktop', 'org.xfce.mousepad.desktop', 'nilix-rescue.desktop', 'org.gnome.Settings.desktop']\n"
+                "welcome-dialog-last-shown-version='99.0'\n"
+                "\n"
+                "[org.gnome.shell.extensions.dash-to-dock]\n"
+                "dock-position='BOTTOM'\n"
+                "dock-fixed=false\n"
+                "autohide=true\n"
+                "intellihide=true\n"
+                "extend-height=false\n"
+                "dash-max-icon-size=44\n"
+                "show-apps-at-top=false\n"
+                "show-trash=false\n"
+                "show-mounts=false\n"
+                "transparency-mode='FIXED'\n"
+                "background-opacity=0.82\n"
+                "\n"
+                "[org.gnome.desktop.wm.preferences]\n"
+                "button-layout='appmenu:minimize,maximize,close'\n"
+                "\n"
+                "[org.gnome.desktop.session]\n"
+                "idle-delay=uint32 0\n"
+                "\n"
+                "[org.gnome.desktop.screensaver]\n"
+                "lock-enabled=false\n",
+            )
+        else:
+            _ensure_dir(rootfs, "root/.config")
+            _ensure_dir(rootfs, "root/Desktop")
+            _write_text(
+                rootfs,
+                "root/.config/kdeglobals",
+                "[General]\n"
+                "ColorScheme=BreezeDark\n"
+                "Name=Breeze Dark\n"
+                "\n"
+                "[Icons]\n"
+                "Theme=breeze-dark\n",
+            )
+            _write_text(
+                rootfs,
+                "root/.config/plasma-org.kde.plasma.desktop-appletsrc",
+                "[Containments][1]\n"
+                "activityId=\n"
+                "formfactor=0\n"
+                "immutability=1\n"
+                "lastScreen=0\n"
+                "location=0\n"
+                "plugin=org.kde.plasma.folder\n"
+                "wallpaperplugin=org.kde.image\n"
+                "\n"
+                "[Containments][1][Wallpaper][org.kde.image][General]\n"
+                "Image=file:///usr/share/backgrounds/nilix-aurora.png\n",
+            )
+            for shortcut in (
+                "nilix-desktop-hub.desktop",
+                "nilix-firefox.desktop",
+                "nilix-rescue.desktop",
+            ):
+                _safe_copy_file(
+                    _safe_dest_path(rootfs, f"usr/share/applications/{shortcut}"),
+                    rootfs,
+                    f"root/Desktop/{shortcut}",
+                    0o755,
+                )
+
         udev_and_dbus_prelude = (
             "export HOME=/root\n"
+            "export USER=root\n"
+            "export LOGNAME=root\n"
             "export SHELL=/bin/bash\n"
             "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
             "export XDG_RUNTIME_DIR=/run/user/0\n"
@@ -1463,8 +1668,9 @@ def _configure_glibc_rootfs(
             "export XDG_SEAT=seat0\n"
             "export XDG_VTNR=1\n"
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
+            "export PYTHONDONTWRITEBYTECODE=1\n"
             "export TZ=\"${TZ:-UTC}\"\n"
-            'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /root/.config /root/.local/share /root/.cache\n'
+            'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /var/cache/fontconfig /root/.config /root/.local/share /root/.cache\n'
             'chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp /tmp/.X11-unix\n'
             "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:64\n"
             "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:65\n"
@@ -1474,12 +1680,15 @@ def _configure_glibc_rootfs(
             "if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then\n"
             "    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
             "fi\n"
+            "if [ ! -f /usr/share/mime/mime.cache ] && [ -x /usr/bin/update-mime-database ]; then\n"
+            "    /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || true\n"
+            "fi\n"
             "rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
             "dbus-daemon --system --fork\n"
             "/usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
             "LPID=$!\n"
             "i=0\n"
-            "while [ \"$i\" -lt 30 ]; do\n"
+            "while [ \"$i\" -lt 100 ]; do\n"
             "    grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null && break\n"
             "    sleep 0.2; i=$((i + 1))\n"
             "done\n"
@@ -1494,7 +1703,14 @@ def _configure_glibc_rootfs(
                 "export GSETTINGS_BACKEND=memory\n"
                 "unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER\n"
                 'echo "[nilix-glibc-desktop] Launching GNOME Shell 48 (Mutter + Atomic KMS + OpenGL ES 3.2)"\n'
-                "dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1\n"
+                "dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1 &\n"
+                "GPID=$!\n"
+                "i=0\n"
+                'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done\n'
+                'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
+                '    echo "[nilix-glibc-desktop] Wayland display wayland-0 ready"\n'
+                "fi\n"
+                'wait "$GPID"\n'
                 'kill "$LPID" 2>/dev/null || true\n',
                 0o755,
             )
@@ -1647,6 +1863,7 @@ def build_glibc_edition(
     skip_glib_schemas: bool = False,
     compress_raw_xz: bool = False,
     drop_raw: bool = False,
+    rootfs_only: bool = False,
 ) -> dict[str, object]:
     if edition not in VALID_EDITIONS:
         raise ValueError(f"unsupported glibc edition: {edition!r} (expected one of {VALID_EDITIONS})")
@@ -1658,15 +1875,15 @@ def build_glibc_edition(
             )
 
     qemu_img: str | None = None
-    if with_qcow2:
+    if not rootfs_only and with_qcow2:
         qemu_img = shutil.which("qemu-img")
         if not qemu_img:
             raise RuntimeError(
                 "qemu-img not found in PATH (install qemu-utils or pass --no-qcow2)"
             )
-    if compress_raw_xz and not shutil.which("xz"):
+    if not rootfs_only and compress_raw_xz and not shutil.which("xz"):
         raise RuntimeError("xz not found in PATH (install xz-utils or omit --compress-raw-xz)")
-    if edition in ("x11", "wayland", "workstation") and not skip_glib_schemas:
+    if edition in ("x11", "wayland", "workstation", "gnome", "kde") and not skip_glib_schemas:
         if not shutil.which("glib-compile-schemas"):
             raise RuntimeError(
                 "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
@@ -1752,89 +1969,93 @@ def build_glibc_edition(
             # 1. Deterministic rootfs tarball
             build_release_images.write_deterministic_tar_gz(rootfs, rootfs_tar, build_epoch)
 
-            # 2. Deterministic FAT32 ESP
-            nilix_cfg = tmp / "nilix.cfg"
-            nilix_cfg.write_text(
-                build_glibc_nilix_cfg(edition, version, root_uuid),
-                encoding="utf-8",
-            )
-            esp_img = tmp / "esp.img"
-            build_release_images.build_installed_esp_image(
-                esp_img=esp_img,
-                efi_bin=staged_efi,
-                kernel_elf=staged_kernel,
-                nilix_cfg=nilix_cfg,
-                size_mb=build_release_images.INSTALLED_ESP_MB,
-                build_epoch=build_epoch,
-            )
+            layout: dict[str, object] | None = None
+            if not rootfs_only:
+                # 2. Deterministic FAT32 ESP
+                nilix_cfg = tmp / "nilix.cfg"
+                nilix_cfg.write_text(
+                    build_glibc_nilix_cfg(edition, version, root_uuid),
+                    encoding="utf-8",
+                )
+                esp_img = tmp / "esp.img"
+                build_release_images.build_installed_esp_image(
+                    esp_img=esp_img,
+                    efi_bin=staged_efi,
+                    kernel_elf=staged_kernel,
+                    nilix_cfg=nilix_cfg,
+                    size_mb=build_release_images.INSTALLED_ESP_MB,
+                    build_epoch=build_epoch,
+                )
 
-            # 3. Deterministic Ext3 JBD2 rootfs partition
-            eff_root_mb = root_size_mb if root_size_mb is not None else ROOT_SIZE_MB[edition]
-            root_img = tmp / "root.img"
-            build_release_images.build_installed_ext3_image(
-                root_img=root_img,
-                installed_rootfs=rootfs,
-                size_mb=eff_root_mb,
-                fs_uuid=fs_uuid,
-                hash_seed=hash_seed,
-                build_epoch=build_epoch,
-            )
-            # Reclaim unpacked rootfs staging before assembling the full raw GPT disk
-            # so peak disk usage stays bounded on CI runners.
-            shutil.rmtree(rootfs)
+                # 3. Deterministic Ext3 JBD2 rootfs partition
+                eff_root_mb = root_size_mb if root_size_mb is not None else ROOT_SIZE_MB[edition]
+                root_img = tmp / "root.img"
+                build_release_images.build_installed_ext3_image(
+                    root_img=root_img,
+                    installed_rootfs=rootfs,
+                    size_mb=eff_root_mb,
+                    fs_uuid=fs_uuid,
+                    hash_seed=hash_seed,
+                    build_epoch=build_epoch,
+                )
+                # Reclaim unpacked rootfs staging before assembling the full raw GPT disk
+                # so peak disk usage stays bounded on CI runners.
+                shutil.rmtree(rootfs)
 
-            # 4. Assemble UEFI GPT raw disk
-            layout = build_release_images.assemble_gpt_disk(
-                out_img=raw_img,
-                disk_guid=disk_guid,
-                partitions=[
-                    (build_release_images.GPT_TYPE_ESP, esp_uuid, "NILIX_ESP", esp_img),
-                    (build_release_images.GPT_TYPE_LINUX_FS, root_uuid, "NILIX_ROOT", root_img),
-                ],
-            )
-            root_img.unlink(missing_ok=True)
-            esp_img.unlink(missing_ok=True)
+                # 4. Assemble UEFI GPT raw disk
+                layout = build_release_images.assemble_gpt_disk(
+                    out_img=raw_img,
+                    disk_guid=disk_guid,
+                    partitions=[
+                        (build_release_images.GPT_TYPE_ESP, esp_uuid, "NILIX_ESP", esp_img),
+                        (build_release_images.GPT_TYPE_LINUX_FS, root_uuid, "NILIX_ROOT", root_img),
+                    ],
+                )
+                root_img.unlink(missing_ok=True)
+                esp_img.unlink(missing_ok=True)
 
         artifacts: list[Path] = [rootfs_tar]
-        if with_qcow2:
-            assert qemu_img is not None
-            subprocess.run(
-                [
-                    qemu_img,
-                    "convert",
-                    "-f",
-                    "raw",
-                    "-O",
-                    "qcow2",
-                    "-c",
-                    "-m",
-                    "1",
-                    str(raw_img),
-                    str(qcow2_img),
-                ],
-                check=True,
-            )
-            subprocess.run([qemu_img, "check", "-q", str(qcow2_img)], check=True)
-            artifacts.append(qcow2_img)
-        if compress_raw_xz:
-            raw_xz = out_dir / f"{prefix}.img.xz"
-            # Fixed --block-size with >=2 threads uses xz's deterministic
-            # multi-threaded block encoder (identical SHA-256 across 2..8 cores)
-            # while cutting multi-GiB workstation compression from ~20m to ~1-2m.
-            xz_threads = max(2, min(os.cpu_count() or 2, 8))
-            build_release_images.compress_xz_deterministic(
-                raw_img,
-                raw_xz,
-                level=3,
-                block_size="16MiB",
-                threads=xz_threads,
-            )
-            artifacts.append(raw_xz)
-        raw_mib = raw_img.stat().st_size // (1024 * 1024)
-        if drop_raw:
-            raw_img.unlink()
-        else:
-            artifacts.append(raw_img)
+        raw_mib = 0
+        if not rootfs_only:
+            if with_qcow2:
+                assert qemu_img is not None
+                subprocess.run(
+                    [
+                        qemu_img,
+                        "convert",
+                        "-f",
+                        "raw",
+                        "-O",
+                        "qcow2",
+                        "-c",
+                        "-m",
+                        "1",
+                        str(raw_img),
+                        str(qcow2_img),
+                    ],
+                    check=True,
+                )
+                subprocess.run([qemu_img, "check", "-q", str(qcow2_img)], check=True)
+                artifacts.append(qcow2_img)
+            if compress_raw_xz:
+                raw_xz = out_dir / f"{prefix}.img.xz"
+                # Fixed --block-size with >=2 threads uses xz's deterministic
+                # multi-threaded block encoder (identical SHA-256 across 2..8 cores)
+                # while cutting multi-GiB workstation compression from ~20m to ~1-2m.
+                xz_threads = max(2, min(os.cpu_count() or 2, 8))
+                build_release_images.compress_xz_deterministic(
+                    raw_img,
+                    raw_xz,
+                    level=3,
+                    block_size="16MiB",
+                    threads=xz_threads,
+                )
+                artifacts.append(raw_xz)
+            raw_mib = raw_img.stat().st_size // (1024 * 1024)
+            if drop_raw:
+                raw_img.unlink()
+            else:
+                artifacts.append(raw_img)
 
         checksum_lines: list[str] = []
         artifact_meta: list[dict[str, object]] = []
@@ -1858,7 +2079,11 @@ def build_glibc_edition(
         (out_dir / "MANIFEST.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        print(f"Built glibc-{edition} image: {prefix} ({raw_mib} MiB raw)")
+        if rootfs_only:
+            tar_mib = rootfs_tar.stat().st_size / (1024 * 1024)
+            print(f"Built glibc-{edition} rootfs tarball: {rootfs_tar.name} ({tar_mib:.1f} MiB)")
+        else:
+            print(f"Built glibc-{edition} image: {prefix} ({raw_mib} MiB raw)")
         return manifest
     finally:
         os.umask(old_umask)
@@ -1888,6 +2113,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--skip-glib-schemas", action="store_true")
     ap.add_argument("--compress-raw-xz", action="store_true")
     ap.add_argument("--drop-raw", action="store_true")
+    ap.add_argument(
+        "--rootfs-only",
+        action="store_true",
+        help="Build only the deterministic -rootfs.tar.gz payload + SHA256SUMS.txt + MANIFEST.json (skip GPT/Ext3/QCOW2 disk creation)",
+    )
     return ap.parse_args(argv)
 
 
@@ -1912,6 +2142,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_glib_schemas=args.skip_glib_schemas,
         compress_raw_xz=args.compress_raw_xz,
         drop_raw=args.drop_raw,
+        rootfs_only=args.rootfs_only,
     )
     return 0
 

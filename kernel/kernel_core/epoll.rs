@@ -709,7 +709,7 @@ impl EpollInstance {
             prev_last_ready: u32,
         }
 
-        const EPOLL_STACK_WATCHES: usize = 16;
+        const EPOLL_STACK_WATCHES: usize = 4;
 
         enum SnapBuf {
             Stack {

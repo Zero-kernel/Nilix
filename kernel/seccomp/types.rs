@@ -216,8 +216,8 @@ pub enum SeccompAction {
     UserNotif,
     /// Return an error without executing the syscall.
     Errno(i32),
-    /// Trigger a trap (SIGSYS with handler).
-    Trap,
+    /// Trigger a trap (SIGSYS with 16-bit `SECCOMP_RET_DATA` -> `si_errno`).
+    Trap(u16),
     /// Kill the process with SIGSYS.
     Kill,
 }
@@ -232,7 +232,7 @@ impl SeccompAction {
             SeccompAction::Trace(_) => 2,
             SeccompAction::UserNotif => 3,
             SeccompAction::Errno(_) => 4,
-            SeccompAction::Trap => 5,
+            SeccompAction::Trap(_) => 5,
             SeccompAction::Kill => 6,
         }
     }
@@ -455,7 +455,7 @@ pub fn decode_linux_seccomp_action(ret: u32) -> SeccompAction {
         // Precedence matches Linux: ERRNO > USER_NOTIF > TRACE > LOG > ALLOW.
         SECCOMP_RET_USER_NOTIF => SeccompAction::UserNotif,
         SECCOMP_RET_TRACE => SeccompAction::Trace((ret & SECCOMP_RET_DATA) as u16),
-        SECCOMP_RET_TRAP => SeccompAction::Trap,
+        SECCOMP_RET_TRAP => SeccompAction::Trap((ret & SECCOMP_RET_DATA) as u16),
         SECCOMP_RET_KILL_THREAD | SECCOMP_RET_KILL_PROCESS => SeccompAction::Kill,
         _ => SeccompAction::Kill,
     }
@@ -830,7 +830,7 @@ fn interpret_program(
                 let Some(shifted) = acc.checked_shr(shift as u32) else {
                     // defense in depth: trusted construction bugs must
                     // fail closed even if validation was accidentally bypassed.
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 };
                 acc = shifted;
                 pc += 1;
@@ -840,43 +840,43 @@ fn interpret_program(
             SeccompInsn::JmpEq(val, t, f) => {
                 pc += 1 + if acc == val { t as usize } else { f as usize };
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::JmpNe(val, t, f) => {
                 pc += 1 + if acc != val { t as usize } else { f as usize };
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::JmpLt(val, t, f) => {
                 pc += 1 + if acc < val { t as usize } else { f as usize };
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::JmpLe(val, t, f) => {
                 pc += 1 + if acc <= val { t as usize } else { f as usize };
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::JmpGt(val, t, f) => {
                 pc += 1 + if acc > val { t as usize } else { f as usize };
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::JmpGe(val, t, f) => {
                 pc += 1 + if acc >= val { t as usize } else { f as usize };
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::Jmp(offset) => {
                 pc += 1 + offset as usize;
                 if pc >= prog.len() {
-                    return SeccompAction::Trap;
+                    return SeccompAction::Trap(0);
                 }
             }
             SeccompInsn::Ret(action) => {
@@ -1939,7 +1939,12 @@ fn compute_filter_id(prog: &[SeccompInsn]) -> u64 {
                 fnv_byte(hash, 2);
                 fnv_i32(hash, e);
             }
-            SeccompAction::Trap => fnv_byte(hash, 3),
+            SeccompAction::Trap(data) => {
+                fnv_byte(hash, 3);
+                for b in data.to_le_bytes() {
+                    fnv_byte(hash, b);
+                }
+            }
             SeccompAction::Kill => fnv_byte(hash, 4),
         }
     }
@@ -2198,7 +2203,7 @@ mod invariant_tests {
         );
         assert_eq!(
             interpret_program(&invalid, SeccompAction::Kill, 0, &[0; 6]),
-            SeccompAction::Trap,
+            SeccompAction::Trap(0),
             "a trusted-construction bug must trap rather than panic or mask"
         );
 

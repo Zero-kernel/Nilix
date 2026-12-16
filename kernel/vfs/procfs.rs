@@ -9845,11 +9845,52 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
 
 /// Maximum number of mmap entries to emit in /proc/[pid]/maps.
 /// Prevents kernel OOM when a process has 100K+ mmap regions.
-const MAX_MAPS_ENTRIES: usize = 1000;
+const MAX_MAPS_ENTRIES: usize = 2048;
 
 /// Maximum byte budget for /proc/[pid]/maps output.
-/// 64 KiB is sufficient for ~1000 entries at ~60 bytes each.
-const MAX_MAPS_OUTPUT: usize = 64 * 1024;
+/// 192 KiB covers large desktop/browser processes (~2000 VMAs) while keeping
+/// procfs heap usage strictly bounded.
+const MAX_MAPS_OUTPUT: usize = 192 * 1024;
+
+/// Reserved tail budget inside `MAX_MAPS_OUTPUT` so the `[stack]` VMA is
+/// always emitted even when a process exceeds the mmap entry budget.
+const MAPS_STACK_RESERVE: usize = 96;
+
+/// Compute the page-aligned `[stack]` VMA `(low, high)` for `/proc/[pid]/maps`
+/// and `/proc/[pid]/smaps`.
+///
+/// Linux glibc's `pthread_getattr_np()` scans `/proc/self/maps` looking for an
+/// entry satisfying `from <= __libc_stack_end && __libc_stack_end < to`.
+/// Because `proc.user_stack` stores the initial `RSP` (`__libc_stack_end`),
+/// emitting `to == proc.user_stack` breaks `pthread_getattr_np()` on the main
+/// thread (triggering Firefox `MOZ_RELEASE_ASSERT(!res)` on startup). Always
+/// use the committed page-aligned `[stack_floor_committed, stack_top)` range
+/// and guarantee strictly `sp < high`.
+fn snapshot_user_stack_range(
+    stack_floor_committed: usize,
+    mm_stack_top: usize,
+    user_stack: Option<u64>,
+) -> Option<(u64, u64)> {
+    const PAGE_MASK: u64 = !0xfff;
+    let floor = (stack_floor_committed as u64) & PAGE_MASK;
+    let top = (mm_stack_top as u64).saturating_add(0xfff) & PAGE_MASK;
+    if floor != 0 && top > floor {
+        let lo = match user_stack {
+            Some(sp) => floor.min(sp & PAGE_MASK),
+            None => floor,
+        };
+        let hi = match user_stack {
+            Some(sp) => top.max(sp.saturating_add(0x1000) & PAGE_MASK),
+            None => top,
+        };
+        return Some((lo, hi));
+    }
+    user_stack.map(|sp| {
+        let hi = sp.saturating_add(0x1000) & PAGE_MASK;
+        let lo = hi.saturating_sub(0x10000);
+        (lo, hi)
+    })
+}
 
 /// Generate /proc/[pid]/maps content
 ///
@@ -9860,9 +9901,9 @@ const MAX_MAPS_OUTPUT: usize = 64 * 1024;
 /// to prevent kernel OOM from processes with many mmap regions. When the
 /// budget is exceeded, a `... (truncated)\n` marker is appended.
 fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
-    // Snapshot mmap_regions and user_stack atomically inside `authorize_proc_ptrace_read`
+    // Snapshot mmap_regions and stack bounds atomically inside `authorize_proc_ptrace_read`
     // under the target PCB lock, then drop all locks before string formatting.
-    let (regions, user_stack) = authorize_proc_ptrace_read(identity, |proc| {
+    let (regions, stack_range) = authorize_proc_ptrace_read(identity, |proc| {
         let mm = proc.mm.lock();
         // D2 Phase 2: mmap_regions values are MmapEntry; snapshot the raw
         // packed word so the downstream formatting (len/flags decode) is
@@ -9881,7 +9922,11 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .push_reserved((start, entry.raw(), file_meta))
                 .map_err(|_| FsError::NoMem)?;
         }
-        let stack = proc.user_stack.map(|s| s.as_u64());
+        let stack = snapshot_user_stack_range(
+            mm.stack_floor_committed,
+            mm.stack_top,
+            proc.user_stack.map(|s| s.as_u64()),
+        );
         Ok::<_, FsError>((regions, stack))
     })??;
 
@@ -9891,9 +9936,10 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         .map_err(|_| FsError::NoMem)?;
     let mut entries = 0usize;
     let mut truncated = false;
+    let mmap_budget = MAX_MAPS_OUTPUT.saturating_sub(MAPS_STACK_RESERVE);
 
     for &(start, size, file_meta) in &regions {
-        if entries >= MAX_MAPS_ENTRIES || result.len() > MAX_MAPS_OUTPUT {
+        if entries >= MAX_MAPS_ENTRIES || result.len() > mmap_budget {
             truncated = true;
             break;
         }
@@ -9922,7 +9968,7 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             )
             .map_err(|_| FsError::NoMem)?;
         }
-        if result.len() > MAX_MAPS_OUTPUT {
+        if result.len() > mmap_budget {
             result.truncate(before);
             truncated = true;
             break;
@@ -9930,24 +9976,17 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         entries += 1;
     }
 
-    if !truncated {
-        if let Some(stack_top) = user_stack {
-            if entries < MAX_MAPS_ENTRIES {
-                let stack_bottom = stack_top.saturating_sub(0x10000);
-                let before = result.len();
-                write!(
-                    &mut result,
-                    "{:016x}-{:016x} rw-p 00000000 00:00 0    [stack]\n",
-                    stack_bottom, stack_top
-                )
-                .map_err(|_| FsError::NoMem)?;
-                if result.len() > MAX_MAPS_OUTPUT {
-                    result.truncate(before);
-                    truncated = true;
-                }
-            } else {
-                truncated = true;
-            }
+    if let Some((stack_bottom, stack_top)) = stack_range {
+        let before = result.len();
+        write!(
+            &mut result,
+            "{:016x}-{:016x} rw-p 00000000 00:00 0    [stack]\n",
+            stack_bottom, stack_top
+        )
+        .map_err(|_| FsError::NoMem)?;
+        if result.len() > MAX_MAPS_OUTPUT {
+            result.truncate(before);
+            truncated = true;
         }
     }
 
@@ -10102,7 +10141,11 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .push_reserved((start, entry.raw(), file_meta, madv_flags))
                 .map_err(|_| FsError::NoMem)?;
         }
-        let stack = proc.user_stack.map(|s| s.as_u64());
+        let stack = snapshot_user_stack_range(
+            mm.stack_floor_committed,
+            mm.stack_top,
+            proc.user_stack.map(|s| s.as_u64()),
+        );
         Ok::<_, FsError>((regions, stack))
     })??;
 
@@ -10218,9 +10261,8 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     }
 
     if !truncated {
-        if let Some(stack_top) = user_stack {
+        if let Some((stack_bottom, stack_top)) = user_stack {
             if entries < MAX_MAPS_ENTRIES {
-                let stack_bottom = stack_top.saturating_sub(0x10000);
                 let before = result.len();
                 emit_smaps_entry(
                     &mut result,
@@ -11956,5 +11998,26 @@ mod thread_listing_tests {
             off = next;
         }
         assert!(found, "softirqs missing from /proc readdir");
+    }
+
+    #[test]
+    fn procfs_user_stack_range_strictly_contains_initial_rsp() {
+        // Committed stack window from ELF loader + ASLR initial RSP.
+        let floor = 0x0000_7fff_ff7f_e000usize;
+        let top = 0x0000_7fff_ffff_e000usize;
+        let initial_rsp = 0x0000_7fff_fffd_1620u64;
+        let (lo, hi) =
+            snapshot_user_stack_range(floor, top, Some(initial_rsp)).expect("stack range");
+        assert_eq!(lo & 0xfff, 0);
+        assert_eq!(hi & 0xfff, 0);
+        assert!(lo <= initial_rsp && initial_rsp < hi);
+        assert_eq!(lo, floor as u64);
+        assert_eq!(hi, top as u64);
+
+        // Fallback when stack_floor_committed is unset still strictly brackets SP.
+        let (f_lo, f_hi) = snapshot_user_stack_range(0, 0, Some(initial_rsp)).expect("fallback");
+        assert_eq!(f_lo & 0xfff, 0);
+        assert_eq!(f_hi & 0xfff, 0);
+        assert!(f_lo <= initial_rsp && initial_rsp < f_hi);
     }
 }

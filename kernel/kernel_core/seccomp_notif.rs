@@ -1600,8 +1600,12 @@ mod tests {
             decode_linux_seccomp_action(SECCOMP_RET_USER_NOTIF),
             SeccompAction::UserNotif
         );
-        assert!(SeccompAction::Kill.severity() > SeccompAction::Trap.severity());
-        assert!(SeccompAction::Trap.severity() > SeccompAction::Errno(1).severity());
+        assert_eq!(
+            decode_linux_seccomp_action(SECCOMP_RET_TRAP | 0x002a),
+            SeccompAction::Trap(0x002a)
+        );
+        assert!(SeccompAction::Kill.severity() > SeccompAction::Trap(0).severity());
+        assert!(SeccompAction::Trap(0).severity() > SeccompAction::Errno(1).severity());
         assert!(SeccompAction::Errno(1).severity() > SeccompAction::UserNotif.severity());
         assert!(SeccompAction::UserNotif.severity() > SeccompAction::Trace(0).severity());
         assert!(SeccompAction::Trace(0).severity() > SeccompAction::Log.severity());

@@ -101,6 +101,8 @@ METRIC_SPECS: dict[str, tuple[str, str]] = {
     "epoll_pipe_ns": ("lower", "ns"),
     "unix_stream_mbps": ("higher", "Mbps"),
     "tcp_loopback_mbps": ("higher", "Mbps"),
+    "wakeup_saturated_ns": ("lower", "ns"),
+    "ext3_fdatasync_us": ("lower", "us"),
 }
 
 GUEST_RUN_SH = """#!/mnt/test/bin/busybox sh

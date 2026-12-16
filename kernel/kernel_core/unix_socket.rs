@@ -2188,6 +2188,7 @@ pub fn close_unix_socket(id: u64) {
 /// Callers MUST hold `SCM_RIGHTS_GRAPH_LOCK` across this check and the
 /// subsequent `target.rx_queue` enqueue so concurrent sends cannot race into a
 /// mutual cycle.
+#[inline(never)]
 fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<(), SyscallError> {
     const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
     let mut stack = [0u64; GRAPH_CAP];
@@ -2271,6 +2272,26 @@ fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<()
 // ============================================================================
 // Send & Receive Data Plane
 // ============================================================================
+
+/// Outlined fallback for shrinking a short stream prefix when the sender's
+/// `HeapClass::SocketPayload` budget is temporarily full due to the original
+/// backing buffer. Kept `#[cold] #[inline(never)]` so the 4 KiB bounce buffer
+/// never bloats `send_unix_message`'s stack frame across blocking waits/softirqs.
+#[cold]
+#[inline(never)]
+fn shrink_short_prefix_under_pressure(data: &mut AdmittedVec<u8>, send_len: usize) -> bool {
+    let mut stack_buf = [0u8; 4096];
+    stack_buf[..send_len].copy_from_slice(&data.as_slice()[..send_len]);
+    let old = core::mem::replace(data, AdmittedVec::new(HeapClass::SocketPayload));
+    drop(old);
+    match AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &stack_buf[..send_len]) {
+        Ok(shrunk) => {
+            *data = shrunk;
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 /// Send a message on `sender` to either its connected peer or an explicit
 /// `SOCK_DGRAM` `explicit_target`.
@@ -2489,24 +2510,10 @@ pub fn send_unix_message(
                                             msg.data = shrunk;
                                             true
                                         } else if send_len <= 4096 {
-                                            let mut stack_buf = [0u8; 4096];
-                                            stack_buf[..send_len]
-                                                .copy_from_slice(&msg.data.as_slice()[..send_len]);
-                                            let old = core::mem::replace(
+                                            shrink_short_prefix_under_pressure(
                                                 &mut msg.data,
-                                                AdmittedVec::new(HeapClass::SocketPayload),
-                                            );
-                                            drop(old);
-                                            match AdmittedVec::try_copy_from_slice(
-                                                HeapClass::SocketPayload,
-                                                &stack_buf[..send_len],
-                                            ) {
-                                                Ok(shrunk) => {
-                                                    msg.data = shrunk;
-                                                    true
-                                                }
-                                                Err(_) => false,
-                                            }
+                                                send_len,
+                                            )
                                         } else {
                                             false
                                         }

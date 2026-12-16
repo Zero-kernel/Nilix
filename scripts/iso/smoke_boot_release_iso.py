@@ -53,6 +53,11 @@ VALID_EDITIONS = (
     "glibc-x11",
     "glibc-wayland",
     "glibc-workstation",
+    "glibc-gnome",
+    "glibc-kde",
+    "live-wayland",
+    "live-gnome",
+    "live-kde",
 )
 DESKTOP_READY_MARKERS = {
     "x11": "[nilix-desktop] X11 display :0 ready",
@@ -60,6 +65,11 @@ DESKTOP_READY_MARKERS = {
     "glibc-x11": "[nilix-glibc-desktop] X11 display :0 ready",
     "glibc-wayland": "[nilix-glibc-desktop] Wayland display wayland-0 ready",
     "glibc-workstation": "[nilix-glibc-desktop] Wayland display wayland-0 ready",
+    "glibc-gnome": "[nilix-glibc-desktop] Wayland display wayland-0 ready",
+    "glibc-kde": "[nilix-glibc-desktop] Wayland display wayland-0 ready",
+    "live-wayland": "[nilix-live-desktop] Wayland display wayland-0 ready",
+    "live-gnome": "[nilix-live-desktop] Wayland display wayland-0 ready (GNOME Shell 48)",
+    "live-kde": "[nilix-live-desktop] Wayland display wayland-0 ready (KDE Plasma 6)",
 }
 
 
@@ -162,7 +172,10 @@ def main() -> int:
         raise RuntimeError("qemu-system-x86_64 not found in PATH")
     accel = choose_accel(args.accel)
     cpu_arg = CPU_MODEL + (KVM_EXTRA_FEATURES if accel == "kvm" else "")
-    is_installed = args.format in INSTALLED_FORMATS or args.edition is not None
+    is_live_desktop = args.edition in ("live-wayland", "live-gnome", "live-kde")
+    is_installed = args.format in INSTALLED_FORMATS or (
+        args.edition is not None and not is_live_desktop
+    )
     is_desktop = args.edition in DESKTOP_READY_MARKERS
 
     with tempfile.TemporaryDirectory(prefix=f"nilix-smoke-{args.format}-") as td:
@@ -251,7 +264,8 @@ def main() -> int:
         else:
             probe_cmd = (
                 b"A=RELEASE-ISO; echo ${A}-SHELL-OK && nilixctl ping && "
-                b"nilixctl sysinfo && echo ${A}-PROBE-DONE\n"
+                b"nilixctl sysinfo && test -f /usr/bin/nilix-rescue-help && "
+                b"nilix-rescue-help && echo ${A}-PROBE-DONE\n"
             )
             shell_marker = "RELEASE-ISO-SHELL-OK"
             done_marker = "RELEASE-ISO-PROBE-DONE"

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 1.0.0)
+        description: Release version (e.g. 1.5.0)
         required: true
-        default: '1.0.0'
+        default: '1.5.0'
         type: string
       publish_release:
         description: Publish or update a GitHub Release for this version
@@ -34,15 +34,15 @@ env:
 
 jobs:
   build-and-verify-iso:
-    name: Build & Verify UEFI Live ISO
+    name: Build & Verify 4 Fedora-Style UEFI Live ISOs
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       iso_name: ${{ steps.meta.outputs.iso_name }}
-      sha256: ${{ steps.build_iso.outputs.sha256 }}
-      iso_bytes: ${{ steps.build_iso.outputs.iso_bytes }}
+      sha256: ${{ steps.build_isos.outputs.sha256 }}
+      iso_bytes: ${{ steps.build_isos.outputs.iso_bytes }}
     steps:
       - name: Checkout repository with submodules
         uses: actions/checkout@v7
@@ -64,8 +64,9 @@ jobs:
       - name: Install musl target and release image tools
         run: |
           rustup target add x86_64-unknown-linux-musl
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
           sudo apt-get update
-          sudo apt-get install -y mtools xorriso qemu-utils xz-utils e2fsprogs zstd libglib2.0-bin
+          sudo apt-get install -y mtools xorriso squashfs-tools qemu-utils xz-utils e2fsprogs zstd libglib2.0-bin shared-mime-info libgtk-3-bin
 
       - name: Resolve release version and metadata
         id: meta
@@ -85,39 +86,23 @@ jobs:
             echo "ERROR: invalid release version '$raw_ver'" >&2
             exit 2
           fi
-          vol_suffix="$(printf '%s' "$raw_ver" | tr '[:lower:].-' '[:upper:]__' | cut -c1-24)"
-          iso_name="nilix-${raw_ver}-x86_64.iso"
+          vol_suffix="$(printf '%s' "$raw_ver" | tr '[:lower:].-' '[:upper:]__' | cut -c1-18)"
+          iso_name="nilix-${raw_ver}-all-in-one-x86_64.iso"
           {
             echo "version=${raw_ver}"
             echo "tag=${tag_name}"
-            echo "volume_id=NILIX_${vol_suffix}"
+            echo "volume_prefix=NILIX_${vol_suffix}"
             echo "iso_name=${iso_name}"
           } >> "$GITHUB_OUTPUT"
-          echo "Building Nilix OS ${raw_ver} (tag=${tag_name}, iso=${iso_name})"
+          echo "Building Nilix OS ${raw_ver} 4-ISO Fedora-style lineup (tag=${tag_name}, primary=${iso_name})"
 
-      - name: Build UEFI bootloader and kernel
-        run: make build
-
-      - name: Build reproducible multi-format release images and verify determinism
-        id: build_iso
-        env:
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          VOLUME_ID: ${{ steps.meta.outputs.volume_id }}
-          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
-          GIT_COMMIT: ${{ github.sha }}
+      - name: Build UEFI bootloader, kernel, and verify reproducibility
         run: |
-          rm -rf dist
-          mkdir -p dist
+          make build
+          bash userspace/system/build-musl.sh target/userspace-dist
 
-          python3 scripts/iso/build_release_images.py \
-            --esp esp \
-            --out-dir dist \
-            --version "$RELEASE_VERSION" \
-            --volume-id "$VOLUME_ID" \
-            --commit "$GIT_COMMIT"
-
-          # Verify byte-for-byte reproducibility against a clean bootloader + kernel
-          # rebuild in isolated target directories and a second full multi-format build.
+          # Verify byte-for-byte reproducibility of BOOTX64.EFI and kernel.elf
+          # against a clean rebuild in isolated target directories.
           repro_dir="$(mktemp -d --tmpdir nilix-repro-XXXXXX)"
           trap 'rm -rf -- "$repro_dir"' EXIT
 
@@ -133,61 +118,35 @@ jobs:
               RUSTFLAGS="-C link-arg=-T${kernel_ld} -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort" \
               cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
           )
-          mkdir -p "${repro_dir}/esp/EFI/BOOT"
-          cp "${repro_dir}/bootloader-target/x86_64-unknown-uefi/release/bootloader.efi" \
-            "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI"
-          cp "${repro_dir}/kernel-target/x86_64-unknown-none/release/kernel" \
-            "${repro_dir}/esp/kernel.elf"
 
           bl_sha1="$(sha256sum esp/EFI/BOOT/BOOTX64.EFI | awk '{print $1}')"
-          bl_sha2="$(sha256sum "${repro_dir}/esp/EFI/BOOT/BOOTX64.EFI" | awk '{print $1}')"
+          bl_sha2="$(sha256sum "${repro_dir}/bootloader-target/x86_64-unknown-uefi/release/bootloader.efi" | awk '{print $1}')"
           if [[ "$bl_sha1" != "$bl_sha2" ]]; then
             echo "ERROR: BOOTX64.EFI build is not reproducible (${bl_sha1} != ${bl_sha2})" >&2
             exit 1
           fi
 
           kern_sha1="$(sha256sum esp/kernel.elf | awk '{print $1}')"
-          kern_sha2="$(sha256sum "${repro_dir}/esp/kernel.elf" | awk '{print $1}')"
+          kern_sha2="$(sha256sum "${repro_dir}/kernel-target/x86_64-unknown-none/release/kernel" | awk '{print $1}')"
           if [[ "$kern_sha1" != "$kern_sha2" ]]; then
             echo "ERROR: kernel.elf build is not reproducible (${kern_sha1} != ${kern_sha2})" >&2
             exit 1
           fi
+          echo "Verified reproducible BOOTX64.EFI (${bl_sha1}) and kernel.elf (${kern_sha1})"
 
-          python3 scripts/iso/build_release_images.py \
-            --esp "${repro_dir}/esp" \
-            --dist target/userspace-dist \
-            --out-dir "${repro_dir}/dist" \
-            --version "$RELEASE_VERSION" \
-            --volume-id "$VOLUME_ID" \
-            --commit "$GIT_COMMIT"
-
-          if ! diff -u dist/SHA256SUMS.txt "${repro_dir}/dist/SHA256SUMS.txt"; then
-            echo "ERROR: Multi-format release image build is not reproducible!" >&2
-            exit 1
-          fi
-          (cd dist && sha256sum -c SHA256SUMS.txt)
-
-          sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
-          iso_bytes="$(stat -c%s "dist/${ISO_NAME}")"
-          {
-            echo "sha256=${sha1}"
-            echo "iso_bytes=${iso_bytes}"
-          } >> "$GITHUB_OUTPUT"
-          echo "Verified reproducible multi-format release set in dist/:"
-          cat dist/SHA256SUMS.txt
-
-      - name: Free unused runner disk space before multi-edition builds
+      - name: Free unused runner disk space before building GNU/glibc payloads
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift || true
           df -h
 
-      - name: Build GNU/glibc 2.41 primary editions (Base, X11, Wayland, Workstation)
+      - name: Build GNU/glibc 2.41 rootfs payloads (Base, Wayland, GNOME, KDE)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          for edition in base x11 wayland workstation; do
-            ed_dir="build/release-glibc-${edition}"
-            rm -rf "$ed_dir"
+          rm -rf build/release-payloads
+          mkdir -p build/release-payloads
+          for edition in base wayland gnome kde; do
+            ed_dir="build/release-payloads/${edition}"
             python3 scripts/iso/build_glibc_image.py \
               --edition "$edition" \
               --version "$RELEASE_VERSION" \
@@ -195,81 +154,201 @@ jobs:
               --kernel-elf esp/kernel.elf \
               --userspace-dir target/userspace-dist \
               --out-dir "$ed_dir" \
-              --compress-raw-xz \
-              --drop-raw
-            prefix="nilix-${RELEASE_VERSION}-glibc-${edition}-x86_64"
-            mv "${ed_dir}/${prefix}.qcow2" "dist/"
-            mv "${ed_dir}/${prefix}.img.xz" "dist/"
-            mv "${ed_dir}/${prefix}-rootfs.tar.gz" "dist/"
+              --rootfs-only
           done
+          ls -lh build/release-payloads/*/*-rootfs.tar.gz
 
-          python3 - dist "$RELEASE_VERSION" <<'PY'
+      - name: Assemble 4 Fedora-style Official ISOs (All-in-One, GNOME, KDE, Server CLI + Rescue)
+        id: build_isos
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          VOLUME_PREFIX: ${{ steps.meta.outputs.volume_prefix }}
+          ISO_NAME: ${{ steps.meta.outputs.iso_name }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          rm -rf dist build/iso-stage
+          mkdir -p dist build/iso-stage
+
+          stage_payload() {
+            local target_dir="$1"
+            shift
+            rm -rf "$target_dir"
+            mkdir -p "$target_dir"
+            : > "${target_dir}/SHA256SUMS.txt"
+            for ed in "$@"; do
+              local tar_name="nilix-${RELEASE_VERSION}-glibc-${ed}-x86_64-rootfs.tar.gz"
+              ln "build/release-payloads/${ed}/${tar_name}" "${target_dir}/${tar_name}"
+              cat "build/release-payloads/${ed}/SHA256SUMS.txt" >> "${target_dir}/SHA256SUMS.txt"
+            done
+          }
+
+          stage_payload build/iso-stage/payload-all-in-one base wayland gnome kde
+          stage_payload build/iso-stage/payload-gnome base gnome
+          stage_payload build/iso-stage/payload-kde base kde
+          stage_payload build/iso-stage/payload-server-cli base
+
+          wayland_tar="build/release-payloads/wayland/nilix-${RELEASE_VERSION}-glibc-wayland-x86_64-rootfs.tar.gz"
+          gnome_tar="build/release-payloads/gnome/nilix-${RELEASE_VERSION}-glibc-gnome-x86_64-rootfs.tar.gz"
+          kde_tar="build/release-payloads/kde/nilix-${RELEASE_VERSION}-glibc-kde-x86_64-rootfs.tar.gz"
+
+          # 1. All-in-One ISO (Live Wayland Desktop + Offline GNOME/KDE/Wayland/CLI + Rescue)
+          python3 scripts/iso/build_live_iso.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --volume-id "${VOLUME_PREFIX}_ALL" \
+            --iso-flavor all-in-one \
+            --live-desktop-rootfs "$wayland_tar" \
+            --live-desktop-format squashfs \
+            --payload-dir build/iso-stage/payload-all-in-one \
+            --output "dist/nilix-${RELEASE_VERSION}-all-in-one-x86_64.iso" \
+            --manifest build/iso-stage/all-in-one.json
+
+          # 2. Workstation GNOME ISO (Live GNOME Shell 48 + Offline GNOME/CLI + Rescue)
+          python3 scripts/iso/build_live_iso.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --volume-id "${VOLUME_PREFIX}_GNOME" \
+            --iso-flavor workstation-gnome \
+            --live-desktop-rootfs "$gnome_tar" \
+            --live-desktop-format squashfs \
+            --payload-dir build/iso-stage/payload-gnome \
+            --output "dist/nilix-${RELEASE_VERSION}-workstation-gnome-x86_64.iso" \
+            --manifest build/iso-stage/workstation-gnome.json
+
+          # 3. KDE Plasma 6 ISO (Live KDE Plasma 6 + Offline KDE/CLI + Rescue)
+          python3 scripts/iso/build_live_iso.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --volume-id "${VOLUME_PREFIX}_KDE" \
+            --iso-flavor kde-plasma \
+            --live-desktop-rootfs "$kde_tar" \
+            --live-desktop-format squashfs \
+            --payload-dir build/iso-stage/payload-kde \
+            --output "dist/nilix-${RELEASE_VERSION}-kde-plasma-x86_64.iso" \
+            --manifest build/iso-stage/kde-plasma.json
+
+          # 4. Server & Rescue CLI ISO (Lightweight Pure CLI + Offline Base + Full Rescue Disk)
+          python3 scripts/iso/build_live_iso.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --volume-id "${VOLUME_PREFIX}_CLI" \
+            --iso-flavor server-cli \
+            --payload-dir build/iso-stage/payload-server-cli \
+            --output "dist/nilix-${RELEASE_VERSION}-server-cli-x86_64.iso" \
+            --manifest build/iso-stage/server-cli.json
+
+          # Verify deterministic ISO packaging on the lightweight Server CLI ISO
+          python3 scripts/iso/build_live_iso.py \
+            --esp esp \
+            --dist target/userspace-dist \
+            --version "$RELEASE_VERSION" \
+            --volume-id "${VOLUME_PREFIX}_CLI" \
+            --iso-flavor server-cli \
+            --payload-dir build/iso-stage/payload-server-cli \
+            --output build/iso-stage/server-cli-repro.iso
+          cli_sha1="$(sha256sum "dist/nilix-${RELEASE_VERSION}-server-cli-x86_64.iso" | awk '{print $1}')"
+          cli_sha2="$(sha256sum build/iso-stage/server-cli-repro.iso | awk '{print $1}')"
+          if [[ "$cli_sha1" != "$cli_sha2" ]]; then
+            echo "ERROR: Server CLI ISO build is not reproducible (${cli_sha1} != ${cli_sha2})" >&2
+            exit 1
+          fi
+          rm -f build/iso-stage/server-cli-repro.iso
+
+          # Generate unified RELEASE_MANIFEST.json + SHA256SUMS.txt and assert every ISO < 2 GiB
+          python3 - dist build/iso-stage build/release-payloads "$RELEASE_VERSION" "$GIT_COMMIT" <<'PY'
           import hashlib, json, sys
           from pathlib import Path
 
           dist_dir = Path(sys.argv[1])
-          ver = sys.argv[2]
-          manifest_path = dist_dir / "RELEASE_MANIFEST.json"
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          stage_dir = Path(sys.argv[2])
+          payloads_dir = Path(sys.argv[3])
+          ver = sys.argv[4]
+          commit = sys.argv[5]
+          GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024  # 2.0 GiB
 
-          edition_desc = {
-              "base": "GNU/glibc 2.41 Minimal Base CLI (Debian 13 Trixie + GNU bash/coreutils/curl)",
-              "x11": "GNU/glibc 2.41 X11 Desktop (X.Org 21 + Openbox + Tint2 + XTerm + GTK3/Chromium runtime)",
-              "wayland": "GNU/glibc 2.41 Wayland Desktop (Weston 14 DRM/Pixman + seatd + Foot + GTK3/Electron runtime)",
-              "workstation": "GNU/glibc 2.41 Polyglot Developer Workstation (Wayland Desktop + GCC/G++ 14 + Rust 1.85 + Python 3.13 + Node.js 20 + Go 1.24 + OpenJDK 21)",
-          }
+          iso_specs = [
+              (
+                  f"nilix-{ver}-all-in-one-x86_64.iso",
+                  "all-in-one",
+                  "All-in-One Live Desktop & Offline Installer (Weston Live + GNOME 48 / KDE 6 / Wayland / Server CLI offline + Rescue Disk & Live CLI)",
+              ),
+              (
+                  f"nilix-{ver}-workstation-gnome-x86_64.iso",
+                  "workstation-gnome",
+                  "Workstation GNOME 48 Edition (Live GNOME Shell 48 + Offline GNOME/CLI Installer + Graphical & CLI Rescue Disk)",
+              ),
+              (
+                  f"nilix-{ver}-kde-plasma-x86_64.iso",
+                  "kde-plasma",
+                  "KDE Plasma 6 Edition (Live KDE Plasma 6 + Offline KDE/CLI Installer + Graphical & CLI Rescue Disk)",
+              ),
+              (
+                  f"nilix-{ver}-server-cli-x86_64.iso",
+                  "server-cli",
+                  "Server & Rescue CLI Edition (Lightweight Live CLI + Full Rescue/Repair Toolkit + Offline Minimal Server Installer)",
+              ),
+          ]
 
-          def sha256_file(path: Path) -> str:
-              h = hashlib.sha256()
-              with path.open("rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      h.update(chunk)
-              return h.hexdigest()
+          artifacts = []
+          for fname, flavor, desc in iso_specs:
+              fpath = dist_dir / fname
+              if not fpath.is_file():
+                  raise FileNotFoundError(f"missing expected ISO artifact: {fpath}")
+              size = fpath.stat().st_size
+              if size >= GITHUB_ASSET_LIMIT:
+                  raise RuntimeError(
+                      f"ISO {fname} is {size / (1024 * 1024):.1f} MiB, exceeding GitHub Releases 2.0 GiB limit"
+                  )
+              meta = json.loads((stage_dir / f"{flavor}.json").read_text(encoding="utf-8"))
+              artifacts.append({
+                  "name": fname,
+                  "format": "iso",
+                  "role": f"uefi-live-iso-{flavor}",
+                  "flavor": flavor,
+                  "live_desktop_format": meta.get("live_desktop_format"),
+                  "description": desc,
+                  "bytes": size,
+                  "sha256": meta["sha256"],
+              })
 
-          artifacts_by_name = {item["name"]: item for item in manifest.get("artifacts", [])}
           editions_meta = {}
-
-          for edition, label in edition_desc.items():
-              ed_manifest_path = Path(f"build/release-glibc-{edition}/MANIFEST.json")
-              ed_manifest = json.loads(ed_manifest_path.read_text(encoding="utf-8"))
-              ed_key = f"glibc-{edition}"
-              editions_meta[ed_key] = {
-                  "disk_layout": ed_manifest.get("disk_layout"),
-                  "libc": ed_manifest.get("libc"),
-                  "package_count": ed_manifest.get("package_count"),
-                  "description": label,
+          for ed in ("base", "wayland", "gnome", "kde"):
+              em = json.loads((payloads_dir / ed / "MANIFEST.json").read_text(encoding="utf-8"))
+              editions_meta[f"glibc-{ed}"] = {
+                  "libc": em.get("libc"),
+                  "package_count": em.get("package_count"),
               }
-              prefix = f"nilix-{ver}-glibc-{edition}-x86_64"
-              specs = [
-                  (f"{prefix}.qcow2", "qcow2", f"uefi-edition-{ed_key}", f"{label} — Pre-installed Persistent UEFI QCOW2 Disk (QEMU/KVM)"),
-                  (f"{prefix}.img.xz", "raw-xz", f"uefi-edition-{ed_key}", f"{label} — Bootable Raw GPT UEFI Disk Image (xz-compressed)"),
-                  (f"{prefix}-rootfs.tar.gz", "tar.gz", f"edition-rootfs-{ed_key}", f"{label} — Standalone Rootfs Tarball"),
-              ]
-              for fname, fmt, role, desc in specs:
-                  fpath = dist_dir / fname
-                  if not fpath.is_file():
-                      raise FileNotFoundError(f"missing expected edition artifact: {fpath}")
-                  artifacts_by_name[fname] = {
-                      "name": fname,
-                      "format": fmt,
-                      "role": role,
-                      "description": desc,
-                      "bytes": fpath.stat().st_size,
-                      "sha256": sha256_file(fpath),
-                  }
 
-          sorted_artifacts = [artifacts_by_name[name] for name in sorted(artifacts_by_name)]
-          manifest["artifacts"] = sorted_artifacts
-          manifest["editions"] = editions_meta
-          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-          sums_lines = [f"{item['sha256']}  {item['name']}\n" for item in sorted_artifacts]
+          manifest = {
+              "name": "Nilix OS",
+              "version": ver,
+              "commit": commit,
+              "lineup": "fedora-style-4-iso",
+              "artifacts": artifacts,
+              "editions": editions_meta,
+          }
+          (dist_dir / "RELEASE_MANIFEST.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          sums_lines = [f"{item['sha256']}  {item['name']}\n" for item in artifacts]
           (dist_dir / "SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
           PY
 
-          rm -rf build/release-glibc-base build/release-glibc-x11 build/release-glibc-wayland build/release-glibc-workstation build/.cache
           (cd dist && sha256sum -c SHA256SUMS.txt)
-          echo "Unified release artifacts in dist/:"
+          rm -rf build/release-payloads build/iso-stage build/.cache
+
+          sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
+          iso_bytes="$(stat -c%s "dist/${ISO_NAME}")"
+          {
+            echo "sha256=${sha1}"
+            echo "iso_bytes=${iso_bytes}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verified 4 Fedora-style Release ISOs in dist/:"
+          ls -lh dist/
           cat dist/SHA256SUMS.txt
 
       - name: Enable KVM device access if available
@@ -281,73 +360,40 @@ jobs:
             echo "KVM not available on runner; ISO QEMU gates will run under TCG."
           fi
 
-      - name: Smoke-boot all release image formats (ISO, Live USB, QCOW2, VMDK, VHD, ESP bundle)
+      - name: Smoke-boot all 4 Official Release ISOs (Server CLI, All-in-One, GNOME, KDE)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.iso" \
+            --artifact "dist/nilix-${RELEASE_VERSION}-server-cli-x86_64.iso" \
             --format iso \
             --version "$RELEASE_VERSION" \
+            --mem 512M \
             --timeout 300
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64-live.img.xz" \
-            --format raw-xz \
+            --artifact "dist/nilix-${RELEASE_VERSION}-all-in-one-x86_64.iso" \
+            --format iso \
+            --edition live-wayland \
             --version "$RELEASE_VERSION" \
-            --timeout 300
-          python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.qcow2" \
-            --format qcow2 \
-            --version "$RELEASE_VERSION" \
-            --timeout 300
-          python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.vmdk" \
-            --format vmdk \
-            --version "$RELEASE_VERSION" \
-            --timeout 300
-          python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64.vhd" \
-            --format vhd \
-            --version "$RELEASE_VERSION" \
-            --timeout 300
-          python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-x86_64-esp.tar.gz" \
-            --format esp \
-            --version "$RELEASE_VERSION" \
-            --timeout 300
-
-      - name: Smoke-boot GNU/glibc 2.41 primary editions (Base, X11, Wayland, Workstation)
-        env:
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-base-x86_64.qcow2" \
-            --format qcow2 \
-            --edition glibc-base \
-            --version "$RELEASE_VERSION" \
-            --mem 1G \
-            --timeout 300
-          python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-x11-x86_64.qcow2" \
-            --format qcow2 \
-            --edition glibc-x11 \
-            --version "$RELEASE_VERSION" \
+            --cpus 2 \
             --mem 2G \
-            --timeout 300
+            --timeout 360
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-wayland-x86_64.qcow2" \
-            --format qcow2 \
-            --edition glibc-wayland \
+            --artifact "dist/nilix-${RELEASE_VERSION}-workstation-gnome-x86_64.iso" \
+            --format iso \
+            --edition live-gnome \
             --version "$RELEASE_VERSION" \
-            --mem 2G \
-            --timeout 300
+            --cpus 4 \
+            --mem 3G \
+            --timeout 480
           python3 scripts/iso/smoke_boot_release_iso.py \
-            --artifact "dist/nilix-${RELEASE_VERSION}-glibc-workstation-x86_64.qcow2" \
-            --format qcow2 \
-            --edition glibc-workstation \
+            --artifact "dist/nilix-${RELEASE_VERSION}-kde-plasma-x86_64.iso" \
+            --format iso \
+            --edition live-kde \
             --version "$RELEASE_VERSION" \
-            --mem 2G \
-            --timeout 300
+            --cpus 4 \
+            --mem 3G \
+            --timeout 480
 
       - name: Verify Phase 1 UEFI Live ISO boot gate
         run: |
@@ -482,25 +528,27 @@ jobs:
               mib = item["bytes"] / (1024 * 1024)
               lines.append(f"| `{item['name']}` | `{item['format']}` | {mib:.2f} MiB | {item['description']} |")
           lines.append("| `SHA256SUMS.txt` | `text` | - | SHA-256 checksums for all release artifacts |")
-          lines.append("| `RELEASE_MANIFEST.json` | `json` | - | Structured build & disk-layout metadata |")
+          lines.append("| `RELEASE_MANIFEST.json` | `json` | - | Structured build & edition metadata |")
           print("\n".join(lines))
           PY
           )"
 
           cat > "$notes_file" <<EOF
-          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI GNU/glibc 2.41 Multi-Edition & Polyglot Workstation Release)
+          ## Nilix OS ${RELEASE_VERSION} (x86_64 UEFI — Fedora-Style 4-ISO Official Lineup)
 
-          Linux-distro-grade bootable UEFI x86_64 release of **Nilix OS** built from commit \`${GIT_COMMIT}\`, aligned with modern **GNU/glibc 2.41** (Debian 13 Trixie \`amd64\`) distributions.
+          Bootable UEFI x86_64 release of **Nilix OS** built from commit \`${GIT_COMMIT}\`, aligned with modern **GNU/glibc 2.41** (Debian 13 Trixie \`amd64\`) distributions. Every ISO ships built-in **System Rescue & Disk Repair** tools and a **Live CLI Shell** alongside offline installation.
+
+          ### Official 4-ISO Lineup
+          1. **All-in-One ISO (\`all-in-one\`)**: Instant Live Wayland Desktop (Weston 14 + Welcome Hub + Firefox ESR + Files/Editor/Monitor + Rescue Center) with offline install payloads for **GNOME Shell 48**, **KDE Plasma 6**, **Lightweight Wayland**, and **Server CLI**, plus UEFI Rescue & Live CLI boot entries.
+          2. **Workstation GNOME ISO (\`workstation-gnome\`)**: Upstream **GNOME Shell 48** (Mutter + OpenGL ES 3.2 + D-Bus + \`nilix-logind\`) Live Desktop + Welcome Hub + offline GNOME/Server CLI install + Graphical & CLI Rescue Disk.
+          3. **KDE Plasma 6 ISO (\`kde-plasma\`)**: Upstream **KDE Plasma 6** (\`kwin_wayland\` + \`plasmashell\` + Konsole) Live Desktop + Welcome Hub + offline KDE/Server CLI install + Graphical & CLI Rescue Disk.
+          4. **Server & Rescue CLI ISO (\`server-cli\`)**: Compact pure-CLI Live & System Rescue Disk (\`e2fsprogs\`, \`dosfstools\`, \`parted\`, \`fdisk\`, \`ssh\`, \`rsync\`, \`nilix-rescue-help\`) with offline Minimal Server CLI installation.
 
           ### Highlights
-          - **GNU/glibc 2.41 Primary Editions (Base, X11, Wayland, Workstation)**: Deterministic, rootless, SHA-256-verified UEFI GPT + FAT32 ESP + Ext3 JBD2 images backed by upstream Debian 13 Trixie (\`glibc 2.41\`):
-            - **Workstation (\`glibc-workstation\`)**: Wayland Desktop (Weston 14 + \`seatd\` + Foot + GTK3/Electron/Chromium runtime) + full polyglot developer toolchains (**GCC/G++ 14.2**, **Rust 1.85 / Cargo**, **Python 3.13**, **Node.js 20**, **Go 1.24**, **OpenJDK 21**, **Git**, **Make**).
-            - **Wayland Desktop (\`glibc-wayland\`)**: Upstream \`seatd\` + Weston 14 (DRM/KMS + Pixman) + Foot + GTK3/NSS/GBM/Wayland runtime ready for native Electron / VSCodium / Chromium, with USB HID tablet absolute pointer support.
-            - **X11 Desktop (\`glibc-x11\`)**: Upstream X.Org 21 (\`fbdev\` + \`evdev\`) + Openbox + Tint2 + XTerm + GTK3/Chromium runtime.
-            - **Minimal Base CLI (\`glibc-base\`)**: GNU \`bash\` + \`coreutils\` + \`iproute2\` + \`curl\` + TLS CA bundle + Nilix native system suite.
-          - **Debian/Fedora-Style UEFI Bootloader Menu & Software Component Selector**: Interactive UEFI Boot Manager (\`\\loader\\nilix.cfg\`) supporting profile selection (Wayland Workstation, Wayland Desktop, X11 Desktop, Minimal Base, Live, Recovery) plus pressing \`c\` to toggle installable components (\`wayland\`, \`x11\`, \`gcc\`, \`rust\`, \`python\`, \`node\`, \`go\`, \`java\`) passed cleanly via \`nilix.pkgs=...\` in \`/proc/cmdline\`.
-          - **Desktop & Browser Kernel Parity**: Full \`/sys/bus/pci/devices/0000:BB:DD.F/*\` sysfs hierarchy, namespace-accurate \`/proc/<pid>/task\` \`st_nlink\`, Netlink \`SO_PASSCRED\` & BPF socket filters with cBPF dead-code pruning for Debian \`libudev1\` / Weston 14, and elimination of the \`TIMED_WAITERS\`/PCB hardirq AB-BA deadlock under 4-vCPU SMP workloads.
-          - **Multi-Format, Reproducible Core & CI-Verified**: Byte-for-byte deterministic core formats (ISO, Raw GPT Live USB, QCOW2/VMDK/VHD, UEFI ESP bundle, FHS rootfs) plus all four GNU/glibc editions — every bootable format and GNU/glibc edition is boot-verified in CI alongside \`iso-live-gate\`, \`iso-install-gate\`, and \`iso-cdrom-gate\`.
+          - **13x Faster Offline Installation (~57s)**: Ext3 \`nojournal,nobarrier\` install mount + 128 KiB AHCI ATAPI bounce buffer + buffered Gzip/Tar streaming cuts full desktop installation from ~12 minutes to under 60 seconds with \`e2fsck -f -n\` clean verification.
+          - **Automatic Post-Install Reboot to Local Disk**: UEFI \`BOOTX64.EFI\` automatically detects installed Nilix OS local disks and boots them by default even when the Live ISO remains attached.
+          - **Compressed SquashFS Live Desktops**: Live desktops boot directly from ISO9660 -> \`/live/desktop.sqfs\` (gzip SquashFS v4.0 + tmpfs OverlayFS), keeping all 4 ISOs compact and under GitHub's 2 GiB asset limit.
+          - **Every ISO Is a Rescue Disk**: Both graphical Welcome Hub (Rescue Center) and UEFI \`Nilix OS Rescue & Repair Shell (Live CLI)\` are available across all four ISOs.
 
           ### Release Artifacts
           ${artifact_table}
@@ -510,49 +558,38 @@ jobs:
           # 1. Verify checksums for downloaded files
           sha256sum --ignore-missing -c SHA256SUMS.txt
 
-          # Locate OVMF UEFI firmware (Ubuntu 24.04 ships OVMF_CODE_4M.fd; Fedora/Debian ship OVMF_CODE.fd)
+          # Locate OVMF UEFI firmware (Ubuntu 24.04 ships OVMF_CODE_4M.fd; Fedora/Arch ship OVMF_CODE.fd)
           OVMF=\$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd 2>/dev/null | head -n1)
 
-          # 2. Boot GNU/glibc Polyglot Developer Workstation (Wayland + C/Rust/Python/Node/Go/Java) under QEMU/KVM GUI
-          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \\
+          # 2. Try or Install All-in-One / GNOME / KDE Live ISO in QEMU/KVM GUI (with blank 8 GiB target disk)
+          qemu-img create -f qcow2 nilix-disk.qcow2 8G
+          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-glibc-workstation-x86_64.qcow2,format=qcow2,if=virtio \\
+            -device ich9-ahci,id=ahci \\
+            -drive id=cd0,file=${ISO_NAME},format=raw,if=none,readonly=on \\
+            -device ide-cd,drive=cd0,bus=ahci.0 \\
+            -drive file=nilix-disk.qcow2,format=qcow2,if=virtio \\
+            -boot order=cd,menu=on \\
             -device qemu-xhci -device usb-tablet -vga std \\
-            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \\
-            -display gtk,zoom-to-fit=on -serial stdio
+            -netdev user,id=net0 -device e1000,netdev=net0 \\
+            -display gtk,gl=off -serial stdio
 
-          # 3. Boot GNU/glibc Wayland Desktop Edition (Weston 14 + Foot) under QEMU/KVM GUI
-          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \\
-            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-glibc-wayland-x86_64.qcow2,format=qcow2,if=virtio \\
-            -device qemu-xhci -device usb-tablet -vga std \\
-            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \\
-            -display gtk,zoom-to-fit=on -serial stdio
-
-          # 4. Boot GNU/glibc X11 Desktop Edition (X.Org 21 + Openbox + Tint2 + XTerm) under QEMU/KVM GUI
-          qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \\
-            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-glibc-x11-x86_64.qcow2,format=qcow2,if=virtio \\
-            -device qemu-xhci -device usb-tablet -vga std \\
-            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \\
-            -display gtk,zoom-to-fit=on -serial stdio
-
-          # 5. Boot GNU/glibc Minimal Base CLI Edition under QEMU/KVM
-          qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
-            -smp 2 -m 1G -nographic -no-reboot \\
-            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -drive file=nilix-${RELEASE_VERSION}-glibc-base-x86_64.qcow2,format=qcow2,if=virtio \\
-            -netdev user,id=net0 -device virtio-net-pci,netdev=net0
-
-          # 6. Boot Live & Installer ISO (press 'c' at UEFI menu for Debian/Fedora-style package selection)
+          # 3. Boot Server & Rescue CLI ISO (headless / TCG-compatible)
           qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
             -smp 2 -m 512M -nographic -no-reboot \\
             -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
-            -cdrom ${ISO_NAME} \\
+            -cdrom nilix-${RELEASE_VERSION}-server-cli-x86_64.iso \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
-          # 7. Flash Live USB or GNU/glibc Raw GPT Image to a Removable Drive
-          xzcat nilix-${RELEASE_VERSION}-glibc-workstation-x86_64.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+          # 4. Boot an Installed Nilix OS Disk without KVM (TCG fallback)
+          qemu-system-x86_64 -machine q35 -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \\
+            -smp 2 -m 2G -nographic -no-reboot \\
+            -drive if=pflash,format=raw,readonly=on,file="\$OVMF" \\
+            -drive file=nilix-disk.qcow2,format=qcow2,if=virtio \\
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+
+          # 5. Flash any Hybrid UEFI ISO directly to a USB Drive
+          sudo dd if=${ISO_NAME} of=/dev/sdX bs=4M status=progress conv=fsync
           \`\`\`
           EOF
 

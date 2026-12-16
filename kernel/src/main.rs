@@ -1726,10 +1726,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         let part_key = alloc::sync::Arc::as_ptr(part_dev) as *const () as usize;
                         let parent_key = alloc::sync::Arc::as_ptr(&device) as *const () as usize;
-                        if let Ok(fs) = vfs::Ext2Fs::mount_with_lease_keys(
+                        let ext_opts = vfs::ext2::Ext2MountOptions {
+                            async_commit: true,
+                            ..vfs::ext2::Ext2MountOptions::default()
+                        };
+                        if let Ok(fs) = vfs::Ext2Fs::mount_with_options(
                             part_dev.clone(),
                             part_key,
                             parent_key,
+                            ext_opts,
                         ) {
                             if vfs::VFS
                                 .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
@@ -1753,7 +1758,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                     };
                     if !mounted_part && whole_allowed {
-                        match vfs::Ext2Fs::mount(device) {
+                        let dev_key = alloc::sync::Arc::as_ptr(&device) as *const () as usize;
+                        let ext_opts = vfs::ext2::Ext2MountOptions {
+                            async_commit: true,
+                            ..vfs::ext2::Ext2MountOptions::default()
+                        };
+                        match vfs::Ext2Fs::mount_with_options(device, dev_key, 0, ext_opts) {
                             Ok(fs) => match vfs::VFS.mount_in_namespace(
                                 &kernel_core::ROOT_MNT_NAMESPACE,
                                 "/mnt",
@@ -1895,7 +1905,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(root_name) = preferred_root {
         if !mnt_mounted {
             if let Some(dev) = block::get_device(root_name) {
-                if let Ok(fs) = vfs::Ext2Fs::mount(dev) {
+                let dev_key = alloc::sync::Arc::as_ptr(&dev) as *const () as usize;
+                let ext_opts = vfs::ext2::Ext2MountOptions {
+                    async_commit: true,
+                    ..vfs::ext2::Ext2MountOptions::default()
+                };
+                if let Ok(fs) = vfs::Ext2Fs::mount_with_options(dev, dev_key, 0, ext_opts) {
                     if vfs::VFS
                         .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
                         .is_ok()

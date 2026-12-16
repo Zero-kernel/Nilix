@@ -1792,161 +1792,191 @@ impl Scheduler {
         }
 
         let mut scan_had_blind_skip = false;
-        let (visited, complete_cycle) =
-            Self::scan_queue_window(queue, cursor, queue_epoch, visit_budget, |key, pcb| {
-                let pid = key.1;
-                let verdict = (|| {
-                    if Some(pid) == skip_pid {
-                        return Err(SelectReject::Skipped);
-                    }
-                    if process::is_pending_irq_kill(pid) {
-                        return Err(SelectReject::PendingIrqKill);
-                    }
-                    let Some(mut proc) = pcb.try_lock() else {
-                        return Err(SelectReject::PcbContended);
-                    };
-                    if proc.state != ProcessState::Ready
-                        || proc.is_sched_stopped()
-                        || proc.on_cpu.load(Ordering::Acquire)
-                    {
-                        return Err(SelectReject::NotRunnable);
-                    }
-                    if let Some(wake_tick) = proc.active_sleep_deadline(now_tick) {
-                        if !probe_only {
-                            if let Some(cpu) = queue_cpu {
-                                process::note_sleep_wake_tick(cpu, wake_tick);
-                            }
-                        }
-                        return Err(SelectReject::Sleeping);
-                    }
-                    if !probe_only
-                        && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                            || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
-                    {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
-                        proc.sleep_uninterruptible.store(false, Ordering::Release);
-                        if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                            proc.dl.needs_cbs_wakeup = true;
-                        }
-                    }
-
-                    proc.age_wait_ticks_to(now_tick);
-                    let Some(effective_mask) = Self::try_effective_allowed_cpus(&proc) else {
-                        return Err(SelectReject::CpusetUnavailable);
-                    };
-                    if !Self::cpu_allowed(target_cpu, effective_mask) {
-                        return Err(SelectReject::NotAllowed);
-                    }
-                    if !proc.pending_kill.load(Ordering::Acquire)
-                        && cgroup::cpu_quota_is_throttled_for_cpu(
-                            proc.cgroup_id,
-                            now_ns,
-                            note_throttle_cpu,
-                        )
-                        .is_some()
-                    {
-                        return Err(SelectReject::Throttled);
-                    }
-                    let mut effective_dl_deadline = proc.dl.abs_deadline_ns;
-                    if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                        if proc.dl.is_throttled_at(now_ns) {
-                            if !probe_only {
-                                if let Some(cpu) = queue_cpu {
-                                    process::note_dl_replenish_ns(cpu, proc.dl.replenish_ns);
-                                }
-                            }
-                            return Err(SelectReject::Throttled);
-                        }
-                        if !probe_only {
-                            let (dl_rt, dl_dl, dl_per) =
-                                (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
-                            if proc.dl.throttled {
-                                proc.dl.replenish(now_ns, dl_rt, dl_dl);
-                            } else if proc.dl.needs_cbs_wakeup {
-                                proc.dl.check_cbs_wakeup(now_ns, dl_rt, dl_dl, dl_per);
-                            } else if proc.dl.abs_deadline_ns == 0 {
-                                proc.dl.init_cbs(now_ns, dl_rt, dl_dl);
-                            }
-                            effective_dl_deadline = proc.dl.abs_deadline_ns;
-                        } else if proc.dl.throttled {
-                            if proc.dl.remaining_runtime_ns > 0 && proc.dl.abs_deadline_ns > now_ns
-                            {
-                                effective_dl_deadline = proc.dl.abs_deadline_ns;
-                            } else {
-                                effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
-                            }
-                        } else if proc.dl.abs_deadline_ns == 0 {
-                            effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
-                        }
-                    }
-                    proc.refresh_eevdf_weight();
-                    if proc.sched_class() == SchedClass::RealTime
-                        && sched_policy::rt_bandwidth_is_throttled(now_ns)
-                    {
-                        return Err(SelectReject::Throttled);
-                    }
-                    if !probe_only
-                        && proc.sched_class() == SchedClass::RealTime
-                        && proc.eevdf.rt_enqueue_seq == 0
-                    {
-                        if let Some(cpu) = queue_cpu.filter(|&c| c < max_cpus()) {
-                            let rq = unsafe { &mut *EEVDF_RQ_STATE[cpu].0.get() };
-                            proc.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
-                        }
-                    }
-                    let needs_place = proc.eevdf.needs_vruntime_place;
-                    let mut cand = build_sched_candidate(&proc);
-                    cand.dl_abs_deadline_ns = effective_dl_deadline;
-                    Ok((cand, needs_place))
-                })();
-                let (cand, needs_place) = match verdict {
-                    Ok(v) => v,
-                    Err(reason) => {
-                        if matches!(
-                            reason,
-                            SelectReject::PcbContended | SelectReject::CpusetUnavailable
-                        ) {
-                            scan_had_blind_skip = true;
-                        }
-                        transient_reject |= reason.ends_without_publication();
-                        return;
-                    }
-                };
-                if observed_len < SELECT_VISIT_BUDGET {
-                    if !needs_place {
-                        match cand.class {
-                            SchedClass::Fair => {
-                                placed_fair[placed_len] = (cand.vruntime, cand.weight);
-                                placed_len += 1;
-                            }
-                            SchedClass::Idle => {
-                                placed_idle[placed_idle_len] = (cand.vruntime, cand.weight);
-                                placed_idle_len += 1;
-                            }
-                            SchedClass::Deadline | SchedClass::RealTime => {}
-                        }
-                    }
-                    observed[observed_len] = Some((cand, Arc::clone(pcb), needs_place));
-                    observed_len += 1;
-                } else {
-                    let cmp_avg = if cand.class == SchedClass::Idle {
-                        fallback_idle_avg
-                    } else {
-                        fallback_avg
-                    };
-                    let better = match overflow_best.as_ref() {
-                        None => true,
-                        Some((cur, _)) => {
-                            sched_policy::compare_candidates(&cand, cur, cmp_avg)
-                                == core::cmp::Ordering::Less
-                        }
-                    };
-                    if better {
-                        overflow_best = Some((cand, Arc::clone(pcb)));
+        let mut eval_candidate = |pid: Pid,
+                                  pcb: &ProcessControlBlock,
+                                  dedup: bool|
+         -> Result<(), SelectReject> {
+            if Some(pid) == skip_pid {
+                return Err(SelectReject::Skipped);
+            }
+            if dedup
+                && observed
+                    .iter()
+                    .take(observed_len)
+                    .any(|slot| slot.as_ref().is_some_and(|(c, _, _)| c.pid == pid))
+            {
+                return Err(SelectReject::Skipped);
+            }
+            if process::is_pending_irq_kill(pid) {
+                return Err(SelectReject::PendingIrqKill);
+            }
+            let Some(mut proc) = pcb.try_lock() else {
+                return Err(SelectReject::PcbContended);
+            };
+            if proc.state != ProcessState::Ready
+                || proc.is_sched_stopped()
+                || proc.on_cpu.load(Ordering::Acquire)
+            {
+                return Err(SelectReject::NotRunnable);
+            }
+            if let Some(wake_tick) = proc.active_sleep_deadline(now_tick) {
+                if !probe_only {
+                    if let Some(cpu) = queue_cpu {
+                        process::note_sleep_wake_tick(cpu, wake_tick);
                     }
                 }
+                return Err(SelectReject::Sleeping);
+            }
+            if !probe_only
+                && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                    || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
+            {
+                proc.sleep_until_tick.store(0, Ordering::Release);
+                proc.sleep_until_ns.store(0, Ordering::Release);
+                proc.sleep_uninterruptible.store(false, Ordering::Release);
+                if proc.sched_policy == sched_policy::SCHED_DEADLINE {
+                    proc.dl.needs_cbs_wakeup = true;
+                }
+            }
+
+            proc.age_wait_ticks_to(now_tick);
+            let Some(effective_mask) = Self::try_effective_allowed_cpus(&proc) else {
+                return Err(SelectReject::CpusetUnavailable);
+            };
+            if !Self::cpu_allowed(target_cpu, effective_mask) {
+                return Err(SelectReject::NotAllowed);
+            }
+            if !proc.pending_kill.load(Ordering::Acquire)
+                && cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, note_throttle_cpu)
+                    .is_some()
+            {
+                return Err(SelectReject::Throttled);
+            }
+            let mut effective_dl_deadline = proc.dl.abs_deadline_ns;
+            if proc.sched_policy == sched_policy::SCHED_DEADLINE {
+                if proc.dl.is_throttled_at(now_ns) {
+                    if !probe_only {
+                        if let Some(cpu) = queue_cpu {
+                            process::note_dl_replenish_ns(cpu, proc.dl.replenish_ns);
+                        }
+                    }
+                    return Err(SelectReject::Throttled);
+                }
+                if !probe_only {
+                    let (dl_rt, dl_dl, dl_per) =
+                        (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
+                    if proc.dl.throttled {
+                        proc.dl.replenish(now_ns, dl_rt, dl_dl);
+                    } else if proc.dl.needs_cbs_wakeup {
+                        proc.dl.check_cbs_wakeup(now_ns, dl_rt, dl_dl, dl_per);
+                    } else if proc.dl.abs_deadline_ns == 0 {
+                        proc.dl.init_cbs(now_ns, dl_rt, dl_dl);
+                    }
+                    effective_dl_deadline = proc.dl.abs_deadline_ns;
+                } else if proc.dl.throttled {
+                    if proc.dl.remaining_runtime_ns > 0 && proc.dl.abs_deadline_ns > now_ns {
+                        effective_dl_deadline = proc.dl.abs_deadline_ns;
+                    } else {
+                        effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
+                    }
+                } else if proc.dl.abs_deadline_ns == 0 {
+                    effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
+                }
+            }
+            proc.refresh_eevdf_weight();
+            if proc.sched_class() == SchedClass::RealTime
+                && sched_policy::rt_bandwidth_is_throttled(now_ns)
+            {
+                return Err(SelectReject::Throttled);
+            }
+            if !probe_only
+                && proc.sched_class() == SchedClass::RealTime
+                && proc.eevdf.rt_enqueue_seq == 0
+            {
+                if let Some(cpu) = queue_cpu.filter(|&c| c < max_cpus()) {
+                    let rq = unsafe { &mut *EEVDF_RQ_STATE[cpu].0.get() };
+                    proc.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
+                }
+            }
+            let needs_place = proc.eevdf.needs_vruntime_place;
+            let mut cand = build_sched_candidate(&proc);
+            cand.dl_abs_deadline_ns = effective_dl_deadline;
+            drop(proc);
+
+            if observed_len < SELECT_VISIT_BUDGET {
+                if !needs_place {
+                    match cand.class {
+                        SchedClass::Fair => {
+                            placed_fair[placed_len] = (cand.vruntime, cand.weight);
+                            placed_len += 1;
+                        }
+                        SchedClass::Idle => {
+                            placed_idle[placed_idle_len] = (cand.vruntime, cand.weight);
+                            placed_idle_len += 1;
+                        }
+                        SchedClass::Deadline | SchedClass::RealTime => {}
+                    }
+                }
+                observed[observed_len] = Some((cand, Arc::clone(pcb), needs_place));
+                observed_len += 1;
+            } else {
+                let cmp_avg = if cand.class == SchedClass::Idle {
+                    fallback_idle_avg
+                } else {
+                    fallback_avg
+                };
+                let better = match overflow_best.as_ref() {
+                    None => true,
+                    Some((cur, _)) => {
+                        sched_policy::compare_candidates(&cand, cur, cmp_avg)
+                            == core::cmp::Ordering::Less
+                    }
+                };
+                if better {
+                    overflow_best = Some((cand, Arc::clone(pcb)));
+                }
+            }
+            Ok(())
+        };
+
+        let (visited, complete_cycle) =
+            Self::scan_queue_window(queue, cursor, queue_epoch, visit_budget, |key, pcb| {
+                if let Err(reason) = eval_candidate(key.1, pcb, false) {
+                    if matches!(
+                        reason,
+                        SelectReject::PcbContended | SelectReject::CpusetUnavailable
+                    ) {
+                        scan_had_blind_skip = true;
+                    }
+                    transient_reject |= reason.ends_without_publication();
+                }
             });
+
+        // O(1) fast-wakeup discovery: when this CPU's ready queue holds more
+        // tasks than one bounded cursor window (e.g. dozens of blocked desktop
+        // threads), probe recently woken PIDs published to this CPU's lock-free
+        // wake ring so freshly woken interactive tasks are dispatched immediately
+        // instead of waiting multiple slices for the cursor to pass sleeping PCBs.
+        if !probe_only && queue.len() > visit_budget {
+            if let Some(cpu) = queue_cpu {
+                let mut wake_hints = [0usize; kernel_core::steal_hint::WAKE_HINT_SLOTS];
+                let hint_count =
+                    kernel_core::steal_hint::hint().drain_wake_hints(cpu, &mut wake_hints);
+                for &pid in wake_hints.iter().take(hint_count) {
+                    if pid == 0 || Some(pid) == skip_pid {
+                        continue;
+                    }
+                    // Queue lock is held, so `queue_cpu(pid) == Some(cpu)` proves
+                    // `pid` is currently resident in this exact queue.
+                    if kernel_core::steal_hint::hint().queue_cpu(pid) != Some(cpu) {
+                        continue;
+                    }
+                    if let Some(Some(pcb)) = process::try_get_process(pid) {
+                        let _ = eval_candidate(pid, &pcb, true);
+                    }
+                }
+            }
+        }
 
         if scan_had_blind_skip {
             cursor.scan_epochs_valid = false;

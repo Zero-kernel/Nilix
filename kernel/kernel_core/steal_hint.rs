@@ -111,6 +111,51 @@ pub enum ScanOutcome {
     Conclusive,
 }
 
+/// Per-CPU lock-free ring of recently woken/enqueued PIDs for O(1) runnable
+/// discovery in `select_from_queue_bounded` even when dozens of blocked tasks
+/// remain resident in the same `READY_QUEUE`.
+pub const WAKE_HINT_SLOTS: usize = 8;
+
+struct WakeHintRing {
+    head: AtomicUsize,
+    pids: [AtomicUsize; WAKE_HINT_SLOTS],
+}
+
+impl WakeHintRing {
+    const fn new() -> Self {
+        Self {
+            head: AtomicUsize::new(0),
+            pids: [const { AtomicUsize::new(0) }; WAKE_HINT_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn push(&self, pid: usize) {
+        if pid == 0 {
+            return;
+        }
+        // Advisory power-of-two ring cursor; wrap is harmless. lint-fetch-add: allow
+        let idx = self.head.fetch_add(1, Ordering::Relaxed) & (WAKE_HINT_SLOTS - 1);
+        self.pids[idx].store(pid, Ordering::Release);
+    }
+
+    #[inline]
+    fn drain(&self, out: &mut [usize; WAKE_HINT_SLOTS]) -> usize {
+        let mut count = 0usize;
+        for slot in &self.pids {
+            if slot.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let pid = slot.swap(0, Ordering::AcqRel);
+            if pid != 0 && !out[..count].contains(&pid) {
+                out[count] = pid;
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
 /// The hint's state for `CPUS` ready queues and PIDs below `PIDS`.
 ///
 /// All of it is lock-free and starts as zeroes, so the kernel's instance
@@ -121,6 +166,8 @@ pub struct StealHint<const CPUS: usize, const PIDS: usize> {
     queue_cpu: [AtomicU8; PIDS],
     /// Publications for the tasks of each queue.
     wake_seq: [Line<AtomicU64>; CPUS],
+    /// Lock-free recently-woken PID ring per queue CPU for O(1) wakeup discovery.
+    wake_ring: [Line<WakeHintRing>; CPUS],
     /// `seen[thief][source]`: the source's sequence plus one at the thief's
     /// last conclusive scan; zero before the first. Only the thief touches it.
     seen: [[AtomicU64; CPUS]; CPUS],
@@ -138,6 +185,7 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
         Self {
             queue_cpu: [const { AtomicU8::new(NO_QUEUE) }; PIDS],
             wake_seq: [const { Line(AtomicU64::new(0)) }; CPUS],
+            wake_ring: [const { Line(WakeHintRing::new()) }; CPUS],
             seen: [const { [const { AtomicU64::new(0) }; CPUS] }; CPUS],
             queue_len: [const { Line(AtomicUsize::new(0)) }; CPUS],
             full_due: [const { AtomicBool::new(false) }; CPUS],
@@ -165,7 +213,20 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     #[inline]
     pub fn publish_pid(&self, pid: usize) {
         if let Some(cpu) = self.queue_cpu(pid) {
+            if let Some(ring) = self.wake_ring.get(cpu) {
+                ring.0.push(pid);
+            }
             self.publish_cpu(cpu);
+        }
+    }
+
+    /// Drain recently published PIDs for `cpu`'s local ready queue into `out`,
+    /// returning the number of deduplicated non-zero PIDs written.
+    #[inline]
+    pub fn drain_wake_hints(&self, cpu: usize, out: &mut [usize; WAKE_HINT_SLOTS]) -> usize {
+        match self.wake_ring.get(cpu) {
+            Some(ring) => ring.0.drain(out),
+            None => 0,
         }
     }
 
@@ -191,6 +252,7 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
             slot.store(cpu as u8 + 1, Ordering::Release);
         }
         self.queue_len[cpu].0.store(len, Ordering::SeqCst);
+        self.wake_ring[cpu].0.push(pid);
         self.publish_cpu(cpu);
     }
 
@@ -884,5 +946,23 @@ mod tests {
         // The run must have exercised both sides of the hint.
         assert!(steals > 1_000, "only {steals} steals");
         assert!(skips > 1_000, "only {skips} hint skips");
+    }
+
+    #[test]
+    fn wake_hint_ring_publishes_deduplicates_and_drains_lifo() {
+        let h = StealHint::<4, 64>::new();
+        h.note_enqueued(101, 1, 1);
+        h.note_enqueued(202, 1, 2);
+        h.note_enqueued(101, 1, 2); // duplicate should not take a second slot
+        let mut out = [0usize; 8];
+        let n = h.drain_wake_hints(1, &mut out);
+        assert_eq!(n, 2);
+        assert!(out[..n].contains(&101));
+        assert!(out[..n].contains(&202));
+        // Second drain is empty.
+        assert_eq!(h.drain_wake_hints(1, &mut out), 0);
+        // Out-of-range CPU is safely ignored.
+        h.note_enqueued(303, usize::MAX, 1);
+        assert_eq!(h.drain_wake_hints(usize::MAX, &mut out), 0);
     }
 }

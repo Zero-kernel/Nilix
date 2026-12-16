@@ -13371,6 +13371,45 @@ pub fn rx_ingress_poll_filtered(now_ms: u64, budget: usize, names: &[&str]) -> u
     rx_ingress_poll_locked(now_ms, budget, Some(names))
 }
 
+/// Off-stack scratch space for [`rx_ingress_poll_locked`].
+///
+/// `GroTable` (~2 KiB) plus the deferred `PreparedReply` batch (~3.9 KiB)
+/// previously lived on the calling thread's 32 KiB kernel stack when `NET_RX`
+/// softirq drained inline from a deep syscall. Because `rx_ingress_poll_locked`
+/// is already globally serialized by `RX_INGRESS_ACTIVE`, keeping this scratch
+/// in BSS behind a `Mutex` removes ~6 KiB from the deepest hot-path stack with
+/// zero heap allocation and zero contention.
+struct RxIngressScratch {
+    gro: crate::gso_gro::GroTable,
+    pending_replies: [Option<PreparedReply>; crate::gso_gro::GRO_MAX_FLOWS + 1],
+}
+
+impl RxIngressScratch {
+    const fn new() -> Self {
+        Self {
+            gro: crate::gso_gro::GroTable::new(),
+            pending_replies: [const { None }; crate::gso_gro::GRO_MAX_FLOWS + 1],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.gro.reset();
+        for slot in &mut self.pending_replies {
+            let _ = slot.take();
+        }
+    }
+}
+
+static RX_INGRESS_SCRATCH: Mutex<RxIngressScratch> = Mutex::new(RxIngressScratch::new());
+
+struct RxIngressScratchGuard<'a>(spin::MutexGuard<'a, RxIngressScratch>);
+
+impl Drop for RxIngressScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
 /// The drain body. Caller MUST hold `RX_INGRESS_ACTIVE` (see the three entry
 /// points); everything else about lock discipline is documented on
 /// [`rx_ingress_poll`].
@@ -13418,6 +13457,8 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     let stats = &RX_INGRESS_NET_STATS;
     let mut remaining = budget;
     let mut processed = 0usize;
+    let mut scratch_guard = RxIngressScratchGuard(RX_INGRESS_SCRATCH.lock());
+    let scratch = &mut *scratch_guard.0;
 
     for (index, slot) in devices.iter().enumerate().take(device_count) {
         let Some(dev) = slot.as_ref() else {
@@ -13434,7 +13475,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         } else {
             remaining.div_ceil(device_count - index)
         };
-        let mut gro = crate::gso_gro::GroTable::new();
+        scratch.reset();
+        let gro = &mut scratch.gro;
+        let pending_replies = &mut scratch.pending_replies;
         let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
             // Preserve accurate wire packet accounting when GRO coalesces
             // multiple segments into one super-frame (`process_frame` counts 1).
@@ -13506,9 +13549,6 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 if gro_eligible {
                     // Defer reply TX until after RX DMA `buf` is freed back to `pool`
                     // so reply TX never competes with the in-flight RX buffer.
-                    let mut pending_replies: [Option<PreparedReply>;
-                        crate::gso_gro::GRO_MAX_FLOWS + 1] =
-                        [const { None }; crate::gso_gro::GRO_MAX_FLOWS + 1];
                     let mut pending_count = 0usize;
                     gro.receive(data, |frame, seg_count| {
                         if let Some(reply) = process_gro_frame(frame, seg_count) {
@@ -13540,15 +13580,12 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         }
                     }
                 } else {
-                    let mut flushed_replies: [Option<PreparedReply>;
-                        crate::gso_gro::GRO_MAX_FLOWS] =
-                        [const { None }; crate::gso_gro::GRO_MAX_FLOWS];
                     let mut flushed_count = 0usize;
                     if !gro_allowed || !ipv4_gro_allowed {
                         gro.flush_all(|frame, seg_count| {
                             if let Some(reply) = process_gro_frame(frame, seg_count) {
-                                if flushed_count < flushed_replies.len() {
-                                    flushed_replies[flushed_count] = Some(reply);
+                                if flushed_count < crate::gso_gro::GRO_MAX_FLOWS {
+                                    pending_replies[flushed_count] = Some(reply);
                                     flushed_count += 1;
                                 }
                             }
@@ -13571,7 +13608,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         }
                         None => drop(buf),
                     }
-                    for slot in flushed_replies.iter_mut().take(flushed_count) {
+                    for slot in pending_replies.iter_mut().take(flushed_count) {
                         if let Some(reply) = slot.take() {
                             if transmit_prepared_reply(reply, now_ms, stats).is_err() {
                                 RX_INGRESS_STATS

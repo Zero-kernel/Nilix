@@ -7,12 +7,14 @@
       "metrics": {
         "ctx_switch_pipe_ns": 4700,
         "epoll_pipe_ns": 8000,
+        "ext3_fdatasync_us": 250,
         "mmap_alloc_ops_sec": 118000,
         "page_fault_anon_ns": 2200,
         "syscall_getpid_ns": 1700,
         "tcp_loopback_mbps": 8500,
         "unix_stream_mbps": 7500,
-        "vfs_open_close_ops_sec": 94000
+        "vfs_open_close_ops_sec": 94000,
+        "wakeup_saturated_ns": 60000
       }
     },
     "kvm_4vcpu_hw": {
@@ -31,12 +33,14 @@
       "metrics": {
         "ctx_switch_pipe_ns": 2200,
         "epoll_pipe_ns": 3500,
+        "ext3_fdatasync_us": 150,
         "mmap_alloc_ops_sec": 175000,
         "page_fault_anon_ns": 1800,
         "syscall_getpid_ns": 620,
         "tcp_loopback_mbps": 11500,
         "unix_stream_mbps": 14500,
-        "vfs_open_close_ops_sec": 195000
+        "vfs_open_close_ops_sec": 195000,
+        "wakeup_saturated_ns": 35000
       }
     }
   },

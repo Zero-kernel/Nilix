@@ -37,7 +37,7 @@ pub(super) fn decode_user_action(
             }
             Ok(seccomp::SeccompAction::Errno(aux as i32))
         }
-        SECCOMP_USER_ACTION_TRAP => Ok(seccomp::SeccompAction::Trap),
+        SECCOMP_USER_ACTION_TRAP => Ok(seccomp::SeccompAction::Trap(aux as u16)),
         SECCOMP_USER_ACTION_KILL => Ok(seccomp::SeccompAction::Kill),
         _ => Err(SyscallError::EINVAL),
     }

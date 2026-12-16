@@ -479,6 +479,15 @@ pub fn reschedule_if_needed_syscall_return() {
     reschedule_if_needed_inner(None, None);
 }
 
+/// Record that an IPC/wait-queue wake readied at least one blocked task so the
+/// next lock-free scheduling boundary (syscall return / deferred drain) issues
+/// targeted wakeup preemption (`wait_kick::kick_published`) for both local and
+/// busy remote target CPUs. Lock-free and IRQ-safe.
+#[inline]
+pub fn request_wake_preempt() {
+    current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+}
+
 /// 检查并执行重调度（如果需要）
 ///
 /// 由系统调用返回路径调用，仅在 NEED_RESCHED 或 IRQ_RESCHED_PENDING 标志置位时执行调度
@@ -656,6 +665,17 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // away and prevent this kernel frame from returning.
     if let Some(post_drain) = post_drain {
         post_drain();
+    }
+
+    // Linux-style wakeup preemption: when an IPC/wait-queue wake readied a
+    // blocked task, kick every published target CPU (local or remote busy/idle)
+    // once all locks are released so EEVDF wakeup preemption runs immediately.
+    if (current_cpu().sched_pending_flags.load(Ordering::Acquire)
+        & cpu_local::SCHED_FLAG_WAKE_PREEMPT)
+        != 0
+    {
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+        let _ = crate::wait_kick::kick_published();
     }
 
     // C3 repair 3: the drains above can wake tasks too (stdin, IRQ kills,

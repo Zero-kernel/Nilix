@@ -34,6 +34,14 @@ SYSTEM_DIR = USERSPACE_ROOT / "system"
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_VOLUME_ID = "NILIX_LIVE"
 DEFAULT_VERSION = "1.0.0"
+ISO_FLAVORS = (
+    "standard",
+    "all-in-one",
+    "workstation-gnome",
+    "kde-plasma",
+    "server-cli",
+)
+LIVE_DESKTOP_FORMATS = ("auto", "squashfs", "ext2")
 # Matches kernel RamFS base per-file limit on 512 MiB guests (16 MiB) and
 # bootloader initramfs upper bound (128 MiB).
 MAX_INITRAMFS_ENTRY_BYTES = 16 * 1024 * 1024
@@ -377,6 +385,36 @@ def stage_live_rootfs(
         "restart = on-failure\n"
         "enabled = true\n",
     )
+    write_text_mode(
+        staging / "etc/motd",
+        f"Nilix OS {ver} Live & System Rescue Shell (x86_64 UEFI)\n"
+        "Run 'nilix-rescue-help' for disk repair, chroot rescue, and offline install commands.\n",
+    )
+    write_text_mode(
+        staging / "usr/bin/nilix-rescue-help",
+        "#!/bin/sh\n"
+        'echo "===================================================================="\n'
+        f'echo "  Nilix OS {ver} - Live CLI & System Rescue Disk Quick Reference"\n'
+        'echo "===================================================================="\n'
+        'echo "  System & Network:"\n'
+        'echo "    nilixctl sysinfo                Show kernel, distro & uptime"\n'
+        'echo "    nilixctl ps / nilixctl status   Inspect processes & services"\n'
+        'echo "    nilix-net up --config /etc/nilix/network.conf"\n'
+        'echo ""\n'
+        'echo "  Offline Installation (from ISO /cdrom/payload):"\n'
+        'echo "    nilix-install --profile glibc-base --disk /dev/vda"\n'
+        'echo "    nilix-install --profile glibc-wayland --disk /dev/vda"\n'
+        'echo "    nilix-install --profile glibc-gnome --disk /dev/vda"\n'
+        'echo "    nilix-install --profile glibc-kde --disk /dev/vda"\n'
+        'echo ""\n'
+        'echo "  Rescue & Repair an Existing Installed Disk:"\n'
+        'echo "    ls /sys/block                   List detected block devices"\n'
+        'echo "    mount -t ext3 /dev/vda2 /target Mount installed root partition"\n'
+        'echo "    mount -t vfat /dev/vda1 /target/boot/efi"\n'
+        'echo "    chroot /target /bin/bash -l     Enter installed system"\n'
+        'echo "===================================================================="\n',
+        mode=0o755,
+    )
 
     if boot_script is not None:
         _copy_file_mode(boot_script, staging / "etc/nilix/boot-script.sh", 0o755)
@@ -389,7 +427,10 @@ def build_nilix_cfg(
     timeout_secs: int,
     extra_cmdline: str,
     has_live_desktop: bool = False,
+    iso_flavor: str = "standard",
 ) -> str:
+    if iso_flavor not in ISO_FLAVORS:
+        raise ValueError(f"unsupported iso_flavor {iso_flavor!r} (expected one of {ISO_FLAVORS})")
     extra = f" {extra_cmdline.strip()}" if extra_cmdline.strip() else ""
     components = [
         ("wayland", "Wayland Desktop (Weston 14 + Foot)", True),
@@ -401,7 +442,103 @@ def build_nilix_cfg(
         ("go", "Go 1.24 Toolchain", False),
         ("java", "Java 21 (OpenJDK)", False),
     ]
-    if has_live_desktop:
+    if iso_flavor == "all-in-one":
+        entries = [
+            (
+                "Try or Install Nilix OS (Live Desktop + All Editions + Rescue)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.live_desktop=1 nilix.install=glibc-wayland{extra}",
+            ),
+            (
+                "Install Nilix OS - GNOME Shell 48 Workstation (Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-gnome{extra}",
+            ),
+            (
+                "Install Nilix OS - KDE Plasma 6 Desktop (Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-kde{extra}",
+            ),
+            (
+                "Install Nilix OS - Lightweight Wayland Desktop (Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-wayland{extra}",
+            ),
+            (
+                "Install Nilix OS - Server & Minimal CLI (Offline)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
+            ),
+            (
+                "Nilix OS Rescue & Repair Shell (Live CLI / Chroot / Fsck)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.mode=recovery{extra}",
+            ),
+            (
+                "Nilix OS Live (Kernel Selftest Mode)",
+                f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+            ),
+        ]
+    elif iso_flavor == "workstation-gnome":
+        entries = [
+            (
+                "Try or Install Nilix OS Workstation (Live GNOME 48 + Rescue)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.live_desktop=1 nilix.desktop=gnome nilix.install=glibc-gnome{extra}",
+            ),
+            (
+                "Install Nilix OS - GNOME Shell 48 Workstation (Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-gnome{extra}",
+            ),
+            (
+                "Install Nilix OS - Server & Minimal CLI (Offline)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
+            ),
+            (
+                "Nilix OS Rescue & Repair Shell (Live CLI / Chroot / Fsck)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.mode=recovery{extra}",
+            ),
+            (
+                "Nilix OS Live (Kernel Selftest Mode)",
+                f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+            ),
+        ]
+    elif iso_flavor == "kde-plasma":
+        entries = [
+            (
+                "Try or Install Nilix OS KDE Plasma 6 (Live KDE + Rescue)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.live_desktop=1 nilix.desktop=kde nilix.install=glibc-kde{extra}",
+            ),
+            (
+                "Install Nilix OS - KDE Plasma 6 Desktop (Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-kde{extra}",
+            ),
+            (
+                "Install Nilix OS - Server & Minimal CLI (Offline)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
+            ),
+            (
+                "Nilix OS Rescue & Repair Shell (Live CLI / Chroot / Fsck)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.mode=recovery{extra}",
+            ),
+            (
+                "Nilix OS Live (Kernel Selftest Mode)",
+                f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+            ),
+        ]
+    elif iso_flavor == "server-cli":
+        entries = [
+            (
+                "Nilix OS Server & Rescue Live CLI (Default Shell + Tools)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init{extra}",
+            ),
+            (
+                "Install Nilix OS - Server & Minimal CLI (Offline)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
+            ),
+            (
+                "Nilix OS Rescue & Repair Shell (Recovery Mode)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.mode=recovery{extra}",
+            ),
+            (
+                "Nilix OS Live (Kernel Selftest Mode)",
+                f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+            ),
+        ]
+    elif has_live_desktop:
         entries = [
             (
                 "Try or Install Nilix OS (Live Wayland Desktop + GUI)",
@@ -836,18 +973,32 @@ def _sha256_file_stream(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_live_desktop_ext2(
+def build_live_desktop_image(
     tarball_path: Path,
-    out_ext2: Path,
+    live_dir: Path,
     build_epoch: int,
-) -> None:
-    """Pack a GNU/glibc Wayland rootfs tarball into a read-only Ext2 image for
-    instant Ubuntu/Fedora-style Live Desktop ISO boot (ISO9660 -> loop0 ->
-    Ext2 RO + tmpfs OverlayFS -> Weston + floating Wayland GUI Installer)."""
+    fmt: str = "auto",
+) -> tuple[str, Path]:
+    """Pack a GNU/glibc Wayland/GNOME/KDE rootfs tarball into a read-only Live
+    image for Fedora-style Live Desktop ISO boot (ISO9660 -> loop0 ->
+    SquashFS/Ext2 RO + tmpfs OverlayFS -> Desktop + Welcome/Installer/Rescue Hub).
+
+    When `fmt == "auto"`, uses gzip-compressed SquashFS v4.0 (`/live/desktop.sqfs`)
+    if `mksquashfs` is available on PATH (keeping multi-edition ISOs well below
+    GitHub Releases' 2.0 GiB asset limit), falling back to `/live/desktop.ext2`.
+    """
     import tarfile
 
+    if fmt not in LIVE_DESKTOP_FORMATS:
+        raise ValueError(f"unsupported live desktop format {fmt!r}")
+
+    mksquashfs = shutil.which("mksquashfs")
+    use_squashfs = fmt == "squashfs" or (fmt == "auto" and mksquashfs is not None)
+    if use_squashfs and not mksquashfs:
+        raise FileNotFoundError("mksquashfs (squashfs-tools) is required for --live-desktop-format squashfs")
+
     mke2fs = shutil.which("mke2fs") or "/sbin/mke2fs"
-    if not Path(mke2fs).exists():
+    if not use_squashfs and not Path(mke2fs).exists():
         raise FileNotFoundError("mke2fs is required to build /live/desktop.ext2")
 
     with tempfile.TemporaryDirectory(prefix="nilix-live-desktop-stage-") as td:
@@ -870,6 +1021,11 @@ def build_live_desktop_ext2(
                     numeric_owner=False,
                     filter="fully_trusted",
                 )
+
+        # Strip installed-disk sentinel from Live Desktop image so tools recognize Live mode
+        installed_sentinel = stage / "etc/nilix-installed"
+        if installed_sentinel.exists() or installed_sentinel.is_symlink():
+            installed_sentinel.unlink()
 
         # Ensure mountpoints exist inside the read-only lower layer
         for rel in ("dev", "dev/pts", "dev/shm", "proc", "sys", "boot", "run", "run/live-iso", "tmp", "var/log"):
@@ -969,11 +1125,16 @@ def build_live_desktop_ext2(
             "export MOZ_ENABLE_WAYLAND=1\n"
             "export NO_AT_BRIDGE=1\n"
             "export PYTHONDONTWRITEBYTECODE=1\n"
-            "mount -n -t tmpfs -o size=256M tmpfs /tmp 2>/dev/null || true\n"
-            'mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig\n'
-            'chmod 0700 "$XDG_RUNTIME_DIR"\n'
+            "mount -n -t tmpfs -o size=512M tmpfs /tmp 2>/dev/null || true\n"
+            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
+            "chmod 1777 /tmp /dev/shm 2>/dev/null || true\n"
+            'mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig /tmp/.X11-unix /root/.config /root/.local/share /root/.cache\n'
+            'chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp/.X11-unix\n'
             "if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then\n"
             "    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "if [ ! -f /usr/share/mime/mime.cache ] && [ -x /usr/bin/update-mime-database ]; then\n"
+            "    /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || true\n"
             "fi\n"
             "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:64\n"
             "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:65\n"
@@ -992,15 +1153,16 @@ def build_live_desktop_ext2(
             "fi\n"
             "if [ \"$DESKTOP_CHOICE\" = \"gnome\" ] && [ -x /usr/bin/gnome-shell ]; then\n"
             "    export XDG_RUNTIME_DIR=/run/user/0 XDG_SESSION_TYPE=wayland XDG_SESSION_ID=1 XDG_SEAT=seat0 XDG_VTNR=1 XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=memory\n"
+            "    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER\n"
             "    mkdir -p \"$XDG_RUNTIME_DIR\" && chmod 0700 \"$XDG_RUNTIME_DIR\"\n"
             "    rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
             "    dbus-daemon --system --fork\n"
             "    /usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
             "    LPID=$!\n"
-            "    i=0; while [ \"$i\" -lt 30 ] && ! grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n"
+            "    i=0; while [ \"$i\" -lt 100 ] && ! grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n"
             "    dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1 &\n"
             "    WPID=$!\n"
-            "    i=0; while [ ! -S \"$XDG_RUNTIME_DIR/wayland-0\" ] && [ \"$i\" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done\n"
+            "    i=0; while [ ! -S \"$XDG_RUNTIME_DIR/wayland-0\" ] && [ \"$i\" -lt 360 ]; do sleep 0.25; i=$((i + 1)); done\n"
             "    if [ -S \"$XDG_RUNTIME_DIR/wayland-0\" ]; then\n"
             "        echo \"[nilix-live-desktop] Wayland display wayland-0 ready (GNOME Shell 48)\"\n"
             "        sleep 2.0\n"
@@ -1017,11 +1179,11 @@ def build_live_desktop_ext2(
             "    dbus-daemon --system --fork\n"
             "    /usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
             "    LPID=$!\n"
-            "    i=0; while [ \"$i\" -lt 30 ] && ! grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n"
+            "    i=0; while [ \"$i\" -lt 100 ] && ! grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n"
             "    dbus-run-session -- sh -c '\n"
             "        kwin_wayland --drm --no-lockscreen --socket=wayland-0 >/var/log/kwin.log 2>&1 &\n"
             "        KWP=$!\n"
-            "        i=0; while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 60 ]; do sleep 0.25; i=$((i + 1)); done\n"
+            "        i=0; while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 360 ]; do sleep 0.25; i=$((i + 1)); done\n"
             "        if [ -S /run/user/0/wayland-0 ]; then\n"
             "            echo \"[nilix-live-desktop] Wayland display wayland-0 ready (KDE Plasma 6)\"\n"
             "            WAYLAND_DISPLAY=wayland-0 plasmashell --no-respawn >/var/log/plasmashell.log 2>&1 &\n"
@@ -1063,9 +1225,41 @@ def build_live_desktop_ext2(
         os.chmod(launcher, 0o755)
         _set_tree_mtime(stage, build_epoch)
 
-        # Size Ext2 image conservatively (content + 160 MiB metadata/slack, 4 MiB aligned)
+        live_dir.mkdir(parents=True, exist_ok=True)
+        if use_squashfs:
+            assert mksquashfs is not None
+            out_sqfs = live_dir / "desktop.sqfs"
+            if out_sqfs.exists():
+                out_sqfs.unlink()
+            env = {
+                **os.environ,
+                "SOURCE_DATE_EPOCH": str(build_epoch),
+                "TZ": "UTC",
+            }
+            subprocess.run(
+                [
+                    mksquashfs,
+                    str(stage),
+                    str(out_sqfs),
+                    "-comp",
+                    "gzip",
+                    "-b",
+                    "131072",
+                    "-no-xattrs",
+                    "-all-root",
+                    "-noappend",
+                    "-quiet",
+                ],
+                check=True,
+                env=env,
+            )
+            os.chmod(out_sqfs, 0o644)
+            os.utime(out_sqfs, (build_epoch, build_epoch))
+            return ("squashfs", out_sqfs)
+
+        # Fallback: size Ext2 image conservatively (content + 160 MiB metadata/slack, 4 MiB aligned)
+        out_ext2 = live_dir / "desktop.ext2"
         size_mib = max(256, ((total_bytes // (1024 * 1024)) + 160 + 3) & ~3)
-        out_ext2.parent.mkdir(parents=True, exist_ok=True)
         with out_ext2.open("wb") as f:
             f.truncate(size_mib * 1024 * 1024)
         env = os.environ.copy()
@@ -1089,6 +1283,7 @@ def build_live_desktop_ext2(
         )
         os.chmod(out_ext2, 0o644)
         os.utime(out_ext2, (build_epoch, build_epoch))
+        return ("ext2", out_ext2)
 
 
 def build_live_iso(
@@ -1102,11 +1297,22 @@ def build_live_iso(
     extra_iso_dir: Path | None = None,
     payload_dir: Path | None = None,
     live_desktop_rootfs: Path | None = None,
+    live_desktop_format: str = "auto",
+    iso_flavor: str = "standard",
     reuse_prebuilt_dist: bool = False,
     extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
     version: str = DEFAULT_VERSION,
 ) -> dict[str, object]:
     ver = validate_release_version(version)
+    if iso_flavor not in ISO_FLAVORS:
+        raise ValueError(f"unsupported iso_flavor {iso_flavor!r} (expected one of {ISO_FLAVORS})")
+    if live_desktop_format not in LIVE_DESKTOP_FORMATS:
+        raise ValueError(
+            f"unsupported live_desktop_format {live_desktop_format!r} "
+            f"(expected one of {LIVE_DESKTOP_FORMATS})"
+        )
+    if iso_flavor in ("all-in-one", "workstation-gnome", "kde-plasma") and live_desktop_rootfs is None:
+        raise ValueError(f"--iso-flavor {iso_flavor} requires --live-desktop-rootfs")
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"
     for req in (efi_bin, kernel_elf):
@@ -1149,6 +1355,7 @@ def build_live_iso(
                 timeout_secs,
                 extra_cmdline,
                 has_live_desktop=(live_desktop_rootfs is not None),
+                iso_flavor=iso_flavor,
             ),
             encoding="utf-8",
         )
@@ -1158,8 +1365,9 @@ def build_live_iso(
         (iso_root / "loader").mkdir()
         shutil.copyfile(cfg_file, iso_root / "loader/nilix.cfg")
         (iso_root / "README.txt").write_text(
-            f"Nilix OS {ver} x86_64 UEFI Live ISO\n"
-            "Boot under UEFI firmware (OVMF / physical UEFI x86_64).\n",
+            f"Nilix OS {ver} x86_64 UEFI Live ISO ({iso_flavor})\n"
+            "Boot under UEFI firmware (OVMF / physical UEFI x86_64).\n"
+            "Includes built-in System Rescue & Repair tools and Live CLI Shell.\n",
             encoding="utf-8",
         )
         if extra_iso_dir is not None and extra_iso_dir.is_dir():
@@ -1219,13 +1427,17 @@ def build_live_iso(
                     f"payload_dir {payload_dir} contains no *.tar.gz rootfs artifacts"
                 )
 
+        actual_live_fmt: str | None = None
         if live_desktop_rootfs is not None:
             if not live_desktop_rootfs.is_file():
                 raise FileNotFoundError(
                     f"live_desktop_rootfs does not exist: {live_desktop_rootfs}"
                 )
-            build_live_desktop_ext2(
-                live_desktop_rootfs, iso_root / "live/desktop.ext2", build_epoch
+            actual_live_fmt, _live_img_path = build_live_desktop_image(
+                live_desktop_rootfs,
+                iso_root / "live",
+                build_epoch,
+                fmt=live_desktop_format,
             )
 
         efi_img = iso_root / "efiboot.img"
@@ -1237,6 +1449,8 @@ def build_live_iso(
         sha256 = _sha256_file_stream(out_iso)
         return {
             "version": ver,
+            "iso_flavor": iso_flavor,
+            "live_desktop_format": actual_live_fmt,
             "iso": str(out_iso),
             "iso_bytes": out_iso.stat().st_size,
             "initramfs_bytes": initramfs_cpio.stat().st_size,
@@ -1279,7 +1493,19 @@ def main() -> int:
         "--live-desktop-rootfs",
         type=Path,
         default=None,
-        help="Optional GNU/glibc Wayland *-rootfs.tar.gz to pack into ISO9660 /live/desktop.ext2 for Ubuntu/Fedora-style Live Weston Desktop + GUI Installer boot",
+        help="Optional GNU/glibc desktop *-rootfs.tar.gz to pack into ISO9660 /live/desktop.{sqfs,ext2} for Fedora-style Live Desktop + Installer + Rescue boot",
+    )
+    parser.add_argument(
+        "--live-desktop-format",
+        choices=LIVE_DESKTOP_FORMATS,
+        default="auto",
+        help="Live desktop container format (auto prefers gzip SquashFS /live/desktop.sqfs when mksquashfs is available, else /live/desktop.ext2)",
+    )
+    parser.add_argument(
+        "--iso-flavor",
+        choices=ISO_FLAVORS,
+        default="standard",
+        help="Fedora-style ISO boot menu flavor (standard, all-in-one, workstation-gnome, kde-plasma, server-cli)",
     )
     parser.add_argument(
         "--manifest",
@@ -1301,6 +1527,8 @@ def main() -> int:
         extra_iso_dir=args.extra_iso_dir,
         payload_dir=args.payload_dir,
         live_desktop_rootfs=args.live_desktop_rootfs,
+        live_desktop_format=args.live_desktop_format,
+        iso_flavor=args.iso_flavor,
         reuse_prebuilt_dist=args.dist is not None,
         version=args.version,
     )

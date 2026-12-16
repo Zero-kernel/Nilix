@@ -1,7 +1,7 @@
 # Performance measurements
 
 `make test-perf` and the legacy `perf_regression_test.sh` entrypoint now run
-`perf_baseline.py` with the dedicated BusyBox guest. The eight workloads must
+`perf_baseline.py` with the dedicated BusyBox guest. The ten workloads must
 all produce positive integer measurements with the expected units. Duplicate,
 unknown or malformed metric records are rejected; thresholds must be finite and
 non-negative. Invalid inputs never overwrite a baseline. Boot-only logs or

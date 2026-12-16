@@ -2134,9 +2134,18 @@ impl Drop for DrmClientInode {
         let wk = kernel_core::wait_key::WaitKey::DrmClient(self.owner_id);
         kernel_core::wait_key::notify_wait_key(wk);
         kernel_core::epoll::detach_watches_for_wait_key_end(wk, false);
-        let (ranges, count) = destroy_drm_client_serialized(self.owner_id);
-        for &(off, size) in &ranges[..count] {
-            invalidate_drm_dumb_pages(off, size);
+        // Drain reclaimed dumb-buffer/FB ranges in small stack-friendly batches
+        // (512 bytes on stack instead of 16 KiB) with zero heap allocation so
+        // close stays OOM-safe and never risks kernel/AP-idle stack overflow.
+        let mut batch = [(0u64, 0u64); 32];
+        loop {
+            let (count, has_more) = destroy_drm_client_serialized_batch(self.owner_id, &mut batch);
+            for &(off, size) in &batch[..count] {
+                invalidate_drm_dumb_pages(off, size);
+            }
+            if !has_more {
+                break;
+            }
         }
     }
 }
@@ -2664,12 +2673,7 @@ pub(crate) fn schedule_drm_page_flip(
 
 /// Silently cancel any pending flip owned by `owner_id` and reclaim its DRM
 /// buffers/framebuffers atomically under `DRM_MODESET_LOCK` on final FD close.
-fn destroy_drm_client_serialized(
-    owner_id: u64,
-) -> (
-    [(u64, u64); drivers::drm_virtio_gpu::DrmKmsDevice::MAX_CLOSE_RANGES],
-    usize,
-) {
+fn destroy_drm_client_serialized_batch(owner_id: u64, out: &mut [(u64, u64)]) -> (usize, bool) {
     let _modeset = DRM_MODESET_LOCK.lock();
     complete_pending_flip_locked();
     let cancelled = {
@@ -2683,7 +2687,7 @@ fn destroy_drm_client_serialized(
         }
     };
     drop(cancelled);
-    drivers::drm_virtio_gpu::with_drm_device(|drm| drm.destroy_all_for_owner(owner_id))
+    drivers::drm_virtio_gpu::with_drm_device(|drm| drm.destroy_batch_for_owner(owner_id, out))
 }
 
 /// Transactional `read`/`readv` for `/dev/dri/card0` DRM event queues:

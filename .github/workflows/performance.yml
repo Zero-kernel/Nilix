@@ -53,7 +53,7 @@ jobs:
       # Shared runners do not provide comparable absolute timing. Boot failures,
       # missing/zero metrics and malformed units still fail; timings are evidence,
       # not a regression verdict against a baseline from a different host CPU.
-      - name: Measure all eight guest workloads
+      - name: Measure all ten guest workloads
         shell: bash
         run: |
           set -o pipefail

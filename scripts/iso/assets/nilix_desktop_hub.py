@@ -300,6 +300,34 @@ def find_offline_payload(edition: str) -> str | None:
     return None
 
 
+def is_live_environment() -> bool:
+    """Return True when running from Live ISO media rather than an installed disk."""
+    if os.path.islink("/etc"):
+        return False
+    try:
+        if "root=live" in Path("/proc/cmdline").read_text(encoding="utf-8").split():
+            return True
+    except OSError:
+        pass
+    return Path("/run/live-iso/payload").is_dir() or Path("/cdrom/payload").is_dir()
+
+
+def detect_default_edition() -> str:
+    valid_ids = {ed[0] for ed in EDITIONS}
+    try:
+        for tok in Path("/proc/cmdline").read_text(encoding="utf-8").split():
+            if tok.startswith("nilix.install="):
+                cand = tok.split("=", 1)[1].strip()
+                if cand in valid_ids:
+                    return cand
+    except OSError:
+        pass
+    for ed_id, *_ in EDITIONS:
+        if find_offline_payload(ed_id) is not None:
+            return ed_id
+    return "glibc-wayland"
+
+
 def discover_disks() -> list[dict[str, object]]:
     disks: list[dict[str, object]] = []
     sys_block = Path("/sys/block")
@@ -418,7 +446,7 @@ class NilixDesktopHub(Gtk.Window):
         self.header.pack_start(self.home_btn)
 
         # Installer state
-        self.selected_edition = "glibc-wayland"
+        self.selected_edition = detect_default_edition()
         self.disks = discover_disks()
         self.selected_disk = str(self.disks[0]["path"]) if self.disks else ""
         self.hostname_val = "nilix"
@@ -494,23 +522,25 @@ class NilixDesktopHub(Gtk.Window):
             True,
             0,
         )
-        cards.pack_start(
-            self._make_welcome_card(
-                "/usr/share/nilix/icons/install.png",
-                "UEFI INSTALLER",
-                "card-badge-install",
-                "Install to Hard Drive",
+        install_card = self._make_welcome_card(
+            "/usr/share/nilix/icons/install.png",
+            "UEFI INSTALLER" if is_live_environment() else "INSTALLED SYSTEM",
+            "card-badge-install",
+            "Install to Hard Drive",
+            (
                 "Launch the graphical UEFI installer to partition GPT + FAT32 ESP + Ext3 JBD2, "
-                "install GNU/glibc 2.41 Desktop or Workstation, and boot straight into GUI.",
-                "Install Nilix OS...",
-                "btn-primary",
-                lambda *_: self.show_page("installer"),
-                highlight=True,
+                "install GNU/glibc 2.41 Desktop or Workstation, and boot straight into GUI."
+                if is_live_environment()
+                else "You are currently booted from an installed Nilix OS disk. "
+                "To install onto a new drive, boot from a Nilix OS Live ISO."
             ),
-            True,
-            True,
-            0,
+            "Install Nilix OS..." if is_live_environment() else "Boot Live ISO to Install",
+            "btn-primary" if is_live_environment() else "btn-subtle",
+            lambda *_: self.show_page("installer"),
+            highlight=is_live_environment(),
+            enabled=is_live_environment(),
         )
+        cards.pack_start(install_card, True, True, 0)
         cards.pack_start(
             self._make_welcome_card(
                 "/usr/share/nilix/icons/rescue.png",
@@ -540,10 +570,11 @@ class NilixDesktopHub(Gtk.Window):
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         quick_apps = [
-            ("Firefox Browser", ["/usr/bin/firefox-esr"]),
+            ("Firefox Browser", ["/usr/bin/firefox-nilix"]),
             ("Files (PCManFM)", ["/usr/bin/pcmanfm", "/"]),
             ("Text Editor", ["/usr/bin/mousepad"]),
             ("System Monitor", ["/usr/bin/lxtask"]),
+            ("Terminal (Konsole)", ["/usr/bin/konsole"]),
             ("Terminal (Foot)", ["/usr/bin/foot"]),
         ]
         for label, cmd in quick_apps:
@@ -567,6 +598,7 @@ class NilixDesktopHub(Gtk.Window):
         btn_class: str,
         callback,
         highlight: bool = False,
+        enabled: bool = True,
     ) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         box.get_style_context().add_class("card-highlight" if highlight else "card")
@@ -599,6 +631,7 @@ class NilixDesktopHub(Gtk.Window):
 
         btn = Gtk.Button(label=btn_label)
         btn.get_style_context().add_class(btn_class)
+        btn.set_sensitive(enabled)
         btn.connect("clicked", callback)
         box.pack_end(btn, False, False, 0)
         return box

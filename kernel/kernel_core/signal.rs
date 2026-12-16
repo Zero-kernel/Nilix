@@ -134,6 +134,7 @@ impl Signal {
     pub const SIGTTOU: Signal = Signal(22); // Background write to tty
     pub const SIGURG: Signal = Signal(23); // Urgent condition on socket (POSIX/Linux default: Ignore)
     pub const SIGWINCH: Signal = Signal(28); // Terminal window size change
+    pub const SIGSYS: Signal = Signal(31); // Bad system call (seccomp-BPF SECCOMP_RET_TRAP)
 
     /// First real-time signal number (Linux x86_64 `SIGRTMIN`).
     pub const SIGRTMIN: u8 = 32;
@@ -232,6 +233,9 @@ pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;
 pub const BUS_ADRERR: i32 = 2;
 
+/// Linux x86-64 `SIGSYS` `si_code` value for seccomp-BPF `SECCOMP_RET_TRAP`.
+pub const SYS_SECCOMP: i32 = 1;
+
 /// Compact kernel representation of a signal's `siginfo_t` payload.
 /// `signo == 0` marks an empty slot in [`RtSigQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +329,36 @@ impl SigInfo {
         Self::for_fault(Signal::SIGTRAP, code, trap_addr)
     }
 
+    /// Construct `_sigsys` metadata for a synchronous `SIGSYS` (`SYS_SECCOMP`)
+    /// delivered by `SECCOMP_RET_TRAP`.
+    ///
+    /// Wire layout (Linux x86-64 `siginfo_t._sifields._sigsys`):
+    /// - `si_signo = SIGSYS (31)`
+    /// - `si_errno = SECCOMP_RET_DATA` (16-bit trap payload)
+    /// - `si_code  = SYS_SECCOMP (1)`
+    /// - `si_call_addr` (`addr`, bytes `16..24`) = post-`syscall` user RIP
+    /// - `si_syscall` (`value as u32`, bytes `24..28`) = trapped syscall number
+    /// - `si_arch` (`(value >> 32) as u32`, bytes `28..32`) = `AUDIT_ARCH_X86_64`
+    #[inline]
+    pub const fn for_seccomp(errno: i32, call_addr: u64, syscall_nr: i32, arch: u32) -> Self {
+        Self {
+            signo: Signal::SIGSYS.0 as i32,
+            errno,
+            code: SYS_SECCOMP,
+            pid: 0,
+            uid: 0,
+            value: (syscall_nr as u32 as u64) | ((arch as u64) << 32),
+            addr: call_addr,
+        }
+    }
+
+    /// True when this record uses the Linux `_sigsys` union layout
+    /// (`si_call_addr` at `16..24`, `si_syscall` at `24..28`, `si_arch` at `28..32`).
+    #[inline]
+    pub const fn is_sigsys_layout(&self) -> bool {
+        self.signo == 31 && self.code == SYS_SECCOMP
+    }
+
     /// True when this record uses the Linux `_sigfault` union layout
     /// (`si_addr` at bytes `16..24`) instead of `_rt`/`_kill` (`si_pid`/`si_uid`/`si_value`).
     #[inline]
@@ -346,7 +380,11 @@ impl SigInfo {
         out[4..8].copy_from_slice(&self.errno.to_ne_bytes());
         out[8..12].copy_from_slice(&self.code.to_ne_bytes());
         // Bytes 12..16: 4-byte alignment pad before `_sifields` on x86_64.
-        if self.is_sigfault_layout() {
+        if self.is_sigsys_layout() {
+            out[16..24].copy_from_slice(&self.addr.to_ne_bytes());
+            out[24..28].copy_from_slice(&(self.value as u32).to_ne_bytes());
+            out[28..32].copy_from_slice(&((self.value >> 32) as u32).to_ne_bytes());
+        } else if self.is_sigfault_layout() {
             out[16..24].copy_from_slice(&self.addr.to_ne_bytes());
         } else {
             out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
@@ -3183,6 +3221,32 @@ pub fn run_signal_self_test() {
 fn sigurg_default_ignore_and_fault_siginfo() {
     assert_eq!(default_action(Signal::SIGURG), SignalAction::Ignore);
     assert_eq!(signal_name(Signal::SIGURG), "SIGURG");
+    assert_eq!(default_action(Signal::SIGSYS), SignalAction::Terminate);
+    assert_eq!(signal_name(Signal::SIGSYS), "SIGSYS");
+    let sys_si = SigInfo::for_seccomp(7, 0x7fff_1234_5678, 257, 0xc000_003e);
+    assert!(sys_si.is_sigsys_layout());
+    assert!(!sys_si.is_sigfault_layout());
+    let mut sys_wire = [0xffu8; 128];
+    sys_si.write_wire_bytes(&mut sys_wire);
+    assert_eq!(i32::from_ne_bytes(sys_wire[0..4].try_into().unwrap()), 31);
+    assert_eq!(i32::from_ne_bytes(sys_wire[4..8].try_into().unwrap()), 7);
+    assert_eq!(
+        i32::from_ne_bytes(sys_wire[8..12].try_into().unwrap()),
+        SYS_SECCOMP
+    );
+    assert_eq!(
+        u64::from_ne_bytes(sys_wire[16..24].try_into().unwrap()),
+        0x7fff_1234_5678
+    );
+    assert_eq!(
+        i32::from_ne_bytes(sys_wire[24..28].try_into().unwrap()),
+        257
+    );
+    assert_eq!(
+        u32::from_ne_bytes(sys_wire[28..32].try_into().unwrap()),
+        0xc000_003e
+    );
+    assert!(sys_wire[32..].iter().all(|&b| b == 0));
     let si = SigInfo::for_fault(Signal::SIGSEGV, SEGV_MAPERR, 0x1234_5000);
     assert_eq!(si.signo, Signal::SIGSEGV.as_i32());
     assert_eq!(si.code, SEGV_MAPERR);
@@ -3345,6 +3409,7 @@ pub fn signal_name(signal: Signal) -> &'static str {
         22 => "SIGTTOU",
         23 => "SIGURG",
         28 => "SIGWINCH",
+        31 => "SIGSYS",
         _ => "SIG???",
     }
 }

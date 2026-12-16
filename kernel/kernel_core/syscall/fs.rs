@@ -6464,8 +6464,9 @@ pub(super) fn sys_fsync(fd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResu
     Ok(0)
 }
 
-/// fdatasync(2): identical to fsync under write-through, where metadata commits
-/// before write() returns.
+/// fdatasync(2): durably flush file data and retrieval-critical metadata (size /
+/// block map) without forcing non-essential timestamp-only journal transactions
+/// on in-place overwrites (Linux `ext4_sync_file(datasync=1)` semantics).
 pub(super) fn sys_fdatasync(fd: i32, entry_proc: Option<&ProcessArc>) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
@@ -6474,7 +6475,7 @@ pub(super) fn sys_fdatasync(fd: i32, entry_proc: Option<&ProcessArc>) -> Syscall
     if let Some(res) = try_fsync_fast_path(fd, entry_proc) {
         return res;
     }
-    (durability_callbacks()?.fsync)(fd)?;
+    (durability_callbacks()?.fdatasync)(fd)?;
     Ok(0)
 }
 

@@ -22,9 +22,18 @@ fn main() {
         "use core::sync::atomic::",
         "use loom::sync::atomic::",
     );
+    replace_once(
+        &mut source,
+        "impl WakeHintRing {\n    const fn new()",
+        "impl WakeHintRing {\n    fn new()",
+    );
     replace_once(&mut source, "    const fn new()", "    fn new()");
     replace_once(&mut source, "    pub const fn new()", "    pub fn new()");
     for (from, to) in [
+        (
+            "[const { AtomicUsize::new(0) }; WAKE_HINT_SLOTS]",
+            "core::array::from_fn(|_| AtomicUsize::new(0))",
+        ),
         (
             "[const { AtomicU8::new(NO_QUEUE) }; PIDS]",
             "core::array::from_fn(|_| AtomicU8::new(NO_QUEUE))",
@@ -32,6 +41,10 @@ fn main() {
         (
             "[const { Line(AtomicU64::new(0)) }; CPUS]",
             "core::array::from_fn(|_| Line(AtomicU64::new(0)))",
+        ),
+        (
+            "[const { Line(WakeHintRing::new()) }; CPUS]",
+            "core::array::from_fn(|_| Line(WakeHintRing::new()))",
         ),
         (
             "[const { [const { AtomicU64::new(0) }; CPUS] }; CPUS]",

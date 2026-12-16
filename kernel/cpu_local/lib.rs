@@ -195,6 +195,11 @@ pub const SCHED_FLAG_LAZY_RESCHED: u8 = 1 << 5;
 /// `syscall_return_is_idle()` detects pending softirqs on THIS CPU without
 /// cross-CPU false clears or an extra cache-line load.
 pub const SCHED_FLAG_SOFTIRQ_PENDING: u8 = 1 << 6;
+/// Linux-style wakeup preemption pending: at least one blocked task transitioned
+/// `Blocked -> Ready` on an IPC/wait-queue wakeup and should trigger targeted
+/// `wait_kick::kick_published()` (local `need_resched` + remote `Reschedule` IPI)
+/// at the next lock-free scheduling boundary (syscall return / deferred drain).
+pub const SCHED_FLAG_WAKE_PREEMPT: u8 = 1 << 7;
 
 /// LAPIC ID to CPU index mapping table.
 ///

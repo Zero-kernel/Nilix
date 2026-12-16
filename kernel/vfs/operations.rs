@@ -3267,7 +3267,10 @@ impl Vfs {
                 return Ok(());
             }
             "ext2" | "ext3" | "ext4" => {
-                let mut ext_opts = crate::ext2::Ext2MountOptions::default();
+                let mut ext_opts = crate::ext2::Ext2MountOptions {
+                    async_commit: true,
+                    ..crate::ext2::Ext2MountOptions::default()
+                };
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         match tok {
@@ -3284,6 +3287,8 @@ impl Vfs {
                             "nobarrier" | "barrier=0" => ext_opts.nobarrier = true,
                             "barrier" | "barrier=1" => ext_opts.nobarrier = false,
                             "nojournal" | "noload" => ext_opts.nojournal = true,
+                            "journal_async_commit" => ext_opts.async_commit = true,
+                            "noasync_commit" | "sync" => ext_opts.async_commit = false,
                             _ => return Err(SyscallError::EINVAL),
                         }
                     }
