@@ -84,41 +84,108 @@ pub fn timeout_leaked_count() -> usize {
 // `budget=50000000 left=50000000 spent=0`), so nothing observed here shows this
 // guest moving RDTSC backwards; the deadline only added a clock assumption.
 //
-// The watchdog kept instead is a monotonic *no-progress* iteration budget: only
-// polls that produced no completion are charged, and 50M of them is ~15s of
-// wall time under TCG (the CI configuration) and ~0.5s on native hardware,
-// where the device is correspondingly faster.
+// The watchdog kept below uses a wall-clock monotonic deadline (30s, matching
+// Linux `virtio_blk` / `BLK_DEFAULT_SG_TIMEOUT`) whenever the kernel registers
+// a hardware monotonic clocksource (`register_monotonic_ns_clock`). On fast KVM
+// cloud VMs, 50M `PAUSE` spins expire in ~150-300 ms — far shorter than a
+// healthy host `fdatasync()` on cloud SSDs when mounting a freshly written disk
+// image. When no clocksource is registered (hosted unit tests or early boot),
+// it falls back to the monotonic 50M no-progress iteration budget.
 const REQUEST_WAIT_MAX_SPINS: u32 = 50_000_000;
 
+/// Wall-clock timeout for a synchronous VirtIO block request (30 seconds),
+/// matching Linux's default `virtio_blk` request timeout.
+const REQUEST_WAIT_TIMEOUT_NS: u64 = 30_000_000_000;
+
+/// Poll iterations between monotonic clock reads so hot I/O paths do not pay a
+/// clock read on every spin iteration (must be a power of two).
+const REQUEST_WAIT_CLOCK_CHECK_STRIDE: u64 = 4096;
+
+/// Hard upper bound on spin iterations even if a registered clocksource were to
+/// stall completely, preventing an unbounded wait.
+const REQUEST_WAIT_CLOCK_SAFETY_MAX_SPINS: u64 = 10_000_000_000;
+
+/// Hardware-backed monotonic nanosecond clock callback registered by the kernel
+/// prior to `block::init()`.
+pub type MonotonicNsClock = fn() -> u64;
+
+static MONOTONIC_NS_CLOCK: spin::Once<MonotonicNsClock> = spin::Once::new();
+
+/// Register the kernel's monotonic nanosecond clocksource (HPET / calibrated
+/// invariant TSC) so synchronous VirtIO block waits enforce a real wall-clock
+/// timeout independent of host CPU speed.
+pub fn register_monotonic_ns_clock(clock: MonotonicNsClock) {
+    MONOTONIC_NS_CLOCK.call_once(|| clock);
+}
+
 /// Monotonic no-progress budget for one synchronous request wait.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct RequestWait {
-    spins_left: u32,
+    spins_spent: u64,
+    clock: Option<MonotonicNsClock>,
+    start_ns: u64,
+    expired: bool,
 }
 
 impl RequestWait {
     fn start() -> Self {
+        match MONOTONIC_NS_CLOCK.get().copied() {
+            Some(clock) => Self::start_with_clock(clock),
+            None => Self {
+                spins_spent: 0,
+                clock: None,
+                start_ns: 0,
+                expired: false,
+            },
+        }
+    }
+
+    fn start_with_clock(clock: MonotonicNsClock) -> Self {
         Self {
-            spins_left: REQUEST_WAIT_MAX_SPINS,
+            spins_spent: 0,
+            clock: Some(clock),
+            start_ns: clock(),
+            expired: false,
         }
     }
 
     /// Account one poll iteration; `false` once the budget is spent.
     #[inline]
     fn spend(&mut self) -> bool {
-        self.spins_left = self.spins_left.saturating_sub(1);
-        self.spins_left > 0
+        if self.expired {
+            return false;
+        }
+        self.spins_spent = self.spins_spent.saturating_add(1);
+        if let Some(clock) = self.clock {
+            if (self.spins_spent & (REQUEST_WAIT_CLOCK_CHECK_STRIDE - 1)) == 0 {
+                if clock().saturating_sub(self.start_ns) >= REQUEST_WAIT_TIMEOUT_NS {
+                    self.expired = true;
+                    return false;
+                }
+            }
+            if self.spins_spent >= REQUEST_WAIT_CLOCK_SAFETY_MAX_SPINS {
+                self.expired = true;
+                return false;
+            }
+            true
+        } else {
+            if self.spins_spent >= REQUEST_WAIT_MAX_SPINS as u64 {
+                self.expired = true;
+                return false;
+            }
+            true
+        }
     }
 
     #[inline]
     fn expired(&self) -> bool {
-        self.spins_left == 0
+        self.expired
     }
 
     /// Poll iterations spent so far, for the expiration diagnostic.
     #[inline]
     fn spins_spent(&self) -> u32 {
-        REQUEST_WAIT_MAX_SPINS - self.spins_left
+        self.spins_spent.min(u32::MAX as u64) as u32
     }
 }
 
@@ -2632,6 +2699,43 @@ mod tests {
         // Request kind naming is part of the attribution contract.
         assert_eq!(request_op_name(true), "write");
         assert_eq!(request_op_name(false), "read");
+    }
+
+    #[test]
+    fn wait_clock_deadline_survives_high_spin_rate_and_expires_at_timeout() {
+        use core::sync::atomic::AtomicU64;
+
+        static MOCK_NOW_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
+        fn mock_clock() -> u64 {
+            MOCK_NOW_NS.load(Ordering::Relaxed)
+        }
+
+        MOCK_NOW_NS.store(1_000_000_000, Ordering::Relaxed);
+        let mut wait = RequestWait::start_with_clock(mock_clock);
+        assert!(!wait.expired());
+
+        // Simulate a fast KVM CPU spinning rapidly while a healthy host fsync
+        // takes 2 seconds (< 30s timeout): the wait must NOT expire.
+        MOCK_NOW_NS.store(3_000_000_000, Ordering::Relaxed);
+        for _ in 0..(REQUEST_WAIT_CLOCK_CHECK_STRIDE * 4) {
+            assert!(wait.spend());
+        }
+        assert!(!wait.expired());
+
+        // Advance past the 30-second timeout; the next stride boundary must
+        // expire deterministically and remain terminal.
+        MOCK_NOW_NS.store(1_000_000_000 + REQUEST_WAIT_TIMEOUT_NS, Ordering::Relaxed);
+        let mut expired_at = None;
+        for step in 1..=REQUEST_WAIT_CLOCK_CHECK_STRIDE {
+            if !wait.spend() {
+                expired_at = Some(step);
+                break;
+            }
+        }
+        assert!(expired_at.is_some());
+        assert!(wait.expired());
+        assert!(!wait.spend());
+        assert!(!wait_should_continue(true, false, wait.expired()));
     }
 
     /// Build a queue whose used ring lives in host memory, so the drain policy

@@ -18,6 +18,7 @@
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::any::Any;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use block::{BlockDevice, BlockError};
 use kernel_core::process::FileDescriptor;
@@ -743,18 +744,49 @@ struct ParsedInode {
     kind: SquashFsInodeKind,
 }
 
+/// Globally unique mount-ID counter for SquashFS Page Cache inode IDs.
+/// Top two bits are `11` (`3 << 62`), strictly disjoint from Ext2 (`00`),
+/// DRM (`01`), and RamFS (`10`).
+static NEXT_SQUASHFS_CACHE_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_squashfs_cache_mount_id() -> Result<u64, FsError> {
+    NEXT_SQUASHFS_CACHE_MOUNT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            let next = id.checked_add(1)?;
+            if next <= 0x3FFF_FFFF {
+                Some(next)
+            } else {
+                None
+            }
+        })
+        .map_err(|_| FsError::NoSpace)
+}
+
 /// Mounted SquashFS v4.0 read-only filesystem instance.
 pub struct SquashFs {
     fs_id: u64,
+    cache_mount_id: u64,
     dev: Arc<dyn BlockDevice>,
     sector_size: u64,
     dev_capacity: u64,
     sb: SquashFsSuper,
     meta_cache: Mutex<MetaCache>,
     dir_parents: Mutex<AdmittedMap<u64, (u64, u64)>>,
+    cached_inodes: Mutex<AdmittedMap<u64, ()>>,
     self_ref: Mutex<Option<Weak<SquashFs>>>,
     root_inode: Mutex<Option<Arc<SquashFsInode>>>,
     _mount_lease: BlockMountLease,
+}
+
+impl Drop for SquashFs {
+    fn drop(&mut self) {
+        let mut guard = self.cached_inodes.lock();
+        for (&cache_id, ()) in guard.iter() {
+            mm::PAGE_CACHE.retire_inode(cache_id);
+        }
+        guard.clear();
+    }
 }
 
 /// An immutable SquashFS v4.0 file, directory, symlink, or special inode.
@@ -793,14 +825,17 @@ impl SquashFs {
         let sb = SquashFsSuper::parse(&sb_raw, dev_capacity)?;
 
         let fs_id = crate::identity::allocate_fs_id()?;
+        let cache_mount_id = alloc_squashfs_cache_mount_id()?;
         let fs = Arc::try_new(Self {
             fs_id,
+            cache_mount_id,
             dev,
             sector_size,
             dev_capacity,
             sb,
             meta_cache: Mutex::new(MetaCache::new()),
             dir_parents: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
+            cached_inodes: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             self_ref: Mutex::new(None),
             root_inode: Mutex::new(None),
             _mount_lease: mount_lease,
@@ -1870,6 +1905,119 @@ impl Inode for SquashFsInode {
         Err(FsError::ReadOnly)
     }
 
+    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        match self.meta.kind {
+            SquashFsInodeKind::File { .. } => {}
+            SquashFsInodeKind::Dir { .. } => return Err(FsError::IsDir),
+            SquashFsInodeKind::Symlink { .. } | SquashFsInodeKind::Special => {
+                return Err(FsError::NotSupported);
+            }
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let cache_id = (3u64 << 62)
+            | ((fs.cache_mount_id & 0x3FFF_FFFF) << 32)
+            | (self.meta.ino & 0xFFFF_FFFF);
+        {
+            let mut cached = fs.cached_inodes.lock();
+            if !cached.contains_key(&cache_id) {
+                cached
+                    .try_insert(cache_id, ())
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
+        let fill = |page_entry: &mm::PageCacheEntry| -> Result<(), ()> {
+            #[cfg(not(any(test, feature = "host_harness")))]
+            {
+                let virt = (page_entry.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                    as *mut u8;
+                // SAFETY: `page_entry` owns a 4 KiB direct-mapped frame under its `io_lock`.
+                let dst = unsafe { core::slice::from_raw_parts_mut(virt, mm::PAGE_SIZE) };
+                dst.fill(0);
+                let offset = page_index.checked_mul(mm::PAGE_SIZE as u64).ok_or(())?;
+                let mut done = 0usize;
+                while done < mm::PAGE_SIZE {
+                    match self.read_at(offset + done as u64, &mut dst[done..]) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(_) => return Err(()),
+                    }
+                }
+            }
+            #[cfg(any(test, feature = "host_harness"))]
+            {
+                let _ = (page_entry, page_index);
+            }
+            Ok(())
+        };
+
+        let mut page = mm::page_cache::read_page(
+            cache_id,
+            page_index,
+            page_cache_owner,
+            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+            kernel_core::cgroup::uncharge_memory,
+            alloc_pfn,
+            fill,
+        );
+        if page.is_none() {
+            for _ in 0..4 {
+                if mm::PAGE_CACHE.stats().nr_dirty == 0 {
+                    break;
+                }
+                if kernel_core::bdi_flush::flush_dirty_for_reclaim() == 0 {
+                    break;
+                }
+                page = mm::page_cache::read_page(
+                    cache_id,
+                    page_index,
+                    page_cache_owner,
+                    |cgroup_id, bytes| {
+                        kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok()
+                    },
+                    kernel_core::cgroup::uncharge_memory,
+                    alloc_pfn,
+                    fill,
+                );
+                if page.is_some() {
+                    break;
+                }
+            }
+        }
+        if page.is_none() {
+            page = mm::page_cache::read_detached_page(
+                cache_id,
+                page_index,
+                page_cache_owner,
+                |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+                kernel_core::cgroup::uncharge_memory,
+                alloc_pfn,
+                fill,
+            );
+        }
+        let page = page.ok_or(FsError::NoMem)?;
+        page.put();
+        Ok(page)
+    }
+
+    fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
+        if writable {
+            return Err(FsError::ReadOnly);
+        }
+        match self.meta.kind {
+            SquashFsInodeKind::File { .. } => Ok(()),
+            SquashFsInodeKind::Dir { .. } => Err(FsError::IsDir),
+            SquashFsInodeKind::Symlink { .. } | SquashFsInodeKind::Special => {
+                Err(FsError::NotSupported)
+            }
+        }
+    }
+
+    fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -2467,5 +2615,51 @@ mod tests {
             SquashFs::mount(MemBlockDev::new("sqbad5", unsup_comp)).err(),
             Some(FsError::NotSupported)
         );
+    }
+
+    #[test]
+    fn squashfs_mmap_shared_read_only_and_drop_retires_cache() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let img = build_test_squashfs_image();
+        let dev = MemBlockDev::new("sqmmap0", img);
+        let fs = SquashFs::mount(dev).expect("mount squashfs");
+        let root = fs.root_inode();
+        let hello = fs.lookup(&root, "hello.txt").expect("lookup hello.txt");
+        let sub = fs.lookup(&root, "sub").expect("lookup sub");
+
+        // Regular files support read-only MAP_SHARED (required by libxkbcommon / GLib),
+        // while writable MAP_SHARED and upgrades are rejected with ReadOnly.
+        assert_eq!(hello.try_mmap_shared_attach(false), Ok(()));
+        assert_eq!(hello.try_mmap_shared_attach(true), Err(FsError::ReadOnly));
+        assert_eq!(
+            hello.try_mmap_shared_upgrade_writable(),
+            Err(FsError::ReadOnly)
+        );
+        // Directories cannot be shared-mapped.
+        assert_eq!(sub.try_mmap_shared_attach(false), Err(FsError::IsDir));
+        assert_eq!(sub.mmap_get_page(0).err(), Some(FsError::IsDir));
+
+        // mmap_get_page enters the Page Cache path (never FsError::NotSupported) and
+        // registers the inode under the disjoint (3 << 62) SquashFS cache ID namespace.
+        // In hosted test mode without bare-metal buddy frames, allocation returns NoMem
+        // after registering the cache ID, which Drop then cleanly retires.
+        let res = hello.mmap_get_page(0);
+        assert_ne!(res.as_ref().err(), Some(&FsError::NotSupported));
+        if let Ok(page) = res {
+            assert_eq!(page.inode_id >> 62, 3);
+            assert_eq!(page.index, 0);
+        }
+        {
+            let cached = fs.cached_inodes.lock();
+            assert_eq!(cached.len(), 1);
+            let (&cid, ()) = cached.iter().next().expect("recorded squashfs cache_id");
+            assert_eq!(cid >> 62, 3);
+        }
+        drop(hello);
+        drop(sub);
+        drop(root);
+        drop(fs);
     }
 }

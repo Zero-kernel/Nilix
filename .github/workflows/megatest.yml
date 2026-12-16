@@ -1,0 +1,141 @@
+name: Megatest & Regression Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - 'bootloader/**'
+      - 'userspace'
+      - 'userspace/**'
+      - 'scripts/iso/build_glibc_image.py'
+      - 'scripts/gates/conformance/megatest_gate.py'
+      - '.github/actions/setup-kernel/**'
+      - '.github/workflows/megatest.yml'
+      - 'Makefile'
+      - 'Cargo.*'
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - 'bootloader/**'
+      - 'userspace'
+      - 'userspace/**'
+      - 'scripts/iso/build_glibc_image.py'
+      - 'scripts/gates/conformance/megatest_gate.py'
+      - '.github/actions/setup-kernel/**'
+      - '.github/workflows/megatest.yml'
+      - 'Makefile'
+      - 'Cargo.*'
+  schedule:
+    - cron: '0 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Suite profile: pr (fast PR gate) or full (adds Linux 6.12 kselftest + extended Trinity)'
+        required: false
+        default: 'pr'
+        type: choice
+        options:
+          - pr
+          - full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: megatest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  megatest:
+    name: KVM Megatest (Dims 1-7)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - uses: ./.github/actions/setup-kernel
+        with:
+          qemu: 'true'
+          cache-key: megatest
+
+      - name: Install image tools and enable KVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list || true
+          sudo apt-get update
+          sudo apt-get install -y dosfstools mtools e2fsprogs zstd fdisk
+          if test -c /dev/kvm; then
+            sudo chmod a+rw /dev/kvm
+            echo "KVM enabled: $(ls -l /dev/kvm)"
+          else
+            echo "WARNING: /dev/kvm unavailable on runner; falling back to TCG"
+          fi
+
+      - name: Cache Debian 13 (trixie) package pool
+        uses: actions/cache@v6
+        with:
+          path: build/.cache/debian-trixie
+          key: debian-trixie-megatest-v1-${{ runner.os }}-${{ hashFiles('scripts/iso/build_glibc_image.py', 'scripts/gates/conformance/megatest_gate.py') }}
+          restore-keys: |
+            debian-trixie-megatest-v1-${{ runner.os }}-
+
+      - name: Build UEFI bootloader, kernel, and nilix-init
+        shell: bash
+        run: |
+          set -euo pipefail
+          make build
+          bash userspace/system/build-musl.sh target/userspace-dist
+
+      - name: Run KVM Megatest & Regression Gate
+        shell: bash
+        env:
+          MEGATEST_EVENT_NAME: ${{ github.event_name }}
+          MEGATEST_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci/megatest
+          if [[ "$MEGATEST_EVENT_NAME" == "schedule" || "$MEGATEST_EVENT_NAME" == "push" || "$MEGATEST_MODE" == "full" ]]; then
+            SUITES="regression,headless,storage,powercut,bench,trinity,kselftest"
+            TRINITY_OPS=150000
+            TRINITY_TIMEOUT=210
+          else
+            SUITES="regression,headless,storage,powercut,bench,trinity"
+            TRINITY_OPS=40000
+            TRINITY_TIMEOUT=150
+          fi
+          echo "Running suites: $SUITES (trinity_ops=$TRINITY_OPS, trinity_timeout=${TRINITY_TIMEOUT}s)"
+          python3 scripts/gates/conformance/megatest_gate.py \
+            --suites "$SUITES" \
+            --trinity-ops "$TRINITY_OPS" \
+            --trinity-timeout "$TRINITY_TIMEOUT" \
+            --out-dir target/ci/megatest
+
+      - name: Publish Megatest summary
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p target/ci/megatest
+          if test -f target/ci/megatest/megatest-summary.md; then
+            cat target/ci/megatest/megatest-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Nilix OS Megatest & Regression Gate" | tee target/ci/megatest/megatest-summary.md >> "$GITHUB_STEP_SUMMARY"
+            echo "Gate aborted before summary generation." | tee -a target/ci/megatest/megatest-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: megatest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/ci/megatest/
+          if-no-files-found: error

@@ -3682,43 +3682,57 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         (pml4_frame, entry_point, transition_stub_phys)
     };
 
-    // 获取 GOP 帧缓冲区信息（必须在 exit_boot_services 之前）
+    // 获取 GOP 帧缓冲区信息（必须在 exit_boot_services 之前）；无图形设备的 headless 机器回退为零值
     let framebuffer_info = {
         let boot_services = system_table.boot_services();
-        let gop_handle = boot_services
+        let gop_opt = boot_services
             .get_handle_for_protocol::<GraphicsOutput>()
-            .expect("Failed to get GOP handle");
-        let mut gop = boot_services
-            .open_protocol_exclusive::<GraphicsOutput>(gop_handle)
-            .expect("Failed to open GOP");
+            .ok()
+            .and_then(|gop_handle| {
+                boot_services
+                    .open_protocol_exclusive::<GraphicsOutput>(gop_handle)
+                    .ok()
+            });
 
-        let mode_info = gop.current_mode_info();
-        let (width, height) = mode_info.resolution();
-        let stride = mode_info.stride() as u32;
+        if let Some(mut gop) = gop_opt {
+            let mode_info = gop.current_mode_info();
+            let (width, height) = mode_info.resolution();
+            let stride = mode_info.stride() as u32;
 
-        let pixel_format = match mode_info.pixel_format() {
-            GopPixelFormat::Rgb => PixelFormat::Rgb,
-            GopPixelFormat::Bgr => PixelFormat::Bgr,
-            _ => PixelFormat::Unknown,
-        };
+            let pixel_format = match mode_info.pixel_format() {
+                GopPixelFormat::Rgb => PixelFormat::Rgb,
+                GopPixelFormat::Bgr => PixelFormat::Bgr,
+                _ => PixelFormat::Unknown,
+            };
 
-        let mut fb = gop.frame_buffer();
-        let fb_base = fb.as_mut_ptr() as u64;
-        let fb_size = fb.size();
+            let mut fb = gop.frame_buffer();
+            let fb_base = fb.as_mut_ptr() as u64;
+            let fb_size = fb.size();
 
-        info!(
-            "GOP framebuffer: {}x{}, stride={}, format={:?}",
-            width, height, stride, pixel_format
-        );
-        info!("Framebuffer at 0x{:x}, size {} bytes", fb_base, fb_size);
+            info!(
+                "GOP framebuffer: {}x{}, stride={}, format={:?}",
+                width, height, stride, pixel_format
+            );
+            info!("Framebuffer at 0x{:x}, size {} bytes", fb_base, fb_size);
 
-        FramebufferInfo {
-            base: fb_base,
-            size: fb_size,
-            width: width as u32,
-            height: height as u32,
-            stride,
-            pixel_format,
+            FramebufferInfo {
+                base: fb_base,
+                size: fb_size,
+                width: width as u32,
+                height: height as u32,
+                stride,
+                pixel_format,
+            }
+        } else {
+            info!("GOP unavailable: booting in headless serial-only mode");
+            FramebufferInfo {
+                base: 0,
+                size: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                pixel_format: PixelFormat::Unknown,
+            }
         }
     };
 

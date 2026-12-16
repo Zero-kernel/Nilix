@@ -182,7 +182,7 @@ run_suite mm 150 0 \
     --features host_harness \
     --lib --locked
 
-run_suite block 50 0 \
+run_suite block 51 0 \
     --manifest-path kernel/block/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -216,7 +216,7 @@ run_suite cap-cloexec 1 13 \
     --lib --locked -- cap_cloexec_
 
 # Includes the C3 port-uncharge drain's sequence gate, N2.8 loopback/firewall, N4.5 route/IPv6, and N4.6 firewall/TCP tests.
-run_suite net 215 0 \
+run_suite net 216 0 \
     --manifest-path kernel/net/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -225,7 +225,7 @@ run_suite net 215 0 \
 # Robust-list and futex decision tests only: the remaining ipc tests reach
 # wakes or other privileged paths (one pipe admission test crashes a hosted
 # process at HEAD too). Futex parity/PI tests defer every wake.
-run_suite ipc-robust-futex 38 17 \
+run_suite ipc-robust-futex 39 17 \
     --manifest-path kernel/ipc/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -235,7 +235,7 @@ run_suite crypto 3 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 227 0 \
+run_suite vfs 230 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -250,7 +250,7 @@ run_suite cgroup-access 1 0 \
 
 # Includes the C3 aligned TID store and concurrent word tests, the C3
 # work-stealing hint with its model, and P2 wake-affine / placement / voluntary-yield policy tests.
-run_suite kernel-core 507 0 \
+run_suite kernel-core 508 0 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -296,7 +296,7 @@ run_suite security-wxorx 6 16 \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- wxorx::tests
 
-run_suite mitigation-mappings 5 507 \
+run_suite mitigation-mappings 5 508 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \

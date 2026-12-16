@@ -2648,7 +2648,13 @@ impl RamFsInode {
         gid: u32,
     ) -> Result<Arc<Self>, FsError> {
         let perm = if noexec_seal { 0o666 } else { 0o777 };
-        let mut initial_seals = if allow_sealing { 0 } else { F_SEAL_SEAL };
+        // Linux 6.6+ `mm/memfd.c`: `MFD_NOEXEC_SEAL` implies `MFD_ALLOW_SEALING`
+        // (sets `F_SEAL_EXEC` without `F_SEAL_SEAL` so further seals remain allowed).
+        let mut initial_seals = if allow_sealing || noexec_seal {
+            0
+        } else {
+            F_SEAL_SEAL
+        };
         if noexec_seal {
             initial_seals |= F_SEAL_EXEC;
         }
@@ -4651,24 +4657,30 @@ impl Inode for RamFsInode {
         if seals & !F_SEAL_ALL_KNOWN != 0 {
             return Err(FsError::Invalid);
         }
-        // Serialize against concurrent write_at/append_write/truncate via FileState write lock
-        // (strictly ordered FileState -> memfd_seals so no write can remain in flight once
-        // F_ADD_SEALS returns).
+        // Serialize against concurrent write_at/append_write/truncate/chmod via
+        // canonical lock order `FileState -> meta -> memfd_seals`.
         let _file_guard = match &self.kind {
             NodeKind::File { state } => Some(state.write()),
             _ => None,
         };
+        let meta_guard = self.meta.read();
+        let mut effective_seals = seals;
+        // Linux `mm/memfd.c`: applying `F_SEAL_EXEC` on an executable memfd
+        // (`mode & 0111 != 0`) automatically seals write/resize (`F_WX_SEALS`).
+        if (effective_seals & F_SEAL_EXEC) != 0 && (meta_guard.mode.perm & 0o111) != 0 {
+            effective_seals |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        }
         let mut guard = seal_lock.lock();
         if guard.seals & F_SEAL_SEAL != 0 {
             return Err(FsError::NotPermitted);
         }
-        if (seals & F_SEAL_WRITE) != 0
+        if (effective_seals & F_SEAL_WRITE) != 0
             && (guard.seals & F_SEAL_WRITE) == 0
             && guard.writable_shared_maps > 0
         {
             return Err(FsError::Busy);
         }
-        guard.seals |= seals;
+        guard.seals |= effective_seals;
         Ok(())
     }
 
@@ -6453,6 +6465,47 @@ mod tests {
             .expect("lookup /dev/full");
         assert_eq!(dev_full.stat().unwrap().rdev, crate::devfs::make_dev(1, 7));
         assert_eq!(dev_full.write_at(0, b"x"), Err(FsError::NoSpace));
+    }
+
+    #[test]
+    fn memfd_seal_exec_wx_and_noexec_seal_defaults() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. MFD_NOEXEC_SEAL without explicit MFD_ALLOW_SEALING implies allow_sealing
+        //    (Linux 6.6+ mm/memfd.c): initial seals are F_SEAL_EXEC (32), not 33.
+        let noexec = RamFsInode::new_memfd(99, 1001, false, true, 0, 0).expect("new_memfd noexec");
+        assert_eq!(noexec.get_seals(), Ok(F_SEAL_EXEC));
+        assert_eq!(noexec.add_seals(F_SEAL_WRITE), Ok(()));
+        assert_eq!(noexec.get_seals(), Ok(F_SEAL_EXEC | F_SEAL_WRITE));
+
+        // 2. Executable memfd (0o777) + F_SEAL_EXEC automatically applies F_WX_SEALS (62).
+        let exec_mfd = RamFsInode::new_memfd(99, 1002, true, false, 0, 0).expect("new_memfd exec");
+        assert_eq!(exec_mfd.get_seals(), Ok(0));
+        assert_eq!(exec_mfd.add_seals(F_SEAL_EXEC), Ok(()));
+        assert_eq!(
+            exec_mfd.get_seals(),
+            Ok(F_SEAL_EXEC | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)
+        );
+
+        // 3. Non-executable memfd (chmod 0o644) + F_SEAL_EXEC sets ONLY F_SEAL_EXEC (32).
+        let nonexec_mfd =
+            RamFsInode::new_memfd(99, 1003, true, false, 0, 0).expect("new_memfd nonexec");
+        {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            nonexec_mfd
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o644),
+                        ..SetAttr::default()
+                    },
+                    &setup,
+                )
+                .expect("chmod 0644");
+        }
+        assert_eq!(nonexec_mfd.add_seals(F_SEAL_EXEC), Ok(()));
+        assert_eq!(nonexec_mfd.get_seals(), Ok(F_SEAL_EXEC));
     }
 }
 

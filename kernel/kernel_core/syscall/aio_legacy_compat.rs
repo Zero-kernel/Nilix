@@ -1474,13 +1474,28 @@ pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, id: u32, addr: *mut u8) -> Sysc
         return Err(SyscallError::EBADF);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let fs_key = crate::process::with_process_ref(pid, |p| {
+    // Resolve leaf-safe stat inline or clone the descriptor out before calling
+    // `FileOps::stat()` strictly outside both `PROCESS_TABLE.read()` and `Process.lock()`.
+    // Calling `desc.stat()` on a `/proc/<pid>/*` FD while holding `PROCESS_TABLE.read()`
+    // deadlocks if procfs or a concurrent writer acquires `PROCESS_TABLE` (P0 Trinity fix).
+    enum QuotaFdStat {
+        Fast(u64),
+        Slow(crate::process::FileDescriptor),
+    }
+    let step = crate::process::with_process_ref(pid, |p| -> Result<QuotaFdStat, SyscallError> {
         let proc = p.lock();
-        let desc = proc.get_fd(fd_i32)?;
-        Some(desc.stat().map(|st| st.dev).unwrap_or(fd as u64))
+        let desc = proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
+        if let Some(res) = desc.try_stat_fast() {
+            return Ok(QuotaFdStat::Fast(res.map(|st| st.dev).unwrap_or(fd as u64)));
+        }
+        let cloned = desc.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        Ok(QuotaFdStat::Slow(cloned))
     })
-    .ok_or(SyscallError::ESRCH)?
-    .ok_or(SyscallError::EBADF)?;
+    .ok_or(SyscallError::ESRCH)??;
+    let fs_key = match step {
+        QuotaFdStat::Fast(dev) => dev,
+        QuotaFdStat::Slow(desc) => desc.stat().map(|st| st.dev).unwrap_or(fd as u64),
+    };
     dispatch_quotactl(fs_key, cmd, id, addr)
 }
 

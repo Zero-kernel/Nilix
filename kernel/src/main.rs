@@ -1594,6 +1594,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         power_off: arch::shutdown,
     });
     kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
+    block::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {

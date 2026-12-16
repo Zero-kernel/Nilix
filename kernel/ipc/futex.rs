@@ -152,10 +152,10 @@ const FUTEX_TABLE_SLOT_BYTES: usize = size_of::<(FutexKey, FutexBucketRef)>();
 /// this many physically attached waiters (`waiter_count`), at most this many
 /// PI waiters, and records under [`MAX_FUTEX_RECORDS_PER_BUCKET`].
 ///
-/// Sized at 64 so high-concurrency Linux thread pools (FFmpeg, HotSpot JVM,
-/// Go runtime) contending on a single mutex/condvar do not trip glibc's
-/// `futex_fatal_error` on the 17th waiter.
-const MAX_FUTEX_WAITERS_PER_BUCKET: usize = 64;
+/// Sized at 512 so high-concurrency Linux thread pools (FFmpeg, HotSpot JVM,
+/// Go runtime, `stress-ng --pthread`) contending on a single mutex/condvar do
+/// not trip glibc's `futex_fatal_error` (`ENOMEM`).
+const MAX_FUTEX_WAITERS_PER_BUCKET: usize = 512;
 /// futex parity: a requeue moves records (never the sleeping task) and
 /// moves one into a bucket only while that bucket holds fewer than
 /// [`MAX_FUTEX_WAITERS_PER_BUCKET`] records, so at most that many are foreign;
@@ -902,7 +902,11 @@ fn clear_wait_marks(pid: ProcessId) {
 /// of one pass (a wake, a requeue with its fallback wakes, a requeue-PI pass
 /// with its new owner) takes a record of one source bucket, or is a single
 /// grant, so the record bound covers a batch.
-const FUTEX_DEFERRED_WAKES: usize = MAX_FUTEX_RECORDS_PER_BUCKET;
+/// Bounded inline batch capacity for foreign deferred wakes (`origin != home`).
+/// Sized at 64 so `FutexDeferredWakes` stays compact (~2 KiB) on the 16 KiB
+/// kernel stack even when `MAX_FUTEX_WAITERS_PER_BUCKET` scales to 256+.
+const FUTEX_DEFERRED_WAKES: usize = 64;
+const FUTEX_WOKEN_HINTS: usize = 32;
 
 struct FutexDeferredWakes<const N: usize = FUTEX_DEFERRED_WAKES> {
     entries: [(FutexKey, u32); N],
@@ -910,7 +914,7 @@ struct FutexDeferredWakes<const N: usize = FUTEX_DEFERRED_WAKES> {
     /// `(pid, generation)` pairs readied directly under the home bucket lock,
     /// carrying the exact identity captured at wake time so deferred placement
     /// rejects any recycled PID.
-    woken: [(u32, u64); N],
+    woken: [(u32, u64); FUTEX_WOKEN_HINTS],
     woken_len: usize,
 }
 
@@ -925,9 +929,14 @@ impl<const N: usize> FutexDeferredWakes<N> {
         Self {
             entries: [((0, 0), 0); N],
             len: 0,
-            woken: [(0, 0); N],
+            woken: [(0, 0); FUTEX_WOKEN_HINTS],
             woken_len: 0,
         }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len >= self.entries.len()
     }
 
     fn push(&mut self, origin: FutexKey, pid: u32) {
@@ -1047,6 +1056,9 @@ fn take_waiters_locked<const N: usize>(
             index += 1;
             continue;
         }
+        if record.sleep_origin(home) != home && deferred.is_full() {
+            break;
+        }
         bucket.waiters.remove_retaining_capacity(index);
         dequeue_record_locked(bucket, home, record, deferred);
         taken += 1;
@@ -1082,6 +1094,19 @@ fn requeue_locked(
     );
     let mut requeued = 0;
     while requeued < nr_requeue {
+        let Some(&record) = source.waiters.front() else {
+            break;
+        };
+        let can_move = match target.as_deref() {
+            Some(target) => {
+                target.waiters.len() < MAX_FUTEX_WAITERS_PER_BUCKET
+                    && target.waiters.len() < target.waiters.capacity()
+            }
+            None => false,
+        };
+        if !can_move && record.sleep_origin(source_key) != source_key && deferred.is_full() {
+            break;
+        }
         let Some(record) = source.waiters.pop_front_retaining_capacity() else {
             break;
         };
@@ -1171,9 +1196,10 @@ fn install_waiter_list_backing(
 }
 
 /// Bounded retry count for obtaining a live (non-tombstoned) bucket. A
-/// pathological reaper could repeatedly unlink between create and lock; the bound makes the
-/// loop terminate (the per-site `unlinked` guard is the authoritative correctness check).
-const FUTEX_REVALIDATE_RETRIES: usize = 16;
+/// pathological reaper could repeatedly unlink between create and lock; 128
+/// avoids spurious `ENOMEM` (`futex_fatal_error`) on high-churn SMP mutexes
+/// (e.g., `kselftest timers/threadtest`) while still guaranteeing termination.
+const FUTEX_REVALIDATE_RETRIES: usize = 128;
 
 /// Serialize detached futex preparation per key space (the address
 /// space since GAP-5 futex parity; the TGID before) from the first
@@ -1213,10 +1239,10 @@ enum FutexGateClaim {
 
 /// How long a task yields to a same-TGID sibling that holds
 /// the preparation gate before failing with a resource error (timer ticks,
-/// about 100 ms at the 1 kHz tick). The holder keeps the gate only across
+/// about 2 s at the 1 kHz tick). The holder keeps the gate only across
 /// bucket admission and publication, never across the sleep. A deadline rather
 /// than a retry count: on an otherwise idle CPU each yield returns at once.
-const FUTEX_PREPARE_SIBLING_WAIT_TICKS: u64 = 100;
+const FUTEX_PREPARE_SIBLING_WAIT_TICKS: u64 = 2000;
 /// Backstop on yields for contexts whose tick does not advance (the host
 /// harness has no timer).
 const FUTEX_PREPARE_SIBLING_MAX_YIELDS: usize = 1 << 16;
@@ -2861,20 +2887,42 @@ fn wake_key(key: FutexKey, n: usize, mask: u32) -> Result<usize, FutexError> {
     let Some(bucket) = lookup_bucket(key) else {
         return Ok(0);
     };
-    let mut deferred = FutexDeferredWakes::new();
-    let (woken, retired) = {
-        let mut b = bucket.lock();
-        let woken = if plain_op_refused(&b) {
-            Err(FutexError::InvalidOperation)
-        } else {
-            Ok(take_waiters_locked(&mut b, key, n, mask, &mut deferred))
+    let mut total_woken = 0usize;
+    while total_woken < n {
+        let mut deferred = FutexDeferredWakes::new();
+        let (batch_res, retired) = {
+            let mut b = bucket.lock();
+            let res = if plain_op_refused(&b) {
+                Err(FutexError::InvalidOperation)
+            } else {
+                Ok(take_waiters_locked(
+                    &mut b,
+                    key,
+                    n - total_woken,
+                    mask,
+                    &mut deferred,
+                ))
+            };
+            (res, b.waiters.take_empty_capacity())
         };
-        (woken, b.waiters.take_empty_capacity())
-    };
-    drop(retired);
-    deferred.run();
+        drop(retired);
+        deferred.run();
+        match batch_res {
+            Ok(0) => break,
+            Ok(batch) => {
+                total_woken += batch;
+                if !deferred.is_full() {
+                    break;
+                }
+            }
+            Err(err) => {
+                cleanup_empty_bucket(key, &bucket);
+                return Err(err);
+            }
+        }
+    }
     cleanup_empty_bucket(key, &bucket);
-    woken
+    Ok(total_woken)
 }
 
 /// FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake up to `nr_wake` waiters of
@@ -8629,5 +8677,49 @@ mod tests {
         assert_eq!(persistent_fault_ins, FUTEX_REVALIDATE_RETRIES);
         assert_eq!(active_futex_count(), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
+
+    #[test]
+    fn futex_parity_bounded_deferred_batch_and_high_concurrency_limits() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        assert!(MAX_FUTEX_WAITERS_PER_BUCKET >= 512);
+        assert!(FUTEX_REVALIDATE_RETRIES >= 128);
+        assert!(
+            core::mem::size_of::<FutexDeferredWakes>() <= 2560,
+            "FutexDeferredWakes must stay compact on the 16 KiB kernel stack"
+        );
+
+        // Foreign records exceeding FUTEX_DEFERRED_WAKES must stop cleanly without panicking,
+        // leaving remaining records in the bucket for the next batch pass in wake_key().
+        const HOME: FutexKey = (99, 0x1000);
+        const ORIGIN: FutexKey = (99, 0x2000);
+        let total = FUTEX_DEFERRED_WAKES + 10;
+        let bucket = new_test_bucket();
+        {
+            let mut b = bucket.lock();
+            b.waiters
+                .try_reserve_exact(total)
+                .expect("reserve foreign records");
+            for i in 0..total {
+                b.waiters
+                    .push_back_reserved(record(ORIGIN, 1000 + i as u32, FUTEX_BITSET_MATCH_ANY))
+                    .expect("push foreign record");
+            }
+            let mut batch1 = FutexDeferredWakes::new();
+            let taken1 =
+                take_waiters_locked(&mut b, HOME, total, FUTEX_BITSET_MATCH_ANY, &mut batch1);
+            assert_eq!(taken1, FUTEX_DEFERRED_WAKES);
+            assert!(batch1.is_full());
+            assert_eq!(b.waiters.len(), 10);
+
+            let mut batch2 = FutexDeferredWakes::new();
+            let taken2 =
+                take_waiters_locked(&mut b, HOME, total, FUTEX_BITSET_MATCH_ANY, &mut batch2);
+            assert_eq!(taken2, 10);
+            assert!(!batch2.is_full());
+            assert!(b.waiters.is_empty());
+        }
+        drain_test_bucket(&bucket);
     }
 }

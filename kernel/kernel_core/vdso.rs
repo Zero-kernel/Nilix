@@ -486,6 +486,41 @@ pub fn is_shared_frame(frame: PhysFrame<Size4KiB>) -> bool {
             .is_some_and(|&timens| frame == timens)
 }
 
+/// Compute a strictly monotonic `(monotonic_ns, tsc_base)` pair to publish into
+/// `VvarData`, preventing any vDSO `CLOCK_MONOTONIC` reader from observing time
+/// step backwards across periodic HPET/TSC resyncs (e.g. under cloud KVM host
+/// preemption or HPET MMIO jitter).
+#[inline]
+fn monotonic_vvar_publish_anchor(
+    prev_mono: u64,
+    prev_tsc: u64,
+    prev_mult: u64,
+    prev_max_delta: u64,
+    prev_flags: u64,
+    candidate_mono: u64,
+    candidate_tsc: u64,
+) -> Option<(u64, u64)> {
+    // Reject stale updates whose sampled TSC precedes the currently published anchor.
+    if prev_tsc != 0 && (candidate_tsc.wrapping_sub(prev_tsc) as i64) < 0 {
+        return None;
+    }
+
+    let mut floor_mono = prev_mono;
+    if (prev_flags & VVAR_FLAG_TSC_INTERP) != 0 && prev_mult != 0 {
+        let dt = candidate_tsc.wrapping_sub(prev_tsc);
+        if (dt as i64) > 0 {
+            let clamped = dt.min(prev_max_delta);
+            // Add +1 ns to cover fixed-point Q32.32 truncation carry so that
+            // `floor + ((T - new_tsc) * mult >> 32) >= prev_mono + ((T - prev_tsc) * mult >> 32)`
+            // holds strictly for all `T >= new_tsc`.
+            let interp_ns = (((clamped as u128) * (prev_mult as u128)) >> 32) as u64;
+            floor_mono = prev_mono.saturating_add(interp_ns).saturating_add(1);
+        }
+    }
+
+    Some((candidate_mono.max(floor_mono), candidate_tsc))
+}
+
 /// IRQ-safe, lock-free (`try_lock`) update of the shared `vvar` timekeeping page.
 ///
 /// Called from `time::on_timer_tick()` and `time::set_wall_clock_epoch_secs()`.
@@ -508,9 +543,28 @@ pub fn update_vvar_time(monotonic_ns: u64, wall_offset_ns: u64, tsc_now: u64) {
     // SAFETY: `vvar_frame` is globally immortal and mapped in the direct map.
     let vvar = unsafe { &*(phys_to_virt(vvar_frame.start_address()).as_ptr::<VvarData>()) };
 
-    let mut mult = vvar.tsc_mult.load(Ordering::Relaxed);
-    let mut max_delta = vvar.tsc_max_delta.load(Ordering::Relaxed);
-    let mut flags = vvar.flags.load(Ordering::Relaxed);
+    let prev_mono = vvar.monotonic_ns.load(Ordering::Relaxed);
+    let prev_tsc = vvar.tsc_base.load(Ordering::Relaxed);
+    let prev_mult = vvar.tsc_mult.load(Ordering::Relaxed);
+    let prev_max_delta = vvar.tsc_max_delta.load(Ordering::Relaxed);
+    let prev_flags = vvar.flags.load(Ordering::Relaxed);
+
+    let Some((publish_mono, publish_tsc)) = monotonic_vvar_publish_anchor(
+        prev_mono,
+        prev_tsc,
+        prev_mult,
+        prev_max_delta,
+        prev_flags,
+        monotonic_ns,
+        tsc_now,
+    ) else {
+        VVAR_UPDATE_LOCK.store(false, Ordering::Release);
+        return;
+    };
+
+    let mut mult = prev_mult;
+    let mut max_delta = prev_max_delta;
+    let mut flags = prev_flags;
     if cpu_local::identity_published_mask() != 0 {
         flags |= VVAR_FLAG_RDTSCP_CPU;
     }
@@ -521,13 +575,13 @@ pub fn update_vvar_time(monotonic_ns: u64, wall_offset_ns: u64, tsc_now: u64) {
         } else {
             let start_mono = CAL_START_MONO_NS.load(Ordering::Relaxed);
             if start_mono == 0 {
-                if monotonic_ns > 0 && tsc_now > 0 {
-                    CAL_START_MONO_NS.store(monotonic_ns, Ordering::Relaxed);
-                    CAL_START_TSC.store(tsc_now, Ordering::Relaxed);
+                if publish_mono > 0 && publish_tsc > 0 {
+                    CAL_START_MONO_NS.store(publish_mono, Ordering::Relaxed);
+                    CAL_START_TSC.store(publish_tsc, Ordering::Relaxed);
                 }
             } else {
-                let dt_ns = monotonic_ns.saturating_sub(start_mono);
-                let dt_tsc = tsc_now.wrapping_sub(CAL_START_TSC.load(Ordering::Relaxed));
+                let dt_ns = publish_mono.saturating_sub(start_mono);
+                let dt_tsc = publish_tsc.wrapping_sub(CAL_START_TSC.load(Ordering::Relaxed));
                 // Wait for >= 10 ms and a sane non-zero TSC delta before enabling interpolation.
                 if dt_ns >= 10_000_000 && dt_tsc >= 100_000 {
                     // Q32.32 multiplier: raw = (dt_ns << 32) / dt_tsc, scaled by 255/256 (~99.6%)
@@ -552,9 +606,9 @@ pub fn update_vvar_time(monotonic_ns: u64, wall_offset_ns: u64, tsc_now: u64) {
     vvar.seq.store(cur_seq.wrapping_add(1), Ordering::Release);
     fence(Ordering::Release);
 
-    vvar.monotonic_ns.store(monotonic_ns, Ordering::Relaxed);
+    vvar.monotonic_ns.store(publish_mono, Ordering::Relaxed);
     vvar.wall_offset_ns.store(wall_offset_ns, Ordering::Relaxed);
-    vvar.tsc_base.store(tsc_now, Ordering::Relaxed);
+    vvar.tsc_base.store(publish_tsc, Ordering::Relaxed);
     vvar.tsc_mult.store(mult, Ordering::Relaxed);
     vvar.tsc_max_delta.store(max_delta, Ordering::Relaxed);
     vvar.flags.store(flags, Ordering::Relaxed);
@@ -859,5 +913,42 @@ mod tests {
             assert_eq!(ver, 2, "symbol must be tagged with LINUX_2.6 (index 2)");
         }
         assert!(lookup_vdso_symbol(&page, b"nonexistent_sym").is_none());
+    }
+
+    #[test]
+    fn vvar_publish_anchor_never_regresses_interpolated_monotonic_time() {
+        let prev_mono = 1_000_000_000u64;
+        let prev_tsc = 2_000_000_000u64;
+        // ~0.5 ns/tick in Q32.32
+        let mult = 1u64 << 31;
+        let max_delta = 100_000_000u64;
+
+        // Stale candidate with earlier TSC must be rejected.
+        assert!(monotonic_vvar_publish_anchor(
+            prev_mono,
+            prev_tsc,
+            mult,
+            max_delta,
+            VVAR_FLAG_TSC_INTERP,
+            prev_mono + 50_000_000,
+            prev_tsc - 10,
+        )
+        .is_none());
+
+        // Candidate with jittered HPET timestamp behind the interpolated curve
+        // must be clamped up to preserve strict monotonicity across resyncs.
+        let new_tsc = prev_tsc + 20_000_000; // +10 ms interpolated
+        let (pub_mono, pub_tsc) = monotonic_vvar_publish_anchor(
+            prev_mono,
+            prev_tsc,
+            mult,
+            max_delta,
+            VVAR_FLAG_TSC_INTERP,
+            prev_mono + 9_990_000, // 10 us behind interpolation due to HPET jitter
+            new_tsc,
+        )
+        .expect("forward TSC update accepted");
+        assert_eq!(pub_tsc, new_tsc);
+        assert!(pub_mono >= prev_mono + 10_000_001);
     }
 }

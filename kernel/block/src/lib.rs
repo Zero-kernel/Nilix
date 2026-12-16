@@ -75,6 +75,7 @@ pub mod pci;
 pub mod pcie;
 pub mod usb_msc;
 pub mod virtio;
+pub use virtio::blk::{register_monotonic_ns_clock, MonotonicNsClock};
 
 use alloc::boxed::Box;
 use alloc::string::String;

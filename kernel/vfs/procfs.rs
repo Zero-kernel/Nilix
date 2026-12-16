@@ -1625,7 +1625,7 @@ fn authorize_proc_ptrace_read<T>(
     let target_bound = validate_proc_identity_binding(identity).ok_or(FsError::PermDenied)?;
     let caller_pid = process::current_pid().ok_or(FsError::PermDenied)?;
     let caller_arc = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(caller_pid)
             .and_then(|slot| slot.as_ref())
@@ -3017,7 +3017,7 @@ const CAP_SYS_TIME_BIT: u64 = 1u64 << 25;
 fn can_write_timens_offsets(time_ns: &Arc<kernel_core::TimeNamespace>) -> Result<(), FsError> {
     let caller_pid = process::current_pid().ok_or(FsError::PermDenied)?;
     let caller_arc = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(caller_pid)
             .and_then(|slot| slot.as_ref())
@@ -8861,7 +8861,7 @@ fn ns_local_pid_in(
         return kernel_core::pid_in_namespace(ns, global_pid as usize).map(|p| p as u32);
     }
     let caller_ns = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         process::current_pid()
             .and_then(|pid| table.get(pid))
             .and_then(|slot| slot.as_ref())
@@ -8889,7 +8889,7 @@ fn can_access_pid(pid: u32) -> bool {
         return false;
     }
     let target = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(pid as usize)
             .and_then(|slot| slot.as_ref())
@@ -8935,7 +8935,7 @@ fn can_access_process(pid: u32, target: &BoundProcess) -> bool {
 }
 
 fn current_viewer_namespace() -> Option<kernel_core::PidNamespaceArc> {
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     process::current_pid()
         .and_then(|pid| table.get(pid))
         .and_then(|slot| slot.as_ref())
@@ -8990,7 +8990,7 @@ fn bind_proc_identity(
     }
 
     let process = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(pid as usize)
             .and_then(|slot| slot.as_ref())
@@ -9056,7 +9056,7 @@ fn validate_proc_identity_binding(identity: &ProcIdentity) -> Option<BoundProces
         None => return None,
     };
     let attached = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(identity.pid as usize)
             .and_then(|slot| slot.as_ref())
@@ -9104,7 +9104,7 @@ fn id_map_parent_auth_for_target(pid: u32, target: &BoundProcess) -> Option<IdMa
     }
 
     let caller = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(caller_pid as usize)
             .and_then(|slot| slot.as_ref())
@@ -9146,7 +9146,7 @@ fn id_map_parent_still_authorized(identity: &ProcIdentity, target: &BoundProcess
     }
 
     let caller = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         match table
             .get(caller_pid as usize)
             .and_then(|slot| slot.as_ref())
@@ -9201,7 +9201,7 @@ fn current_id_map_writer_snapshot(
 ) -> Result<(Arc<kernel_core::UserNamespace>, u32, bool), FsError> {
     let pid = process::current_pid().ok_or(FsError::PermDenied)? as u32;
     let caller = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         table
             .get(pid as usize)
             .and_then(|slot| slot.as_ref())
@@ -9231,7 +9231,7 @@ fn current_id_map_writer_snapshot(
 fn list_pids_in(
     pinned_ns: Option<&kernel_core::PidNamespaceArc>,
 ) -> Result<AdmittedVec<u32>, FsError> {
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
 
     // Filter by the procfs mount's pinned PID namespace when set,
     // otherwise fall back to the calling process's owning PID namespace.
@@ -9356,7 +9356,7 @@ fn scan_thread_group(
         out.try_reserve_exact(references.min(process::PID_MAX))
             .map_err(|_| FsError::NoMem)?;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     // Read under PROCESS_TABLE: the CLONE_THREAD commit installs a new
     // member's group while holding it.
     let group = Arc::clone(&bound.lock().thread_group);
@@ -9497,7 +9497,7 @@ fn task_group_fields(
 /// group's leader while that is still a live task of the caller's group.
 /// `None` for a leader (it names itself) or when no live leader remains.
 fn current_group_leader_pid() -> Option<u32> {
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     let current = process::current_pid()?;
     let task = table.get(current)?.as_ref()?;
     let (tgid, pid, group) = {
@@ -9546,7 +9546,7 @@ fn get_process_host_uid_opt(pid: u32) -> Option<u32> {
         return None;
     }
 
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     let (ns_uid, user_ns) = match table.get(pid as usize) {
         Some(Some(proc)) => {
             let p = proc.lock();
@@ -10314,7 +10314,7 @@ fn generate_cgroup(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
     // Snapshot reader's cgroup namespace root first (never nest two PCB locks).
     let reader_root_id = process::current_pid()
         .and_then(|cpid| {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             table.get(cpid).and_then(|s| s.as_ref()).cloned()
         })
         .map(|caller| caller.lock().cgroup_ns.root_cgroup_id());
@@ -10542,22 +10542,213 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
     ))
 }
 
+/// Probe architectural x86-64 CPUID feature flags actually usable by Ring-3
+/// (gating AVX/AVX2/FMA on kernel-enabled `XCR0`, and omitting unenabled AVX-512
+/// or FSGSBASE bits). Uses a fixed static buffer so it is zero-allocation and
+/// 100% fallible-lint clean.
+fn detect_cpuinfo_flags() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        static FLAGS_ONCE: spin::Once<([u8; 512], usize)> = spin::Once::new();
+        let (buf, len) = FLAGS_ONCE.call_once(|| {
+            let mut out = [0u8; 512];
+            let mut pos = 0usize;
+            let mut push = |tok: &str| {
+                let b = tok.as_bytes();
+                let need = if pos == 0 { b.len() } else { b.len() + 1 };
+                if pos + need <= out.len() {
+                    if pos != 0 {
+                        out[pos] = b' ';
+                        pos += 1;
+                    }
+                    out[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            };
+            push("fpu vme de pse tsc msr pae mce cx8");
+            #[allow(unused_unsafe)]
+            let (cpuid1, leaf7, ext1) = unsafe {
+                let cpuid1 = core::arch::x86_64::__cpuid(1);
+                let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+                let leaf7 = if max_leaf >= 7 {
+                    Some(core::arch::x86_64::__cpuid_count(7, 0))
+                } else {
+                    None
+                };
+                let ext_max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+                let ext1 = if ext_max >= 0x8000_0001 {
+                    Some(core::arch::x86_64::__cpuid(0x8000_0001))
+                } else {
+                    None
+                };
+                (cpuid1, leaf7, ext1)
+            };
+            let xcr0 = kernel_core::fpu::xcr0_mask();
+            let avx_usable = (xcr0 & kernel_core::fpu::XCR0_AVX) != 0;
+            if (cpuid1.edx & (1 << 9)) != 0 {
+                push("apic");
+            }
+            if (cpuid1.edx & (1 << 15)) != 0 {
+                push("cmov");
+            }
+            if (cpuid1.edx & (1 << 19)) != 0 {
+                push("clflush");
+            }
+            if (cpuid1.edx & (1 << 23)) != 0 {
+                push("mmx");
+            }
+            if (cpuid1.edx & (1 << 24)) != 0 {
+                push("fxsr");
+            }
+            if (cpuid1.edx & (1 << 25)) != 0 {
+                push("sse");
+            }
+            if (cpuid1.edx & (1 << 26)) != 0 {
+                push("sse2");
+            }
+            if (cpuid1.ecx & (1 << 0)) != 0 {
+                push("pni");
+            }
+            if (cpuid1.ecx & (1 << 1)) != 0 {
+                push("pclmulqdq");
+            }
+            if (cpuid1.ecx & (1 << 9)) != 0 {
+                push("ssse3");
+            }
+            if avx_usable && (cpuid1.ecx & (1 << 12)) != 0 {
+                push("fma");
+            }
+            if (cpuid1.ecx & (1 << 13)) != 0 {
+                push("cx16");
+            }
+            if (cpuid1.ecx & (1 << 19)) != 0 {
+                push("sse4_1");
+            }
+            if (cpuid1.ecx & (1 << 20)) != 0 {
+                push("sse4_2");
+            }
+            if (cpuid1.ecx & (1 << 22)) != 0 {
+                push("movbe");
+            }
+            if (cpuid1.ecx & (1 << 23)) != 0 {
+                push("popcnt");
+            }
+            if (cpuid1.ecx & (1 << 25)) != 0 {
+                push("aes");
+            }
+            if xcr0 != 0 && (cpuid1.ecx & (1 << 26)) != 0 {
+                push("xsave");
+            }
+            if avx_usable && (cpuid1.ecx & (1 << 28)) != 0 {
+                push("avx");
+            }
+            if avx_usable && (cpuid1.ecx & (1 << 29)) != 0 {
+                push("f16c");
+            }
+            if (cpuid1.ecx & (1 << 30)) != 0 {
+                push("rdrand");
+            }
+            if let Some(l7) = leaf7 {
+                if (l7.ebx & (1 << 3)) != 0 {
+                    push("bmi1");
+                }
+                if avx_usable && (l7.ebx & (1 << 5)) != 0 {
+                    push("avx2");
+                }
+                if (l7.ebx & (1 << 7)) != 0 {
+                    push("smep");
+                }
+                if (l7.ebx & (1 << 8)) != 0 {
+                    push("bmi2");
+                }
+                if (l7.ebx & (1 << 18)) != 0 {
+                    push("rdseed");
+                }
+                if (l7.ebx & (1 << 19)) != 0 {
+                    push("adx");
+                }
+                if (l7.ebx & (1 << 20)) != 0 {
+                    push("smap");
+                }
+                if (l7.ebx & (1 << 29)) != 0 {
+                    push("sha_ni");
+                }
+                if (l7.ecx & (1 << 2)) != 0 {
+                    push("umip");
+                }
+            }
+            if let Some(e1) = ext1 {
+                if (e1.edx & (1 << 11)) != 0 {
+                    push("syscall");
+                }
+                if (e1.edx & (1 << 20)) != 0 {
+                    push("nx");
+                }
+                if (e1.edx & (1 << 27)) != 0 {
+                    push("rdtscp");
+                }
+                if (e1.edx & (1 << 29)) != 0 {
+                    push("lm");
+                }
+                if (e1.ecx & (1 << 0)) != 0 {
+                    push("lahf_lm");
+                }
+                if (e1.ecx & (1 << 5)) != 0 {
+                    push("abm");
+                }
+            }
+            (out, pos)
+        });
+        core::str::from_utf8(&buf[..*len]).unwrap_or("fpu vme de pse tsc msr pae mce cx8")
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        "fpu vme de pse tsc msr pae mce cx8 sse sse2 syscall nx lm"
+    }
+}
+
 /// Generate /proc/cpuinfo content
 fn generate_cpuinfo() -> Result<AdmittedString, FsError> {
-    AdmittedString::try_from_str(
-        HeapClass::Procfs,
-        "processor\t: 0\n\
-         vendor_id\t: Zero-OS\n\
-         cpu family\t: 6\n\
-         model\t\t: 0\n\
-         model name\t: Zero-OS Virtual CPU\n\
-         stepping\t: 0\n\
-         cpu MHz\t\t: 1000.000\n\
-         cache size\t: 0 KB\n\
-         flags\t\t: fpu vme de pse tsc msr pae mce cx8\n\
-         bogomips\t: 2000.00\n\n",
-    )
-    .map_err(|_| FsError::NoMem)
+    let online_mask = kernel_core::online_cpu_mask();
+    let cpu_count = (online_mask.count_ones() as usize).max(1);
+    let flags = detect_cpuinfo_flags();
+    let mut out = AdmittedString::new(HeapClass::Procfs);
+    for cpu_id in 0..cpu_count {
+        let mut id_buf = [0u8; 12];
+        let id_str = format_u32_decimal(cpu_id as u32, &mut id_buf);
+        out.try_push_str("processor\t: ")
+            .map_err(|_| FsError::NoMem)?;
+        out.try_push_str(id_str).map_err(|_| FsError::NoMem)?;
+        out.try_push_str(
+            "\nvendor_id\t: Zero-OS\n\
+             cpu family\t: 6\n\
+             model\t\t: 0\n\
+             model name\t: Zero-OS Virtual CPU\n\
+             stepping\t: 0\n\
+             cpu MHz\t\t: 1000.000\n\
+             cache size\t: 0 KB\n\
+             flags\t\t: ",
+        )
+        .map_err(|_| FsError::NoMem)?;
+        out.try_push_str(flags).map_err(|_| FsError::NoMem)?;
+        out.try_push_str("\nbogomips\t: 2000.00\n\n")
+            .map_err(|_| FsError::NoMem)?;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 /// Generate /proc/uptime content
@@ -10635,7 +10826,7 @@ mod id_map_tests {
         // regression can coexist with a boot fixture that may already have an
         // init task at PID 1.
         let (parent_pid, target_pid, other_pid) = {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             let mut found = None;
             for parent_pid in 64..(64 + 256) {
                 let target_pid = parent_pid + 1;
@@ -10869,7 +11060,7 @@ mod thread_listing_tests {
         // Four free consecutive slots: a leader, two threads of its group, and
         // an unrelated task whose numeric tgid names the leader.
         let base = {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             (64..(64 + 256))
                 .find(|&base| {
                     (base..base + 4).all(|pid| table.get(pid).is_none_or(Option::is_none))
@@ -11514,7 +11705,7 @@ mod thread_listing_tests {
 
         // Mount a temporary root process in PROCESS_TABLE to test privileged sysctls & /proc/<pid>/*.
         let pid = {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             (64..(64 + 256))
                 .find(|&p| table.get(p).is_none_or(Option::is_none))
                 .expect("free pid slot")
@@ -11742,7 +11933,7 @@ mod thread_listing_tests {
         // Install a temporary host-root process fixture for privileged trigger writes.
         process::set_current_pid(None);
         let pid = {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             (64..(64 + 256))
                 .find(|&p| table.get(p).is_none_or(Option::is_none))
                 .expect("free pid slot")
@@ -11876,7 +12067,7 @@ mod thread_listing_tests {
 
         // Install a root fixture process for privileged sysctl round-trip verification.
         let pid = {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             (90usize..256)
                 .find(|&p| table.get(p).is_none_or(Option::is_none))
                 .expect("free pid slot")
@@ -12019,5 +12210,18 @@ mod thread_listing_tests {
         assert_eq!(f_lo & 0xfff, 0);
         assert_eq!(f_hi & 0xfff, 0);
         assert!(f_lo <= initial_rsp && initial_rsp < f_hi);
+    }
+
+    #[test]
+    fn procfs_cpuinfo_reports_flags_without_unenabled_avx512() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let text = generate_cpuinfo().expect("generate_cpuinfo");
+        assert!(text.contains("processor\t: 0\n"));
+        assert!(text.contains("flags\t\t: fpu "));
+        assert!(
+            !text.contains("avx512"),
+            "cpuinfo must not advertise unenabled AVX-512 bits"
+        );
     }
 }
