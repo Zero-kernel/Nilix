@@ -220,14 +220,19 @@ pub type CurrentTaskRecorder = fn(u32);
 
 static CURRENT_TASK_RECORDER: Once<CurrentTaskRecorder> = Once::new();
 
+/// Cache-line-isolated per-CPU recursion slot so concurrent syscalls across
+/// cores do not false-share a single 64-byte line on `RECORDER_ACTIVE`.
+#[repr(align(64))]
+struct RecorderActiveSlot(AtomicBool);
+
 /// Suppresses recursive tracepoints on the same CPU while the recorder bridge runs.
 ///
 /// A fixed array is deliberate: tracing must never be the first user of a lazy,
 /// heap-backed `CpuLocal` slab while the allocator or a kernel lock is held.
 /// Every access below obtains a checked slot reference after strict
 /// CPU-topology admission; the fixed capacity is never indexed directly.
-static RECORDER_ACTIVE: [AtomicBool; cpu_local::MAX_CPUS] =
-    [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+static RECORDER_ACTIVE: [RecorderActiveSlot; cpu_local::MAX_CPUS] =
+    [const { RecorderActiveSlot(AtomicBool::new(false)) }; cpu_local::MAX_CPUS];
 
 /// Return the static recursion slot only after a capacity check.
 ///
@@ -235,7 +240,7 @@ static RECORDER_ACTIVE: [AtomicBool; cpu_local::MAX_CPUS] =
 /// prevents an invalid topology result from ever becoming an array index.
 #[inline]
 fn recorder_active_slot(cpu_id: usize) -> Option<&'static AtomicBool> {
-    RECORDER_ACTIVE.get(cpu_id)
+    RECORDER_ACTIVE.get(cpu_id).map(|slot| &slot.0)
 }
 
 #[cfg(test)]

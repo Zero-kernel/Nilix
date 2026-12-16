@@ -962,7 +962,11 @@ impl PerCpuData {
     /// Returns the new preemption count. Preemption is disabled when count > 0.
     #[inline]
     pub fn preempt_disable(&self) -> u32 {
-        self.preempt_count.fetch_add(1, Ordering::Relaxed) + 1
+        let count = self.preempt_count.fetch_add(1, Ordering::Relaxed) + 1;
+        // Prevent the compiler from hoisting per-CPU critical-section accesses
+        // above the preemption-disable increment.
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        count
     }
 
     /// Enable preemption on this CPU.
@@ -970,6 +974,9 @@ impl PerCpuData {
     /// Returns the new preemption count. Panics if count would go negative.
     #[inline]
     pub fn preempt_enable(&self) -> u32 {
+        // Prevent the compiler from sinking per-CPU critical-section accesses
+        // below the preemption-enable decrement.
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
         let old = self.preempt_count.fetch_sub(1, Ordering::Relaxed);
         assert!(old > 0, "preempt_enable called with count already 0");
         old - 1
@@ -986,11 +993,13 @@ impl PerCpuData {
     #[inline]
     pub fn irq_enter(&self) {
         self.irq_count.fetch_add(1, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 
     /// Exit an IRQ handler context.
     #[inline]
     pub fn irq_exit(&self) {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
         let old = self.irq_count.fetch_sub(1, Ordering::Relaxed);
         assert!(old > 0, "irq_exit called with count already 0");
     }
@@ -1007,17 +1016,35 @@ impl PerCpuData {
         self.soft_progress_active.load(Ordering::Acquire)
     }
 
-    /// Enter the IRQ-return soft-progress context exactly once.
+    /// Enter the IRQ-return soft-progress context exactly once while pinning
+    /// preemption to `self` so the task cannot migrate off this CPU while
+    /// `soft_progress_active` is armed.
     ///
     /// The guard is non-blocking and allocation-free.  A nested attempt is
     /// rejected so a callback cannot recursively re-enter the drain while its
     /// caller's task attribution is still ambiguous.
     #[inline]
     pub fn try_enter_soft_progress(&'static self) -> Option<SoftProgressGuard> {
-        self.soft_progress_active
+        self.preempt_disable();
+        if !PER_CPU_DATA
+            .get_cpu(current_cpu_id())
+            .is_some_and(|cur| core::ptr::eq(cur, self))
+        {
+            self.preempt_enable();
+            return None;
+        }
+        if self
+            .soft_progress_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(SoftProgressGuard { per_cpu: self })
+            .is_err()
+        {
+            self.preempt_enable();
+            return None;
+        }
+        Some(SoftProgressGuard {
+            per_cpu: self,
+            _not_send: core::marker::PhantomData,
+        })
     }
 
     /// Mark that a reschedule is needed on this CPU.
@@ -1492,16 +1519,28 @@ pub fn try_current_cpu_gs_fast() -> Option<&'static PerCpuData> {
 /// Pure inline `GsBase` `(cpu_id, &'static PerCpuData)` lookup for callers that
 /// have already verified `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` (so `GsBase`
 /// identity is guaranteed active without re-loading `IDENTITY_METHOD`).
+///
+/// # Safety
+///
+/// The caller must ensure `IdentityMethod::GsBase` is already active on this
+/// CPU (e.g. `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0`), so `gs:[GS_PER_CPU_DATA_PTR_OFFSET]`
+/// holds a valid immortal `&'static PerCpuData` pointer (or null).
+///
+/// Derives `cpu_id` from the single loaded `PerCpuData` slot so the returned
+/// `(cpu_id, per_cpu)` pair can never tear across preemption/migration.
 #[inline(always)]
-pub fn try_current_cpu_id_and_data_gs_unchecked() -> Option<(usize, &'static PerCpuData)> {
+pub unsafe fn try_current_cpu_id_and_data_gs_unchecked() -> Option<(usize, &'static PerCpuData)> {
     #[cfg(not(feature = "host_harness"))]
     {
-        let cpu = identity_value_cpu(read_gs_encoded_cpu_id())?;
         let ptr = read_gs_per_cpu_data_ptr();
         if !ptr.is_null() {
-            // SAFETY: `publish_gs_identity` verified `gs:[GS_PER_CPU_DATA_PTR_OFFSET]`
-            // equals `PER_CPU_DATA.get_cpu(cpu_id)` (immortal heap-allocated slot).
-            return Some((cpu, unsafe { &*ptr }));
+            // SAFETY: Caller guarantees `IdentityMethod::GsBase` is active and
+            // `publish_gs_identity` published a valid immortal `PER_CPU_DATA` pointer.
+            let per_cpu = unsafe { &*ptr };
+            let cpu = per_cpu.cpu_id.load(Ordering::Relaxed);
+            if cpu < MAX_CPUS {
+                return Some((cpu, per_cpu));
+            }
         }
         None
     }
@@ -1638,29 +1677,37 @@ pub fn bump_syscall_slow_event_seq() {
         .fetch_add(1, Ordering::SeqCst);
 }
 
+/// Cache-line-isolated wrapper for hot cross-CPU bitmasks.
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
 /// Bitmask of CPUs currently parked in their idle loop (`HaltSite::Idle`).
 /// Used by background offload producers (such as per-CPU audit batch drains)
 /// to target a genuinely idle peer CPU without stealing time from busy CPUs.
-static IDLE_HELPER_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+static IDLE_HELPER_CPU_MASK: CachePaddedAtomicU64 = CachePaddedAtomicU64(AtomicU64::new(0));
 
 #[inline(always)]
 pub fn mark_cpu_idle_helper(cpu_id: usize) {
     if cpu_id < 64 {
-        IDLE_HELPER_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
+        IDLE_HELPER_CPU_MASK
+            .0
+            .fetch_or(1u64 << cpu_id, Ordering::Release);
     }
 }
 
 #[inline(always)]
 pub fn clear_cpu_idle_helper(cpu_id: usize) {
     if cpu_id < 64 {
-        IDLE_HELPER_CPU_MASK.fetch_and(!(1u64 << cpu_id), Ordering::Release);
+        IDLE_HELPER_CPU_MASK
+            .0
+            .fetch_and(!(1u64 << cpu_id), Ordering::Release);
     }
 }
 
 #[inline(always)]
 pub fn pick_idle_helper_peer(self_cpu: usize) -> Option<usize> {
     let exclude = if self_cpu < 64 { 1u64 << self_cpu } else { 0 };
-    let mask = IDLE_HELPER_CPU_MASK.load(Ordering::Acquire) & !exclude;
+    let mask = IDLE_HELPER_CPU_MASK.0.load(Ordering::Acquire) & !exclude;
     if mask == 0 {
         None
     } else {
@@ -1847,9 +1894,11 @@ pub fn current_cpu() -> &'static PerCpuData {
     current_cpu_slow()
 }
 
-/// Allocation-free guard for the IRQ-return deferred callback drain.
+/// Allocation-free, non-`Send`, preemption-pinning guard for the IRQ-return
+/// deferred callback drain.
 pub struct SoftProgressGuard {
     per_cpu: &'static PerCpuData,
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl Drop for SoftProgressGuard {
@@ -1859,14 +1908,36 @@ impl Drop for SoftProgressGuard {
             .per_cpu
             .soft_progress_active
             .swap(false, Ordering::Release);
+        self.per_cpu.preempt_enable();
         assert!(was_active, "soft-progress guard was not active");
     }
 }
 
-/// Try to enter the current CPU's IRQ-return soft-progress context.
+/// Try to enter the current CPU's IRQ-return soft-progress context, pinning
+/// preemption to the stable CPU slot before arming `soft_progress_active`.
 #[inline]
 pub fn try_enter_soft_progress() -> Option<SoftProgressGuard> {
-    current_cpu().try_enter_soft_progress()
+    loop {
+        let cpu_id = current_cpu_id();
+        let per_cpu = PER_CPU_DATA.get_cpu(cpu_id)?;
+        per_cpu.preempt_disable();
+        if current_cpu_id() == cpu_id {
+            if per_cpu
+                .soft_progress_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(SoftProgressGuard {
+                    per_cpu,
+                    _not_send: core::marker::PhantomData,
+                });
+            }
+            per_cpu.preempt_enable();
+            return None;
+        }
+        per_cpu.preempt_enable();
+        core::hint::spin_loop();
+    }
 }
 
 /// Initialize the bootstrap processor's per-CPU slot.
@@ -1893,13 +1964,18 @@ pub fn init_bsp(
     // Register BSP's LAPIC ID mapping first
     register_cpu_id(0, lapic_id);
 
-    current_cpu().init(
-        0,
-        lapic_id,
-        kernel_stack_top,
-        irq_stack_top,
-        syscall_stack_top,
-    );
+    // Access slot 0 explicitly rather than going through `current_cpu()` so
+    // early-boot init never depends on `IDENTITY_METHOD` / `IA32_GS_BASE`.
+    PER_CPU_DATA
+        .get_cpu(0)
+        .expect("BSP per-CPU slot missing")
+        .init(
+            0,
+            lapic_id,
+            kernel_stack_top,
+            irq_stack_top,
+            syscall_stack_top,
+        );
 }
 
 /// Initialize an application processor's per-CPU slot.
@@ -1930,17 +2006,20 @@ pub fn init_ap(
     // Register AP's LAPIC ID mapping
     register_cpu_id(cpu_id, lapic_id);
 
-    // Initialize this CPU's PerCpuData
-    // Note: We access via PER_CPU_DATA since current_cpu_id() now uses LAPIC map
-    PER_CPU_DATA.with(|d| {
-        d.init(
+    // Initialize the explicit `cpu_id` slot directly rather than calling
+    // `PER_CPU_DATA.with` (`current_cpu_id()`). If this is a late/timed-out AP
+    // arriving after BSP already activated `IdentityMethod::GsBase`, this AP's
+    // `IA32_GS_BASE` is still 0 and reading `gs:[80]` would Ring-0 `#PF`/`#DF`.
+    PER_CPU_DATA
+        .get_cpu(cpu_id)
+        .expect("AP per-CPU slot missing")
+        .init(
             cpu_id,
             lapic_id,
             kernel_stack_top,
             irq_stack_top,
             syscall_stack_top,
         );
-    });
 }
 
 /// Bitmap of online CPU IDs (bit N = CPU N is online).
@@ -2026,18 +2105,20 @@ pub fn try_current_registered_online_cpu_id() -> Option<usize> {
 /// IRQ/NMI accounting until they provide an equivalent flag reader.
 #[inline]
 fn interrupts_enabled() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
     {
         let rflags: usize;
         // SAFETY: PUSHFQ/POP only read the current CPU's RFLAGS and restore the
-        // stack pointer before returning. They do not alter interrupt state.
+        // stack pointer before returning. Bare-metal kernel builds disable the
+        // System V red zone, and `host_harness` is excluded above so hosted
+        // tests on Linux cannot clobber `[rsp - 8]`.
         unsafe {
             core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(preserves_flags));
         }
         (rflags & (1 << 9)) != 0
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     {
         true
     }
@@ -2405,6 +2486,10 @@ mod host_harness_tests {
             Some(false)
         );
         let guard = super::try_enter_soft_progress().expect("outer soft-progress entry");
+        assert!(
+            !super::current_cpu().preemptible(),
+            "SoftProgressGuard must pin preemption while soft_progress_active is armed"
+        );
         assert_eq!(
             super::try_current_online_cpu_in_non_task_context(),
             Some(true)
@@ -2414,10 +2499,28 @@ mod host_harness_tests {
         assert!(super::try_enter_soft_progress().is_none());
         drop(pin);
         drop(guard);
+        assert!(
+            super::current_cpu().preemptible(),
+            "dropping SoftProgressGuard must restore preempt_count"
+        );
         assert_eq!(
             super::try_current_online_cpu_in_non_task_context(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn init_ap_populates_explicit_slot_without_aliasing_cpu0() {
+        let _serial = TOPOLOGY_TEST_LOCK.lock();
+        let ap_cpu = super::MAX_CPUS - 6;
+        let ap_lapic = 247u32;
+        super::init_ap(ap_cpu, ap_lapic, 0x1111_0000, 0x2222_0000, 0x3333_0000);
+        let slot = super::PER_CPU_DATA
+            .get_cpu(ap_cpu)
+            .expect("AP slot present");
+        assert_eq!(slot.cpu_id.load(Ordering::Acquire), ap_cpu);
+        assert_eq!(slot.lapic_id.load(Ordering::Acquire), ap_lapic);
+        assert_eq!(slot.kernel_stack_top.load(Ordering::Acquire), 0x1111_0000);
     }
 
     #[test]

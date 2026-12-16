@@ -511,17 +511,15 @@ pub fn is_algorithm_permitted(algorithm: CryptoAlgorithm) -> bool {
     }
 
     match algorithm {
-        // FIPS-approved algorithms
+        // FIPS-approved algorithms backed by implemented, passing KATs in `fips_kat::run_all()`.
         CryptoAlgorithm::Sha256 => true,
-        CryptoAlgorithm::Sha384 => true,
-        CryptoAlgorithm::Sha512 => true,
         CryptoAlgorithm::HmacSha256 => true,
         CryptoAlgorithm::EcdsaP256 => true,
-        CryptoAlgorithm::EcdsaP384 => true,
-        // AES-GCM has no implemented KAT in this build.
-        // Do not attest an algorithm as approved merely because its enum is
-        // present; keep the policy fail-closed until a validated AES-GCM KAT
-        // is added to `run_all()` and passes during FIPS enablement.
+        // Algorithms without an implemented and validated KAT in this build
+        // MUST fail closed under FIPS policy until a KAT is added to `run_all()`.
+        CryptoAlgorithm::Sha384 => false,
+        CryptoAlgorithm::Sha512 => false,
+        CryptoAlgorithm::EcdsaP384 => false,
         CryptoAlgorithm::Aes128Gcm => false,
         CryptoAlgorithm::Aes256Gcm => false,
 
@@ -1000,5 +998,30 @@ mod boot_profile_tests {
             parse_boot_profile(input, input.len()),
             Ok(Some(HardeningProfile::Secure))
         );
+    }
+
+    #[test]
+    fn fips_policy_only_permits_kat_verified_algorithms() {
+        assert_eq!(enable_fips_mode(), Ok(()));
+        assert!(is_algorithm_permitted(CryptoAlgorithm::Sha256));
+        assert!(is_algorithm_permitted(CryptoAlgorithm::HmacSha256));
+        assert!(is_algorithm_permitted(CryptoAlgorithm::EcdsaP256));
+        for unverified in [
+            CryptoAlgorithm::Sha384,
+            CryptoAlgorithm::Sha512,
+            CryptoAlgorithm::EcdsaP384,
+            CryptoAlgorithm::Aes128Gcm,
+            CryptoAlgorithm::Aes256Gcm,
+            CryptoAlgorithm::ChaCha20,
+            CryptoAlgorithm::ChaCha20Poly1305,
+            CryptoAlgorithm::Ed25519,
+            CryptoAlgorithm::Blake2b,
+        ] {
+            assert!(
+                !is_algorithm_permitted(unverified),
+                "FIPS must fail closed for unverified/non-FIPS algorithm {:?}",
+                unverified
+            );
+        }
     }
 }

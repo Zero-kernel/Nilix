@@ -161,7 +161,7 @@ run_suite lsm-syscall-test 7 0 \
     --lib --locked
 
 # Includes the C3 CPU-identity decoding and Issue #109 §2.1 GS-base method selection.
-run_suite cpu-local 17 0 \
+run_suite cpu-local 18 0 \
     --manifest-path kernel/cpu_local/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -188,7 +188,7 @@ run_suite block 51 0 \
     --features mm/host_harness \
     --lib --locked
 
-run_suite compliance 1 0 \
+run_suite compliance 2 0 \
     --manifest-path kernel/compliance/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked

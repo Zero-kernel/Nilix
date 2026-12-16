@@ -103,6 +103,11 @@ pub enum KlogProfile {
     Performance = 2,
 }
 
+/// Sticky flag indicating `KlogProfile::Secure` was configured at boot.
+/// When set, runtime `syslog(2)` console-level / console-on requests cannot
+/// re-enable klog output (preventing privileged bypass of the locked Secure profile).
+static SECURE_PROFILE_LOCKED: AtomicBool = AtomicBool::new(false);
+
 /// Set the klog filter from a profile.
 ///
 /// Called once during early boot after the compliance subsystem selects a
@@ -118,6 +123,7 @@ pub fn set_profile(profile: KlogProfile) {
         KlogProfile::Balanced => Level::Warn as u8,
         KlogProfile::Performance => Level::Trace as u8,
     };
+    SECURE_PROFILE_LOCKED.store(profile == KlogProfile::Secure, Ordering::Release);
     LOG_MIN_LEVEL.store(min, Ordering::Release);
     // Secure profile suppresses klog_always! to minimize info leakage.
     LOG_ALWAYS_ENABLED.store(profile != KlogProfile::Secure, Ordering::Release);
@@ -166,16 +172,21 @@ struct KlogRingInner {
     saved_console_level: Option<u8>,
 }
 
+/// Cache-line-isolated spinlock bit to prevent ring buffer writes from bouncing
+/// the lock's cache line across CPUs.
+#[repr(align(64))]
+struct CachePaddedLock(AtomicBool);
+
 struct KlogRing {
-    lock: AtomicBool,
+    lock: CachePaddedLock,
     inner: UnsafeCell<KlogRingInner>,
 }
 
-// SAFETY: Access to `inner` is serialized by `lock` (acquire/release spinlock).
+// SAFETY: Access to `inner` is serialized by `lock` (IRQ-safe acquire/release spinlock).
 unsafe impl Sync for KlogRing {}
 
 static KLOG_RING: KlogRing = KlogRing {
-    lock: AtomicBool::new(false),
+    lock: CachePaddedLock(AtomicBool::new(false)),
     inner: UnsafeCell::new(KlogRingInner {
         buf: [0u8; KLOG_RING_CAP],
         write_pos: 0,
@@ -185,15 +196,74 @@ static KLOG_RING: KlogRing = KlogRing {
     }),
 };
 
+/// RAII IRQ-save + spinlock release guard for `KLOG_RING`.
+///
+/// Masking local IRQs while `KLOG_RING.lock` is held prevents both:
+/// 1. Priority-inversion livelock when a timer tick preempts a `sys_syslog` reader;
+/// 2. Same-CPU IRQ/panic re-entrancy dropping critical diagnostics from `dmesg`.
+struct KlogIrqGuard<'a> {
+    lock: &'a AtomicBool,
+    restore_if: bool,
+}
+
+impl<'a> KlogIrqGuard<'a> {
+    #[inline]
+    fn save_and_disable_irqs() -> bool {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            let rflags: u64;
+            // SAFETY: Bare-metal kernel builds disable the System V red zone;
+            // saving RFLAGS and executing `cli` masks local interrupts until
+            // `restore_irqs` re-enables `IF` if it was previously set.
+            // Do not pass `nomem`/`nostack`/`preserves_flags`: `pushfq`/`pop`
+            // touches the stack and `cli` modifies `RFLAGS.IF`.
+            unsafe {
+                core::arch::asm!("pushfq", "pop {}", "cli", out(reg) rflags);
+            }
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            (rflags & (1 << 9)) != 0
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn restore_irqs(enable: bool) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        if enable {
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            // SAFETY: Re-enables interrupts only if they were enabled prior to
+            // `save_and_disable_irqs`.
+            unsafe {
+                core::arch::asm!("sti", options(nostack));
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let _ = enable;
+    }
+}
+
+impl Drop for KlogIrqGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.store(false, Ordering::Release);
+        Self::restore_irqs(self.restore_if);
+    }
+}
+
 impl KlogRing {
-    /// Non-blocking bounded try-lock for `_klog_print` so nested/IRQ/panic
+    /// Non-blocking bounded try-lock for `_klog_print` so nested/NMI/panic
     /// prints can never deadlock on the ring buffer.
     #[inline]
     fn try_with<R>(&self, f: impl FnOnce(&mut KlogRingInner) -> R) -> Option<R> {
+        let restore_if = KlogIrqGuard::save_and_disable_irqs();
         let mut acquired = false;
         for _ in 0..64 {
             if self
                 .lock
+                .0
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
@@ -203,37 +273,59 @@ impl KlogRing {
             core::hint::spin_loop();
         }
         if !acquired {
+            KlogIrqGuard::restore_irqs(restore_if);
             return None;
         }
-        // SAFETY: `self.lock` is held exclusively.
-        let out = f(unsafe { &mut *self.inner.get() });
-        self.lock.store(false, Ordering::Release);
-        Some(out)
+        let _guard = KlogIrqGuard {
+            lock: &self.lock.0,
+            restore_if,
+        };
+        // SAFETY: `self.lock` is held exclusively with local IRQs masked.
+        Some(f(unsafe { &mut *self.inner.get() }))
     }
 
     #[inline]
     fn with_lock<R>(&self, f: impl FnOnce(&mut KlogRingInner) -> R) -> R {
+        let restore_if = KlogIrqGuard::save_and_disable_irqs();
         while self
             .lock
+            .0
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
         }
-        // SAFETY: `self.lock` is held exclusively.
-        let out = f(unsafe { &mut *self.inner.get() });
-        self.lock.store(false, Ordering::Release);
-        out
+        let _guard = KlogIrqGuard {
+            lock: &self.lock.0,
+            restore_if,
+        };
+        // SAFETY: `self.lock` is held exclusively with local IRQs masked.
+        f(unsafe { &mut *self.inner.get() })
     }
 }
 
 impl KlogRingInner {
     fn push_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            let idx = (self.write_pos as usize) & (KLOG_RING_CAP - 1);
-            self.buf[idx] = b;
-            self.write_pos = self.write_pos.wrapping_add(1);
+        if bytes.is_empty() {
+            return;
         }
+        // Only the trailing `KLOG_RING_CAP` bytes survive a single huge write.
+        let tail = if bytes.len() > KLOG_RING_CAP {
+            self.write_pos = self
+                .write_pos
+                .wrapping_add((bytes.len() - KLOG_RING_CAP) as u64);
+            &bytes[bytes.len() - KLOG_RING_CAP..]
+        } else {
+            bytes
+        };
+        let start = (self.write_pos as usize) & (KLOG_RING_CAP - 1);
+        let first = (KLOG_RING_CAP - start).min(tail.len());
+        self.buf[start..start + first].copy_from_slice(&tail[..first]);
+        let rem = tail.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&tail[first..]);
+        }
+        self.write_pos = self.write_pos.wrapping_add(tail.len() as u64);
         let oldest = self.write_pos.saturating_sub(KLOG_RING_CAP as u64);
         if self.read_pos < oldest {
             self.read_pos = oldest;
@@ -246,9 +338,15 @@ impl KlogRingInner {
     fn copy_range(&self, start: u64, dst: &mut [u8]) -> usize {
         let avail = self.write_pos.saturating_sub(start) as usize;
         let n = avail.min(dst.len()).min(KLOG_RING_CAP);
-        for (i, slot) in dst.iter_mut().take(n).enumerate() {
-            let idx = (start.wrapping_add(i as u64) as usize) & (KLOG_RING_CAP - 1);
-            *slot = self.buf[idx];
+        if n == 0 {
+            return 0;
+        }
+        let off = (start as usize) & (KLOG_RING_CAP - 1);
+        let first = (KLOG_RING_CAP - off).min(n);
+        dst[..first].copy_from_slice(&self.buf[off..off + first]);
+        let rem = n - first;
+        if rem > 0 {
+            dst[first..n].copy_from_slice(&self.buf[..rem]);
         }
         n
     }
@@ -316,7 +414,12 @@ pub fn syslog_console_off() {
 }
 
 /// Restore console klog output (`SYSLOG_ACTION_CONSOLE_ON`).
+///
+/// Refuses to re-enable console logging when `KlogProfile::Secure` is active.
 pub fn syslog_console_on() {
+    if SECURE_PROFILE_LOCKED.load(Ordering::Acquire) {
+        return;
+    }
     KLOG_RING.with_lock(|inner| {
         if let Some(prev) = inner.saved_console_level.take() {
             LOG_MIN_LEVEL.store(prev, Ordering::Release);
@@ -325,8 +428,10 @@ pub fn syslog_console_on() {
 }
 
 /// Map Linux console loglevel (`1..=8`) to Nilix `Level` (`SYSLOG_ACTION_CONSOLE_LEVEL`).
+///
+/// Returns `false` if `linux_level` is out of range or `KlogProfile::Secure` is locked.
 pub fn syslog_set_console_level(linux_level: i32) -> bool {
-    if !(1..=8).contains(&linux_level) {
+    if !(1..=8).contains(&linux_level) || SECURE_PROFILE_LOCKED.load(Ordering::Acquire) {
         return false;
     }
     let min = match linux_level {
@@ -343,12 +448,47 @@ pub fn syslog_set_console_level(linux_level: i32) -> bool {
     true
 }
 
-struct RingTeeWriter;
+/// Stack-buffered ring writer that coalesces all `core::fmt` fragments of a
+/// single `klog!` line into one `KLOG_RING` lock acquisition, eliminating
+/// mid-line SMP interleaving and per-fragment lock contention.
+struct RingLineBuffer {
+    buf: [u8; 512],
+    len: usize,
+}
 
-impl core::fmt::Write for RingTeeWriter {
+impl RingLineBuffer {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 512],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            ring_write_bytes(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl core::fmt::Write for RingLineBuffer {
     #[inline]
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        ring_write_bytes(s.as_bytes());
+        let mut bytes = s.as_bytes();
+        while !bytes.is_empty() {
+            let space = self.buf.len() - self.len;
+            if space == 0 {
+                self.flush();
+                continue;
+            }
+            let take = space.min(bytes.len());
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+        }
         Ok(())
     }
 }
@@ -358,9 +498,11 @@ impl core::fmt::Write for RingTeeWriter {
 // ============================================================================
 
 #[doc(hidden)]
-#[inline(always)]
+#[inline(never)]
 pub fn _klog_print(args: core::fmt::Arguments) {
-    let _ = RingTeeWriter.write_fmt(args);
+    let mut line = RingLineBuffer::new();
+    let _ = line.write_fmt(args);
+    line.flush();
     drivers::vga_buffer::_print(args);
 }
 

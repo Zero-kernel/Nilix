@@ -563,9 +563,13 @@ fn finish_fast_leaf_err(
         return finish_syscall_tail_raw(ret, false, restart_nr, None, false, slot.event_seq);
     }
     let exit_idle = (cpu_local::syscall_fast_blockers()
-        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE))
+        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK
+            | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE
+            | cpu_local::SYSCALL_BLOCKER_NOT_GS_IDENTITY))
         == 0
-        && cpu_local::try_current_cpu_id_and_data_gs_unchecked().is_some_and(|(_, p)| {
+        // SAFETY: `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` verified above guarantees
+        // `IdentityMethod::GsBase` is permanently active on this CPU.
+        && unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked() }.is_some_and(|(_, p)| {
             !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
                 && p.sched_pending_flags
                     .load(core::sync::atomic::Ordering::Acquire)
@@ -716,7 +720,9 @@ pub fn try_dispatch_tier0_leaf(
     if tag == 0 || cpu_local::syscall_fast_blockers() != 0 {
         return None;
     }
-    let (cpu, per_cpu) = cpu_local::try_current_cpu_id_and_data_gs_unchecked()?;
+    // SAFETY: `syscall_fast_blockers() == 0` guarantees `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0`
+    // (`IdentityMethod::GsBase` active).
+    let (cpu, per_cpu) = unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked()? };
     let pid = crate::process::current_pid_on_cpu(cpu)?;
     let slot = crate::process::try_borrow_fast_leaf_slot_tier0(cpu, pid)?;
     let ret: i64 = match tag {
@@ -6005,9 +6011,13 @@ fn try_dispatch_tier1_leaf(
         ));
     }
     let exit_idle = (cpu_local::syscall_fast_blockers()
-        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE))
+        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK
+            | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE
+            | cpu_local::SYSCALL_BLOCKER_NOT_GS_IDENTITY))
         == 0
-        && cpu_local::try_current_cpu_id_and_data_gs_unchecked().is_some_and(|(_, p)| {
+        // SAFETY: `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` verified above guarantees
+        // `IdentityMethod::GsBase` is permanently active on this CPU.
+        && unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked() }.is_some_and(|(_, p)| {
             !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
                 && p.sched_pending_flags
                     .load(core::sync::atomic::Ordering::Acquire)
