@@ -3445,6 +3445,9 @@ fn finish_ring3_injected_signal(
 
 /// Handle a Ring-3 `#DB` single-step trap on a traced task while preserving
 /// user `RCX` and `R11` independently of hardware `RIP` and `RFLAGS`.
+///
+/// Caller (`debug_handler`) MUST enable interrupts before invoking so blocking
+/// `PROCESS_TABLE`/`Process`/`sigactions` locks never spin with `IF == 0`.
 pub fn handle_ptrace_debug_trap(
     frame: &mut SyscallFrame,
     rip: &mut u64,
@@ -3461,18 +3464,21 @@ pub fn handle_ptrace_debug_trap(
             }
         }
     }
-    park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::DebugSingleStep, true)
+    park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::DebugSingleStep, false)
 }
 
 /// Handle a Ring-3 `#BP` (`int3` software breakpoint) trap on a traced task,
 /// publishing `SIGTRAP` (`SI_KERNEL`, zero payload) and its live user registers
 /// to the tracer.
+///
+/// Caller (`breakpoint_handler`) MUST enable interrupts before invoking so
+/// blocking `PROCESS_TABLE`/`Process`/`sigactions` locks never spin with `IF == 0`.
 pub fn handle_ptrace_breakpoint_trap(
     frame: &mut SyscallFrame,
     rip: &mut u64,
     rflags: &mut u64,
 ) -> PtraceTrapOutcome {
-    park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::Breakpoint, true)
+    park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::Breakpoint, false)
 }
 
 /// Handle a Ring-3 unresolved `#PF` (`SIGSEGV`/`SIGBUS`) on a traced task,

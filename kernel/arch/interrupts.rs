@@ -52,215 +52,58 @@ const SERIAL_PORT: u16 = 0x3F8;
 /// FPU/SIMD/XSAVE 区域大小（832 字节，64B 对齐）
 const FXSAVE_SIZE: usize = kernel_core::fpu::FPU_STATE_SIZE;
 
-/// Per-CPU FPU save area for interrupt handlers.
+/// 64-byte-aligned stack buffer for on-demand FPU/XSAVE signal-frame capture.
 ///
-/// Each CPU has its own 64-byte aligned buffer for FXSAVE/FXRSTOR.
-/// This prevents FPU state corruption when multiple CPUs handle
-/// interrupts concurrently.
+/// The kernel is compiled soft-float (`-mmx,-sse,+soft-float`), so IRQ and
+/// exception handlers never clobber hardware x87/SSE/AVX registers. Capturing
+/// directly into an aligned out-parameter only when building a user signal frame
+/// eliminates redundant `XSAVE`/`XRSTOR` + `CR0.TS` VMEXITs on every timer tick,
+/// device IRQ, and IPI, and removes ~1.6 KiB of redundant stack copies.
 #[repr(C, align(64))]
-struct IrqFpuSaveArea {
-    data: core::cell::UnsafeCell<[u8; FXSAVE_SIZE]>,
-}
+struct AlignedFpuBuf([u8; FXSAVE_SIZE]);
 
-// FXSAVE writes behind a shared per-CPU reference. The cell makes
-// that interior mutation explicit. This private type is accessed only by the
-// IRQ save/restore pair and the signal-frame snapshot between save and restore,
-// with interrupts disabled and no CPU migration. The per-CPU nesting counter
-// permits only the outermost pair to save/restore; NMI does not access the buffer.
-unsafe impl Sync for IrqFpuSaveArea {}
-
-impl IrqFpuSaveArea {
-    const fn new() -> Self {
-        Self {
-            data: core::cell::UnsafeCell::new([0; FXSAVE_SIZE]),
-        }
+impl AlignedFpuBuf {
+    #[inline]
+    const fn zeroed() -> Self {
+        Self([0u8; FXSAVE_SIZE])
     }
 }
 
-/// Per-CPU 64B-aligned FPU/XSAVE save areas in static `.bss`.
+/// Legacy initialization hook retained for BSP/AP boot callers.
 ///
-/// Placed in `.bss` (zero heap, zero ELF `.data`) rather than heap-backed
-/// `CpuLocal` so enlarging the XSAVE buffer to 832 bytes does not grow boot
-/// heap footprint and IRQ paths avoid `Once` indirection entirely.
-///
-/// # Safety
-///
-/// Each CPU exclusively accesses `IRQ_FPU_AREAS[current_cpu_id()]` with
-/// interrupts disabled. The 64-byte alignment satisfies XSAVE64/XSAVEOPT64/XRSTOR64.
-static IRQ_FPU_AREAS: [IrqFpuSaveArea; cpu_local::MAX_CPUS] =
-    [const { IrqFpuSaveArea::new() }; cpu_local::MAX_CPUS];
+/// Soft-float IRQ handlers no longer allocate per-CPU `IRQ_FPU_DEPTH` or
+/// `IRQ_FPU_TS_WAS_SET` `CpuLocal` slots.
+pub fn force_init_irq_cpu_locals() {}
 
-#[inline]
-fn irq_fpu_area() -> &'static IrqFpuSaveArea {
-    let cpu = cpu_local::current_cpu_id();
-    &IRQ_FPU_AREAS[cpu.min(cpu_local::MAX_CPUS - 1)]
-}
+/// Cached indicator that SMAP (`CPUID.07H:EBX[20]` + `CR4.SMAP`) is active on
+/// this machine. Set once `Cr4::read()` observes `CR4.SMAP == 1`; since `CLAC`
+/// only checks `CPUID.SMAP` (guaranteed across all SMP cores once BSP enforces
+/// `require_smap_support()`) and `CPL == 0`, caching avoids a `mov reg, cr4`
+/// instruction on every exception, timer tick, device IRQ, and IPI.
+static SMAP_ENABLED_CACHE: AtomicBool = AtomicBool::new(false);
 
-/// Per-CPU nesting depth for IRQ FPU saves.
-///
-/// Tracks nesting to handle nested NMIs/double-faults correctly.
-/// Only the outermost save/restore pair actually performs FXSAVE/FXRSTOR.
-/// Uses AtomicU32 for thread-safety (required by CpuLocal).
-static IRQ_FPU_DEPTH: CpuLocal<core::sync::atomic::AtomicU32> =
-    CpuLocal::new(|| core::sync::atomic::AtomicU32::new(0));
-
-/// Track CR0.TS state for lazy FPU.
-///
-/// When entering an IRQ, if CR0.TS was set (lazy FPU mode), we must temporarily
-/// clear it so FXSAVE/FXRSTOR don't trigger #NM. After IRQ handling, we restore
-/// the original TS state so lazy FPU semantics continue for the user process.
-static IRQ_FPU_TS_WAS_SET: CpuLocal<AtomicBool> = CpuLocal::new(|| AtomicBool::new(false));
-
-/// Force-initialize all IRQ-path CpuLocal statics.
-///
-/// Must be called during BSP/AP init before interrupts are enabled.
-/// Without this, the first IRQ triggering `irq_save_fpu()` may deadlock
-/// if `Once::call_once()` attempts to heap-allocate while the heap lock
-/// is held by the interrupted code path.
-pub fn force_init_irq_cpu_locals() {
-    IRQ_FPU_DEPTH.force_init();
-    IRQ_FPU_TS_WAS_SET.force_init();
-}
-
-/// + R66-7 FIX + R67-7 FIX: Save FPU/SSE state before IRQ handler work.
-///
-/// Uses per-CPU storage to support SMP. Must be called at the beginning
-/// of IRQ handlers that may use FPU/SSE. Pairs with `irq_restore_fpu()`.
-///
-/// Now handles nested interrupts (NMI/double-fault during IRQ).
-/// Only the first (outermost) save actually performs FXSAVE64.
-///
-/// # Safety
-///
-/// - Must be called with interrupts disabled (which they are in IRQ handlers)
-/// - Each CPU uses its own save area, so no cross-CPU corruption
-///
-/// # R68-7 FIX: Checked Arithmetic
-///
-/// Uses `fetch_update` with `checked_add` to detect overflow. In release builds,
-/// unchecked `fetch_add` would silently wrap around, causing the nesting depth to
-/// reset and permanently skip FPU saves on subsequent interrupts. This could be
-/// exploited via interrupt storms to corrupt or leak FPU state between processes.
-#[inline]
-unsafe fn irq_save_fpu() {
-    use core::sync::atomic::Ordering;
-    // Use checked arithmetic to catch overflow
-    let depth = IRQ_FPU_DEPTH.with(|d| {
-        d.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .unwrap_or_else(|prev| {
-                panic!(
-                    "irq_save_fpu: nesting depth overflow! prev={} - interrupt storm attack?",
-                    prev
-                )
-            })
-    });
-    if depth > 0 {
-        // Already saved on this CPU - nested interrupt
-        return;
-    }
-
-    // Preserve and clear CR0.TS before FXSAVE to avoid #NM recursion.
-    // Under lazy FPU, TS may be set - executing FXSAVE with TS set would trigger #NM.
-    let ts_was_set = Cr0::read().contains(Cr0Flags::TASK_SWITCHED);
-    IRQ_FPU_TS_WAS_SET.with(|flag| flag.store(ts_was_set, Ordering::Relaxed));
-    if ts_was_set {
-        let mut cr0 = Cr0::read();
-        cr0.remove(Cr0Flags::TASK_SWITCHED);
-        unsafe { Cr0::write(cr0) };
-    }
-
-    // Outermost save - perform XSAVEOPT/XSAVE (or FXSAVE fallback)
-    let ptr = irq_fpu_area().data.get().cast::<u8>();
-    kernel_core::fpu::save_fpu_state(ptr);
-}
-
-/// + R66-7 FIX + R67-7 FIX: Restore FPU/SSE state after IRQ handler work.
-///
-/// Uses per-CPU storage to support SMP. Must be called before returning
-/// from IRQ handlers that called `irq_save_fpu()`.
-///
-/// Only the last (outermost) restore actually performs FXRSTOR64.
-///
-/// # R68-7 FIX: Checked Arithmetic
-///
-/// Uses `fetch_update` with `checked_sub` to detect underflow. Underflow would
-/// indicate a mismatched save/restore pair - the depth would wrap to u32::MAX,
-/// permanently disabling FPU restoration on this CPU. This is a critical bug
-/// that must be caught immediately, not silently via debug_assert.
-#[inline]
-unsafe fn irq_restore_fpu() {
-    use core::sync::atomic::Ordering;
-    // Use checked arithmetic to catch underflow
-    let prev_depth = IRQ_FPU_DEPTH.with(|d| {
-        d.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
-            .unwrap_or_else(|prev| {
-                panic!(
-                    "irq_restore_fpu: depth underflow! prev={} - mismatched save/restore pair",
-                    prev
-                )
-            })
-    });
-
-    // prev_depth is the value BEFORE decrement, so:
-    // prev_depth == 1 means we just decremented to 0 (outermost restore)
-    // prev_depth > 1 means we're still nested
-    // prev_depth == 0 would have triggered the panic above
-
-    if prev_depth != 1 {
-        // Not the outermost - don't restore yet
-        return;
-    }
-    // Outermost restore - perform XRSTOR (or FXRSTOR fallback)
-    let ptr = irq_fpu_area().data.get().cast::<u8>();
-    kernel_core::fpu::restore_fpu_state(ptr);
-
-    // Restore CR0.TS if it was set before IRQ entry (lazy FPU).
-    // This ensures lazy FPU semantics continue for the user process.
-    IRQ_FPU_TS_WAS_SET.with(|flag| {
-        if flag.swap(false, Ordering::Relaxed) {
-            let mut cr0 = Cr0::read();
-            cr0.insert(Cr0Flags::TASK_SWITCHED);
-            unsafe { Cr0::write(cr0) };
-        }
-    });
-}
-
-/// Clear Direction Flag and AC flag if SMAP is enabled (S-6 fix + V-4 SMP fix + R65-17 fix)
+/// Clear Direction Flag and AC flag if SMAP is enabled (S-6 fix + R65-17 fix)
 ///
 /// Called at the entry of interrupt handlers to:
-/// 1. R65-17 FIX: Clear DF to prevent backwards string operations if user entered
-///    kernel with DF=1. This is critical for memory safety.
+/// 1. Clear DF to prevent backwards string operations if user entered with DF=1.
 /// 2. Restore SMAP protection in case the interrupt occurred during a STAC region.
-///
-/// V-4 fix: Reads CR4 directly instead of using a cached value. This ensures
-/// correct SMAP detection on each CPU in SMP environments where different
-/// cores might enable SMAP at different times.
-///
-/// # Performance Note
-///
-/// Reading CR4 is a privileged instruction but is fast on modern CPUs.
-/// The overhead is minimal compared to the security benefit of correct
-/// SMAP enforcement across all CPUs.
-///
-/// # Safety
-///
-/// Safe to call from any context. CLD and CLAC are no-ops if already in the
-/// expected state.
 #[inline(always)]
 fn clac_if_smap() {
-    use x86_64::registers::control::{Cr4, Cr4Flags};
-
     // Always clear Direction Flag to prevent backwards string operations.
-    // A user process can enter the kernel with DF=1 (e.g., via interrupt or syscall),
-    // which would cause all subsequent string ops (rep movsb, rep stosb, etc.) to run
-    // backwards, potentially corrupting memory or leaking data.
-    // This is a critical security fix - CLD must be executed before any string operations.
-    // Note: CLD modifies EFLAGS.DF, so we cannot use preserves_flags here.
     unsafe {
         core::arch::asm!("cld", options(nostack, nomem));
     }
 
+    if SMAP_ENABLED_CACHE.load(Ordering::Relaxed) {
+        unsafe {
+            core::arch::asm!("clac", options(nostack, nomem));
+        }
+        return;
+    }
+
+    use x86_64::registers::control::{Cr4, Cr4Flags};
     if Cr4::read().contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION) {
+        SMAP_ENABLED_CACHE.store(true, Ordering::Relaxed);
         unsafe {
             core::arch::asm!("clac", options(nostack, nomem));
         }
@@ -762,6 +605,13 @@ macro_rules! define_paranoid_idt_stub_no_err {
                 "btr rdx, 63",
                 "cmp r13, rdx",
                 "je 2f",
+                // Preserve CR3_NOFLUSH (bit 63) on saved `r13` when CR4.PCIDE=1
+                // (indicated by bit 63 on `percpu_kpti_kernel_cr3`) so restoring
+                // `r13` on exit does not flush the interrupted PCID's TLB.
+                "bt rax, 63",
+                "jnc 21f",
+                "bts r13, 63",
+                "21:",
                 "mov cr3, rax",
                 "mov r14d, 1",
                 "2:",
@@ -1127,25 +977,48 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "btr rdx, 63",
                 "cmp r13, rdx",
                 "je 2f",
+                // Preserve CR3_NOFLUSH (bit 63) on saved `r13` when CR4.PCIDE=1
+                // so Ring-0 paranoid exits (e.g. `mov ss; syscall`) never flush
+                // the interrupted PCID's TLB.
+                "bt rax, 63",
+                "jnc 21f",
+                "bts r13, 63",
+                "21:",
                 "mov cr3, rax",
                 "mov r14d, 1",
                 "2:",
-                // KPTI: for Ring-3 #DB/#BP (arrived on user-only per-address-space entry
-                // stack `>= KPTI_USER_ENTRY_STACK_VA_BASE`), relocate the 20-qword frame
-                // from its direct-map alias onto this task's private kernel stack so
-                // ptrace stops and signal delivery can sleep, enable IRQs, or migrate CPUs.
+                // KPTI + CVE-2018-8897: relocate Ring-3 `#DE`/`#DB`/`#BP`/`#UD`
+                // frames onto this task's private kernel stack so ptrace stops
+                // and signal delivery can enable IRQs, sleep, or migrate CPUs:
+                //   - If `rsp >= KPTI_USER_ENTRY_STACK_VA_BASE` (non-IST Ring-3
+                //     entry on the user-only KPTI entry stack), read from its
+                //     direct-map alias `gs:[percpu_kpti_entry_kern_top]`.
+                //   - Otherwise, if `CS.RPL != 0` (e.g. Ring-3 `#DB` delivered
+                //     on `.bss.kpti` `DEBUG_IST_INDEX` stack), read directly
+                //     from `rsp` (already mapped in `kernel_cr3`) and copy onto
+                //     `gs:[percpu_kernel_rsp0]` unless already on it.
+                // Ring-0 entries (`CS.RPL == 0`, including kprobes and `mov ss;
+                // syscall`) stay non-blocking on their entry/IST stack.
                 // Preserves r12d/r13/r14d.
                 "mov rax, {kpti_tramp_va_base}",
                 "cmp rsp, rax",
-                "jb 15f",
+                "jb 14f",
                 "mov rsi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
                 "test rsi, rsi",
                 "jz 15f",
+                "sub rsi, {frame_bytes}",
+                "jmp 141f",
+                "14:",
+                "test byte ptr [rsp + {gpr_bytes} + 8], 3",
+                "jz 15f",
+                "mov rsi, rsp",
+                "141:",
                 "mov rdi, qword ptr gs:[{percpu_kernel_rsp0}]",
                 "test rdi, rdi",
                 "jz 15f",
-                "sub rsi, {frame_bytes}",
                 "sub rdi, {frame_bytes}",
+                "cmp rsi, rdi",
+                "je 15f",
                 "mov rax, rdi",
                 "mov ecx, {frame_qwords}",
                 "cld",
@@ -1159,13 +1032,24 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "cld",
                 "call {body}",
                 "mov rsp, rbp",
-                // KPTI: for Ring-3 #DB/#BP return, copy the 20-qword frame into this
-                // address space's private entry-stack slot (direct-map alias) and set
+                // KPTI: for Ring-3 `#DE`/`#DB`/`#BP`/`#UD` return, refresh `r13`
+                // from the current CPU's `percpu_kpti_user_cr3` (preserving
+                // `CR3_NOFLUSH` and staying valid across CPU migrations during
+                // ptrace stops), then copy the 20-qword frame into this address
+                // space's private entry-stack slot (direct-map alias) and set
                 // r14d bit 1 so RSP pivots to the user-CR3 VA alias after CR3 restore.
                 "mov rax, [rsp + {gpr_bytes} + 8]",
                 "test al, 3",
                 "jz 16f",
                 "cli",
+                "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
+                "test rax, rax",
+                "jz 161f",
+                "cmp rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
+                "je 161f",
+                "mov r13, rax",
+                "or r14d, 1",
+                "161:",
                 "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
                 "test rdi, rdi",
                 "jz 16f",
@@ -1214,6 +1098,7 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 percpu_kpti_entry_user_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_USER_TOP_OFFSET,
                 percpu_kpti_entry_kern_top = const crate::syscall::PERCPU_KPTI_ENTRY_STACK_KERN_TOP_OFFSET,
                 percpu_kpti_kernel_cr3 = const crate::syscall::PERCPU_KPTI_KERNEL_CR3_OFFSET,
+                percpu_kpti_user_cr3 = const crate::syscall::PERCPU_KPTI_USER_CR3_OFFSET,
                 body = sym $body,
             );
         }
@@ -1513,20 +1398,14 @@ define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
 define_hw_irq_stub!(pmu_overflow_stub, pmu_overflow_handler);
 
 // PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
-// per-CPU HARDIRQ_STACK switching, SMAP restoration (`clac_if_smap`), IRQ
-// context tracking, and FPU save/restore.
+// per-CPU HARDIRQ_STACK switching, SMAP restoration (`clac_if_smap`), and IRQ
+// context tracking (soft-float kernel needs no hardware FPU save/restore).
 macro_rules! define_msi_irq_entry {
     ($stub:ident, $body:ident, $slot:expr) => {
         extern "C" fn $body(_frame: &mut InterruptStackFrameValue) {
             clac_if_smap();
             current_cpu().irq_enter();
-            unsafe {
-                irq_save_fpu();
-            }
             crate::msi::dispatch_msi_irq($slot);
-            unsafe {
-                irq_restore_fpu();
-            }
             current_cpu().irq_exit();
         }
         define_hw_irq_stub!($stub, $body);
@@ -1573,8 +1452,11 @@ unsafe fn init_idt_storage() {
     // CPU异常处理器 (0-31)
     idt.divide_error
         .set_handler_addr(x86_64::VirtAddr::new(divide_error_stub as u64));
+    // `#DB` uses a dedicated IST stack in `.bss.kpti` to mitigate CVE-2018-8897
+    // (`MOV SS`/`POP SS` + `SYSCALL` delivering deferred `#DB` at CPL0 with user RSP).
     idt.debug
-        .set_handler_addr(x86_64::VirtAddr::new(debug_stub as u64));
+        .set_handler_addr(x86_64::VirtAddr::new(debug_stub as u64))
+        .set_stack_index(gdt::DEBUG_IST_INDEX);
     // NMI uses a dedicated IST stack (in `.bss.kpti`) to prevent stack corruption
     // when NMI fires during other exception handlers or under user CR3.
     idt.non_maskable_interrupt
@@ -1905,12 +1787,10 @@ extern "C" fn divide_error_handler(
     if (stack_frame.code_segment.0 & 0x3) == 3 {
         if let Some(pid) = kernel_core::process::current_pid() {
             crate::syscall::assert_kernel_gs_base();
-            let fpu_state = unsafe {
-                irq_save_fpu();
-                let state = capture_irq_sigframe_fpu(pid);
-                irq_restore_fpu();
-                state
-            };
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
             const FPE_INTDIV: i32 = 1;
             const X86_TRAP_DE: u64 = 0;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
@@ -1939,7 +1819,7 @@ extern "C" fn divide_error_handler(
                 gprs.r13,
                 gprs.r14,
                 gprs.r15,
-                &fpu_state,
+                &fpu_state.0,
             );
             x86_64::instructions::interrupts::disable();
             match outcome {
@@ -1986,15 +1866,22 @@ extern "C" fn debug_handler(
         let mut rflags = stack_frame.cpu_flags.bits();
         if kernel_core::probes::handle_kprobe_singlestep(&mut rflags) {
             stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
-            unsafe {
-                core::arch::asm!(
-                    "mov dr6, {zero}",
-                    zero = in(reg) 0usize,
-                    options(nostack, nomem)
-                );
-            }
-            return;
+        } else {
+            // Non-kprobe Ring-0 `#DB` (including deferred `MOV SS; SYSCALL`
+            // CVE-2018-8897 trap on `#DB` IST): clear TF and DR6 and return
+            // cleanly to the interrupted Ring-0 entry without touching locks.
+            stack_frame
+                .cpu_flags
+                .remove(x86_64::registers::rflags::RFlags::TRAP_FLAG);
         }
+        unsafe {
+            core::arch::asm!(
+                "mov dr6, {zero}",
+                zero = in(reg) 0usize,
+                options(nostack, nomem)
+            );
+        }
+        return;
     }
     if returning_to_user {
         unsafe {
@@ -2066,8 +1953,15 @@ extern "C" fn debug_handler(
             };
             let mut rip = stack_frame.instruction_pointer.as_u64();
             let mut rflags = stack_frame.cpu_flags.bits();
-            match kernel_core::syscall::handle_ptrace_debug_trap(&mut frame, &mut rip, &mut rflags)
-            {
+            // Enable IRQs before acquiring blocking PROCESS_TABLE/Process/sigactions
+            // locks inside `handle_ptrace_debug_trap` so SMP TLB shootdown IPIs can
+            // never AB-BA deadlock against a spinning CPU with IF == 0 (Ring-3 frame
+            // was already relocated from `#DB` IST onto this task's kernel stack).
+            x86_64::instructions::interrupts::enable();
+            let db_ptrace_outcome =
+                kernel_core::syscall::handle_ptrace_debug_trap(&mut frame, &mut rip, &mut rflags);
+            x86_64::instructions::interrupts::disable();
+            match db_ptrace_outcome {
                 kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
                 outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
                 | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
@@ -2162,12 +2056,10 @@ fn deliver_approved_handler_on_exception_return(
     fault_ctx: Option<(u64, u64, u64)>,
 ) {
     if let Some(pid) = kernel_core::process::current_pid() {
-        let fpu_state = unsafe {
-            irq_save_fpu();
-            let state = capture_irq_sigframe_fpu(pid);
-            irq_restore_fpu();
-            state
-        };
+        let mut fpu_state = AlignedFpuBuf::zeroed();
+        unsafe {
+            capture_irq_sigframe_fpu(pid, &mut fpu_state);
+        }
         x86_64::instructions::interrupts::enable();
         let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
             pid as u64,
@@ -2189,7 +2081,7 @@ fn deliver_approved_handler_on_exception_return(
             gprs.r13,
             gprs.r14,
             gprs.r15,
-            &fpu_state,
+            &fpu_state.0,
             fault_ctx,
         );
         x86_64::instructions::interrupts::disable();
@@ -2310,11 +2202,17 @@ extern "C" fn breakpoint_handler(
             };
             let mut rip = stack_frame.instruction_pointer.as_u64();
             let mut rflags = stack_frame.cpu_flags.bits();
-            match kernel_core::syscall::handle_ptrace_breakpoint_trap(
+            // Enable IRQs before acquiring blocking PROCESS_TABLE/Process/sigactions
+            // locks inside `handle_ptrace_breakpoint_trap` so SMP TLB shootdown IPIs
+            // never AB-BA deadlock against a spinning CPU with IF == 0.
+            x86_64::instructions::interrupts::enable();
+            let bp_ptrace_outcome = kernel_core::syscall::handle_ptrace_breakpoint_trap(
                 &mut frame,
                 &mut rip,
                 &mut rflags,
-            ) {
+            );
+            x86_64::instructions::interrupts::disable();
+            match bp_ptrace_outcome {
                 kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
                 outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
                 | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
@@ -2360,12 +2258,10 @@ extern "C" fn breakpoint_handler(
         // terminating only on a confirmed fatal disposition or frame failure.
         if !handled_by_ptrace {
             let outcome = if let Some(pid) = kernel_core::process::current_pid() {
-                let fpu_state = unsafe {
-                    irq_save_fpu();
-                    let state = capture_irq_sigframe_fpu(pid);
-                    irq_restore_fpu();
-                    state
-                };
+                let mut fpu_state = AlignedFpuBuf::zeroed();
+                unsafe {
+                    capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                }
                 x86_64::instructions::interrupts::enable();
                 let res = kernel_core::syscall::deliver_forced_sigtrap_on_exception_return(
                     pid as u64,
@@ -2387,7 +2283,7 @@ extern "C" fn breakpoint_handler(
                     gprs.r13,
                     gprs.r14,
                     gprs.r15,
-                    &fpu_state,
+                    &fpu_state.0,
                 );
                 x86_64::instructions::interrupts::disable();
                 res
@@ -2497,12 +2393,10 @@ extern "C" fn invalid_opcode_handler(
     if (stack_frame.code_segment.0 & 0x3) == 3 {
         if let Some(pid) = kernel_core::process::current_pid() {
             crate::syscall::assert_kernel_gs_base();
-            let fpu_state = unsafe {
-                irq_save_fpu();
-                let state = capture_irq_sigframe_fpu(pid);
-                irq_restore_fpu();
-                state
-            };
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
             const ILL_ILLOPC: i32 = 1;
             const X86_TRAP_UD: u64 = 6;
             let fault_rip = stack_frame.instruction_pointer.as_u64();
@@ -2531,7 +2425,7 @@ extern "C" fn invalid_opcode_handler(
                 gprs.r13,
                 gprs.r14,
                 gprs.r15,
-                &fpu_state,
+                &fpu_state.0,
             );
             x86_64::instructions::interrupts::disable();
             match outcome {
@@ -2817,12 +2711,10 @@ extern "C" fn general_protection_fault_handler(
     if (stack_frame.code_segment.0 & 0x3) == 3 {
         if let Some(pid) = kernel_core::process::current_pid() {
             crate::syscall::assert_kernel_gs_base();
-            let fpu_state = unsafe {
-                irq_save_fpu();
-                let state = capture_irq_sigframe_fpu(pid);
-                irq_restore_fpu();
-                state
-            };
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
             const SI_KERNEL: i32 = 0x80;
             const X86_TRAP_GP: u64 = 13;
             x86_64::instructions::interrupts::enable();
@@ -2850,7 +2742,7 @@ extern "C" fn general_protection_fault_handler(
                 gprs.r13,
                 gprs.r14,
                 gprs.r15,
-                &fpu_state,
+                &fpu_state.0,
             );
             x86_64::instructions::interrupts::disable();
             match outcome {
@@ -3465,12 +3357,10 @@ extern "C" fn page_fault_handler(
                     kernel_core::process::terminate_group_self_and_halt(fatal_pid, exit_code);
                 }
             }
-            let fpu_state = unsafe {
-                irq_save_fpu();
-                let state = capture_irq_sigframe_fpu(pid);
-                irq_restore_fpu();
-                state
-            };
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
             x86_64::instructions::interrupts::enable();
             let outcome = kernel_core::syscall::deliver_forced_page_fault_on_exception_return(
                 pid as u64,
@@ -3495,7 +3385,7 @@ extern "C" fn page_fault_handler(
                 gprs.r13,
                 gprs.r14,
                 gprs.r15,
-                &fpu_state,
+                &fpu_state.0,
             );
             x86_64::instructions::interrupts::disable();
             match outcome {
@@ -3963,73 +3853,37 @@ fn extract_irq_user_context(
     ))
 }
 
-/// Capture the FPU state for an IRQ signal frame.
-/// Atomic-by-construction: FIRST unconditionally copy the 512B IRQ_FPU_AREAS
-/// + read TS/owner lock-free, THEN decide which source to use, THEN optionally
-/// try_lock the PCB for context.fx. On contention, DEFER emits the default state
-/// (no half-image leak).
-unsafe fn capture_irq_sigframe_fpu(pid: usize) -> [u8; FXSAVE_SIZE] {
-    // Phase 1: Lock-free snapshot (IF=0, same-CPU — no race).
-    let per_cpu = current_cpu();
-    let mut local_irq_area = [0u8; FXSAVE_SIZE];
+/// Capture the FPU/XSAVE state for a signal frame directly into `out`.
+///
+/// Must be called with interrupts disabled (`IF == 0`). When `CR0.TS == 0` and
+/// this CPU's live hardware FPU belongs to `pid`, saves live state directly into
+/// `out` via `save_fpu_state_syscall` (zero intermediate copies, no `CR0.TS`
+/// toggle). Otherwise loads `proc.context.fx` with a single `try_lock`, falling
+/// back to architectural defaults on contention, and sanitizes reserved bytes.
+unsafe fn capture_irq_sigframe_fpu(pid: usize, out: &mut AlignedFpuBuf) {
+    let ts_was_set = Cr0::read().contains(Cr0Flags::TASK_SWITCHED);
+    let fpu_owner = current_cpu().get_fpu_owner();
 
-    // Copy from the IRQ FPU save area
-    core::ptr::copy_nonoverlapping(
-        irq_fpu_area().data.get().cast::<u8>(),
-        local_irq_area.as_mut_ptr(),
-        FXSAVE_SIZE,
-    );
-
-    let ts_was_set = IRQ_FPU_TS_WAS_SET.with(|flag| flag.load(Ordering::Relaxed));
-    let fpu_owner = per_cpu.get_fpu_owner();
-
-    // Phase 2: Decide which source to use (pure decision logic).
-    #[derive(PartialEq)]
-    enum FpuSource {
-        IrqArea, // !ts_was_set && owner==pid
-        PcbFx,   // fpu_used (needs try_lock)
-        Default, // FCW=0x037F, MXCSR=0x1F80, all XMM/x87 zero
-    }
-
-    let source = if !ts_was_set && fpu_owner == pid {
-        FpuSource::IrqArea
+    if !ts_was_set && fpu_owner == pid {
+        // Live hardware FPU belongs to `pid` and `CR0.TS == 0`, so `xsave64`/
+        // `fxsave64` cannot `#NM` and captures the exact live user state directly
+        // into the caller's 64-byte-aligned buffer.
+        kernel_core::fpu::save_fpu_state_syscall(out.0.as_mut_ptr());
     } else {
-        // Check if the process has ever used FPU (needs PCB access).
-        match kernel_core::process::try_get_process(pid) {
-            Some(Some(arc)) => match arc.try_lock() {
-                Some(_proc) => {
-                    // The fpu_used flag is not on Context; we conservatively use PcbFx
-                    // if the owner doesn't match (the PCB holds the last saved state).
-                    FpuSource::PcbFx
-                }
-                None => FpuSource::Default, // Contended — defer to default.
-            },
-            _ => FpuSource::Default,
-        }
-    };
-
-    // Phase 3: Select and sanitize the chosen image.
-    let mut result = match source {
-        FpuSource::IrqArea => {
-            // Use the lock-free snapshot.
-            local_irq_area
-        }
-        FpuSource::PcbFx => {
-            // Re-acquire the PCB lock to read context.fx (we dropped it above).
-            match kernel_core::process::try_get_process(pid) {
-                Some(Some(arc)) => match arc.try_lock() {
-                    Some(proc) => proc.context.fx.data,
-                    None => kernel_core::syscall::default_fxsave_area(),
-                },
-                _ => kernel_core::syscall::default_fxsave_area(),
+        let mut loaded = false;
+        if let Some(Some(arc)) = kernel_core::process::try_get_process(pid) {
+            if let Some(proc) = arc.try_lock() {
+                out.0.copy_from_slice(&proc.context.fx.data);
+                loaded = true;
             }
         }
-        FpuSource::Default => kernel_core::syscall::default_fxsave_area(),
-    };
+        if !loaded {
+            out.0
+                .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
+        }
+    }
 
-    // Sanitize: zero the reserved tail (bytes 416..512).
-    kernel_core::syscall::sanitize_fxsave_for_export(&mut result);
-    result
+    kernel_core::syscall::sanitize_fxsave_for_export(&mut out.0);
 }
 
 /// Phase 1 of timer IRQ: pure hard-IRQ tick accounting + EOI, executed on this
@@ -4047,12 +3901,6 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
 
     // Mark entering IRQ context for preemption tracking
     current_cpu().irq_enter();
-
-    // Save FPU state before any code that might use SSE
-    // This prevents corruption of user/kernel FPU state by IRQ handler code
-    unsafe {
-        irq_save_fpu();
-    }
 
     INTERRUPT_STATS.timer.fetch_add(1, Ordering::Relaxed);
     // Track scheduler ticks and interrupts in per-CPU observability counters
@@ -4134,11 +3982,6 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         apic::lapic_eoi();
     }
 
-    // Restore FPU state before returning from the hard-IRQ stack.
-    unsafe {
-        irq_restore_fpu();
-    }
-
     // Mark leaving hard-IRQ context before switching back to the task stack.
     current_cpu().irq_exit();
 }
@@ -4155,11 +3998,6 @@ extern "C" fn timer_irq_exit_user(
     debug_assert!(!current_cpu().in_irq());
     debug_assert!(!x86_interrupts::are_enabled());
 
-    // Protect user FPU/XMM state across pending-exit, exec-handoff, signal, and rseq checks.
-    unsafe {
-        irq_save_fpu();
-    }
-
     let mut retry_pending_exit = false;
     // Check pending_kill before returning to user-mode.
     if let Some(pid) = current_pid() {
@@ -4168,9 +4006,6 @@ extern "C" fn timer_irq_exit_user(
                 // Queue claim, pending consumption, and provisional
                 // Zombie publication are one exact-PCB try-lock transaction.
                 // Already back on the task's own kernel stack with `irq_count == 0`.
-                unsafe {
-                    irq_restore_fpu();
-                }
                 x86_interrupts::disable();
                 kernel_core::process::activate_memory_space(0, Some(0));
 
@@ -4246,13 +4081,34 @@ extern "C" fn timer_irq_exit_user(
                     r15,
                 )) = extract_irq_user_context(gpr, stack_frame)
                 {
-                    // FIX C: Capture FPU atomically (lock-free snapshot first).
-                    let fpu_state = unsafe { capture_irq_sigframe_fpu(pid) };
+                    // FIX C: Capture FPU directly into an aligned buffer only when needed.
+                    let mut fpu_state = AlignedFpuBuf::zeroed();
+                    unsafe {
+                        capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                    }
 
                     // Try to deliver (all-try_lock call graph, FIX A).
                     if let Some(redir) = kernel_core::syscall::try_deliver_signal_on_irq_return(
-                        pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9,
-                        r10, r11, r12, r13, r14, r15, &fpu_state,
+                        pid as u64,
+                        rip,
+                        rsp,
+                        rflags,
+                        rax,
+                        rbx,
+                        rcx,
+                        rdx,
+                        rsi,
+                        rdi,
+                        rbp,
+                        r8,
+                        r9,
+                        r10,
+                        r11,
+                        r12,
+                        r13,
+                        r14,
+                        r15,
+                        &fpu_state.0,
                     ) {
                         // Delivery succeeded — redirect the interrupted context and
                         // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
@@ -4310,15 +4166,10 @@ extern "C" fn timer_irq_exit_user(
         }
     }
 
-    // Restore FPU state before enabling interrupts for soft-progress / ptrace.
-    unsafe {
-        irq_restore_fpu();
-    }
-
     // VT-d fault progress: a syscall-free Ring-3 workload must not starve
-    // blocking fault containment forever. EOI and FPU restoration are complete,
-    // the interrupted context held no kernel locks, kernel GS/CR3 remain active,
-    // and irq_count is now zero. Temporarily enable interrupts for the fixed
+    // blocking fault containment forever. EOI is complete, the interrupted
+    // context held no kernel locks, kernel GS/CR3 remain active, and
+    // irq_count is now zero. Temporarily enable interrupts for the fixed
     // level-triggered callback snapshot, then restore IF=0 before the existing
     // IRQ-return scheduler/IRET path. A nested timer interrupts CPL0 and therefore
     // cannot recurse into this CPL3-only soft progress point.
@@ -4423,16 +4274,33 @@ extern "C" fn timer_irq_exit_user(
                     r15,
                 )) = extract_irq_user_context(gpr, stack_frame)
                 {
-                    let fpu_state = unsafe {
-                        irq_save_fpu();
-                        let state = capture_irq_sigframe_fpu(pid);
-                        irq_restore_fpu();
-                        state
-                    };
+                    let mut fpu_state = AlignedFpuBuf::zeroed();
+                    unsafe {
+                        capture_irq_sigframe_fpu(pid, &mut fpu_state);
+                    }
                     x86_interrupts::enable();
                     let outcome = kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
-                        pid as u64, rip, rsp, rflags, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9,
-                        r10, r11, r12, r13, r14, r15, &fpu_state, None,
+                        pid as u64,
+                        rip,
+                        rsp,
+                        rflags,
+                        rax,
+                        rbx,
+                        rcx,
+                        rdx,
+                        rsi,
+                        rdi,
+                        rbp,
+                        r8,
+                        r9,
+                        r10,
+                        r11,
+                        r12,
+                        r13,
+                        r14,
+                        r15,
+                        &fpu_state.0,
+                        None,
                     );
                     x86_interrupts::disable();
                     match outcome {
@@ -4528,11 +4396,6 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
     // Mark entering IRQ context
     current_cpu().irq_enter();
 
-    // Save FPU state
-    unsafe {
-        irq_save_fpu();
-    }
-
     INTERRUPT_STATS.keyboard.fetch_add(1, Ordering::Relaxed);
     // Track hardware interrupts in per-CPU observability counters
     increment_counter(TraceCounter::Interrupts, 1);
@@ -4581,11 +4444,6 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
         apic::lapic_eoi();
     }
 
-    // Restore FPU state
-    unsafe {
-        irq_restore_fpu();
-    }
-
     // Mark leaving IRQ context
     current_cpu().irq_exit();
 }
@@ -4594,9 +4452,6 @@ extern "C" fn keyboard_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
 extern "C" fn mouse_interrupt_handler(_stack_frame: &mut InterruptStackFrameValue) {
     clac_if_smap();
     current_cpu().irq_enter();
-    unsafe {
-        irq_save_fpu();
-    }
 
     increment_counter(TraceCounter::Interrupts, 1);
 
@@ -4640,9 +4495,6 @@ extern "C" fn mouse_interrupt_handler(_stack_frame: &mut InterruptStackFrameValu
         apic::lapic_eoi();
     }
 
-    unsafe {
-        irq_restore_fpu();
-    }
     current_cpu().irq_exit();
 }
 
@@ -4650,10 +4502,9 @@ extern "C" fn mouse_interrupt_handler(_stack_frame: &mut InterruptStackFrameValu
 ///
 /// 处理串口接收数据，用于 `-nographic` 模式下的键盘输入
 ///
-/// 注意：16550 UART 有16字节的 FIFO 缓冲区，必须循环读取所有可用数据，
-/// 否则如果 FIFO 未清空，可能不会触发新的中断。
+/// 注意：16550 UART 有16字节的 FIFO 缓冲区，必须有界循环读取可用数据，
+/// 防止持续 RX 流或浮空串口 (`LSR == 0xFF`) 在 `IF == 0` 下卡死 CPU。
 ///
-/// Saves/restores FPU state to prevent corruption.
 /// Uses irq_enter/irq_exit for proper IRQ context tracking on SMP.
 extern "C" fn serial_interrupt_handler(_stack_frame: &mut InterruptStackFrameValue) {
     // Immediately restore SMAP protection
@@ -4662,27 +4513,22 @@ extern "C" fn serial_interrupt_handler(_stack_frame: &mut InterruptStackFrameVal
     // Mark entering IRQ context
     current_cpu().irq_enter();
 
-    // Save FPU state
-    unsafe {
-        irq_save_fpu();
-    }
-
     let mut received_any = false;
     let mut tty_signal_latched = false;
 
-    // Drain RX FIFO, then emit one bounded async TX burst, then re-check RX
-    // once so an RX byte arriving during TX drain never leaves edge-triggered
-    // 8259 PIC IRQ4 stuck high.
+    // Drain RX FIFO (bounded to 64 bytes per pass; break on LSR == 0xFF), then
+    // emit one bounded async TX burst, then re-check RX once so an RX byte
+    // arriving during TX drain never leaves edge-triggered 8259 PIC IRQ4 stuck high.
     for pass in 0..2 {
-        loop {
+        for _ in 0..64 {
             // 检查是否有数据可读 (LSR bit 0 = Data Ready)
             let lsr: u8;
             unsafe {
                 core::arch::asm!("in al, dx", out("al") lsr, in("dx") (SERIAL_PORT + 5), options(nostack, nomem));
             }
 
-            // 如果没有数据可读，退出循环
-            if lsr & 0x01 == 0 {
+            // 浮空/不存在的 UART 返回 0xFF，或无数据可读时立即退出循环
+            if lsr == 0xFF || (lsr & 0x01) == 0 {
                 break;
             }
 
@@ -4724,7 +4570,7 @@ extern "C" fn serial_interrupt_handler(_stack_frame: &mut InterruptStackFrameVal
         unsafe {
             core::arch::asm!("in al, dx", out("al") lsr, in("dx") (SERIAL_PORT + 5), options(nostack, nomem));
         }
-        if lsr & 0x01 == 0 {
+        if lsr == 0xFF || (lsr & 0x01) == 0 {
             break;
         }
     }
@@ -4744,11 +4590,6 @@ extern "C" fn serial_interrupt_handler(_stack_frame: &mut InterruptStackFrameVal
         core::arch::asm!("mov al, 0x20; out 0x20, al", options(nostack, nomem));
         // Also ack LAPIC for ExtINT mode
         apic::lapic_eoi();
-    }
-
-    // Restore FPU state
-    unsafe {
-        irq_restore_fpu();
     }
 
     // Mark leaving IRQ context
@@ -4891,13 +4732,6 @@ extern "C" fn reschedule_ipi_handler(_stack_frame: &mut InterruptStackFrameValue
     // C3 E1 (#90): per-CPU handled count for /proc/schedstat.
     kernel_core::process::note_ipi_handled(this_cpu.cpu_id.load(Ordering::Relaxed));
 
-    // Save FPU state before any code that might use SSE.
-    // Compiler auto-vectorization can emit SSE instructions in handler code,
-    // corrupting the interrupted context's FPU state without save/restore.
-    unsafe {
-        irq_save_fpu();
-    }
-
     // Reprogram local LAPIC TSC-deadline if a remote CPU armed an earlier
     // nanosecond hrtimer targeting this CPU and kicked us via Reschedule IPI.
     let cpu_id = this_cpu.cpu_id.load(Ordering::Relaxed);
@@ -4912,11 +4746,6 @@ extern "C" fn reschedule_ipi_handler(_stack_frame: &mut InterruptStackFrameValue
     // Send LAPIC EOI (not PIC - this is an IPI)
     unsafe {
         apic::lapic_eoi();
-    }
-
-    // Restore FPU state before returning
-    unsafe {
-        irq_restore_fpu();
     }
 
     // Mark leaving IRQ context
@@ -4947,24 +4776,12 @@ extern "C" fn tlb_shootdown_ipi_handler(_stack_frame: &mut InterruptStackFrameVa
     // C3 E1 (#90): per-CPU handled count for /proc/schedstat.
     kernel_core::process::note_ipi_handled(this_cpu.cpu_id.load(Ordering::Relaxed));
 
-    // Save FPU state before any code that might use SSE.
-    // Compiler auto-vectorization can emit SSE instructions in handler code,
-    // corrupting the interrupted context's FPU state without save/restore.
-    unsafe {
-        irq_save_fpu();
-    }
-
     // Delegate to the TLB shootdown module
     tlb_shootdown::handle_shootdown_ipi();
 
     // Send LAPIC EOI (not PIC - this is an IPI)
     unsafe {
         apic::lapic_eoi();
-    }
-
-    // Restore FPU state before returning
-    unsafe {
-        irq_restore_fpu();
     }
 
     // Mark leaving IRQ context
@@ -5054,6 +4871,7 @@ extern "C" fn spurious_interrupt_handler(_stack_frame: &mut InterruptStackFrameV
 /// Hardware PMU counter overflow interrupt handler (vector 0xF9).
 extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
     clac_if_smap();
+    current_cpu().irq_enter();
     if crate::pmu::acknowledge_pmu_overflow() {
         let rip = stack_frame.instruction_pointer.as_u64();
         let pid = current_pid().unwrap_or(0) as u64;
@@ -5064,4 +4882,5 @@ extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
     unsafe {
         apic::lapic_eoi();
     }
+    current_cpu().irq_exit();
 }

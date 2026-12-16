@@ -1702,6 +1702,29 @@ pub fn run_mmap_flags_self_test() {
     assert_ne!(MAP_FIXED, 0);
 }
 
+#[cfg(test)]
+#[test]
+fn check_mmap_range_rejects_top_canonical_guard_page() {
+    let mm = crate::process::MmState::new(0);
+    // The top canonical 4 KiB page `[USER_SPACE_TOP - 0x1000, USER_SPACE_TOP)`
+    // must be rejected so Ring-3 can never place a 2-byte `syscall` at
+    // `0x0000_7fff_ffff_fffe` whose return RIP wraps to `0x0000_8000_0000_0000`.
+    assert_eq!(
+        check_mmap_range(&mm, USER_SPACE_TOP - 0x1000, 0x1000),
+        Err(MmapRangeError::PastTop)
+    );
+    assert_eq!(
+        check_mmap_range(&mm, USER_SPACE_TOP - 0x2000, 0x2000),
+        Err(MmapRangeError::PastTop)
+    );
+    // One page below the top guard page passes the `MMAP_USER_SPACE_MAX` ceiling
+    // check (reaching the reserved stack/vDSO window check instead of `PastTop`).
+    assert_eq!(
+        check_mmap_range(&mm, USER_SPACE_TOP - 0x2000, 0x1000),
+        Err(MmapRangeError::Occupied)
+    );
+}
+
 // mremap flag values and the supported relocation shape.
 // Only "resize this VMA, moving it if you must" is supported. The address
 // replacement surface (MREMAP_FIXED) is deliberately not enabled, mirroring
@@ -4616,9 +4639,14 @@ pub(super) fn check_mmap_range(
     base: usize,
     len: usize,
 ) -> Result<usize, MmapRangeError> {
+    // Reserve the top canonical 4 KiB guard page (`[USER_SPACE_TOP - 0x1000, USER_SPACE_TOP)`)
+    // matching Linux x86-64 `TASK_SIZE_MAX = (1UL << 47) - PAGE_SIZE`, so Ring-3 can never
+    // place a 2-byte `syscall` at `0x0000_7fff_ffff_fffe` whose return RIP wraps to
+    // non-canonical `0x0000_8000_0000_0000`.
+    const MMAP_USER_SPACE_MAX: usize = USER_SPACE_TOP - 0x1000;
     let end = base
         .checked_add(len)
-        .filter(|&end| end <= USER_SPACE_TOP)
+        .filter(|&end| end <= MMAP_USER_SPACE_MAX)
         .ok_or(MmapRangeError::PastTop)?;
     if base & 0xfff != 0 {
         return Err(MmapRangeError::Unaligned);

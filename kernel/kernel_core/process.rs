@@ -23903,13 +23903,16 @@ pub fn drain_deferred_irq_terminates() {
 /// whole thread group. Same contract as `terminate_self_and_halt`; plain
 /// `exit` keeps using that one and leaves sibling threads running.
 pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
+    // Enable interrupts BEFORE acquiring blocking PROCESS_TABLE/Process locks
+    // so exception callers arriving with IF=0 never AB-BA deadlock against SMP
+    // TLB shootdown IPIs (matching `terminate_self_and_halt`).
+    x86_64::instructions::interrupts::enable();
     if let Some(process) = get_process(pid) {
         let mut p = process.lock();
         p.group_fatal = true;
     }
     // Write ELF core dump (if signal is core-dumping, RLIMIT_CORE > 0, and dumpable)
     // with interrupts enabled and all L5 locks released before teardown destroys VMAs.
-    x86_64::instructions::interrupts::enable();
     let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
     terminate_self_and_halt(pid, exit_code)
 }

@@ -138,6 +138,7 @@ static KPTI_BSS_GUARD_PREDICATE: Once<KptiGuardPagePredicate> = Once::new();
 /// recorded by `arch::gdt` for runtime KPTI entry-island verification.
 static BSP_DOUBLE_FAULT_IST_TOP: AtomicU64 = AtomicU64::new(0);
 static BSP_NMI_IST_TOP: AtomicU64 = AtomicU64::new(0);
+static BSP_DEBUG_IST_TOP: AtomicU64 = AtomicU64::new(0);
 
 /// Register the predicate identifying designated unmapped guard pages inside `.kpti.bss`.
 pub fn register_kpti_bss_guard_predicate(predicate: fn(u64) -> bool) {
@@ -152,22 +153,24 @@ pub fn is_kpti_bss_guard_page(page_vaddr: u64) -> bool {
         .is_some_and(|pred| pred(page_vaddr))
 }
 
-/// Record the live BSP TSS IST stack top for `ist_index` (`0` = #DF, `1` = NMI).
+/// Record the live BSP TSS IST stack top for `ist_index` (`0` = #DF, `1` = NMI, `2` = #DB).
 #[inline]
 pub fn record_bsp_ist_stack_top(ist_index: usize, stack_top: u64) {
     match ist_index {
         0 => BSP_DOUBLE_FAULT_IST_TOP.store(stack_top, Ordering::Release),
         1 => BSP_NMI_IST_TOP.store(stack_top, Ordering::Release),
+        2 => BSP_DEBUG_IST_TOP.store(stack_top, Ordering::Release),
         _ => {}
     }
 }
 
-/// Return the live BSP TSS IST stack top (`0` = #DF, `1` = NMI), or 0 if unset.
+/// Return the live BSP TSS IST stack top (`0` = #DF, `1` = NMI, `2` = #DB), or 0 if unset.
 #[inline]
 pub fn bsp_ist_stack_top(ist_index: usize) -> u64 {
     match ist_index {
         0 => BSP_DOUBLE_FAULT_IST_TOP.load(Ordering::Acquire),
         1 => BSP_NMI_IST_TOP.load(Ordering::Acquire),
+        2 => BSP_DEBUG_IST_TOP.load(Ordering::Acquire),
         _ => 0,
     }
 }

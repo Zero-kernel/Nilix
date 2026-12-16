@@ -1657,14 +1657,18 @@ pub unsafe fn send_ipi_raw(dest_lapic_id: u32, vector: u8, delivery_mode: u32) {
         return;
     }
 
-    wait_icr_idle();
+    // Mask local interrupts across the split xAPIC ICR_HIGH + ICR_LOW writes so
+    // an ISR sending an IPI on this CPU cannot clobber ICR_HIGH mid-sequence.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        wait_icr_idle();
 
-    // Write destination to ICR high (bits 56-63 of physical APIC ID)
-    lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        // Write destination to ICR high (bits 56-63 of physical APIC ID)
+        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
 
-    // Write vector, delivery mode, and edge trigger to ICR low
-    // This triggers the IPI
-    lapic_write(lapic::ICR_LOW, icr_low);
+        // Write vector, delivery mode, and edge trigger to ICR low
+        // This triggers the IPI
+        lapic_write(lapic::ICR_LOW, icr_low);
+    });
 }
 
 /// Send INIT IPI to a specific LAPIC
@@ -1685,23 +1689,25 @@ pub unsafe fn send_init_ipi(dest_lapic_id: u32) {
         return;
     }
 
-    wait_icr_idle();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        wait_icr_idle();
 
-    lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
-    lapic_write(
-        lapic::ICR_LOW,
-        icr_delivery::INIT | icr_flags::LEVEL_ASSERT | icr_flags::TRIGGER_LEVEL,
-    );
+        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(
+            lapic::ICR_LOW,
+            icr_delivery::INIT | icr_flags::LEVEL_ASSERT | icr_flags::TRIGGER_LEVEL,
+        );
 
-    // Wait for delivery
-    wait_icr_idle();
+        // Wait for delivery
+        wait_icr_idle();
 
-    // Send INIT de-assert (level-triggered, de-assert)
-    lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
-    lapic_write(
-        lapic::ICR_LOW,
-        icr_delivery::INIT | icr_flags::LEVEL_DEASSERT | icr_flags::TRIGGER_LEVEL,
-    );
+        // Send INIT de-assert (level-triggered, de-assert)
+        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(
+            lapic::ICR_LOW,
+            icr_delivery::INIT | icr_flags::LEVEL_DEASSERT | icr_flags::TRIGGER_LEVEL,
+        );
+    });
 }
 
 /// Send Startup IPI (SIPI) to a specific LAPIC
@@ -1724,10 +1730,12 @@ pub unsafe fn send_sipi(dest_lapic_id: u32, start_page: u8) {
         return;
     }
 
-    wait_icr_idle();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        wait_icr_idle();
 
-    lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
-    lapic_write(lapic::ICR_LOW, icr_low);
+        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(lapic::ICR_LOW, icr_low);
+    });
 }
 
 /// Broadcast an IPI to all CPUs except self
@@ -1745,22 +1753,25 @@ pub unsafe fn broadcast_ipi_all_except_self(vector: u8) {
         return;
     }
 
-    wait_icr_idle();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        wait_icr_idle();
 
-    lapic_write(lapic::ICR_HIGH, 0);
-    lapic_write(lapic::ICR_LOW, icr_low);
+        lapic_write(lapic::ICR_HIGH, 0);
+        lapic_write(lapic::ICR_LOW, icr_low);
+    });
 }
 
 // ============================================================================
 // I/O APIC Operations
 // ============================================================================
 
-/// Read an I/O APIC register
-///
-/// # Safety
-///
-/// I/O APIC must be mapped at the stored base address.
-unsafe fn ioapic_read(reg: u8) -> u32 {
+/// Serializes indirect `IOREGSEL` (`+0x00`) / `IOWIN` (`+0x10`) I/O APIC accesses
+/// across CPUs and local interrupts so concurrent register selections never race.
+static IOAPIC_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Read an I/O APIC register while `IOAPIC_LOCK` is held and IRQs are masked.
+#[inline]
+unsafe fn ioapic_read_unlocked(reg: u8) -> u32 {
     let base = IOAPIC_BASE.load(Ordering::Relaxed) as u64;
     let regsel = base as *mut u32;
     let regdata = (base + IOAPIC_REGDATA as u64) as *const u32;
@@ -1769,12 +1780,9 @@ unsafe fn ioapic_read(reg: u8) -> u32 {
     read_volatile(regdata)
 }
 
-/// Write to an I/O APIC register
-///
-/// # Safety
-///
-/// I/O APIC must be mapped at the stored base address.
-unsafe fn ioapic_write(reg: u8, value: u32) {
+/// Write to an I/O APIC register while `IOAPIC_LOCK` is held and IRQs are masked.
+#[inline]
+unsafe fn ioapic_write_unlocked(reg: u8, value: u32) {
     let base = IOAPIC_BASE.load(Ordering::Relaxed) as u64;
     let regsel = base as *mut u32;
     let regdata = (base + IOAPIC_REGDATA as u64) as *mut u32;
@@ -1783,23 +1791,57 @@ unsafe fn ioapic_write(reg: u8, value: u32) {
     write_volatile(regdata, value);
 }
 
+#[inline]
+unsafe fn ioapic_max_entries_unlocked() -> usize {
+    let version = ioapic_read_unlocked(ioapic::VERSION);
+    // Bits 16-23 contain the maximum redirection entry number (0-based)
+    ((version >> 16) & 0xFF) as usize + 1
+}
+
+/// Read an I/O APIC register
+///
+/// # Safety
+///
+/// I/O APIC must be mapped at the stored base address.
+unsafe fn ioapic_read(reg: u8) -> u32 {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = IOAPIC_LOCK.lock();
+        ioapic_read_unlocked(reg)
+    })
+}
+
+/// Write to an I/O APIC register
+///
+/// # Safety
+///
+/// I/O APIC must be mapped at the stored base address.
+unsafe fn ioapic_write(reg: u8, value: u32) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = IOAPIC_LOCK.lock();
+        ioapic_write_unlocked(reg, value);
+    });
+}
+
 /// Read an I/O APIC redirection entry (64-bit)
 ///
 /// # Safety
 ///
 /// I/O APIC must be initialized and irq must be valid (0-23).
 pub unsafe fn ioapic_read_redir(irq: u8) -> u64 {
-    assert!(
-        (irq as usize) < ioapic_max_entries(),
-        "I/O APIC IRQ exceeds the discovered redirection table"
-    );
-    let reg_low = ioapic::REDIR_TABLE_BASE + irq * 2;
-    let reg_high = reg_low + 1;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = IOAPIC_LOCK.lock();
+        assert!(
+            (irq as usize) < ioapic_max_entries_unlocked(),
+            "I/O APIC IRQ exceeds the discovered redirection table"
+        );
+        let reg_low = ioapic::REDIR_TABLE_BASE + irq * 2;
+        let reg_high = reg_low + 1;
 
-    let low = ioapic_read(reg_low) as u64;
-    let high = ioapic_read(reg_high) as u64;
+        let low = ioapic_read_unlocked(reg_low) as u64;
+        let high = ioapic_read_unlocked(reg_high) as u64;
 
-    low | (high << 32)
+        low | (high << 32)
+    })
 }
 
 /// Write an I/O APIC redirection entry (64-bit)
@@ -1808,16 +1850,19 @@ pub unsafe fn ioapic_read_redir(irq: u8) -> u64 {
 ///
 /// I/O APIC must be initialized and irq must be valid (0-23).
 pub unsafe fn ioapic_write_redir(irq: u8, entry: u64) {
-    assert!(
-        (irq as usize) < ioapic_max_entries(),
-        "I/O APIC IRQ exceeds the discovered redirection table"
-    );
-    let reg_low = ioapic::REDIR_TABLE_BASE + irq * 2;
-    let reg_high = reg_low + 1;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = IOAPIC_LOCK.lock();
+        assert!(
+            (irq as usize) < ioapic_max_entries_unlocked(),
+            "I/O APIC IRQ exceeds the discovered redirection table"
+        );
+        let reg_low = ioapic::REDIR_TABLE_BASE + irq * 2;
+        let reg_high = reg_low + 1;
 
-    // Must write high word first, then low word (to avoid race)
-    ioapic_write(reg_high, (entry >> 32) as u32);
-    ioapic_write(reg_low, entry as u32);
+        // Must write high word first, then low word (to avoid race)
+        ioapic_write_unlocked(reg_high, (entry >> 32) as u32);
+        ioapic_write_unlocked(reg_low, entry as u32);
+    });
 }
 
 /// Get the number of I/O APIC redirection entries
@@ -1826,9 +1871,10 @@ pub unsafe fn ioapic_write_redir(irq: u8, entry: u64) {
 ///
 /// I/O APIC must be mapped.
 pub unsafe fn ioapic_max_entries() -> usize {
-    let version = ioapic_read(ioapic::VERSION);
-    // Bits 16-23 contain the maximum redirection entry number (0-based)
-    ((version >> 16) & 0xFF) as usize + 1
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = IOAPIC_LOCK.lock();
+        ioapic_max_entries_unlocked()
+    })
 }
 
 /// Initialize the I/O APIC

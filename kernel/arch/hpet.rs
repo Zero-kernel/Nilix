@@ -529,6 +529,10 @@ unsafe fn init_internal() -> Result<HpetInfo, HpetInitError> {
     if base_phys == 0 {
         return Err(HpetInitError::MissingBase);
     }
+    if (base_phys & 0xfff) != 0 {
+        return Err(HpetInitError::MappingFailed);
+    }
+    let phys_addr = PhysAddr::try_new(base_phys).map_err(|_| HpetInitError::MappingFailed)?;
 
     // Step 6: Create dedicated MMIO mapping for HPET
     // We cannot use the identity-mapped region because security hardening
@@ -538,7 +542,7 @@ unsafe fn init_internal() -> Result<HpetInfo, HpetInitError> {
 
     map_mmio(
         VirtAddr::new(base_virt),
-        PhysAddr::new(base_phys),
+        phys_addr,
         HPET_MMIO_SIZE,
         &mut frame_alloc,
     )

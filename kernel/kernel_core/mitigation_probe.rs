@@ -171,10 +171,11 @@ pub(crate) unsafe fn inspect(kernel: u64, user: u64) {
             assert!(any_present, "KPTI island section had no present pages");
         }
     }
-    // Verify the live BSP TSS IST[0] (#DF) and IST[1] (NMI) top usable pages
-    // are inside the user root (supervisor-only), so a #DF or NMI under user
-    // CR3 never triple-faults on an unmapped IST stack.
-    for ist_idx in 0..2usize {
+    // Verify the live BSP TSS IST[0] (#DF), IST[1] (NMI), and IST[2] (#DB) top
+    // usable pages are inside the user root (supervisor-only), so a #DF, NMI, or
+    // deferred #DB (CVE-2018-8897) under user CR3 never triple-faults on an
+    // unmapped IST stack.
+    for ist_idx in 0..3usize {
         let ist_top = security::bsp_ist_stack_top(ist_idx);
         assert_ne!(ist_top, 0, "BSP IST stack top not recorded");
         let top_page = ist_top.checked_sub(4096).expect("BSP IST underflow");
