@@ -62,27 +62,32 @@ impl<T> Mutex<T> {
     /// Check if interrupts are enabled (debug helper)
     #[cfg(debug_assertions)]
     fn assert_irq_safe(&self, context: &str) {
-        // Check if interrupts are disabled
-        let rflags: u64;
-        unsafe {
-            // `pushfq; pop` deliberately uses the architectural stack and
-            // reads memory through RSP.  Do not promise `nostack`/`nomem` to
-            // LLVM: those false promises can reorder or elide the probe and
-            // turn an IRQ-safety check into undefined behaviour.
-            core::arch::asm!("pushfq; pop {}", out(reg) rflags);
-        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            // Check if interrupts are disabled
+            let rflags: u64;
+            unsafe {
+                // `pushfq; pop` deliberately uses the architectural stack and
+                // reads memory through RSP. Bare-metal `x86_64-unknown-none`
+                // disables the System V red zone; hosted Linux targets are
+                // excluded above to prevent red-zone clobbering.
+                core::arch::asm!("pushfq; pop {}", out(reg) rflags);
+            }
 
-        const RFLAGS_IF: u64 = 1 << 9; // Interrupt Flag
-        let interrupts_enabled = (rflags & RFLAGS_IF) != 0;
+            const RFLAGS_IF: u64 = 1 << 9; // Interrupt Flag
+            let interrupts_enabled = (rflags & RFLAGS_IF) != 0;
 
-        if !interrupts_enabled {
-            panic!(
-                "FATAL: {} called with interrupts disabled (RFLAGS.IF=0)\n\
-                 This is a R173-01/02 class deadlock!\n\
-                 Use try_lock() instead in IRQ context.",
-                context
-            );
+            if !interrupts_enabled {
+                panic!(
+                    "FATAL: {} called with interrupts disabled (RFLAGS.IF=0)\n\
+                     This is a R173-01/02 class deadlock!\n\
+                     Use try_lock() instead in IRQ context.",
+                    context
+                );
+            }
         }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let _ = context;
     }
 }
 

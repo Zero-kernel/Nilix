@@ -248,6 +248,55 @@ unsafe fn invpcid(desc: &InvpcidDescriptor, typ: u64) {
     );
 }
 
+/// CR4.PCIDE bit position (Intel SDM Vol. 3A §2.5).
+const CR4_PCIDE_BIT: u64 = 1 << 17;
+
+/// Read whether `CR4.PCIDE` is currently enabled on this CPU.
+#[inline(always)]
+unsafe fn cr4_pcide_enabled() -> bool {
+    let cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    (cr4 & CR4_PCIDE_BIT) != 0
+}
+
+/// Flush all non-global TLB entries across all PCIDs without `INVPCID`.
+///
+/// Per Intel SDM Vol. 3A §4.10.4.1, when `CR4.PCIDE == 1`, a bare `MOV CR3`
+/// only invalidates the currently active PCID (`CR3[11:0]`). Clearing and
+/// restoring `CR4.PCIDE` (with `CR3[11:0] == 0` and local IRQs masked)
+/// invalidates all non-global entries across all PCIDs.
+#[inline]
+unsafe fn flush_all_nonglobal_no_invpcid() {
+    let cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    if (cr4 & CR4_PCIDE_BIT) == 0 {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        return;
+    }
+
+    let rflags: u64;
+    asm!("pushfq", "pop {}", "cli", out(reg) rflags);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    let cr3: u64;
+    asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
+    let cr3_pcid0 = cr3 & !0xfffu64;
+    // CR4.PCIDE may only be cleared when CR3[11:0] == 0.
+    if (cr3 & 0xfffu64) != 0 {
+        asm!("mov cr3, {}", in(reg) cr3_pcid0, options(nostack, preserves_flags));
+    }
+    asm!("mov cr4, {}", in(reg) (cr4 & !CR4_PCIDE_BIT), options(nostack, preserves_flags));
+    asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    if (cr3 & 0xfffu64) != 0 {
+        asm!("mov cr3, {}", in(reg) (cr3 | CR3_NOFLUSH), options(nostack, preserves_flags));
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if (rflags & (1 << 9)) != 0 {
+        asm!("sti", options(nostack));
+    }
+}
+
 /// Invalidate a single linear address for a specific PCID (type 0).
 ///
 /// This is the most efficient invalidation when only a single page
@@ -271,6 +320,12 @@ unsafe fn invpcid(desc: &InvpcidDescriptor, typ: u64) {
 pub unsafe fn invpcid_address(pcid: u16, addr: u64) {
     if !valid_pcid(pcid) {
         debug_assert!(false, "INVPCID address PCID exceeds 12-bit range");
+        // Fail closed in release builds instead of leaving stale TLB entries.
+        invpcid_all_nonglobal();
+        return;
+    }
+    if pcid != 0 && !cr4_pcide_enabled() {
+        asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
         return;
     }
     let desc = InvpcidDescriptor {
@@ -303,6 +358,12 @@ pub unsafe fn invpcid_address(pcid: u16, addr: u64) {
 pub unsafe fn invpcid_single_context(pcid: u16) {
     if !valid_pcid(pcid) {
         debug_assert!(false, "INVPCID context PCID exceeds 12-bit range");
+        // Fail closed in release builds instead of leaving stale TLB entries.
+        invpcid_all_nonglobal();
+        return;
+    }
+    if pcid != 0 && !cr4_pcide_enabled() {
+        invpcid_all_nonglobal();
         return;
     }
     let desc = InvpcidDescriptor {
@@ -367,8 +428,8 @@ pub unsafe fn invpcid_all_global() {
 /// Flush TLB entries for a specific PCID using the best available method.
 ///
 /// This function automatically selects the best invalidation method:
-/// - If INVPCID is available: use `invpcid_single_context`
-/// - Otherwise: reload CR3 (full flush)
+/// - If INVPCID is available: use `invpcid_single_context` (respecting `CR4.PCIDE`)
+/// - Otherwise: flush all non-global PCIDs (toggling `CR4.PCIDE` when active)
 ///
 /// # Arguments
 ///
@@ -382,15 +443,13 @@ pub unsafe fn invpcid_all_global() {
 pub unsafe fn flush_pcid(pcid: u16) {
     if !valid_pcid(pcid) {
         debug_assert!(false, "flush_pcid PCID exceeds 12-bit range");
+        flush_all_nonglobal();
         return;
     }
     if invpcid_supported() {
         invpcid_single_context(pcid);
     } else {
-        // Fall back to CR3 reload (flushes all non-global entries)
-        let cr3: u64;
-        asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
-        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        flush_all_nonglobal_no_invpcid();
     }
 }
 
@@ -407,12 +466,23 @@ pub unsafe fn flush_pcid(pcid: u16) {
 pub unsafe fn flush_address(pcid: u16, addr: u64) {
     if !valid_pcid(pcid) {
         debug_assert!(false, "flush_address PCID exceeds 12-bit range");
+        flush_all_nonglobal();
         return;
     }
-    if invpcid_supported() && pcid != 0 {
+    if invpcid_supported() && cr4_pcide_enabled() {
+        // Use INVPCID type 0 even for `pcid == 0` so KPTI-PCID kernels running
+        // on `KPTI_KERNEL_PCID` still target the requested PCID accurately.
         invpcid_address(pcid, addr);
+    } else if cr4_pcide_enabled() {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        if (cr3 & 0xfff) as u16 == pcid {
+            asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        } else {
+            flush_all_nonglobal_no_invpcid();
+        }
     } else {
-        // Fall back to INVLPG (invalidates single address in current context)
+        // CR4.PCIDE == 0: INVLPG invalidates the single address in the sole context.
         asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
     }
 }
@@ -426,10 +496,7 @@ pub unsafe fn flush_all_nonglobal() {
     if invpcid_supported() {
         invpcid_all_nonglobal();
     } else {
-        // Fall back to CR3 reload
-        let cr3: u64;
-        asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
-        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        flush_all_nonglobal_no_invpcid();
     }
 }
 
