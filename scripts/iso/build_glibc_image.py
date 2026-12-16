@@ -2002,10 +2002,11 @@ def build_glibc_edition(
                 else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
             )
             # Keep the portable rootfs tarball free of disk-specific generation state
-            # (`root_partuuid` / `g0001`); only seed portable channel policy + dev.pub here.
+            # (`root_partuuid` / `g0001`) and hardcoded `keep_generations`; leave retention
+            # unset so `nilix-install` targets (48/128/256 MiB ESP) derive it dynamically.
             build_release_images.seed_rolling_kernel_policy(
                 rootfs,
-                esp_mb=build_release_images.INSTALLED_ESP_MB,
+                esp_mb=None,
             )
             build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
@@ -2014,7 +2015,11 @@ def build_glibc_edition(
 
             layout: dict[str, object] | None = None
             if not rootfs_only:
-                # Seed disk-specific generation index only for the matched GPT disk image.
+                # Seed matched-disk retention count and generation index for this 256 MiB GPT disk.
+                build_release_images.seed_rolling_kernel_policy(
+                    rootfs,
+                    esp_mb=build_release_images.INSTALLED_ESP_MB,
+                )
                 build_release_images.seed_rolling_kernel_generation_index(
                     rootfs,
                     version=version,

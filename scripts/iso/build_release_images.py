@@ -307,11 +307,16 @@ def build_installed_esp_image(
 def seed_rolling_kernel_policy(
     installed_rootfs: Path,
     *,
-    esp_mb: int = INSTALLED_ESP_MB,
+    esp_mb: int | None = None,
     channel: str = DEFAULT_KERNEL_CHANNEL,
     userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
 ) -> None:
-    """Seed portable `/etc/nilix/kernel.toml` and `dev.pub` (safe for installer tarballs)."""
+    """Seed `/etc/nilix/kernel.toml` and `dev.pub`.
+
+    When `esp_mb` is `None` (portable installer rootfs tarballs), `keep_generations`
+    is intentionally omitted so `nilixctl` derives retention dynamically from the
+    installed ESP partition capacity (48 MiB -> 2, 128 MiB -> 3, 256 MiB -> 5).
+    """
     if not DEV_PUBKEY_PATH.is_file():
         raise FileNotFoundError(f"missing development public key: {DEV_PUBKEY_PATH}")
 
@@ -324,12 +329,16 @@ def seed_rolling_kernel_policy(
     shutil.copyfile(DEV_PUBKEY_PATH, dev_pub_dst)
     os.chmod(dev_pub_dst, 0o644)
 
-    keep_gens = keep_generations_for_esp_mb(esp_mb)
+    keep_line = (
+        f"keep_generations = {keep_generations_for_esp_mb(esp_mb)}\n"
+        if esp_mb is not None
+        else "# keep_generations is derived dynamically from the installed ESP capacity\n"
+    )
     kernel_toml = (
         "# Nilix OS Rolling Kernel Policy (P1)\n"
         f'channel = "{channel}"\n'
         f'userspace_channel = "{userspace_channel}"\n'
-        f"keep_generations = {keep_gens}\n"
+        f"{keep_line}"
         "auto_rollback = true\n"
         "boot_tries = 3\n"
     )

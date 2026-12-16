@@ -369,6 +369,54 @@ class NkpkgTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nkpkg.extract_verified_nkpkg(sym_tar)
 
+    def test_pack_enforces_member_and_total_size_limits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nilix-nkpkg-limit-") as td:
+            td_p = Path(td)
+            k = td_p / "kernel.elf"
+            k.write_bytes(make_fake_x86_64_elf(b"x" * 2048))
+            initrd = td_p / "initramfs.cpio"
+            initrd.write_bytes(b"y" * 2048)
+            out = td_p / "too-big.nkpkg.tar.zst"
+
+            orig_file_lim = nkpkg.MAX_FILE_BYTES
+            orig_total_lim = nkpkg.MAX_TOTAL_BYTES
+            try:
+                nkpkg.MAX_FILE_BYTES = 1024
+                rc = nkpkg.main(
+                    [
+                        "pack",
+                        "--kernel",
+                        str(k),
+                        "--version",
+                        "1.5.0-limit.1",
+                        "--out",
+                        str(out),
+                    ]
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(out.exists())
+
+                nkpkg.MAX_FILE_BYTES = 8192
+                nkpkg.MAX_TOTAL_BYTES = 4096
+                rc = nkpkg.main(
+                    [
+                        "pack",
+                        "--kernel",
+                        str(k),
+                        "--initramfs",
+                        str(initrd),
+                        "--version",
+                        "1.5.0-limit.2",
+                        "--out",
+                        str(out),
+                    ]
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(out.exists())
+            finally:
+                nkpkg.MAX_FILE_BYTES = orig_file_lim
+                nkpkg.MAX_TOTAL_BYTES = orig_total_lim
+
 
 class RollingImageBuilderTests(unittest.TestCase):
     def test_esp_defaults_and_retention_policy(self) -> None:
@@ -430,12 +478,15 @@ class RollingImageBuilderTests(unittest.TestCase):
         digest = "b" * 64
         with tempfile.TemporaryDirectory(prefix="nilix-seed-test-") as td:
             td_p = Path(td)
-            # Portable policy helper must NOT create disk-specific generation index.json.
+            # Portable policy helper must NOT create disk-specific generation index.json
+            # OR hardcode keep_generations (so nilix-install ESP sizing applies dynamically).
             portable_rootfs = td_p / "portable-rootfs"
             portable_rootfs.mkdir()
-            build_release_images.seed_rolling_kernel_policy(portable_rootfs, esp_mb=256)
+            build_release_images.seed_rolling_kernel_policy(portable_rootfs, esp_mb=None)
             self.assertTrue((portable_rootfs / "etc/nilix/keys/dev.pub").is_file())
-            self.assertTrue((portable_rootfs / "etc/nilix/kernel.toml").is_file())
+            portable_toml = (portable_rootfs / "etc/nilix/kernel.toml").read_text(encoding="utf-8")
+            self.assertIn('channel = "rolling"', portable_toml)
+            self.assertNotIn("keep_generations =", portable_toml)
             self.assertFalse((portable_rootfs / "var/lib/nilix/generations/index.json").exists())
 
             rootfs = td_p / "rootfs"

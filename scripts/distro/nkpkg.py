@@ -454,6 +454,12 @@ def cmd_pack(args: argparse.Namespace) -> int:
             raise ValueError("initramfs archive is empty")
         payloads["boot/initramfs.cpio"] = (initrd_bytes, 0o644)
 
+    for rel_path, (data, _) in payloads.items():
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError(
+                f"package member {rel_path!r} ({len(data)} bytes) exceeds {MAX_FILE_BYTES}-byte limit"
+            )
+
     files_map = {k: sha256_bytes(v[0]) for k, v in sorted(payloads.items())}
     manifest = {
         "schema_version": 1,
@@ -476,8 +482,14 @@ def cmd_pack(args: argparse.Namespace) -> int:
             data, mode = payloads[rel_path]
             _tar_add_bytes(tf, rel_path, data, mode, args.epoch)
 
+    tar_bytes = tar_buf.getvalue()
+    if len(tar_bytes) > MAX_TOTAL_BYTES:
+        raise ValueError(
+            f"uncompressed nkpkg tar ({len(tar_bytes)} bytes) exceeds {MAX_TOTAL_BYTES}-byte limit"
+        )
+
     out_path = Path(args.out)
-    _compress_zstd_deterministic(tar_buf.getvalue(), out_path, level=args.zstd_level)
+    _compress_zstd_deterministic(tar_bytes, out_path, level=args.zstd_level)
     os.utime(out_path, (args.epoch, args.epoch))
 
     outer_sha = sha256_file(out_path)
