@@ -2552,6 +2552,32 @@ fn decode_rtc_time(raw: &[u8; 36]) -> Result<drivers::bus::RtcDateTime, SyscallE
     })
 }
 
+/// Decode `struct rtc_time` for `RTC_ALM_SET`, which per `rtc(4)` uses only
+/// `tm_hour`, `tm_min`, and `tm_sec` while ignoring calendar date fields
+/// (commonly passed as `-1` wildcards by userspace).
+fn decode_rtc_alarm_time(raw: &[u8; 36]) -> Result<drivers::bus::RtcDateTime, SyscallError> {
+    let second = u8::try_from(get_u32(raw, 0)).map_err(|_| SyscallError::EINVAL)?;
+    let minute = u8::try_from(get_u32(raw, 4)).map_err(|_| SyscallError::EINVAL)?;
+    let hour = u8::try_from(get_u32(raw, 8)).map_err(|_| SyscallError::EINVAL)?;
+    let day = u8::try_from(get_u32(raw, 12)).unwrap_or(0);
+    let month = u8::try_from(get_u32(raw, 16))
+        .ok()
+        .and_then(|m| m.checked_add(1))
+        .unwrap_or(0);
+    let year = u16::try_from(get_u32(raw, 20))
+        .ok()
+        .and_then(|y| y.checked_add(1900))
+        .unwrap_or(0);
+    Ok(drivers::bus::RtcDateTime {
+        second,
+        minute,
+        hour,
+        day,
+        month,
+        year,
+    })
+}
+
 fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     if arg == 0 {
         return Err(SyscallError::EFAULT);
@@ -2580,7 +2606,7 @@ fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let mut raw = [0u8; 36];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
-            let dt = decode_rtc_time(&raw)?;
+            let dt = decode_rtc_alarm_time(&raw)?;
             drivers::bus::set_rtc_alarm(dt).map_err(|_| SyscallError::EINVAL)?;
             Ok(0)
         }
@@ -2726,6 +2752,20 @@ mod tests {
         assert_eq!(dt.year, 2026);
         assert_eq!(dt.month, 12);
         assert_eq!(dt.day, 16);
+        // RTC_ALM_SET ignores unused date fields (commonly -1 wildcards per rtc(4)),
+        // while still rejecting truncating overflows in hour/minute/second.
+        let mut wildcard_alm = [0u8; 36];
+        put_u32(&mut wildcard_alm, 0, 30);
+        put_u32(&mut wildcard_alm, 4, 15);
+        put_u32(&mut wildcard_alm, 8, 10);
+        put_u32(&mut wildcard_alm, 12, u32::MAX); // tm_mday = -1
+        put_u32(&mut wildcard_alm, 16, u32::MAX); // tm_mon = -1
+        put_u32(&mut wildcard_alm, 20, u32::MAX); // tm_year = -1
+        assert_eq!(decode_rtc_time(&wildcard_alm), Err(SyscallError::EINVAL));
+        let alm = decode_rtc_alarm_time(&wildcard_alm).expect("RTC_ALM_SET wildcard date");
+        assert_eq!((alm.hour, alm.minute, alm.second), (10, 15, 30));
+        assert_eq!((alm.day, alm.month, alm.year), (0, 0, 0));
+        assert_eq!(decode_rtc_alarm_time(&bad_rtc), Err(SyscallError::EINVAL));
 
         // VT KD_GRAPHICS / KD_TEXT / KDSKBMODE / VT_RELDISP mode arbitration
         assert_eq!(dispatch_vt_ioctl(KDSETMODE, KD_GRAPHICS as u64), Ok(0));
