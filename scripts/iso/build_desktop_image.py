@@ -680,27 +680,60 @@ def configure_edition_rootfs(
         )
 
 
-def build_edition_nilix_cfg(edition: str, version: str, root_uuid: uuid.UUID, timeout_secs: int = 3) -> str:
+def build_edition_nilix_cfg(
+    edition: str,
+    version: str,
+    root_uuid: uuid.UUID,
+    timeout_secs: int = 3,
+    *,
+    kernel_sha256: str | None = None,
+) -> str:
+    sha_line = f"    kernel_sha256 {kernel_sha256.lower()}\n" if kernel_sha256 else ""
     if edition in ("x11", "wayland"):
         label = "X11 (Xorg 21 + Openbox + Tint2)" if edition == "x11" else "Wayland (Weston 14 + seatd)"
         return (
-            f"# Nilix OS {version} ({edition}) UEFI Boot Configuration\n"
+            f"# Nilix OS {version} ({edition}) UEFI Boot Configuration (Schema v2)\n"
+            "schema 2\n"
             f"timeout {timeout_secs}\n"
-            "default 0\n\n"
-            f"entry Nilix OS {version} Desktop - {label}\n"
-            "    kernel \\kernel.elf\n"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1\n\n"
+            "default g0001\n"
+            "known_good g0001\n\n"
+            f"entry Nilix OS {version} Desktop - {label} (g0001)\n"
+            "    id g0001\n"
+            "    role known-good\n"
+            "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+            f"{sha_line}"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1 nilix.gen=g0001\n\n"
             f"entry Nilix OS {version} Console Shell (BusyBox + apk)\n"
-            "    kernel \\kernel.elf\n"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init\n"
+            "    id g0001-cli\n"
+            "    role console\n"
+            "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+            f"{sha_line}"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+            f"entry Nilix OS {version} Recovery Shell\n"
+            "    id recovery\n"
+            "    role recovery\n"
+            "    kernel \\nilix\\fallback\\kernel.elf\n"
+            f"{sha_line}"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.mode=recovery\n"
         )
     return (
-        f"# Nilix OS {version} Minimal/Base UEFI Boot Configuration\n"
+        f"# Nilix OS {version} Minimal/Base UEFI Boot Configuration (Schema v2)\n"
+        "schema 2\n"
         f"timeout {timeout_secs}\n"
-        "default 0\n\n"
-        f"entry Nilix OS {version} Base (BusyBox + apk)\n"
-        "    kernel \\kernel.elf\n"
-        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init\n"
+        "default g0001\n"
+        "known_good g0001\n\n"
+        f"entry Nilix OS {version} Base (BusyBox + apk, g0001)\n"
+        "    id g0001\n"
+        "    role known-good\n"
+        "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+        f"{sha_line}"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+        f"entry Nilix OS {version} Recovery Shell\n"
+        "    id recovery\n"
+        "    role recovery\n"
+        "    kernel \\nilix\\fallback\\kernel.elf\n"
+        f"{sha_line}"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.mode=recovery\n"
     )
 
 
@@ -921,16 +954,36 @@ def build_edition_images(
             fetch_cmd.extend(["--extra-pkg", extra])
         subprocess.run(fetch_cmd, check=True)
         trim_sysroot(rootfs)
+        staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)
         configure_edition_rootfs(
             rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
+        )
+        edition_base_cmdline = (
+            "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init nilix.gui=1"
+            if edition in ("x11", "wayland")
+            else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
+        )
+        build_release_images.seed_rolling_kernel_rootfs(
+            rootfs,
+            version=ver,
+            root_uuid=root_uuid,
+            kernel_sha256=staged_kernel_sha256,
+            base_cmdline=edition_base_cmdline,
+            build_epoch=build_epoch,
+            esp_mb=build_release_images.INSTALLED_ESP_MB,
         )
         initialize_apk_database(rootfs, edition, build_epoch, extra_pkgs=extra_pkgs)
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
-        # Build FAT32 ESP partition (48 MiB)
+        # Build FAT32 ESP partition (256 MiB default for rolling kernel generations)
         esp_img = td_p / "esp.img"
         cfg_file = td_p / "nilix.cfg"
-        cfg_file.write_text(build_edition_nilix_cfg(edition, ver, root_uuid), encoding="utf-8")
+        cfg_file.write_text(
+            build_edition_nilix_cfg(
+                edition, ver, root_uuid, kernel_sha256=staged_kernel_sha256
+            ),
+            encoding="utf-8",
+        )
         build_release_images.build_installed_esp_image(
             esp_img,
             staged_efi,

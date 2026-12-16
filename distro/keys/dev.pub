@@ -1,0 +1,7 @@
+# Nilix OS Development / CI Trust Public Key (Ed25519)
+#
+# Installed at `/etc/nilix/keys/dev.pub` on development images so local/CI
+# rolling-kernel workflows exercise the full RFC 8032 Ed25519 verification path.
+# Production releases verify against `/etc/nilix/keys/release.pub` (offline key).
+# Never commit private signing keys (`*.key`) to the repository.
+nilix-ed25519-pub-v1:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
