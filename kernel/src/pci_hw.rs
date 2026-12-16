@@ -425,6 +425,25 @@ impl VirtioGpuHw {
     }
 
     fn present_2d(&mut self, width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool {
+        let mut reader = |off: usize, dst: &mut [u8]| -> usize {
+            if off >= pixels.len() {
+                return 0;
+            }
+            let n = dst.len().min(pixels.len() - off);
+            dst[..n].copy_from_slice(&pixels[off..off + n]);
+            n
+        };
+        self.present_2d_reader(width, height, pitch, pixels.len(), &mut reader)
+    }
+
+    fn present_2d_reader(
+        &mut self,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        avail_bytes: usize,
+        read_at: &mut dyn FnMut(usize, &mut [u8]) -> usize,
+    ) -> bool {
         if self.poisoned {
             return false;
         }
@@ -499,14 +518,11 @@ impl VirtioGpuHw {
             // Copy pixel rows (repacking pitch -> width*4) into DMA backing.
             for y in 0..(height as usize) {
                 let src_off = y.saturating_mul(pitch as usize);
-                if src_off.saturating_add(row_bytes) > pixels.len() {
+                if src_off.saturating_add(row_bytes) > avail_bytes {
                     break;
                 }
-                ptr::copy_nonoverlapping(
-                    pixels.as_ptr().add(src_off),
-                    self.fb_va.add(y * row_bytes),
-                    row_bytes,
-                );
+                let dst = core::slice::from_raw_parts_mut(self.fb_va.add(y * row_bytes), row_bytes);
+                let _ = read_at(src_off, dst);
             }
             fence(Ordering::SeqCst);
 
@@ -551,6 +567,21 @@ fn virtio_gpu_scanout_callback(width: u32, height: u32, pitch: u32, pixels: &[u8
     let mut guard = VIRTIO_GPU_HW.lock();
     if let Some(hw) = guard.as_mut() {
         hw.present_2d(width, height, pitch, pixels)
+    } else {
+        false
+    }
+}
+
+fn virtio_gpu_scanout_reader_callback(
+    width: u32,
+    height: u32,
+    pitch: u32,
+    avail_bytes: usize,
+    read_at: &mut dyn FnMut(usize, &mut [u8]) -> usize,
+) -> bool {
+    let mut guard = VIRTIO_GPU_HW.lock();
+    if let Some(hw) = guard.as_mut() {
+        hw.present_2d_reader(width, height, pitch, avail_bytes, read_at)
     } else {
         false
     }
@@ -721,6 +752,9 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
     bm_guard.disarm();
     *VIRTIO_GPU_HW.lock() = Some(hw);
     drivers::drm_virtio_gpu::register_virtio_gpu_scanout_hook(virtio_gpu_scanout_callback);
+    drivers::drm_virtio_gpu::register_virtio_gpu_scanout_reader_hook(
+        virtio_gpu_scanout_reader_callback,
+    );
     drivers::drm_virtio_gpu::register_virtio_gpu_disable_scanout_hook(
         virtio_gpu_disable_scanout_callback,
     );

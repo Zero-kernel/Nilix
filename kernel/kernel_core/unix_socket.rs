@@ -53,10 +53,11 @@ pub const UNIX_MAX_BUF_BYTES: usize = 256 * 1024;
 pub const UNIX_MAX_MSG_BYTES: usize = 64 * 1024;
 /// Maximum queued messages per socket receive queue.
 pub const UNIX_MAX_QUEUE_MSGS: usize = 64;
-/// Maximum `SCM_RIGHTS` file descriptors in a single `sendmsg(2)` call.
-pub const SCM_MAX_FD: usize = 16;
+/// Maximum `SCM_RIGHTS` file descriptors in a single `sendmsg(2)` call
+/// (must exceed `libwayland`'s `MAX_FDS_OUT = 28` batch limit).
+pub const SCM_MAX_FD: usize = 64;
 /// Maximum simultaneously in-flight `SCM_RIGHTS` descriptors across the kernel.
-pub const UNIX_MAX_INFLIGHT_FDS: usize = 64;
+pub const UNIX_MAX_INFLIGHT_FDS: usize = 256;
 /// Maximum `sun_path` length (Linux `UNIX_PATH_MAX`).
 pub const UNIX_PATH_MAX: usize = 108;
 /// Maximum abstract name length (`sun_path[1..108]`).

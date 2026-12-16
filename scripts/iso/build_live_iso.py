@@ -385,7 +385,11 @@ def stage_live_rootfs(
             _copy_file_mode(src_path, staging / rel_dst.lstrip("/"), mode)
 
 
-def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
+def build_nilix_cfg(
+    timeout_secs: int,
+    extra_cmdline: str,
+    has_live_desktop: bool = False,
+) -> str:
     extra = f" {extra_cmdline.strip()}" if extra_cmdline.strip() else ""
     components = [
         ("wayland", "Wayland Desktop (Weston 14 + Foot)", True),
@@ -397,36 +401,68 @@ def build_nilix_cfg(timeout_secs: int, extra_cmdline: str) -> str:
         ("go", "Go 1.24 Toolchain", False),
         ("java", "Java 21 (OpenJDK)", False),
     ]
-    entries = [
-        (
-            "Nilix OS Live (Default)",
-            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init{extra}",
-        ),
-        (
-            "Install Nilix OS (GNU/glibc 2.41 Wayland Workstation)",
-            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-workstation{extra}",
-        ),
-        (
-            "Install Nilix OS (GNU/glibc 2.41 Wayland Desktop)",
-            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-wayland{extra}",
-        ),
-        (
-            "Install Nilix OS (GNU/glibc 2.41 X11 Desktop)",
-            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-x11{extra}",
-        ),
-        (
-            "Install Nilix OS (GNU/glibc 2.41 Minimal Base CLI)",
-            f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
-        ),
-        (
-            "Nilix OS Live (Interactive Shell)",
-            f"console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}",
-        ),
-        (
-            "Nilix OS Live (Kernel Selftest Mode)",
-            f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
-        ),
-    ]
+    if has_live_desktop:
+        entries = [
+            (
+                "Try or Install Nilix OS (Live Wayland Desktop + GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.live_desktop=1 nilix.install=glibc-wayland{extra}",
+            ),
+            (
+                "Install Nilix OS (Wayland Desktop - Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-wayland{extra}",
+            ),
+            (
+                "Install Nilix OS (X11 Desktop - Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-x11{extra}",
+            ),
+            (
+                "Install Nilix OS (Wayland Workstation - Quick FB GUI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-workstation{extra}",
+            ),
+            (
+                "Install Nilix OS (Minimal Base CLI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
+            ),
+            (
+                "Nilix OS Live (Interactive Shell)",
+                f"console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}",
+            ),
+            (
+                "Nilix OS Live (Kernel Selftest Mode)",
+                f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+            ),
+        ]
+    else:
+        entries = [
+            (
+                "Nilix OS Live (Default)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init{extra}",
+            ),
+            (
+                "Install Nilix OS (GNU/glibc 2.41 Wayland Workstation)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-workstation{extra}",
+            ),
+            (
+                "Install Nilix OS (GNU/glibc 2.41 Wayland Desktop)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-wayland{extra}",
+            ),
+            (
+                "Install Nilix OS (GNU/glibc 2.41 X11 Desktop)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-x11{extra}",
+            ),
+            (
+                "Install Nilix OS (GNU/glibc 2.41 Minimal Base CLI)",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.install=glibc-base{extra}",
+            ),
+            (
+                "Nilix OS Live (Interactive Shell)",
+                f"console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}",
+            ),
+            (
+                "Nilix OS Live (Kernel Selftest Mode)",
+                f"console=ttyS0 selftest=1 root=live init=/sbin/nilix-init{extra}",
+            ),
+        ]
     max_pkgs_len = len(
         (" nilix.pkgs=" + ",".join(cid for cid, _, _ in components)).encode("utf-8")
     )
@@ -800,6 +836,261 @@ def _sha256_file_stream(path: Path) -> str:
     return h.hexdigest()
 
 
+def build_live_desktop_ext2(
+    tarball_path: Path,
+    out_ext2: Path,
+    build_epoch: int,
+) -> None:
+    """Pack a GNU/glibc Wayland rootfs tarball into a read-only Ext2 image for
+    instant Ubuntu/Fedora-style Live Desktop ISO boot (ISO9660 -> loop0 ->
+    Ext2 RO + tmpfs OverlayFS -> Weston + floating Wayland GUI Installer)."""
+    import tarfile
+
+    mke2fs = shutil.which("mke2fs") or "/sbin/mke2fs"
+    if not Path(mke2fs).exists():
+        raise FileNotFoundError("mke2fs is required to build /live/desktop.ext2")
+
+    with tempfile.TemporaryDirectory(prefix="nilix-live-desktop-stage-") as td:
+        stage = Path(td) / "root"
+        stage.mkdir()
+        total_bytes = 0
+        with tarfile.open(tarball_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.isdev() or member.isfifo():
+                    continue
+                parts = Path(member.name).parts
+                if member.name.startswith("/") or ".." in parts:
+                    raise ValueError(f"unsafe tar entry in live desktop rootfs: {member.name!r}")
+                if member.isfile():
+                    total_bytes += member.size
+                tf.extract(
+                    member,
+                    path=stage,
+                    set_attrs=True,
+                    numeric_owner=False,
+                    filter="fully_trusted",
+                )
+
+        # Ensure mountpoints exist inside the read-only lower layer
+        for rel in ("dev", "dev/pts", "dev/shm", "proc", "sys", "boot", "run", "run/live-iso", "tmp", "var/log"):
+            d = stage / rel
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o1777 if rel in ("tmp", "dev/shm") else 0o755)
+
+        # Ensure Fedora-style wallpaper, icons, GTK3 dark theme, and Welcome/Installer/Rescue hub
+        assets_dir = Path(__file__).resolve().parent / "assets"
+        if assets_dir.is_dir():
+            sys.path.insert(0, str(assets_dir))
+            import generate_desktop_assets  # noqa: E402
+
+            generate_desktop_assets.generate_aurora_wallpaper(
+                stage / "usr/share/backgrounds/nilix-aurora.png"
+            )
+            generate_desktop_assets.generate_panel_icons(stage / "usr/share/nilix/icons")
+            hub_src = assets_dir / "nilix_desktop_hub.py"
+            if hub_src.is_file():
+                hub_dst = stage / "usr/bin/nilix-desktop-hub"
+                hub_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(hub_src, hub_dst)
+                os.chmod(hub_dst, 0o755)
+
+        gtk_ini = stage / "etc/gtk-3.0/settings.ini"
+        gtk_ini.parent.mkdir(parents=True, exist_ok=True)
+        gtk_ini.write_text(
+            "[Settings]\n"
+            "gtk-theme-name=Adwaita-dark\n"
+            "gtk-application-prefer-dark-theme=1\n"
+            "gtk-icon-theme-name=hicolor\n"
+            "gtk-font-name=DejaVu Sans 10\n"
+            "gtk-cursor-theme-size=24\n",
+            encoding="utf-8",
+        )
+
+        # Build polished GNOME-style top-bar weston.ini with Install, Rescue, and Preinstalled Apps
+        weston_ini = stage / "etc/xdg/weston/weston.ini"
+        weston_ini.parent.mkdir(parents=True, exist_ok=True)
+        has_gtk_hub = (stage / "usr/bin/python3").exists() and (stage / "usr/bin/nilix-desktop-hub").exists()
+        install_cmd = "/usr/bin/nilix-desktop-hub --install" if has_gtk_hub else "/sbin/nilix-install --wayland"
+        rescue_cmd = "/usr/bin/nilix-desktop-hub --rescue" if has_gtk_hub else "/usr/bin/foot"
+        launchers = [
+            ("/usr/share/nilix/icons/install.png", install_cmd),
+            ("/usr/share/nilix/icons/rescue.png", rescue_cmd),
+        ]
+        if (stage / "usr/bin/pcmanfm").exists():
+            launchers.append(("/usr/share/nilix/icons/files.png", "/usr/bin/pcmanfm"))
+        if (stage / "usr/bin/firefox-nilix").exists():
+            launchers.append(("/usr/share/nilix/icons/browser.png", "/usr/bin/firefox-nilix"))
+        if (stage / "usr/bin/mousepad").exists():
+            launchers.append(("/usr/share/nilix/icons/editor.png", "/usr/bin/mousepad"))
+        if (stage / "usr/bin/lxtask").exists():
+            launchers.append(("/usr/share/nilix/icons/monitor.png", "/usr/bin/lxtask"))
+        launchers.append(("/usr/share/nilix/icons/terminal.png", "/usr/bin/foot"))
+        wlines = [
+            "[core]",
+            "backend=drm-backend.so",
+            "renderer=pixman",
+            "idle-time=0",
+            "require-input=false",
+            "",
+            "[shell]",
+            "background-image=/usr/share/backgrounds/nilix-aurora.png",
+            "background-type=scale-crop",
+            "background-color=0xff0f172a",
+            "panel-color=0xee0f172a",
+            "panel-position=top",
+            "clock-format=minutes-24h",
+            "locking=false",
+            "",
+        ]
+        for icon_p, cmd_p in launchers:
+            wlines.extend(["[launcher]", f"icon={icon_p}", f"path={cmd_p}", ""])
+        wlines.extend([
+            "[terminal]",
+            "font=DejaVu Sans Mono",
+            "font-size=13",
+            "term=xterm-256color",
+            "",
+        ])
+        weston_ini.write_text("\n".join(wlines), encoding="utf-8")
+
+        # Write Live Desktop launcher script executed inside chroot(/run/live-root)
+        launcher = stage / "usr/bin/start-live-desktop"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text(
+            "#!/bin/sh\n"
+            "export HOME=/root\n"
+            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            "export XDG_RUNTIME_DIR=/tmp/xdg-runtime\n"
+            "export SEATD_SOCK=/run/seatd.sock\n"
+            "export LIBSEAT_BACKEND=seatd\n"
+            "export LIBMOUNT_FORCE_MOUNT2=always\n"
+            "export GDK_BACKEND=wayland\n"
+            "export GTK_THEME=Adwaita:dark\n"
+            "export MOZ_ENABLE_WAYLAND=1\n"
+            "export NO_AT_BRIDGE=1\n"
+            "export PYTHONDONTWRITEBYTECODE=1\n"
+            "mount -n -t tmpfs -o size=256M tmpfs /tmp 2>/dev/null || true\n"
+            'mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig\n'
+            'chmod 0700 "$XDG_RUNTIME_DIR"\n'
+            "if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then\n"
+            "    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:64\n"
+            "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:65\n"
+            "printf 'I:3\\nE:ID_SEAT=seat0\\nE:ID_PATH=platform-simple-framebuffer.0\\nE:ID_FOR_SEAT=drm-platform-simple_framebuffer_0\\nG:seat\\nG:master-of-seat\\nQ:seat\\nQ:master-of-seat\\n' > /run/udev/data/c226:0\n"
+            "printf 'I:4\\nE:ID_SEAT=seat0\\nE:ID_PATH=platform-simple-framebuffer.0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c226:128\n"
+            "mkdir -p /run/udev/tags/seat /run/udev/tags/master-of-seat /run/dbus\n"
+            "touch /run/udev/tags/seat/c13:64 /run/udev/tags/seat/c13:65 /run/udev/tags/seat/c226:0 /run/udev/tags/seat/c226:128 /run/udev/tags/master-of-seat/c226:0\n"
+            "DESKTOP_CHOICE=\"auto\"\n"
+            "for tok in $(cat /proc/cmdline 2>/dev/null); do\n"
+            "    case \"$tok\" in nilix.desktop=*) DESKTOP_CHOICE=\"${tok#nilix.desktop=}\" ;; esac\n"
+            "done\n"
+            "if [ \"$DESKTOP_CHOICE\" = \"auto\" ]; then\n"
+            "    if [ -x /usr/bin/gnome-shell ] && [ -x /usr/sbin/nilix-logind ]; then DESKTOP_CHOICE=\"gnome\"\n"
+            "    elif [ -x /usr/bin/kwin_wayland ] && [ -x /usr/sbin/nilix-logind ]; then DESKTOP_CHOICE=\"kde\"\n"
+            "    else DESKTOP_CHOICE=\"weston\"; fi\n"
+            "fi\n"
+            "if [ \"$DESKTOP_CHOICE\" = \"gnome\" ] && [ -x /usr/bin/gnome-shell ]; then\n"
+            "    export XDG_RUNTIME_DIR=/run/user/0 XDG_SESSION_TYPE=wayland XDG_SESSION_ID=1 XDG_SEAT=seat0 XDG_VTNR=1 XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=memory\n"
+            "    mkdir -p \"$XDG_RUNTIME_DIR\" && chmod 0700 \"$XDG_RUNTIME_DIR\"\n"
+            "    rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
+            "    dbus-daemon --system --fork\n"
+            "    /usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
+            "    LPID=$!\n"
+            "    i=0; while [ \"$i\" -lt 30 ] && ! grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n"
+            "    dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1 &\n"
+            "    WPID=$!\n"
+            "    i=0; while [ ! -S \"$XDG_RUNTIME_DIR/wayland-0\" ] && [ \"$i\" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done\n"
+            "    if [ -S \"$XDG_RUNTIME_DIR/wayland-0\" ]; then\n"
+            "        echo \"[nilix-live-desktop] Wayland display wayland-0 ready (GNOME Shell 48)\"\n"
+            "        sleep 2.0\n"
+            "        [ -x /usr/bin/nilix-desktop-hub ] && WAYLAND_DISPLAY=wayland-0 /usr/bin/python3 -B /usr/bin/nilix-desktop-hub --welcome >/var/log/nilix-desktop-hub.log 2>&1 &\n"
+            "    fi\n"
+            "    wait \"$WPID\"\n"
+            "    kill \"$LPID\" 2>/dev/null || true\n"
+            "    exit 0\n"
+            "elif [ \"$DESKTOP_CHOICE\" = \"kde\" ] && [ -x /usr/bin/kwin_wayland ]; then\n"
+            "    export XDG_RUNTIME_DIR=/run/user/0 XDG_SESSION_TYPE=wayland XDG_SESSION_ID=1 XDG_SEAT=seat0 XDG_VTNR=1 XDG_CURRENT_DESKTOP=KDE KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software KWIN_COMPOSE=Q\n"
+            "    rm -f /usr/share/dbus-1/system-services/org.freedesktop.UDisks2.service /usr/share/dbus-1/system-services/org.freedesktop.UPower.service 2>/dev/null || true\n"
+            "    mkdir -p \"$XDG_RUNTIME_DIR\" && chmod 0700 \"$XDG_RUNTIME_DIR\"\n"
+            "    rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
+            "    dbus-daemon --system --fork\n"
+            "    /usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
+            "    LPID=$!\n"
+            "    i=0; while [ \"$i\" -lt 30 ] && ! grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done\n"
+            "    dbus-run-session -- sh -c '\n"
+            "        kwin_wayland --drm --no-lockscreen --socket=wayland-0 >/var/log/kwin.log 2>&1 &\n"
+            "        KWP=$!\n"
+            "        i=0; while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 60 ]; do sleep 0.25; i=$((i + 1)); done\n"
+            "        if [ -S /run/user/0/wayland-0 ]; then\n"
+            "            echo \"[nilix-live-desktop] Wayland display wayland-0 ready (KDE Plasma 6)\"\n"
+            "            WAYLAND_DISPLAY=wayland-0 plasmashell --no-respawn >/var/log/plasmashell.log 2>&1 &\n"
+            "            PSP=$!\n"
+            "            sleep 4\n"
+            "            [ -x /usr/bin/nilix-desktop-hub ] && WAYLAND_DISPLAY=wayland-0 /usr/bin/python3 -B /usr/bin/nilix-desktop-hub --welcome >/var/log/nilix-desktop-hub.log 2>&1 &\n"
+            "            wait \"$KWP\"\n"
+            "            kill \"$PSP\" 2>/dev/null || true\n"
+            "        fi\n"
+            "    '\n"
+            "    kill \"$LPID\" 2>/dev/null || true\n"
+            "    exit 0\n"
+            "fi\n"
+            "rm -f /run/seatd.sock\n"
+            "seatd -u root -g root >/var/log/seatd.log 2>&1 &\n"
+            "SEATPID=$!\n"
+            "sleep 0.3\n"
+            "/usr/bin/weston --backend=drm --renderer=pixman --socket=wayland-0 --config=/etc/xdg/weston/weston.ini --log=/var/log/weston.log >/var/log/weston-stdout.log 2>&1 &\n"
+            "WPID=$!\n"
+            "i=0\n"
+            'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 60 ]; do sleep 0.2; i=$((i + 1)); done\n'
+            'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
+            '    echo "[nilix-live-desktop] Wayland display wayland-0 ready"\n'
+            "    sleep 1.0\n"
+            '    if [ -x /usr/bin/nilix-desktop-hub ] && [ -x /usr/bin/python3 ]; then\n'
+            "        WAYLAND_DISPLAY=wayland-0 /usr/bin/python3 -B /usr/bin/nilix-desktop-hub --welcome >/var/log/nilix-desktop-hub.log 2>&1 &\n"
+            "    else\n"
+            "        WAYLAND_DISPLAY=wayland-0 /sbin/nilix-install --from-cmdline --wayland >/var/log/nilix-install-gui.log 2>&1 &\n"
+            "    fi\n"
+            "else\n"
+            "    cat /var/log/weston.log /var/log/seatd.log 2>/dev/null || true\n"
+            '    kill "$WPID" "$SEATPID" 2>/dev/null || true\n'
+            "    exit 1\n"
+            "fi\n"
+            'wait "$WPID"\n'
+            'kill "$SEATPID" 2>/dev/null || true\n',
+            encoding="utf-8",
+        )
+        os.chmod(launcher, 0o755)
+        _set_tree_mtime(stage, build_epoch)
+
+        # Size Ext2 image conservatively (content + 160 MiB metadata/slack, 4 MiB aligned)
+        size_mib = max(256, ((total_bytes // (1024 * 1024)) + 160 + 3) & ~3)
+        out_ext2.parent.mkdir(parents=True, exist_ok=True)
+        with out_ext2.open("wb") as f:
+            f.truncate(size_mib * 1024 * 1024)
+        env = os.environ.copy()
+        env["E2FSPROGS_FAKE_TIME"] = str(build_epoch)
+        subprocess.run(
+            [
+                mke2fs,
+                "-q",
+                "-t", "ext2",
+                "-b", "4096",
+                "-L", "NILIX_LIVE",
+                "-U", "4e696c69-784c-4956-8500-000000000001",
+                "-O", "^has_journal",
+                "-E", "root_owner=0:0,hash_seed=4e696c69-784c-4956-8500-000000000002",
+                "-d", str(stage),
+                "-F",
+                str(out_ext2),
+            ],
+            check=True,
+            env=env,
+        )
+        os.chmod(out_ext2, 0o644)
+        os.utime(out_ext2, (build_epoch, build_epoch))
+
+
 def build_live_iso(
     esp_dir: Path,
     out_iso: Path,
@@ -810,6 +1101,7 @@ def build_live_iso(
     volume_id: str,
     extra_iso_dir: Path | None = None,
     payload_dir: Path | None = None,
+    live_desktop_rootfs: Path | None = None,
     reuse_prebuilt_dist: bool = False,
     extra_rootfs_files: dict[str, tuple[Path, int]] | None = None,
     version: str = DEFAULT_VERSION,
@@ -853,7 +1145,12 @@ def build_live_iso(
 
         cfg_file = td_path / "nilix.cfg"
         cfg_file.write_text(
-            build_nilix_cfg(timeout_secs, extra_cmdline), encoding="utf-8"
+            build_nilix_cfg(
+                timeout_secs,
+                extra_cmdline,
+                has_live_desktop=(live_desktop_rootfs is not None),
+            ),
+            encoding="utf-8",
         )
 
         iso_root = td_path / "iso"
@@ -922,6 +1219,15 @@ def build_live_iso(
                     f"payload_dir {payload_dir} contains no *.tar.gz rootfs artifacts"
                 )
 
+        if live_desktop_rootfs is not None:
+            if not live_desktop_rootfs.is_file():
+                raise FileNotFoundError(
+                    f"live_desktop_rootfs does not exist: {live_desktop_rootfs}"
+                )
+            build_live_desktop_ext2(
+                live_desktop_rootfs, iso_root / "live/desktop.ext2", build_epoch
+            )
+
         efi_img = iso_root / "efiboot.img"
         build_efi_boot_image(
             efi_img, staged_efi, staged_kernel, initramfs_cpio, cfg_file, build_epoch
@@ -970,6 +1276,12 @@ def main() -> int:
         help="Optional directory of GNU/glibc *-rootfs.tar.gz + SHA256SUMS.txt to embed under ISO9660 /payload/ for offline installation",
     )
     parser.add_argument(
+        "--live-desktop-rootfs",
+        type=Path,
+        default=None,
+        help="Optional GNU/glibc Wayland *-rootfs.tar.gz to pack into ISO9660 /live/desktop.ext2 for Ubuntu/Fedora-style Live Weston Desktop + GUI Installer boot",
+    )
+    parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
@@ -988,6 +1300,7 @@ def main() -> int:
         volume_id=args.volume_id,
         extra_iso_dir=args.extra_iso_dir,
         payload_dir=args.payload_dir,
+        live_desktop_rootfs=args.live_desktop_rootfs,
         reuse_prebuilt_dist=args.dist is not None,
         version=args.version,
     )

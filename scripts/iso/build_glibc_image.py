@@ -56,8 +56,107 @@ DEFAULT_SUITE = "trixie"
 DEFAULT_ARCH = "amd64"
 DEFAULT_CACHE_DIR = REPO_ROOT / "build" / ".cache" / f"debian-{DEFAULT_SUITE}"
 
-VALID_EDITIONS = ("base", "x11", "wayland", "workstation")
-ROOT_SIZE_MB = {"base": 320, "x11": 896, "wayland": 896, "workstation": 2560}
+VALID_EDITIONS = ("base", "x11", "wayland", "workstation", "gnome", "kde")
+ROOT_SIZE_MB = {
+    "base": 320,
+    "x11": 896,
+    "wayland": 1600,
+    "workstation": 3200,
+    "gnome": 2800,
+    "kde": 3200,
+}
+
+# Shared Fedora-style GTK3 desktop apps + Rescue Disk (抢救盘) toolkit bundled into
+# `wayland` and `workstation` editions so both the Live Desktop ISO and installed
+# systems include polished Adwaita-Dark GUI apps, Firefox ESR, and full repair tools.
+DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
+    # GTK3 + Python GI runtime + Adwaita Dark theme & icons
+    "python3",
+    "python3-gi",
+    "gir1.2-gtk-3.0",
+    "gir1.2-gdkpixbuf-2.0",
+    "gir1.2-pango-1.0",
+    "adwaita-icon-theme",
+    "gnome-themes-extra",
+    # Preinstalled desktop GUI apps
+    "firefox-esr",
+    "pcmanfm",
+    "mousepad",
+    "lxtask",
+    # Live Rescue Disk (抢救盘) & system repair utilities
+    "e2fsprogs",
+    "dosfstools",
+    "parted",
+    "fdisk",
+    "htop",
+    "lsof",
+    "strace",
+    "openssh-client",
+    "rsync",
+    "zstd",
+    "unzip",
+    "vim-tiny",
+    "netcat-openbsd",
+)
+
+POLISHED_WESTON_INI = """[core]
+backend=drm-backend.so
+renderer=pixman
+idle-time=0
+require-input=false
+
+[shell]
+background-image=/usr/share/backgrounds/nilix-aurora.png
+background-type=scale-crop
+background-color=0xff0f172a
+panel-color=0xee0f172a
+panel-position=top
+clock-format=minutes-24h
+locking=false
+
+[launcher]
+icon=/usr/share/nilix/icons/files.png
+path=/usr/bin/pcmanfm
+
+[launcher]
+icon=/usr/share/nilix/icons/browser.png
+path=/usr/bin/firefox-nilix
+
+[launcher]
+icon=/usr/share/nilix/icons/editor.png
+path=/usr/bin/mousepad
+
+[launcher]
+icon=/usr/share/nilix/icons/monitor.png
+path=/usr/bin/lxtask
+
+[launcher]
+icon=/usr/share/nilix/icons/terminal.png
+path=/usr/bin/foot
+
+[terminal]
+font=DejaVu Sans Mono
+font-size=13
+term=xterm-256color
+"""
+
+GTK3_DARK_SETTINGS_INI = """[Settings]
+gtk-theme-name=Adwaita-dark
+gtk-application-prefer-dark-theme=1
+gtk-icon-theme-name=hicolor
+gtk-font-name=DejaVu Sans 10
+gtk-cursor-theme-size=24
+"""
+
+FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering defaults for smooth Firefox ESR UX
+pref("gfx.webrender.software", true);
+pref("layers.acceleration.disabled", true);
+pref("media.hardware-video-decoding.enabled", false);
+pref("security.sandbox.content.level", 0);
+pref("browser.shell.checkDefaultBrowser", false);
+pref("browser.startup.homepage_override.mstone", "ignore");
+pref("datareporting.policy.dataSubmissionEnabled", false);
+"""
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -248,7 +347,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "libvulkan1",
         "shared-mime-info",
         "gsettings-desktop-schemas",
-    ),
+    ) + DESKTOP_APPS_AND_RESCUE_PACKAGES,
     "workstation": (
         "base-files",
         "libc6",
@@ -309,6 +408,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "libvulkan1",
         "shared-mime-info",
         "gsettings-desktop-schemas",
+        *DESKTOP_APPS_AND_RESCUE_PACKAGES,
         # Polyglot Developer Workstation toolchains (C/C++, Rust, Python, Node.js, Go, Java)
         "gcc",
         "g++",
@@ -323,6 +423,131 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "golang-go",
         "default-jdk-headless",
     ),
+    "gnome": (
+        "base-files",
+        "libc6",
+        "libc-bin",
+        "libstdc++6",
+        "libgcc-s1",
+        "bash",
+        "dash",
+        "coreutils",
+        "findutils",
+        "grep",
+        "sed",
+        "gawk",
+        "diffutils",
+        "gzip",
+        "tar",
+        "xz-utils",
+        "util-linux",
+        "mount",
+        "procps",
+        "iproute2",
+        "iputils-ping",
+        "curl",
+        "ca-certificates",
+        "netbase",
+        "ncurses-bin",
+        "less",
+        "nano",
+        # OpenGL ES 3.2 / EGL 1.5 / GBM / Mesa llvmpipe + DRM
+        "libgl1-mesa-dri",
+        "libegl-mesa0",
+        "libgles2",
+        "libgbm1",
+        "libdrm2",
+        "libwayland-egl1",
+        "xkb-data",
+        # D-Bus + org.freedesktop.login1 / libseat session stack
+        "dbus-daemon",
+        "dbus-bin",
+        "dbus-session-bus-common",
+        "dbus-system-bus-common",
+        "libseat1",
+        "seatd",
+        "elogind",
+        "libelogind0",
+        "gir1.2-glib-2.0",
+        # Upstream GNOME Shell 48 + Mutter 48.7 + GJS + dconf + SVG icons + fonts
+        "gnome-shell",
+        "mutter",
+        "gnome-session-bin",
+        "gjs",
+        "dconf-service",
+        "dconf-cli",
+        "gsettings-desktop-schemas",
+        "shared-mime-info",
+        "librsvg2-common",
+        "fonts-cantarell",
+        "fonts-dejavu-core",
+        "fontconfig",
+        "fontconfig-config",
+        "xwayland",
+        "foot",
+        *DESKTOP_APPS_AND_RESCUE_PACKAGES,
+    ),
+    "kde": (
+        "base-files",
+        "libc6",
+        "libc-bin",
+        "libstdc++6",
+        "libgcc-s1",
+        "bash",
+        "dash",
+        "coreutils",
+        "findutils",
+        "grep",
+        "sed",
+        "gawk",
+        "diffutils",
+        "gzip",
+        "tar",
+        "xz-utils",
+        "util-linux",
+        "mount",
+        "procps",
+        "iproute2",
+        "iputils-ping",
+        "curl",
+        "ca-certificates",
+        "netbase",
+        "ncurses-bin",
+        "less",
+        "nano",
+        # OpenGL ES 3.2 / EGL 1.5 / GBM / Mesa llvmpipe + DRM
+        "libgl1-mesa-dri",
+        "libegl-mesa0",
+        "libgles2",
+        "libgbm1",
+        "libdrm2",
+        "libwayland-egl1",
+        "xkb-data",
+        # D-Bus + org.freedesktop.login1 / libseat session stack
+        "dbus-daemon",
+        "dbus-bin",
+        "dbus-session-bus-common",
+        "dbus-system-bus-common",
+        "libseat1",
+        "seatd",
+        "elogind",
+        "libelogind0",
+        "gir1.2-glib-2.0",
+        # Upstream KDE Plasma 6 (kwin_wayland + plasmashell + Konsole + Breeze)
+        "kwin-wayland",
+        "plasma-desktop",
+        "plasma-workspace",
+        "konsole",
+        "breeze",
+        "breeze-icon-theme",
+        "shared-mime-info",
+        "librsvg2-common",
+        "fonts-dejavu-core",
+        "fontconfig",
+        "fontconfig-config",
+        "xwayland",
+        *DESKTOP_APPS_AND_RESCUE_PACKAGES,
+    ),
 }
 
 _DEP_TOKEN_RE = re.compile(r"^\s*([a-z0-9][a-z0-9+.-]*)(?::[a-z0-9-]+)?")
@@ -331,28 +556,37 @@ _DEP_TOKEN_RE = re.compile(r"^\s*([a-z0-9][a-z0-9+.-]*)(?::[a-z0-9-]+)?")
 def _download_atomic(url: str, dst: Path, expected_sha256: str | None = None) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "nilix-glibc-builder/1.0"})
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
-    tmp = Path(tmp_name)
-    try:
-        h = hashlib.sha256()
-        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=60) as resp:
-            while True:
-                chunk = resp.read(1024 * 256)
-                if not chunk:
-                    break
-                out.write(chunk)
-                h.update(chunk)
-        os.chmod(tmp, 0o644)
-        if expected_sha256 is not None:
-            actual = h.hexdigest()
-            if actual != expected_sha256.lower():
-                raise RuntimeError(
-                    f"SHA-256 mismatch downloading {url}: expected {expected_sha256.lower()}, got {actual}"
-                )
-        os.replace(tmp, dst)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    last_err: Exception | None = None
+    for attempt in range(4):
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+        tmp = Path(tmp_name)
+        try:
+            h = hashlib.sha256()
+            with os.fdopen(fd, "wb") as out, urllib.request.urlopen(req, timeout=60) as resp:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+            os.chmod(tmp, 0o644)
+            if expected_sha256 is not None:
+                actual = h.hexdigest()
+                if actual != expected_sha256.lower():
+                    raise RuntimeError(
+                        f"SHA-256 mismatch downloading {url}: expected {expected_sha256.lower()}, got {actual}"
+                    )
+            os.replace(tmp, dst)
+            return
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            last_err = exc
+            if attempt < 3:
+                import time
+
+                time.sleep(0.5 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
 
 
 def _sha256_file(path: Path) -> str:
@@ -886,6 +1120,7 @@ def _configure_glibc_rootfs(
         rootfs,
         "etc/passwd",
         "root:x:0:0:root:/root:/bin/bash\n"
+        "messagebus:x:100:100:D-Bus System Message Bus:/nonexistent:/usr/sbin/nologin\n"
         "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
     )
     _write_text(
@@ -893,9 +1128,10 @@ def _configure_glibc_rootfs(
         "etc/group",
         "root:x:0:\n"
         "tty:x:5:\n"
-        "video:x:44:\n"
-        "input:x:104:\n"
-        "render:x:105:\n"
+        "video:x:44:root\n"
+        "input:x:104:root\n"
+        "render:x:105:root\n"
+        "messagebus:x:100:\n"
         "nogroup:x:65534:\n",
     )
     _write_text(rootfs, "etc/hostname", "nilix-glibc\n")
@@ -908,6 +1144,26 @@ def _configure_glibc_rootfs(
     machine_id = root_uuid.hex
     _write_text(rootfs, "etc/machine-id", f"{machine_id}\n")
     _write_text(rootfs, "var/lib/dbus/machine-id", f"{machine_id}\n")
+    logind_src = SCRIPT_DIR / "assets/nilix-logind.py"
+    if logind_src.is_file():
+        _safe_copy_file(logind_src, rootfs, "usr/sbin/nilix-logind", 0o755)
+    _write_text(
+        rootfs,
+        "etc/dbus-1/system.d/org.freedesktop.login1.conf",
+        '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"\n'
+        ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
+        "<busconfig>\n"
+        '  <policy user="root">\n'
+        '    <allow own="org.freedesktop.login1"/>\n'
+        '    <allow send_destination="org.freedesktop.login1"/>\n'
+        '    <allow receive_sender="org.freedesktop.login1"/>\n'
+        "  </policy>\n"
+        '  <policy context="default">\n'
+        '    <allow send_destination="org.freedesktop.login1"/>\n'
+        '    <allow receive_sender="org.freedesktop.login1"/>\n'
+        "  </policy>\n"
+        "</busconfig>\n",
+    )
     _write_text(rootfs, "etc/resolv.conf", "nameserver 10.0.2.3\n")
     _write_text(
         rootfs,
@@ -1092,8 +1348,33 @@ def _configure_glibc_rootfs(
             0o755,
         )
     elif edition in ("wayland", "workstation"):
-        _write_text(rootfs, "etc/xdg/weston/weston.ini", build_desktop_image.WESTON_INI)
+        sys.path.insert(0, str(SCRIPT_DIR / "assets"))
+        import generate_desktop_assets  # noqa: E402
+
+        generate_desktop_assets.generate_aurora_wallpaper(
+            rootfs / "usr/share/backgrounds/nilix-aurora.png"
+        )
+        generate_desktop_assets.generate_panel_icons(rootfs / "usr/share/nilix/icons")
+        _write_text(rootfs, "etc/xdg/weston/weston.ini", POLISHED_WESTON_INI)
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
+        _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
+        _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
+        _write_text(
+            rootfs,
+            "usr/bin/firefox-nilix",
+            "#!/bin/sh\n"
+            "export MOZ_ENABLE_WAYLAND=1\n"
+            "export GDK_BACKEND=wayland\n"
+            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
+            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
+            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
+            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
+            "exec /usr/bin/firefox-esr --no-remote \"$@\"\n",
+            0o755,
+        )
+        hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
+        if hub_src.is_file():
+            _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
         _write_text(
             rootfs,
             "usr/bin/start-weston-nilix",
@@ -1104,6 +1385,9 @@ def _configure_glibc_rootfs(
             "export SEATD_SOCK=/run/seatd.sock\n"
             "export LIBSEAT_BACKEND=seatd\n"
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
+            "export GDK_BACKEND=wayland\n"
+            "export GTK_THEME=Adwaita:dark\n"
+            "export MOZ_ENABLE_WAYLAND=1\n"
             'mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig\n'
             'chmod 0700 "$XDG_RUNTIME_DIR"\n'
             "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c13:64\n"
@@ -1150,7 +1434,123 @@ def _configure_glibc_rootfs(
             "exec /bin/bash -l\n",
             0o755,
         )
+    elif edition in ("gnome", "kde"):
+        _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
+        _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
+        _write_text(
+            rootfs,
+            "usr/bin/firefox-nilix",
+            "#!/bin/sh\n"
+            "export MOZ_ENABLE_WAYLAND=1\n"
+            "export GDK_BACKEND=wayland\n"
+            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
+            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
+            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
+            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
+            "exec /usr/bin/firefox-esr --no-remote \"$@\"\n",
+            0o755,
+        )
+        hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
+        if hub_src.is_file():
+            _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
+        udev_and_dbus_prelude = (
+            "export HOME=/root\n"
+            "export SHELL=/bin/bash\n"
+            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            "export XDG_RUNTIME_DIR=/run/user/0\n"
+            "export XDG_SESSION_TYPE=wayland\n"
+            "export XDG_SESSION_ID=1\n"
+            "export XDG_SEAT=seat0\n"
+            "export XDG_VTNR=1\n"
+            "export LIBMOUNT_FORCE_MOUNT2=always\n"
+            "export TZ=\"${TZ:-UTC}\"\n"
+            'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /root/.config /root/.local/share /root/.cache\n'
+            'chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp /tmp/.X11-unix\n'
+            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:64\n"
+            "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:65\n"
+            "printf 'I:3\\nE:ID_SEAT=seat0\\nE:ID_PATH=platform-simple-framebuffer.0\\nE:ID_FOR_SEAT=drm-platform-simple_framebuffer_0\\nG:seat\\nG:master-of-seat\\nQ:seat\\nQ:master-of-seat\\n' > /run/udev/data/c226:0\n"
+            "printf 'I:4\\nE:ID_SEAT=seat0\\nE:ID_PATH=platform-simple-framebuffer.0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c226:128\n"
+            "touch /run/udev/tags/seat/c13:64 /run/udev/tags/seat/c13:65 /run/udev/tags/seat/c226:0 /run/udev/tags/seat/c226:128 /run/udev/tags/master-of-seat/c226:0\n"
+            "if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then\n"
+            "    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
+            "dbus-daemon --system --fork\n"
+            "/usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
+            "LPID=$!\n"
+            "i=0\n"
+            "while [ \"$i\" -lt 30 ]; do\n"
+            "    grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null && break\n"
+            "    sleep 0.2; i=$((i + 1))\n"
+            "done\n"
+        )
+        if edition == "gnome":
+            _write_text(
+                rootfs,
+                "usr/bin/start-gnome-nilix",
+                "#!/bin/sh\n"
+                + udev_and_dbus_prelude
+                + "export XDG_CURRENT_DESKTOP=GNOME\n"
+                "export GSETTINGS_BACKEND=memory\n"
+                "unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER\n"
+                'echo "[nilix-glibc-desktop] Launching GNOME Shell 48 (Mutter + Atomic KMS + OpenGL ES 3.2)"\n'
+                "dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1\n"
+                'kill "$LPID" 2>/dev/null || true\n',
+                0o755,
+            )
+            desktop_launcher = "/usr/bin/start-gnome-nilix"
+        else:
+            _write_text(
+                rootfs,
+                "usr/bin/start-kde-nilix",
+                "#!/bin/sh\n"
+                + udev_and_dbus_prelude
+                + "export XDG_CURRENT_DESKTOP=KDE\n"
+                "export DESKTOP_SESSION=plasma\n"
+                "export KDE_SESSION_VERSION=6\n"
+                "export QT_QPA_PLATFORM=wayland\n"
+                "export QT_QUICK_BACKEND=software\n"
+                "export KWIN_COMPOSE=Q\n"
+                "rm -f /usr/share/dbus-1/system-services/org.freedesktop.UDisks2.service /usr/share/dbus-1/system-services/org.freedesktop.UPower.service 2>/dev/null || true\n"
+                'echo "[nilix-glibc-desktop] Launching KDE Plasma 6 (kwin_wayland + plasmashell)"\n'
+                "dbus-run-session -- sh -c '\n"
+                "    kwin_wayland --drm --no-lockscreen --socket=wayland-0 >/var/log/kwin.log 2>&1 &\n"
+                "    KWPID=$!\n"
+                "    i=0\n"
+                "    while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 50 ]; do sleep 0.2; i=$((i + 1)); done\n"
+                "    if [ -S /run/user/0/wayland-0 ]; then\n"
+                "        echo \"[nilix-glibc-desktop] Wayland display wayland-0 ready\"\n"
+                "        WAYLAND_DISPLAY=wayland-0 plasmashell --no-respawn >/var/log/plasmashell.log 2>&1 &\n"
+                "        PSPID=$!\n"
+                "        sleep 3\n"
+                "        WAYLAND_DISPLAY=wayland-0 konsole -e /bin/bash >/var/log/konsole.log 2>&1 &\n"
+                "        wait \"$KWPID\"\n"
+                "        kill \"$PSPID\" 2>/dev/null || true\n"
+                "    fi\n"
+                "'\n"
+                'kill "$LPID" 2>/dev/null || true\n',
+                0o755,
+            )
+            desktop_launcher = "/usr/bin/start-kde-nilix"
+        _compile_glib_schemas(rootfs, skip_glib_schemas)
+        _write_text(
+            rootfs,
+            "etc/nilix/boot-script.sh",
+            "#!/bin/sh\n"
+            "export HOME=/root\n"
+            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+            "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
+            "export LIBMOUNT_FORCE_MOUNT2=always\n"
+            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
+            "chmod 1777 /dev/shm 2>/dev/null || true\n"
+            "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
+            f"    {desktop_launcher}\n"
+            "fi\n"
+            "exec /bin/bash -l\n",
+            0o755,
+        )
     else:
+        _compile_glib_schemas(rootfs, skip_glib_schemas)
         _write_text(
             rootfs,
             "etc/nilix/boot-script.sh",
@@ -1196,11 +1596,15 @@ def _install_nilix_binaries(
 def build_glibc_nilix_cfg(
     edition: str, version: str, root_uuid: uuid.UUID, timeout_secs: int = 3
 ) -> str:
-    if edition in ("x11", "wayland", "workstation"):
+    if edition in ("x11", "wayland", "workstation", "gnome", "kde"):
         if edition == "x11":
             label = "X11 + Openbox + GTK3"
         elif edition == "workstation":
             label = "Wayland Workstation (Weston 14 + GCC/Rust/Python/Node/Go/Java)"
+        elif edition == "gnome":
+            label = "GNOME Shell 48 Workstation (Mutter + OpenGL ES 3.2 + D-Bus)"
+        elif edition == "kde":
+            label = "KDE Plasma 6 Desktop (KWin Wayland + Plasma + Konsole)"
         else:
             label = "Wayland (Weston 14 + seatd + Foot)"
         return (

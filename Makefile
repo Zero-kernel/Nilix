@@ -479,7 +479,9 @@ NILIX_VERSION ?= 1.0.0
 #   - edition-glibc-base    : Minimal GNU/glibc CLI (Debian Trixie glibc 2.41 + bash + coreutils)
 #   - edition-glibc-x11     : GNU/glibc X11 Desktop (Xorg + Openbox + Tint2 + GTK3/Electron libs)
 #   - edition-glibc-wayland : GNU/glibc Wayland Desktop (Weston 14 + seatd + Foot + GTK3/Electron libs)
-.PHONY: userspace-dist edition-base edition-x11 edition-wayland edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation editions-all run-desktop-x11 run-desktop-wayland run-desktop-glibc-x11 run-desktop-glibc-wayland run-desktop-glibc-workstation
+#   - edition-glibc-gnome   : GNU/glibc Upstream GNOME Shell 48 Workstation (Mutter + OpenGL ES 3.2 + D-Bus)
+#   - edition-glibc-kde     : GNU/glibc Upstream KDE Plasma 6 Desktop (KWin Wayland + Plasma + Konsole)
+.PHONY: userspace-dist edition-base edition-x11 edition-wayland edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation edition-glibc-gnome edition-glibc-kde editions-all run-desktop-x11 run-desktop-wayland run-desktop-glibc-x11 run-desktop-glibc-wayland run-desktop-glibc-workstation run-desktop-glibc-gnome run-desktop-glibc-kde
 
 userspace-dist:
 	@echo "=== Building Nilix Userspace Distribution ==="
@@ -513,7 +515,15 @@ edition-glibc-workstation: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc Developer Workstation (Wayland + GCC/Rust/Python/Node/Go/Java) ==="
 	python3 scripts/iso/build_glibc_image.py --edition workstation --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-workstation
 
-editions-all: edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation
+edition-glibc-gnome: build userspace-dist
+	@echo "=== Building Nilix OS GNU/glibc GNOME Shell 48 Workstation (Mutter + OpenGL ES 3.2 + D-Bus) ==="
+	python3 scripts/iso/build_glibc_image.py --edition gnome --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-gnome
+
+edition-glibc-kde: build userspace-dist
+	@echo "=== Building Nilix OS GNU/glibc KDE Plasma 6 Desktop (KWin Wayland + Plasma + Konsole) ==="
+	python3 scripts/iso/build_glibc_image.py --edition kde --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-kde
+
+editions-all: edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation edition-glibc-gnome edition-glibc-kde
 
 run-desktop-x11: edition-x11
 	@echo "=== Launching Nilix OS X11 Desktop Edition in KVM GTK ==="
@@ -550,6 +560,22 @@ run-desktop-glibc-workstation: edition-glibc-workstation
 	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \
 		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
 		-drive file="build/edition-glibc-workstation/nilix-$(NILIX_VERSION)-glibc-workstation-x86_64.img",format=raw,if=virtio \
+		-device qemu-xhci -device usb-tablet -vga std -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+		-display gtk,zoom-to-fit=on -serial stdio
+
+run-desktop-glibc-gnome: edition-glibc-gnome
+	@echo "=== Launching Nilix OS GNU/glibc GNOME Shell 48 Workstation in KVM GTK ==="
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \
+		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
+		-drive file="build/edition-glibc-gnome/nilix-$(NILIX_VERSION)-glibc-gnome-x86_64.img",format=raw,if=virtio \
+		-device qemu-xhci -device usb-tablet -vga std -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+		-display gtk,zoom-to-fit=on -serial stdio
+
+run-desktop-glibc-kde: edition-glibc-kde
+	@echo "=== Launching Nilix OS GNU/glibc KDE Plasma 6 Desktop in KVM GTK ==="
+	$(QEMU) -machine q35,accel=kvm -cpu host -smp 4 -m 4G -snapshot \
+		-drive if=pflash,format=raw,readonly=on,file="$(OVMF_PATH)" \
+		-drive file="build/edition-glibc-kde/nilix-$(NILIX_VERSION)-glibc-kde-x86_64.img",format=raw,if=virtio \
 		-device qemu-xhci -device usb-tablet -vga std -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
 		-display gtk,zoom-to-fit=on -serial stdio
 

@@ -1810,6 +1810,31 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         publish_block_device(probed, &mut mnt_mounted);
     }
 
+    // Register order-0 physical frame allocator for DRM dumb/PRIME buffers before
+    // initializing `/dev/dri/card0` & `/dev/dri/renderD128` so Mesa/compositor
+    // multi-megabyte surfaces bypass the bounded kernel heap.
+    drivers::drm_virtio_gpu::register_page_allocator(
+        drivers::drm_virtio_gpu::DrmPageAllocatorHooks {
+            alloc_zeroed_page: || {
+                let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
+                let phys = frame.start_address().as_u64();
+                let va = mm::page_table::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+                // SAFETY: freshly allocated exclusive 4 KiB physical page in direct phys map.
+                unsafe { core::ptr::write_bytes(va, 0, 4096) };
+                Some(phys)
+            },
+            free_page: |phys| {
+                let frame = x86_64::structures::paging::PhysFrame::containing_address(
+                    x86_64::PhysAddr::new(phys),
+                );
+                mm::buddy_allocator::free_physical_pages(frame, 1);
+            },
+            phys_to_virt: |phys| {
+                mm::page_table::phys_to_virt(x86_64::PhysAddr::new(phys)).as_mut_ptr::<u8>()
+            },
+        },
+    );
+
     // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
     let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
     if let Some((b, d, f)) = drm_report.pci_bdf {

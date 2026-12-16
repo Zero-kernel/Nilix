@@ -169,6 +169,10 @@ pub struct OverlayFs {
     lowers: AdmittedVec<OverlayLayer>,
     next_ino: AtomicU64,
     next_work_seq: AtomicU64,
+    /// Monotonic generation bumped before and after any directory-entry mutation
+    /// (`create`/`unlink`/`rename`/`symlink`/`link`) so per-directory `readdir`
+    /// snapshots remain strictly coherent without O(N^2) lower-layer rescans.
+    dir_mutation_gen: AtomicU64,
     /// Persistent mapping from `(backing_fs_id, backing_ino)` to canonical overlay `ino`.
     /// Preserves stable `st_ino` across transient `OverlayInode` eviction, copy-up,
     /// hardlinks, and `readdir`/`stat` agreement.
@@ -258,6 +262,34 @@ struct OverlayInodeState {
     /// same backing inode even if a concurrent writable open copied the file up.
     ro_mmap_lower: Option<Arc<dyn Inode>>,
     ro_mmap_lower_count: usize,
+    /// Cached sorted directory snapshot `(dir_mutation_gen, entries)` populated
+    /// lazily during sequential `readdir()` traversal and cleared on rewind,
+    /// EOF, or any directory mutation. Turns full directory enumeration from
+    /// O(N^2) lower-layer rescans into O(N).
+    readdir_cache: Option<(u64, Arc<AdmittedVec<(EntryName, u64, FileType)>>)>,
+}
+
+/// RAII seqlock-style invalidation guard for OverlayFS directory mutations.
+/// Bumps `dir_mutation_gen` on entry (invalidating any pre-existing snapshots
+/// immediately) and again on drop (invalidating any snapshot taken concurrently
+/// with the mutation).
+struct DirMutationGuard<'a>(&'a OverlayFs);
+
+impl<'a> DirMutationGuard<'a> {
+    #[inline]
+    fn enter(fs: &'a OverlayFs) -> Self {
+        // lint-fetch-add: allow (64-bit monotonic seqlock generation counter)
+        fs.dir_mutation_gen.fetch_add(1, Ordering::AcqRel);
+        Self(fs)
+    }
+}
+
+impl Drop for DirMutationGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // lint-fetch-add: allow (64-bit monotonic seqlock generation counter)
+        self.0.dir_mutation_gen.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// An inode inside an OverlayFS mount.
@@ -716,6 +748,7 @@ impl OverlayFs {
                 children: AdmittedMap::new(HeapClass::Vfs),
                 ro_mmap_lower: None,
                 ro_mmap_lower_count: 0,
+                readdir_cache: None,
             }),
             _heap_charge: Some(root_charge),
         })
@@ -731,6 +764,7 @@ impl OverlayFs {
             lowers,
             next_ino: AtomicU64::new(2),
             next_work_seq: AtomicU64::new(1),
+            dir_mutation_gen: AtomicU64::new(1),
             ino_map: RwLock::new(ino_map),
             root,
             self_weak: spin::Once::new(),
@@ -853,6 +887,7 @@ impl OverlayFs {
                 children: AdmittedMap::new(HeapClass::Vfs),
                 ro_mmap_lower: None,
                 ro_mmap_lower_count: 0,
+                readdir_cache: None,
             }),
             _heap_charge: Some(charge),
         })
@@ -2748,6 +2783,7 @@ impl FileSystem for OverlayFs {
             return Err(FsError::NotDir);
         }
         let parent_arc = parent_node.upgrade_self()?;
+        let _dir_mut_guard = DirMutationGuard::enter(self);
 
         // Reject if entry already exists in merged view.
         if self
@@ -2928,6 +2964,7 @@ impl FileSystem for OverlayFs {
             return Err(FsError::NotDir);
         }
         let parent_arc = parent_node.upgrade_self()?;
+        let _dir_mut_guard = DirMutationGuard::enter(self);
 
         let target = self.lookup_overlay_child(parent_node, &parent_arc, name)?;
         if target.ino != expected_ino {
@@ -3144,6 +3181,7 @@ impl FileSystem for OverlayFs {
         {
             return Err(FsError::Invalid);
         }
+        let _dir_mut_guard = DirMutationGuard::enter(self);
         if old_name.len() > MAX_NAME_LEN || new_name.len() > MAX_NAME_LEN {
             return Err(FsError::NameTooLong);
         }
@@ -3536,6 +3574,7 @@ impl FileSystem for OverlayFs {
             return Err(FsError::NotDir);
         }
         let parent_arc = parent_node.upgrade_self()?;
+        let _dir_mut_guard = DirMutationGuard::enter(self);
 
         if self
             .lookup_overlay_child(parent_node, &parent_arc, name)
@@ -3676,6 +3715,7 @@ impl FileSystem for OverlayFs {
         if target_node.file_type == FileType::Directory {
             return Err(FsError::NotPermitted);
         }
+        let _dir_mut_guard = DirMutationGuard::enter(self);
         let parent_arc = parent_node.upgrade_self()?;
         let target_arc = target_node.upgrade_self()?;
 
@@ -3963,6 +4003,9 @@ impl Inode for OverlayInode {
             return Err(FsError::NotDir);
         }
         if offset == 0 {
+            // Rewind / fresh directory open: drop any cached snapshot so
+            // subsequent reads reflect the current merged directory contents.
+            self.inner.write().readdir_cache = None;
             return Ok(Some((
                 1,
                 DirEntry {
@@ -3991,8 +4034,99 @@ impl Inode for OverlayInode {
         }
 
         let fs = self.upgrade_fs()?;
-        let entries = fs.collect_merged_entries(self)?;
         let idx = offset - 2;
+        let cur_gen = fs.dir_mutation_gen.load(Ordering::Acquire);
+
+        // Fast path: serve sequential entries in O(1) from a generation-matched
+        // snapshot without re-scanning lower/upper directories on every entry.
+        let cached_hit = {
+            let guard = self.inner.read();
+            if guard.removed {
+                return Ok(None);
+            }
+            match guard.readdir_cache {
+                Some((cached_gen, ref entries)) if cached_gen == cur_gen => {
+                    Some(Arc::clone(entries))
+                }
+                _ => None,
+            }
+        };
+        if let Some(entries) = cached_hit {
+            if let Some((name, ino, file_type)) = entries.get(idx) {
+                return Ok(Some((
+                    offset + 1,
+                    DirEntry {
+                        name: crate::types::try_dirent_name(name.as_str())?,
+                        ino: *ino,
+                        file_type: *file_type,
+                    },
+                )));
+            }
+            // Reached EOF: release snapshot so steady-state VFS heap usage stays zero.
+            let mut wguard = self.inner.write();
+            if matches!(wguard.readdir_cache, Some((g, _)) if g == cur_gen) {
+                wguard.readdir_cache = None;
+            }
+            return Ok(None);
+        }
+
+        // Slow path: collect merged entries once and cache the sorted vector
+        // if no directory mutation overlapped with the scan.
+        let gen_before = fs.dir_mutation_gen.load(Ordering::Acquire);
+        let entries = fs.collect_merged_entries(self)?;
+        let total = entries.len();
+        if idx >= total {
+            return Ok(None);
+        }
+
+        if idx + 1 < total {
+            let mut vec: AdmittedVec<(EntryName, u64, FileType)> = AdmittedVec::new(HeapClass::Vfs);
+            if vec.try_reserve_exact(total).is_ok() {
+                let mut ok = true;
+                for (name, &(ino, file_type)) in entries.iter() {
+                    match EntryName::try_new(name.as_str()) {
+                        Ok(cloned_name) => {
+                            if vec.try_push((cloned_name, ino, file_type)).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let item = vec.get(idx).map(|(name, ino, file_type)| {
+                        crate::types::try_dirent_name(name.as_str()).map(|dname| {
+                            (
+                                offset + 1,
+                                DirEntry {
+                                    name: dname,
+                                    ino: *ino,
+                                    file_type: *file_type,
+                                },
+                            )
+                        })
+                    });
+                    if let Ok(snapshot) = Arc::try_new(vec) {
+                        if fs.dir_mutation_gen.load(Ordering::Acquire) == gen_before {
+                            let mut wguard = self.inner.write();
+                            if !wguard.removed {
+                                wguard.readdir_cache = Some((gen_before, snapshot));
+                            }
+                        }
+                    }
+                    return match item {
+                        Some(Ok(entry)) => Ok(Some(entry)),
+                        Some(Err(e)) => Err(e),
+                        None => Ok(None),
+                    };
+                }
+            }
+        }
+
         let Some((name, &(ino, file_type))) = entries.iter().nth(idx) else {
             return Ok(None);
         };
@@ -5533,5 +5667,82 @@ mod tests {
         b2.truncate(0).expect("deferred truncate(0) on metacopy");
         assert_eq!(b2.stat().expect("b2 truncated stat").size, 0);
         assert_eq!(read_all(&b2), b"");
+    }
+
+    #[test]
+    fn overlay_readdir_snapshot_cache_coherence_and_eof_cleanup() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let lower_fs = RamFs::try_new().expect("lower");
+        let lower_root = lower_fs.root_inode();
+        make_ramfs_file(&lower_fs, &lower_root, "alpha", b"a");
+        make_ramfs_file(&lower_fs, &lower_root, "beta", b"b");
+        make_ramfs_file(&lower_fs, &lower_root, "gamma", b"g");
+
+        let upper_fs = RamFs::try_new().expect("upper");
+        let upper_root = upper_fs.root_inode();
+        let work_dir = make_ramfs_dir(&upper_fs, &upper_root, "work");
+        let upper_dir = make_ramfs_dir(&upper_fs, &upper_root, "upper");
+
+        let ovl = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(lower_fs.clone(), lower_root)]),
+            Some(OverlayLayer::standalone(upper_fs.clone(), upper_dir)),
+            Some(OverlayLayer::standalone(upper_fs.clone(), work_dir)),
+        )
+        .expect("mount overlay");
+        let root = ovl.root_inode();
+        let root_node = root
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("overlay root");
+
+        // 1. Sequential traversal populates snapshot on offset=2 and clears on EOF.
+        let mut names = Vec::new();
+        let mut off = 0usize;
+        while let Some((next, ent)) = root.readdir(off).expect("readdir") {
+            names.push(alloc::string::String::from(ent.name.as_str()));
+            if off == 2 {
+                assert!(
+                    root_node.inner.read().readdir_cache.is_some(),
+                    "sequential readdir must populate snapshot cache after first real entry"
+                );
+            }
+            off = next;
+        }
+        assert_eq!(
+            names.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            [".", "..", "alpha", "beta", "gamma"]
+        );
+        assert!(
+            root_node.inner.read().readdir_cache.is_none(),
+            "readdir must release snapshot cache on EOF"
+        );
+
+        // 2. Mid-scan mutation bumps dir_mutation_gen so cached snapshot is invalidated.
+        let (next, first) = root.readdir(2).expect("readdir 2").expect("alpha");
+        assert_eq!(first.name.as_str(), "alpha");
+        assert!(root_node.inner.read().readdir_cache.is_some());
+        let gen_before = ovl.dir_mutation_gen.load(Ordering::Acquire);
+
+        let _delta = {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            ovl.create(&root, "delta", FileMode::regular(0o644), &ctx)
+                .expect("create delta")
+        };
+        assert!(ovl.dir_mutation_gen.load(Ordering::Acquire) > gen_before);
+
+        // Next entry sees sorted ["alpha", "beta", "delta", "gamma"] at idx=1 ("beta")
+        // and idx=2 ("delta") rather than the stale pre-mutation snapshot.
+        let (next2, second) = root.readdir(next).expect("readdir 3").expect("beta");
+        assert_eq!(second.name.as_str(), "beta");
+        let (_, third) = root.readdir(next2).expect("readdir 4").expect("delta");
+        assert_eq!(third.name.as_str(), "delta");
+
+        // 3. Rewind (offset=0) drops any active snapshot.
+        assert!(root_node.inner.read().readdir_cache.is_some());
+        let _ = root.readdir(0).expect("rewind").expect(".");
+        assert!(root_node.inner.read().readdir_cache.is_none());
     }
 }

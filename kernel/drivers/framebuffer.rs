@@ -847,11 +847,73 @@ pub fn is_initialized() -> bool {
 /// Whether the console VT is in `KD_GRAPHICS` mode (silences fbcon text drawing
 /// while preserving serial output and `/dev/fb0` direct pixel writes).
 static GRAPHICS_MODE: AtomicBool = AtomicBool::new(false);
+/// Whether a DRM/KMS compositor currently owns the active GOP scanout.
+/// Silences kernel fbcon text overwrites on top of DRM frames without altering
+/// `/dev/tty1`'s `KDGETMODE` state.
+static DRM_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Query whether the framebuffer console is currently in `KD_GRAPHICS` mode.
 #[inline]
 pub fn is_graphics_mode() -> bool {
     GRAPHICS_MODE.load(Ordering::Acquire)
+}
+
+/// Notify fbcon that DRM/KMS scanout is actively presenting frames on GOP.
+pub fn set_drm_scanout_active(active: bool) {
+    let prev = DRM_SCANOUT_ACTIVE.swap(active, Ordering::AcqRel);
+    if prev != active {
+        invalidate_drm_blit_cache();
+    }
+}
+
+const DRM_BLIT_MAX_ROWS: usize = 2160;
+const DRM_BLIT_MAX_ROW_BYTES: usize = 16384;
+
+struct DrmBlitRowCache {
+    valid: bool,
+    width_bytes: usize,
+    height_rows: usize,
+    h1: [u64; DRM_BLIT_MAX_ROWS],
+    h2: [u64; DRM_BLIT_MAX_ROWS],
+    row_buf: [u8; DRM_BLIT_MAX_ROW_BYTES],
+}
+
+static DRM_BLIT_ROW_CACHE: Mutex<DrmBlitRowCache> = Mutex::new(DrmBlitRowCache {
+    valid: false,
+    width_bytes: 0,
+    height_rows: 0,
+    h1: [0; DRM_BLIT_MAX_ROWS],
+    h2: [0; DRM_BLIT_MAX_ROWS],
+    row_buf: [0; DRM_BLIT_MAX_ROW_BYTES],
+});
+
+#[inline]
+fn invalidate_drm_blit_cache() {
+    DRM_BLIT_ROW_CACHE.lock().valid = false;
+}
+
+#[inline]
+fn hash_row_128(row: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let chunks = row.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h1 = (h1 ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(13).wrapping_add(w ^ 0x9e37_79b9_7f4a_7c15);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h1 = (h1 ^ tail).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2
+            .rotate_left(13)
+            .wrapping_add(tail ^ 0x9e37_79b9_7f4a_7c15);
+    }
+    (h1, h2)
 }
 
 /// Switch framebuffer console between `KD_TEXT` (`false`) and `KD_GRAPHICS` (`true`).
@@ -909,6 +971,7 @@ pub fn write_fb_bytes(offset: usize, data: &[u8]) -> usize {
     if !is_initialized() || data.is_empty() {
         return 0;
     }
+    invalidate_drm_blit_cache();
     let writer = WRITER.lock();
     if !writer.initialized || writer.fb_base == 0 || offset >= writer.fb_size {
         return 0;
@@ -951,6 +1014,7 @@ pub fn clear_black() {
     if !is_initialized() {
         return;
     }
+    invalidate_drm_blit_cache();
     let mut writer = WRITER.lock();
     if writer.initialized && writer.fb_base != 0 && writer.stride != 0 {
         writer.clear_screen();
@@ -992,9 +1056,98 @@ pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool 
     true
 }
 
+/// Blit a BGRA32 viewport directly into the UEFI GOP framebuffer from a non-contiguous
+/// pixel source (e.g. a paged DRM dumb buffer backed by 4 KiB physical frames).
+pub fn blit_bgra32_reader<F>(
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    start_off: usize,
+    total_len: usize,
+    mut read_at: F,
+) -> bool
+where
+    F: FnMut(usize, &mut [u8]) -> usize,
+{
+    if !is_initialized() || width == 0 || height == 0 || src_pitch == 0 {
+        return false;
+    }
+    let writer = WRITER.lock();
+    if !writer.initialized || writer.fb_base == 0 || writer.stride == 0 {
+        return false;
+    }
+    let copy_w = (width.min(writer.width) as usize).saturating_mul(4);
+    let copy_h = height.min(writer.height) as usize;
+    let src_stride = src_pitch as usize;
+    let dst_stride = writer.stride as usize;
+    let base = writer.fb_base as *mut u8;
+    if copy_w <= DRM_BLIT_MAX_ROW_BYTES && copy_h <= DRM_BLIT_MAX_ROWS {
+        let mut cache = DRM_BLIT_ROW_CACHE.lock();
+        let reuse = cache.valid && cache.width_bytes == copy_w && cache.height_rows == copy_h;
+        for y in 0..copy_h {
+            let Some(src_off) = y
+                .checked_mul(src_stride)
+                .and_then(|o| o.checked_add(start_off))
+            else {
+                break;
+            };
+            let dst_off = y.saturating_mul(dst_stride);
+            let Some(src_end) = src_off.checked_add(copy_w) else {
+                break;
+            };
+            let Some(dst_end) = dst_off.checked_add(copy_w) else {
+                break;
+            };
+            if src_end > total_len || dst_end > writer.fb_size {
+                break;
+            }
+            let _ = read_at(src_off, &mut cache.row_buf[..copy_w]);
+            let (h1, h2) = hash_row_128(&cache.row_buf[..copy_w]);
+            if reuse && cache.h1[y] == h1 && cache.h2[y] == h2 {
+                continue;
+            }
+            cache.h1[y] = h1;
+            cache.h2[y] = h2;
+            // SAFETY: `dst_off + copy_w <= writer.fb_size` and we hold `WRITER.lock()`,
+            // giving exclusive access to the framebuffer MMIO row slice.
+            unsafe {
+                ptr::copy_nonoverlapping(cache.row_buf.as_ptr(), base.add(dst_off), copy_w);
+            }
+        }
+        cache.valid = true;
+        cache.width_bytes = copy_w;
+        cache.height_rows = copy_h;
+        return true;
+    }
+    invalidate_drm_blit_cache();
+    for y in 0..copy_h {
+        let Some(src_off) = y
+            .checked_mul(src_stride)
+            .and_then(|o| o.checked_add(start_off))
+        else {
+            break;
+        };
+        let dst_off = y.saturating_mul(dst_stride);
+        let Some(src_end) = src_off.checked_add(copy_w) else {
+            break;
+        };
+        let Some(dst_end) = dst_off.checked_add(copy_w) else {
+            break;
+        };
+        if src_end > total_len || dst_end > writer.fb_size {
+            break;
+        }
+        // SAFETY: `dst_off + copy_w <= writer.fb_size` and we hold `WRITER.lock()`,
+        // giving exclusive access to the framebuffer MMIO row slice.
+        let dst_slice = unsafe { core::slice::from_raw_parts_mut(base.add(dst_off), copy_w) };
+        let _ = read_at(src_off, dst_slice);
+    }
+    true
+}
+
 /// Render formatted text. The caller holds the display (`with_display`).
 pub(crate) fn write_args(args: fmt::Arguments) {
-    if GRAPHICS_MODE.load(Ordering::Acquire) {
+    if GRAPHICS_MODE.load(Ordering::Acquire) || DRM_SCANOUT_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     use core::fmt::Write;
@@ -1014,6 +1167,7 @@ pub(crate) fn write_args(args: fmt::Arguments) {
 #[inline]
 pub fn flush_if_due() {
     if GRAPHICS_MODE.load(Ordering::Relaxed)
+        || DRM_SCANOUT_ACTIVE.load(Ordering::Relaxed)
         || !FB_DIRTY.load(Ordering::Relaxed)
         || !FB_INITIALIZED.load(Ordering::Relaxed)
     {
@@ -1036,6 +1190,7 @@ pub fn flush_if_due() {
 /// shutdown / PID 1 exit).
 pub fn flush_now() {
     if GRAPHICS_MODE.load(Ordering::Acquire)
+        || DRM_SCANOUT_ACTIVE.load(Ordering::Acquire)
         || !FB_DIRTY.load(Ordering::Acquire)
         || !FB_INITIALIZED.load(Ordering::Acquire)
     {
