@@ -23,7 +23,9 @@ use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat as GopPixelFormat};
 use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMode, FileType};
+use uefi::proto::media::file::{
+    Directory, File, FileAttribute, FileInfo, FileMode, FileSystemInfo, FileType,
+};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::table::boot::{
     AllocateType, BootServices, EventType, MemoryType, ScopedProtocol, TimerTrigger, Tpl,
@@ -993,8 +995,12 @@ fn write_boot_tries_to_volume(
     if payload.is_empty() || payload.len() > MAX_BOOT_TRIES_SIZE {
         return TriesWriteOutcome::Failed(Status::INVALID_PARAMETER);
     }
+    let volume_read_only = root_dir
+        .get_boxed_info::<FileSystemInfo>()
+        .map(|info| info.read_only())
+        .unwrap_or(false);
     let classify = |st: Status| -> TriesWriteOutcome {
-        if st == Status::WRITE_PROTECTED || st == Status::ACCESS_DENIED {
+        if st == Status::WRITE_PROTECTED || (st == Status::ACCESS_DENIED && volume_read_only) {
             TriesWriteOutcome::ReadOnlyMedia
         } else {
             TriesWriteOutcome::Failed(st)
@@ -2275,22 +2281,35 @@ fn load_and_verify_kernel_bytes(
         let str_sh = elf
             .section_header(sh_str_idx as u16)
             .map_err(|_| "ELF section string table unreadable")?;
+        let str_off = usize::try_from(str_sh.offset())
+            .map_err(|_| "ELF section string table offset overflow")?;
         let str_end = str_sh
             .offset()
             .checked_add(str_sh.size())
             .and_then(|v| usize::try_from(v).ok())
             .ok_or("ELF section string table bounds overflow")?;
-        if str_end > data.len() {
+        if str_off > str_end || str_end > data.len() {
             return Err("ELF section string table truncated");
         }
+        let shstrtab = &data[str_off..str_end];
 
         let mut found_rela_dyn = false;
         for sh in elf.section_iter() {
-            let Ok(name) = sh.get_name(&elf) else {
-                continue;
-            };
+            let name_off = sh.name() as usize;
+            let tail = shstrtab
+                .get(name_off..)
+                .ok_or("ELF section sh_name out of bounds")?;
+            let nul_pos = tail
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("ELF section name missing NUL terminator")?;
+            let name = core::str::from_utf8(&tail[..nul_pos])
+                .map_err(|_| "ELF section name is not valid UTF-8")?;
             if name == ".rela.dyn" {
                 found_rela_dyn = true;
+                if sh.get_type() != Ok(xmas_elf::sections::ShType::Rela) {
+                    return Err("ELF .rela.dyn has unexpected section type");
+                }
                 let rela_end = sh
                     .offset()
                     .checked_add(sh.size())
@@ -2318,6 +2337,9 @@ fn load_and_verify_kernel_bytes(
                 for rela in relas {
                     if rela.get_type() != 8 {
                         return Err("ELF .rela.dyn contains unsupported relocation type");
+                    }
+                    if rela.get_symbol_table_index() != 0 {
+                        return Err("ELF .rela.dyn has nonzero symbol table index");
                     }
                     let va = rela.get_offset();
                     let off = va
