@@ -1022,6 +1022,11 @@ def build_live_desktop_image(
                     filter="fully_trusted",
                 )
 
+        # Strip installed-disk sentinel from Live Desktop image so tools recognize Live mode
+        installed_sentinel = stage / "etc/nilix-installed"
+        if installed_sentinel.exists() or installed_sentinel.is_symlink():
+            installed_sentinel.unlink()
+
         # Ensure mountpoints exist inside the read-only lower layer
         for rel in ("dev", "dev/pts", "dev/shm", "proc", "sys", "boot", "run", "run/live-iso", "tmp", "var/log"):
             d = stage / rel

@@ -302,9 +302,14 @@ def find_offline_payload(edition: str) -> str | None:
 
 def is_live_environment() -> bool:
     """Return True when running from Live ISO media rather than an installed disk."""
-    if os.path.islink("/etc") or Path("/etc/nilix-installed").exists():
+    if os.path.islink("/etc"):
         return False
-    return True
+    try:
+        if "root=live" in Path("/proc/cmdline").read_text(encoding="utf-8").split():
+            return True
+    except OSError:
+        pass
+    return Path("/run/live-iso/payload").is_dir() or Path("/cdrom/payload").is_dir()
 
 
 def detect_default_edition() -> str:
