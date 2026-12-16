@@ -657,16 +657,19 @@ rc1=$?
 grep -qE "Gbits/sec|Mbits/sec" /var/tmp/ci_reg/ip_tcp1.log && [ "$rc1" = "0" ]
 record_check iperf3_tcp1 $?
 
+sleep 1
 iperf3 -c 127.0.0.1 -p 5201 -P 4 -t 3 | tee /var/tmp/ci_reg/ip_tcp4.log
 rc4=$?
 grep -qE "Gbits/sec|Mbits/sec" /var/tmp/ci_reg/ip_tcp4.log && [ "$rc4" = "0" ]
 record_check iperf3_tcp4 $?
 
+sleep 1
 iperf3 -c 127.0.0.1 -p 5201 -u -b 200M -t 2 | tee /var/tmp/ci_reg/ip_udp1.log
 rcu1=$?
 grep -qE "Mbits/sec|Gbits/sec" /var/tmp/ci_reg/ip_udp1.log && [ "$rcu1" = "0" ]
 record_check iperf3_udp1 $?
 
+sleep 1
 iperf3 -c 127.0.0.1 -p 5201 -u -P 2 -b 100M -t 2 | tee /var/tmp/ci_reg/ip_udp2.log
 rcu2=$?
 grep -qE "Mbits/sec|Gbits/sec" /var/tmp/ci_reg/ip_udp2.log && [ "$rcu2" = "0" ]
