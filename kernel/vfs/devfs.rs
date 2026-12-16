@@ -171,14 +171,17 @@ impl DevFs {
             .try_insert("fb0".into(), Arc::new(FbDevInode::new(fs_id)))
             .expect("devfs: boot /dev/fb0 registration OOM");
 
-        // `/dev/dri/card0` (226:0) DRM/KMS & VirtIO-GPU display device
+        // `/dev/dri/card0` (226:0) & `/dev/dri/renderD128` (226:128) DRM/KMS & Render nodes
         let mut dri_entries: FallibleOrderedMap<String, Arc<dyn Inode>> = FallibleOrderedMap::new();
         dri_entries
-            .try_reserve_exact(1)
+            .try_reserve_exact(2)
             .expect("devfs: boot /dev/dri slot reservation OOM");
         dri_entries
             .try_insert("card0".into(), Arc::new(DrmCardInode::new(fs_id)))
             .expect("devfs: boot /dev/dri/card0 registration OOM");
+        dri_entries
+            .try_insert("renderD128".into(), Arc::new(DrmRenderInode::new(fs_id)))
+            .expect("devfs: boot /dev/dri/renderD128 registration OOM");
         devices
             .try_insert(
                 "dri".into(),
@@ -1638,8 +1641,10 @@ impl Inode for DrmCardInode {
             ino: self.ino,
             owner_id,
             opener_tgid,
+            is_render_node: false,
             was_master: core::sync::atomic::AtomicBool::new(claimed_master),
             universal_planes: core::sync::atomic::AtomicBool::new(false),
+            atomic_cap: core::sync::atomic::AtomicBool::new(false),
             events,
         })
         .map_err(|_| {
@@ -1660,6 +1665,321 @@ impl Inode for DrmCardInode {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+/// `/dev/dri/renderD128` (226:128) non-privileged DRM render node for Mesa GBM /
+/// EGL / PRIME dma-buf clients. Never claims DRM master authority.
+struct DrmRenderInode {
+    fs_id: u64,
+    ino: u64,
+}
+
+impl DrmRenderInode {
+    fn new(fs_id: u64) -> Self {
+        Self { fs_id, ino: 36 }
+    }
+}
+
+impl Inode for DrmRenderInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::char_device(0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_dev(226, 128),
+            size: aperture,
+            blksize: 4096,
+            blocks: aperture.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, false));
+        }
+        let owner_id = alloc_drm_owner_id()?;
+        let opener_tgid = kernel_core::process::current_tgid().unwrap_or(0) as u64;
+        let events = Arc::try_new(DrmEventRing::new()).map_err(|_| FsError::NoMem)?;
+        let client = Arc::try_new(DrmClientInode {
+            fs_id: self.fs_id,
+            ino: self.ino,
+            owner_id,
+            opener_tgid,
+            is_render_node: true,
+            was_master: core::sync::atomic::AtomicBool::new(false),
+            universal_planes: core::sync::atomic::AtomicBool::new(false),
+            atomic_cap: core::sync::atomic::AtomicBool::new(false),
+            events,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let inode: Arc<dyn Inode> = client;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::PermDenied)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+static NEXT_DMABUF_INO: AtomicU64 = AtomicU64::new(0x1_0000_0001);
+
+/// Linux `dma-buf` anonymous file descriptor backing `DRM_IOCTL_PRIME_HANDLE_TO_FD`
+/// and `DRM_IOCTL_PRIME_FD_TO_HANDLE`. Maps the exact same page-cache pages in
+/// `DRM_CARD_PAGE_CACHE_ID` as `/dev/dri/card0` and `/dev/dri/renderD128` for
+/// zero-copy `MAP_SHARED` + `SCM_RIGHTS` buffer sharing across processes.
+pub(crate) struct DmaBufInode {
+    fs_id: u64,
+    ino: u64,
+    prime: drivers::drm_virtio_gpu::DrmPrimeBuffer,
+}
+
+impl Drop for DmaBufInode {
+    fn drop(&mut self) {
+        if self.prime.strong_count() == 1 {
+            invalidate_drm_dumb_pages(self.prime.mmap_base_offset(), self.prime.size());
+        }
+    }
+}
+
+impl Inode for DmaBufInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+    fn is_mmap_capable(&self) -> bool {
+        true
+    }
+    fn mmap_get_page(&self, rel_page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+        let rel_off = rel_page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        if rel_off >= self.prime.size() {
+            return Err(FsError::Invalid);
+        }
+        let abs_off = self
+            .prime
+            .mmap_base_offset()
+            .checked_add(rel_off)
+            .ok_or(FsError::Invalid)?;
+        let abs_page_index = abs_off / mm::PAGE_SIZE as u64;
+        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
+        let prime = self.prime.clone();
+        let page = mm::page_cache::read_page(
+            DRM_CARD_PAGE_CACHE_ID,
+            abs_page_index,
+            page_cache_owner,
+            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+            kernel_core::cgroup::uncharge_memory,
+            alloc_pfn,
+            |page_entry: &mm::PageCacheEntry| {
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let mut tmp = [0u8; mm::PAGE_SIZE];
+                    let _ = prime.read_at(rel_off as usize, &mut tmp);
+                    let virt = (page_entry.physical_address()
+                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
+                        as *mut u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), virt, mm::PAGE_SIZE);
+                    }
+                }
+                #[cfg(any(test, feature = "host_harness"))]
+                {
+                    let _ = (page_entry, &prime);
+                }
+                Ok(())
+            },
+        )
+        .ok_or(FsError::NoMem)?;
+        page.put();
+        Ok(page)
+    }
+    fn mmap_sync_page(
+        &self,
+        rel_page_index: u64,
+        page: &mm::PageCacheEntry,
+        _sync_to_disk: bool,
+    ) -> Result<(), FsError> {
+        let rel_off = rel_page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        if rel_off >= self.prime.size() {
+            return Ok(());
+        }
+        let mut tmp = [0u8; mm::PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+        }
+        #[cfg(any(test, feature = "host_harness"))]
+        {
+            let _ = page;
+        }
+        let _ = self.prime.write_at(rel_off as usize, &tmp);
+        Ok(())
+    }
+    fn stat(&self) -> Result<Stat, FsError> {
+        let size = self.prime.size();
+        Ok(Stat {
+            dev: DRM_CARD_PAGE_CACHE_ID,
+            ino: self.ino,
+            mode: FileMode::regular(0o600),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size,
+            blksize: 4096,
+            blocks: size.div_ceil(512),
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let size = self.prime.size();
+        if offset >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.prime.read_at(offset as usize, buf);
+        if n > 0 {
+            let abs_off = self.prime.mmap_base_offset().saturating_add(offset);
+            overlay_drm_read_from_page_cache(abs_off, &mut buf[..n]);
+        }
+        Ok(n)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let size = self.prime.size();
+        if offset >= size || data.is_empty() {
+            return Ok(0);
+        }
+        let written = self.prime.write_at(offset as usize, data);
+        if written > 0 {
+            let abs_off = self.prime.mmap_base_offset().saturating_add(offset);
+            publish_drm_write_to_page_cache(abs_off, &data[..written]);
+        }
+        Ok(written)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+pub(crate) fn create_dmabuf_file_descriptor(
+    prime: drivers::drm_virtio_gpu::DrmPrimeBuffer,
+    rdwr: bool,
+    _cloexec: bool,
+) -> Result<FileDescriptor, FsError> {
+    let devfs = crate::manager::VFS.devfs_arc().ok_or(FsError::NoDevice)?;
+    let fs_id = devfs.fs_id();
+    let ino = NEXT_DMABUF_INO
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| FsError::NoSpace)?;
+    let dmabuf = Arc::try_new(DmaBufInode { fs_id, ino, prime }).map_err(|_| FsError::NoMem)?;
+    let prepared = PreparedFileHandle::try_new()?.bind_filesystem(devfs);
+    let raw_flags = if rdwr {
+        OpenFlags::O_RDWR
+    } else {
+        OpenFlags::O_RDONLY
+    };
+    let inode: Arc<dyn Inode> = dmabuf;
+    Ok(prepared.finalize(inode, OpenFlags(raw_flags), true))
+}
+
+pub(crate) fn is_dmabuf_inode(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<DmaBufInode>()
+}
+
+pub(crate) fn extract_dmabuf_prime(
+    inode: &dyn Inode,
+) -> Option<drivers::drm_virtio_gpu::DrmPrimeBuffer> {
+    inode
+        .as_any()
+        .downcast_ref::<DmaBufInode>()
+        .map(|d| d.prime.clone())
+}
+
+/// Synchronize any resident `MAP_SHARED` page-cache pages for a PRIME dma-buf
+/// back into its shared pixel backing store (`DMA_BUF_IOCTL_SYNC`).
+pub(crate) fn flush_drm_prime_pages(prime: &drivers::drm_virtio_gpu::DrmPrimeBuffer) {
+    let base = prime.mmap_base_offset();
+    let size = prime.size();
+    if size == 0 {
+        return;
+    }
+    let first_page = base / mm::PAGE_SIZE as u64;
+    let last_page = base.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
+    let mut next = first_page;
+    while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
+        let page_index = page.index;
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let rel_off = page_index
+                .saturating_mul(mm::PAGE_SIZE as u64)
+                .saturating_sub(base) as usize;
+            let mut tmp = [0u8; mm::PAGE_SIZE];
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+            let _ = prime.write_at(rel_off, &tmp);
+        }
+        mm::PAGE_CACHE.clear_dirty(&page);
+        drop(page);
+        match page_index.checked_add(1) {
+            Some(n) if n <= last_page => next = n,
+            _ => break,
+        }
     }
 }
 
@@ -1802,8 +2122,10 @@ struct DrmClientInode {
     ino: u64,
     owner_id: u64,
     opener_tgid: u64,
+    is_render_node: bool,
     was_master: core::sync::atomic::AtomicBool,
     universal_planes: core::sync::atomic::AtomicBool,
+    atomic_cap: core::sync::atomic::AtomicBool,
     events: Arc<DrmEventRing>,
 }
 
@@ -1903,14 +2225,19 @@ impl Inode for DrmClientInode {
     }
     fn stat(&self) -> Result<Stat, FsError> {
         let aperture = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.mmap_aperture_bytes());
+        let (mode, minor) = if self.is_render_node {
+            (0o666, 128)
+        } else {
+            (0o660, 0)
+        };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
-            mode: FileMode::char_device(0o660),
+            mode: FileMode::char_device(mode),
             nlink: 1,
             uid: 0,
             gid: 0,
-            rdev: make_dev(226, 0),
+            rdev: make_dev(226, minor),
             size: aperture,
             blksize: 4096,
             blocks: aperture.div_ceil(512),
@@ -1961,6 +2288,12 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     if size == 0 {
         return;
     }
+    let Some(prime) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.clone_prime_by_mmap_offset_owned(owner_id, offset)
+    }) else {
+        return;
+    };
+    let base_off = prime.mmap_base_offset();
     let first_page = offset / mm::PAGE_SIZE as u64;
     let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
     let mut next = first_page;
@@ -1968,22 +2301,17 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
         let page_index = page.index;
         #[cfg(not(any(test, feature = "host_harness")))]
         {
-            let mut tmp = [0u8; mm::PAGE_SIZE];
-            let virt =
-                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
-            }
             let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
-            let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.write_dumb_at_owned(owner_id, off, &tmp)
-            });
+            if let Some(rel) = off.checked_sub(base_off) {
+                let virt =
+                    (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+                // SAFETY: `page` is a pinned `Arc<PageCacheEntry>` backed by a valid 4 KiB frame
+                // mapped in the kernel direct physical memory window.
+                let slice = unsafe { core::slice::from_raw_parts(virt, mm::PAGE_SIZE) };
+                let _ = prime.write_at(rel as usize, slice);
+            }
         }
-        #[cfg(any(test, feature = "host_harness"))]
-        {
-            let _ = owner_id;
-        }
-        {
+        if page.is_dirty() {
             let _io = page.lock_io();
             mm::PAGE_CACHE.clear_dirty(&page);
         }
@@ -2050,6 +2378,29 @@ pub(crate) fn drm_card_universal_planes(inode: &dyn Inode) -> bool {
         .as_any()
         .downcast_ref::<DrmClientInode>()
         .is_some_and(|client| client.universal_planes.load(Ordering::Acquire))
+}
+
+pub(crate) fn drm_card_is_render_node(inode: &dyn Inode) -> bool {
+    inode
+        .as_any()
+        .downcast_ref::<DrmClientInode>()
+        .is_some_and(|client| client.is_render_node)
+}
+
+pub(crate) fn drm_card_set_atomic(inode: &dyn Inode, enabled: bool) {
+    if let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() {
+        client.atomic_cap.store(enabled, Ordering::Release);
+        if enabled {
+            client.universal_planes.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn drm_card_atomic(inode: &dyn Inode) -> bool {
+    inode
+        .as_any()
+        .downcast_ref::<DrmClientInode>()
+        .is_some_and(|client| client.atomic_cap.load(Ordering::Acquire))
 }
 
 pub(crate) fn drm_card_try_reserve_event(
@@ -2454,7 +2805,9 @@ pub(crate) fn drm_client_poll_arm(inode: &dyn Inode) -> Option<kernel_core::poll
 }
 
 pub(crate) fn is_drm_card_inode(inode: &dyn Inode) -> bool {
-    inode.as_any().is::<DrmClientInode>() || inode.as_any().is::<DrmCardInode>()
+    inode.as_any().is::<DrmClientInode>()
+        || inode.as_any().is::<DrmCardInode>()
+        || inode.as_any().is::<DrmRenderInode>()
 }
 
 /// `/dev/input/event1` (13:65) Linux `evdev` mouse/pointer input device.

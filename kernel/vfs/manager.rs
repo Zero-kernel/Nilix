@@ -275,6 +275,13 @@ pub struct Vfs {
     exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
 }
 
+impl Vfs {
+    /// Return the global `DevFs` instance if mounted.
+    pub(crate) fn devfs_arc(&self) -> Option<Arc<DevFs>> {
+        self.devfs.read().clone()
+    }
+}
+
 #[path = "operations.rs"]
 pub(crate) mod operations;
 

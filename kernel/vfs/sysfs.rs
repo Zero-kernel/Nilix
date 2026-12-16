@@ -286,6 +286,7 @@ enum PlatformDirKind {
     SimpleFbFb0,
     SimpleFbDrm,
     SimpleFbCard0,
+    SimpleFbRenderD128,
     I8042,
     Serio0,
     Serio0Input,
@@ -306,6 +307,7 @@ impl PlatformDirKind {
             Self::SimpleFbFb0 => dynamic_ino(24, "graphics", "fb0"),
             Self::SimpleFbDrm => dynamic_ino(24, "simple-framebuffer.0", "drm"),
             Self::SimpleFbCard0 => dynamic_ino(24, "drm", "card0"),
+            Self::SimpleFbRenderD128 => dynamic_ino(24, "drm", "renderD128"),
             Self::I8042 => dynamic_ino(24, "platform", "i8042"),
             Self::Serio0 => dynamic_ino(24, "i8042", "serio0"),
             Self::Serio0Input => dynamic_ino(24, "serio0", "input"),
@@ -329,6 +331,9 @@ enum PlatformAttr {
     FbVirtualSize,
     DrmDev,
     DrmUevent,
+    DrmRenderDev,
+    DrmRenderUevent,
+    SimpleFbUevent,
     Input0Name,
     Event0Dev,
     Event0Uevent,
@@ -990,6 +995,19 @@ impl SysFsInode {
                             "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n",
                         );
                     }
+                    PlatformAttr::DrmRenderDev => {
+                        let _ = out.write_str("226:128\n");
+                    }
+                    PlatformAttr::DrmRenderUevent => {
+                        let _ = out.write_str(
+                            "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n",
+                        );
+                    }
+                    PlatformAttr::SimpleFbUevent => {
+                        let _ = out.write_str(
+                            "DRIVER=simple-framebuffer\nMODALIAS=platform:simple-framebuffer\nOF_NAME=simple-framebuffer\nOF_FULLNAME=/simple-framebuffer\nOF_COMPATIBLE_0=simple-framebuffer\nOF_COMPATIBLE_N=1\n",
+                        );
+                    }
                     PlatformAttr::Input0Name => {
                         let _ = out.write_str("Nilix PS/2 Keyboard\n");
                     }
@@ -1165,6 +1183,14 @@ impl FileSystem for SysFs {
                         SysFsKind::PlatformDir(PlatformDirKind::SimpleFbDrm),
                     )?,
                     "card0",
+                ),
+                PlatformDirKind::SimpleFbRenderD128 => (
+                    alloc_sysfs_inode(
+                        self.fs_id,
+                        PlatformDirKind::SimpleFbDrm.ino(),
+                        SysFsKind::PlatformDir(PlatformDirKind::SimpleFbDrm),
+                    )?,
+                    "renderD128",
                 ),
                 PlatformDirKind::I8042 => (
                     alloc_sysfs_inode(
@@ -1675,6 +1701,13 @@ impl FileSystem for SysFs {
                     dynamic_ino(25, "class_drm", "card0"),
                     SysFsKind::Symlink("../../devices/platform/simple-framebuffer.0/drm/card0"),
                 )?,
+                "renderD128" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(25, "class_drm", "renderD128"),
+                    SysFsKind::Symlink(
+                        "../../devices/platform/simple-framebuffer.0/drm/renderD128",
+                    ),
+                )?,
                 _ => return Err(FsError::NotFound),
             },
             SysFsKind::ClassGraphicsDir => match name {
@@ -1712,6 +1745,13 @@ impl FileSystem for SysFs {
                     self.fs_id,
                     dynamic_ino(28, "dev_char", "226:0"),
                     SysFsKind::Symlink("../../devices/platform/simple-framebuffer.0/drm/card0"),
+                )?,
+                "226:128" => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(28, "dev_char", "226:128"),
+                    SysFsKind::Symlink(
+                        "../../devices/platform/simple-framebuffer.0/drm/renderD128",
+                    ),
                 )?,
                 "13:64" => alloc_sysfs_inode(
                     self.fs_id,
@@ -1808,6 +1848,11 @@ impl FileSystem for SysFs {
                     dynamic_ino(27, "simple-fb", "subsystem"),
                     SysFsKind::Symlink("../../../bus/platform"),
                 )?,
+                (PlatformDirKind::SimpleFb, "uevent") => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(26, "simple-fb", "uevent"),
+                    SysFsKind::PlatformAttrFile(PlatformAttr::SimpleFbUevent),
+                )?,
                 (PlatformDirKind::SimpleFbGraphics, "fb0") => alloc_sysfs_inode(
                     self.fs_id,
                     PlatformDirKind::SimpleFbFb0.ino(),
@@ -1858,6 +1903,11 @@ impl FileSystem for SysFs {
                     PlatformDirKind::SimpleFbCard0.ino(),
                     SysFsKind::PlatformDir(PlatformDirKind::SimpleFbCard0),
                 )?,
+                (PlatformDirKind::SimpleFbDrm, "renderD128") => alloc_sysfs_inode(
+                    self.fs_id,
+                    PlatformDirKind::SimpleFbRenderD128.ino(),
+                    SysFsKind::PlatformDir(PlatformDirKind::SimpleFbRenderD128),
+                )?,
                 (PlatformDirKind::SimpleFbCard0, "device") => alloc_sysfs_inode(
                     self.fs_id,
                     dynamic_ino(27, "card0", "device"),
@@ -1877,6 +1927,26 @@ impl FileSystem for SysFs {
                     self.fs_id,
                     dynamic_ino(26, "card0", "uevent"),
                     SysFsKind::PlatformAttrFile(PlatformAttr::DrmUevent),
+                )?,
+                (PlatformDirKind::SimpleFbRenderD128, "device") => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(27, "renderD128", "device"),
+                    SysFsKind::Symlink("../../../simple-framebuffer.0"),
+                )?,
+                (PlatformDirKind::SimpleFbRenderD128, "subsystem") => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(27, "renderD128", "subsystem"),
+                    SysFsKind::Symlink("../../../../../class/drm"),
+                )?,
+                (PlatformDirKind::SimpleFbRenderD128, "dev") => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(26, "renderD128", "dev"),
+                    SysFsKind::PlatformAttrFile(PlatformAttr::DrmRenderDev),
+                )?,
+                (PlatformDirKind::SimpleFbRenderD128, "uevent") => alloc_sysfs_inode(
+                    self.fs_id,
+                    dynamic_ino(26, "renderD128", "uevent"),
+                    SysFsKind::PlatformAttrFile(PlatformAttr::DrmRenderUevent),
                 )?,
                 (PlatformDirKind::I8042, "serio0") => alloc_sysfs_inode(
                     self.fs_id,
@@ -2691,18 +2761,14 @@ impl Inode for SysFsInode {
                 )))
             }
             SysFsKind::ClassDrmDir => {
-                if offset == 0 {
-                    Ok(Some((
-                        1,
-                        dir_entry(
-                            "card0",
-                            dynamic_ino(25, "class_drm", "card0"),
-                            FileType::Symlink,
-                        )?,
-                    )))
-                } else {
-                    Ok(None)
-                }
+                const ENTRIES: &[&str] = &["card0", "renderD128"];
+                let Some(&name) = ENTRIES.get(offset) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(25, "class_drm", name), FileType::Symlink)?,
+                )))
             }
             SysFsKind::ClassGraphicsDir => {
                 if offset == 0 {
@@ -2743,7 +2809,7 @@ impl Inode for SysFsInode {
                 }
             }
             SysFsKind::DevCharDir => {
-                const ENTRIES: &[&str] = &["13:64", "13:65", "226:0", "29:0"];
+                const ENTRIES: &[&str] = &["13:64", "13:65", "226:0", "226:128", "29:0"];
                 let Some(&name) = ENTRIES.get(offset) else {
                     return Ok(None);
                 };
@@ -2825,6 +2891,11 @@ impl Inode for SysFsInode {
                             dynamic_ino(27, "simple-fb", "subsystem"),
                             FileType::Symlink,
                         ),
+                        (
+                            "uevent",
+                            dynamic_ino(26, "simple-fb", "uevent"),
+                            FileType::Regular,
+                        ),
                     ],
                     PlatformDirKind::SimpleFbGraphics => &[(
                         "fb0",
@@ -2865,11 +2936,18 @@ impl Inode for SysFsInode {
                             FileType::Regular,
                         ),
                     ],
-                    PlatformDirKind::SimpleFbDrm => &[(
-                        "card0",
-                        PlatformDirKind::SimpleFbCard0.ino(),
-                        FileType::Directory,
-                    )],
+                    PlatformDirKind::SimpleFbDrm => &[
+                        (
+                            "card0",
+                            PlatformDirKind::SimpleFbCard0.ino(),
+                            FileType::Directory,
+                        ),
+                        (
+                            "renderD128",
+                            PlatformDirKind::SimpleFbRenderD128.ino(),
+                            FileType::Directory,
+                        ),
+                    ],
                     PlatformDirKind::SimpleFbCard0 => &[
                         ("dev", dynamic_ino(26, "card0", "dev"), FileType::Regular),
                         (
@@ -2885,6 +2963,28 @@ impl Inode for SysFsInode {
                         (
                             "uevent",
                             dynamic_ino(26, "card0", "uevent"),
+                            FileType::Regular,
+                        ),
+                    ],
+                    PlatformDirKind::SimpleFbRenderD128 => &[
+                        (
+                            "dev",
+                            dynamic_ino(26, "renderD128", "dev"),
+                            FileType::Regular,
+                        ),
+                        (
+                            "device",
+                            dynamic_ino(27, "renderD128", "device"),
+                            FileType::Symlink,
+                        ),
+                        (
+                            "subsystem",
+                            dynamic_ino(27, "renderD128", "subsystem"),
+                            FileType::Symlink,
+                        ),
+                        (
+                            "uevent",
+                            dynamic_ino(26, "renderD128", "uevent"),
                             FileType::Regular,
                         ),
                     ],
