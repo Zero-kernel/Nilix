@@ -464,12 +464,17 @@ impl<T> LockdepMutex<T> {
     #[inline]
     pub fn lock(&self) -> LockdepMutexGuard<'_, T> {
         #[cfg(debug_assertions)]
-        let guard = x86_64::instructions::interrupts::without_interrupts(|| {
+        let guard = {
+            // Pin this task to the current CPU while checking, spinning, and
+            // holding the lock so per-CPU lockdep stack push/pop stays matched,
+            // while keeping interrupts enabled during `self.inner.lock()` spin
+            // so TLB shootdown IPIs from the lock holder can never deadlock.
+            cpu_local::current_cpu().preempt_disable();
             lock_tracking::check_acquire(self.class, self.level);
             let g = self.inner.lock();
             lock_tracking::record_acquire(self.class, self.level);
             g
-        });
+        };
         #[cfg(not(debug_assertions))]
         let guard = self.inner.lock();
 
@@ -486,15 +491,17 @@ impl<T> LockdepMutex<T> {
     /// Note: In debug builds, ordering validation happens BEFORE the lock
     /// attempt to avoid the case where we've already acquired the lock
     /// before detecting a violation.
-    ///
-    /// # R71-3 FIX: IRQ Safety
-    ///
-    /// Same IRQ protection as `lock()` to ensure consistent lockdep tracking.
     #[inline]
     pub fn try_lock(&self) -> Option<LockdepMutexGuard<'_, T>> {
         #[cfg(debug_assertions)]
         {
-            x86_64::instructions::interrupts::without_interrupts(|| {
+            cpu_local::current_cpu().preempt_disable();
+            let acquired = x86_64::instructions::interrupts::without_interrupts(|| {
+                if cpu_local::current_cpu().in_irq()
+                    && !lock_tracking::irq_try_allowed(self.class, self.level)
+                {
+                    return None;
+                }
                 lock_tracking::check_acquire(self.class, self.level);
                 self.inner.try_lock().map(|guard| {
                     lock_tracking::record_acquire(self.class, self.level);
@@ -503,7 +510,11 @@ impl<T> LockdepMutex<T> {
                         guard: ManuallyDrop::new(guard),
                     }
                 })
-            })
+            });
+            if acquired.is_none() {
+                cpu_local::current_cpu().preempt_enable();
+            }
+            acquired
         }
         #[cfg(not(debug_assertions))]
         {
@@ -574,6 +585,7 @@ impl<'a, T> Drop for LockdepMutexGuard<'a, T> {
                 // Then update tracking
                 lock_tracking::record_release(class, level);
             });
+            cpu_local::current_cpu().preempt_enable();
         }
         #[cfg(not(debug_assertions))]
         {
@@ -627,12 +639,13 @@ impl<T> LockdepRwLock<T> {
     #[inline]
     pub fn read(&self) -> LockdepRwLockReadGuard<'_, T> {
         #[cfg(debug_assertions)]
-        let guard = x86_64::instructions::interrupts::without_interrupts(|| {
+        let guard = {
+            cpu_local::current_cpu().preempt_disable();
             lock_tracking::check_acquire(self.class, self.level);
             let guard = self.inner.read();
             lock_tracking::record_acquire(self.class, self.level);
             guard
-        });
+        };
         #[cfg(not(debug_assertions))]
         let guard = self.inner.read();
         LockdepRwLockReadGuard {
@@ -645,7 +658,13 @@ impl<T> LockdepRwLock<T> {
     pub fn try_read(&self) -> Option<LockdepRwLockReadGuard<'_, T>> {
         #[cfg(debug_assertions)]
         {
-            x86_64::instructions::interrupts::without_interrupts(|| {
+            cpu_local::current_cpu().preempt_disable();
+            let acquired = x86_64::instructions::interrupts::without_interrupts(|| {
+                if cpu_local::current_cpu().in_irq()
+                    && !lock_tracking::irq_try_allowed(self.class, self.level)
+                {
+                    return None;
+                }
                 lock_tracking::check_acquire(self.class, self.level);
                 self.inner.try_read().map(|guard| {
                     lock_tracking::record_acquire(self.class, self.level);
@@ -654,7 +673,11 @@ impl<T> LockdepRwLock<T> {
                         guard: ManuallyDrop::new(guard),
                     }
                 })
-            })
+            });
+            if acquired.is_none() {
+                cpu_local::current_cpu().preempt_enable();
+            }
+            acquired
         }
         #[cfg(not(debug_assertions))]
         {
@@ -668,12 +691,13 @@ impl<T> LockdepRwLock<T> {
     #[inline]
     pub fn write(&self) -> LockdepRwLockWriteGuard<'_, T> {
         #[cfg(debug_assertions)]
-        let guard = x86_64::instructions::interrupts::without_interrupts(|| {
+        let guard = {
+            cpu_local::current_cpu().preempt_disable();
             lock_tracking::check_acquire(self.class, self.level);
             let guard = self.inner.write();
             lock_tracking::record_acquire(self.class, self.level);
             guard
-        });
+        };
         #[cfg(not(debug_assertions))]
         let guard = self.inner.write();
         LockdepRwLockWriteGuard {
@@ -686,7 +710,13 @@ impl<T> LockdepRwLock<T> {
     pub fn try_write(&self) -> Option<LockdepRwLockWriteGuard<'_, T>> {
         #[cfg(debug_assertions)]
         {
-            x86_64::instructions::interrupts::without_interrupts(|| {
+            cpu_local::current_cpu().preempt_disable();
+            let acquired = x86_64::instructions::interrupts::without_interrupts(|| {
+                if cpu_local::current_cpu().in_irq()
+                    && !lock_tracking::irq_try_allowed(self.class, self.level)
+                {
+                    return None;
+                }
                 lock_tracking::check_acquire(self.class, self.level);
                 self.inner.try_write().map(|guard| {
                     lock_tracking::record_acquire(self.class, self.level);
@@ -695,7 +725,11 @@ impl<T> LockdepRwLock<T> {
                         guard: ManuallyDrop::new(guard),
                     }
                 })
-            })
+            });
+            if acquired.is_none() {
+                cpu_local::current_cpu().preempt_enable();
+            }
+            acquired
         }
         #[cfg(not(debug_assertions))]
         {
@@ -730,6 +764,7 @@ impl<T> Drop for LockdepRwLockReadGuard<'_, T> {
                 unsafe { ManuallyDrop::drop(&mut self.guard) };
                 lock_tracking::record_release(class, level);
             });
+            cpu_local::current_cpu().preempt_enable();
         }
         #[cfg(not(debug_assertions))]
         unsafe {
@@ -761,6 +796,7 @@ impl<T> Drop for LockdepRwLockWriteGuard<'_, T> {
                 unsafe { ManuallyDrop::drop(&mut self.guard) };
                 lock_tracking::record_release(class, level);
             });
+            cpu_local::current_cpu().preempt_enable();
         }
         #[cfg(not(debug_assertions))]
         unsafe {
@@ -829,6 +865,18 @@ pub mod lock_tracking {
             } else {
                 // Safety: depth > 0, so entries[depth-1] was written
                 unsafe { (*self.entries.get())[depth - 1] }
+            }
+        }
+
+        /// Check whether an IRQ-context `try_*` acquisition can safely nest
+        /// on top of locks currently held by an interrupted context on this CPU.
+        fn allows_irq_try(&self, class: LockClassKey, level: LockLevel) -> bool {
+            if self.depth.get() >= MAX_LOCK_DEPTH {
+                return false;
+            }
+            match self.top() {
+                None => true,
+                Some(top) => top.class != class && LockLevel::can_acquire_from(top.level, level),
             }
         }
 
@@ -1040,6 +1088,15 @@ pub mod lock_tracking {
                 }
             });
         }
+    }
+
+    /// Check if an IRQ-context `try_*` lock acquisition is safe on this CPU
+    /// without violating lockdep ordering against locks held by the interrupted context.
+    #[inline]
+    pub fn irq_try_allowed(class: LockClassKey, level: LockLevel) -> bool {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            HELD.with(|stack| stack.allows_irq_try(class, level))
+        })
     }
 
     /// Check lock ordering before acquiring.
