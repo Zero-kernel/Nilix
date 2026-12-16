@@ -173,8 +173,35 @@ fn rearm_pending(nr_pages_needed: usize) {
     }
 }
 
+/// Return `true` iff the current CPU context can safely run OOM reclaim and
+/// victim selection (interrupts enabled, not holding `AS_PT_LOCKS`/`KERNEL_PT_LOCK`,
+/// not in hard-IRQ or soft-progress context).
+#[inline]
+pub(crate) fn oom_context_safe() -> bool {
+    #[cfg(feature = "host_harness")]
+    {
+        true
+    }
+    #[cfg(not(feature = "host_harness"))]
+    {
+        if !x86_64::instructions::interrupts::are_enabled()
+            || crate::page_table::pt_lock_held_by_current_cpu()
+        {
+            return false;
+        }
+        let cpu = cpu_local::current_cpu();
+        !cpu.in_irq() && !cpu.in_soft_progress()
+    }
+}
+
 /// Execute pending OOM work after the allocator lock has been released.
 pub fn poll_and_handle_oom() {
+    // Leave `OOM_PENDING` armed when called from `IF=0`, `PT_LOCK`, IRQ, or
+    // soft-progress context so a safe process-context poll executes OOM instead
+    // of inverting lock order or deadlocking on non-IRQ-safe `CALLBACKS`/process locks.
+    if !oom_context_safe() {
+        return;
+    }
     let nr_pages_needed = OOM_PENDING.swap(0, Ordering::AcqRel);
     if nr_pages_needed == 0 {
         return;

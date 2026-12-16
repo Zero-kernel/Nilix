@@ -867,57 +867,96 @@ impl RmapTable {
         &self.shards[Self::shard_idx(phys_addr)]
     }
 
-    /// Reconcile a single interior 4 KiB subpage `sub_phys` inside 2 MiB block
-    /// `huge_head` against `GLOBAL_LRU` while holding both shards in canonical
-    /// ascending shard-index order:
-    /// - If a covering 2 MiB anon mapping exists at `huge_head`, removes any
-    ///   redundant individual 4 KiB node for `sub_phys` (the huge head accounts
-    ///   for all 512 base pages).
-    /// - Otherwise, tracks `sub_phys` (1 base page, inheriting `active_hint`) if
-    ///   and only if `sub_phys` has at least one 4 KiB anon mapping.
-    fn reconcile_subpage_lru(&self, huge_head: u64, sub_phys: u64, active_hint: bool) {
-        let idx_sub = Self::shard_idx(sub_phys);
-        let idx_head = Self::shard_idx(huge_head);
-        let meta_sub = crate::memory::anon_mapcount_slot_for_phys(sub_phys);
-        let meta_head = crate::memory::anon_mapcount_slot_for_phys(huge_head);
-        with_two_shard_locks(&self.shards, idx_sub, idx_head, |sub_shard, head_opt| {
-            let huge_covered = match meta_head {
-                Some(m) => meta_has_anon_2m(m),
-                None => match head_opt.as_deref() {
-                    Some(head_shard) => head_shard.has_anon_huge_2m(huge_head),
-                    None => sub_shard.has_anon_huge_2m(huge_head),
-                },
-            };
-            let has_4k = match meta_sub {
-                Some(m) => meta_has_anon_4k(m),
-                None => sub_shard.has_anon_4k(sub_phys),
-            };
-            let is_accounted = match meta_sub {
-                Some(m) => meta_has_accounted_4k(m),
-                None => sub_shard.has_accounted_4k(sub_phys),
-            };
-            if huge_covered || !has_4k {
-                if is_accounted {
-                    match meta_sub {
-                        Some(m) => meta_set_accounted_4k(m, false),
-                        None => sub_shard.set_accounted_4k(sub_phys, false),
-                    }
-                    crate::reclaim::lru_anon_account_remove_sync(sub_phys, 1);
-                }
-            } else if !is_accounted {
-                match meta_sub {
-                    Some(m) => meta_set_accounted_4k(m, true),
-                    None => sub_shard.set_accounted_4k(sub_phys, true),
-                }
-                crate::reclaim::lru_anon_account_add_sync(sub_phys, false, active_hint, 1);
-            }
-        });
-    }
-
+    /// Reconcile interior 4 KiB subpages inside 2 MiB block `huge_head` against
+    /// `GLOBAL_LRU` batched per `RmapShard` (16 shard locks instead of 511
+    /// individual double-shard + `GLOBAL_LRU` lock acquisitions).
     fn reconcile_block_subpages_lru(&self, huge_head: u64, active_hint: bool) {
         let base_aligned = huge_head & !0x1f_ffff;
-        for i in 1..512usize {
-            self.reconcile_subpage_lru(base_aligned, base_aligned + (i as u64) * 4096, active_hint);
+        let idx_head = Self::shard_idx(base_aligned);
+        let meta_head = crate::memory::anon_mapcount_slot_for_phys(base_aligned);
+
+        // Batch reconciliation per `RmapShard` (16 shards total instead of 511
+        // separate double-shard + `GLOBAL_LRU` lock acquisitions), calling
+        // `lru_anon_account_batch_sync` ONCE per shard while holding the shard
+        // lock so `RmapShard -> GLOBAL_LRU` order and linearizability hold.
+        for target_shard in 0..RMAP_SHARDS {
+            with_two_shard_locks(
+                &self.shards,
+                target_shard,
+                idx_head,
+                |sub_shard, head_opt| {
+                    let huge_covered = match meta_head {
+                        Some(m) => meta_has_anon_2m(m),
+                        None => match head_opt.as_deref() {
+                            Some(head_shard) => head_shard.has_anon_huge_2m(base_aligned),
+                            None => sub_shard.has_anon_huge_2m(base_aligned),
+                        },
+                    };
+                    let mut add_buf = [0u64; 32];
+                    let mut add_len = 0usize;
+                    let mut rem_buf = [0u64; 32];
+                    let mut rem_len = 0usize;
+
+                    for i in 1..512usize {
+                        let sub_phys = base_aligned + (i as u64) * 4096;
+                        if Self::shard_idx(sub_phys) != target_shard {
+                            continue;
+                        }
+                        let meta_sub = crate::memory::anon_mapcount_slot_for_phys(sub_phys);
+                        let has_4k = match meta_sub {
+                            Some(m) => meta_has_anon_4k(m),
+                            None => sub_shard.has_anon_4k(sub_phys),
+                        };
+                        let is_accounted = match meta_sub {
+                            Some(m) => meta_has_accounted_4k(m),
+                            None => sub_shard.has_accounted_4k(sub_phys),
+                        };
+                        if huge_covered || !has_4k {
+                            if is_accounted {
+                                match meta_sub {
+                                    Some(m) => meta_set_accounted_4k(m, false),
+                                    None => sub_shard.set_accounted_4k(sub_phys, false),
+                                }
+                                if rem_len == rem_buf.len() {
+                                    crate::reclaim::lru_anon_account_batch_sync(
+                                        &add_buf[..add_len],
+                                        &rem_buf[..rem_len],
+                                        active_hint,
+                                    );
+                                    add_len = 0;
+                                    rem_len = 0;
+                                }
+                                rem_buf[rem_len] = sub_phys;
+                                rem_len += 1;
+                            }
+                        } else if !is_accounted {
+                            match meta_sub {
+                                Some(m) => meta_set_accounted_4k(m, true),
+                                None => sub_shard.set_accounted_4k(sub_phys, true),
+                            }
+                            if add_len == add_buf.len() {
+                                crate::reclaim::lru_anon_account_batch_sync(
+                                    &add_buf[..add_len],
+                                    &rem_buf[..rem_len],
+                                    active_hint,
+                                );
+                                add_len = 0;
+                                rem_len = 0;
+                            }
+                            add_buf[add_len] = sub_phys;
+                            add_len += 1;
+                        }
+                    }
+
+                    if add_len > 0 || rem_len > 0 {
+                        crate::reclaim::lru_anon_account_batch_sync(
+                            &add_buf[..add_len],
+                            &rem_buf[..rem_len],
+                            active_hint,
+                        );
+                    }
+                },
+            );
         }
     }
 
@@ -1446,24 +1485,87 @@ impl RmapTable {
         let base_aligned = base_phys & !0x1f_ffff;
         let va_aligned = va_2m & !0x1f_ffff;
         let leaf_flags = sub_flags & !RMAP_FLAG_HUGE_2M;
+        let pub_flags = leaf_flags & RMAP_PUBLIC_FLAG_MASK;
+        let idx_head = Self::shard_idx(base_aligned);
+        let meta_head = if sync_global_lru {
+            crate::memory::anon_mapcount_slot_for_phys(base_aligned)
+        } else {
+            None
+        };
 
         let _guard = SplitWriterGuard::enter(&self.split_state);
-        // Install subpages 1..512 FIRST (while `base_aligned` still holds the
-        // covering 2 MiB entry, so LRU accounting remains at 512 base pages),
-        // then atomically update the head entry (page 0) in place from
-        // `HUGE_2M` to `leaf_flags`. If no other 2 MiB anon mapping covers
-        // `base_aligned`, `add_internal` shrinks page 0 from 512 -> 1 and
-        // reconciles subpages 1..512 so total active/inactive anon base pages
-        // remain invariant across the split.
-        for i in 1..512usize {
-            let sub_phys = base_aligned + (i as u64) * 4096;
-            let _ = self.add_internal(
-                sub_phys,
-                as_id,
-                va_aligned + i * 4096,
-                leaf_flags,
-                sync_global_lru,
+        // Install subpages 1..512 FIRST grouped per `RmapShard` (16 shard locks
+        // instead of 511 individual shard-lock round-trips) while `base_aligned`
+        // still holds the covering 2 MiB entry, then atomically update the head
+        // entry (page 0) in place from `HUGE_2M` to `leaf_flags`.
+        let mut total_inserted = 0usize;
+        let mut total_overflow = 0u64;
+        for target_shard in 0..RMAP_SHARDS {
+            with_two_shard_locks(
+                &self.shards,
+                target_shard,
+                idx_head,
+                |phys_shard, mut head_opt| {
+                    for i in 1..512usize {
+                        let sub_phys = base_aligned + (i as u64) * 4096;
+                        if Self::shard_idx(sub_phys) != target_shard {
+                            continue;
+                        }
+                        let sub_va = va_aligned + i * 4096;
+                        let meta_phys = if sync_global_lru {
+                            crate::memory::anon_mapcount_slot_for_phys(sub_phys)
+                        } else {
+                            None
+                        };
+                        let had_accounted_4k_before = match meta_phys {
+                            Some(m) => meta_has_accounted_4k(m),
+                            None => phys_shard.has_accounted_4k(sub_phys),
+                        };
+                        let insert_res =
+                            phys_shard.insert_with_prev(sub_phys, as_id, sub_va, pub_flags);
+                        if let Some(m) = meta_phys {
+                            let (new_4k, new_2m) =
+                                flag_anon_class(sub_phys, base_aligned, pub_flags);
+                            let (old_4k, old_2m) = match insert_res {
+                                Ok(Some(prev_flags)) => {
+                                    flag_anon_class(sub_phys, base_aligned, prev_flags)
+                                }
+                                Ok(None) | Err(()) => (0, 0),
+                            };
+                            meta_adjust_counts(m, new_4k - old_4k, new_2m - old_2m);
+                        }
+                        if sync_global_lru && (insert_res.is_ok() || meta_phys.is_some()) {
+                            let _ = sync_lru_after_insert_locked(
+                                sub_phys,
+                                base_aligned,
+                                pub_flags,
+                                false,
+                                had_accounted_4k_before,
+                                meta_phys,
+                                meta_head,
+                                phys_shard,
+                                head_opt.as_deref_mut(),
+                                true,
+                            );
+                        }
+                        match insert_res {
+                            Ok(None) => total_inserted += 1,
+                            Ok(Some(_)) => {}
+                            Err(()) => total_overflow += 1,
+                        }
+                    }
+                },
             );
+        }
+        if total_inserted > 0 {
+            self.active_entries
+                .fetch_add(total_inserted, Ordering::Relaxed);
+            self.inserts
+                .fetch_add(total_inserted as u64, Ordering::Relaxed);
+        }
+        if total_overflow > 0 {
+            self.overflow_drops
+                .fetch_add(total_overflow, Ordering::Relaxed);
         }
         let _ = self.add_or_split_head_internal(
             base_aligned,

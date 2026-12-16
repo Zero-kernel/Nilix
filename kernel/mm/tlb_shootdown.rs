@@ -1104,7 +1104,7 @@ fn collect_target_cpus(target_cr3: u64) -> CpuMask {
 /// invariant whether the caller entered with `IF=0` or `IF=1`, without ever
 /// enabling interrupts inside a protected page-table critical section.
 #[inline]
-fn drain_local_mailbox_while_waiting() {
+pub(crate) fn drain_local_mailbox_while_waiting() {
     #[cfg(not(test))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
@@ -1123,25 +1123,38 @@ fn enqueue_mailbox(mailbox: &TlbShootdownMailbox, cr3: u64, start: u64, len: u64
 
         // Check if queue has space: tail - head < queue_len
         if tail.wrapping_sub(head) < TLB_SHOOTDOWN_QUEUE_LEN as u64 {
-            // Try to claim a slot with CAS on tail
-            if mailbox
-                .tail
-                .compare_exchange_weak(tail, tail + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                let ticket = tail.wrapping_add(1);
-                let pub_marker = if ticket == 0 { 1 } else { ticket };
-                // Successfully claimed slot, write entry
-                let slot = (tail as usize) % TLB_SHOOTDOWN_QUEUE_LEN;
-                let entry = &mailbox.entries[slot];
+            // Mask local interrupts across slot-claim CAS + entry publication so
+            // an IRQ/shootdown IPI cannot preempt this CPU while `entry.generation`
+            // is still 0 (which would deadlock any consumer spinning in
+            // `handle_shootdown_ipi` with `IF == 0`).
+            let publish = || -> Option<u64> {
+                if mailbox
+                    .tail
+                    .compare_exchange_weak(tail, tail + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let ticket = tail.wrapping_add(1);
+                    let pub_marker = if ticket == 0 { 1 } else { ticket };
+                    // Successfully claimed slot, write entry
+                    let slot = (tail as usize) % TLB_SHOOTDOWN_QUEUE_LEN;
+                    let entry = &mailbox.entries[slot];
 
-                // Write entry fields with Relaxed ordering
-                entry.cr3.store(cr3, Ordering::Relaxed);
-                entry.start.store(start, Ordering::Relaxed);
-                entry.len.store(len, Ordering::Relaxed);
+                    // Write entry fields with Relaxed ordering
+                    entry.cr3.store(cr3, Ordering::Relaxed);
+                    entry.start.store(start, Ordering::Relaxed);
+                    entry.len.store(len, Ordering::Relaxed);
 
-                // Publish entry by storing non-zero marker with Release
-                entry.generation.store(pub_marker, Ordering::Release);
+                    // Publish entry by storing non-zero marker with Release
+                    entry.generation.store(pub_marker, Ordering::Release);
+                    return Some(ticket);
+                }
+                None
+            };
+            #[cfg(not(feature = "host_harness"))]
+            let claimed = x86_64::instructions::interrupts::without_interrupts(publish);
+            #[cfg(feature = "host_harness")]
+            let claimed = publish();
+            if let Some(ticket) = claimed {
                 return Some(ticket);
             }
             // CAS failed, retry

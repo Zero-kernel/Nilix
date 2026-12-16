@@ -33,7 +33,7 @@
 use core::alloc::Layout;
 use core::mem::size_of;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Base page size (4 KiB).
@@ -614,14 +614,14 @@ fn with_local_cpu_slab_lock<R>(
     #[cfg(feature = "host_harness")]
     {
         let cpu = current_slab_cpu();
-        let mut guard = per_cpu[cpu].0[class_idx].lock();
+        let mut guard = per_cpu[cpu].classes[class_idx].lock();
         f(cpu, &mut guard)
     }
     #[cfg(not(feature = "host_harness"))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
             let cpu = current_slab_cpu();
-            let mut guard = per_cpu[cpu].0[class_idx].lock();
+            let mut guard = per_cpu[cpu].classes[class_idx].lock();
             f(cpu, &mut guard)
         })
     }
@@ -649,14 +649,33 @@ impl CpuSlab {
     }
 }
 
-/// Cache-line-isolated bank of per-class active slabs for a single CPU
-/// (prevents cross-CPU false sharing while keeping total footprint compact).
+/// Per-CPU pre-reserved live-byte refill quantum (16 KiB) and flush ceiling
+/// (32 KiB) so small slab alloc/dealloc hits stay strictly on the local CPU's
+/// cache line without bouncing global `SlabHeap::live_bytes` on SMP.
+const SLAB_CPU_CREDIT_CHUNK: usize = 16 * 1024;
+const SLAB_CPU_CREDIT_MAX: usize = 32 * 1024;
+
+/// Cache-line-isolated bank of per-class active slabs and local accounting
+/// counters for a single CPU (eliminates cross-CPU false sharing and global
+/// counter cache-line bouncing on the fast path).
 #[repr(align(64))]
-struct PerCpuSlabBank([Mutex<CpuSlab>; SLAB_CLASS_COUNT]);
+struct PerCpuSlabBank {
+    classes: [Mutex<CpuSlab>; SLAB_CLASS_COUNT],
+    alloc_hits: AtomicUsize,
+    free_hits: AtomicUsize,
+    credit_bytes: AtomicUsize,
+    class_live_delta: [AtomicIsize; SLAB_CLASS_COUNT],
+}
 
 impl PerCpuSlabBank {
     const fn new() -> Self {
-        Self([const { Mutex::new(CpuSlab::new()) }; SLAB_CLASS_COUNT])
+        Self {
+            classes: [const { Mutex::new(CpuSlab::new()) }; SLAB_CLASS_COUNT],
+            alloc_hits: AtomicUsize::new(0),
+            free_hits: AtomicUsize::new(0),
+            credit_bytes: AtomicUsize::new(0),
+            class_live_delta: [const { AtomicIsize::new(0) }; SLAB_CLASS_COUNT],
+        }
     }
 }
 
@@ -689,15 +708,15 @@ pub struct SlabHeap<B: PageBackend> {
     backend: B,
     active: AtomicBool,
     capacity_bytes: AtomicUsize,
+    /// Total bytes reserved against `capacity_bytes` (live allocations + unspent
+    /// per-CPU `credit_bytes`). `live_bytes()` subtracts unspent credits so
+    /// external reporting remains exact while fast-path alloc/dealloc stays local.
     live_bytes: AtomicUsize,
     large_live_bytes: AtomicUsize,
     backing_pages: AtomicUsize,
     reclaimed_pages: AtomicUsize,
-    per_cpu_alloc_hits: AtomicUsize,
-    per_cpu_free_hits: AtomicUsize,
-    class_live_objects: [AtomicUsize; SLAB_CLASS_COUNT],
     /// Exact bitmask of CPUs holding an active slab for each class (bit `c`
-    /// updated strictly while holding `per_cpu[c].0[class]`).
+    /// updated strictly while holding `per_cpu[c].classes[class]`).
     per_cpu_active_mask: [AtomicU64; SLAB_CLASS_COUNT],
     bins: [AlignedSlabBin; SLAB_CLASS_COUNT],
     per_cpu: [PerCpuSlabBank; MAX_SLAB_CPUS],
@@ -713,9 +732,6 @@ impl<B: PageBackend> SlabHeap<B> {
             large_live_bytes: AtomicUsize::new(0),
             backing_pages: AtomicUsize::new(0),
             reclaimed_pages: AtomicUsize::new(0),
-            per_cpu_alloc_hits: AtomicUsize::new(0),
-            per_cpu_free_hits: AtomicUsize::new(0),
-            class_live_objects: [const { AtomicUsize::new(0) }; SLAB_CLASS_COUNT],
             per_cpu_active_mask: [const { AtomicU64::new(0) }; SLAB_CLASS_COUNT],
             bins: [const { AlignedSlabBin::new() }; SLAB_CLASS_COUNT],
             per_cpu: [const { PerCpuSlabBank::new() }; MAX_SLAB_CPUS],
@@ -741,7 +757,12 @@ impl<B: PageBackend> SlabHeap<B> {
 
     #[inline]
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes.load(Ordering::Acquire)
+        let reserved = self.live_bytes.load(Ordering::Acquire);
+        let mut credits = 0usize;
+        for bank in &self.per_cpu {
+            credits = credits.saturating_add(bank.credit_bytes.load(Ordering::Acquire));
+        }
+        reserved.saturating_sub(credits)
     }
 
     #[inline]
@@ -749,9 +770,26 @@ impl<B: PageBackend> SlabHeap<B> {
         self.backing_pages.load(Ordering::Acquire)
     }
 
-    /// Reserve `bytes` against the runtime normal-heap cap (accounting for
-    /// `early_used_bytes` still live in the boot `linked_list_allocator`).
-    fn try_reserve_live(&self, bytes: usize, early_used_bytes: usize) -> bool {
+    /// Reclaim all unspent per-CPU byte credits back into global `live_bytes`
+    /// when approaching `capacity_bytes`.
+    fn drain_all_cpu_credits(&self) {
+        let mut reclaimed = 0usize;
+        for bank in &self.per_cpu {
+            let c = bank.credit_bytes.swap(0, Ordering::AcqRel);
+            reclaimed = reclaimed.saturating_add(c);
+        }
+        if reclaimed > 0 {
+            let prev = self.live_bytes.fetch_sub(reclaimed, Ordering::AcqRel);
+            assert!(
+                prev >= reclaimed,
+                "N3.1b slab live_bytes credit drain underflow: prev={} sub={}",
+                prev,
+                reclaimed
+            );
+        }
+    }
+
+    fn try_reserve_global(&self, bytes: usize, early_used_bytes: usize) -> bool {
         let cap = self.capacity_bytes.load(Ordering::Acquire);
         let mut cur = self.live_bytes.load(Ordering::Acquire);
         loop {
@@ -776,7 +814,76 @@ impl<B: PageBackend> SlabHeap<B> {
         }
     }
 
+    /// Reserve `bytes` against the runtime normal-heap cap (accounting for
+    /// `early_used_bytes` still live in the boot `linked_list_allocator`),
+    /// drawing from this CPU's local pre-reserved credit on the fast path.
+    fn try_reserve_live(&self, bytes: usize, early_used_bytes: usize) -> bool {
+        let cpu = current_slab_cpu();
+        let credit = &self.per_cpu[cpu].credit_bytes;
+
+        if bytes <= SLAB_CPU_CREDIT_MAX {
+            let mut cur = credit.load(Ordering::Acquire);
+            while cur >= bytes {
+                match credit.compare_exchange_weak(
+                    cur,
+                    cur - bytes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(observed) => cur = observed,
+                }
+            }
+            // Refill a batch credit chunk from global `live_bytes` when possible.
+            if bytes < SLAB_CPU_CREDIT_CHUNK
+                && self.try_reserve_global(SLAB_CPU_CREDIT_CHUNK, early_used_bytes)
+            {
+                credit.fetch_add(SLAB_CPU_CREDIT_CHUNK - bytes, Ordering::AcqRel);
+                return true;
+            }
+        }
+
+        if self.try_reserve_global(bytes, early_used_bytes) {
+            return true;
+        }
+        // Near cap: reclaim unspent credits from all CPUs and retry exact `bytes`.
+        self.drain_all_cpu_credits();
+        self.try_reserve_global(bytes, early_used_bytes)
+    }
+
     fn release_live(&self, bytes: usize) {
+        if bytes <= SLAB_CPU_CREDIT_CHUNK {
+            let cpu = current_slab_cpu();
+            let credit = &self.per_cpu[cpu].credit_bytes;
+            let prev = credit.fetch_add(bytes, Ordering::AcqRel);
+            if prev.saturating_add(bytes) > SLAB_CPU_CREDIT_MAX {
+                // Flush one chunk back to global `live_bytes`.
+                let mut cur = credit.load(Ordering::Acquire);
+                while cur >= SLAB_CPU_CREDIT_CHUNK {
+                    match credit.compare_exchange_weak(
+                        cur,
+                        cur - SLAB_CPU_CREDIT_CHUNK,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            let prev_global = self
+                                .live_bytes
+                                .fetch_sub(SLAB_CPU_CREDIT_CHUNK, Ordering::AcqRel);
+                            assert!(
+                                prev_global >= SLAB_CPU_CREDIT_CHUNK,
+                                "N3.1b slab live_bytes underflow: prev={} sub={}",
+                                prev_global,
+                                SLAB_CPU_CREDIT_CHUNK
+                            );
+                            break;
+                        }
+                        Err(observed) => cur = observed,
+                    }
+                }
+            }
+            return;
+        }
         let prev = self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
         assert!(
             prev >= bytes,
@@ -838,9 +945,10 @@ impl<B: PageBackend> SlabHeap<B> {
         }
 
         if let Some(ptr) = maybe_ptr {
-            self.class_live_objects[class_idx].fetch_add(1, Ordering::Relaxed);
+            let bank = &self.per_cpu[current_slab_cpu()];
+            bank.class_live_delta[class_idx].fetch_add(1, Ordering::Relaxed);
             if fast_hit {
-                self.per_cpu_alloc_hits.fetch_add(1, Ordering::Relaxed);
+                bank.alloc_hits.fetch_add(1, Ordering::Relaxed);
             }
             return Some(ptr);
         }
@@ -859,16 +967,17 @@ impl<B: PageBackend> SlabHeap<B> {
             if cpu >= MAX_SLAB_CPUS {
                 break;
             }
-            let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].0[class_idx], |cs| unsafe {
-                let header = cs.active?;
-                if (*header).in_use >= (*header).capacity {
-                    return None;
-                }
-                cs.active = None;
-                self.set_cpu_active_bit(class_idx, cpu, false);
-                let mut bin = self.bins[class_idx].0.lock();
-                bin.return_cpu_slab(header, class_idx)
-            });
+            let maybe_page =
+                with_cpu_slab_lock(&self.per_cpu[cpu].classes[class_idx], |cs| unsafe {
+                    let header = cs.active?;
+                    if (*header).in_use >= (*header).capacity {
+                        return None;
+                    }
+                    cs.active = None;
+                    self.set_cpu_active_bit(class_idx, cpu, false);
+                    let mut bin = self.bins[class_idx].0.lock();
+                    bin.return_cpu_slab(header, class_idx)
+                });
             if let Some(page) = maybe_page {
                 unsafe {
                     self.backend.free_pages(page, pages);
@@ -945,7 +1054,8 @@ impl<B: PageBackend> SlabHeap<B> {
                     bin.insert_and_alloc(header)
                 }
             });
-            self.class_live_objects[class_idx].fetch_add(1, Ordering::Relaxed);
+            self.per_cpu[current_slab_cpu()].class_live_delta[class_idx]
+                .fetch_add(1, Ordering::Relaxed);
             Some(ptr)
         } else {
             let (raw_pages, buddy_pages) = large_alloc_pages(layout)?;
@@ -999,8 +1109,9 @@ impl<B: PageBackend> SlabHeap<B> {
                 }
             });
             if freed_local {
-                self.class_live_objects[class_idx].fetch_sub(1, Ordering::Relaxed);
-                self.per_cpu_free_hits.fetch_add(1, Ordering::Relaxed);
+                let bank = &self.per_cpu[current_slab_cpu()];
+                bank.class_live_delta[class_idx].fetch_sub(1, Ordering::Relaxed);
+                bank.free_hits.fetch_add(1, Ordering::Relaxed);
                 self.release_live(spec.slot_size);
                 return;
             }
@@ -1010,15 +1121,17 @@ impl<B: PageBackend> SlabHeap<B> {
             loop {
                 let owner = (*header).owner_cpu.load(Ordering::Acquire);
                 if (owner as usize) < MAX_SLAB_CPUS {
-                    let freed =
-                        with_cpu_slab_lock(&self.per_cpu[owner as usize].0[class_idx], |cs| {
+                    let freed = with_cpu_slab_lock(
+                        &self.per_cpu[owner as usize].classes[class_idx],
+                        |cs| {
                             if cs.active == Some(header) {
                                 free_slot_in_header(header, ptr, class_idx);
                                 true
                             } else {
                                 false
                             }
-                        });
+                        },
+                    );
                     if freed {
                         break;
                     }
@@ -1039,7 +1152,8 @@ impl<B: PageBackend> SlabHeap<B> {
                 core::hint::spin_loop();
             }
 
-            self.class_live_objects[class_idx].fetch_sub(1, Ordering::Relaxed);
+            self.per_cpu[current_slab_cpu()].class_live_delta[class_idx]
+                .fetch_sub(1, Ordering::Relaxed);
             self.release_live(spec.slot_size);
             if let Some(page) = reclaim_page {
                 self.backend.free_pages(page, spec.pages_per_slab);
@@ -1077,7 +1191,7 @@ impl<B: PageBackend> SlabHeap<B> {
                 if cpu >= MAX_SLAB_CPUS {
                     break;
                 }
-                let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].0[class_idx], |cs| {
+                let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].classes[class_idx], |cs| {
                     let header = cs.active.take()?;
                     self.set_cpu_active_bit(class_idx, cpu, false);
                     let mut bin = self.bins[class_idx].0.lock();
@@ -1164,7 +1278,7 @@ impl<B: PageBackend> SlabHeap<B> {
                 if cpu >= MAX_SLAB_CPUS {
                     break;
                 }
-                let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].0[class_idx], |cs| {
+                let maybe_page = with_cpu_slab_lock(&self.per_cpu[cpu].classes[class_idx], |cs| {
                     let header = cs.active?;
                     if unsafe { (*header).in_use } != 0 {
                         return None;
@@ -1200,7 +1314,12 @@ impl<B: PageBackend> SlabHeap<B> {
         for (i, bin) in self.bins.iter().enumerate() {
             let pages_per_slab = SLAB_CLASSES[i].pages_per_slab;
             let slabs = with_bin_lock(bin, |b| b.total_slabs);
-            class_live_objects[i] = self.class_live_objects[i].load(Ordering::Acquire);
+            let mut live_sum = 0isize;
+            for bank in &self.per_cpu {
+                live_sum =
+                    live_sum.saturating_add(bank.class_live_delta[i].load(Ordering::Acquire));
+            }
+            class_live_objects[i] = live_sum.max(0) as usize;
             class_pages[i] = slabs * pages_per_slab;
         }
         SlabStats {
@@ -1221,9 +1340,15 @@ impl<B: PageBackend> SlabHeap<B> {
         for (i, mask) in self.per_cpu_active_mask.iter().enumerate() {
             active_cpu_slabs[i] = mask.load(Ordering::Acquire).count_ones() as usize;
         }
+        let mut alloc_hits = 0usize;
+        let mut free_hits = 0usize;
+        for bank in &self.per_cpu {
+            alloc_hits = alloc_hits.saturating_add(bank.alloc_hits.load(Ordering::Relaxed));
+            free_hits = free_hits.saturating_add(bank.free_hits.load(Ordering::Relaxed));
+        }
         SlabPerCpuStats {
-            alloc_hits: self.per_cpu_alloc_hits.load(Ordering::Relaxed),
-            free_hits: self.per_cpu_free_hits.load(Ordering::Relaxed),
+            alloc_hits,
+            free_hits,
             active_cpu_slabs,
         }
     }
@@ -1686,5 +1811,42 @@ mod tests {
         assert_eq!(heap.backing_pages(), 0);
         assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
         TEST_SLAB_CPU_ID.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn slab_per_cpu_credit_preserves_exact_live_bytes_and_cap() {
+        let heap = SlabHeap::new(HostPageBackend::new());
+        // Tight cap: 1280 bytes across two CPUs (below SLAB_CPU_CREDIT_CHUNK).
+        heap.activate(1280);
+        let layout = Layout::from_size_align(64, 64).unwrap();
+
+        TEST_SLAB_CPU_ID.with(|c| c.set(0));
+        let mut cpu0_ptrs = Vec::new();
+        for _ in 0..10 {
+            cpu0_ptrs.push(heap.alloc(layout, 0).expect("cpu0 alloc"));
+        }
+        assert_eq!(heap.live_bytes(), 640);
+
+        TEST_SLAB_CPU_ID.with(|c| c.set(1));
+        let mut cpu1_ptrs = Vec::new();
+        for _ in 0..10 {
+            cpu1_ptrs.push(heap.alloc(layout, 0).expect("cpu1 alloc up to cap"));
+        }
+        assert_eq!(heap.live_bytes(), 1280);
+        // Must enforce exact cap across CPUs even with per-CPU credits.
+        assert!(heap.alloc(layout, 0).is_none());
+
+        for p in cpu1_ptrs {
+            unsafe { heap.dealloc(p.as_ptr(), layout) };
+        }
+        TEST_SLAB_CPU_ID.with(|c| c.set(0));
+        for p in cpu0_ptrs {
+            unsafe { heap.dealloc(p.as_ptr(), layout) };
+        }
+        assert_eq!(heap.live_bytes(), 0);
+        assert_eq!(
+            heap.stats().class_live_objects[slab_class_index(layout).unwrap()],
+            0
+        );
     }
 }

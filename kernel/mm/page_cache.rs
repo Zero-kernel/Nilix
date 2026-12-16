@@ -749,6 +749,35 @@ impl LruList {
         *count += 1;
     }
 
+    #[inline]
+    fn link_back(&mut self, idx: u64, to_active: bool) {
+        let idx_usize = idx as usize;
+        let (head, tail, count) = if to_active {
+            (
+                &mut self.active_head,
+                &mut self.active_tail,
+                &mut self.active_count,
+            )
+        } else {
+            (
+                &mut self.inactive_head,
+                &mut self.inactive_tail,
+                &mut self.inactive_count,
+            )
+        };
+        let old_tail = *tail;
+        self.entries[idx_usize].prev = old_tail;
+        self.entries[idx_usize].next = u64::MAX;
+        self.entries[idx_usize].active = to_active;
+        if old_tail != u64::MAX {
+            self.entries[old_tail as usize].next = idx;
+        } else {
+            *head = idx;
+        }
+        *tail = idx;
+        *count += 1;
+    }
+
     /// Add a newly cached page to the LRU head.
     ///
     /// Probes the workingset shadow table first: if the same `(inode_id, index, owner_cgroup_id)`
@@ -971,6 +1000,28 @@ impl LruList {
         self.entries[idx_usize].entry = Some(page);
     }
 
+    /// Restore a node detached from the LRU tail back to the tail without
+    /// disturbing relative LRU order (used when nonblocking bucket `try_write`
+    /// contends before eviction).
+    fn restore_detached_tail_to(&mut self, idx: u64, page: Arc<PageCacheEntry>, to_active: bool) {
+        let idx_usize = idx as usize;
+        assert!(idx_usize < self.entries.len());
+        assert!(self.entries[idx_usize].entry.is_none());
+
+        self.entries[idx_usize].referenced = false;
+        self.link_back(idx, to_active);
+        page.lru_state.store(
+            if to_active {
+                LRU_STATE_ACTIVE_UNREF
+            } else {
+                LRU_STATE_INACTIVE_UNREF
+            },
+            Ordering::Release,
+        );
+        page.lru_index.store(idx, Ordering::Release);
+        self.entries[idx_usize].entry = Some(page);
+    }
+
     /// Publish a detached node to the allocation-free free list after reclaim.
     fn recycle_detached(&mut self, idx: u64) {
         let idx_usize = idx as usize;
@@ -1179,17 +1230,65 @@ const PAGE_CACHE_INDEX_STRIPE_MASK: u64 = (1u64 << PAGE_CACHE_INDEX_BUCKET_SHIFT
 /// 141 MiB shared libraries) spread uniformly with O(1) tail appends and tiny
 /// per-bucket binary searches, while `try_reserve_for_insert` trims idle bucket
 /// slack whenever aggregate capacity would exceed the metadata budget.
+/// Cache-line-isolated page-cache index bucket (`RwLock` per stripe shard so
+/// readers and writers on disjoint stripes never contend on a global lock).
+#[repr(align(64))]
+struct ShardedIndexBucket {
+    map: RwLock<FallibleOrderedMap<(InodeId, PageIndex), Arc<PageCacheEntry>>>,
+}
+
+impl ShardedIndexBucket {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(FallibleOrderedMap::new()),
+        }
+    }
+}
+
+/// Cache-line-isolated PFN-to-`(InodeId, PageIndex)` reverse lookup bucket for
+/// O(1) `kcompactd` page-cache migration screening (leaf lock, never acquires
+/// any index bucket or LRU lock).
+#[repr(align(64))]
+struct ShardedPfnBucket {
+    map: RwLock<FallibleOrderedMap<u64, (InodeId, PageIndex)>>,
+}
+
+impl ShardedPfnBucket {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(FallibleOrderedMap::new()),
+        }
+    }
+}
+
+/// Sharded, allocation-fallible ordered page-cache index with per-bucket
+/// `RwLock` concurrency, aggregate retained-capacity enforcement, and an O(1)
+/// sharded PFN reverse lookup table.
+///
+/// Lock hierarchy:
+/// 1. `grow_lock` (optional, cold capacity trim/grow path only)
+/// 2. `buckets[b].map` (at most one index bucket at a time during normal ops;
+///    trim scans use nonblocking `try_write` on other buckets)
+/// 3. `GlobalPageCache::lru` (never acquires a blocking bucket lock)
+/// 4. `pfn_buckets[p].map` (strictly leaf lock)
 struct PageCacheIndex {
-    buckets:
-        [FallibleOrderedMap<(InodeId, PageIndex), Arc<PageCacheEntry>>; PAGE_CACHE_INDEX_BUCKETS],
-    total_len: usize,
+    buckets: [ShardedIndexBucket; PAGE_CACHE_INDEX_BUCKETS],
+    pfn_buckets: [ShardedPfnBucket; PAGE_CACHE_INDEX_BUCKETS],
+    grow_lock: Mutex<()>,
+    total_len: AtomicUsize,
+    total_capacity: AtomicUsize,
+    pfn_index_incomplete: AtomicBool,
 }
 
 impl PageCacheIndex {
     const fn new() -> Self {
         Self {
-            buckets: [const { FallibleOrderedMap::new() }; PAGE_CACHE_INDEX_BUCKETS],
-            total_len: 0,
+            buckets: [const { ShardedIndexBucket::new() }; PAGE_CACHE_INDEX_BUCKETS],
+            pfn_buckets: [const { ShardedPfnBucket::new() }; PAGE_CACHE_INDEX_BUCKETS],
+            grow_lock: Mutex::new(()),
+            total_len: AtomicUsize::new(0),
+            total_capacity: AtomicUsize::new(0),
+            pfn_index_incomplete: AtomicBool::new(false),
         }
     }
 
@@ -1206,29 +1305,120 @@ impl PageCacheIndex {
     }
 
     #[inline]
+    fn pfn_bucket_index(pfn: u64) -> usize {
+        let mixed = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((mixed ^ (mixed >> 32)) as usize) & (PAGE_CACHE_INDEX_BUCKETS - 1)
+    }
+
+    #[inline]
+    fn bucket(
+        &self,
+        bucket_idx: usize,
+    ) -> &RwLock<FallibleOrderedMap<(InodeId, PageIndex), Arc<PageCacheEntry>>> {
+        &self.buckets[bucket_idx].map
+    }
+
+    #[inline]
+    fn bucket_for(
+        &self,
+        key: (InodeId, PageIndex),
+    ) -> &RwLock<FallibleOrderedMap<(InodeId, PageIndex), Arc<PageCacheEntry>>> {
+        &self.buckets[Self::bucket_index(key)].map
+    }
+
+    #[inline]
     fn len(&self) -> usize {
-        self.total_len
+        self.total_len.load(Ordering::Acquire)
     }
 
     #[inline]
     fn capacity(&self) -> usize {
-        self.buckets.iter().map(|b| b.capacity()).sum()
+        self.total_capacity.load(Ordering::Acquire)
     }
 
     #[inline]
-    fn get(&self, key: &(InodeId, PageIndex)) -> Option<&Arc<PageCacheEntry>> {
-        self.buckets[Self::bucket_index(*key)].get(key)
+    fn pfn_insert_best_effort(&self, pfn: u64, key: (InodeId, PageIndex)) {
+        if pfn == 0 {
+            return;
+        }
+        let b = Self::pfn_bucket_index(pfn);
+        let mut guard = self.pfn_buckets[b].map.write();
+        if guard.len() == guard.capacity() {
+            let grow = guard.capacity().max(8).min(256);
+            if guard.try_reserve_exact(grow).is_err() && guard.try_reserve_exact(1).is_err() {
+                self.pfn_index_incomplete.store(true, Ordering::Release);
+                return;
+            }
+        }
+        if guard.try_insert(pfn, key).is_err() {
+            self.pfn_index_incomplete.store(true, Ordering::Release);
+        }
     }
 
-    /// Reserve capacity for inserting `key` while keeping aggregate retained
-    /// capacity across all buckets within the `PAGE_CACHE_METADATA_BYTES_PER_PAGE`
-    /// budget (`<= max_pages` for tiny caches, `<= 2 * max_pages` otherwise).
-    fn try_reserve_for_insert(&mut self, key: (InodeId, PageIndex), max_pages: usize) -> bool {
-        let b = Self::bucket_index(key);
-        if self.buckets[b].len() < self.buckets[b].capacity() {
+    #[inline]
+    fn pfn_remove(&self, pfn: u64, expected_key: (InodeId, PageIndex)) {
+        if pfn == 0 {
+            return;
+        }
+        let b = Self::pfn_bucket_index(pfn);
+        let mut guard = self.pfn_buckets[b].map.write();
+        if guard.get(&pfn).copied() == Some(expected_key) {
+            let _ = guard.remove(&pfn);
+            guard.release_empty_capacity();
+        }
+    }
+
+    #[inline]
+    fn pfn_migrate(&self, src_pfn: u64, dst_pfn: u64, key: (InodeId, PageIndex)) {
+        self.pfn_remove(src_pfn, key);
+        self.pfn_insert_best_effort(dst_pfn, key);
+    }
+
+    #[inline]
+    fn try_lookup_pfn(&self, pfn: u64) -> Option<Option<(InodeId, PageIndex)>> {
+        if pfn == 0 {
+            return Some(None);
+        }
+        let b = Self::pfn_bucket_index(pfn);
+        let guard = self.pfn_buckets[b].map.try_read()?;
+        Some(guard.get(&pfn).copied())
+    }
+
+    #[inline]
+    fn lookup_pfn(&self, pfn: u64) -> Option<(InodeId, PageIndex)> {
+        if pfn == 0 {
+            return None;
+        }
+        let b = Self::pfn_bucket_index(pfn);
+        self.pfn_buckets[b].map.read().get(&pfn).copied()
+    }
+
+    #[inline]
+    fn adjust_total_capacity(&self, old_cap: usize, new_cap: usize) {
+        if new_cap > old_cap {
+            self.total_capacity
+                .fetch_add(new_cap - old_cap, Ordering::AcqRel);
+        } else if old_cap > new_cap {
+            self.total_capacity
+                .fetch_sub(old_cap - new_cap, Ordering::AcqRel);
+        }
+    }
+
+    /// Reserve capacity for inserting into bucket `b` while keeping aggregate
+    /// retained capacity across all 128 buckets within `cap_limit` and performing
+    /// heap allocation/deallocation strictly OUTSIDE bucket write locks.
+    ///
+    /// Caller MUST NOT hold any bucket lock or `lru` lock when calling.
+    fn reserve_bucket_capacity_unlocked(&self, b: usize, max_pages: usize) -> bool {
+        let _grow_guard = self.grow_lock.lock();
+        let (bucket_len, bucket_cap) = {
+            let guard = self.buckets[b].map.read();
+            (guard.len(), guard.capacity())
+        };
+        if bucket_len < bucket_cap {
             return true;
         }
-        if max_pages == 0 || self.total_len >= max_pages {
+        if max_pages == 0 || self.len() >= max_pages {
             return false;
         }
 
@@ -1237,7 +1427,6 @@ impl PageCacheIndex {
         } else {
             max_pages.saturating_mul(2)
         };
-        let bucket_cap = self.buckets[b].capacity();
         let desired = if max_pages <= PAGE_CACHE_INDEX_BUCKETS {
             1
         } else {
@@ -1250,9 +1439,17 @@ impl PageCacheIndex {
 
         let mut total_cap = self.capacity();
         if total_cap.saturating_add(desired) > cap_limit {
-            for (idx, bucket) in self.buckets.iter_mut().enumerate() {
-                if idx != b {
-                    bucket.release_empty_capacity();
+            for idx in 0..PAGE_CACHE_INDEX_BUCKETS {
+                if idx == b {
+                    continue;
+                }
+                if let Some(mut other) = self.buckets[idx].map.try_write() {
+                    let old_cap = other.capacity();
+                    if old_cap > 0 && other.is_empty() {
+                        other.release_empty_capacity();
+                        let new_cap = other.capacity();
+                        self.adjust_total_capacity(old_cap, new_cap);
+                    }
                 }
             }
             total_cap = self.capacity();
@@ -1263,17 +1460,41 @@ impl PageCacheIndex {
                 if idx == b {
                     continue;
                 }
-                let target_len = self.buckets[idx].len();
-                let old_cap = self.buckets[idx].capacity();
+                let Some((target_len, old_cap)) = self.buckets[idx]
+                    .map
+                    .try_read()
+                    .map(|g| (g.len(), g.capacity()))
+                else {
+                    continue;
+                };
                 if old_cap <= target_len {
                     continue;
                 }
+                // Prepare exact trimmed backing strictly OUTSIDE the bucket lock.
                 if let Ok(prepared) = FallibleOrderedMap::try_prepare_backing_exact(target_len) {
-                    if let Ok(prev_cap) = self.buckets[idx].replace_backing(prepared) {
-                        total_cap = total_cap.saturating_sub(prev_cap.saturating_sub(target_len));
-                        if total_cap.saturating_add(desired) <= cap_limit {
-                            break;
+                    let retired = {
+                        if let Some(mut other) = self.buckets[idx].map.try_write() {
+                            let cur_cap = other.capacity();
+                            if other.len() <= target_len && cur_cap > target_len {
+                                match other.replace_backing_deferred(prepared) {
+                                    Ok(old_backing) => {
+                                        let new_cap = other.capacity();
+                                        self.adjust_total_capacity(cur_cap, new_cap);
+                                        Some(old_backing)
+                                    }
+                                    Err(unused) => Some(unused),
+                                }
+                            } else {
+                                Some(prepared)
+                            }
+                        } else {
+                            Some(prepared)
                         }
+                    };
+                    drop(retired);
+                    total_cap = self.capacity();
+                    if total_cap.saturating_add(desired) <= cap_limit {
+                        break;
                     }
                 }
             }
@@ -1285,49 +1506,37 @@ impl PageCacheIndex {
             return false;
         }
         let grow = desired.min(headroom).max(1);
-        if self.buckets[b].try_reserve_exact(grow).is_ok() {
-            return true;
-        }
-        grow > 1 && self.buckets[b].try_reserve_exact(1).is_ok()
-    }
-
-    #[inline]
-    fn try_insert(
-        &mut self,
-        key: (InodeId, PageIndex),
-        value: Arc<PageCacheEntry>,
-    ) -> Result<Option<Arc<PageCacheEntry>>, TryReserveError> {
-        let res = self.buckets[Self::bucket_index(key)].try_insert(key, value)?;
-        if res.is_none() {
-            self.total_len += 1;
-        }
-        Ok(res)
-    }
-
-    #[inline]
-    fn remove(&mut self, key: &(InodeId, PageIndex)) -> Option<Arc<PageCacheEntry>> {
-        let removed = self.buckets[Self::bucket_index(*key)].remove(key);
-        if removed.is_some() {
-            self.total_len -= 1;
-        }
-        removed
-    }
-
-    #[inline]
-    fn iter(&self) -> impl Iterator<Item = (&(InodeId, PageIndex), &Arc<PageCacheEntry>)> {
-        self.buckets.iter().flat_map(|b| b.iter())
-    }
-
-    #[inline]
-    fn bucket_range<R>(
-        &self,
-        bucket_idx: usize,
-        range: R,
-    ) -> impl Iterator<Item = (&(InodeId, PageIndex), &Arc<PageCacheEntry>)>
-    where
-        R: core::ops::RangeBounds<(InodeId, PageIndex)>,
-    {
-        self.buckets[bucket_idx].range(range)
+        let target_cap = bucket_cap.saturating_add(grow);
+        let prepared = FallibleOrderedMap::try_prepare_backing_exact(target_cap)
+            .ok()
+            .or_else(|| {
+                if grow > 1 {
+                    FallibleOrderedMap::try_prepare_backing_exact(bucket_cap.saturating_add(1)).ok()
+                } else {
+                    None
+                }
+            });
+        let Some(prepared) = prepared else {
+            return false;
+        };
+        let (ok, retired) = {
+            let mut target = self.buckets[b].map.write();
+            if target.len() < target.capacity() {
+                (true, Some(prepared))
+            } else {
+                let cur_cap = target.capacity();
+                match target.replace_backing_deferred(prepared) {
+                    Ok(old_backing) => {
+                        let new_cap = target.capacity();
+                        self.adjust_total_capacity(cur_cap, new_cap);
+                        (true, Some(old_backing))
+                    }
+                    Err(unused) => (false, Some(unused)),
+                }
+            }
+        };
+        drop(retired);
+        ok
     }
 
     fn next_inode_page(
@@ -1335,8 +1544,8 @@ impl PageCacheIndex {
         inode_id: InodeId,
         first: PageIndex,
         last: PageIndex,
-    ) -> Option<(PageIndex, &Arc<PageCacheEntry>)> {
-        if first > last || self.total_len == 0 {
+    ) -> Option<(PageIndex, Arc<PageCacheEntry>)> {
+        if first > last || self.len() == 0 {
             return None;
         }
         let first_stripe = first >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
@@ -1347,24 +1556,32 @@ impl PageCacheIndex {
                 let stripe_hi = last
                     .min((stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
                 let bucket_idx = Self::bucket_index_for_stripe(inode_id, stripe);
-                if let Some((&(_, page_idx), page)) = self.buckets[bucket_idx]
+                let guard = self.buckets[bucket_idx].map.read();
+                let found = guard
                     .range((inode_id, stripe_lo)..=(inode_id, stripe_hi))
                     .next()
-                {
-                    return Some((page_idx, page));
+                    .map(|(&(_, page_idx), page)| (page_idx, page.clone()));
+                if found.is_some() {
+                    return found;
                 }
             }
             None
         } else {
-            let mut best: Option<(PageIndex, &Arc<PageCacheEntry>)> = None;
+            let mut best: Option<(PageIndex, Arc<PageCacheEntry>)> = None;
             for bucket in &self.buckets {
-                if bucket.is_empty() {
+                let guard = bucket.map.read();
+                if guard.is_empty() {
                     continue;
                 }
-                if let Some((&(_, page_idx), page)) =
-                    bucket.range((inode_id, first)..=(inode_id, last)).next()
-                {
-                    if best.map_or(true, |(best_idx, _)| page_idx < best_idx) {
+                let cand = guard
+                    .range((inode_id, first)..=(inode_id, last))
+                    .next()
+                    .map(|(&(_, page_idx), page)| (page_idx, page.clone()));
+                if let Some((page_idx, page)) = cand {
+                    if best
+                        .as_ref()
+                        .map_or(true, |(best_idx, _)| page_idx < *best_idx)
+                    {
                         best = Some((page_idx, page));
                     }
                 }
@@ -1382,7 +1599,7 @@ impl PageCacheIndex {
     ) where
         F: FnMut(PageIndex, &Arc<PageCacheEntry>),
     {
-        if first > last || self.total_len == 0 {
+        if first > last || self.len() == 0 {
             return;
         }
         let first_stripe = first >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
@@ -1393,18 +1610,20 @@ impl PageCacheIndex {
                 let stripe_hi = last
                     .min((stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
                 let bucket_idx = Self::bucket_index_for_stripe(inode_id, stripe);
+                let guard = self.buckets[bucket_idx].map.read();
                 for (&(_, page_idx), page) in
-                    self.buckets[bucket_idx].range((inode_id, stripe_lo)..=(inode_id, stripe_hi))
+                    guard.range((inode_id, stripe_lo)..=(inode_id, stripe_hi))
                 {
                     f(page_idx, page);
                 }
             }
         } else {
             for bucket in &self.buckets {
-                if bucket.is_empty() {
+                let guard = bucket.map.read();
+                if guard.is_empty() {
                     continue;
                 }
-                for (&(_, page_idx), page) in bucket.range((inode_id, first)..=(inode_id, last)) {
+                for (&(_, page_idx), page) in guard.range((inode_id, first)..=(inode_id, last)) {
                     f(page_idx, page);
                 }
             }
@@ -1418,9 +1637,9 @@ impl PageCacheIndex {
 
 /// Global page cache
 pub struct GlobalPageCache {
-    /// Bounded sharded index with aggregate retained-capacity enforcement across
-    /// all buckets so churn can never exceed the pre-budgeted metadata ceiling.
-    index: RwLock<PageCacheIndex>,
+    /// Per-bucket `RwLock`-sharded index with aggregate retained-capacity
+    /// enforcement and O(1) PFN reverse lookup table.
+    index: PageCacheIndex,
     /// LRU list for reclamation
     lru: Mutex<LruList>,
     /// Total number of cached pages
@@ -1543,7 +1762,7 @@ impl GlobalPageCache {
     pub fn new(requested_max_pages: u64) -> Self {
         let max_pages = requested_max_pages.min(runtime_page_cache_max_pages());
         Self {
-            index: RwLock::new(PageCacheIndex::new()),
+            index: PageCacheIndex::new(),
             lru: Mutex::new(LruList::new(max_pages as usize)),
             nr_pages: AtomicU64::new(0),
             nr_active: AtomicUsize::new(0),
@@ -1727,9 +1946,9 @@ impl GlobalPageCache {
         inode_id: InodeId,
         index: PageIndex,
     ) -> Option<Arc<PageCacheEntry>> {
-        let cache_index = self.index.read();
+        let bucket = self.index.bucket_for((inode_id, index)).read();
 
-        if let Some(page) = cache_index.get(&(inode_id, index)) {
+        if let Some(page) = bucket.get(&(inode_id, index)) {
             // Lock-free fast path for hot Active pages: avoids bouncing the
             // global `self.lru` spinlock across CPUs on repeated page-cache hits
             // while preserving exact 2-list Inactive->Active promotion semantics.
@@ -1764,83 +1983,89 @@ impl GlobalPageCache {
     }
 
     /// Publish a pre-charged page after an admission slot has been reserved.
-    /// Every growth point reserves fallibly before the cache is mutated.
+    /// Every growth point reserves fallibly strictly outside bucket write locks.
     fn add_to_cache(
         &self,
         inode_id: InodeId,
         index: PageIndex,
         page: Arc<PageCacheEntry>,
     ) -> CacheInsertResult {
-        let mut cache_index = self.index.write();
-
-        // Check if page already exists
-        if let Some(existing) = cache_index.get(&(inode_id, index)) {
-            let existing = existing.clone();
-            drop(cache_index);
-            drop(page); // exact cgroup/frame rollback via PageCacheEntry::drop
-            return CacheInsertResult::Existing(existing);
-        }
-
+        let key = (inode_id, index);
+        let b = PageCacheIndex::bucket_index(key);
         let max_pages = self.max_pages() as usize;
-        if cache_index.len() >= max_pages {
-            drop(cache_index);
-            drop(page);
-            return CacheInsertResult::OutOfMemory;
-        }
 
-        // Bounded chunked growth across the sharded index keeps retained
-        // capacity within the pre-budgeted metadata ceiling while avoiding
-        // O(N^2) single-slot reallocations on cold sequential reads.
-        if !cache_index.try_reserve_for_insert((inode_id, index), max_pages) {
-            drop(cache_index);
-            drop(page);
-            return CacheInsertResult::OutOfMemory;
-        }
+        loop {
+            let mut bucket = self.index.bucket(b).write();
 
-        // Lock order remains index -> LRU. LRU growth is fallible and occurs
-        // before index publication, so rollback cannot expose a half-indexed page.
-        let mut lru = self.lru.lock();
-        let lru_idx = match lru.try_push_front(page.clone()) {
-            Ok(Some(idx)) => idx,
-            Ok(None) | Err(_) => {
-                drop(lru);
-                drop(cache_index);
+            // Check if page already exists
+            if let Some(existing) = bucket.get(&key) {
+                let existing = existing.clone();
+                drop(bucket);
+                drop(page); // exact cgroup/frame rollback via PageCacheEntry::drop
+                return CacheInsertResult::Existing(existing);
+            }
+
+            if self.index.len() >= max_pages {
+                drop(bucket);
                 drop(page);
                 return CacheInsertResult::OutOfMemory;
             }
-        };
 
-        match cache_index.try_insert((inode_id, index), page.clone()) {
-            Ok(None) => {
-                self.nr_pages.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
-                self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
-                self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
-                self.sync_lru_counts(&lru);
-                drop(lru);
-                drop(cache_index);
-                CacheInsertResult::Inserted(page)
+            if bucket.len() >= bucket.capacity() {
+                drop(bucket);
+                if !self.index.reserve_bucket_capacity_unlocked(b, max_pages) {
+                    drop(page);
+                    return CacheInsertResult::OutOfMemory;
+                }
+                continue;
             }
-            // Exclusive index ownership plus the duplicate check above makes
-            // replacement impossible. Restore defensively without allocation.
-            Ok(Some(existing)) => {
-                let _ = cache_index.try_insert((inode_id, index), existing.clone());
-                let _ = lru.remove(lru_idx);
-                self.sync_lru_counts(&lru);
-                drop(lru);
-                drop(cache_index);
-                drop(page);
-                CacheInsertResult::Existing(existing)
-            }
-            Err(_) => {
-                // The preceding try_reserve guarantees this branch should be
-                // unreachable, but retain transactional rollback if the map's
-                // implementation changes.
-                let _ = lru.remove(lru_idx);
-                self.sync_lru_counts(&lru);
-                drop(lru);
-                drop(cache_index);
-                drop(page);
-                CacheInsertResult::OutOfMemory
+
+            // Lock order remains bucket -> LRU -> pfn_bucket. LRU growth is
+            // fallible and occurs before index publication, so rollback cannot
+            // expose a half-indexed page.
+            let mut lru = self.lru.lock();
+            let lru_idx = match lru.try_push_front(page.clone()) {
+                Ok(Some(idx)) => idx,
+                Ok(None) | Err(_) => {
+                    drop(lru);
+                    drop(bucket);
+                    drop(page);
+                    return CacheInsertResult::OutOfMemory;
+                }
+            };
+
+            let pfn = page.pfn();
+            match bucket.try_insert(key, page.clone()) {
+                Ok(None) => {
+                    self.index.total_len.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (sharded index entry count)
+                    self.index.pfn_insert_best_effort(pfn, key);
+                    self.nr_pages.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                    self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
+                    self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
+                    self.sync_lru_counts(&lru);
+                    drop(lru);
+                    drop(bucket);
+                    return CacheInsertResult::Inserted(page);
+                }
+                // Exclusive bucket ownership plus the duplicate check above makes
+                // replacement impossible. Restore defensively without allocation.
+                Ok(Some(existing)) => {
+                    let _ = bucket.try_insert(key, existing.clone());
+                    let _ = lru.remove(lru_idx);
+                    self.sync_lru_counts(&lru);
+                    drop(lru);
+                    drop(bucket);
+                    drop(page);
+                    return CacheInsertResult::Existing(existing);
+                }
+                Err(_) => {
+                    let _ = lru.remove(lru_idx);
+                    self.sync_lru_counts(&lru);
+                    drop(lru);
+                    drop(bucket);
+                    drop(page);
+                    return CacheInsertResult::OutOfMemory;
+                }
             }
         }
     }
@@ -1850,12 +2075,13 @@ impl GlobalPageCache {
     /// Returns false while any external Arc exists. This preserves the hard
     /// metadata bound: a slot is never reused before the removed entry dies.
     pub fn remove_from_cache(&self, inode_id: InodeId, index: PageIndex) -> bool {
-        let mut cache_index = self.index.write();
+        let key = (inode_id, index);
+        let mut bucket = self.index.bucket_for(key).write();
 
         // A metadata slot cannot be released while an external Arc still keeps
         // that allocation alive. Explicit invalidation therefore succeeds only
         // for the same clean, unlocked, unpinned state accepted by reclaim.
-        let Some(indexed) = cache_index.get(&(inode_id, index)) else {
+        let Some(indexed) = bucket.get(&key) else {
             return false;
         };
         let lru_idx = indexed.lru_index.load(Ordering::Acquire);
@@ -1875,15 +2101,17 @@ impl GlobalPageCache {
             return false;
         }
 
-        let page = match cache_index.remove(&(inode_id, index)) {
+        let page = match bucket.remove(&key) {
             Some(page) => page,
             None => return false,
         };
+        self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+        self.index.pfn_remove(page.pfn(), key);
         let lru_page = lru.remove(lru_idx);
         lru.workingset.erase_page(inode_id, index);
         self.sync_lru_counts(&lru);
         drop(lru);
-        drop(cache_index);
+        drop(bucket);
 
         self.nr_pages.fetch_sub(1, Ordering::Relaxed);
         drop(lru_page);
@@ -1906,9 +2134,8 @@ impl GlobalPageCache {
             return None;
         }
         self.index
-            .read()
             .next_inode_page(inode_id, first, last)
-            .map(|(_, page)| page.clone())
+            .map(|(_, page)| page)
     }
 
     /// Evict clean, unpinned cached pages of `inode_id` in `[first, last]`
@@ -1929,9 +2156,9 @@ impl GlobalPageCache {
                 let bucket_idx = PageCacheIndex::bucket_index_for_stripe(inode_id, stripe);
                 while cursor <= stripe_hi {
                     let next_idx = {
-                        let index = self.index.read();
-                        let res = index
-                            .bucket_range(bucket_idx, (inode_id, cursor)..=(inode_id, stripe_hi))
+                        let bucket = self.index.bucket(bucket_idx).read();
+                        let res = bucket
+                            .range((inode_id, cursor)..=(inode_id, stripe_hi))
                             .next()
                             .map(|(key, _)| key.1);
                         res
@@ -1953,9 +2180,9 @@ impl GlobalPageCache {
                 let mut cursor = first;
                 while cursor <= last {
                     let next_idx = {
-                        let index = self.index.read();
-                        let res = index
-                            .bucket_range(bucket_idx, (inode_id, cursor)..=(inode_id, last))
+                        let bucket = self.index.bucket(bucket_idx).read();
+                        let res = bucket
+                            .range((inode_id, cursor)..=(inode_id, last))
                             .next()
                             .map(|(key, _)| key.1);
                         res
@@ -1980,6 +2207,7 @@ impl GlobalPageCache {
     #[inline]
     pub fn is_page_uptodate(&self, inode_id: InodeId, page_index: PageIndex) -> bool {
         self.index
+            .bucket_for((inode_id, page_index))
             .read()
             .get(&(inode_id, page_index))
             .is_some_and(|p| p.is_uptodate())
@@ -2007,12 +2235,12 @@ impl GlobalPageCache {
             return false;
         }
         let mut hit = false;
-        let index = self.index.read();
-        index.for_each_in_inode_range(inode_id, first, last, |_, page| {
-            if page.take_readahead() {
-                hit = true;
-            }
-        });
+        self.index
+            .for_each_in_inode_range(inode_id, first, last, |_, page| {
+                if page.take_readahead() {
+                    hit = true;
+                }
+            });
         if hit {
             record_readahead_hit();
         }
@@ -2027,9 +2255,9 @@ impl GlobalPageCache {
             let mut first = 0u64;
             loop {
                 let next = {
-                    let index = self.index.read();
-                    let res = index
-                        .bucket_range(bucket_idx, (inode_id, first)..=(inode_id, u64::MAX))
+                    let bucket = self.index.bucket(bucket_idx).read();
+                    let res = bucket
+                        .range((inode_id, first)..=(inode_id, u64::MAX))
                         .next()
                         .map(|(key, page)| (key.1, page.clone()));
                     res
@@ -2254,13 +2482,6 @@ impl GlobalPageCache {
             let mut done_all = false;
 
             {
-                let Some(mut cache_index) = self.index.try_write() else {
-                    return (reclaimed, true);
-                };
-                let Some(mut lru) = self.lru.try_lock() else {
-                    return (reclaimed, true);
-                };
-
                 let want = (nr_to_reclaim - reclaimed).min(BATCH_CAP);
                 let mut evict_keys = [(0u64, 0u64); BATCH_CAP];
                 let mut evict_low_breach = [0u64; BATCH_CAP];
@@ -2269,13 +2490,19 @@ impl GlobalPageCache {
                 let mut hit_budget_or_want = false;
 
                 while cursor_bucket < PAGE_CACHE_INDEX_BUCKETS {
+                    let Some(mut bucket) = self.index.bucket(cursor_bucket).try_write() else {
+                        return (reclaimed, true);
+                    };
+                    let Some(mut lru) = self.lru.try_lock() else {
+                        return (reclaimed, true);
+                    };
+
                     let lower = match cursor_key {
                         Some(k) => Bound::Excluded(k),
                         None => Bound::Unbounded,
                     };
-                    for (&key, page) in
-                        cache_index.bucket_range(cursor_bucket, (lower, Bound::Unbounded))
-                    {
+                    let mut bucket_evict_start = evict_len;
+                    for (&key, page) in bucket.range((lower, Bound::Unbounded)) {
                         if examined >= LOCK_HOLD_SCAN_BUDGET || evict_len >= want {
                             hit_budget_or_want = true;
                             break;
@@ -2283,7 +2510,7 @@ impl GlobalPageCache {
                         cursor_key = Some(key);
                         examined += 1;
                         // Skip nodes currently detached by an in-flight blocking
-                        // shrinker (between `detach()` and `index.write()`): such a
+                        // shrinker (between `detach()` and `bucket.write()`): such a
                         // page still has strong_count == 2 (index + shrinker stack),
                         // so only its owning shrinker may remove/release its slot.
                         let lru_idx = page.lru_index.load(Ordering::Acquire);
@@ -2312,6 +2539,36 @@ impl GlobalPageCache {
                             evict_len += 1;
                         }
                     }
+
+                    let mut removed_in_bucket = false;
+                    while bucket_evict_start < evict_len {
+                        let key = evict_keys[bucket_evict_start];
+                        if let Some(indexed_arc) = bucket.remove(&key) {
+                            self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+                            self.index.pfn_remove(indexed_arc.pfn(), key);
+                            let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
+                            let lru_arc = lru.remove(lru_idx);
+                            debug_assert!(lru_arc.is_some());
+                            lru.workingset.record_eviction(
+                                indexed_arc.inode_id,
+                                indexed_arc.index,
+                                indexed_arc.owner_cgroup_id,
+                            );
+                            batch[batch_len] = Some((indexed_arc, lru_arc));
+                            batch_len += 1;
+                            removed_in_bucket = true;
+                        } else {
+                            evict_low_breach[bucket_evict_start] = 0;
+                        }
+                        bucket_evict_start += 1;
+                    }
+                    if removed_in_bucket {
+                        lru.reset_sweep();
+                        self.sync_lru_counts(&lru);
+                    }
+                    drop(lru);
+                    drop(bucket);
+
                     if hit_budget_or_want {
                         break;
                     }
@@ -2321,31 +2578,6 @@ impl GlobalPageCache {
                 if !hit_budget_or_want {
                     done_all = true;
                 }
-
-                for i in 0..evict_len {
-                    let key = evict_keys[i];
-                    if let Some(indexed_arc) = cache_index.remove(&key) {
-                        let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
-                        let lru_arc = lru.remove(lru_idx);
-                        debug_assert!(lru_arc.is_some());
-                        lru.workingset.record_eviction(
-                            indexed_arc.inode_id,
-                            indexed_arc.index,
-                            indexed_arc.owner_cgroup_id,
-                        );
-                        batch[batch_len] = Some((indexed_arc, lru_arc));
-                        batch_len += 1;
-                    } else {
-                        evict_low_breach[i] = 0;
-                    }
-                }
-
-                if batch_len > 0 {
-                    lru.reset_sweep();
-                    self.sync_lru_counts(&lru);
-                }
-                drop(lru);
-                drop(cache_index);
                 for &cg_id in evict_low_breach.iter().take(evict_len) {
                     if cg_id != 0 {
                         self.notify_memcg_low_breach(cg_id);
@@ -2471,22 +2703,42 @@ impl GlobalPageCache {
     }
 
     /// Check whether `pfn` currently belongs to a clean, `Uptodate`, unpinned
-    /// resident `PageCacheEntry` that `kcompactd0` can migrate in place.
+    /// resident `PageCacheEntry` that `kcompactd0` can migrate in place (O(1)
+    /// via the sharded PFN reverse lookup table).
     pub fn is_clean_migratable_pfn(&self, pfn: u64) -> bool {
         if pfn == 0 || self.nr_pages.load(Ordering::Relaxed) == 0 {
             return false;
         }
-        let Some(index) = self.index.try_read() else {
-            return false;
+        let check_entry = |page: &Arc<PageCacheEntry>| -> bool {
+            page.pfn() == pfn
+                && page.lru_index.load(Ordering::Acquire) != u64::MAX
+                && Arc::strong_count(page) == 2
+                && page.refcount() == 0
+                && !page.is_dirty()
+                && page.state() == PageState::Uptodate
+                && page.io_lock.try_lock().is_some()
         };
-        for (_, page) in index.iter() {
-            if page.pfn() == pfn {
-                return page.lru_index.load(Ordering::Acquire) != u64::MAX
-                    && Arc::strong_count(page) == 2
-                    && page.refcount() == 0
-                    && !page.is_dirty()
-                    && page.state() == PageState::Uptodate
-                    && page.io_lock.try_lock().is_some();
+        if let Some(Some(key)) = self.index.try_lookup_pfn(pfn) {
+            let Some(bucket) = self.index.bucket_for(key).try_read() else {
+                return false;
+            };
+            if let Some(page) = bucket.get(&key) {
+                return check_entry(page);
+            }
+            return false;
+        }
+        if !self.index.pfn_index_incomplete.load(Ordering::Acquire) {
+            return false;
+        }
+        // Slow fallback only if an earlier OOM left the PFN side-table incomplete.
+        for b in 0..PAGE_CACHE_INDEX_BUCKETS {
+            let Some(bucket) = self.index.bucket(b).try_read() else {
+                continue;
+            };
+            for (_, page) in bucket.iter() {
+                if page.pfn() == pfn {
+                    return check_entry(page);
+                }
             }
         }
         false
@@ -2494,7 +2746,7 @@ impl GlobalPageCache {
 
     /// Migrate a clean, unpinned `PageCacheEntry` backing `src_pfn` to `dst_pfn`
     /// using `copy_fn(src_pfn, dst_pfn)` to copy the 4 KiB contents while holding
-    /// exclusive index + LRU + page I/O locks so no concurrent reader, writer,
+    /// exclusive bucket + LRU + page I/O locks so no concurrent reader, writer,
     /// `mmap`, or shrinker can observe a torn frame or old PFN.
     ///
     /// Returns `true` iff ownership of `dst_pfn` transferred into the
@@ -2510,26 +2762,30 @@ impl GlobalPageCache {
         if self.nr_pages.load(Ordering::Relaxed) == 0 {
             return false;
         }
-        // Phase 1: locate candidate key under shared read lock (avoid scanning under write lock).
-        let candidate_key = {
-            let index = self.index.read();
-            let mut found = None;
-            for (&key, page) in index.iter() {
-                if page.pfn() == src_pfn {
-                    found = Some(key);
-                    break;
+        // Phase 1: O(1) lookup via sharded PFN reverse table (falling back to
+        // per-bucket scan only if an earlier OOM marked the table incomplete).
+        let candidate_key = self.index.lookup_pfn(src_pfn).or_else(|| {
+            if !self.index.pfn_index_incomplete.load(Ordering::Acquire) {
+                return None;
+            }
+            for b in 0..PAGE_CACHE_INDEX_BUCKETS {
+                let bucket = self.index.bucket(b).read();
+                for (&key, page) in bucket.iter() {
+                    if page.pfn() == src_pfn {
+                        return Some(key);
+                    }
                 }
             }
-            found
-        };
+            None
+        });
         let Some(key) = candidate_key else {
             return false;
         };
 
-        // Phase 2: canonical `index.write() -> lru.lock() -> page.io_lock.try_lock()`
+        // Phase 2: canonical `bucket.write() -> lru.lock() -> page.io_lock.try_lock()`
         // guarantees zero concurrent readers/mmaps/shrinkers hold an external Arc.
-        let cache_index = self.index.write();
-        let Some(page) = cache_index.get(&key) else {
+        let bucket = self.index.bucket_for(key).write();
+        let Some(page) = bucket.get(&key) else {
             return false;
         };
         if page.pfn() != src_pfn {
@@ -2559,9 +2815,10 @@ impl GlobalPageCache {
             return false;
         }
         page.pfn.store(dst_pfn, Ordering::Release);
+        self.index.pfn_migrate(src_pfn, dst_pfn, key);
         drop(_io);
         drop(lru);
-        drop(cache_index);
+        drop(bucket);
         true
     }
 
@@ -2645,16 +2902,14 @@ impl GlobalPageCache {
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
             // Phase 1 & 2 lock acquisition:
-            // - On the nonblocking reclaim path, acquire `index.try_write()` then
-            //   `lru.try_lock()` (canonical `index -> lru` order) BEFORE detaching
-            //   so lock contention never disturbs LRU order.
-            // - On the blocking admission path, detach under `lru.lock()`, release
-            //   `lru`, then wait for `index.write()`.
-            let (mut cache_index, detached_idx, page, was_active) = if nonblocking {
-                let Some(cache_index) = self.index.try_write() else {
-                    contended = true;
-                    break;
-                };
+            // - On the nonblocking reclaim path, acquire `lru.try_lock()`, pick
+            //   the candidate, then nonblockingly `try_write()` the target index
+            //   bucket while retaining `lru` (zero blocking `self.lru.lock()`
+            //   and deadlock-free via `try_write`). If the bucket is contended,
+            //   restore the detached node in place before dropping `lru`.
+            // - On the blocking admission path, detach under `lru.lock()`, drop
+            //   `lru`, then lock the target bucket in canonical `bucket -> lru` order.
+            let (mut bucket, mut held_lru, detached_idx, page, was_active) = if nonblocking {
                 let Some(mut lru) = self.lru.try_lock() else {
                     contended = true;
                     break;
@@ -2684,8 +2939,20 @@ impl GlobalPageCache {
                 let Some((detached_idx, page, was_active)) = cand else {
                     break;
                 };
-                drop(lru);
-                (cache_index, detached_idx, page, was_active)
+                let Some(bucket) = self
+                    .index
+                    .bucket_for((page.inode_id, page.index))
+                    .try_write()
+                else {
+                    lru.restore_detached_tail_to(detached_idx, page, was_active);
+                    if persist_sweep {
+                        lru.sweep_remaining = lru.sweep_remaining.saturating_add(1);
+                    }
+                    self.sync_lru_counts(&lru);
+                    contended = true;
+                    break;
+                };
+                (bucket, Some(lru), detached_idx, page, was_active)
             } else {
                 let (cand, extra_scanned, extra_promoted, hit_exhausted) = {
                     let mut lru = self.lru.lock();
@@ -2712,10 +2979,11 @@ impl GlobalPageCache {
                 let Some((detached_idx, page, was_active)) = cand else {
                     break;
                 };
-                (self.index.write(), detached_idx, page, was_active)
+                let bucket = self.index.bucket_for((page.inode_id, page.index)).write();
+                (bucket, None, detached_idx, page, was_active)
             };
             scanned = scanned.saturating_add(1);
-            let still_indexed = cache_index
+            let still_indexed = bucket
                 .get(&(page.inode_id, page.index))
                 .map(|indexed| Arc::ptr_eq(indexed, &page))
                 .unwrap_or(false);
@@ -2723,11 +2991,11 @@ impl GlobalPageCache {
             if !still_indexed {
                 // A concurrent explicit removal won the race and performed all
                 // accounting. Never remove a newer same-key page by key alone.
-                let mut lru = self.lru.lock();
+                let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
                 lru.recycle_detached(detached_idx);
                 self.sync_lru_counts(&lru);
                 drop(lru);
-                drop(cache_index);
+                drop(bucket);
                 continue;
             }
 
@@ -2746,14 +3014,14 @@ impl GlobalPageCache {
                 _ => false,
             };
             if !owner_matches || blocked_by_prot || !PageCacheEntry::can_reclaim(&page) {
-                // Keep index -> LRU order while restoring the reserved node so
+                // Keep bucket -> LRU order while restoring the reserved node so
                 // explicit removal cannot detach the index entry between
                 // validation and publication. No allocation can occur here.
-                let mut lru = self.lru.lock();
+                let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
                 lru.restore_detached_to(detached_idx, page, was_active);
                 self.sync_lru_counts(&lru);
                 drop(lru);
-                drop(cache_index);
+                drop(bucket);
                 continue;
             }
 
@@ -2765,10 +3033,15 @@ impl GlobalPageCache {
             let evict_inode = page.inode_id;
             let evict_index = page.index;
             let evict_cgroup = page.owner_cgroup_id;
+            let evict_pfn = page.pfn();
 
-            let removed = cache_index.remove(&(evict_inode, evict_index));
+            let removed = bucket.remove(&(evict_inode, evict_index));
             debug_assert!(removed.is_some());
-            let mut lru = self.lru.lock();
+            if removed.is_some() {
+                self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+                self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
+            }
+            let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
             lru.recycle_detached(detached_idx);
             lru.workingset
                 .record_eviction(evict_inode, evict_index, evict_cgroup);
@@ -2782,7 +3055,7 @@ impl GlobalPageCache {
             local_owner_active_cleared_ref = false;
             local_owner_active_second_pass = false;
             drop(lru);
-            drop(cache_index);
+            drop(bucket);
 
             if breached_low_cgroup != 0 {
                 self.notify_memcg_low_breach(breached_low_cgroup);
@@ -3089,7 +3362,7 @@ impl GlobalPageCache {
     }
 
     pub fn stats(&self) -> PageCacheStats {
-        let index_capacity = self.index.read().capacity() as u64;
+        let index_capacity = self.index.capacity() as u64;
         PageCacheStats {
             nr_pages: self.nr_pages.load(Ordering::Relaxed),
             nr_dirty: self.nr_dirty.load(Ordering::Relaxed),
@@ -4610,7 +4883,7 @@ pub fn run_page_cache_policy_self_test() {
         )
         .expect("admission while old LRU node is reserved");
 
-        let cache_index = cache.index.write();
+        let cache_index = cache.index.bucket_for((14, 0)).write();
         assert!(cache_index
             .get(&(14, 0))
             .map(|indexed| Arc::ptr_eq(indexed, &detached_page))
@@ -4937,10 +5210,10 @@ mod tests {
         hot.set_state(PageState::Uptodate);
         drop(hot);
 
-        // Holding `index.read()` simulates a concurrent lookup on another CPU:
-        // nonblocking reclaim must report `contended = true` WITHOUT disturbing
-        // LRU order (cold page 0 must stay at the tail behind hot page 1).
-        let index_reader = cache.index.read();
+        // Holding the target bucket's `read()` simulates a concurrent lookup on
+        // another CPU: nonblocking reclaim must report `contended = true`
+        // WITHOUT disturbing LRU order (cold page 0 must stay at the tail behind hot page 1).
+        let index_reader = cache.index.bucket_for((108, 0)).read();
         assert_eq!(cache.shrink_nonblocking(1), (0, true));
         drop(index_reader);
 
@@ -5783,5 +6056,42 @@ mod tests {
             cache.sync_lru_counts(&lru);
         }
         assert_eq!(cache.active_inactive_counts(), (0, 1));
+    }
+
+    #[test]
+    fn pfn_reverse_index_tracks_insert_migrate_and_evict() {
+        let cache = GlobalPageCache::new(16);
+        let inode = 0x8800_0001;
+        let src_pfn = 0x4100u64;
+        let dst_pfn = 0x4200u64;
+
+        let p = find_or_create_page_in(
+            &cache,
+            inode,
+            3,
+            0,
+            |_, _| true,
+            |_, _| {},
+            || Some(src_pfn),
+        )
+        .expect("insert page");
+        p.set_state(PageState::Uptodate);
+        drop(p);
+
+        assert!(cache.is_clean_migratable_pfn(src_pfn));
+        assert!(!cache.is_clean_migratable_pfn(dst_pfn));
+
+        assert!(
+            cache.migrate_clean_page_frame_with(src_pfn, dst_pfn, |s, d| {
+                assert_eq!((s, d), (src_pfn, dst_pfn));
+                true
+            })
+        );
+        assert!(!cache.is_clean_migratable_pfn(src_pfn));
+        assert!(cache.is_clean_migratable_pfn(dst_pfn));
+
+        assert!(cache.remove_from_cache(inode, 3));
+        assert!(!cache.is_clean_migratable_pfn(dst_pfn));
+        assert_eq!(cache.stats().nr_pages, 0);
     }
 }

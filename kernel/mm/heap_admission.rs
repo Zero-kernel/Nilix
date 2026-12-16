@@ -706,8 +706,19 @@ impl CachePaddedOwnerKey {
 }
 
 #[cfg(not(feature = "host_harness"))]
-static CURRENT_OWNERS: [spin::Mutex<Option<Arc<HeapOwner>>>; cpu_local::MAX_CPUS] =
-    [const { spin::Mutex::new(None) }; cpu_local::MAX_CPUS];
+#[repr(align(64))]
+struct CachePaddedOwnerSlot(spin::Mutex<Option<Arc<HeapOwner>>>);
+
+#[cfg(not(feature = "host_harness"))]
+impl CachePaddedOwnerSlot {
+    const fn new() -> Self {
+        Self(spin::Mutex::new(None))
+    }
+}
+
+#[cfg(not(feature = "host_harness"))]
+static CURRENT_OWNERS: [CachePaddedOwnerSlot; cpu_local::MAX_CPUS] =
+    [const { CachePaddedOwnerSlot::new() }; cpu_local::MAX_CPUS];
 
 #[cfg(not(feature = "host_harness"))]
 static CURRENT_OWNER_KEYS: [CachePaddedOwnerKey; cpu_local::MAX_CPUS] =
@@ -724,7 +735,7 @@ fn with_owner_slot<R>(f: impl FnOnce(&spin::Mutex<Option<Arc<HeapOwner>>>) -> R)
     #[cfg(not(feature = "host_harness"))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
-            f(&CURRENT_OWNERS[cpu_local::current_cpu_id()])
+            f(&CURRENT_OWNERS[cpu_local::current_cpu_id()].0)
         })
     }
 }
