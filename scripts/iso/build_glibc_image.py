@@ -1657,6 +1657,7 @@ def _configure_glibc_rootfs(
             "export XDG_SEAT=seat0\n"
             "export XDG_VTNR=1\n"
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
+            "export PYTHONDONTWRITEBYTECODE=1\n"
             "export TZ=\"${TZ:-UTC}\"\n"
             'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /root/.config /root/.local/share /root/.cache\n'
             'chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp /tmp/.X11-unix\n'
@@ -1676,7 +1677,7 @@ def _configure_glibc_rootfs(
             "/usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
             "LPID=$!\n"
             "i=0\n"
-            "while [ \"$i\" -lt 30 ]; do\n"
+            "while [ \"$i\" -lt 100 ]; do\n"
             "    grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null && break\n"
             "    sleep 0.2; i=$((i + 1))\n"
             "done\n"
