@@ -741,6 +741,8 @@ pub fn run_ext2_mutation_scratch_self_test() {
             orphan_lock: Mutex::new(()),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
+            has_journal: AtomicBool::new(false),
+            journal_unflushed: AtomicBool::new(false),
             resize_reserved_blocks: RwLock::new(Vec::new()),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
@@ -756,6 +758,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
             nojournal: false,
+            async_commit: false,
             _mount_lease: None,
         })
         .expect("trace ext2 filesystem");
@@ -5034,12 +5037,14 @@ impl MetadataBlockCache {
 /// Minimum cap on buffered dirty 4 KiB pages across a mounted `Ext2Fs` (512 KiB,
 /// active on <=256 MiB machines). On larger RAM machines N3.1c scales the live
 /// cap proportionally with `runtime_page_cache_max_pages() / 4` up to
-/// `MAX_DIRTY_PAGES_PER_FS_MAX` (4 MiB) so dirty writeback pressure tracks RAM.
+/// `MAX_DIRTY_PAGES_PER_FS_MAX` (16 MiB) so dirty writeback pressure tracks RAM.
 const MAX_DIRTY_PAGES_PER_FS: usize = 128;
-/// Upper ceiling on buffered dirty 4 KiB pages across a mounted `Ext2Fs` (4 MiB).
-const MAX_DIRTY_PAGES_PER_FS_MAX: usize = 1024;
+/// Upper ceiling on buffered dirty 4 KiB pages across a mounted `Ext2Fs` (16 MiB).
+const MAX_DIRTY_PAGES_PER_FS_MAX: usize = 4096;
 /// Hard cap on simultaneously pinned dirty inodes per `Ext2Fs`.
-const MAX_DIRTY_INODES_PER_FS: usize = 32;
+const MAX_DIRTY_INODES_PER_FS: usize = 128;
+/// Stack-allocated batch size per dirty-inode flush pass (keeps stack frames tiny).
+const DIRTY_INODE_FLUSH_BATCH: usize = 32;
 
 struct Ext2DirtyPage {
     block_index: u32,
@@ -6415,6 +6420,8 @@ pub fn run_ext2_inode_cache_self_test() {
         orphan_lock: Mutex::new(()),
         meta_lock: Mutex::new(()),
         journal: Mutex::new(None),
+        has_journal: AtomicBool::new(false),
+        journal_unflushed: AtomicBool::new(false),
         resize_reserved_blocks: RwLock::new(Vec::new()),
         io_faulted: AtomicBool::new(false),
         namespace_links_verified: AtomicBool::new(false),
@@ -6430,6 +6437,7 @@ pub fn run_ext2_inode_cache_self_test() {
         group_desc_size: size_of::<Ext2GroupDesc>(),
         nobarrier: false,
         nojournal: false,
+        async_commit: false,
         _mount_lease: None,
     })
     .expect("synthetic ext2 filesystem");
@@ -8537,9 +8545,10 @@ impl Drop for BlockMountLease {
 ///
 /// Defaults preserve full JBD2 ordered-data journaling with per-transaction
 /// hardware flush barriers. Callers with `CAP_SYS_ADMIN` may opt into
-/// `nobarrier` (`barrier=0`) and/or `nojournal` (`noload`) for bulk installation
-/// onto freshly formatted media; explicit `sync()`/`umount()` still flushes all
-/// metadata home blocks and issues a real hardware durability barrier.
+/// `nobarrier` (`barrier=0`), `nojournal` (`noload`), or Linux-parity
+/// `journal_async_commit` (`async_commit`); explicit `fsync()`/`fdatasync()`/
+/// `sync()`/`umount()` and journal checkpoints always issue real hardware
+/// durability barriers.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ext2MountOptions {
     /// Skip intermediate per-transaction hardware flush barriers (`barrier=0` / `nobarrier`).
@@ -8548,6 +8557,12 @@ pub struct Ext2MountOptions {
     /// coalescing metadata post-images in `pending_checkpoint` and flushing them
     /// directly to home blocks in sorted runs while leaving the on-disk journal clean.
     pub nojournal: bool,
+    /// Linux `ext4` `journal_async_commit`: elide per-syscall hardware flush
+    /// barriers on SHA-256-authenticated delayed-checkpoint JBD2 transactions
+    /// (preserving `data=ordered` pre-commit flushes for data-allocating writes).
+    /// Every `fsync()`/`fdatasync()`/`sync()`/`umount()` and pre-checkpoint
+    /// boundary still issues a real hardware `VIRTIO_BLK_T_FLUSH` barrier.
+    pub async_commit: bool,
 }
 
 /// Ext2 filesystem instance
@@ -8578,6 +8593,12 @@ pub struct Ext2Fs {
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
     /// data write may begin without a redo-log transaction for its inode home.
     journal: Mutex<Option<Ext2Journal>>,
+    /// Lock-free mirror of `journal.is_some()` so RAM-buffered writes and
+    /// read-only fast checks never contend on `journal.lock()`.
+    has_journal: AtomicBool,
+    /// Set whenever `async_commit` elides a per-transaction device flush barrier;
+    /// cleared on the next explicit `fsync`/`fdatasync`/`sync`/checkpoint flush.
+    journal_unflushed: AtomicBool,
     /// Validated block set owned by the resize inode (including its indirect
     /// mapping nodes). These remain reserved even if a corrupt block bitmap
     /// advertises them as free.
@@ -8622,6 +8643,10 @@ pub struct Ext2Fs {
     /// Bypass JBD2 journal ring writes on a clean filesystem (`-o nojournal` / `noload`),
     /// coalescing dirty metadata in `pending_checkpoint` and flushing directly to home blocks.
     nojournal: bool,
+    /// Linux `ext4` `journal_async_commit`: elide per-syscall device flushes on
+    /// SHA-256-authenticated delayed JBD2 transactions; flush durably on
+    /// `fsync`/`fdatasync`/`sync`/checkpoint/`umount`.
+    async_commit: bool,
     /// Exclusive mount lease on the backing block device (prevents double-mount
     /// split-brain corruption; released on Drop).
     _mount_lease: Option<BlockMountLease>,
@@ -8772,6 +8797,8 @@ impl Ext2Fs {
             orphan_lock: Mutex::new(()),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
+            has_journal: AtomicBool::new(false),
+            journal_unflushed: AtomicBool::new(false),
             resize_reserved_blocks: RwLock::new(Vec::new()),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
@@ -8787,6 +8814,7 @@ impl Ext2Fs {
             group_desc_size,
             nobarrier: opts.nobarrier,
             nojournal: opts.nojournal,
+            async_commit: opts.async_commit,
             _mount_lease: Some(mount_lease),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -9050,6 +9078,7 @@ impl Ext2Fs {
                 )?;
                 self.mapping_bytes.store(mapping_bytes, Ordering::Release);
                 *self.journal.lock() = Some(journal);
+                self.has_journal.store(true, Ordering::Release);
                 return Ok(());
             }
             let plan = if txs.is_empty() {
@@ -9147,6 +9176,7 @@ impl Ext2Fs {
             self.namespace_links_verified
                 .store(links_verified, Ordering::Release);
             *self.journal.lock() = Some(journal);
+            self.has_journal.store(true, Ordering::Release);
             return Ok(());
         }
 
@@ -9166,6 +9196,7 @@ impl Ext2Fs {
         self.namespace_links_verified
             .store(links_verified, Ordering::Release);
         *self.journal.lock() = Some(journal);
+        self.has_journal.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -14563,12 +14594,14 @@ impl Ext2Fs {
         self.dev.flush().map_err(|_| FsError::Io)
     }
 
-    /// Intermediate per-transaction durability barrier, elided only when the
-    /// mount explicitly requested `-o nobarrier` / `barrier=0`. Explicit
-    /// `sync()`, `shutdown_sync()`, and `Drop` always issue a real device flush.
+    /// Intermediate per-transaction durability barrier, elided when the mount
+    /// opted into `-o nobarrier` (`barrier=0`) or Linux-parity `journal_async_commit`
+    /// (`async_commit`). Explicit `fsync()`/`fdatasync()`/`sync()`/`O_SYNC`/
+    /// `shutdown_sync()`/`Drop` always issue a real hardware device flush barrier.
     #[inline]
     fn flush_tx_barrier(&self) -> Result<(), FsError> {
-        if self.nobarrier {
+        if self.nobarrier || self.async_commit {
+            self.journal_unflushed.store(true, Ordering::Release);
             return Ok(());
         }
         self.flush_device()
@@ -17653,19 +17686,25 @@ impl Ext2Fs {
     fn flush_all_dirty_inodes(&self) -> Result<bool, FsError> {
         let mut flushed_tx = false;
         loop {
-            let mut snapshot: [Option<Arc<Ext2Inode>>; MAX_DIRTY_INODES_PER_FS] =
-                [const { None }; MAX_DIRTY_INODES_PER_FS];
+            let mut snapshot: [Option<Arc<Ext2Inode>>; DIRTY_INODE_FLUSH_BATCH] =
+                [const { None }; DIRTY_INODE_FLUSH_BATCH];
             let mut count = 0usize;
             let mut skipped_claimed = false;
+            let mut more_unclaimed = false;
             {
                 let dirty = self.dirty_inodes.lock();
-                for entry in dirty.iter().take(MAX_DIRTY_INODES_PER_FS) {
+                for entry in dirty.iter() {
                     if entry.claiming_unlink {
                         skipped_claimed = true;
                         continue;
                     }
-                    snapshot[count] = Some(entry.inode.clone());
-                    count += 1;
+                    if count < DIRTY_INODE_FLUSH_BATCH {
+                        snapshot[count] = Some(entry.inode.clone());
+                        count += 1;
+                    } else {
+                        more_unclaimed = true;
+                        break;
+                    }
                 }
             }
             for slot in snapshot.iter_mut().take(count) {
@@ -17674,6 +17713,9 @@ impl Ext2Fs {
                         flushed_tx = true;
                     }
                 }
+            }
+            if more_unclaimed {
+                continue;
             }
             if !skipped_claimed {
                 return Ok(flushed_tx);
@@ -17694,7 +17736,7 @@ impl Drop for Ext2Fs {
             let _ = self.flush_all_dirty_inodes();
             let _ = self.checkpoint_pending_journal_locked();
             let _ = self.flush_volatile_journal_clear();
-            if self.nobarrier || self.nojournal {
+            if self.nobarrier || self.nojournal || self.async_commit {
                 let _ = self.flush_with_retry();
             }
         }
@@ -17707,6 +17749,18 @@ impl Ext2Fs {
     /// reachable through existing handles, but cannot be loaded through a stale
     /// directory entry. The atomic flag avoids taking raw after meta_lock.
     fn load_inode(self: &Arc<Self>, ino: u32) -> Result<Arc<Ext2Inode>, FsError> {
+        self.ensure_io_healthy()?;
+        // Lock-free cache-hit fast path: an already-live `Arc<Ext2Inode>` in
+        // `inode_cache` cannot be reallocated until dropped, and `unlinked` is
+        // monotonically published with Release ordering after unlink commits.
+        // Avoiding `meta_lock` on cache hits prevents open/stat/lookup from
+        // blocking behind concurrent journal commits or disk flush barriers.
+        if let Some(cached) = self.inode_cache.get(ino) {
+            if cached.unlinked.load(Ordering::Acquire) {
+                return Err(FsError::NotFound);
+            }
+            return Ok(cached);
+        }
         let _meta = self.meta_lock.lock();
         self.ensure_io_healthy()?;
         let cached = self.inode_cache.get_or_try_insert_with(ino, || {
@@ -18670,8 +18724,9 @@ impl FileSystem for Ext2Fs {
         // all written data and metadata are already stable on media. Under
         // `nobarrier`/`nojournal`, intermediate barriers were elided, so always
         // issue a real ST-K4 durability barrier here.
-        if self.nobarrier || self.nojournal || (!flushed_tx && !checkpointed) {
+        if self.nobarrier || self.nojournal || self.async_commit || (!flushed_tx && !checkpointed) {
             self.flush_with_retry()?;
+            self.journal_unflushed.store(false, Ordering::Release);
         }
         // A concurrent writer may have poisoned the mount during the barrier.
         self.ensure_io_healthy()
@@ -18681,8 +18736,9 @@ impl FileSystem for Ext2Fs {
         self.sync()?;
         self.checkpoint_pending_journal_locked()?;
         self.flush_volatile_journal_clear()?;
-        if self.nobarrier || self.nojournal {
+        if self.nobarrier || self.nojournal || self.async_commit {
             self.flush_with_retry()?;
+            self.journal_unflushed.store(false, Ordering::Release);
         }
         self.ensure_io_healthy()
     }
@@ -18695,8 +18751,8 @@ impl FileSystem for Ext2Fs {
         {
             return 0;
         }
-        let mut snapshot: [Option<Arc<Ext2Inode>>; MAX_DIRTY_INODES_PER_FS] =
-            [const { None }; MAX_DIRTY_INODES_PER_FS];
+        let mut snapshot: [Option<Arc<Ext2Inode>>; DIRTY_INODE_FLUSH_BATCH] =
+            [const { None }; DIRTY_INODE_FLUSH_BATCH];
         let mut count = 0usize;
         {
             let dirty_guard = if nonblocking {
@@ -18708,7 +18764,7 @@ impl FileSystem for Ext2Fs {
             } else {
                 self.dirty_inodes.lock()
             };
-            for entry in dirty_guard.iter().take(MAX_DIRTY_INODES_PER_FS) {
+            for entry in dirty_guard.iter().take(DIRTY_INODE_FLUSH_BATCH) {
                 if entry.claiming_unlink {
                     continue;
                 }
@@ -19349,8 +19405,7 @@ impl Ext2Inode {
     pub fn uses_internal_journal(&self) -> Result<bool, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
-        let journaled = fs.journal.lock().is_some();
-        Ok(journaled)
+        Ok(fs.has_journal.load(Ordering::Acquire))
     }
 
     /// Check if this is a directory
@@ -20632,7 +20687,7 @@ impl Ext2Inode {
         if self.ino == journal_inum {
             return Err(FsError::PermDenied);
         }
-        if fs.journal.lock().is_none() {
+        if !fs.has_journal.load(Ordering::Acquire) {
             return Err(FsError::ReadOnly);
         }
         // Flush pending buffered writeback BEFORE committing setattr so a later
@@ -20752,7 +20807,7 @@ impl Ext2Inode {
             if self.ino == journal_inum {
                 return Err(FsError::PermDenied);
             }
-            if fs.journal.lock().is_none() {
+            if !fs.has_journal.load(Ordering::Acquire) {
                 return Err(FsError::ReadOnly);
             }
             fs.check_tree_size(&raw_guard, new_size)?;
@@ -21616,8 +21671,9 @@ impl Ext2Inode {
             return Err(FsError::Io);
         }
         let flushed_tx = self.flush_dirty_to_disk_with_fs_mode(&fs, data_only)?;
-        if fs.nobarrier || fs.nojournal || !flushed_tx {
+        if fs.nobarrier || fs.nojournal || fs.async_commit || !flushed_tx {
             fs.flush_with_retry()?;
+            fs.journal_unflushed.store(false, Ordering::Release);
         }
         fs.ensure_io_healthy()
     }
@@ -21795,7 +21851,7 @@ impl Ext2Inode {
                 if self.ino == journal_inum {
                     return Err(FsError::PermDenied);
                 }
-                if fs.journal.lock().is_none() {
+                if !fs.has_journal.load(Ordering::Acquire) {
                     return Err(FsError::ReadOnly);
                 }
             }
@@ -24061,7 +24117,7 @@ impl Inode for Ext2Inode {
         if fs.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        if fs.journal.lock().is_none() {
+        if !fs.has_journal.load(Ordering::Acquire) {
             return Err(FsError::ReadOnly);
         }
         {
@@ -24220,6 +24276,8 @@ mod barrier_tests {
             orphan_lock: Mutex::new(()),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
+            has_journal: AtomicBool::new(false),
+            journal_unflushed: AtomicBool::new(false),
             resize_reserved_blocks: RwLock::new(Vec::new()),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
@@ -24235,6 +24293,7 @@ mod barrier_tests {
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
             nojournal: false,
+            async_commit: false,
             _mount_lease: None,
         })
         .expect("synthetic ext2 filesystem");
@@ -26575,6 +26634,7 @@ mod ext2_fastpath_tests {
         let opts = Ext2MountOptions {
             nobarrier: true,
             nojournal: true,
+            async_commit: false,
         };
         let fs = Ext2Fs::mount_with_options(dev.clone(), lease_key, 0, opts)
             .expect("mount clean ext3 with nojournal+nobarrier");
@@ -26699,5 +26759,60 @@ mod ext2_fastpath_tests {
         let mut out = [0u8; BLK];
         assert_eq!(rec_file.read_at(0, &mut out), Ok(BLK));
         assert_eq!(out, updated);
+    }
+
+    #[test]
+    fn ext3_async_commit_elides_metadata_flushes_and_preserves_fsync_crash_recovery() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+        let opts = Ext2MountOptions {
+            async_commit: true,
+            ..Ext2MountOptions::default()
+        };
+        let fs = Ext2Fs::mount_with_options(dev.clone(), lease_key, 0, opts).unwrap();
+        let root = fs.root_inode();
+        // Ordinary metadata creation + buffered write under `async_commit` must
+        // elide per-syscall device flush barriers (Linux ext4 journal_async_commit).
+        dev.flushes.store(0, Ordering::SeqCst);
+        let child = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.create(&root, "async.dat", FileMode::regular(0o644), &ctx)
+                .expect("create async.dat")
+        };
+        assert_eq!(
+            dev.flushes.load(Ordering::SeqCst),
+            0,
+            "async_commit FileCreate must not issue synchronous device flushes"
+        );
+        let payload = [0x42u8; BLK];
+        let ext2_child = child
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .expect("ext2 inode");
+        assert_eq!(ext2_child.write_buffered_at(0, &payload), Ok(BLK));
+        assert_eq!(dev.flushes.load(Ordering::SeqCst), 0);
+
+        // Explicit fsync() must issue a real durability barrier (ordered-data
+        // flush + post-commit durability flush) so power loss right after
+        // fsync() recovers both the newly created directory entry and payload.
+        assert_eq!(ext2_child.sync_inode_impl(false), Ok(()));
+        assert!(
+            dev.flushes.load(Ordering::SeqCst) >= 1,
+            "fsync under async_commit must issue a real device flush barrier"
+        );
+
+        let snap = dev.durable_snapshot();
+        let rec_dev = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+        let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+        let rec_root = rec_fs.root_inode();
+        let rec_child = rec_fs
+            .lookup(&rec_root, "async.dat")
+            .expect("recovered async.dat");
+        let mut out = [0u8; BLK];
+        assert_eq!(rec_child.read_at(0, &mut out), Ok(BLK));
+        assert_eq!(out, payload);
     }
 }

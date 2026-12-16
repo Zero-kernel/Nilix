@@ -1024,6 +1024,15 @@ impl GroTable {
             }
         }
     }
+
+    /// Clear any held flow slots and reset the merged-segment counter so the
+    /// table can be reused across devices/polls without stack reallocation.
+    pub fn reset(&mut self) {
+        for slot_opt in &mut self.slots {
+            let _ = slot_opt.take();
+        }
+        self.merged_segments = 0;
+    }
 }
 
 #[cfg(test)]
