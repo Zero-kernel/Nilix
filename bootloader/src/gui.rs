@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat as GopPixelFormat};
 use uefi::table::boot::BootServices;
 
+use crate::boot_config::BootRole;
 use crate::font8x16::FONT_8X16;
 use crate::{format_selected_components, BootConfig, MenuMode};
 
@@ -527,9 +528,35 @@ impl GuiCanvas {
                 );
             }
             MenuMode::Main | MenuMode::EditCmdline => {
-                self.draw_text(inner_x, card_y + 56, "BOOT ENTRIES", COL_TEXT_DIM, 1);
+                let mut hdr_y = card_y + 56;
+                if let Some(ref warn_msg) = cfg.warning {
+                    let banner_h = 24u32;
+                    self.fill_rect(
+                        inner_x,
+                        hdr_y.saturating_sub(2),
+                        inner_w,
+                        banner_h,
+                        COL_AMBER_BG,
+                    );
+                    self.draw_rect_outline(
+                        inner_x,
+                        hdr_y.saturating_sub(2),
+                        inner_w,
+                        banner_h,
+                        COL_AMBER_FG,
+                    );
+                    let banner_text = format!("! {}", warn_msg);
+                    self.draw_text_truncated(
+                        inner_x + 10,
+                        hdr_y + 2,
+                        inner_w.saturating_sub(20),
+                        &banner_text,
+                        COL_AMBER_FG,
+                    );
+                    hdr_y += banner_h + 6;
+                }
 
-                let list_top = card_y + 76;
+                let list_top = hdr_y + 20;
                 let details_h = if mode == MenuMode::EditCmdline {
                     124u32
                 } else {
@@ -544,6 +571,34 @@ impl GuiCanvas {
                     selected + 1 - max_visible
                 } else {
                     0
+                };
+                let view_end = (view_start + max_visible).min(cfg.entries.len());
+                let scrollable = cfg.entries.len() > max_visible;
+
+                self.draw_text(inner_x, hdr_y, "BOOT ENTRIES", COL_TEXT_DIM, 1);
+                if scrollable {
+                    let range_text = format!(
+                        "Showing {}-{} of {}  (Up/Down/PgUp/PgDn)",
+                        view_start + 1,
+                        view_end,
+                        cfg.entries.len()
+                    );
+                    let rw = (range_text.len() as u32) * CHAR_W;
+                    if inner_w > rw + 120 {
+                        self.draw_text(
+                            inner_x + inner_w - rw,
+                            hdr_y,
+                            &range_text,
+                            COL_TEXT_MUTED,
+                            1,
+                        );
+                    }
+                }
+
+                let row_w = if scrollable {
+                    inner_w.saturating_sub(12)
+                } else {
+                    inner_w
                 };
 
                 for (slot, (idx, entry)) in cfg
@@ -561,7 +616,7 @@ impl GuiCanvas {
                     } else {
                         COL_ROW_BG
                     };
-                    self.fill_rect(inner_x, ry, inner_w, row_h.saturating_sub(3), row_bg);
+                    self.fill_rect(inner_x, ry, row_w, row_h.saturating_sub(3), row_bg);
                     if active {
                         self.fill_rect(
                             inner_x,
@@ -585,16 +640,43 @@ impl GuiCanvas {
                         if active { COL_BG_TOP } else { COL_PILL_DIM_FG },
                     );
                     let text_y = ry + row_h.saturating_sub(19) / 2;
-                    let badge_reserve = if entry.fs_handle.is_some() {
-                        let badge = "LOCAL DISK";
+                    let badge_spec: Option<(alloc::string::String, u32, u32)> =
+                        if entry.fs_handle.is_some() {
+                            Some((
+                                alloc::string::String::from("LOCAL DISK"),
+                                COL_INSTALLED_BG,
+                                COL_INSTALLED_FG,
+                            ))
+                        } else {
+                            match entry.role {
+                                BootRole::KnownGood => Some((
+                                    alloc::string::String::from("KNOWN GOOD"),
+                                    COL_INSTALLED_BG,
+                                    COL_INSTALLED_FG,
+                                )),
+                                BootRole::Staged => {
+                                    let label = match entry.effective_tries {
+                                        Some(t) => format!("TESTING ({})", t),
+                                        None => alloc::string::String::from("TESTING"),
+                                    };
+                                    Some((label, COL_AMBER_BG, COL_AMBER_FG))
+                                }
+                                BootRole::Recovery => Some((
+                                    alloc::string::String::from("RECOVERY"),
+                                    COL_AMBER_BG,
+                                    COL_AMBER_FG,
+                                )),
+                                BootRole::Previous => Some((
+                                    alloc::string::String::from("PREVIOUS"),
+                                    COL_PILL_DIM_BG,
+                                    COL_PILL_DIM_FG,
+                                )),
+                                _ => None,
+                            }
+                        };
+                    let badge_reserve = if let Some((badge, bg, fg)) = badge_spec {
                         let bw = (badge.len() as u32) * CHAR_W + 16;
-                        self.draw_pill(
-                            inner_x + inner_w - bw - 10,
-                            pill_y,
-                            badge,
-                            COL_INSTALLED_BG,
-                            COL_INSTALLED_FG,
-                        );
+                        self.draw_pill(inner_x + row_w - bw - 10, pill_y, &badge, bg, fg);
                         bw + 20
                     } else {
                         0
@@ -602,7 +684,7 @@ impl GuiCanvas {
                     self.draw_text_truncated(
                         inner_x + 12 + tag_w + 12,
                         text_y,
-                        inner_w.saturating_sub(tag_w + 36 + badge_reserve),
+                        row_w.saturating_sub(tag_w + 36 + badge_reserve),
                         &entry.title,
                         if active {
                             COL_TEXT_BRIGHT
@@ -610,6 +692,28 @@ impl GuiCanvas {
                             COL_TEXT_PRIMARY
                         },
                     );
+                }
+
+                // Draw vertical scrollbar track + thumb when list exceeds viewport.
+                if scrollable {
+                    let track_x = inner_x + inner_w - 6;
+                    let track_h = (max_visible as u32).saturating_mul(row_h).saturating_sub(3);
+                    if track_h > 8 {
+                        self.fill_rect(track_x, list_top, 4, track_h, COL_BAR_TRACK);
+                        let total = cfg.entries.len() as u32;
+                        let thumb_h = track_h
+                            .saturating_mul(max_visible as u32)
+                            .saturating_div(total)
+                            .clamp(16, track_h);
+                        let max_scroll =
+                            cfg.entries.len().saturating_sub(max_visible).max(1) as u32;
+                        let thumb_y = list_top
+                            + track_h
+                                .saturating_sub(thumb_h)
+                                .saturating_mul(view_start as u32)
+                                .saturating_div(max_scroll);
+                        self.fill_rect(track_x, thumb_y, 4, thumb_h, COL_ACCENT_L);
+                    }
                 }
 
                 // Details / Edit box.
@@ -775,19 +879,25 @@ impl GuiCanvas {
                 // Footer hotkeys.
                 self.fill_rect(card_x + 1, footer_y, card_w - 2, footer_h, COL_FOOTER_BG);
                 self.fill_rect(card_x + 1, footer_y, card_w - 2, 1, COL_CARD_BORDER);
+                let max_digit = cfg.entries.len().min(9);
+                let rb_hint = if cfg.known_good_index.is_some() {
+                    "   [r] Known-Good"
+                } else {
+                    ""
+                };
                 let footer_text = if mode == MenuMode::EditCmdline {
                     alloc::string::String::from(
                         "Type ASCII   [Backspace] Delete   [Enter] Save   [Esc] Cancel",
                     )
                 } else if cfg.components.is_empty() {
                     format!(
-                        "[Up/Down / 1-{}] Select   [Enter] Boot   [e] Edit Cmdline   [Space] Pause",
-                        cfg.entries.len()
+                        "[Up/Down / 1-{}] Select   [Enter] Boot   [e] Edit{}   [Space] Pause",
+                        max_digit, rb_hint
                     )
                 } else {
                     format!(
-                        "[Up/Down / 1-{}] Select   [Enter] Boot   [c] Packages   [e] Edit   [Space] Pause",
-                        cfg.entries.len()
+                        "[Up/Down / 1-{}] Select   [Enter] Boot   [c] Pkgs   [e] Edit{}   [Space] Pause",
+                        max_digit, rb_hint
                     )
                 };
                 self.draw_text_truncated(
