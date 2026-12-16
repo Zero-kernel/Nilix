@@ -570,7 +570,7 @@ class NilixDesktopHub(Gtk.Window):
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         quick_apps = [
-            ("Firefox Browser", ["/usr/bin/firefox-esr"]),
+            ("Firefox Browser", ["/usr/bin/firefox-nilix"]),
             ("Files (PCManFM)", ["/usr/bin/pcmanfm", "/"]),
             ("Text Editor", ["/usr/bin/mousepad"]),
             ("System Monitor", ["/usr/bin/lxtask"]),

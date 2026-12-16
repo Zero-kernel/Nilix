@@ -157,12 +157,46 @@ gtk-cursor-theme-size=24
 FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering defaults for smooth Firefox ESR UX
 pref("gfx.webrender.software", true);
 pref("layers.acceleration.disabled", true);
+pref("widget.dmabuf.force-enabled", false);
+pref("widget.dmabuf.webgl.enabled", false);
+pref("webgl.disabled", true);
 pref("media.hardware-video-decoding.enabled", false);
 pref("security.sandbox.content.level", 0);
+pref("security.sandbox.socket.process.level", 0);
+pref("security.sandbox.rdd.process.level", 0);
+pref("media.rdd-process.enabled", false);
+pref("dom.ipc.forkserver.enable", false);
+pref("dom.ipc.processPrelaunch.enabled", false);
+pref("dom.ipc.processCount", 2);
+pref("dom.ipc.processCount.webIsolated", 1);
+pref("network.dns.disableIPv6", true);
 pref("browser.shell.checkDefaultBrowser", false);
 pref("browser.startup.homepage_override.mstone", "ignore");
+pref("browser.aboutwelcome.enabled", false);
 pref("datareporting.policy.dataSubmissionEnabled", false);
 """
+
+FIREFOX_NILIX_WRAPPER = (
+    "#!/bin/sh\n"
+    "export HOME=/root\n"
+    "export MOZ_ENABLE_WAYLAND=1\n"
+    "export GDK_BACKEND=wayland\n"
+    "export MOZ_DISABLE_WAYLAND_PROXY=1\n"
+    "export MOZ_DISABLE_DMABUF=1\n"
+    "export LIBGL_ALWAYS_SOFTWARE=1\n"
+    "export NO_AT_BRIDGE=1\n"
+    "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
+    "export MOZ_DISABLE_GMP_SANDBOX=1\n"
+    "export MOZ_DISABLE_RDD_SANDBOX=1\n"
+    "export MOZ_DISABLE_UTILITY_SANDBOX=1\n"
+    "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
+    "export MOZ_DISABLE_GPU_SANDBOX=1\n"
+    "mkdir -p /root/.mozilla/nilix-profile\n"
+    "if [ ! -f /root/.mozilla/nilix-profile/user.js ] && [ -f /etc/firefox-esr/nilix.js ]; then\n"
+    "    sed 's/^pref(/user_pref(/' /etc/firefox-esr/nilix.js > /root/.mozilla/nilix-profile/user.js 2>/dev/null || true\n"
+    "fi\n"
+    'exec /usr/bin/firefox-esr --no-remote --profile /root/.mozilla/nilix-profile "$@"\n'
+)
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -1394,19 +1428,13 @@ def _configure_glibc_rootfs(
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
         _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
-        _write_text(
-            rootfs,
-            "usr/bin/firefox-nilix",
-            "#!/bin/sh\n"
-            "export MOZ_ENABLE_WAYLAND=1\n"
-            "export GDK_BACKEND=wayland\n"
-            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
-            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
-            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
-            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
-            "exec /usr/bin/firefox-esr --no-remote \"$@\"\n",
-            0o755,
-        )
+        if _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir():
+            _write_text(
+                rootfs,
+                "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
+                FIREFOX_NILIX_PREFS_JS,
+            )
+        _write_text(rootfs, "usr/bin/firefox-nilix", FIREFOX_NILIX_WRAPPER, 0o755)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
@@ -1480,19 +1508,13 @@ def _configure_glibc_rootfs(
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
         _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
-        _write_text(
-            rootfs,
-            "usr/bin/firefox-nilix",
-            "#!/bin/sh\n"
-            "export MOZ_ENABLE_WAYLAND=1\n"
-            "export GDK_BACKEND=wayland\n"
-            "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
-            "export MOZ_DISABLE_GMP_SANDBOX=1\n"
-            "export MOZ_DISABLE_RDD_SANDBOX=1\n"
-            "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
-            "exec /usr/bin/firefox-esr --no-remote \"$@\"\n",
-            0o755,
-        )
+        if _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir():
+            _write_text(
+                rootfs,
+                "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
+                FIREFOX_NILIX_PREFS_JS,
+            )
+        _write_text(rootfs, "usr/bin/firefox-nilix", FIREFOX_NILIX_WRAPPER, 0o755)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
@@ -1532,6 +1554,7 @@ def _configure_glibc_rootfs(
             "Comment=Browse the World Wide Web (Wayland-tuned)\n"
             "Exec=/usr/bin/firefox-nilix %u\n"
             "Icon=firefox-esr\n"
+            "StartupWMClass=firefox-esr\n"
             "Terminal=false\n"
             "Categories=Network;WebBrowser;\n",
         )

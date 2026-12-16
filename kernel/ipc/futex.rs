@@ -179,17 +179,39 @@ const FUTEX_BUCKET_RAW_BYTES: usize = size_of::<Mutex<FutexBucket>>()
     + FUTEX_PER_WAITER_RAW_BYTES;
 const FUTEX_BUCKET_CHARGE_BYTES: usize = 2 * FUTEX_BUCKET_RAW_BYTES;
 const MAX_FUTEX_BUCKETS_GLOBAL: usize = FUTEX_HEAP_BUDGET_BYTES / FUTEX_BUCKET_CHARGE_BYTES;
+/// Upper bound of the RAM-scaled runtime futex byte budget (`8 * 128 KiB = 1 MiB`).
+const FUTEX_MAX_RUNTIME_BYTES: usize = FUTEX_HEAP_BUDGET_BYTES * mm::FUTEX_MAX_RUNTIME_SCALE;
+const MAX_FUTEX_BUCKETS_GLOBAL_MAX: usize = FUTEX_MAX_RUNTIME_BYTES / FUTEX_BUCKET_CHARGE_BYTES;
 /// A single key space (address space, see [`FutexSpace`]) receives at most
 /// one quarter of the global futex budget. Before GAP-5 futex parity the key
 /// space was the TGID; every thread group lives in one address space, so a
 /// group's budget did not shrink.
 const MAX_FUTEX_BUCKETS_PER_SPACE: usize = MAX_FUTEX_BUCKETS_GLOBAL / 4;
 
+/// Runtime RAM-scaled global futex bucket cap.
+///
+/// Equals [`MAX_FUTEX_BUCKETS_GLOBAL`] at the 1x baseline (`scale = 1`) and
+/// scales up to [`MAX_FUTEX_BUCKETS_GLOBAL_MAX`] (~1,074 buckets) on RAM-scaled
+/// desktop/server guests so multi-threaded browsers and compositors never hit
+/// `ENOMEM` (`futex_fatal_error`) on concurrent condvar waits.
+#[inline]
+fn runtime_max_futex_buckets_global() -> usize {
+    (HeapClass::Futex.runtime_limit_bytes() / FUTEX_BUCKET_CHARGE_BYTES)
+        .clamp(MAX_FUTEX_BUCKETS_GLOBAL, MAX_FUTEX_BUCKETS_GLOBAL_MAX)
+}
+
+/// Runtime RAM-scaled per-address-space futex bucket cap (1/4 of global cap).
+#[inline]
+fn runtime_max_futex_buckets_per_space() -> usize {
+    (runtime_max_futex_buckets_global() / 4).max(MAX_FUTEX_BUCKETS_PER_SPACE)
+}
+
 const _: () = assert!(FUTEX_HEAP_BUDGET_BYTES < mm::memory::HEAP_SIZE_BYTES);
 const _: () = assert!(FUTEX_BUCKET_CHARGE_BYTES >= FUTEX_BUCKET_RAW_BYTES);
 const _: () = assert!(MAX_FUTEX_BUCKETS_PER_SPACE > 0);
 const _: () =
     assert!(MAX_FUTEX_BUCKETS_GLOBAL * FUTEX_BUCKET_CHARGE_BYTES <= FUTEX_HEAP_BUDGET_BYTES);
+const _: () = assert!(MAX_FUTEX_BUCKETS_GLOBAL_MAX >= MAX_FUTEX_BUCKETS_GLOBAL);
 
 // ============================================================================
 // exact-lifetime futex Arc allocator
@@ -202,7 +224,7 @@ const FUTEX_ARC_MIN_CHARGE: usize = if FUTEX_QUEUE_ARC_MIN_CHARGE < FUTEX_BUCKET
 } else {
     FUTEX_BUCKET_ARC_MIN_CHARGE
 };
-const FUTEX_ARC_CHARGE_SLOTS: usize = HeapClass::Futex.limit_bytes() / FUTEX_ARC_MIN_CHARGE + 1;
+const FUTEX_ARC_CHARGE_SLOTS: usize = FUTEX_MAX_RUNTIME_BYTES / FUTEX_ARC_MIN_CHARGE + 1;
 const _: () = assert!(FUTEX_ARC_CHARGE_SLOTS <= u16::MAX as usize);
 
 struct FutexArcChargeSlot {
@@ -1159,7 +1181,7 @@ const FUTEX_REVALIDATE_RETRIES: usize = 16;
 /// for every space that can own a live bucket; unlike a hashed lock, unrelated
 /// spaces never alias. Its mutex protects only slot claim/release and is never
 /// held across allocation or a futex/table/queue lock.
-const FUTEX_PREPARE_GATE_COUNT: usize = MAX_FUTEX_BUCKETS_GLOBAL;
+const FUTEX_PREPARE_GATE_COUNT: usize = MAX_FUTEX_BUCKETS_GLOBAL_MAX;
 
 #[derive(Clone, Copy)]
 struct FutexPrepareGateSlot {
@@ -1820,7 +1842,7 @@ fn walk_robust_list_with_fault(
     // robust-list cap is raised later.  MAX_FUTEX_BUCKETS_PER_SPACE is asserted
     // non-zero at compile time above, so this bound always permits at least one
     // well-formed node on a normally configured kernel.
-    let budget = MAX_ROBUST_LIST_ENTRIES.min(MAX_FUTEX_BUCKETS_PER_SPACE);
+    let budget = MAX_ROBUST_LIST_ENTRIES.min(runtime_max_futex_buckets_per_space());
     // Reserve one bounded work slot for `list_op_pending`.  Otherwise a
     // malicious list containing exactly `budget` linked entries could consume
     // the entire quota and silently skip the in-flight acquisition node that
@@ -5330,7 +5352,9 @@ fn publish_futex_bucket_candidate(
 
     let space = key.0;
     let space_live = table.range((space, 0)..=(space, usize::MAX)).count();
-    if table.len() >= MAX_FUTEX_BUCKETS_GLOBAL || space_live >= MAX_FUTEX_BUCKETS_PER_SPACE {
+    if table.len() >= runtime_max_futex_buckets_global()
+        || space_live >= runtime_max_futex_buckets_per_space()
+    {
         return FutexBucketPublish::Limit;
     }
 
@@ -5383,7 +5407,9 @@ fn get_or_create_bucket_with_permit(
             return Ok(bucket.clone());
         }
         let space_live = table.range((key.0, 0)..=(key.0, usize::MAX)).count();
-        if table.len() >= MAX_FUTEX_BUCKETS_GLOBAL || space_live >= MAX_FUTEX_BUCKETS_PER_SPACE {
+        if table.len() >= runtime_max_futex_buckets_global()
+            || space_live >= runtime_max_futex_buckets_per_space()
+        {
             return Err(FutexError::TooManyBuckets);
         }
     }

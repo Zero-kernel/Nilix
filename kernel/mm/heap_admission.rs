@@ -132,6 +132,12 @@ pub enum HeapClass {
 
 pub const HEAP_CLASS_COUNT: usize = 17;
 
+/// Maximum RAM-scaling multiplier for `HeapClass::Futex` (1x = 128 KiB hard floor,
+/// up to 8x = 1 MiB on RAM-scaled desktop/server guests so multi-threaded browsers
+/// like Firefox ESR and desktop compositors do not hit the 1x 33-bucket/process cap).
+/// Also sizes the static `FUTEX_ARC_CHARGES` and `FUTEX_PREPARE_GATES` tables in `ipc`.
+pub const FUTEX_MAX_RUNTIME_SCALE: usize = 8;
+
 impl HeapClass {
     /// Authoritative class table for exhaustive boundary tests and
     /// snapshot iteration. Order matches the discriminants; the const assert
@@ -203,16 +209,18 @@ impl HeapClass {
 
     /// Runtime RAM-scaled ceiling for this class.
     ///
-    /// `HeapClass::Futex` remains pinned to its audited 128 KiB hard floor
-    /// (which also sizes the static `FUTEX_ARC_CHARGES` table in `ipc`).
+    /// `HeapClass::Futex` scales with `admission_scale()` up to
+    /// [`FUTEX_MAX_RUNTIME_SCALE`] (1 MiB max, matching the static
+    /// `FUTEX_ARC_CHARGES` and `FUTEX_PREPARE_GATES` tables in `ipc`).
     /// All other classes scale proportionally with `admission_scale()` while
     /// never exceeding `runtime_admitted_heap_bytes()`.
     #[inline]
     pub fn runtime_limit_bytes(self) -> usize {
-        if self == Self::Futex {
-            return self.limit_bytes();
-        }
-        let scale = admission_scale();
+        let scale = if self == Self::Futex {
+            admission_scale().min(FUTEX_MAX_RUNTIME_SCALE)
+        } else {
+            admission_scale()
+        };
         self.limit_bytes()
             .saturating_mul(scale)
             .min(runtime_admitted_heap_bytes())
@@ -2147,10 +2155,10 @@ mod tests {
                 - (crate::heap_budget::page_cache_meta_bytes_for_scale(16)
                     - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES)
         );
-        // Futex stays fixed at its audited 128 KiB hard floor; other classes scale.
+        // Futex scales up to FUTEX_MAX_RUNTIME_SCALE (8x = 1 MiB); other classes scale fully.
         assert_eq!(
             HeapClass::Futex.runtime_limit_bytes(),
-            HeapClass::Futex.limit_bytes()
+            HeapClass::Futex.limit_bytes() * super::FUTEX_MAX_RUNTIME_SCALE
         );
         assert_eq!(
             HeapClass::CoreProcess.runtime_limit_bytes(),
