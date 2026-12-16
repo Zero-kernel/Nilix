@@ -4,7 +4,7 @@
 
 ffffffff8011c0f8 <arch::syscall::syscall_entry_stub>:
 ffffffff8011c0f8: 0f 01 ca             	clac
-ffffffff8011c0fb: 48 0f ba e1 2f       	bt	rcx, 0x2f
+ffffffff8011c0fb: 48 0f ba e1 3f       	bt	rcx, 0x3f
 ffffffff8011c100: 0f ae e8             	lfence
 ffffffff8011c103: 0f 82 93 02 00 00    	jb	0xffffffff8011c39c <arch::syscall::syscall_entry_stub+0x2a4>
 ffffffff8011c109: 0f 01 f8             	swapgs

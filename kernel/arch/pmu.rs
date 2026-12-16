@@ -30,6 +30,12 @@ const PERFEVTSEL_EN: u64 = 1 << 22;
 /// (bits 63:32 MUST be 0 to avoid `#GP(0)`); bit 31 is sign-extended to `bit_width`.
 const PMC0_MAX_PERIOD: u64 = 0x7FFF_FFFF;
 
+/// Minimum hardware PMU overflow reload period. Prevents a caller passing
+/// `sample_period = 1` on `CPU_CYCLES`/`INSTRUCTIONS` from inducing an
+/// uninterruptible `PMU_OVERFLOW_VECTOR` IRQ storm that starves timer ticks
+/// and SMP TLB shootdown ACKs.
+pub const PMC0_MIN_PERIOD: u64 = 10_000;
+
 /// Architectural PMU capabilities discovered from `CPUID.0Ah`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PmuCapabilities {
@@ -156,7 +162,7 @@ pub fn arm_pmu_overflow_irq(
     if !caps.is_event_available(ebx_bit) {
         return None;
     }
-    let clamped = period.clamp(1, PMC0_MAX_PERIOD);
+    let clamped = period.clamp(PMC0_MIN_PERIOD, PMC0_MAX_PERIOD);
     let initial = encode_pmc0_reload(clamped);
 
     interrupts::without_interrupts(|| {
@@ -237,7 +243,10 @@ pub fn acknowledge_pmu_overflow() -> bool {
     unsafe {
         let status = Msr::new(MSR_IA32_PERF_GLOBAL_STATUS).read();
         if (status & 1) != 0 {
-            let period = slot.reload_period.load(Ordering::Acquire).max(1);
+            let period = slot
+                .reload_period
+                .load(Ordering::Acquire)
+                .clamp(PMC0_MIN_PERIOD, PMC0_MAX_PERIOD);
             let reload = encode_pmc0_reload(period);
             Msr::new(MSR_IA32_PMC0).write(reload);
             // Clear ONLY bit 0 (PMC0 overflow) — never write reserved/read-only upper bits.
@@ -284,5 +293,15 @@ mod tests {
         let r_max = encode_pmc0_reload(u64::MAX);
         assert_eq!(r_max >> 32, 0);
         assert_eq!(r_max, 0x8000_0001);
+    }
+
+    #[test]
+    fn pmu_min_period_enforced() {
+        assert!(PMC0_MIN_PERIOD >= 10_000);
+        let clamped_low = 1u64.clamp(PMC0_MIN_PERIOD, PMC0_MAX_PERIOD);
+        assert_eq!(clamped_low, PMC0_MIN_PERIOD);
+        let reload = encode_pmc0_reload(clamped_low);
+        assert_eq!(reload >> 32, 0);
+        assert_eq!(reload, (0u32.wrapping_sub(PMC0_MIN_PERIOD as u32)) as u64);
     }
 }

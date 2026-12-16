@@ -40,7 +40,7 @@
 
 use crate::apic;
 use core::sync::atomic::{AtomicU64, Ordering};
-use cpu_local::{current_cpu_id, is_cpu_online, lapic_id_for_cpu, max_cpus};
+use cpu_local::{current_cpu_id, is_cpu_online, lapic_id_for_cpu, max_cpus, online_cpu_mask};
 
 // ============================================================================
 // IPI Vector Assignments
@@ -264,31 +264,28 @@ pub fn send_ipi_target(target: IpiTarget, ipi_type: IpiType) {
         IpiTarget::Cpu(cpu) => send_ipi(cpu, ipi_type),
         IpiTarget::AllExceptSelf => {
             let self_id = current_cpu_id();
-            for cpu in 0..max_cpus() {
-                if cpu == self_id {
-                    continue;
-                }
-                if lapic_id_for_cpu(cpu).is_some() {
-                    send_ipi(cpu, ipi_type);
-                }
+            let self_bit = if self_id < 64 { 1u64 << self_id } else { 0 };
+            let mut bits = online_cpu_mask() & !self_bit;
+            while bits != 0 {
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                send_ipi(cpu, ipi_type);
             }
         }
         IpiTarget::All => {
-            for cpu in 0..max_cpus() {
-                if lapic_id_for_cpu(cpu).is_some() {
-                    send_ipi(cpu, ipi_type);
-                }
+            let mut bits = online_cpu_mask();
+            while bits != 0 {
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                send_ipi(cpu, ipi_type);
             }
         }
         IpiTarget::Mask(mask) => {
-            let mut cpu = 0;
             let mut bits = mask;
             while bits != 0 {
-                if bits & 1 != 0 {
-                    send_ipi(cpu, ipi_type);
-                }
-                bits >>= 1;
-                cpu += 1;
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                send_ipi(cpu, ipi_type);
             }
         }
     }

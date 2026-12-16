@@ -55,8 +55,8 @@ pub use cpu_protection::{
 };
 pub use gdt::{
     default_kernel_stack_top, get_kernel_stack, init as init_gdt, init_for_ap as init_gdt_for_ap,
-    selectors, set_ist_stack, set_kernel_stack, Selectors, DOUBLE_FAULT_IST_INDEX,
-    DOUBLE_FAULT_STACK_SIZE, KERNEL_STACK_SIZE,
+    selectors, set_ist_stack, set_kernel_stack, Selectors, DEBUG_IST_INDEX, DEBUG_STACK_SIZE,
+    DOUBLE_FAULT_IST_INDEX, DOUBLE_FAULT_STACK_SIZE, KERNEL_STACK_SIZE, NMI_IST_INDEX,
 };
 pub use syscall::{
     arch_set_kpti_cr3s, assert_kernel_gs_base, init_syscall_msr,

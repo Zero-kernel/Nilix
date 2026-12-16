@@ -558,16 +558,17 @@ const _: () = {
 const SYSCALL_NESTED_ERROR: i64 = -16;
 
 /// A SYSCALL instruction does not push a return frame; it leaves the
-/// continuation RIP in RCX.  Ring-3 addresses in this kernel are restricted
-/// to the low canonical half, so bit 47 is a conservative origin classifier:
-/// set means the entry was issued from kernel/high-half code.  The trampoline
-/// uses this predicate before SWAPGS and treats every positive result as a
-/// fail-closed nested entry.  A non-canonical RCX with bit 47 set is therefore
-/// rejected too, rather than being allowed to reach a user-GS swap.
+/// continuation RIP in RCX. Kernel code resides in the canonical high half
+/// (bit 63 == 1), whereas Ring-3 code lives in the low canonical half (and even
+/// a Ring-3 `syscall` placed at `0x0000_7fff_ffff_fffe` wraps `RCX` to
+/// `0x0000_8000_0000_0000`, which has bit 47 == 1 but bit 63 == 0). Testing
+/// bit 63 ensures only true kernel-origin entries take the no-SWAPGS kernel
+/// rejection block while any non-canonical Ring-3 `RCX` enters the normal
+/// SWAPGS + KPTI path and is cleanly terminated by the exit canonicality guard.
 #[inline]
 #[allow(dead_code)]
 const fn syscall_rcx_is_kernel_origin(rcx: u64) -> bool {
-    (rcx & (1u64 << 47)) != 0
+    (rcx & (1u64 << 63)) != 0
 }
 
 // ============================================================================
@@ -1246,7 +1247,7 @@ extern "C" fn syscall_get_kernel_rsp0() -> u64 {
 
 #[cold]
 #[inline(never)]
-extern "C" fn syscall_return_pending_iretq_cold(ret: i64) -> i64 {
+extern "C" fn syscall_return_pending_iretq_cold(ret: i64, fp: u64) -> i64 {
     if let Some((user_rip, user_rflags, frame_ptr)) =
         kernel_core::syscall::take_current_syscall_iretq()
     {
@@ -1260,7 +1261,7 @@ extern "C" fn syscall_return_pending_iretq_cold(ret: i64) -> i64 {
             syscall_return_via_iretq(ret as u64, user_rip, user_rflags, frame_ptr);
         }
     }
-    syscall_return_check_tf_inline(ret)
+    syscall_return_check_tf_inline(ret, fp)
 }
 
 #[cold]
@@ -1273,11 +1274,7 @@ extern "C" fn syscall_return_tf_iretq_cold(ret: i64, fp: u64) -> i64 {
 }
 
 #[inline(always)]
-fn syscall_return_check_tf_inline(ret: i64) -> i64 {
-    // Also route any outgoing syscall frame with `RFLAGS.TF` set (e.g. user-set
-    // TF via `popfq; syscall` without a ptrace overlay) through `IRETQ` so x86-64
-    // steps one user instruction before `#DB` instead of trapping immediately at
-    // the return RIP on `SYSRETQ`.
+fn read_percpu_frame_ptr() -> u64 {
     let fp: u64;
     unsafe {
         asm!(
@@ -1286,6 +1283,17 @@ fn syscall_return_check_tf_inline(ret: i64) -> i64 {
             off_fp = const PERCPU_FRAME_PTR_OFFSET,
             options(nostack, readonly, preserves_flags),
         );
+    }
+    fp
+}
+
+#[inline(always)]
+fn syscall_return_check_tf_inline(ret: i64, fp: u64) -> i64 {
+    // Also route any outgoing syscall frame with `RFLAGS.TF` set (e.g. user-set
+    // TF via `popfq; syscall` without a ptrace overlay) through `IRETQ` so x86-64
+    // steps one user instruction before `#DB` instead of trapping immediately at
+    // the return RIP on `SYSRETQ`.
+    unsafe {
         if fp != 0 && ((*(fp as *const SyscallFrame)).r11 & 0x100u64) != 0 {
             return syscall_return_tf_iretq_cold(ret, fp);
         }
@@ -1303,6 +1311,11 @@ extern "C" fn syscall_dispatcher_bridge_slow(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
+    // Capture this task's private `SyscallFrame` pointer BEFORE `sti` so any
+    // blocking, yielding, or preempted syscall (`switch_context` zeroes
+    // `gs:[PERCPU_FRAME_PTR_OFFSET]`) still preserves `RFLAGS.TF` IRETQ routing
+    // on return (including across CPU migrations).
+    let fp = read_percpu_frame_ptr();
     // Re-enable interrupts for Tier-1 / full syscalls (deferred past Tier-0
     // zero-call, zero-fault, zero-lock leaves to avoid a ~20 ns `sti`+`cli`
     // round-trip on ~10 ns register-only syscalls).
@@ -1319,9 +1332,9 @@ extern "C" fn syscall_dispatcher_bridge_slow(
         arg5,
     );
     if kernel_core::process::has_pending_syscall_iretq() {
-        return syscall_return_pending_iretq_cold(ret);
+        return syscall_return_pending_iretq_cold(ret, fp);
     }
-    syscall_return_check_tf_inline(ret)
+    syscall_return_check_tf_inline(ret, fp)
 }
 
 /// Cold reload path for rare Tier-0 bailouts (cache miss, pending signal/resched,
@@ -1363,7 +1376,7 @@ extern "C" fn syscall_dispatcher_bridge_tier0(
     if let Some(ret) =
         kernel_core::syscall::try_dispatch_tier0_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4)
     {
-        return syscall_return_check_tf_inline(ret);
+        return syscall_return_check_tf_inline(ret, read_percpu_frame_ptr());
     }
     syscall_dispatcher_bridge_reload_slow()
 }
@@ -1633,13 +1646,13 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "clac",
 
         // CVE-2019-1125 SWAPGS 防护：
-        // A SYSCALL executed by a kernel bug has RCX in the high half.  Test
-        // the hardware-saved return RIP while GS still has its caller's value,
-        // and serialize the test before the conditional branch.  This keeps a
-        // kernel-origin entry from speculatively executing SWAPGS with a
-        // kernel GS base (which would expose the caller's user GS to the
-        // trampoline).
-        "bt rcx, 47",
+        // A SYSCALL executed by a kernel bug has RCX in the canonical high half
+        // (bit 63 == 1). Test bit 63 — NOT bit 47 — while GS still holds the
+        // caller's value, and fence speculation before branching. A Ring-3
+        // `syscall` placed at `0x0000_7fff_ffff_fffe` sets `RCX = 0x0000_8000_0000_0000`
+        // (bit 47 == 1, bit 63 == 0); testing bit 63 forces it onto the normal
+        // Ring-3 `swapgs` + KPTI path where the exit canonicality guard kills it.
+        "bt rcx, 63",
         "lfence",
         "jc 8f",
 
@@ -2027,8 +2040,11 @@ mod tests {
     fn syscall_origin_classifier_rejects_high_half_and_accepts_user_half() {
         assert!(!syscall_rcx_is_kernel_origin(0x0000_7fff_ffff_ffff));
         assert!(syscall_rcx_is_kernel_origin(0xffff_8000_0000_0000));
-        // Non-canonical values with bit 47 set are fail-closed as well.
-        assert!(syscall_rcx_is_kernel_origin(0x0000_8000_0000_0000));
+        // Non-canonical `0x0000_8000_0000_0000` (from Ring-3 `syscall` at
+        // `0x0000_7fff_ffff_fffe`) has bit 63 == 0 so it MUST NOT take the
+        // kernel-origin no-SWAPGS path; it enters SWAPGS+KPTI and dies at the
+        // exit canonicality check instead.
+        assert!(!syscall_rcx_is_kernel_origin(0x0000_8000_0000_0000));
     }
 
     #[test]

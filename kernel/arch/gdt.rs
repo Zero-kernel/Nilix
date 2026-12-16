@@ -38,6 +38,14 @@ pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 /// handler's stack frame.
 pub const NMI_IST_INDEX: u16 = 1;
 
+/// IST index for `#DB` (Debug Exception) handler.
+///
+/// Mitigates CVE-2018-8897 (`MOV SS`/`POP SS` + `SYSCALL`): a deferred `#DB`
+/// delivered at the first instruction of `syscall_entry_stub` arrives in CPL0
+/// with user `RSP`, user `GS`, and `kpti_user_cr3`. A dedicated `.bss.kpti`
+/// IST stack prevents hardware from pushing the `#DB` frame onto attacker `RSP`.
+pub const DEBUG_IST_INDEX: u16 = 2;
+
 /// 特权级栈索引 (用于 Ring 3 -> Ring 0 切换)
 const KERNEL_PRIVILEGE_STACK_INDEX: usize = 0;
 
@@ -49,6 +57,9 @@ pub const DOUBLE_FAULT_STACK_SIZE: usize = 8 * 4096;
 
 /// NMI IST stack size (32 KB, matches double-fault for consistency)
 pub const NMI_STACK_SIZE: usize = 8 * 4096;
+
+/// `#DB` IST stack size (32 KB = 4 KiB guard page + 28 KiB usable stack)
+pub const DEBUG_STACK_SIZE: usize = 8 * 4096;
 
 /// Per-CPU hardware IRQ stack size (32 KiB = 4 KiB unmapped bottom guard page
 /// + 28 KiB usable IRQ stack, matching DOUBLE_FAULT/NMI IST stacks and leaving
@@ -83,6 +94,11 @@ static mut BSP_DOUBLE_FAULT_STACK: AlignedStack<DOUBLE_FAULT_STACK_SIZE> =
 #[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut BSP_NMI_STACK: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
 
+/// BSP `#DB` IST stack (in `.bss.kpti` so Ring-3 or `MOV SS; SYSCALL` `#DB`
+/// under `kpti_user_cr3` always lands on a trusted supervisor stack).
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
+static mut BSP_DEBUG_STACK: AlignedStack<DEBUG_STACK_SIZE> = AlignedStack([0; DEBUG_STACK_SIZE]);
+
 /// Per-AP dedicated double-fault IST stacks.  Without these,
 /// APs reuse their kernel stack for #DF handling, so a stack overflow
 /// triggers #PF → #DF on the same corrupted stack → triple fault.
@@ -97,6 +113,13 @@ static mut AP_DOUBLE_FAULT_STACKS: [AlignedStack<DOUBLE_FAULT_STACK_SIZE>; MAX_C
 #[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
 static mut AP_NMI_STACKS: [AlignedStack<NMI_STACK_SIZE>; MAX_CPUS] = {
     const INIT: AlignedStack<NMI_STACK_SIZE> = AlignedStack([0; NMI_STACK_SIZE]);
+    [INIT; MAX_CPUS]
+};
+
+/// Per-AP dedicated `#DB` IST stacks (in `.bss.kpti`).
+#[cfg_attr(target_os = "none", link_section = ".bss.kpti")]
+static mut AP_DEBUG_STACKS: [AlignedStack<DEBUG_STACK_SIZE>; MAX_CPUS] = {
+    const INIT: AlignedStack<DEBUG_STACK_SIZE> = AlignedStack([0; DEBUG_STACK_SIZE]);
     [INIT; MAX_CPUS]
 };
 
@@ -191,6 +214,7 @@ unsafe fn init_per_cpu_gdt(
     kernel_stack_top: u64,
     df_stack_top: u64,
     nmi_stack_top: u64,
+    debug_stack_top: u64,
 ) {
     if cpu_id >= MAX_CPUS {
         panic!("CPU ID {} exceeds MAX_CPUS {}", cpu_id, MAX_CPUS);
@@ -206,11 +230,13 @@ unsafe fn init_per_cpu_gdt(
     let tss = &mut PER_CPU_TSS[cpu_id];
     tss.privilege_stack_table[KERNEL_PRIVILEGE_STACK_INDEX] = VirtAddr::new(kernel_stack_top);
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::new(df_stack_top);
-    // Configure dedicated NMI IST stack
+    // Configure dedicated NMI and #DB IST stacks
     tss.interrupt_stack_table[NMI_IST_INDEX as usize] = VirtAddr::new(nmi_stack_top);
+    tss.interrupt_stack_table[DEBUG_IST_INDEX as usize] = VirtAddr::new(debug_stack_top);
     if cpu_id == 0 {
         kernel_core::record_bsp_ist_stack_top(DOUBLE_FAULT_IST_INDEX as usize, df_stack_top);
         kernel_core::record_bsp_ist_stack_top(NMI_IST_INDEX as usize, nmi_stack_top);
+        kernel_core::record_bsp_ist_stack_top(DEBUG_IST_INDEX as usize, debug_stack_top);
     }
 
     // Create this CPU's GDT with its TSS
@@ -291,9 +317,20 @@ pub fn init() {
         let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_NMI_STACK.0 });
         (stack_start + NMI_STACK_SIZE as u64).as_u64()
     };
+    // BSP #DB IST stack (CVE-2018-8897 mitigation)
+    let debug_stack_top = {
+        let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_DEBUG_STACK.0 });
+        (stack_start + DEBUG_STACK_SIZE as u64).as_u64()
+    };
 
     unsafe {
-        init_per_cpu_gdt(0, kernel_stack_top, df_stack_top, nmi_stack_top);
+        init_per_cpu_gdt(
+            0,
+            kernel_stack_top,
+            df_stack_top,
+            nmi_stack_top,
+            debug_stack_top,
+        );
         load_per_cpu_gdt(0);
     }
 
@@ -371,6 +408,12 @@ fn bsp_nmi_guard_page() -> Page<Size4KiB> {
 }
 
 #[inline]
+fn bsp_debug_guard_page() -> Page<Size4KiB> {
+    let start = VirtAddr::from_ptr(unsafe { &raw const BSP_DEBUG_STACK.0 });
+    Page::containing_address(start)
+}
+
+#[inline]
 fn ap_double_fault_guard_page(cpu_id: usize) -> Page<Size4KiB> {
     let start = VirtAddr::from_ptr(unsafe { &raw const AP_DOUBLE_FAULT_STACKS[cpu_id].0 });
     Page::containing_address(start)
@@ -383,22 +426,29 @@ fn ap_nmi_guard_page(cpu_id: usize) -> Page<Size4KiB> {
 }
 
 #[inline]
+fn ap_debug_guard_page(cpu_id: usize) -> Page<Size4KiB> {
+    let start = VirtAddr::from_ptr(unsafe { &raw const AP_DEBUG_STACKS[cpu_id].0 });
+    Page::containing_address(start)
+}
+
+#[inline]
 fn hardirq_guard_page(cpu_id: usize) -> Page<Size4KiB> {
     let start = VirtAddr::from_ptr(unsafe { &raw const PER_CPU_HARDIRQ_STACKS[cpu_id].0 });
     Page::containing_address(start)
 }
 
 /// Return `true` iff the 4 KiB page at `page_vaddr` is one of the designated
-/// unmapped IST guard pages inside `.kpti.bss` (BSP #DF, BSP NMI, AP #DF[1..64],
-/// AP NMI[1..64]). Used by KPTI island construction and `mitigation_probe` to
-/// reject any unexpected missing usable `.kpti.bss` page while keeping guard
-/// pages unmapped.
+/// unmapped IST guard pages inside `.kpti.bss` (BSP #DF, BSP NMI, BSP #DB,
+/// AP #DF[1..64], AP NMI[1..64], AP #DB[1..64]). Used by KPTI island
+/// construction and `mitigation_probe` to reject any unexpected missing usable
+/// `.kpti.bss` page while keeping guard pages unmapped.
 pub fn is_kpti_bss_guard_page(page_vaddr: u64) -> bool {
     if (page_vaddr & 0xfff) != 0 {
         return false;
     }
     if page_vaddr == bsp_double_fault_guard_page().start_address().as_u64()
         || page_vaddr == bsp_nmi_guard_page().start_address().as_u64()
+        || page_vaddr == bsp_debug_guard_page().start_address().as_u64()
     {
         return true;
     }
@@ -417,6 +467,15 @@ pub fn is_kpti_bss_guard_page(page_vaddr: u64) -> bool {
     if page_vaddr >= ap_nmi_base + ap_nmi_stride && page_vaddr < ap_nmi_end {
         let offset = page_vaddr - ap_nmi_base;
         if offset.is_multiple_of(ap_nmi_stride) {
+            return true;
+        }
+    }
+    let ap_debug_base = unsafe { &raw const AP_DEBUG_STACKS[0].0 as u64 };
+    let ap_debug_stride = DEBUG_STACK_SIZE as u64;
+    let ap_debug_end = ap_debug_base + (MAX_CPUS as u64) * ap_debug_stride;
+    if page_vaddr >= ap_debug_base + ap_debug_stride && page_vaddr < ap_debug_end {
+        let offset = page_vaddr - ap_debug_base;
+        if offset.is_multiple_of(ap_debug_stride) {
             return true;
         }
     }
@@ -538,10 +597,12 @@ pub fn install_ist_guard_pages_before_smp(
     // mapping. A demotion failure halts boot with every stack still mapped.
     ensure_guard_pte(bsp_double_fault_guard_page(), frame_allocator);
     ensure_guard_pte(bsp_nmi_guard_page(), frame_allocator);
+    ensure_guard_pte(bsp_debug_guard_page(), frame_allocator);
     ensure_guard_pte(hardirq_guard_page(0), frame_allocator);
     for cpu_id in 1..MAX_CPUS {
         ensure_guard_pte(ap_double_fault_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(ap_nmi_guard_page(cpu_id), frame_allocator);
+        ensure_guard_pte(ap_debug_guard_page(cpu_id), frame_allocator);
         ensure_guard_pte(hardirq_guard_page(cpu_id), frame_allocator);
     }
 
@@ -549,6 +610,7 @@ pub fn install_ist_guard_pages_before_smp(
         mm::page_table::with_kernel_manager(VirtAddr::new(0), |manager| {
             unmap_guard_page(manager, bsp_double_fault_guard_page(), 0, "double-fault");
             unmap_guard_page(manager, bsp_nmi_guard_page(), 0, "NMI");
+            unmap_guard_page(manager, bsp_debug_guard_page(), 0, "debug");
             unmap_guard_page(manager, hardirq_guard_page(0), 0, "hardirq");
             for cpu_id in 1..MAX_CPUS {
                 unmap_guard_page(
@@ -558,6 +620,7 @@ pub fn install_ist_guard_pages_before_smp(
                     "double-fault",
                 );
                 unmap_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
+                unmap_guard_page(manager, ap_debug_guard_page(cpu_id), cpu_id, "debug");
                 unmap_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
             }
         });
@@ -635,6 +698,11 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
     let nmi_stack_start = x86_64::VirtAddr::from_ptr(unsafe { &raw const AP_NMI_STACKS[cpu_id].0 });
     let nmi_stack_top = (nmi_stack_start + NMI_STACK_SIZE as u64).as_u64();
 
+    // Per-AP dedicated #DB IST stack (CVE-2018-8897 mitigation).
+    let debug_stack_start =
+        x86_64::VirtAddr::from_ptr(unsafe { &raw const AP_DEBUG_STACKS[cpu_id].0 });
+    let debug_stack_top = (debug_stack_start + DEBUG_STACK_SIZE as u64).as_u64();
+
     // APs never mutate the shared kernel page tables. Verify the
     // BSP-prepared guards before loading a TSS that depends on those stacks.
     unsafe {
@@ -646,11 +714,18 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
                 "double-fault",
             );
             verify_guard_page(manager, ap_nmi_guard_page(cpu_id), cpu_id, "NMI");
+            verify_guard_page(manager, ap_debug_guard_page(cpu_id), cpu_id, "debug");
             verify_guard_page(manager, hardirq_guard_page(cpu_id), cpu_id, "hardirq");
         });
     }
 
-    init_per_cpu_gdt(cpu_id, kernel_stack_top, df_stack_top, nmi_stack_top);
+    init_per_cpu_gdt(
+        cpu_id,
+        kernel_stack_top,
+        df_stack_top,
+        nmi_stack_top,
+        debug_stack_top,
+    );
     load_per_cpu_gdt(cpu_id);
 }
 
@@ -663,4 +738,25 @@ pub unsafe fn init_for_ap(cpu_id: usize, kernel_stack_top: u64) {
 pub unsafe fn init_for_ap_legacy() {
     // This should not be called - panic to catch usage
     panic!("init_for_ap_legacy is deprecated, use init_for_ap(cpu_id, kernel_stack_top)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_ist_index_and_guard_predicate() {
+        assert_eq!(DEBUG_IST_INDEX, 2);
+        assert_ne!(DEBUG_IST_INDEX, DOUBLE_FAULT_IST_INDEX);
+        assert_ne!(DEBUG_IST_INDEX, NMI_IST_INDEX);
+        assert!(DEBUG_STACK_SIZE >= 2 * 4096);
+
+        let bsp_guard = bsp_debug_guard_page().start_address().as_u64();
+        assert!(is_kpti_bss_guard_page(bsp_guard));
+        assert!(!is_kpti_bss_guard_page(bsp_guard + 4096));
+
+        let ap1_guard = ap_debug_guard_page(1).start_address().as_u64();
+        assert!(is_kpti_bss_guard_page(ap1_guard));
+        assert!(!is_kpti_bss_guard_page(ap1_guard + 4096));
+    }
 }

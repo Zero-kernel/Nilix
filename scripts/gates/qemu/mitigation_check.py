@@ -175,7 +175,7 @@ def check_syscall_paths(body, writes):
     require(len(addresses) == len(body), "ambiguous syscall instruction addresses")
     carry = ("jb", "jc", "jnae")
     require(instruction_is(body[0], "clac") and body[1].mnemonic == "bt" and
-            immediate_is(body[1], "rcx", 47) and instruction_is(body[2], "lfence") and
+            immediate_is(body[1], "rcx", 63) and instruction_is(body[2], "lfence") and
             body[3].mnemonic in carry, "kernel-origin guard must precede SWAPGS")
     require(instruction_is(body[4], "swapgs") and instruction_is(body[5], "lfence") and
             body[6].mnemonic == "lock" and body[6].op() in

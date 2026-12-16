@@ -2504,6 +2504,13 @@ fn panic(info: &PanicInfo) -> ! {
         // 立即禁用中断，防止 panic 期间中断重入
         core::arch::asm!("cli", options(nomem, nostack));
 
+        // Halt peer CPUs via Panic IPI (vector 0xFD) when LAPIC & SMP are active
+        // so peer cores stop mutating shared kernel state while kdump and serial
+        // panic reporting execute.
+        if arch::apic::lapic_initialized() && arch::num_online_cpus() > 1 {
+            arch::ipi::broadcast_panic();
+        }
+
         // kdump: Capture crash context immediately after cli.
         // This captures CPU registers, stack, and panic info before any
         // further state changes. Safe to call multiple times (atomic guard).
