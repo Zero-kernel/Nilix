@@ -21130,7 +21130,24 @@ impl Ext2Inode {
         fs: &Ext2Fs,
         scratch: &mut Ext2MutationScratch,
         truncate_limit: Option<(u64, bool, Option<u32>)>,
+        track_committed: Option<(u64, &mut u64)>,
+    ) -> Result<bool, FsError> {
+        self.flush_dirty_holding_write_lock_with_scratch_mode(
+            fs,
+            scratch,
+            truncate_limit,
+            track_committed,
+            false,
+        )
+    }
+
+    fn flush_dirty_holding_write_lock_with_scratch_mode(
+        &self,
+        fs: &Ext2Fs,
+        scratch: &mut Ext2MutationScratch,
+        truncate_limit: Option<(u64, bool, Option<u32>)>,
         mut track_committed: Option<(u64, &mut u64)>,
+        data_only: bool,
     ) -> Result<bool, FsError> {
         let mut raw_guard = self.raw.write();
         if self.dirty.read().is_empty() {
@@ -21171,6 +21188,17 @@ impl Ext2Inode {
         let flush_ts = truncate_limit.and_then(|(_, _, ts)| ts).unwrap_or(saved_ts);
 
         if pages.is_empty() && saved_ts_dirty && truncate_limit.is_none() {
+            if data_only {
+                let mut dirty = self.dirty.write();
+                dirty.ts = saved_ts;
+                dirty.ts_dirty = true;
+                drop(dirty);
+                drop(journal_guard);
+                drop(_meta);
+                drop(raw_guard);
+                fs.ensure_io_healthy()?;
+                return Ok(false);
+            }
             // Pure timestamp update deferred from a RAM-only `truncate(0)`.
             let committed_raw = *raw_guard;
             let mut next_raw = committed_raw;
@@ -21264,6 +21292,7 @@ impl Ext2Inode {
                         &mut pages[page_idx..],
                         saved_logical_size,
                         flush_ts,
+                        data_only,
                     ),
                     Ok(None) => self.try_flush_alloc_batch_locked(
                         fs,
@@ -21386,6 +21415,7 @@ impl Ext2Inode {
                 &page.frame.as_slice()[..page_len],
                 Some(flush_ts),
                 preserve_mapped_cache,
+                data_only,
             ) {
                 Ok((n, _)) => {
                     flushed_tx = true;
@@ -21510,26 +21540,48 @@ impl Ext2Inode {
                 fs.unregister_dirty_inode(self.cache_id);
             }
         } else {
+            let defer_ts = data_only && saved_ts_dirty && raw_guard.mtime != saved_ts;
+            if defer_ts {
+                let mut dirty = self.dirty.write();
+                dirty.ts = saved_ts;
+                dirty.ts_dirty = true;
+            }
             drop(pages);
             fs.dec_dirty_pages_total(total_pages);
             drop(journal_guard);
             drop(_meta);
             drop(raw_guard);
             PAGE_CACHE.clear_inode_dirty(self.cache_id);
-            fs.unregister_dirty_inode(self.cache_id);
+            if !defer_ts {
+                fs.unregister_dirty_inode(self.cache_id);
+            }
         }
         fs.ensure_io_healthy()?;
         Ok(flushed_tx)
     }
 
     fn flush_dirty_holding_write_lock(&self, fs: &Ext2Fs) -> Result<bool, FsError> {
+        self.flush_dirty_holding_write_lock_mode(fs, false)
+    }
+
+    fn flush_dirty_holding_write_lock_mode(
+        &self,
+        fs: &Ext2Fs,
+        data_only: bool,
+    ) -> Result<bool, FsError> {
         if self.dirty.read().is_empty() {
             fs.unregister_dirty_inode(self.cache_id);
             fs.ensure_io_healthy()?;
             return Ok(false);
         }
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
-        self.flush_dirty_holding_write_lock_with_scratch(fs, &mut scratch, None, None)
+        self.flush_dirty_holding_write_lock_with_scratch_mode(
+            fs,
+            &mut scratch,
+            None,
+            None,
+            data_only,
+        )
     }
 
     pub(super) fn flush_dirty_to_disk_with_fs(&self, fs: &Ext2Fs) -> Result<bool, FsError> {
@@ -21538,6 +21590,36 @@ impl Ext2Inode {
         // `dirty.pages` and return success before active writeback completes.
         let _inode_guard = self.write_lock.lock();
         self.flush_dirty_holding_write_lock(fs)
+    }
+
+    fn flush_dirty_to_disk_with_fs_mode(
+        &self,
+        fs: &Ext2Fs,
+        data_only: bool,
+    ) -> Result<bool, FsError> {
+        let _inode_guard = self.write_lock.lock();
+        self.flush_dirty_holding_write_lock_mode(fs, data_only)
+    }
+
+    /// Linux `ext4_sync_file()`-equivalent per-inode durability sync for
+    /// `fsync(2)` (`data_only = false`) and `fdatasync(2)` (`data_only = true`).
+    /// Flushes only this inode's buffered writes and avoids a redundant second
+    /// barrier or full-mount dirty scan when the inode flush already completed
+    /// a durable device barrier.
+    fn sync_inode_impl(&self, data_only: bool) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Ok(());
+        }
+        if fs.dev.durability() == block::DurabilityGuarantee::Unsupported {
+            return Err(FsError::Io);
+        }
+        let flushed_tx = self.flush_dirty_to_disk_with_fs_mode(&fs, data_only)?;
+        if fs.nobarrier || fs.nojournal || !flushed_tx {
+            fs.flush_with_retry()?;
+        }
+        fs.ensure_io_healthy()
     }
 
     fn flush_dirty_to_disk(&self) -> Result<bool, FsError> {
@@ -21636,6 +21718,7 @@ impl Ext2Inode {
             cursor,
             remaining,
             None,
+            false,
             false,
         ) {
             Ok((rest, final_off)) => Ok((written + rest, final_off)),
@@ -22091,6 +22174,7 @@ impl Ext2Inode {
             data,
             None,
             false,
+            false,
         )
     }
 
@@ -22441,6 +22525,7 @@ impl Ext2Inode {
     /// when inode metadata (size/mtime/ctime) is already up-to-date: writes all
     /// data blocks and issues a single durability barrier.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn try_flush_mapped_overwrite_batch_locked(
         &self,
         fs: &Ext2Fs,
@@ -22449,6 +22534,7 @@ impl Ext2Inode {
         pages: &mut [Ext2DirtyPage],
         saved_logical_size: u64,
         flush_ts: u32,
+        data_only: bool,
     ) -> Result<BatchFlushStep, FsError> {
         if !fs.dev.supports_coalesced_write() || fs.block_size as usize != PAGE_SIZE {
             return Ok(BatchFlushStep::NotEligible);
@@ -22494,8 +22580,10 @@ impl Ext2Inode {
         let mut next_raw = committed_raw;
         next_raw.size_lo = published_size as u32;
         next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
-        next_raw.mtime = flush_ts;
-        next_raw.ctime = flush_ts;
+        if !(data_only && published_size == on_disk_size) {
+            next_raw.mtime = flush_ts;
+            next_raw.ctime = flush_ts;
+        }
         if Ext2Fs::inode_bytes(&next_raw) != Ext2Fs::inode_bytes(&committed_raw) {
             return Ok(BatchFlushStep::NotEligible);
         }
@@ -22974,6 +23062,7 @@ impl Ext2Inode {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn write_data_locked(
         &self,
         fs: &Ext2Fs,
@@ -22985,6 +23074,7 @@ impl Ext2Inode {
         data: &[u8],
         timestamp_override: Option<u32>,
         preserve_mapped_cache: bool,
+        data_only: bool,
     ) -> Result<(usize, u64), FsError> {
         let block_size = fs.block_size as usize;
         let mut written = 0usize;
@@ -23049,8 +23139,10 @@ impl Ext2Inode {
             next_raw.size_lo = published_size as u32;
             next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
             let ts = timestamp_override.unwrap_or_else(|| TimeSpec::now().sec as u32);
-            next_raw.mtime = ts;
-            next_raw.ctime = ts;
+            if !(data_only && phys_block.is_some() && published_size == on_disk_size) {
+                next_raw.mtime = ts;
+                next_raw.ctime = ts;
+            }
 
             if let Some(phys_block) = phys_block {
                 // Fast path for coalescing devices: overwriting an already-mapped
@@ -23653,6 +23745,10 @@ impl Inode for Ext2Inode {
         Ok(())
     }
 
+    fn sync_inode(&self, data_only: bool) -> Option<Result<(), FsError>> {
+        Some(self.sync_inode_impl(data_only))
+    }
+
     fn has_writable_shared_mappings(&self) -> bool {
         self.shared_mmap_count.load(Ordering::SeqCst) > 0
     }
@@ -23932,9 +24028,7 @@ impl Inode for Ext2Inode {
     }
 
     fn mmap_sync_file(&self) -> Result<(), FsError> {
-        let _ = self.flush_dirty_to_disk()?;
-        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
-        fs.sync()
+        self.sync_inode_impl(false)
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
@@ -26561,5 +26655,49 @@ mod ext2_fastpath_tests {
             ),
             "nojournal must reject filesystems with EXT3_FEATURE_INCOMPAT_RECOVER set"
         );
+    }
+
+    #[test]
+    fn ext3_sync_inode_fdatasync_single_barrier_and_crash_recovery() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+
+        // Pre-allocate 1 block (4 KiB) and make it durable.
+        let initial = [0x11u8; BLK];
+        assert_eq!(file.write_buffered_at(0, &initial), Ok(BLK));
+        assert_eq!(file.sync_inode_impl(false), Ok(()));
+
+        // Perform an in-place overwrite with a bumped mtime; `fdatasync`
+        // (`data_only = true`) must skip the JBD2 metadata transaction and
+        // complete in exactly ONE device flush barrier while making the
+        // overwritten block 100% crash-durable.
+        let updated = [0x5au8; BLK];
+        assert_eq!(file.write_buffered_at(0, &updated), Ok(BLK));
+        {
+            let mut dirty = file.dirty.write();
+            dirty.ts = dirty.ts.wrapping_add(10);
+            dirty.ts_dirty = true;
+        }
+        let flushes_before = dev.flushes.load(Ordering::SeqCst);
+        assert_eq!(file.sync_inode_impl(true), Ok(()));
+        let flushes_after = dev.flushes.load(Ordering::SeqCst);
+        assert_eq!(
+            flushes_after - flushes_before,
+            1,
+            "fdatasync on an already-mapped in-place overwrite must issue exactly 1 flush barrier"
+        );
+
+        // Simulate immediate power loss right after fdatasync() and verify
+        // the overwritten payload survives remount recovery.
+        let snap = dev.durable_snapshot();
+        let rec_dev = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+        let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+        let rec_file = rec_fs.load_inode(FILE_INO).unwrap();
+        let mut out = [0u8; BLK];
+        assert_eq!(rec_file.read_at(0, &mut out), Ok(BLK));
+        assert_eq!(out, updated);
     }
 }

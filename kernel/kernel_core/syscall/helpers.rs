@@ -2145,6 +2145,7 @@ pub type VfsTruncateCallback = fn(i32, u64) -> Result<(), SyscallError>;
 #[derive(Clone, Copy)]
 pub(super) struct VfsDurabilityCallbacks {
     pub(super) fsync: fn(i32) -> Result<(), SyscallError>,
+    pub(super) fdatasync: fn(i32) -> Result<(), SyscallError>,
     pub(super) sync: fn() -> Result<(), SyscallError>,
     pub(super) sync_file_range: fn(i32, i64, i64, u32) -> Result<(), SyscallError>,
 }
@@ -2982,11 +2983,13 @@ pub fn register_vfs_truncate_callback(cb: VfsTruncateCallback) {
 /// Register fsync/fdatasync, sync and sync_file_range.
 pub fn register_vfs_durability_callbacks(
     fsync: fn(i32) -> Result<(), SyscallError>,
+    fdatasync: fn(i32) -> Result<(), SyscallError>,
     sync: fn() -> Result<(), SyscallError>,
     sync_file_range: fn(i32, i64, i64, u32) -> Result<(), SyscallError>,
 ) {
     VFS_DURABILITY_CALLBACKS.call_once(|| VfsDurabilityCallbacks {
         fsync,
+        fdatasync,
         sync,
         sync_file_range,
     });

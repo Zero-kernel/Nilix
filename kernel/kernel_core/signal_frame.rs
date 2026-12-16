@@ -444,7 +444,11 @@ pub fn assemble_sigframe_full_with_fault(
     put_u32(&mut buf, SI_SIGNO, siginfo.signo as u32);
     put_u32(&mut buf, SI_ERRNO, siginfo.errno as u32);
     put_u32(&mut buf, SI_CODE, siginfo.code as u32);
-    if siginfo.is_sigfault_layout() {
+    if siginfo.is_sigsys_layout() {
+        // `_sifields._sigsys`: +16 `_call_addr` (u64), +24 `_syscall` (i32) | `_arch` (u32).
+        put_u64(&mut buf, SI_PID, siginfo.addr);
+        put_u64(&mut buf, SI_VALUE, siginfo.value);
+    } else if siginfo.is_sigfault_layout() {
         // `_sifields._sigfault.si_addr` occupies bytes +16..+24.
         put_u64(&mut buf, SI_PID, siginfo.addr);
     } else {
@@ -514,7 +518,10 @@ pub fn assemble_sigframe_header_with_inplace_fp(
     put_u32(&mut buf, SI_SIGNO, siginfo.signo as u32);
     put_u32(&mut buf, SI_ERRNO, siginfo.errno as u32);
     put_u32(&mut buf, SI_CODE, siginfo.code as u32);
-    if siginfo.is_sigfault_layout() {
+    if siginfo.is_sigsys_layout() {
+        put_u64(&mut buf, SI_PID, siginfo.addr);
+        put_u64(&mut buf, SI_VALUE, siginfo.value);
+    } else if siginfo.is_sigfault_layout() {
         put_u64(&mut buf, SI_PID, siginfo.addr);
     } else {
         put_u32(&mut buf, SI_PID, siginfo.pid as u32);

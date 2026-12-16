@@ -1319,7 +1319,12 @@ pub fn encode_signalfd_siginfo(sig: Signal, info: SigInfo, dst: &mut [u8; SIGNAL
     dst[0..4].copy_from_slice(&signo.to_ne_bytes()); // ssi_signo @ 0
     dst[4..8].copy_from_slice(&info.errno.to_ne_bytes()); // ssi_errno @ 4
     dst[8..12].copy_from_slice(&info.code.to_ne_bytes()); // ssi_code @ 8
-    if info.is_sigfault_layout() {
+    if info.is_sigsys_layout() {
+        dst[84..88].copy_from_slice(&(info.value as u32).to_ne_bytes()); // ssi_syscall @ 84
+        dst[88..96].copy_from_slice(&info.addr.to_ne_bytes()); // ssi_call_addr @ 88
+        dst[96..100].copy_from_slice(&((info.value >> 32) as u32).to_ne_bytes());
+    // ssi_arch @ 96
+    } else if info.is_sigfault_layout() {
         dst[72..80].copy_from_slice(&info.addr.to_ne_bytes()); // ssi_addr @ 72
     } else {
         dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12

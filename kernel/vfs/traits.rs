@@ -724,6 +724,15 @@ pub trait Inode: Send + Sync {
         Ok(())
     }
 
+    /// Inode-scoped durability sync for `fsync(2)` (`data_only = false`) and
+    /// `fdatasync(2)` (`data_only = true`), matching Linux `ext4_sync_file()`.
+    /// Returning `Some(res)` completes the durability barrier directly without
+    /// falling back to a full-mount `FileSystem::sync()`.
+    fn sync_inode(&self, data_only: bool) -> Option<Result<(), FsError>> {
+        let _ = data_only;
+        None
+    }
+
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`
     /// for a `MAP_SHARED` file mapping.
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
@@ -2403,6 +2412,10 @@ impl FileHandle {
     /// pivot or namespace change cannot retarget the barrier. The caller must
     /// not hold the PCB lock.
     pub(crate) fn fsync(&self) -> Result<(), FsError> {
+        self.fsync_mode(false)
+    }
+
+    pub(crate) fn fsync_mode(&self, data_only: bool) -> Result<(), FsError> {
         if self.flags.is_path() {
             return Err(FsError::BadFd);
         }
@@ -2410,7 +2423,7 @@ impl FileHandle {
             FileType::Regular | FileType::Directory | FileType::Symlink => {
                 // Flush any inode-local buffered writes (including open
                 // unlinked descriptors no longer in the fs dirty registry)
-                // before issuing the filesystem-wide durability barrier.
+                // before issuing the durability barrier.
                 if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(self.inode.as_ref()) {
                     return res;
                 }
@@ -2420,9 +2433,12 @@ impl FileHandle {
                     } else {
                         self.inode.flush_buffered()?;
                     }
-                } else {
-                    self.inode.flush_buffered()?;
+                    return self.offset.owner().filesystem().sync();
                 }
+                if let Some(res) = self.inode.sync_inode(data_only) {
+                    return res;
+                }
+                self.inode.flush_buffered()?;
                 self.offset.owner().filesystem().sync()
             }
             FileType::BlockDevice => {

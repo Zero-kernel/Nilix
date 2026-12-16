@@ -6333,11 +6333,8 @@ fn syscall_dispatcher_full(
             // IRQ UAF on the zombie's stack/CR3.
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
         }
-        seccomp::SeccompAction::Trap => {
+        seccomp::SeccompAction::Trap(trap_data) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
-            // Trap treated as fatal until SIGSYS delivery exists
-            //
-            // SECURITY: Same rationale as Kill - process is terminated, never return.
             let pid = match entry_pid {
                 Some(pid) => pid,
                 None => {
@@ -6356,10 +6353,7 @@ fn syscall_dispatcher_full(
                 );
             }
 
-            // Release cached ProcessArc before abandoning the syscall stack.
-            drop(entry_proc);
-            // Use centralized terminate_self_and_halt().
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            return signal::deliver_seccomp_trap_signal(pid, entry_proc, trap_data, syscall_num);
         }
         seccomp::SeccompAction::UserNotif => {
             let pid = match entry_pid {

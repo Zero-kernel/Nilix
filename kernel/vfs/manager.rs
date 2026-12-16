@@ -1142,6 +1142,7 @@ pub fn register_syscall_callbacks() {
     kernel_core::register_vfs_truncate_callback(vfs_truncate_callback);
     kernel_core::syscall::register_vfs_durability_callbacks(
         vfs_fsync_callback,
+        vfs_fdatasync_callback,
         vfs_sync_callback,
         vfs_sync_file_range_callback,
     );
@@ -2974,10 +2975,17 @@ fn durability_error(error: FsError) -> SyscallError {
     }
 }
 
-/// fsync(2) and fdatasync(2), which are identical under write-through.
+/// fsync(2): flush inode data + metadata and enforce a durability barrier.
 fn vfs_fsync_callback(fd: i32) -> Result<(), SyscallError> {
     durability_handle(fd, SyscallError::EINVAL)?
-        .fsync()
+        .fsync_mode(false)
+        .map_err(durability_error)
+}
+
+/// fdatasync(2): flush inode data + retrieval-critical metadata with a barrier.
+fn vfs_fdatasync_callback(fd: i32) -> Result<(), SyscallError> {
+    durability_handle(fd, SyscallError::EINVAL)?
+        .fsync_mode(true)
         .map_err(durability_error)
 }
 

@@ -333,7 +333,7 @@ fn action_to_audit(action: &SeccompAction) -> AuditSeccompAction {
         SeccompAction::Trace(_) | SeccompAction::UserNotif | SeccompAction::Errno(_) => {
             AuditSeccompAction::Errno
         }
-        SeccompAction::Trap => AuditSeccompAction::Trap,
+        SeccompAction::Trap(_) => AuditSeccompAction::Trap,
         SeccompAction::Kill => AuditSeccompAction::Kill,
     }
 }
@@ -370,8 +370,8 @@ pub fn notify_violation(
     // Extract errno from action if applicable
     let errno = match verdict.action {
         SeccompAction::Errno(e) => e as i32,
-        SeccompAction::Kill => 9,  // SIGKILL-like
-        SeccompAction::Trap => 31, // SIGSYS
+        SeccompAction::Kill => 9,     // SIGKILL-like
+        SeccompAction::Trap(_) => 31, // SIGSYS
         _ => 0,
     };
 

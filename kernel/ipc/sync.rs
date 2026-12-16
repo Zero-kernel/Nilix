@@ -944,6 +944,7 @@ impl WaitQueue {
                     }
                 }
                 proc.enter_ready_at(kernel_core::get_ticks());
+                kernel_core::request_wake_preempt();
                 return Some(pid);
             }
         }
@@ -989,6 +990,7 @@ impl WaitQueue {
                     }
                 }
                 proc.enter_ready_at(kernel_core::get_ticks());
+                kernel_core::request_wake_preempt();
                 woken += 1;
             }
         }
@@ -1033,6 +1035,7 @@ impl WaitQueue {
                         }
                     }
                     proc.enter_ready_at(kernel_core::get_ticks());
+                    kernel_core::request_wake_preempt();
                     woken += 1;
                 }
             } else {
@@ -1092,6 +1095,7 @@ impl WaitQueue {
                     }
                 }
                 proc.enter_ready_at(kernel_core::get_ticks());
+                kernel_core::request_wake_preempt();
             }
             true
         } else {
@@ -1129,6 +1133,7 @@ impl WaitQueue {
         }
         let generation = proc.generation;
         proc.enter_ready_at(kernel_core::get_ticks());
+        kernel_core::request_wake_preempt();
         Some(generation)
     }
 

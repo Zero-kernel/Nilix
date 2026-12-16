@@ -1144,16 +1144,21 @@ impl DrmKmsDevice {
 
     pub const MAX_CLOSE_RANGES: usize = Self::MAX_BUFFERS + Self::MAX_FRAMEBUFFERS;
 
-    /// Reclaim every dumb buffer and framebuffer owned by `owner_id` when a DRM client FD closes.
-    /// Returns a fixed stack array `(ranges, count)` with zero heap allocation covering both
-    /// live dumb handles and handle-closed-but-FB-alive backings so close never panics on OOM.
-    pub fn destroy_all_for_owner(
+    /// Reclaim dumb buffers and framebuffers owned by `owner_id` into a caller-provided
+    /// bounded slice `out`, returning `(written, has_more)`.
+    ///
+    /// Using a small caller-provided batch slice avoids allocating a multi-kilobyte
+    /// array on kernel stacks during `DrmClientInode::drop()` (which runs on AP idle
+    /// deferred-teardown stacks as well as per-task stacks) while remaining completely
+    /// allocation-free so close never panics on OOM.
+    pub fn destroy_batch_for_owner(
         &mut self,
         owner_id: u64,
-    ) -> ([(u64, u64); Self::MAX_CLOSE_RANGES], usize) {
+        out: &mut [(u64, u64)],
+    ) -> (usize, bool) {
         self.release_master(owner_id);
-        let mut ranges = [(0u64, 0u64); Self::MAX_CLOSE_RANGES];
         let mut count = 0usize;
+        let mut has_more = false;
         let mut active_cleared = false;
         self.prop_blobs.retain(|b| {
             if b.owner_id == owner_id {
@@ -1168,52 +1173,60 @@ impl DrmKmsDevice {
         let mut i = 0;
         while i < self.buffers.len() {
             if self.buffers[i].owner_id == owner_id {
+                let r = (
+                    self.buffers[i]
+                        .backing
+                        .backing_id
+                        .saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                    self.buffers[i].backing.meta.size,
+                );
+                let needs_slot =
+                    Arc::strong_count(&self.buffers[i].backing) == 1 && !out[..count].contains(&r);
+                if needs_slot && !out.is_empty() && count >= out.len() {
+                    has_more = true;
+                    break;
+                }
                 let removed = self.buffers.swap_remove(i);
                 if self.active_fb_handle == Some(removed.handle) {
                     active_cleared = true;
                 }
-                let r = (
-                    removed
-                        .backing
-                        .backing_id
-                        .saturating_mul(DRM_DUMB_MMAP_STRIDE),
-                    removed.backing.meta.size,
-                );
                 // Evict only if no other owner handle, FB, or exported dma-buf holds it.
-                if Arc::strong_count(&removed.backing) == 1
-                    && count < ranges.len()
-                    && !ranges[..count].contains(&r)
-                {
-                    ranges[count] = r;
+                if needs_slot && count < out.len() {
+                    out[count] = r;
                     count += 1;
                 }
             } else {
                 i += 1;
             }
         }
-        let mut j = 0;
-        while j < self.framebuffers.len() {
-            if self.framebuffers[j].owner_id == owner_id {
-                let removed = self.framebuffers.swap_remove(j);
-                if self.active_fb_id == removed.fb_id {
-                    active_cleared = true;
+        if !has_more {
+            let mut j = 0;
+            while j < self.framebuffers.len() {
+                if self.framebuffers[j].owner_id == owner_id {
+                    let r = (
+                        self.framebuffers[j]
+                            .backing
+                            .backing_id
+                            .saturating_mul(DRM_DUMB_MMAP_STRIDE),
+                        self.framebuffers[j].backing.meta.size,
+                    );
+                    let needs_slot = Arc::strong_count(&self.framebuffers[j].backing) == 1
+                        && !out[..count].contains(&r);
+                    if needs_slot && !out.is_empty() && count >= out.len() {
+                        has_more = true;
+                        break;
+                    }
+                    let removed = self.framebuffers.swap_remove(j);
+                    if self.active_fb_id == removed.fb_id {
+                        active_cleared = true;
+                    }
+                    if needs_slot && count < out.len() {
+                        out[count] = r;
+                        count += 1;
+                    }
+                } else {
+                    j += 1;
                 }
-                let r = (
-                    removed
-                        .backing
-                        .backing_id
-                        .saturating_mul(DRM_DUMB_MMAP_STRIDE),
-                    removed.backing.meta.size,
-                );
-                if Arc::strong_count(&removed.backing) == 1
-                    && count < ranges.len()
-                    && !ranges[..count].contains(&r)
-                {
-                    ranges[count] = r;
-                    count += 1;
-                }
-            } else {
-                j += 1;
             }
         }
         if active_cleared {
@@ -1241,6 +1254,19 @@ impl DrmKmsDevice {
                 }
             }
         }
+        (count, has_more)
+    }
+
+    /// Reclaim every dumb buffer and framebuffer owned by `owner_id` in one call
+    /// (test helper; production close paths use [`Self::destroy_batch_for_owner`]).
+    #[cfg(test)]
+    pub fn destroy_all_for_owner(
+        &mut self,
+        owner_id: u64,
+    ) -> ([(u64, u64); Self::MAX_CLOSE_RANGES], usize) {
+        let mut ranges = [(0u64, 0u64); Self::MAX_CLOSE_RANGES];
+        let (count, has_more) = self.destroy_batch_for_owner(owner_id, &mut ranges);
+        debug_assert!(!has_more);
         (ranges, count)
     }
 
@@ -2056,5 +2082,42 @@ mod tests {
         }
         assert!(drm.create_dumb_owned(300, 64, 64, 0).is_err());
         assert!(drm.create_dumb_owned(300, 64, 64, 256).is_err());
+
+        // Batched close reclamation (`destroy_batch_for_owner`) must drain all buffers
+        // and surviving FBs across multiple small fixed-size batches with zero stack bloat.
+        let mut expected_offs = alloc::vec::Vec::new();
+        for _ in 0..5 {
+            let db = drm.create_dumb_owned(400, 64, 64, 32).unwrap();
+            expected_offs.push(drm.map_dumb_offset_owned(400, db.handle).unwrap());
+        }
+        // Also create one FB whose dumb handle is destroyed before close.
+        let db_fb = drm.create_dumb_owned(400, 64, 64, 32).unwrap();
+        let fb_only_off = drm.map_dumb_offset_owned(400, db_fb.handle).unwrap();
+        let _fb_only = drm
+            .add_fb_owned(400, db_fb.handle, 64, 64, db_fb.pitch, 32)
+            .unwrap();
+        assert_eq!(drm.destroy_dumb_owned(400, db_fb.handle).unwrap(), None);
+        expected_offs.push(fb_only_off);
+
+        let mut reclaimed_offs = alloc::vec::Vec::new();
+        let mut batches = 0usize;
+        let mut small_batch = [(0u64, 0u64); 2];
+        loop {
+            let (n, more) = drm.destroy_batch_for_owner(400, &mut small_batch);
+            batches += 1;
+            for &(off, _sz) in &small_batch[..n] {
+                reclaimed_offs.push(off);
+            }
+            if !more {
+                break;
+            }
+        }
+        assert!(batches >= 3, "6 objects in batch-2 must take >= 3 batches");
+        reclaimed_offs.sort_unstable();
+        expected_offs.sort_unstable();
+        assert_eq!(reclaimed_offs, expected_offs);
+        for off in &expected_offs {
+            assert!(!drm.owns_mmap_offset(400, *off));
+        }
     }
 }

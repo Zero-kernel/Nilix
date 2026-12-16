@@ -1022,6 +1022,8 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                         proc.active_socket_wait_gen
                             .store(0, core::sync::atomic::Ordering::Release);
                         proc.enter_ready_at(now);
+                        cpu_local::current_cpu()
+                            .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
                         break;
                     }
                 }
@@ -1065,6 +1067,8 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                             proc.active_socket_wait_gen
                                 .store(0, core::sync::atomic::Ordering::Release);
                             proc.enter_ready_at(now);
+                            cpu_local::current_cpu()
+                                .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
                         }
                     }
                 }

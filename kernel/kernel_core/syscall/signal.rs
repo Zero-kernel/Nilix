@@ -2630,6 +2630,7 @@ pub(super) enum SignalTailStep {
         uc_sigmask: u64,
         delivered_action: crate::signal::SigAction,
         from_ptrace_inject: bool,
+        consume_pending: bool,
         syscall_overlay: Option<(u64, u64)>,
         rseq_info: Option<(u64, u32)>,
         saved_frame_ptr: u64,
@@ -2825,6 +2826,7 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
                 uc_sigmask,
                 delivered_action,
                 from_ptrace_inject,
+                consume_pending: true,
                 syscall_overlay,
                 rseq_info,
                 saved_frame_ptr,
@@ -2883,6 +2885,7 @@ pub(super) fn finish_signal_tail_step(
         uc_sigmask,
         delivered_action,
         from_ptrace_inject,
+        consume_pending,
         syscall_overlay,
         rseq_info,
         saved_frame_ptr,
@@ -2982,6 +2985,7 @@ pub(super) fn finish_signal_tail_step(
             uc_sigmask,
             delivered_action,
             from_ptrace_inject,
+            consume_pending,
             syscall_overlay,
             rseq_info,
             saved_frame_ptr,
@@ -2997,6 +3001,7 @@ pub(super) fn finish_signal_tail_step(
             uc_sigmask,
             delivered_action,
             from_ptrace_inject,
+            consume_pending,
             syscall_overlay,
             rseq_info,
             saved_frame_ptr,
@@ -3167,12 +3172,14 @@ pub(super) fn finish_signal_tail_step(
             frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
         }
         proc.ptrace_irq_rip_rflags.clear();
-        if from_ptrace_inject {
-            if proc.ptrace_injected_sig == Some(sig) {
-                proc.consume_ptrace_injected();
+        if consume_pending {
+            if from_ptrace_inject {
+                if proc.ptrace_injected_sig == Some(sig) {
+                    proc.consume_ptrace_injected();
+                }
+            } else {
+                proc.consume_own_pending(sig);
             }
-        } else {
-            proc.consume_own_pending(sig);
         }
         // poll/select: if a ppoll/pselect6 left its ORIGINAL mask stashed
         // (temp mask still live so THIS signal became deliverable), that original
@@ -3223,6 +3230,146 @@ pub(super) fn finish_signal_tail_step(
         }
     }
     true
+}
+
+/// Synchronously deliver Linux `SECCOMP_RET_TRAP` `SIGSYS` on syscall return.
+///
+/// Matches Linux `kernel/seccomp.c` (`__seccomp_filter` + `seccomp_send_sigsys`
+/// + `force_sig_seccomp`):
+/// - Rolls back `ucontext.gregs[REG_RAX]` to `syscall_num` so a user trap
+///   handler (e.g. Firefox's seccomp-BPF syscall broker) sees the trapped
+///   syscall number and args and can write the emulated return value into
+///   `REG_RAX` before `rt_sigreturn`.
+/// - Populates `_sifields._sigsys` (`si_code = SYS_SECCOMP`, `si_errno =
+///   SECCOMP_RET_DATA`, `si_call_addr = post-syscall RIP`, `si_syscall`,
+///   `si_arch = AUDIT_ARCH_X86_64`).
+/// - Fails closed (kills the thread group with `SIGSYS` + optional coredump)
+///   when `SIGSYS` is `SIG_DFL`, `SIG_IGN`, blocked, or nested inside an active
+///   signal handler, preventing any seccomp bypass.
+#[cold]
+pub(super) fn deliver_seccomp_trap_signal(
+    pid: ProcessId,
+    entry_proc: Option<crate::process::ProcessArc>,
+    trap_data: u16,
+    syscall_num: u64,
+) -> i64 {
+    let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) else {
+        crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+    };
+
+    let mut is_traced = false;
+    let step = {
+        let mut proc = proc_arc.lock();
+        if proc.pending_kill.load(AtomicOrdering::Acquire) {
+            drop(proc);
+            drop(proc_arc);
+            if let Some(code) = crate::process::take_pending_process_exit(pid) {
+                terminate_self_and_halt(pid, code);
+            }
+            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        }
+        if proc.exec_in_progress || proc.in_signal_handler {
+            drop(proc);
+            drop(proc_arc);
+            let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
+            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        }
+
+        let (live_fp, live_owner) = current_syscall_frame_binding();
+        if is_valid_frame_binding(live_fp, live_owner, pid) {
+            proc.saved_frame_ptr = live_fp;
+            proc.saved_frame_owner = live_owner;
+        }
+        if !is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid) {
+            drop(proc);
+            drop(proc_arc);
+            let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
+            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        }
+        publish_syscall_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner);
+        let saved_frame_ptr = proc.saved_frame_ptr;
+
+        let syscall_overlay = proc.ptrace_irq_rip_rflags.rip_rflags();
+        let call_addr = syscall_overlay
+            .map(|(rip, _)| rip)
+            .unwrap_or_else(|| unsafe { (*(saved_frame_ptr as *const SyscallFrame)).rcx });
+        let siginfo = crate::signal::SigInfo::for_seccomp(
+            trap_data as i32,
+            call_addr,
+            syscall_num as i32,
+            seccomp::AUDIT_ARCH_X86_64,
+        );
+
+        if proc.tracer_pid.is_some() {
+            is_traced = true;
+            SignalTailStep::PtraceSignalStop {
+                sig: crate::signal::Signal::SIGSYS,
+                siginfo,
+            }
+        } else {
+            let blocked_sigsys = (proc.blocked & crate::signal::Signal::SIGSYS.bit()) != 0;
+            let (disp, delivered_action) = {
+                let actions = proc.sigactions.lock();
+                (
+                    crate::signal::resolve_disposition(&actions, crate::signal::Signal::SIGSYS),
+                    actions[(crate::signal::Signal::SIGSYS.as_u8() - 1) as usize],
+                )
+            };
+            match disp {
+                crate::signal::Disposition::Handler {
+                    handler,
+                    flags,
+                    mask,
+                } if !blocked_sigsys => {
+                    let restorer = delivered_action.restorer;
+                    let altstack = proc.sigaltstack;
+                    let uc_sigmask = proc.poll_restore_blocked.unwrap_or(proc.blocked);
+                    let rseq_info =
+                        (proc.rseq_addr != 0).then_some((proc.rseq_addr, proc.rseq_sig));
+                    SignalTailStep::Handler {
+                        sig: crate::signal::Signal::SIGSYS,
+                        siginfo,
+                        altstack,
+                        handler,
+                        restorer,
+                        sa_mask: mask,
+                        sa_flags: flags,
+                        old_blocked: proc.blocked,
+                        uc_sigmask,
+                        delivered_action,
+                        from_ptrace_inject: false,
+                        consume_pending: false,
+                        syscall_overlay,
+                        rseq_info,
+                        saved_frame_ptr,
+                    }
+                }
+                _ => {
+                    // Linux force_sig_seccomp(): SIG_DFL, SIG_IGN, or blocked SIGSYS
+                    // terminates the process with SIGSYS (never bypassing seccomp).
+                    drop(proc);
+                    drop(proc_arc);
+                    let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
+                    crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+                }
+            }
+        }
+    };
+
+    // Linux `syscall_rollback()`: expose `orig_ax` (`syscall_num`) in `REG_RAX`
+    // inside the `SIGSYS` handler's `ucontext_t`.
+    let mut result = syscall_num as i64;
+    let installed = finish_signal_tail_step(pid, &mut result, None, proc_arc, step);
+    if !installed && !is_traced {
+        let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
+        crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+    }
+
+    if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
+        crate::scheduler_hook::reschedule_if_needed_syscall_return();
+    }
+    increment_counter(TraceCounter::SyscallExit, 1);
+    result
 }
 
 // ────────────────────────────────────────────────────────────────────────────────

@@ -68,10 +68,19 @@ const TRAMPOLINE_DATA_PHYS: u64 = 0x9000;
 /// SIPI vector = physical page number of trampoline
 const TRAMPOLINE_VECTOR: u8 = (TRAMPOLINE_PHYS / 0x1000) as u8;
 
-/// Number of 4KB pages for each AP's kernel stack
-const AP_STACK_PAGES: usize = 4;
+/// Number of 4KB pages for each AP's kernel stack (64 KiB total: 1 unmapped
+/// 4 KiB guard page at the bottom + 15 usable pages = 60 KiB, matching BSP's
+/// 64 KiB `KERNEL_STACK_SIZE` so AP idle deferred teardown never overflows into
+/// an adjacent CPU's stack).
+const AP_STACK_PAGES: usize = 16;
 
-/// Total size of each AP's kernel stack (16KB)
+/// Number of unmapped 4 KiB guard pages at the bottom of each AP stack.
+const AP_STACK_GUARD_PAGES: usize = 1;
+
+/// Guard size in bytes at the bottom of each AP stack.
+const AP_STACK_GUARD_SIZE: usize = AP_STACK_GUARD_PAGES * 4096;
+
+/// Total size of each AP's kernel stack allocation (64 KiB, order-4 block).
 const AP_STACK_SIZE: usize = AP_STACK_PAGES * 4096;
 
 /// Physical memory offset for high-half linear direct map (`PML4[273]`).
@@ -947,6 +956,11 @@ pub fn start_aps() -> usize {
         efer
     );
 
+    // Pre-allocate all AP stacks and unmap each stack's bottom 4 KiB guard page
+    // on the BSP BEFORE sending the first INIT-SIPI-SIPI so shared kernel page
+    // tables are never mutated after any AP is online.
+    let ap_stack_tops: Vec<u64> = ap_lapic_ids.iter().map(|_| alloc_ap_stack()).collect();
+
     // Start each AP
     for (i, lapic_id) in ap_lapic_ids.iter().enumerate() {
         let cpu_index = i + 1; // BSP is CPU 0
@@ -956,8 +970,8 @@ pub fn start_aps() -> usize {
         AP_DATA_CLAIMED.store(0, Ordering::Release);
         AP_BOOT_STATE.store(AP_BOOT_STARTING, Ordering::Release);
 
-        // Allocate per-AP stack
-        let stack_top = alloc_ap_stack();
+        // Use the pre-allocated guarded per-AP stack
+        let stack_top = ap_stack_tops[i];
 
         // Fill in trampoline data on the separate non-executable data page (0x9000)
         let data_ptr = (PHYSICAL_MEMORY_OFFSET + TRAMPOLINE_DATA_PHYS) as *mut ApTrampolineData;
@@ -1740,10 +1754,17 @@ fn acknowledge_process_deferred_work() {
 // Stack Allocation
 // ============================================================================
 
-/// Allocate a stack for an AP inside the KPTI entry-island window (`PML4[511]/PDPT[510]`).
+/// Allocate a guarded stack for an AP inside the KPTI entry-island window (`PML4[511]/PDPT[510]`).
+///
+/// Allocates `AP_STACK_PAGES` (64 KiB) contiguous pages below 1 GiB, unmaps the
+/// bottom `AP_STACK_GUARD_SIZE` (4 KiB) guard page in the kernel page tables
+/// before any AP boots, and zeroes the usable 60 KiB stack body.
 ///
 /// Returns the virtual address of the stack top (highest address).
 fn alloc_ap_stack() -> u64 {
+    use x86_64::structures::paging::{Page, Size4KiB};
+    use x86_64::VirtAddr;
+
     // AP bootstrap/idle stacks MUST reside inside the KPTI entry
     // island (`PML4[511]/PDPT[510]`, `KERNEL_VIRT_BASE + [0, 1 GiB)`) because
     // an AP executes `mov cr3, user_cr3` during Ring-3 transitions while the
@@ -1762,8 +1783,45 @@ fn alloc_ap_stack() -> u64 {
     );
 
     let virt = mm::KERNEL_VIRT_BASE + phys;
+    let guard_va = VirtAddr::new(virt);
+    let usable_va = virt + AP_STACK_GUARD_SIZE as u64;
+    let usable_bytes = AP_STACK_SIZE - AP_STACK_GUARD_SIZE;
+
+    // Demote any enclosing 2 MiB leaf and unmap the bottom 4 KiB guard page
+    // so an AP stack overflow traps immediately into #PF/#DF (IST) instead of
+    // silently overwriting an adjacent CPU's AP stack.
+    let mut frame_allocator = mm::memory::FrameAllocator::new();
     unsafe {
-        ptr::write_bytes(virt as *mut u8, 0, AP_STACK_SIZE);
+        mm::page_table::ensure_pte_range(guard_va, AP_STACK_GUARD_SIZE, &mut frame_allocator)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "[SMP] Failed to demote AP stack guard page {:#x}: {:?}",
+                    virt, error
+                )
+            });
+        mm::page_table::with_kernel_manager(VirtAddr::new(0), |manager| {
+            let guard_page = Page::<Size4KiB>::containing_address(guard_va);
+            manager.unmap_page(guard_page).unwrap_or_else(|error| {
+                panic!(
+                    "[SMP] Failed to unmap AP stack guard page {:#x}: {:?}",
+                    virt, error
+                )
+            });
+            assert!(
+                manager.translate_addr(guard_va).is_none(),
+                "[SMP] AP stack guard page remained mapped at {:#x}",
+                virt
+            );
+            assert!(
+                manager.translate_addr(VirtAddr::new(usable_va)).is_some(),
+                "[SMP] AP stack usable body unexpectedly unmapped at {:#x}",
+                usable_va
+            );
+        });
+    }
+
+    unsafe {
+        ptr::write_bytes(usable_va as *mut u8, 0, usable_bytes);
     }
 
     // Return stack top (highest address), 16-byte aligned

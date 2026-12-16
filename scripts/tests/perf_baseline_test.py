@@ -23,6 +23,8 @@ SAMPLE_BASELINE = {
     "epoll_pipe_ns": 8000,
     "unix_stream_mbps": 2000,
     "tcp_loopback_mbps": 1000,
+    "wakeup_saturated_ns": 50000,
+    "ext3_fdatasync_us": 5000,
 }
 
 
