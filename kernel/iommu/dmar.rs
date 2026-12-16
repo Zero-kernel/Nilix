@@ -425,7 +425,7 @@ impl DrhdEntry {
         }
 
         for scope in &self.device_scopes {
-            if scope.matches_device(bus, device, function) {
+            if scope.matches_device_on_segment(self.segment, bus, device, function) {
                 return true;
             }
         }
@@ -472,32 +472,100 @@ impl RmrrEntry {
 }
 
 impl DeviceScope {
-    /// Check if this scope matches a specific device.
-    pub fn matches_device(&self, bus: u8, device: u8, function: u8) -> bool {
-        // For PCI endpoint, the path must lead to exactly this device
-        // For PCI bridge, all devices under the bridge are included
+    /// Verify that `(bus, dev, func)` on PCI segment 0 is a Type 1 PCI-to-PCI
+    /// bridge and return its `(secondary_bus, subordinate_bus)` bus numbers.
+    fn read_pci_bridge_buses(bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
+        if dev >= 32 || func >= 8 {
+            return None;
+        }
+        let header_dw = drivers::bus::pci_config_read32(bus, dev, func, 0x0C);
+        if header_dw == 0xFFFF_FFFF {
+            return None;
+        }
+        let header_type = ((header_dw >> 16) & 0x7F) as u8;
+        if header_type != 0x01 {
+            return None;
+        }
+        let buses = drivers::bus::pci_config_read32(bus, dev, func, 0x18);
+        if buses == 0xFFFF_FFFF {
+            return None;
+        }
+        let secondary = ((buses >> 8) & 0xFF) as u8;
+        let subordinate = ((buses >> 16) & 0xFF) as u8;
+        if secondary == 0 || secondary == 0xFF || subordinate < secondary {
+            return None;
+        }
+        Some((secondary, subordinate))
+    }
+
+    /// Resolve the final `(bus, device, function)` reached by walking `self.path`
+    /// starting at `self.start_bus` on PCI segment `segment`.
+    ///
+    /// For multi-hop paths (`path.len() > 1`), intermediate hops must be Type 1
+    /// PCI-to-PCI bridges whose Secondary Bus Number (`0x18[15:8]`) determines
+    /// the next bus. Returns `None` if an intermediate bridge cannot be resolved.
+    pub fn resolve_target_bdf(&self, segment: u16) -> Option<(u8, u8, u8)> {
         if self.path.is_empty() {
-            return false;
+            return None;
         }
-
-        // Walk the path from start_bus
-        let current_bus = self.start_bus;
-
-        // For endpoint, check if path leads to exact device
-        if matches!(self.scope_type, DeviceScopeType::PciEndpoint) {
-            if let Some(&(last_dev, last_fn)) = self.path.last() {
-                // TODO: Proper path walking through bridges
-                return current_bus == bus && last_dev == device && last_fn == function;
+        let mut current_bus = self.start_bus;
+        for &(bridge_dev, bridge_fn) in &self.path[..self.path.len() - 1] {
+            if segment != 0 {
+                return None;
             }
+            let (secondary, _subordinate) =
+                Self::read_pci_bridge_buses(current_bus, bridge_dev, bridge_fn)?;
+            current_bus = secondary;
         }
-
-        // For bridge, check if device is under this bridge hierarchy
-        if matches!(self.scope_type, DeviceScopeType::PciBridge) {
-            // TODO: Implement bridge sub-hierarchy checking
-            return false;
+        let &(last_dev, last_fn) = self.path.last()?;
+        if last_dev >= 32 || last_fn >= 8 {
+            return None;
         }
+        Some((current_bus, last_dev, last_fn))
+    }
 
-        false
+    /// Resolve `(bridge_bdf, (secondary_bus, subordinate_bus))` covered by a
+    /// `DeviceScopeType::PciBridge` scope on `segment` (Intel VT-d Spec §8.3.1:
+    /// PCI Sub-hierarchy covers the bridge itself plus all subordinate buses).
+    pub fn resolve_bridge_scope(&self, segment: u16) -> Option<((u8, u8, u8), (u8, u8))> {
+        if !matches!(self.scope_type, DeviceScopeType::PciBridge) || segment != 0 {
+            return None;
+        }
+        let (bridge_bus, bridge_dev, bridge_fn) = self.resolve_target_bdf(segment)?;
+        let (secondary, subordinate) =
+            Self::read_pci_bridge_buses(bridge_bus, bridge_dev, bridge_fn)?;
+        Some((
+            (bridge_bus, bridge_dev, bridge_fn),
+            (secondary, subordinate),
+        ))
+    }
+
+    /// Check if this scope matches a specific device on PCI segment 0.
+    pub fn matches_device(&self, bus: u8, device: u8, function: u8) -> bool {
+        self.matches_device_on_segment(0, bus, device, function)
+    }
+
+    /// Check if this scope matches a specific device on `segment`.
+    pub fn matches_device_on_segment(
+        &self,
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+    ) -> bool {
+        match self.scope_type {
+            DeviceScopeType::PciEndpoint => self
+                .resolve_target_bdf(segment)
+                .is_some_and(|(b, d, f)| b == bus && d == device && f == function),
+            DeviceScopeType::PciBridge => {
+                if let Some(((bb, bd, bf), (sec, sub))) = self.resolve_bridge_scope(segment) {
+                    (bb == bus && bd == device && bf == function) || (bus >= sec && bus <= sub)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 }
 

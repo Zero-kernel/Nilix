@@ -10,6 +10,7 @@
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// VirtIO-GPU PCI vendor/device ID (modern transitional/1.0).
@@ -135,7 +136,12 @@ pub fn decode_gpu_display_info(resp: &[u8]) -> Option<(u32, u32)> {
     let w = u32::from_le_bytes(resp[32..36].try_into().ok()?);
     let h = u32::from_le_bytes(resp[36..40].try_into().ok()?);
     let enabled = u32::from_le_bytes(resp[40..44].try_into().ok()?);
-    if enabled != 0 && w >= 320 && h >= 200 {
+    if enabled != 0
+        && w >= 320
+        && h >= 200
+        && w <= DrmKmsDevice::MAX_DIM
+        && h <= DrmKmsDevice::MAX_DIM
+    {
         Some((w, h))
     } else {
         None
@@ -223,6 +229,77 @@ pub struct DrmDumbBuffer {
 pub const DRM_DUMB_MMAP_STRIDE: u64 = 32 * 1024 * 1024;
 /// Maximum pixel bytes per single dumb buffer (32 MiB).
 pub const DRM_MAX_DUMB_BYTES: u64 = 32 * 1024 * 1024;
+/// Global hard cap on live dumb-buffer backing objects across handles,
+/// registered framebuffers, and exported PRIME/dma-buf file descriptors.
+#[cfg(not(test))]
+pub const DRM_MAX_LIVE_BACKINGS: usize = 256;
+#[cfg(test)]
+pub const DRM_MAX_LIVE_BACKINGS: usize = 1024;
+/// Global hard cap on total live pixel memory across all dumb/PRIME backings (512 MiB).
+pub const DRM_MAX_LIVE_DUMB_BYTES: u64 = 512 * 1024 * 1024;
+
+static LIVE_DUMB_BACKINGS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_DUMB_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// RAII reservation of global live DRM dumb-backing quota so PRIME export +
+/// `DESTROY_DUMB` loops cannot bypass `MAX_BUFFERS` to exhaust physical RAM.
+/// Ownership transfers directly into `DrmDumbBacking`, guaranteeing exact-once
+/// release even if `Arc::try_new` fails under OOM.
+struct DrmBackingQuota {
+    bytes: u64,
+}
+
+impl DrmBackingQuota {
+    fn try_reserve(bytes: u64) -> Result<Self, ()> {
+        // Reserve one backing object slot via CAS loop.
+        loop {
+            let cur = LIVE_DUMB_BACKINGS.load(Ordering::Acquire);
+            if cur >= DRM_MAX_LIVE_BACKINGS {
+                return Err(());
+            }
+            if LIVE_DUMB_BACKINGS
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        // Reserve byte budget via CAS loop; roll back object slot on failure.
+        loop {
+            let cur = LIVE_DUMB_BYTES.load(Ordering::Acquire);
+            let Some(next) = cur.checked_add(bytes) else {
+                LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
+                return Err(());
+            };
+            if next > DRM_MAX_LIVE_DUMB_BYTES {
+                LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
+                return Err(());
+            }
+            if LIVE_DUMB_BYTES
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        Ok(Self { bytes })
+    }
+}
+
+impl Drop for DrmBackingQuota {
+    fn drop(&mut self) {
+        LIVE_DUMB_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
+        LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Inspect current globally live dumb-buffer backing count and byte total.
+pub fn live_dumb_backing_usage() -> (usize, u64) {
+    (
+        LIVE_DUMB_BACKINGS.load(Ordering::Acquire),
+        LIVE_DUMB_BYTES.load(Ordering::Acquire),
+    )
+}
 
 /// Optional bare-metal order-0 4 KiB physical frame allocator for DRM dumb/PRIME buffers.
 ///
@@ -272,7 +349,8 @@ impl Drop for DrmPixelBuffer {
 
 impl DrmPixelBuffer {
     fn try_new_zeroed(len: usize) -> Result<Self, ()> {
-        if let Some(hooks) = *DRM_PAGE_ALLOCATOR.lock() {
+        let allocator_hooks = *DRM_PAGE_ALLOCATOR.lock();
+        if let Some(hooks) = allocator_hooks {
             let page_count = len.div_ceil(4096);
             let mut frames = Vec::new();
             frames.try_reserve_exact(page_count).map_err(|_| ())?;
@@ -390,6 +468,7 @@ impl DrmPixelBuffer {
 struct DrmDumbBacking {
     backing_id: u64,
     meta: DrmDumbBuffer,
+    _quota: DrmBackingQuota,
     pixels: Mutex<DrmPixelBuffer>,
 }
 
@@ -563,20 +642,13 @@ impl DrmKmsDevice {
         self.create_dumb_owned(0, width, height, bpp)
     }
 
-    pub fn create_dumb_owned(
-        &mut self,
-        owner_id: u64,
-        width: u32,
-        height: u32,
-        bpp: u32,
-    ) -> Result<DrmDumbBuffer, ()> {
+    fn validate_dumb_geometry(width: u32, height: u32, bpp: u32) -> Result<(u32, u64), ()> {
         if width == 0
             || height == 0
             || width > Self::MAX_DIM
             || height > Self::MAX_DIM
             || bpp == 0
             || bpp > 128
-            || self.buffers.len() >= Self::MAX_BUFFERS
         {
             return Err(());
         }
@@ -595,7 +667,23 @@ impl DrmKmsDevice {
         if size == 0 || size > DRM_MAX_DUMB_BYTES {
             return Err(());
         }
-        let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
+        Ok((pitch, size))
+    }
+
+    fn insert_preallocated_dumb(
+        &mut self,
+        owner_id: u64,
+        width: u32,
+        height: u32,
+        bpp: u32,
+        pitch: u32,
+        size: u64,
+        pixels: DrmPixelBuffer,
+        quota: DrmBackingQuota,
+    ) -> Result<DrmDumbBuffer, ()> {
+        if self.buffers.len() >= Self::MAX_BUFFERS {
+            return Err(());
+        }
         self.buffers.try_reserve(1).map_err(|_| ())?;
 
         let handle = self.next_handle;
@@ -614,6 +702,7 @@ impl DrmKmsDevice {
         let backing = Arc::try_new(DrmDumbBacking {
             backing_id,
             meta: buf,
+            _quota: quota,
             pixels: Mutex::new(pixels),
         })
         .map_err(|_| ())?;
@@ -626,6 +715,22 @@ impl DrmKmsDevice {
             backing,
         });
         Ok(buf)
+    }
+
+    pub fn create_dumb_owned(
+        &mut self,
+        owner_id: u64,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<DrmDumbBuffer, ()> {
+        if self.buffers.len() >= Self::MAX_BUFFERS {
+            return Err(());
+        }
+        let (pitch, size) = Self::validate_dumb_geometry(width, height, bpp)?;
+        let quota = DrmBackingQuota::try_reserve(size)?;
+        let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
+        self.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
     }
 
     /// Export a dumb/GEM handle owned by `owner_id` as a shared [`DrmPrimeBuffer`]
@@ -862,6 +967,19 @@ impl DrmKmsDevice {
         Some(copy)
     }
 
+    /// Read bytes of a registered property blob authorized for `owner_id`
+    /// (either owned by `owner_id` or published as the active CRTC `MODE_ID`).
+    pub fn get_prop_blob_owned(&self, owner_id: u64, blob_id: u32) -> Option<Vec<u8>> {
+        let b = self.prop_blobs.iter().find(|b| {
+            b.blob_id == blob_id
+                && (b.owner_id == owner_id || b.blob_id == self.active_mode_blob_id)
+        })?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(b.data.len()).ok()?;
+        copy.extend_from_slice(&b.data);
+        Some(copy)
+    }
+
     pub fn active_mode_blob_id(&self) -> u32 {
         self.active_mode_blob_id
     }
@@ -890,7 +1008,8 @@ impl DrmKmsDevice {
             return Err(DrmScanoutError::Invalid);
         }
         if mode != 0 {
-            if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+            let disable_hook = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock();
+            if let Some(hook) = disable_hook {
                 if !hook() {
                     return Err(DrmScanoutError::Unsupported);
                 }
@@ -1248,7 +1367,8 @@ impl DrmKmsDevice {
                 self.active_fb_id = 0;
             }
         } else if self.pending_hw_disable {
-            if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+            let disable_hook = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock();
+            if let Some(hook) = disable_hook {
                 if hook() {
                     self.pending_hw_disable = false;
                 }
@@ -1561,7 +1681,13 @@ impl DrmKmsDevice {
         let mut has_backend = false;
         let mut presented = false;
         let mut virtio_presented = false;
-        if let Some(reader_hook) = *VIRTIO_GPU_SCANOUT_READER_HOOK.lock() {
+        let reader_hook_opt = *VIRTIO_GPU_SCANOUT_READER_HOOK.lock();
+        let scanout_hook_opt = if reader_hook_opt.is_none() {
+            *VIRTIO_GPU_SCANOUT_HOOK.lock()
+        } else {
+            None
+        };
+        if let Some(reader_hook) = reader_hook_opt {
             has_backend = true;
             let mut reader = |rel: usize, dst: &mut [u8]| -> usize {
                 pixels.read_at(start_off.saturating_add(rel), dst)
@@ -1570,7 +1696,7 @@ impl DrmKmsDevice {
                 presented = true;
                 virtio_presented = true;
             }
-        } else if let Some(hook) = *VIRTIO_GPU_SCANOUT_HOOK.lock() {
+        } else if let Some(hook) = scanout_hook_opt {
             has_backend = true;
             if let DrmPixelBuffer::Heap(ref raw) = *pixels {
                 if hook(mode_w, mode_h, pitch, &raw[start_off..]) {
@@ -1662,7 +1788,8 @@ impl DrmKmsDevice {
     /// `mode_valid == 0`), detaching the active framebuffer and blanking/disabling
     /// the live hardware scanout backend.
     pub fn disable_crtc(&mut self) -> Result<(), ()> {
-        if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+        let disable_hook = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock();
+        if let Some(hook) = disable_hook {
             if !hook() {
                 return Err(());
             }
@@ -1687,7 +1814,8 @@ impl DrmKmsDevice {
         if !self.pending_hw_disable {
             return true;
         }
-        if let Some(hook) = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock() {
+        let disable_hook = *VIRTIO_GPU_DISABLE_SCANOUT_HOOK.lock();
+        if let Some(hook) = disable_hook {
             if hook() {
                 self.pending_hw_disable = false;
                 return true;
@@ -1895,12 +2023,31 @@ pub fn with_drm_device<R, F: FnOnce(&mut DrmKmsDevice) -> R>(f: F) -> R {
     f(guard.as_mut().expect("drm initialized"))
 }
 
+/// Allocate and register a DRM dumb buffer on `GLOBAL_DRM_DEVICE` without holding
+/// `GLOBAL_DRM_DEVICE` across page allocation and multi-megabyte buffer zeroing.
+pub fn create_dumb_owned_global(
+    owner_id: u64,
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> Result<DrmDumbBuffer, ()> {
+    let (pitch, size) = DrmKmsDevice::validate_dumb_geometry(width, height, bpp)?;
+    let quota = DrmBackingQuota::try_reserve(size)?;
+    let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
+    with_drm_device(|drm| {
+        drm.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static DRM_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn drm_kms_dumb_buffer_and_virtio_gpu_2d_protocol() {
+        let _serial = DRM_TEST_SERIAL.lock();
         let mut drm = DrmKmsDevice::new(1280, 720);
         let fb = drm.create_dumb(1280, 720, 32).unwrap();
         assert_eq!(fb.pitch, 1280 * 4);
@@ -2119,5 +2266,39 @@ mod tests {
         for off in &expected_offs {
             assert!(!drm.owns_mmap_offset(400, *off));
         }
+    }
+
+    #[test]
+    fn prime_backing_quota_prop_blob_auth_and_display_max_dim() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        let mut drm = DrmKmsDevice::new(1280, 720);
+        let (before_cnt, before_bytes) = live_dumb_backing_usage();
+        let db = drm.create_dumb_owned(500, 64, 64, 32).unwrap();
+        let prime = drm.export_prime_backing_owned(500, db.handle).unwrap();
+        // Destroying the handle while a PRIME reference survives keeps quota charged.
+        assert_eq!(drm.destroy_dumb_owned(500, db.handle).unwrap(), None);
+        let (mid_cnt, mid_bytes) = live_dumb_backing_usage();
+        assert!(mid_cnt > before_cnt);
+        assert!(mid_bytes >= before_bytes + db.size);
+        drop(prime);
+        let (after_cnt, after_bytes) = live_dumb_backing_usage();
+        assert_eq!(after_cnt, before_cnt);
+        assert_eq!(after_bytes, before_bytes);
+
+        // Property blob authorization: non-owner cannot read private blob,
+        // unless it is published as the active CRTC mode blob.
+        let blob_id = drm.create_prop_blob_owned(500, &[1, 2, 3, 4]).unwrap();
+        assert!(drm.get_prop_blob_owned(500, blob_id).is_some());
+        assert!(drm.get_prop_blob_owned(501, blob_id).is_none());
+        drm.set_active_mode_blob_id(blob_id);
+        assert!(drm.get_prop_blob_owned(501, blob_id).is_some());
+
+        // decode_gpu_display_info rejects dimensions exceeding MAX_DIM.
+        let mut resp = [0u8; 48];
+        resp[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+        resp[32..36].copy_from_slice(&(DrmKmsDevice::MAX_DIM + 1).to_le_bytes());
+        resp[36..40].copy_from_slice(&1080u32.to_le_bytes());
+        resp[40..44].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode_gpu_display_info(&resp), None);
     }
 }

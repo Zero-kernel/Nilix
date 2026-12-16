@@ -93,7 +93,7 @@ pub mod vtd;
 use alloc::sync::Arc;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use mm::{AdmittedMap, AdmittedVec, HeapClass};
 use spin::{Lazy, Mutex, RwLock};
 
@@ -137,9 +137,74 @@ pub(crate) const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 pub(crate) const PCI_VENDOR_INVALID: u16 = 0xFFFF;
 
 /// Lock for PCI configuration space access serialization.
-/// Prevents concurrent read-modify-write races.
-/// Made public so block/pci.rs can share the same lock.
-pub static PCI_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+/// Re-exported from `drivers::bus::PCI_CONFIG_LOCK` so `drivers`, `iommu`,
+/// `block`, `net`, and `src` all share one mutual-exclusion domain.
+pub use drivers::bus::PCI_CONFIG_LOCK;
+
+/// Latched true when any initialized VT-d unit advertises `ECAP.C == 0`
+/// (non-coherent hardware page walker), requiring `CLFLUSH + MFENCE` after
+/// Root/Context/SLPT/IRTE mutations before hardware invalidation.
+static NON_COHERENT_UNITS: AtomicBool = AtomicBool::new(false);
+
+/// Validated common AGAW (39 or 48 bits) supported by all initialized VT-d units.
+static COMMON_DOMAIN_AGAW: AtomicU8 = AtomicU8::new(48);
+
+#[inline]
+pub(crate) fn mark_non_coherent_unit() {
+    NON_COHERENT_UNITS.store(true, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn requires_cache_flush() -> bool {
+    NON_COHERENT_UNITS.load(Ordering::Acquire)
+}
+
+/// Flush CPU cache lines covering `[ptr, ptr + len)` to DRAM for VT-d units
+/// with non-coherent page walkers (`ECAP.C == 0`).
+#[inline]
+pub(crate) fn flush_vtd_cache_range(ptr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        const CACHE_LINE_BYTES: usize = 64;
+        let start = (ptr as usize) & !(CACHE_LINE_BYTES - 1);
+        let end = (ptr as usize).saturating_add(len);
+        // SAFETY: `ptr..ptr+len` is a valid direct-mapped kernel memory range
+        // containing VT-d tables (root/context/SLPT/IRTE/QI).
+        unsafe {
+            asm!("mfence", options(nostack, preserves_flags));
+            let mut addr = start;
+            while addr < end {
+                asm!("clflush [{p}]", p = in(reg) addr, options(nostack, preserves_flags));
+                addr = addr.saturating_add(CACHE_LINE_BYTES);
+            }
+            asm!("mfence", options(nostack, preserves_flags));
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        let _ = ptr;
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+/// Select the VT-d unit responsible for `device` following Intel VT-d Spec
+/// §8.3.1: explicit device-scope DRHDs on the device's segment take precedence
+/// over `INCLUDE_PCI_ALL` catch-all DRHDs on the same segment.
+fn find_unit_for_device(units: &[Arc<VtdUnit>], device: &PciDeviceId) -> Option<Arc<VtdUnit>> {
+    if let Some(explicit) = units
+        .iter()
+        .find(|u| !u.include_pci_all() && u.handles_device_explicit(device))
+    {
+        return Some(Arc::clone(explicit));
+    }
+    units
+        .iter()
+        .find(|u| u.include_pci_all() && u.segment() == device.segment)
+        .cloned()
+}
 
 // ============================================================================
 // Global State
@@ -588,6 +653,7 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
             }
         }
     };
+    COMMON_DOMAIN_AGAW.store(kernel_domain_agaw, Ordering::Release);
 
     drop(units);
 
@@ -826,13 +892,11 @@ pub fn attach_device_to_domain(device: PciDeviceId, domain_id: DomainId) -> Iomm
         return Err(IommuError::VmDomainRequiresTransaction);
     }
 
-    // Find the IOMMU unit responsible for this device
-    let unit = IOMMU_UNITS
-        .read()
-        .iter()
-        .find(|u| u.handles_device(&device))
-        .cloned()
-        .ok_or(IommuError::DeviceNotFound)?;
+    // Find the IOMMU unit responsible for this device (explicit scope before INCLUDE_PCI_ALL)
+    let unit = {
+        let units = IOMMU_UNITS.read();
+        find_unit_for_device(&units, &device).ok_or(IommuError::DeviceNotFound)?
+    };
 
     // Verify translation is enabled on this unit (fail-closed)
     if !unit.translation_enabled() {
@@ -918,13 +982,11 @@ pub fn detach_device_from_domain(device: PciDeviceId, domain_id: DomainId) -> Io
     // Removed dead code - ensure_iommu_ready() already returns
     // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
 
-    // Find the IOMMU unit responsible for this device
-    let unit = IOMMU_UNITS
-        .read()
-        .iter()
-        .find(|u| u.handles_device(&device))
-        .cloned()
-        .ok_or(IommuError::DeviceNotFound)?;
+    // Find the IOMMU unit responsible for this device (explicit scope before INCLUDE_PCI_ALL)
+    let unit = {
+        let units = IOMMU_UNITS.read();
+        find_unit_for_device(&units, &device).ok_or(IommuError::DeviceNotFound)?
+    };
 
     // Verify translation is enabled on this unit (fail-closed)
     if !unit.translation_enabled() {
@@ -1094,7 +1156,9 @@ pub fn create_domain(domain_type: DomainType) -> IommuResult<DomainId> {
                 Domain::new_identity(id)?
             }
         }
-        DomainType::PageTable => Domain::new_paged(id)?,
+        DomainType::PageTable => {
+            Domain::new_paged_with_agaw(id, COMMON_DOMAIN_AGAW.load(Ordering::Acquire))?
+        }
     };
 
     let domain = domain.try_into_arc()?;
@@ -1122,11 +1186,7 @@ fn device_key(device: &PciDeviceId) -> DeviceKey {
 /// Clones the Arc to avoid holding the units read-lock across operations.
 fn resolve_unit(device: &PciDeviceId) -> IommuResult<Arc<VtdUnit>> {
     let units = IOMMU_UNITS.read();
-    let unit = units
-        .iter()
-        .find(|u| u.handles_device(device))
-        .cloned()
-        .ok_or(IommuError::DeviceNotFound)?;
+    let unit = find_unit_for_device(&units, device).ok_or(IommuError::DeviceNotFound)?;
 
     if !unit.translation_enabled() {
         return Err(IommuError::NotInitialized);
@@ -1232,7 +1292,8 @@ pub fn create_vm_domain(vm_id: u64) -> IommuResult<DomainId> {
     if vm_domains.contains_key(&id) {
         return Err(IommuError::TooManyDomains);
     }
-    let domain = Domain::new_paged(id)?.try_into_arc()?;
+    let domain = Domain::new_paged_with_agaw(id, COMMON_DOMAIN_AGAW.load(Ordering::Acquire))?
+        .try_into_arc()?;
 
     // Publish both registries allocation-free. The VM association is installed
     // first; the impossible vector-capacity failure still has an exact rollback.
@@ -1444,17 +1505,35 @@ pub fn allocate_device_msi_irte(
 
 /// Release a VT-d IRTE previously allocated by [`allocate_device_msi_irte`].
 pub fn free_device_msi_irte(device: PciDeviceId, handle: IrteHandle) -> IommuResult<()> {
+    if handle.source_id != device.source_id() {
+        return Err(IommuError::InvalidRange);
+    }
     match ensure_iommu_ready() {
         Ok(()) => {}
-        Err(IommuError::NotAvailable) => return Ok(()),
+        Err(IommuError::NotAvailable) => return Err(IommuError::NotAvailable),
         Err(err) => return Err(err),
+    }
+    if let Some(assign) = VM_DEVICE_IRTES.lock().get(&device_key(&device)) {
+        if assign.irte_index == handle.index {
+            return Err(IommuError::VmDomainRequiresTransaction);
+        }
     }
     let unit = resolve_unit(&device)?;
     let Some(ir_table) = unit.interrupt_remapping_table() else {
-        return Ok(());
+        // Callers only hold an `IrteHandle` when IR was previously active; if
+        // IR/QI has since been poisoned or torn down, fail closed instead of
+        // reporting success while the hardware IRTE may still be live.
+        return Err(IommuError::HardwareInitFailed);
     };
-    let _ =
-        ir_table.free_index_with_iec(handle.index, || unit.invalidate_interrupt_entry_cache())?;
+    let freed = ir_table.free_matching_index_with_iec(
+        handle.index,
+        device.source_id(),
+        handle.vector,
+        || unit.invalidate_interrupt_entry_cache(),
+    )?;
+    if !freed {
+        return Err(IommuError::InvalidRange);
+    }
     Ok(())
 }
 
@@ -1636,7 +1715,10 @@ pub(crate) fn pci_cfg_read16(bus: u8, device: u8, function: u8, offset: u8) -> u
     (pci_cfg_read32(bus, device, function, offset & 0xFC) >> shift) as u16
 }
 
-/// Write 16-bit value to PCI configuration space (read-modify-write).
+/// Write 16-bit value to PCI configuration space using a native 16-bit port
+/// write to `0xCFC + (offset & 2)` so adjacent write-1-to-clear (W1C) bits
+/// (such as PCI Status at offset `0x06` when writing PCI Command at `0x04`)
+/// are never clobbered.
 ///
 /// # Arguments
 ///
@@ -1648,21 +1730,22 @@ pub(crate) fn pci_cfg_read16(bus: u8, device: u8, function: u8, offset: u8) -> u
 ///
 /// # Safety
 ///
-/// Uses x86 I/O ports. Caller must ensure no concurrent PCI config access.
-/// This function is NOT atomic - uses read-modify-write sequence.
+/// Uses x86 I/O ports. Caller must hold `PCI_CONFIG_LOCK` with IRQs masked.
 #[inline]
 pub(crate) fn pci_cfg_write16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
     let aligned = offset & 0xFC;
-    let shift = ((offset & 2) * 8) as u32;
-    let mut dword = pci_cfg_read32(bus, device, function, aligned);
-    let mask = !(0xFFFFu32 << shift);
-    dword = (dword & mask) | ((value as u32) << shift);
-
     let address = pci_cfg_address(bus, device, function, aligned);
+    let data_port = PCI_CONFIG_DATA + u16::from(offset & 2);
     unsafe {
         outl(PCI_CONFIG_ADDRESS, address);
-        outl(PCI_CONFIG_DATA, dword);
+        outw(data_port, value);
     }
+}
+
+/// Write 16-bit value to x86 I/O port.
+#[inline]
+unsafe fn outw(port: u16, val: u16) {
+    asm!("out dx, ax", in("dx") port, in("ax") val, options(nostack, preserves_flags));
 }
 
 /// Write 32-bit value to x86 I/O port.

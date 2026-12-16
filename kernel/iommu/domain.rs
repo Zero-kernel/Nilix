@@ -587,6 +587,9 @@ impl Domain {
         unsafe {
             ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, IOMMU_PAGE_SIZE);
         }
+        if crate::requires_cache_flush() {
+            crate::flush_vtd_cache_range(virt.as_ptr::<u8>(), IOMMU_PAGE_SIZE);
+        }
 
         Ok(frame)
     }
@@ -1182,11 +1185,20 @@ impl SlPageTable {
 
     /// Get entry at index.
     pub fn entry(&self, index: usize) -> SlPte {
-        self.entries[index]
+        // SAFETY: `index < 512` is bounds-checked by indexing `self.entries`.
+        unsafe { core::ptr::read_volatile(&self.entries[index]) }
     }
 
-    /// Set entry at index.
+    /// Set entry at index with volatile store and optional cache-line flush
+    /// for VT-d units with non-coherent page walkers (`ECAP.C == 0`).
     pub fn set_entry(&mut self, index: usize, entry: SlPte) {
-        self.entries[index] = entry;
+        let slot: *mut SlPte = &mut self.entries[index];
+        // SAFETY: `slot` points to an exclusive `SlPte` entry within `self`.
+        unsafe {
+            core::ptr::write_volatile(slot, entry);
+        }
+        if crate::requires_cache_flush() {
+            crate::flush_vtd_cache_range(slot as *const u8, core::mem::size_of::<SlPte>());
+        }
     }
 }

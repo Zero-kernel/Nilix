@@ -402,6 +402,9 @@ impl InterruptRemappingTable {
         unsafe {
             ptr::write_bytes(virt_ptr as *mut u8, 0, zero_len);
         }
+        if crate::requires_cache_flush() {
+            crate::flush_vtd_cache_range(virt_ptr as *const u8, zero_len);
+        }
 
         Ok(Self {
             phys,
@@ -536,6 +539,54 @@ impl InterruptRemappingTable {
         Ok(false)
     }
 
+    /// Free an IRTE index only if it is currently allocated and its stored
+    /// entry matches `(expected_source_id, expected_vector)`.
+    pub fn free_matching_index_with_iec<F>(
+        &self,
+        index: usize,
+        expected_source_id: u16,
+        expected_vector: u8,
+        invalidate: F,
+    ) -> IommuResult<bool>
+    where
+        F: FnOnce() -> IommuResult<()>,
+    {
+        if index >= self.entries {
+            return Ok(false);
+        }
+
+        let mut bitmap = self.allocation_bitmap.lock();
+        let qword_idx = index / 64;
+        let bit_idx = index % 64;
+
+        if qword_idx < bitmap.len() {
+            let mask = 1u64 << bit_idx;
+            if bitmap[qword_idx] & mask != 0 {
+                let current = unsafe {
+                    let ptr = self.virt.add(index);
+                    Irte {
+                        lo: core::ptr::read_volatile(&(*ptr).lo),
+                        hi: core::ptr::read_volatile(&(*ptr).hi),
+                    }
+                };
+                if !current.is_present()
+                    || current.source_id() != expected_source_id
+                    || current.vector() != expected_vector
+                {
+                    return Ok(false);
+                }
+                // Retire hardware presence before making the index reusable.
+                self.set_entry_locked(index, Irte::empty());
+                invalidate()?;
+                bitmap[qword_idx] &= !mask;
+                self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
     /// Set an IRTE entry.
     ///
     /// # Arguments
@@ -574,6 +625,9 @@ impl InterruptRemappingTable {
 
             // Write low qword (includes present bit)
             write_volatile(&mut (*ptr).lo, irte.lo);
+            if crate::requires_cache_flush() {
+                crate::flush_vtd_cache_range(ptr as *const u8, core::mem::size_of::<Irte>());
+            }
         }
     }
 
