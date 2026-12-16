@@ -492,6 +492,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
         "fontconfig-config",
         "xwayland",
         "foot",
+        "gnome-shell-extension-dashtodock",
         *DESKTOP_APPS_AND_RESCUE_PACKAGES,
     ),
     "kde": (
@@ -998,19 +999,46 @@ def _build_ca_bundle(rootfs: Path) -> None:
 
 
 def _compile_glib_schemas(rootfs: Path, skip_glib_schemas: bool) -> None:
-    """Compile GLib GSettings schemas deterministically (fail-closed unless skipped)."""
+    """Compile GLib GSettings schemas, MIME database, and GTK icon caches deterministically."""
     schemas_dir = _safe_dest_path(rootfs, "usr/share/glib-2.0/schemas")
-    if not (schemas_dir.is_dir() and not schemas_dir.is_symlink()) or skip_glib_schemas:
-        return
-    glib_compile = shutil.which("glib-compile-schemas")
-    if not glib_compile:
-        raise RuntimeError(
-            "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
-        )
-    subprocess.run([glib_compile, str(schemas_dir)], check=True)
-    compiled = schemas_dir / "gschemas.compiled"
-    if compiled.is_file() and not compiled.is_symlink():
-        os.chmod(compiled, 0o644)
+    if (schemas_dir.is_dir() and not schemas_dir.is_symlink()) and not skip_glib_schemas:
+        glib_compile = shutil.which("glib-compile-schemas")
+        if not glib_compile:
+            raise RuntimeError(
+                "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
+            )
+        subprocess.run([glib_compile, str(schemas_dir)], check=True)
+        compiled = schemas_dir / "gschemas.compiled"
+        if compiled.is_file() and not compiled.is_symlink():
+            os.chmod(compiled, 0o644)
+
+    # Compile freedesktop.org shared-mime-info database (`mime.cache`, `globs2`, `magic`).
+    # Without this, GIO/GdkPixbuf/GNOME Shell fail to recognize SVG icons and PNG wallpapers!
+    mime_dir = _safe_dest_path(rootfs, "usr/share/mime")
+    mime_pkgs = mime_dir / "packages"
+    if mime_pkgs.is_dir() and not mime_pkgs.is_symlink():
+        update_mime = shutil.which("update-mime-database")
+        if update_mime:
+            subprocess.run(
+                [update_mime, str(mime_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    # Pre-generate icon-theme.cache for installed GTK/GNOME/KDE icon themes.
+    icon_cache_tool = shutil.which("gtk-update-icon-cache") or shutil.which("gtk4-update-icon-cache")
+    icons_root = _safe_dest_path(rootfs, "usr/share/icons")
+    if icon_cache_tool and icons_root.is_dir() and not icons_root.is_symlink():
+        for theme in ("Adwaita", "hicolor", "breeze", "breeze-dark"):
+            tdir = icons_root / theme
+            if tdir.is_dir() and not tdir.is_symlink() and (tdir / "index.theme").is_file():
+                subprocess.run(
+                    [icon_cache_tool, "-f", "-q", str(tdir)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
 
 def _configure_glibc_rootfs(
@@ -1442,6 +1470,14 @@ def _configure_glibc_rootfs(
             0o755,
         )
     elif edition in ("gnome", "kde"):
+        sys.path.insert(0, str(SCRIPT_DIR / "assets"))
+        import generate_desktop_assets  # noqa: E402
+
+        generate_desktop_assets.generate_aurora_wallpaper(
+            rootfs / "usr/share/backgrounds/nilix-aurora.png"
+        )
+        generate_desktop_assets.generate_panel_icons(rootfs / "usr/share/nilix/icons")
+        _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
         _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
         _write_text(
@@ -1460,8 +1496,159 @@ def _configure_glibc_rootfs(
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
+
+        # Register first-class desktop launchers so GNOME Dash/Overview and KDE Plasma
+        # expose Nilix Welcome/Installer, System Rescue Center, and Wayland-tuned Firefox.
+        _write_text(
+            rootfs,
+            "usr/share/applications/nilix-desktop-hub.desktop",
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Nilix Welcome & Installer\n"
+            "Comment=Install Nilix OS to Hard Drive or open Live Welcome Hub\n"
+            "Exec=/usr/bin/python3 -B /usr/bin/nilix-desktop-hub --welcome\n"
+            "Icon=/usr/share/nilix/icons/install.png\n"
+            "Terminal=false\n"
+            "Categories=System;Settings;\n",
+        )
+        _write_text(
+            rootfs,
+            "usr/share/applications/nilix-rescue.desktop",
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Nilix System Rescue Center\n"
+            "Comment=Disk inspection, e2fsck/fsck.vfat repair, chroot & bootloader recovery\n"
+            "Exec=/usr/bin/python3 -B /usr/bin/nilix-desktop-hub --rescue\n"
+            "Icon=/usr/share/nilix/icons/rescue.png\n"
+            "Terminal=false\n"
+            "Categories=System;Utility;\n",
+        )
+        _write_text(
+            rootfs,
+            "usr/share/applications/nilix-firefox.desktop",
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Firefox Browser\n"
+            "Comment=Browse the World Wide Web (Wayland-tuned)\n"
+            "Exec=/usr/bin/firefox-nilix %u\n"
+            "Icon=firefox-esr\n"
+            "Terminal=false\n"
+            "Categories=Network;WebBrowser;\n",
+        )
+        # Hide duplicate upstream firefox-esr.desktop so GNOME/KDE menus launch firefox-nilix
+        ff_upstream = _safe_dest_path(rootfs, "usr/share/applications/firefox-esr.desktop")
+        if ff_upstream.is_file():
+            ff_text = ff_upstream.read_text(encoding="utf-8", errors="ignore")
+            if "NoDisplay=true" not in ff_text:
+                _write_text(
+                    rootfs,
+                    "usr/share/applications/firefox-esr.desktop",
+                    ff_text.rstrip("\n") + "\nNoDisplay=true\n",
+                )
+        # Patch lxtask.desktop icon (utilities-system-monitor is absent from Adwaita)
+        lxtask_desktop = _safe_dest_path(rootfs, "usr/share/applications/lxtask.desktop")
+        if lxtask_desktop.is_file():
+            lx_text = lxtask_desktop.read_text(encoding="utf-8", errors="ignore")
+            if "Icon=utilities-system-monitor" in lx_text:
+                _write_text(
+                    rootfs,
+                    "usr/share/applications/lxtask.desktop",
+                    lx_text.replace(
+                        "Icon=utilities-system-monitor",
+                        "Icon=/usr/share/nilix/icons/monitor.png",
+                    ),
+                )
+
+        if edition == "gnome":
+            _write_text(
+                rootfs,
+                "usr/share/glib-2.0/schemas/99-nilix-gnome.gschema.override",
+                "[org.gnome.desktop.background]\n"
+                "picture-uri='file:///usr/share/backgrounds/nilix-aurora.png'\n"
+                "picture-uri-dark='file:///usr/share/backgrounds/nilix-aurora.png'\n"
+                "picture-options='zoom'\n"
+                "primary-color='#0f172a'\n"
+                "secondary-color='#1e3a5f'\n"
+                "\n"
+                "[org.gnome.desktop.interface]\n"
+                "color-scheme='prefer-dark'\n"
+                "gtk-theme='Adwaita-dark'\n"
+                "icon-theme='Adwaita'\n"
+                "clock-show-date=true\n"
+                "clock-show-weekday=true\n"
+                "\n"
+                "[org.gnome.shell]\n"
+                "disable-user-extensions=false\n"
+                "enabled-extensions=['dash-to-dock@micxgx.gmail.com']\n"
+                "favorite-apps=['nilix-desktop-hub.desktop', 'nilix-firefox.desktop', 'pcmanfm.desktop', 'foot.desktop', 'org.xfce.mousepad.desktop', 'nilix-rescue.desktop', 'org.gnome.Settings.desktop']\n"
+                "welcome-dialog-last-shown-version='99.0'\n"
+                "\n"
+                "[org.gnome.shell.extensions.dash-to-dock]\n"
+                "dock-position='BOTTOM'\n"
+                "dock-fixed=true\n"
+                "autohide=false\n"
+                "intellihide=false\n"
+                "extend-height=false\n"
+                "dash-max-icon-size=44\n"
+                "show-apps-at-top=false\n"
+                "show-trash=false\n"
+                "show-mounts=false\n"
+                "transparency-mode='FIXED'\n"
+                "background-opacity=0.82\n"
+                "\n"
+                "[org.gnome.desktop.wm.preferences]\n"
+                "button-layout='appmenu:minimize,maximize,close'\n"
+                "\n"
+                "[org.gnome.desktop.session]\n"
+                "idle-delay=uint32 0\n"
+                "\n"
+                "[org.gnome.desktop.screensaver]\n"
+                "lock-enabled=false\n",
+            )
+        else:
+            _ensure_dir(rootfs, "root/.config")
+            _ensure_dir(rootfs, "root/Desktop")
+            _write_text(
+                rootfs,
+                "root/.config/kdeglobals",
+                "[General]\n"
+                "ColorScheme=BreezeDark\n"
+                "Name=Breeze Dark\n"
+                "\n"
+                "[Icons]\n"
+                "Theme=breeze-dark\n",
+            )
+            _write_text(
+                rootfs,
+                "root/.config/plasma-org.kde.plasma.desktop-appletsrc",
+                "[Containments][1]\n"
+                "activityId=\n"
+                "formfactor=0\n"
+                "immutability=1\n"
+                "lastScreen=0\n"
+                "location=0\n"
+                "plugin=org.kde.plasma.folder\n"
+                "wallpaperplugin=org.kde.image\n"
+                "\n"
+                "[Containments][1][Wallpaper][org.kde.image][General]\n"
+                "Image=file:///usr/share/backgrounds/nilix-aurora.png\n",
+            )
+            for shortcut in (
+                "nilix-desktop-hub.desktop",
+                "nilix-firefox.desktop",
+                "nilix-rescue.desktop",
+            ):
+                _safe_copy_file(
+                    _safe_dest_path(rootfs, f"usr/share/applications/{shortcut}"),
+                    rootfs,
+                    f"root/Desktop/{shortcut}",
+                    0o755,
+                )
+
         udev_and_dbus_prelude = (
             "export HOME=/root\n"
+            "export USER=root\n"
+            "export LOGNAME=root\n"
             "export SHELL=/bin/bash\n"
             "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
             "export XDG_RUNTIME_DIR=/run/user/0\n"
@@ -1480,6 +1667,9 @@ def _configure_glibc_rootfs(
             "touch /run/udev/tags/seat/c13:64 /run/udev/tags/seat/c13:65 /run/udev/tags/seat/c226:0 /run/udev/tags/seat/c226:128 /run/udev/tags/master-of-seat/c226:0\n"
             "if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then\n"
             "    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "if [ ! -f /usr/share/mime/mime.cache ] && [ -x /usr/bin/update-mime-database ]; then\n"
+            "    /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || true\n"
             "fi\n"
             "rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
             "dbus-daemon --system --fork\n"
@@ -1501,7 +1691,14 @@ def _configure_glibc_rootfs(
                 "export GSETTINGS_BACKEND=memory\n"
                 "unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER\n"
                 'echo "[nilix-glibc-desktop] Launching GNOME Shell 48 (Mutter + Atomic KMS + OpenGL ES 3.2)"\n'
-                "dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1\n"
+                "dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1 &\n"
+                "GPID=$!\n"
+                "i=0\n"
+                'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done\n'
+                'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
+                '    echo "[nilix-glibc-desktop] Wayland display wayland-0 ready"\n'
+                "fi\n"
+                'wait "$GPID"\n'
                 'kill "$LPID" 2>/dev/null || true\n',
                 0o755,
             )
