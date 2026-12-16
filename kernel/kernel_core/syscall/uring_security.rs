@@ -1032,7 +1032,7 @@ impl IoUringProvidedBufTable {
             if ring
                 .owner
                 .as_ref()
-                .is_some_and(|o| o.pid == pid || o.mm_ptr == old_mm_ptr)
+                .is_some_and(|o| o.pid == pid || (old_mm_ptr != 0 && o.mm_ptr == old_mm_ptr))
             {
                 let _ = drop_pbufs.try_push(bgid);
             }
@@ -1046,7 +1046,7 @@ impl IoUringProvidedBufTable {
             if grp
                 .owner
                 .as_ref()
-                .is_some_and(|o| o.pid == pid || o.mm_ptr == old_mm_ptr)
+                .is_some_and(|o| o.pid == pid || (old_mm_ptr != 0 && o.mm_ptr == old_mm_ptr))
             {
                 let _ = drop_groups.try_push(bgid);
             }
@@ -3535,7 +3535,8 @@ pub(super) fn cancel_io_uring_for_exec(
 
     for state in rings.as_slice() {
         let ring_owned_by_exec = state.owner.as_ref().is_some_and(|o| {
-            o.pid == pid || (o.mm_ptr == old_mm_ptr && o.mm_exec_gen == old_mm_exec_gen)
+            o.pid == pid
+                || (old_mm_ptr != 0 && o.mm_ptr == old_mm_ptr && o.mm_exec_gen == old_mm_exec_gen)
         });
         if ring_owned_by_exec {
             state.disabled.store(true, Ordering::Release);
@@ -3565,7 +3566,10 @@ pub(super) fn cancel_io_uring_for_exec(
             while idx < chains.len() {
                 let matches = ring_owned_by_exec
                     || chains.as_slice()[idx].0.owner.as_ref().is_some_and(|o| {
-                        o.pid == pid || (o.mm_ptr == old_mm_ptr && o.mm_exec_gen == old_mm_exec_gen)
+                        o.pid == pid
+                            || (old_mm_ptr != 0
+                                && o.mm_ptr == old_mm_ptr
+                                && o.mm_exec_gen == old_mm_exec_gen)
                     });
                 if matches {
                     if let Some((dropped_chain, _)) = chains.remove(idx) {
@@ -3596,7 +3600,8 @@ pub(super) fn cancel_io_uring_for_exec(
                             AsyncReqKind::MultishotAccept { ref owner, .. }
                             | AsyncReqKind::MultishotRecv { ref owner, .. } => {
                                 owner.pid == pid
-                                    || (owner.mm_ptr == old_mm_ptr
+                                    || (old_mm_ptr != 0
+                                        && owner.mm_ptr == old_mm_ptr
                                         && owner.mm_exec_gen == old_mm_exec_gen)
                             }
                             AsyncReqKind::IoWq { .. } => {
@@ -3604,7 +3609,8 @@ pub(super) fn cancel_io_uring_for_exec(
                                 IO_URING_WQ_JOBS.lock().get(&req_id).is_some_and(|j| {
                                     j.owner.as_ref().is_some_and(|o| {
                                         o.pid == pid
-                                            || (o.mm_ptr == old_mm_ptr
+                                            || (old_mm_ptr != 0
+                                                && o.mm_ptr == old_mm_ptr
                                                 && o.mm_exec_gen == old_mm_exec_gen)
                                     })
                                 })
@@ -18738,6 +18744,28 @@ mod uring_wave4_tests {
             .pop(7, Some(&owner_a))
             .expect("registrant must still match after restore_front");
         assert_eq!(restored_buf.bid, 1);
+
+        // P-12: vfork child exec detachment passes `old_mm_ptr = 0` so it must
+        // NEVER purge another owner's provided buffers even if their mm_ptr is 0.
+        let zero_mm_owner = IoUringOwnerCtx {
+            mm_ptr: 0,
+            ..owner_b.clone()
+        };
+        state
+            .provided_buffers
+            .lock()
+            .provide(8, 0x2000_0000, 64, 1, 1, Some(zero_mm_owner.clone()))
+            .expect("register group 8");
+        state.provided_buffers.lock().purge_owner_mm(700, 0);
+        assert!(
+            state.provided_buffers.lock().groups.get(&8).is_some(),
+            "old_mm_ptr == 0 must not match other PIDs"
+        );
+        state.provided_buffers.lock().purge_owner_mm(701, 0);
+        assert!(
+            state.provided_buffers.lock().groups.get(&8).is_none(),
+            "matching PID must still be purged when old_mm_ptr == 0"
+        );
     }
 
     #[cfg(feature = "host_harness")]

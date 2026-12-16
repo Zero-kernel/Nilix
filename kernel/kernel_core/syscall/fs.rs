@@ -4172,8 +4172,10 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
                 return Err(SyscallError::EPERM);
             }
             let steal = arg == 1;
+            // P-8: Stealing a controlling terminal via TIOCSCTTY(1) requires
+            // root-ns CAP_SYS_ADMIN or root-ns CapRights::ADMIN (never bare euid == 0).
             let privileged =
-                current_has_cap_rights(cap::CapRights::ADMIN) || crate::current_is_host_root();
+                crate::process::current_has_root_cap_or_admin(crate::process::CAP_SYS_ADMIN);
             if ctty_raw == crate::process::ThreadGroup::CTTY_CONSOLE
                 && crate::process::console_tty_get_sid(sid, true).is_ok()
             {

@@ -166,14 +166,14 @@ pub(super) fn is_cgroup_delegated_to_caller(cgroup_id: u64) -> bool {
 /// checked euid==0 which bypassed the capability model and didn't support
 /// future namespace-aware delegation.
 pub(super) fn sys_cgroup_create(parent_id: u64, controllers: u32) -> Result<usize, SyscallError> {
-    // Capability-based access control for cgroup creation
-    // Also allow delegated owners of the parent cgroup
-    // Use host-mapped root check for cgroup governance gate.
+    // P-4 (N-5): Cgroup governance requires root-ns CAP_SYS_ADMIN or root-ns
+    // CapRights::ADMIN (never bare euid == 0), or delegated ownership of parent.
     let _creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
-    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_governance =
+        crate::process::current_has_cgroup_governance_with_proc(cap::CapRights::ADMIN, None)
+            .unwrap_or(false);
 
-    if !has_cap_admin && !crate::current_is_host_root() && !is_cgroup_delegated_to_caller(parent_id)
-    {
+    if !has_governance && !is_cgroup_delegated_to_caller(parent_id) {
         return Err(SyscallError::EPERM);
     }
 
@@ -220,15 +220,14 @@ pub(super) fn sys_cgroup_create(parent_id: u64, controllers: u32) -> Result<usiz
 ///
 /// Requires CAP_SYS_ADMIN capability. Cgroup must be empty.
 pub(super) fn sys_cgroup_destroy(cgroup_id: u64) -> Result<usize, SyscallError> {
-    // Capability-based access control for cgroup destruction
-    // Also allow delegated owners (delegation checked on the cgroup itself,
-    // since delegation inherits from ancestors)
-    // Use host-mapped root check for cgroup governance gate.
+    // P-4 (N-5): Cgroup governance requires root-ns CAP_SYS_ADMIN or root-ns
+    // CapRights::ADMIN (never bare euid == 0), or delegated ownership.
     let _creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
-    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_governance =
+        crate::process::current_has_cgroup_governance_with_proc(cap::CapRights::ADMIN, None)
+            .unwrap_or(false);
 
-    if !has_cap_admin && !crate::current_is_host_root() && !is_cgroup_delegated_to_caller(cgroup_id)
-    {
+    if !has_governance && !is_cgroup_delegated_to_caller(cgroup_id) {
         return Err(SyscallError::EPERM);
     }
 
@@ -270,12 +269,13 @@ pub(super) fn sys_cgroup_destroy(cgroup_id: u64) -> Result<usize, SyscallError> 
 /// within the cgroup and its descendants. Pass `uid = u64::MAX` to revoke.
 pub(super) fn sys_cgroup_delegate(cgroup_id: u64, uid: u64) -> Result<usize, SyscallError> {
     let _creds = crate::process::current_credentials().ok_or(SyscallError::ESRCH)?;
-    let has_cap_admin = current_has_cap_rights(cap::CapRights::ADMIN);
+    let has_governance =
+        crate::process::current_has_cgroup_governance_with_proc(cap::CapRights::ADMIN, None)
+            .unwrap_or(false);
 
-    // Allow host root, CAP_SYS_ADMIN, or delegated subtree managers.
-    // Use host-mapped root check for cgroup governance gate.
-    let authorized =
-        crate::current_is_host_root() || has_cap_admin || is_cgroup_delegated_to_caller(cgroup_id);
+    // P-4 (N-5): Allow root-ns CAP_SYS_ADMIN, root-ns CapRights::ADMIN, or
+    // delegated subtree managers (never bare euid == 0).
+    let authorized = has_governance || is_cgroup_delegated_to_caller(cgroup_id);
 
     let delegate_uid = if uid == u64::MAX {
         None

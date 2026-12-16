@@ -32,6 +32,8 @@ const MAX_LEASES_PER_INODE: usize = 32;
 struct LeaseRecord {
     ofd_id: u64,
     owner_pid: ProcessId,
+    owner_group_id: u64,
+    owner_mm_exec_gen: u64,
     lease_type: i32,
     breaking_to: Option<i32>,
 }
@@ -54,6 +56,8 @@ pub fn set_lease(
     ino: u64,
     ofd_id: u64,
     owner_pid: ProcessId,
+    owner_group_id: u64,
+    owner_mm_exec_gen: u64,
     lease_type: i32,
     is_writable_fd: bool,
     other_openers_exist: bool,
@@ -107,6 +111,8 @@ pub fn set_lease(
         if let Some(rec) = list.as_mut_slice().iter_mut().find(|r| r.ofd_id == ofd_id) {
             rec.lease_type = lease_type;
             rec.owner_pid = owner_pid;
+            rec.owner_group_id = owner_group_id;
+            rec.owner_mm_exec_gen = owner_mm_exec_gen;
             rec.breaking_to = None;
             return Ok(());
         }
@@ -116,6 +122,8 @@ pub fn set_lease(
         list.try_push(LeaseRecord {
             ofd_id,
             owner_pid,
+            owner_group_id,
+            owner_mm_exec_gen,
             lease_type,
             breaking_to: None,
         })
@@ -128,6 +136,8 @@ pub fn set_lease(
         list.try_push(LeaseRecord {
             ofd_id,
             owner_pid,
+            owner_group_id,
+            owner_mm_exec_gen,
             lease_type,
             breaking_to: None,
         })
@@ -163,7 +173,7 @@ pub fn release_leases_for_ofd(fs_id: u64, ino: u64, ofd_id: u64) {
     if !has_active_leases() {
         return;
     }
-    let _ = set_lease(fs_id, ino, ofd_id, 0, F_UNLCK, false, false);
+    let _ = set_lease(fs_id, ino, ofd_id, 0, 0, 0, F_UNLCK, false, false);
 }
 
 /// Release every lease owned by `ofd_id` across all inodes when the open file
@@ -206,7 +216,7 @@ pub fn break_leases_on_open(fs_id: u64, ino: u64, opening_for_write: bool) {
     if !has_active_leases() {
         return;
     }
-    let mut notify_pids = [0usize; MAX_LEASES_PER_INODE];
+    let mut notify_targets = [(0usize, 0u64, 0u64); MAX_LEASES_PER_INODE];
     let mut notify_len = 0usize;
     {
         let mut tbl = LEASE_TABLE.lock();
@@ -218,8 +228,12 @@ pub fn break_leases_on_open(fs_id: u64, ino: u64, opening_for_write: bool) {
                 let rec = list.as_slice()[idx];
                 let conflicts = opening_for_write || rec.lease_type == F_WRLCK;
                 if conflicts {
-                    if notify_len < notify_pids.len() && rec.owner_pid != 0 {
-                        notify_pids[notify_len] = rec.owner_pid;
+                    if notify_len < notify_targets.len()
+                        && rec.owner_pid != 0
+                        && rec.owner_group_id != 0
+                    {
+                        notify_targets[notify_len] =
+                            (rec.owner_pid, rec.owner_group_id, rec.owner_mm_exec_gen);
                         notify_len += 1;
                     }
                     if opening_for_write {
@@ -243,8 +257,13 @@ pub fn break_leases_on_open(fs_id: u64, ino: u64, opening_for_write: bool) {
         }
     }
     if let Ok(sigio) = kernel_core::signal::Signal::from_raw(29) {
-        for &pid in &notify_pids[..notify_len] {
-            let _ = kernel_core::signal::send_signal(pid, sigio);
+        for &(pid, group_id, mm_exec_gen) in &notify_targets[..notify_len] {
+            let _ = kernel_core::signal::send_signal_kernel_for_identity(
+                pid,
+                sigio,
+                group_id,
+                Some(mm_exec_gen),
+            );
         }
     }
 }
@@ -261,16 +280,16 @@ mod tests {
         assert_eq!(get_lease(fs, ino, 1), F_UNLCK);
         // Exclusive write lease fails if other openers exist.
         assert_eq!(
-            set_lease(fs, ino, 1, 0, F_WRLCK, true, true),
+            set_lease(fs, ino, 1, 0, 0, 0, F_WRLCK, true, true),
             Err(SyscallError::EAGAIN)
         );
         // Succeeds when sole opener.
-        assert_eq!(set_lease(fs, ino, 1, 0, F_WRLCK, true, false), Ok(()));
+        assert_eq!(set_lease(fs, ino, 1, 0, 0, 0, F_WRLCK, true, false), Ok(()));
         assert_eq!(get_lease(fs, ino, 1), F_WRLCK);
 
         // Second OFD cannot take F_RDLCK while F_WRLCK is active.
         assert_eq!(
-            set_lease(fs, ino, 2, 0, F_RDLCK, false, true),
+            set_lease(fs, ino, 2, 0, 0, 0, F_RDLCK, false, true),
             Err(SyscallError::EAGAIN)
         );
 
@@ -279,7 +298,7 @@ mod tests {
         assert_eq!(get_lease(fs, ino, 1), F_RDLCK);
 
         // Now second OFD CAN take a shared F_RDLCK.
-        assert_eq!(set_lease(fs, ino, 2, 0, F_RDLCK, false, true), Ok(()));
+        assert_eq!(set_lease(fs, ino, 2, 0, 0, 0, F_RDLCK, false, true), Ok(()));
         assert_eq!(get_lease(fs, ino, 2), F_RDLCK);
 
         // Write open breaks all leases.

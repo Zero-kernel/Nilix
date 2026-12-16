@@ -4417,6 +4417,9 @@ fn try_dispatch_tier1_leaf(
             let tgid = slot.tgid() as ProcessId;
             let uid_gid = slot.uid_gid();
             let euid_egid = slot.euid_egid();
+            let (cap_eff, _, _) = slot.caps();
+            let has_root_net_bind_service =
+                (cap_eff & (1u64 << crate::process::CAP_NET_BIND_SERVICE)) != 0;
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let caller_ns_id = cap::NamespaceId::new(slot.net_ns_id());
@@ -4428,6 +4431,7 @@ fn try_dispatch_tier1_leaf(
                 tgid,
                 uid_gid,
                 euid_egid,
+                has_root_net_bind_service,
                 files_ptr,
                 cap_ptr,
                 caller_ns_id,
@@ -5293,7 +5297,7 @@ fn try_dispatch_tier1_leaf(
                     let p = arg0 as *const u8;
                     if p.is_null() {
                         Err(SyscallError::EFAULT)
-                    } else if euid == 0 && root_ns {
+                    } else if root_ns && (cap_eff & (1u64 << crate::process::CAP_SYS_CHROOT)) != 0 {
                         let mut b = [0u8; 1];
                         if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut b, p).is_err()
                         {
@@ -5321,7 +5325,10 @@ fn try_dispatch_tier1_leaf(
                         Err(SyscallError::EFAULT)
                     } else if (flags & !0xf) != 0 || ((flags & 4) != 0 && (flags & 3) != 0) {
                         Err(SyscallError::EINVAL)
-                    } else if root_abs && root_ns && (euid == 0 || (cap_eff & (1u64 << 21)) != 0) {
+                    } else if root_abs
+                        && root_ns
+                        && (cap_eff & (1u64 << crate::process::CAP_SYS_ADMIN)) != 0
+                    {
                         let addr = target_ptr as usize;
                         let probe_len = (4096 - (addr & 0xfff)).min(64);
                         let mut buf = [0u8; 64];

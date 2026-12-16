@@ -837,7 +837,8 @@ pub(super) fn sys_mq_notify(mqdes: i32, sevp: *const u8) -> SyscallResult {
         Some(copy_from_user_struct(sevp)?)
     };
     let mq = ipc_sysv::get_mq(mq_id).ok_or(SyscallError::EBADF)?;
-    mq.set_notify(auth.tgid, ev)?;
+    let sig_id = crate::process::current_signal_identity().ok_or(SyscallError::ESRCH)?;
+    mq.set_notify(auth.tgid, sig_id.group_id, sig_id.mm_exec_gen, ev)?;
     Ok(0)
 }
 
@@ -1352,12 +1353,17 @@ pub(super) fn sys_mq_notify_fast_on_cpu(
         // lint-repr-c-copy: allow (SigEvent is 64B Linux ABI struct)
         Some(unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<SigEvent>()) })
     };
+    // Snapshot signal identity BEFORE acquiring the files lock (canonical lock order).
+    let sig_id = crate::process::process_signal_identity(pid)?;
     let res = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let desc = files.get_fd_direct(mqdes)?;
             let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
             let mq = mq_file.mq.as_ref()?;
-            Some(mq.set_notify(tgid, ev).map(|()| 0))
+            Some(
+                mq.set_notify(tgid, sig_id.group_id, sig_id.mm_exec_gen, ev)
+                    .map(|()| 0),
+            )
         })
     }?;
     Some(res)

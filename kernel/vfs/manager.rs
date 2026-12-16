@@ -2658,6 +2658,24 @@ fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, Syscal
             }
         }
         crate::lease::F_SETLEASE => {
+            if !matches!(
+                arg,
+                crate::lease::F_RDLCK | crate::lease::F_WRLCK | crate::lease::F_UNLCK
+            ) {
+                return Err(SyscallError::EINVAL);
+            }
+            // P-2 (Linux fs/locks.c generic_setlease): taking or modifying a file
+            // lease requires owning the inode (host-mapped fsuid == inode uid) or
+            // holding root-ns CAP_LEASE (28) / CapRights::ADMIN.
+            let inode_uid = file.inode.stat().map_err(fs_error_to_syscall)?.uid;
+            let caller_is_owner =
+                kernel_core::process::current_host_fsuid_mapped() == Some(inode_uid);
+            let caller_has_cap_lease = kernel_core::process::current_has_root_cap_or_admin(
+                kernel_core::process::CAP_LEASE,
+            );
+            if !caller_is_owner && !caller_has_cap_lease {
+                return Err(SyscallError::EACCES);
+            }
             let ofd_id = if arg == crate::lease::F_UNLCK {
                 let id = file.offset.flock_owner_id();
                 if id == 0 {
@@ -2667,6 +2685,8 @@ fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, Syscal
             } else {
                 file.offset.get_or_init_flock_owner_id()?
             };
+            let sig_id =
+                kernel_core::process::current_signal_identity().ok_or(SyscallError::ESRCH)?;
             // `file` holds a local Arc clone + the process FD table holds 1 clone +
             // filesystem inode cache may hold 1 clone; `strong_count > 3` indicates
             // additional external open descriptions referencing the same inode.
@@ -2675,7 +2695,9 @@ fn vfs_fcntl_lease_callback(fd: i32, cmd: i32, arg: i32) -> Result<usize, Syscal
                 fs_id,
                 ino,
                 ofd_id,
-                pid,
+                sig_id.tgid,
+                sig_id.group_id,
+                sig_id.mm_exec_gen,
                 arg,
                 file.flags().is_writable(),
                 other_openers,

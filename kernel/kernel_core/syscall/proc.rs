@@ -6189,7 +6189,9 @@ pub(super) fn sys_get_robust_list(
         )
     };
     if let Some(target_ctx) = foreign_target {
-        if !current_has_cap_rights(cap::CapRights::ADMIN) && !crate::current_is_host_root() {
+        // P-5: Cross-process get_robust_list requires root-ns CAP_SYS_PTRACE or
+        // root-ns CapRights::ADMIN (never bare euid == 0).
+        if !crate::process::current_has_root_cap_or_admin(crate::process::CAP_SYS_PTRACE) {
             return Err(SyscallError::EPERM);
         }
         let target_ctx = target_ctx?;

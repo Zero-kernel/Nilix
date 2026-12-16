@@ -976,6 +976,7 @@ pub enum PosixTimerNotify {
     /// `SIGEV_THREAD_ID`: thread-directed signal to specific `tid` in `tgid`.
     ThreadSignal {
         tid: crate::process::ProcessId,
+        tid_generation: u64,
         sig: crate::signal::Signal,
         sival: u64,
     },
@@ -992,6 +993,7 @@ pub enum TimerClock {
 #[derive(Debug, Clone, Copy)]
 struct RealITimerEntry {
     tgid: crate::process::ProcessId,
+    group_id: u64,
     /// Armed monotonic deadline in ns (`None` when disarmed).
     expiry_ns: Option<u64>,
     /// Periodic reload interval in ns (`0` for one-shot).
@@ -1001,6 +1003,8 @@ struct RealITimerEntry {
 #[derive(Debug, Clone, Copy)]
 struct PosixTimerEntry {
     tgid: crate::process::ProcessId,
+    group_id: u64,
+    mm_exec_gen: Option<u64>,
     timer_id: i32,
     clock: TimerClock,
     notify: PosixTimerNotify,
@@ -1016,11 +1020,16 @@ struct PosixTimerEntry {
 enum TimerFireEvent {
     Process {
         tgid: crate::process::ProcessId,
+        group_id: u64,
+        mm_exec_gen: Option<u64>,
         sig: crate::signal::Signal,
         info: crate::signal::SigInfo,
     },
     Thread {
         tid: crate::process::ProcessId,
+        group_id: u64,
+        tid_generation: u64,
+        mm_exec_gen: Option<u64>,
         sig: crate::signal::Signal,
         info: crate::signal::SigInfo,
     },
@@ -1127,6 +1136,11 @@ pub(crate) fn set_real_itimer(
     value_ns: u64,
 ) -> Result<(u64, u64), crate::syscall::SyscallError> {
     let now = monotonic_ns();
+    // Snapshot non-reusable thread-group identity BEFORE acquiring TIMER_REGISTRY
+    // (canonical lock order: never acquire PCB lock under TIMER_REGISTRY).
+    let group_id = crate::process::process_signal_identity(tgid)
+        .map(|id| id.group_id)
+        .unwrap_or(0);
     let new_expiry = if value_ns == 0 {
         None
     } else {
@@ -1142,6 +1156,7 @@ pub(crate) fn set_real_itimer(
         if new_expiry.is_none() {
             reg.itimers.swap_remove(pos);
         } else {
+            reg.itimers[pos].group_id = group_id;
             reg.itimers[pos].expiry_ns = new_expiry;
             reg.itimers[pos].interval_ns = interval_ns;
         }
@@ -1156,6 +1171,7 @@ pub(crate) fn set_real_itimer(
                 .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
             reg.itimers.push(RealITimerEntry {
                 tgid,
+                group_id,
                 expiry_ns: Some(exp),
                 interval_ns,
             });
@@ -1172,6 +1188,10 @@ pub(crate) fn create_posix_timer(
     clock: TimerClock,
     notify_opt: Option<PosixTimerNotify>,
 ) -> Result<i32, crate::syscall::SyscallError> {
+    // Snapshot non-reusable identity BEFORE acquiring TIMER_REGISTRY.
+    let (group_id, mm_exec_gen) = crate::process::process_signal_identity(tgid)
+        .map(|id| (id.group_id, Some(id.mm_exec_gen)))
+        .unwrap_or((0, None));
     let mut reg = TIMER_REGISTRY.lock();
     let owned = reg.posix.iter().filter(|e| e.tgid == tgid).count();
     if owned >= MAX_POSIX_TIMERS_PER_PROCESS {
@@ -1194,6 +1214,8 @@ pub(crate) fn create_posix_timer(
     });
     reg.posix.push(PosixTimerEntry {
         tgid,
+        group_id,
+        mm_exec_gen,
         timer_id: id,
         clock,
         notify,
@@ -1328,6 +1350,28 @@ pub(crate) fn cleanup_posix_timers_for_exec(tgid: crate::process::ProcessId) {
     }
 }
 
+/// Non-leader (or any) thread exit: neutralize `SIGEV_THREAD_ID` notifications
+/// targeting `(tid, tid_generation)` so a recycled TID can never receive stale
+/// timer signals while preserving the timer ID for `timer_delete` / `timer_gettime`.
+pub(crate) fn cleanup_thread_posix_timers(tid: crate::process::ProcessId, tid_generation: u64) {
+    if ACTIVE_TIMERS.load(Ordering::Acquire) == 0 || tid == 0 {
+        return;
+    }
+    let mut reg = TIMER_REGISTRY.lock();
+    for entry in reg.posix.iter_mut() {
+        if let PosixTimerNotify::ThreadSignal {
+            tid: target_tid,
+            tid_generation: target_gen,
+            ..
+        } = entry.notify
+        {
+            if target_tid == tid && (target_gen == 0 || target_gen == tid_generation) {
+                entry.notify = PosixTimerNotify::None;
+            }
+        }
+    }
+}
+
 /// Process exit (last live thread of `tgid`): reclaim both `ITIMER_REAL` and
 /// all POSIX timers owned by `tgid`.
 pub(crate) fn cleanup_all_timers_for_process(tgid: crate::process::ProcessId) {
@@ -1398,10 +1442,15 @@ pub fn drain_deferred_process_timers() {
                 break;
             }
             let tgid = reg.itimers[idx].tgid;
+            let group_id = reg.itimers[idx].group_id;
             let interval_ns = reg.itimers[idx].interval_ns;
             let (next_exp, _overrun) = advance_expired_timer(exp, interval_ns, now);
             batch[count] = Some(TimerFireEvent::Process {
                 tgid,
+                group_id,
+                // POSIX: ITIMER_REAL survives execve(2), so pin thread-group
+                // identity (blocks PID reuse) without pinning mm_exec_gen.
+                mm_exec_gen: None,
                 sig: crate::signal::Signal::SIGALRM,
                 info: crate::signal::SigInfo::from_sender(
                     crate::signal::Signal::SIGALRM,
@@ -1439,6 +1488,8 @@ pub fn drain_deferred_process_timers() {
                 PosixTimerNotify::Signal { sig, sival } => {
                     batch[count] = Some(TimerFireEvent::Process {
                         tgid: t.tgid,
+                        group_id: t.group_id,
+                        mm_exec_gen: t.mm_exec_gen,
                         sig,
                         info: crate::signal::SigInfo {
                             signo: sig.as_i32(),
@@ -1452,9 +1503,17 @@ pub fn drain_deferred_process_timers() {
                     });
                     count += 1;
                 }
-                PosixTimerNotify::ThreadSignal { tid, sig, sival } => {
+                PosixTimerNotify::ThreadSignal {
+                    tid,
+                    tid_generation,
+                    sig,
+                    sival,
+                } => {
                     batch[count] = Some(TimerFireEvent::Thread {
                         tid,
+                        group_id: t.group_id,
+                        tid_generation,
+                        mm_exec_gen: t.mm_exec_gen,
                         sig,
                         info: crate::signal::SigInfo {
                             signo: sig.as_i32(),
@@ -1485,11 +1544,45 @@ pub fn drain_deferred_process_timers() {
     for slot in batch.iter().take(count) {
         if let Some(event) = *slot {
             match event {
-                TimerFireEvent::Process { tgid, sig, info } => {
-                    let _ = crate::signal::send_signal_kernel_with_info(tgid, sig, info);
+                TimerFireEvent::Process {
+                    tgid,
+                    group_id,
+                    mm_exec_gen,
+                    sig,
+                    info,
+                } => {
+                    if group_id != 0 {
+                        let _ = crate::signal::send_signal_kernel_with_info_for_identity(
+                            tgid,
+                            sig,
+                            info,
+                            group_id,
+                            mm_exec_gen,
+                        );
+                    } else {
+                        let _ = crate::signal::send_signal_kernel_with_info(tgid, sig, info);
+                    }
                 }
-                TimerFireEvent::Thread { tid, sig, info } => {
-                    let _ = crate::signal::send_signal_kernel_thread_with_info(tid, sig, info);
+                TimerFireEvent::Thread {
+                    tid,
+                    group_id,
+                    tid_generation,
+                    mm_exec_gen,
+                    sig,
+                    info,
+                } => {
+                    if group_id != 0 && tid_generation != 0 {
+                        let _ = crate::signal::send_signal_kernel_thread_with_info_for_identity(
+                            tid,
+                            sig,
+                            info,
+                            group_id,
+                            tid_generation,
+                            mm_exec_gen,
+                        );
+                    } else {
+                        let _ = crate::signal::send_signal_kernel_thread_with_info(tid, sig, info);
+                    }
                 }
             }
         }
@@ -1605,5 +1698,55 @@ mod tsc_timekeeper_tests {
         // retries instead of spinning indefinitely.
         slow.seq.store(3, Ordering::Release);
         assert_eq!(slow.try_read_with(|| 12_000_010), None);
+    }
+
+    #[test]
+    fn posix_thread_timer_neutralized_on_thread_exit_preserving_timer_id() {
+        let tgid = 98_420;
+        let tid = 98_421;
+        let timer_id = create_posix_timer(
+            tgid,
+            TimerClock::Monotonic,
+            Some(PosixTimerNotify::ThreadSignal {
+                tid,
+                tid_generation: 55,
+                sig: crate::signal::Signal::SIGUSR1,
+                sival: 0xdead_beef,
+            }),
+        )
+        .expect("create thread-directed posix timer");
+
+        // Exiting a different generation of the same TID must leave the timer intact.
+        cleanup_thread_posix_timers(tid, 56);
+        {
+            let reg = TIMER_REGISTRY.lock();
+            let entry = reg
+                .posix
+                .iter()
+                .find(|e| e.tgid == tgid && e.timer_id == timer_id)
+                .expect("timer still registered");
+            assert!(matches!(
+                entry.notify,
+                PosixTimerNotify::ThreadSignal {
+                    tid: 98_421,
+                    tid_generation: 55,
+                    ..
+                }
+            ));
+        }
+
+        // Exiting the matching (tid, tid_generation) neutralizes delivery to
+        // PosixTimerNotify::None while keeping the timer ID valid for timer_delete.
+        cleanup_thread_posix_timers(tid, 55);
+        {
+            let reg = TIMER_REGISTRY.lock();
+            let entry = reg
+                .posix
+                .iter()
+                .find(|e| e.tgid == tgid && e.timer_id == timer_id)
+                .expect("timer ID preserved for owner");
+            assert_eq!(entry.notify, PosixTimerNotify::None);
+        }
+        delete_posix_timer(tgid, timer_id).expect("owner can still delete timer");
     }
 }

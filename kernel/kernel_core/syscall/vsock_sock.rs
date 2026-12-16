@@ -1469,8 +1469,10 @@ pub(super) fn sys_vsock_bind(
         svm.port
     };
     const VSOCK_PRIVILEGED_PORT_LIMIT: u32 = 1024;
+    // P-7: Privileged vsock port binding requires root-ns CAP_NET_BIND_SERVICE
+    // or CapRights::NET_BIND_SERVICE (never bare euid == 0).
     if port < VSOCK_PRIVILEGED_PORT_LIMIT
-        && !(crate::current_is_host_root()
+        && !(crate::process::current_has_root_cap(crate::process::CAP_NET_BIND_SERVICE)
             || crate::current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE))
     {
         return Err(SyscallError::EACCES);

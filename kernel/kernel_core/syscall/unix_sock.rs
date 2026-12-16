@@ -530,10 +530,20 @@ fn parse_sendmsg_control(
                 let gid = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
                 let me_host = current_host_peer_cred()?;
                 let me_ns = translate_peer_cred_for_caller(me_host)?;
-                if !crate::current_is_host_root() {
-                    if pid != me_ns.pid || uid != me_ns.uid || gid != me_ns.gid {
-                        return Err(SyscallError::EPERM);
-                    }
+                // P-8 (Linux net/core/scm.c scm_check_creds): spoofing SCM_CREDENTIALS
+                // fields requires the matching root-ns capability (CAP_SYS_ADMIN for pid,
+                // CAP_SETUID for uid, CAP_SETGID for gid) or root-ns CapRights::ADMIN,
+                // never bare euid == 0.
+                let pid_ok = pid == me_ns.pid
+                    || crate::process::current_has_root_cap_or_admin(crate::process::CAP_SYS_ADMIN);
+                let uid_ok = uid == me_ns.uid
+                    || crate::process::current_has_root_cap_or_admin(crate::process::CAP_SETUID);
+                let gid_ok = gid == me_ns.gid
+                    || crate::process::current_has_root_cap_or_admin(crate::process::CAP_SETGID);
+                if !pid_ok || !uid_ok || !gid_ok {
+                    return Err(SyscallError::EPERM);
+                }
+                if pid == me_ns.pid && uid == me_ns.uid && gid == me_ns.gid {
                     explicit_cred = Some(me_host);
                 } else {
                     explicit_cred = Some(host_peer_cred_from_caller_ucred(pid, uid, gid)?);

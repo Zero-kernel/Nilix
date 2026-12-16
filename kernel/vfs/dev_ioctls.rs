@@ -19,19 +19,7 @@ pub(crate) fn caller_is_dev_admin() -> bool {
     if kernel_core::current_pid().is_none() {
         return true;
     }
-    let has_root_cap_admin = kernel_core::current_pid()
-        .and_then(|pid| {
-            kernel_core::process::with_process_ref(pid, |p| {
-                let proc = p.lock();
-                proc.user_ns.is_root()
-                    && proc
-                        .try_credentials_read()
-                        .map(|c| c.has_cap(kernel_core::process::CAP_SYS_ADMIN))
-                        .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
-    has_root_cap_admin || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN)
+    kernel_core::process::current_has_root_cap_or_admin(kernel_core::process::CAP_SYS_ADMIN)
 }
 
 /// Require `CAP_SYS_ADMIN` in the initial user namespace (or `CapRights::ADMIN`)
@@ -160,7 +148,11 @@ const DRM_DIRTYFB_MAX_CLIPS: u32 = 256;
 pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<SyscallResult> {
     let inode = handle.inode().as_ref();
     if crate::devfs::is_fb_dev_inode(inode) {
-        return Some(dispatch_fb_ioctl(cmd, arg));
+        return Some(dispatch_fb_ioctl_with_writable(
+            cmd,
+            arg,
+            handle.flags().is_writable(),
+        ));
     }
     if crate::devfs::is_tty0_dev_inode(inode) {
         return Some(dispatch_vt_ioctl(cmd, arg));
@@ -196,7 +188,12 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
         ));
     }
     if let Some(owner_id) = crate::devfs::audio_dsp_owner_id(inode) {
-        return Some(dispatch_oss_dsp_ioctl(cmd, arg, owner_id));
+        return Some(dispatch_oss_dsp_ioctl(
+            cmd,
+            arg,
+            owner_id,
+            handle.flags().is_writable(),
+        ));
     }
     if crate::devfs::is_audio_dsp_inode(inode) {
         return Some(Err(SyscallError::EBADF));
@@ -205,7 +202,12 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
         return Some(dispatch_alsa_control_ioctl(cmd, arg));
     }
     if let Some(owner_id) = crate::devfs::alsa_pcm_owner_id(inode) {
-        return Some(dispatch_alsa_pcm_ioctl(cmd, arg, owner_id));
+        return Some(dispatch_alsa_pcm_ioctl(
+            cmd,
+            arg,
+            owner_id,
+            handle.flags().is_writable(),
+        ));
     }
     if crate::devfs::is_alsa_pcm_inode(inode) {
         return Some(Err(SyscallError::EBADF));
@@ -291,13 +293,21 @@ fn encode_fb_var_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [
     out
 }
 
-fn encode_fb_fix_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [u8; 80] {
+fn encode_fb_fix_screeninfo(
+    fb: &drivers::framebuffer::FramebufferSnapshot,
+    expose_phys_base: bool,
+) -> [u8; 80] {
     let mut out = [0u8; 80];
     // id[16] = "nilix-gopfb"
     let id = b"nilix-gopfb";
     out[0..id.len()].copy_from_slice(id);
-    // smem_start (u64 at offset 16 on x86_64)
-    put_u64(&mut out, 16, fb.phys_base);
+    // smem_start (u64 at offset 16 on x86_64): Linux redacts physical address
+    // to 0 for non-CAP_SYS_ADMIN callers to prevent KASLR/phys-layout leaks.
+    put_u64(
+        &mut out,
+        16,
+        if expose_phys_base { fb.phys_base } else { 0 },
+    );
     // smem_len (u32 at offset 24)
     put_u32(&mut out, 24, fb.size.min(u32::MAX as usize) as u32);
     // type = FB_TYPE_PACKED_PIXELS (0) at offset 28
@@ -309,6 +319,10 @@ fn encode_fb_fix_screeninfo(fb: &drivers::framebuffer::FramebufferSnapshot) -> [
 }
 
 pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
+    dispatch_fb_ioctl_with_writable(cmd, arg, true)
+}
+
+pub fn dispatch_fb_ioctl_with_writable(cmd: u32, arg: u64, is_writable: bool) -> SyscallResult {
     match cmd {
         FBIOGET_VSCREENINFO => {
             if arg == 0 {
@@ -320,6 +334,9 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         FBIOPUT_VSCREENINFO => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -336,7 +353,7 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 return Err(SyscallError::EFAULT);
             }
             let fb = active_fb_geometry();
-            let raw = encode_fb_fix_screeninfo(&fb);
+            let raw = encode_fb_fix_screeninfo(&fb, caller_is_dev_admin());
             copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -394,6 +411,9 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         FBIOPUTCMAP => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -441,10 +461,18 @@ pub fn dispatch_fb_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         FBIOPAN_DISPLAY => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             drivers::framebuffer::flush_now();
             Ok(0)
         }
-        FBIOBLANK => Ok(0),
+        FBIOBLANK => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
+            Ok(0)
+        }
         FBIO_WAITFORVSYNC => Ok(0),
         _ => Err(SyscallError::ENOTTY),
     }
@@ -1583,7 +1611,7 @@ pub const SNDRV_PCM_IOCTL_DROP: u32 = 0x0000_4143;
 pub const SNDRV_PCM_IOCTL_DRAIN: u32 = 0x0000_4144;
 pub const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x4018_4150;
 
-fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
+fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64, is_writable: bool) -> SyscallResult {
     if !drivers::audio::GLOBAL_AUDIO
         .lock()
         .is_playback_owner(owner_id)
@@ -1592,6 +1620,9 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
     }
     match cmd {
         SNDCTL_DSP_RESET => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
             if !audio.is_playback_owner(owner_id) {
                 return Err(SyscallError::EBUSY);
@@ -1599,11 +1630,16 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             audio.reset().map_err(|_| SyscallError::EIO)?;
             Ok(0)
         }
-        SNDCTL_DSP_SYNC => match drivers::audio::drain_audio_hardware() {
-            drivers::audio::AudioDrainResult::Drained => Ok(0),
-            drivers::audio::AudioDrainResult::Interrupted => Err(SyscallError::EINTR),
-            drivers::audio::AudioDrainResult::TimedOut => Err(SyscallError::EIO),
-        },
+        SNDCTL_DSP_SYNC => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
+            match drivers::audio::drain_audio_hardware() {
+                drivers::audio::AudioDrainResult::Drained => Ok(0),
+                drivers::audio::AudioDrainResult::Interrupted => Err(SyscallError::EINTR),
+                drivers::audio::AudioDrainResult::TimedOut => Err(SyscallError::EIO),
+            }
+        }
         SNDCTL_DSP_SPEED => {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
@@ -1611,6 +1647,9 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             let mut raw = [0u8; 4];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let req = u32::from_le_bytes(raw);
+            if req != 0 && !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             let actual = {
                 let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
                 if req == 0 {
@@ -1624,6 +1663,9 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         SNDCTL_DSP_STEREO => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -1644,6 +1686,9 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             let mut raw = [0u8; 4];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let req = u32::from_le_bytes(raw);
+            if req != 0 && !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             let actual = {
                 let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
                 if req == 0 {
@@ -1663,6 +1708,9 @@ fn dispatch_oss_dsp_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             let mut raw = [0u8; 4];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let req = i32::from_le_bytes(raw);
+            if req != 0 && !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             let actual = {
                 let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
                 if let Some(fmt) = drivers::audio::PcmFormat::from_oss_fmt(req) {
@@ -1724,7 +1772,7 @@ fn dispatch_alsa_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
     }
 }
 
-fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
+fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64, is_writable: bool) -> SyscallResult {
     match cmd {
         SNDRV_PCM_IOCTL_PVERSION => {
             if arg == 0 {
@@ -1736,6 +1784,9 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_PREPARE | SNDRV_PCM_IOCTL_START => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
             if !audio.is_playback_owner(owner_id) {
                 return Err(SyscallError::EBUSY);
@@ -1744,6 +1795,9 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_DRAIN => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             if !drivers::audio::GLOBAL_AUDIO
                 .lock()
                 .is_playback_owner(owner_id)
@@ -1762,6 +1816,9 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_RESET | SNDRV_PCM_IOCTL_DROP => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
             if !audio.is_playback_owner(owner_id) {
                 return Err(SyscallError::EBUSY);
@@ -1770,6 +1827,9 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             Ok(0)
         }
         SNDRV_PCM_IOCTL_WRITEI_FRAMES => {
+            if !is_writable {
+                return Err(SyscallError::EBADF);
+            }
             // struct snd_xferi (24 bytes): s64 result, u64 buf, u64 frames
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
@@ -1793,7 +1853,10 @@ fn dispatch_alsa_pcm_ioctl(cmd: u32, arg: u64, owner_id: u64) -> SyscallResult {
             let mut done = 0usize;
             while done < total_bytes {
                 let chunk = (total_bytes - done).min(tmp.len());
-                copy_from_user_safe(&mut tmp[..chunk], (buf_ptr as usize + done) as *const u8)
+                let src_addr = (buf_ptr as usize)
+                    .checked_add(done)
+                    .ok_or(SyscallError::EFAULT)?;
+                copy_from_user_safe(&mut tmp[..chunk], src_addr as *const u8)
                     .map_err(|_| SyscallError::EFAULT)?;
                 let accepted = {
                     let mut audio = drivers::audio::GLOBAL_AUDIO.lock();
@@ -2117,7 +2180,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     let tlen = tt.len().min(15);
                     rec[24..24 + tlen].copy_from_slice(&tt[..tlen]);
                     rec[40..40 + param_bytes.len()].copy_from_slice(param_bytes);
-                    copy_to_user_safe((arg as usize + cursor) as *mut u8, &rec[..rec_len])
+                    let dst_addr = (arg as usize)
+                        .checked_add(cursor)
+                        .ok_or(SyscallError::EFAULT)?;
+                    copy_to_user_safe(dst_addr as *mut u8, &rec[..rec_len])
                         .map_err(|_| SyscallError::EFAULT)?;
                     cursor += rec_len;
                 }
@@ -2158,7 +2224,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         put_u32(&mut entry, 8, next_off);
                         let copy_n = name_bytes.len().min(127);
                         entry[12..12 + copy_n].copy_from_slice(&name_bytes[..copy_n]);
-                        copy_to_user_safe((arg as usize + cursor) as *mut u8, &entry[..entry_len])
+                        let dst_addr = (arg as usize)
+                            .checked_add(cursor)
+                            .ok_or(SyscallError::EFAULT)?;
+                        copy_to_user_safe(dst_addr as *mut u8, &entry[..entry_len])
                             .map_err(|_| SyscallError::EFAULT)?;
                         cursor += entry_len;
                     }
@@ -2207,11 +2276,15 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let mut common_sector_size: Option<u32> = None;
             for target_idx in 0..target_count {
                 // struct dm_target_spec (40 bytes): sector_start(8), length(8), status(4), next(4), target_type[16]
-                if off + 40 > data_size {
+                let spec_end = off.checked_add(40).ok_or(SyscallError::EINVAL)?;
+                if spec_end > data_size {
                     return Err(SyscallError::EINVAL);
                 }
                 let mut spec = [0u8; 40];
-                copy_from_user_safe(&mut spec, (arg as usize + off) as *const u8)
+                let spec_addr = (arg as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)?;
+                copy_from_user_safe(&mut spec, spec_addr as *const u8)
                     .map_err(|_| SyscallError::EFAULT)?;
                 let logical_start_512 = get_u64(&spec, 0);
                 let sector_count_512 = get_u64(&spec, 8);
@@ -2228,20 +2301,20 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     // Linux DM_TABLE_LOAD ABI defines dm_target_spec.next relative to
                     // the start of the current target record (`off`).
                     let abs = off.checked_add(next_field).ok_or(SyscallError::EINVAL)?;
-                    if abs <= off + 40 || abs > data_size {
+                    if abs <= spec_end || abs > data_size {
                         return Err(SyscallError::EINVAL);
                     }
                     abs
                 };
-                let params_avail = next_abs - (off + 40);
+                let params_avail = next_abs - spec_end;
                 let copy_len = params_avail.min(256);
                 let mut params_buf = [0u8; 256];
                 if copy_len > 0 {
-                    copy_from_user_safe(
-                        &mut params_buf[..copy_len],
-                        (arg as usize + off + 40) as *const u8,
-                    )
-                    .map_err(|_| SyscallError::EFAULT)?;
+                    let params_addr = (arg as usize)
+                        .checked_add(spec_end)
+                        .ok_or(SyscallError::EFAULT)?;
+                    copy_from_user_safe(&mut params_buf[..copy_len], params_addr as *const u8)
+                        .map_err(|_| SyscallError::EFAULT)?;
                 }
                 // Allow trailing unused buffer space/padding as long as the parameter
                 // string itself is NUL-terminated within the 256-byte limit.
@@ -2460,15 +2533,23 @@ fn encode_rtc_time(dt: drivers::bus::RtcDateTime) -> [u8; 36] {
     out
 }
 
-fn decode_rtc_time(raw: &[u8; 36]) -> drivers::bus::RtcDateTime {
-    drivers::bus::RtcDateTime {
-        second: get_u32(raw, 0) as u8,
-        minute: get_u32(raw, 4) as u8,
-        hour: get_u32(raw, 8) as u8,
-        day: get_u32(raw, 12) as u8,
-        month: (get_u32(raw, 16) as u8).saturating_add(1),
-        year: (get_u32(raw, 20) as u16).saturating_add(1900),
-    }
+fn decode_rtc_time(raw: &[u8; 36]) -> Result<drivers::bus::RtcDateTime, SyscallError> {
+    let second = u8::try_from(get_u32(raw, 0)).map_err(|_| SyscallError::EINVAL)?;
+    let minute = u8::try_from(get_u32(raw, 4)).map_err(|_| SyscallError::EINVAL)?;
+    let hour = u8::try_from(get_u32(raw, 8)).map_err(|_| SyscallError::EINVAL)?;
+    let day = u8::try_from(get_u32(raw, 12)).map_err(|_| SyscallError::EINVAL)?;
+    let month_raw = u8::try_from(get_u32(raw, 16)).map_err(|_| SyscallError::EINVAL)?;
+    let month = month_raw.checked_add(1).ok_or(SyscallError::EINVAL)?;
+    let year_raw = u16::try_from(get_u32(raw, 20)).map_err(|_| SyscallError::EINVAL)?;
+    let year = year_raw.checked_add(1900).ok_or(SyscallError::EINVAL)?;
+    Ok(drivers::bus::RtcDateTime {
+        second,
+        minute,
+        hour,
+        day,
+        month,
+        year,
+    })
 }
 
 fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
@@ -2486,7 +2567,8 @@ fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_rtc_time_admin()?;
             let mut raw = [0u8; 36];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
-            drivers::bus::set_rtc_time(decode_rtc_time(&raw)).map_err(|_| SyscallError::EINVAL)?;
+            let dt = decode_rtc_time(&raw)?;
+            drivers::bus::set_rtc_time(dt).map_err(|_| SyscallError::EINVAL)?;
             Ok(0)
         }
         RTC_ALM_READ => {
@@ -2498,7 +2580,8 @@ fn dispatch_rtc_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let mut raw = [0u8; 36];
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
-            drivers::bus::set_rtc_alarm(decode_rtc_time(&raw)).map_err(|_| SyscallError::EINVAL)?;
+            let dt = decode_rtc_time(&raw)?;
+            drivers::bus::set_rtc_alarm(dt).map_err(|_| SyscallError::EINVAL)?;
             Ok(0)
         }
         _ => Err(SyscallError::ENOTTY),
@@ -2599,11 +2682,50 @@ mod tests {
         assert_eq!(get_u32(&var, 44), 8);
         assert_eq!(get_u32(&var, 56), 0);
         assert_eq!(get_u32(&var, 68), 24);
-        let fix = encode_fb_fix_screeninfo(&fb);
-        assert_eq!(fix.len(), 80);
-        assert_eq!(&fix[0..11], b"nilix-gopfb");
-        assert_eq!(get_u64(&fix, 16), 0x8000_0000);
-        assert_eq!(get_u32(&fix, 48), 1024 * 4);
+        let fix_admin = encode_fb_fix_screeninfo(&fb, true);
+        assert_eq!(fix_admin.len(), 80);
+        assert_eq!(&fix_admin[0..11], b"nilix-gopfb");
+        assert_eq!(get_u64(&fix_admin, 16), 0x8000_0000);
+        assert_eq!(get_u32(&fix_admin, 48), 1024 * 4);
+        // P-10: non-admin FBIOGET_FSCREENINFO redacts physical smem_start to 0.
+        let fix_unpriv = encode_fb_fix_screeninfo(&fb, false);
+        assert_eq!(get_u64(&fix_unpriv, 16), 0);
+        assert_eq!(get_u32(&fix_unpriv, 48), 1024 * 4);
+        // P-10: mutating fbdev ioctls require a writable FD.
+        assert_eq!(
+            dispatch_fb_ioctl_with_writable(FBIOPUTCMAP, 0, false),
+            Err(SyscallError::EBADF)
+        );
+        assert_eq!(
+            dispatch_fb_ioctl_with_writable(FBIOPUT_VSCREENINFO, 0, false),
+            Err(SyscallError::EBADF)
+        );
+        assert_eq!(
+            dispatch_fb_ioctl_with_writable(FBIOPAN_DISPLAY, 0, false),
+            Err(SyscallError::EBADF)
+        );
+        assert_eq!(
+            dispatch_fb_ioctl_with_writable(FBIOBLANK, 0, false),
+            Err(SyscallError::EBADF)
+        );
+        // P-10: decode_rtc_time rejects truncating out-of-range u32 values.
+        let mut bad_rtc = [0u8; 36];
+        put_u32(&mut bad_rtc, 0, 256); // would truncate to 0 under `as u8`
+        assert_eq!(decode_rtc_time(&bad_rtc), Err(SyscallError::EINVAL));
+        let mut bad_year = [0u8; 36];
+        put_u32(&mut bad_year, 20, u32::from(u16::MAX));
+        assert_eq!(decode_rtc_time(&bad_year), Err(SyscallError::EINVAL));
+        let mut ok_rtc = [0u8; 36];
+        put_u32(&mut ok_rtc, 0, 30);
+        put_u32(&mut ok_rtc, 4, 15);
+        put_u32(&mut ok_rtc, 8, 10);
+        put_u32(&mut ok_rtc, 12, 16);
+        put_u32(&mut ok_rtc, 16, 11); // December (0-based 11 -> 12)
+        put_u32(&mut ok_rtc, 20, 126); // 1900 + 126 = 2026
+        let dt = decode_rtc_time(&ok_rtc).expect("valid rtc time");
+        assert_eq!(dt.year, 2026);
+        assert_eq!(dt.month, 12);
+        assert_eq!(dt.day, 16);
 
         // VT KD_GRAPHICS / KD_TEXT / KDSKBMODE / VT_RELDISP mode arbitration
         assert_eq!(dispatch_vt_ioctl(KDSETMODE, KD_GRAPHICS as u64), Ok(0));

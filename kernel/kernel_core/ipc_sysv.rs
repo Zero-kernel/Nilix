@@ -2828,6 +2828,8 @@ struct PosixMqMsg {
 #[derive(Clone, Copy)]
 struct MqNotifyReg {
     tgid: usize,
+    group_id: u64,
+    mm_exec_gen: u64,
     notify_type: i32,
     signo: i32,
 }
@@ -2862,9 +2864,49 @@ impl PosixMq {
     }
 }
 
+impl Drop for PosixMq {
+    fn drop(&mut self) {
+        if self.inner.get_mut().notify.take().is_some() {
+            let _ =
+                ACTIVE_MQ_NOTIFICATIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    }
+}
+
 static NEXT_MQ_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_MQ_NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 static MQ_TABLE: RwLock<AdmittedMap<u64, Arc<PosixMq>>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+
+/// Disarm any POSIX `mq_notify` registrations owned by `(tgid, group_id)`.
+///
+/// Called on `execve(2)` and process exit (outside PCB lock) so a stale
+/// notification cannot fire signals across privilege/exec boundaries or
+/// into a recycled PID.
+pub fn cleanup_mq_notify_for_process(tgid: usize, group_id: u64) {
+    if ACTIVE_MQ_NOTIFICATIONS.load(Ordering::Acquire) == 0 || tgid == 0 {
+        return;
+    }
+    let table = MQ_TABLE.read();
+    let mut cleared = 0usize;
+    for mq in table.values() {
+        let mut inner = mq.inner.lock();
+        if inner
+            .notify
+            .is_some_and(|reg| reg.tgid == tgid && (group_id == 0 || reg.group_id == group_id))
+        {
+            inner.notify = None;
+            cleared += 1;
+        }
+    }
+    if cleared > 0 {
+        let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(cleared))
+        });
+    }
+}
 static MQ_NAMES: RwLock<AdmittedMap<(u64, MqNameKey), u64>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -3395,7 +3437,7 @@ impl PosixMq {
         if prio >= MQ_PRIO_MAX {
             return Some(Err(SyscallError::EINVAL));
         }
-        let mut notify_sig: Option<(usize, i32)> = None;
+        let mut notify_sig: Option<(usize, u64, u64, i32)> = None;
         {
             let mut inner = self.inner.lock();
             if payload.len() > inner.msgsize {
@@ -3427,8 +3469,13 @@ impl PosixMq {
             }
             if was_empty && inner.waiting_receivers == 0 {
                 if let Some(reg) = inner.notify.take() {
+                    let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| Some(v.saturating_sub(1)),
+                    );
                     if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
-                        notify_sig = Some((reg.tgid, reg.signo));
+                        notify_sig = Some((reg.tgid, reg.group_id, reg.mm_exec_gen, reg.signo));
                     }
                 }
             }
@@ -3441,9 +3488,16 @@ impl PosixMq {
         if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
         }
-        if let Some((target_tgid, signo)) = notify_sig {
+        if let Some((target_tgid, group_id, mm_exec_gen, signo)) = notify_sig {
             if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
-                let _ = crate::signal::send_signal(target_tgid, sig);
+                if group_id != 0 {
+                    let _ = crate::signal::send_signal_kernel_for_identity(
+                        target_tgid,
+                        sig,
+                        group_id,
+                        Some(mm_exec_gen),
+                    );
+                }
             }
         }
         Some(Ok(()))
@@ -3464,7 +3518,7 @@ impl PosixMq {
 
         loop {
             let wait_epoch = self.tx_wait.wake_epoch();
-            let mut notify_sig: Option<(usize, i32)> = None;
+            let mut notify_sig: Option<(usize, u64, u64, i32)> = None;
             {
                 let mut inner = self.inner.lock();
                 if payload.len() > inner.msgsize {
@@ -3486,8 +3540,14 @@ impl PosixMq {
                     }
                     if was_empty && inner.waiting_receivers == 0 {
                         if let Some(reg) = inner.notify.take() {
+                            let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |v| Some(v.saturating_sub(1)),
+                            );
                             if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
-                                notify_sig = Some((reg.tgid, reg.signo));
+                                notify_sig =
+                                    Some((reg.tgid, reg.group_id, reg.mm_exec_gen, reg.signo));
                             }
                         }
                     }
@@ -3500,9 +3560,16 @@ impl PosixMq {
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
-                    if let Some((target_tgid, signo)) = notify_sig {
+                    if let Some((target_tgid, group_id, mm_exec_gen, signo)) = notify_sig {
                         if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
-                            let _ = crate::signal::send_signal(target_tgid, sig);
+                            if group_id != 0 {
+                                let _ = crate::signal::send_signal_kernel_for_identity(
+                                    target_tgid,
+                                    sig,
+                                    group_id,
+                                    Some(mm_exec_gen),
+                                );
+                            }
                         }
                     }
                     return Ok(());
@@ -3622,13 +3689,24 @@ impl PosixMq {
         }
     }
 
-    pub fn set_notify(&self, tgid: usize, sevp: Option<SigEvent>) -> Result<(), SyscallError> {
+    pub fn set_notify(
+        &self,
+        tgid: usize,
+        group_id: u64,
+        mm_exec_gen: u64,
+        sevp: Option<SigEvent>,
+    ) -> Result<(), SyscallError> {
         let mut inner = self.inner.lock();
         match sevp {
             None => {
                 if let Some(reg) = inner.notify {
-                    if reg.tgid == tgid {
+                    if reg.tgid == tgid && (group_id == 0 || reg.group_id == group_id) {
                         inner.notify = None;
+                        let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
                     }
                 }
                 Ok(())
@@ -3645,9 +3723,16 @@ impl PosixMq {
                 }
                 inner.notify = Some(MqNotifyReg {
                     tgid,
+                    group_id,
+                    mm_exec_gen,
                     notify_type: ev.sigev_notify,
                     signo: ev.sigev_signo,
                 });
+                let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |v| v.checked_add(1),
+                );
                 Ok(())
             }
         }
@@ -3743,5 +3828,49 @@ mod tests {
 
         // Clean up semaphore set.
         sem_ctl_rmid(ns, semid, 1000, false).expect("rmid");
+    }
+
+    #[test]
+    fn mq_notify_pins_identity_and_cleans_up_on_exec_exit_and_drop() {
+        let ns = 0x5e02u64;
+        let (id, mq) = mq_open_arc(
+            ns,
+            "peer_audit_mq_notify_test",
+            O_CREAT_MQ | O_RDWR_MQ,
+            0o600,
+            0,
+            None,
+            1000,
+            1000,
+            false,
+        )
+        .expect("mq_open_arc");
+
+        let ev = SigEvent {
+            sigev_value: 0,
+            sigev_signo: 10, // SIGUSR1
+            sigev_notify: SIGEV_SIGNAL,
+            _pad: [0; 6],
+        };
+        mq.set_notify(4242, 777, 11, Some(ev))
+            .expect("register mq_notify");
+        assert!(ACTIVE_MQ_NOTIFICATIONS.load(Ordering::Acquire) >= 1);
+
+        // Wrong group_id must NOT clear another process's registration.
+        cleanup_mq_notify_for_process(4242, 999);
+        assert!(mq.inner.lock().notify.is_some());
+
+        // Matching (tgid, group_id) clears registration cleanly.
+        cleanup_mq_notify_for_process(4242, 777);
+        assert!(mq.inner.lock().notify.is_none());
+
+        // Re-registering after cleanup succeeds (not stuck in EBUSY) and
+        // unlinking + dropping balances ACTIVE_MQ_NOTIFICATIONS cleanly.
+        mq.set_notify(4242, 778, 12, Some(ev))
+            .expect("re-register mq_notify");
+        assert!(mq.inner.lock().notify.is_some());
+        mq_unlink(ns, "peer_audit_mq_notify_test", 1000, false).expect("mq_unlink");
+        drop(mq);
+        mq_release_handle(id);
     }
 }
