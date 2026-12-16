@@ -657,6 +657,7 @@ impl WaitQueue {
                                 panic!("RF180-42 timer capacity vanished under lock")
                             });
                         }
+                        EARLIEST_DEADLINE_TICK.fetch_min(deadline_tick, Ordering::AcqRel);
                         true
                     });
                     if !timer_armed {
@@ -1736,10 +1737,20 @@ fn ensure_waitqueue_timer_registered() {
 fn cancel_timed_wait_exact(pid: ProcessId, seq: u64) {
     let mut waits = TIMED_WAITERS.lock();
     waits.retain_capacity(|w| w.pid != pid || w.seq != seq);
+    if waits.is_empty() {
+        EARLIEST_DEADLINE_TICK.store(u64::MAX, Ordering::Release);
+    }
 }
+
+/// Lock-free lower bound on the earliest pending `TimedWaiter::deadline_tick`
+/// (`u64::MAX` when no timed waiters are registered). Allows `waitqueue_timer_tick`
+/// to skip locking `TIMED_WAITERS` entirely in O(1) when no timeout is due.
+static EARLIEST_DEADLINE_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Maximum number of timeouts to process per tick (prevents allocation in IRQ context)
 const MAX_TIMEOUTS_PER_TICK: usize = 16;
+/// Maximum number of `TIMED_WAITERS` entries inspected per tick with `IF=0`.
+const MAX_EXAMINED_PER_TICK: usize = 64;
 
 /// Rotating scan cursor for `drain_expired_timeouts`.
 ///
@@ -1789,30 +1800,55 @@ fn drain_expired_timeouts(
     waits: &Mutex<AdmittedDeque<TimedWaiter>>,
     cursor: &AtomicUsize,
     now_ticks: u64,
+    wake: impl FnMut(&TimedWaiter) -> bool,
+) -> bool {
+    drain_expired_timeouts_with_hint(waits, cursor, None, now_ticks, wake)
+}
+
+fn drain_expired_timeouts_with_hint(
+    waits: &Mutex<AdmittedDeque<TimedWaiter>>,
+    cursor: &AtomicUsize,
+    earliest: Option<&AtomicU64>,
+    now_ticks: u64,
     mut wake: impl FnMut(&TimedWaiter) -> bool,
 ) -> bool {
-    // Phase 1: COPY up to MAX expired entries (rotating start), no removal.
+    // Phase 1: COPY up to MAX expired entries (rotating start), bounded to
+    // `MAX_EXAMINED_PER_TICK` entries so IRQ-off time is strictly O(1).
     let mut expired: [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK] = [None; MAX_TIMEOUTS_PER_TICK];
     let count = {
         let waits = waits.lock();
         let len = waits.len();
         if len == 0 {
+            if let Some(earliest) = earliest {
+                earliest.store(u64::MAX, Ordering::Release);
+            }
             return false;
         }
         let start = cursor.load(Ordering::Relaxed) % len;
         let mut n = 0;
         let mut examined = 0;
-        while examined < len && n < MAX_TIMEOUTS_PER_TICK {
+        let mut min_deadline = u64::MAX;
+        let scan_limit = len.min(MAX_EXAMINED_PER_TICK);
+        while examined < scan_limit && n < MAX_TIMEOUTS_PER_TICK {
             let waiter = waits[(start + examined) % len];
             examined += 1;
             if waiter.deadline_tick <= now_ticks {
                 expired[n] = Some(waiter);
                 n += 1;
+            } else if waiter.deadline_tick < min_deadline {
+                min_deadline = waiter.deadline_tick;
             }
         }
         // Advance the cursor past the examined window so the next tick continues the
         // round-robin sweep (bounded latency for every waiter even under contention).
         cursor.store(start + examined, Ordering::Relaxed);
+        // If we swept the entire queue and found zero expired entries, tighten the
+        // lock-free lower bound while still holding `waits` (serialized with registration).
+        if examined == len && n == 0 {
+            if let Some(earliest) = earliest {
+                earliest.store(min_deadline, Ordering::Release);
+            }
+        }
         n
     };
 
@@ -1841,7 +1877,14 @@ fn drain_expired_timeouts(
                 .flatten()
                 .any(|d| d.pid == tw.pid && d.seq == tw.seq)
         });
-        waits.is_empty()
+        if waits.is_empty() {
+            if let Some(earliest) = earliest {
+                earliest.store(u64::MAX, Ordering::Release);
+            }
+            true
+        } else {
+            false
+        }
     } else {
         false
     }
@@ -1853,9 +1896,10 @@ fn process_waitqueue_timeouts(now_ticks: u64) {
     // touch a freed WaitQueue (the SMP use-after-free this fix closes). `seq` selects
     // THE exact pending wait; `generation` is carried into the per-PCB marker for the
     // epilogue's exact-gen consume.
-    let needs_reclaim = drain_expired_timeouts(
+    let needs_reclaim = drain_expired_timeouts_with_hint(
         &TIMED_WAITERS,
         &WQ_TIMEOUT_SCAN_CURSOR,
+        Some(&EARLIEST_DEADLINE_TICK),
         now_ticks,
         |waiter| process::wq_timeout_wake_by_seq(waiter.pid, waiter.seq, waiter.generation),
     );
@@ -2145,7 +2189,15 @@ pub fn run_process_gen_stamp_self_test() {
 
 /// 定时器回调：每个 tick 检查超时
 fn waitqueue_timer_tick() {
+    // Only BSP (CPU 0) drives the global WaitQueue timeout sweep, avoiding
+    // N-CPU SMP lock contention on `TIMED_WAITERS` every 1ms.
+    if kernel_core::current_cpu_id() != 0 {
+        return;
+    }
     let now = kernel_core::get_ticks();
+    if now < EARLIEST_DEADLINE_TICK.load(Ordering::Acquire) {
+        return;
+    }
     process_waitqueue_timeouts(now);
 }
 

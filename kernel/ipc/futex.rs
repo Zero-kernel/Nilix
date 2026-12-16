@@ -235,6 +235,8 @@ struct FutexArcChargeSlot {
 
 static FUTEX_ARC_CHARGES: Mutex<[Option<FutexArcChargeSlot>; FUTEX_ARC_CHARGE_SLOTS]> =
     Mutex::new([const { None }; FUTEX_ARC_CHARGE_SLOTS]);
+static FUTEX_ARC_CHARGE_HINT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 static NEXT_FUTEX_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
@@ -261,13 +263,18 @@ impl FutexArcAllocator {
 
         let mut charge = Some(charge);
         let mut slots = FUTEX_ARC_CHARGES.lock();
-        for (index, slot) in slots.iter_mut().enumerate() {
+        let len = slots.len();
+        let start = FUTEX_ARC_CHARGE_HINT.load(Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let index = (start + offset) % len;
+            let slot = &mut slots[index];
             if slot.is_none() {
                 *slot = Some(FutexArcChargeSlot {
                     generation,
                     allocated: false,
                     charge: charge.take().expect("futex Arc charge moved once"),
                 });
+                FUTEX_ARC_CHARGE_HINT.store((index + 1) % len, Ordering::Relaxed);
                 return Ok(Self {
                     slot: index as u16,
                     generation,
@@ -287,9 +294,12 @@ impl FutexArcAllocator {
             Some(_) => panic!("RF180-47 stale futex Arc allocator generation"),
             None => panic!("RF180-47 futex Arc charge released twice"),
         }
-        slot.take()
+        let charge = slot
+            .take()
             .expect("validated futex Arc charge disappeared")
-            .charge
+            .charge;
+        FUTEX_ARC_CHARGE_HINT.store(self.slot as usize, Ordering::Relaxed);
+        charge
     }
 
     fn cancel_failed_allocation(self) {
@@ -994,13 +1004,123 @@ impl<const N: usize> FutexDeferredWakes<N> {
     }
 }
 
-/// Exact count of buckets currently resident in `FUTEX_TABLE`. Updated under
-/// `FUTEX_TABLE.lock()` with `SeqCst` so `lookup_bucket()` can return `None`
-/// on an empty table without taking the global mutex while staying sequentially
+/// Exact count of buckets currently resident across all shards of `FUTEX_TABLE`.
+/// Maintained atomically with `SeqCst` so `lookup_bucket()` can return `None`
+/// on an empty table without taking any shard mutex while staying sequentially
 /// consistent with userspace futex-word stores/loads.
 static FUTEX_TABLE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Number of cache-line-aligned shards backing `FUTEX_TABLE`.
+const FUTEX_TABLE_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct FutexTableShard {
+    map: Mutex<AdmittedMap<FutexKey, FutexBucketRef>>,
+    len: core::sync::atomic::AtomicUsize,
+}
+
+impl FutexTableShard {
+    const fn new() -> Self {
+        Self {
+            map: Mutex::new(AdmittedMap::new(HeapClass::Futex)),
+            len: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Global sharded Futex table keyed by `(space_id, vaddr)`.
+static FUTEX_TABLE: [FutexTableShard; FUTEX_TABLE_SHARDS] =
+    [const { FutexTableShard::new() }; FUTEX_TABLE_SHARDS];
+
+/// Monotonic seqlock counter incremented under both shard locks whenever a
+/// requeue moves waiter records across buckets, ensuring `take_moved_record`
+/// never misses an in-flight cross-shard move.
+static FUTEX_REQUEUE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[inline]
+fn futex_shard_index(key: FutexKey) -> usize {
+    let mut x = (key.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key.1 as u64);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & (FUTEX_TABLE_SHARDS - 1)
+}
+
+#[inline]
+fn try_reserve_global_futex_slot(limit: usize) -> bool {
+    match FUTEX_TABLE_LEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+        if cur < limit {
+            Some(cur + 1)
+        } else {
+            None
+        }
+    }) {
+        Ok(_) => {
+            // Commuting atomic increment cannot be reordered into clobbering
+            // `FUTEX_ACTIVE_BUCKETS` to 0 while another shard holds a bucket.
+            kernel_core::syscall::inc_futex_active_buckets();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[inline]
+fn release_global_futex_slot() {
+    kernel_core::syscall::dec_futex_active_buckets();
+    FUTEX_TABLE_LEN.fetch_sub(1, Ordering::SeqCst);
+}
+
+#[inline]
+fn count_space_buckets(space: usize) -> usize {
+    let mut count = 0usize;
+    for shard in &FUTEX_TABLE {
+        if shard.len.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let table = shard.map.lock();
+        count += table.range((space, 0)..=(space, usize::MAX)).count();
+    }
+    count
+}
+
+fn with_two_futex_shards<R>(
+    key1: FutexKey,
+    key2: FutexKey,
+    lookup_second: bool,
+    f: impl FnOnce(Option<FutexBucketRef>, Option<FutexBucketRef>) -> R,
+) -> R {
+    let i1 = futex_shard_index(key1);
+    if !lookup_second {
+        let s1 = FUTEX_TABLE[i1].map.lock();
+        let b1 = s1.get(&key1).cloned();
+        return f(b1, None);
+    }
+    let i2 = futex_shard_index(key2);
+    if i1 == i2 {
+        let s = FUTEX_TABLE[i1].map.lock();
+        let b1 = s.get(&key1).cloned();
+        let b2 = s.get(&key2).cloned();
+        f(b1, b2)
+    } else if i1 < i2 {
+        let s1 = FUTEX_TABLE[i1].map.lock();
+        let s2 = FUTEX_TABLE[i2].map.lock();
+        let b1 = s1.get(&key1).cloned();
+        let b2 = s2.get(&key2).cloned();
+        f(b1, b2)
+    } else {
+        let s2 = FUTEX_TABLE[i2].map.lock();
+        let s1 = FUTEX_TABLE[i1].map.lock();
+        let b1 = s1.get(&key1).cloned();
+        let b2 = s2.get(&key2).cloned();
+        f(b1, b2)
+    }
+}
+
+#[inline]
+#[cfg(test)]
 fn set_futex_table_len(len: usize) {
     FUTEX_TABLE_LEN.store(len, Ordering::SeqCst);
     kernel_core::syscall::set_futex_active_buckets(len);
@@ -1010,7 +1130,11 @@ fn lookup_bucket(key: FutexKey) -> Option<FutexBucketRef> {
     if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
         return None;
     }
-    let table = FUTEX_TABLE.lock();
+    let shard = &FUTEX_TABLE[futex_shard_index(key)];
+    if shard.len.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let table = shard.map.lock();
     table.get(&key).cloned()
 }
 
@@ -1092,6 +1216,12 @@ fn requeue_locked(
         FUTEX_BITSET_MATCH_ANY,
         deferred,
     );
+    // If `nr_wake` stopped early because the 64-entry deferred-wake batch
+    // filled, return immediately so the caller flushes wakes and finishes
+    // `nr_wake` BEFORE requeuing subsequent waiters to `target`.
+    if woken < nr_wake && deferred.is_full() {
+        return (woken, 0);
+    }
     let mut requeued = 0;
     while requeued < nr_requeue {
         let Some(&record) = source.waiters.front() else {
@@ -1222,6 +1352,8 @@ const EMPTY_FUTEX_PREPARE_GATE: FutexPrepareGateSlot = FutexPrepareGateSlot {
 
 static FUTEX_PREPARE_GATES: Mutex<[FutexPrepareGateSlot; FUTEX_PREPARE_GATE_COUNT]> =
     Mutex::new([EMPTY_FUTEX_PREPARE_GATE; FUTEX_PREPARE_GATE_COUNT]);
+static FUTEX_PREPARE_GATE_HINT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 struct FutexPreparePermit {
     gate: usize,
@@ -1250,13 +1382,25 @@ const FUTEX_PREPARE_SIBLING_MAX_YIELDS: usize = 1 << 16;
 impl FutexPreparePermit {
     fn try_claim(space: usize) -> FutexGateClaim {
         let mut gates = FUTEX_PREPARE_GATES.lock();
-        if gates.iter().any(|slot| slot.busy && slot.space == space) {
-            return FutexGateClaim::SameTgidBusy;
+        let len = gates.len();
+        let start = FUTEX_PREPARE_GATE_HINT.load(Ordering::Relaxed) % len;
+        let mut free_idx: Option<usize> = None;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &gates[idx];
+            if slot.busy {
+                if slot.space == space {
+                    return FutexGateClaim::SameTgidBusy;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
         }
-        let Some((gate, slot)) = gates.iter_mut().enumerate().find(|(_, slot)| !slot.busy) else {
+        let Some(gate) = free_idx else {
             return FutexGateClaim::RegistryFull;
         };
-        *slot = FutexPrepareGateSlot { space, busy: true };
+        gates[gate] = FutexPrepareGateSlot { space, busy: true };
+        FUTEX_PREPARE_GATE_HINT.store((gate + 1) % len, Ordering::Relaxed);
         FutexGateClaim::Claimed(Self { gate, space })
     }
 
@@ -1362,6 +1506,7 @@ impl Drop for FutexPreparePermit {
             "RF180-47 futex preparation permit identity mismatch"
         );
         *slot = EMPTY_FUTEX_PREPARE_GATE;
+        FUTEX_PREPARE_GATE_HINT.store(self.gate, Ordering::Relaxed);
     }
 }
 
@@ -1442,16 +1587,6 @@ fn get_or_create_live_bucket_fast_killable(
         PermitOrExisting::Existing(bucket) => Ok(bucket),
         PermitOrExisting::Permit(permit) => get_or_create_live_bucket(key, &permit, space_pin),
     }
-}
-
-lazy_static::lazy_static! {
-    /// 全局 Futex 表
-    ///
-    /// 以 (key space, vaddr) 为键（key space 是地址空间，见 [`FutexSpace`]），
-    /// 管理该地址上的等待队列。
-    /// 空队列会在唤醒后被清理，避免内存泄漏。
-    static ref FUTEX_TABLE: Mutex<AdmittedMap<FutexKey, FutexBucketRef>> =
-        Mutex::new(AdmittedMap::new(HeapClass::Futex));
 }
 
 fn prepare_futex_map_growth<K: Ord, V>(
@@ -1723,11 +1858,7 @@ fn mark_robust_futex(uaddr: usize, owner_tids: [u32; 2]) -> Result<bool, ()> {
 #[inline(never)]
 fn release_robust_futex(space: usize, uaddr: usize) {
     let key = (space, uaddr);
-    let bucket = {
-        let table = FUTEX_TABLE.lock();
-        table.get(&key).cloned()
-    };
-    let Some(bucket) = bucket else {
+    let Some(bucket) = lookup_bucket(key) else {
         // It is valid for a robust mutex to have no kernel bucket until a
         // waiter executes FUTEX_WAIT.  The OWNER_DIED bit in user memory is the
         // durable state for that case.
@@ -2410,8 +2541,12 @@ pub fn futex_waitv_with_keys(
         if let Some(q) = origin_queue {
             let _ = q.cancel_wait();
         }
-        let mut woken_idx: Option<usize> = None;
-        for (idx, key, bucket) in published {
+        // Phase 1: remove every still-in-place record from its published bucket
+        // FIRST so Phase 2's cross-bucket search for `origin` can never steal
+        // an unmoved sibling entry from another published bucket.
+        let mut missing_count = 0usize;
+        let mut first_missing_idx: Option<usize> = None;
+        for (idx, _key, bucket) in published {
             let removed_here = {
                 let mut b = bucket.lock();
                 b.waiter_count = b.waiter_count.saturating_sub(1);
@@ -2422,18 +2557,31 @@ pub fn futex_waitv_with_keys(
                     false
                 }
             };
-            if !removed_here && woken_idx.is_none() {
-                if wake_mark_is_set(pid) {
-                    woken_idx = Some(*idx);
-                } else if let Some((home_key, home)) = take_moved_record(key.0, record_pid) {
-                    cleanup_empty_bucket(home_key, &home);
-                } else {
-                    woken_idx = Some(*idx);
+            if !removed_here {
+                missing_count += 1;
+                if first_missing_idx.is_none() {
+                    first_missing_idx = Some(*idx);
                 }
             }
+        }
+        // Phase 2: drain ALL requeued records belonging to this wait (`origin`
+        // is `entries[0]`'s key for every entry in `futex_waitv`). Any remaining
+        // missing entries beyond `moved_count` were genuinely popped by a waker.
+        let mut moved_count = 0usize;
+        if missing_count > 0 {
+            while let Some((home_key, home)) = take_moved_record_for_origin(origin, record_pid) {
+                moved_count += 1;
+                cleanup_empty_bucket(home_key, &home);
+            }
+        }
+        for (_idx, key, bucket) in published {
             cleanup_empty_bucket(*key, bucket);
         }
-        woken_idx
+        if missing_count > moved_count {
+            first_missing_idx
+        } else {
+            None
+        }
     };
 
     let mut origin_queue: Option<FutexQueueRef> = None;
@@ -2444,9 +2592,10 @@ pub fn futex_waitv_with_keys(
         }
         let key: FutexKey = (entry_space.id, *key_addr);
         // If duplicate key appears in the waiter array, validate its expected
-        // value without inserting a second record for the same PID in one bucket.
+        // value (faulting in demand-paged/CoW pages) without inserting a second
+        // record for the same PID in one bucket.
         if published.as_slice().iter().any(|(_, k, _)| *k == key) {
-            match LockedUserWord(*user_uaddr).read() {
+            match read_user_u32(*user_uaddr) {
                 Ok(val) if val == *expected => continue,
                 Ok(_) => {
                     let woken = unwind_published(published.as_slice(), origin_queue.as_ref());
@@ -2812,32 +2961,72 @@ fn finish_plain_wait(
     taken_by_waker
 }
 
-/// Find and remove `pid`'s record in any bucket, checking `space` first and
-/// falling back across all spaces for cross-object shared requeues. A requeue
-/// moves records only while it holds `FUTEX_TABLE`, so this scan, under the
-/// same lock, cannot miss a record that is being moved.
+/// Find and remove `pid`'s record in any bucket, optionally filtering by exact
+/// origin key. Cross-shard requeues bump `FUTEX_REQUEUE_SEQ` while holding both
+/// shard locks, so retrying when the sequence changes guarantees a concurrent
+/// move can never be missed.
+fn take_moved_record_matching(
+    space: usize,
+    pid: u32,
+    expected_origin: Option<FutexKey>,
+) -> Option<(FutexKey, FutexBucketRef)> {
+    loop {
+        let seq_before = FUTEX_REQUEUE_SEQ.load(Ordering::Acquire);
+        if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
+            if FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) != seq_before {
+                continue;
+            }
+            return None;
+        }
+        // Pass 1: check `space` first for locality.
+        for shard in &FUTEX_TABLE {
+            if shard.len.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let table = shard.map.lock();
+            for (key, bucket) in table.range((space, 0)..=(space, usize::MAX)) {
+                let mut b = bucket.lock();
+                if let Some(index) = b.waiters.iter().position(|r| {
+                    r.pid == pid && expected_origin.is_none_or(|orig| r.sleep_origin(*key) == orig)
+                }) {
+                    b.waiters.remove_retaining_capacity(index);
+                    drop(b);
+                    return Some((*key, bucket.clone()));
+                }
+            }
+        }
+        // Pass 2: cross-space fallback for cross-object shared requeues.
+        for shard in &FUTEX_TABLE {
+            if shard.len.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let table = shard.map.lock();
+            for (key, bucket) in table.iter() {
+                if key.0 == space {
+                    continue;
+                }
+                let mut b = bucket.lock();
+                if let Some(index) = b.waiters.iter().position(|r| {
+                    r.pid == pid && expected_origin.is_none_or(|orig| r.sleep_origin(*key) == orig)
+                }) {
+                    b.waiters.remove_retaining_capacity(index);
+                    drop(b);
+                    return Some((*key, bucket.clone()));
+                }
+            }
+        }
+        if FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) == seq_before {
+            return None;
+        }
+    }
+}
+
 fn take_moved_record(space: usize, pid: u32) -> Option<(FutexKey, FutexBucketRef)> {
-    let table = FUTEX_TABLE.lock();
-    for (key, bucket) in table.range((space, 0)..=(space, usize::MAX)) {
-        let mut b = bucket.lock();
-        if let Some(index) = b.record_position(pid) {
-            b.waiters.remove_retaining_capacity(index);
-            drop(b);
-            return Some((*key, bucket.clone()));
-        }
-    }
-    for (key, bucket) in table.iter() {
-        if key.0 == space {
-            continue;
-        }
-        let mut b = bucket.lock();
-        if let Some(index) = b.record_position(pid) {
-            b.waiters.remove_retaining_capacity(index);
-            drop(b);
-            return Some((*key, bucket.clone()));
-        }
-    }
-    None
+    take_moved_record_matching(space, pid, None)
+}
+
+fn take_moved_record_for_origin(origin: FutexKey, pid: u32) -> Option<(FutexKey, FutexBucketRef)> {
+    take_moved_record_matching(origin.0, pid, Some(origin))
 }
 
 /// FUTEX_WAKE 操作
@@ -2957,7 +3146,7 @@ pub fn futex_requeue_with_keys(
     compare: Option<u32>,
 ) -> Result<usize, FutexError> {
     enum Step {
-        Done(Result<usize, FutexError>),
+        Done(Result<(usize, usize, bool), FutexError>),
         NoSource,
         Retry,
     }
@@ -2967,11 +3156,11 @@ pub fn futex_requeue_with_keys(
     if key1 == key2 {
         return requeue_same_key(key1, user_uaddr1, nr_wake, nr_requeue, compare);
     }
-    // Waiter records encode their full `(space_id, addr)` origin key, so
-    // requeues across distinct key spaces (e.g. two shared mappings or mixed
-    // private/shared futexes) wake through the exact origin bucket.
-    let effective_requeue = nr_requeue;
 
+    let mut rem_wake = nr_wake;
+    let mut rem_requeue = nr_requeue;
+    let mut cur_compare = compare;
+    let mut total_handled = 0usize;
     let mut attempt = 0;
     let mut faults = 0;
     loop {
@@ -2979,8 +3168,8 @@ pub fn futex_requeue_with_keys(
         // waiters will move, make sure the target bucket and room for them
         // exist. Failure is not an error: unmoved waiters are woken instead.
         let queued = lookup_bucket(key1).map_or(0, |bucket| bucket.lock().waiters.len());
-        let wanted = effective_requeue
-            .min(queued.saturating_sub(nr_wake))
+        let wanted = rem_requeue
+            .min(queued.saturating_sub(rem_wake))
             .min(MAX_FUTEX_WAITERS_PER_BUCKET);
         let (created, mut prepared) = if wanted > 0 {
             prepare_requeue_target(space2, key2, wanted)
@@ -2988,55 +3177,83 @@ pub fn futex_requeue_with_keys(
             (None, None)
         };
 
-        // Phase 2: FUTEX_TABLE is held across the move so a waiter looking
-        // for its moved record (take_moved_record) never misses it.
+        // Phase 2: lock both shards in ascending shard order across the move
+        // and bump `FUTEX_REQUEUE_SEQ` before releasing so `take_moved_record`
+        // never misses an in-flight cross-shard move.
         let mut retired = None;
         let mut deferred = FutexDeferredWakes::new();
-        let source: Option<FutexBucketRef>;
-        let target: Option<FutexBucketRef>;
-        let step = {
-            let table = FUTEX_TABLE.lock();
-            source = table.get(&key1).cloned();
-            target = if effective_requeue > 0 {
-                table.get(&key2).cloned()
-            } else {
-                None
-            };
+        let mut source: Option<FutexBucketRef> = None;
+        let mut target: Option<FutexBucketRef> = None;
+        let step = with_two_futex_shards(key1, key2, rem_requeue > 0, |src_opt, tgt_opt| {
+            source = src_opt;
+            target = tgt_opt;
             match source.as_ref() {
                 None => Step::NoSource,
-                // The target created above was reaped before the table lock
-                // was taken: create it again instead of waking the waiters.
+                // The target created above was reaped before the shard locks
+                // were taken: create it again instead of waking the waiters.
                 Some(_) if created.is_some() && target.is_none() => Step::Retry,
-                Some(source) => match requeue_pass(
-                    key1,
-                    user_uaddr1,
-                    key2,
-                    source,
-                    target.as_ref(),
-                    nr_wake,
-                    effective_requeue,
-                    wanted,
-                    compare,
-                    &mut prepared,
-                    &mut retired,
-                    &mut deferred,
-                ) {
-                    Ok(None) => Step::Retry,
-                    Ok(Some(count)) => Step::Done(Ok(count)),
-                    Err(error) => Step::Done(Err(error)),
-                },
+                Some(source) => {
+                    let res = requeue_pass(
+                        key1,
+                        user_uaddr1,
+                        key2,
+                        source,
+                        target.as_ref(),
+                        rem_wake,
+                        rem_requeue,
+                        wanted,
+                        cur_compare,
+                        &mut prepared,
+                        &mut retired,
+                        &mut deferred,
+                    );
+                    if let Ok(Some((_, requeued, _))) = res {
+                        if requeued > 0 {
+                            FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (futex requeue seqlock)
+                        }
+                    }
+                    match res {
+                        Ok(None) => Step::Retry,
+                        Ok(Some(counts)) => Step::Done(Ok(counts)),
+                        Err(error) => Step::Done(Err(error)),
+                    }
+                }
             }
-        };
+        });
         drop(retired);
         drop(prepared);
         drop(created);
-        let result = match step {
+        match step {
             Step::Retry if attempt < FUTEX_REVALIDATE_RETRIES => {
                 attempt += 1;
                 continue;
             }
-            Step::Retry => Err(FutexError::TooManyBuckets),
-            Step::NoSource => check_requeue_compare_unlocked(user_uaddr1, compare).map(|()| 0),
+            Step::Retry => {
+                deferred.run();
+                if let Some(source) = source.as_ref() {
+                    cleanup_empty_bucket(key1, source);
+                }
+                if let Some(target) = target.as_ref() {
+                    cleanup_empty_bucket(key2, target);
+                }
+                return if total_handled > 0 {
+                    Ok(total_handled)
+                } else {
+                    Err(FutexError::TooManyBuckets)
+                };
+            }
+            Step::NoSource => {
+                let res = if total_handled > 0 {
+                    Ok(total_handled)
+                } else {
+                    check_requeue_compare_unlocked(user_uaddr1, cur_compare).map(|()| 0)
+                };
+                deferred.run();
+                if let Some(target) = target.as_ref() {
+                    cleanup_empty_bucket(key2, target);
+                }
+                return res;
+            }
             // PI review D2-1: the compare faulted under the locks
             // (nothing moved). Fault the word in and start over.
             Step::Done(Err(FutexError::WordFault)) if faults < FUTEX_REVALIDATE_RETRIES => {
@@ -3050,17 +3267,48 @@ pub fn futex_requeue_with_keys(
                 fault_in_word(user_uaddr1, false)?;
                 continue;
             }
-            Step::Done(Err(FutexError::WordFault)) => Err(FutexError::Fault),
-            Step::Done(result) => result,
-        };
-        deferred.run();
-        if let Some(source) = source.as_ref() {
-            cleanup_empty_bucket(key1, source);
+            Step::Done(Err(FutexError::WordFault)) => {
+                deferred.run();
+                if let Some(source) = source.as_ref() {
+                    cleanup_empty_bucket(key1, source);
+                }
+                if let Some(target) = target.as_ref() {
+                    cleanup_empty_bucket(key2, target);
+                }
+                return Err(FutexError::Fault);
+            }
+            Step::Done(Err(err)) => {
+                deferred.run();
+                if let Some(source) = source.as_ref() {
+                    cleanup_empty_bucket(key1, source);
+                }
+                if let Some(target) = target.as_ref() {
+                    cleanup_empty_bucket(key2, target);
+                }
+                return Err(err);
+            }
+            Step::Done(Ok((woken, requeued, deferred_full))) => {
+                deferred.run();
+                total_handled = total_handled.saturating_add(woken.saturating_add(requeued));
+                rem_wake = rem_wake.saturating_sub(woken);
+                rem_requeue = rem_requeue.saturating_sub(requeued);
+                // When the 64-entry deferred-wake batch filled with remaining
+                // work, continue in another locked batch (without re-checking
+                // compare) instead of truncating at 64 foreign waiters.
+                if deferred_full && (rem_wake > 0 || rem_requeue > 0) {
+                    cur_compare = None;
+                    attempt = 0;
+                    continue;
+                }
+                if let Some(source) = source.as_ref() {
+                    cleanup_empty_bucket(key1, source);
+                }
+                if let Some(target) = target.as_ref() {
+                    cleanup_empty_bucket(key2, target);
+                }
+                return Ok(total_handled);
+            }
         }
-        if let Some(target) = target.as_ref() {
-            cleanup_empty_bucket(key2, target);
-        }
-        return result;
     }
 }
 
@@ -3107,7 +3355,7 @@ fn requeue_pass(
     prepared: &mut Option<PreparedWaiterList>,
     retired: &mut Option<RetiredWaiterList>,
     deferred: &mut FutexDeferredWakes,
-) -> Result<Option<usize>, FutexError> {
+) -> Result<Option<(usize, usize, bool)>, FutexError> {
     let (mut src, mut tgt) = match target {
         Some(target) if key2 < key1 => {
             let tgt = target.lock();
@@ -3142,7 +3390,7 @@ fn requeue_pass(
         nr_requeue,
         deferred,
     );
-    Ok(Some(woken + requeued))
+    Ok(Some((woken, requeued, deferred.is_full())))
 }
 
 /// Requeue onto the same futex: Linux counts the waiters it would move, and
@@ -3154,36 +3402,65 @@ fn requeue_same_key(
     nr_requeue: usize,
     compare: Option<u32>,
 ) -> Result<usize, FutexError> {
-    for _ in 0..FUTEX_REVALIDATE_RETRIES {
+    let mut rem_wake = nr_wake;
+    let mut cur_compare = compare;
+    let mut total_woken = 0usize;
+    let mut faults = 0usize;
+    loop {
         let Some(bucket) = lookup_bucket(key) else {
-            return check_requeue_compare_unlocked(user_uaddr, compare).map(|()| 0);
+            return if total_woken > 0 {
+                Ok(total_woken)
+            } else {
+                check_requeue_compare_unlocked(user_uaddr, cur_compare).map(|()| 0)
+            };
         };
         let mut deferred = FutexDeferredWakes::new();
         let result = {
             let mut b = bucket.lock();
-            check_requeue_compare(user_uaddr, compare).and_then(|()| {
+            check_requeue_compare(user_uaddr, cur_compare).and_then(|()| {
                 if plain_op_refused(&b) {
                     return Err(FutexError::InvalidOperation);
                 }
                 let woken = take_waiters_locked(
                     &mut b,
                     key,
-                    nr_wake,
+                    rem_wake,
                     FUTEX_BITSET_MATCH_ANY,
                     &mut deferred,
                 );
-                Ok(woken + nr_requeue.min(b.waiters.len()))
+                let deferred_full = deferred.is_full();
+                let remaining_waiters = b.waiters.len();
+                Ok((woken, deferred_full, remaining_waiters))
             })
         };
         deferred.run();
-        cleanup_empty_bucket(key, &bucket);
-        if result != Err(FutexError::WordFault) {
-            return result;
+        match result {
+            Ok((woken, deferred_full, remaining_waiters)) => {
+                total_woken = total_woken.saturating_add(woken);
+                rem_wake = rem_wake.saturating_sub(woken);
+                if deferred_full && rem_wake > 0 && remaining_waiters > 0 {
+                    cur_compare = None;
+                    continue;
+                }
+                cleanup_empty_bucket(key, &bucket);
+                return Ok(total_woken.saturating_add(nr_requeue.min(remaining_waiters)));
+            }
+            Err(FutexError::WordFault) if faults < FUTEX_REVALIDATE_RETRIES => {
+                faults += 1;
+                cleanup_empty_bucket(key, &bucket);
+                // PI review D2-1: fault the word in with the lock dropped.
+                fault_in_word(user_uaddr, false)?;
+            }
+            Err(FutexError::WordFault) => {
+                cleanup_empty_bucket(key, &bucket);
+                return Err(FutexError::Fault);
+            }
+            Err(err) => {
+                cleanup_empty_bucket(key, &bucket);
+                return Err(err);
+            }
         }
-        // PI review D2-1: fault the word in with the lock dropped.
-        fault_in_word(user_uaddr, false)?;
     }
-    Err(FutexError::Fault)
 }
 
 /// CMP_REQUEUE: `*uaddr` must still equal the expected value. The caller
@@ -4843,55 +5120,74 @@ pub fn futex_cmp_requeue_pi_with_keys(
             (None, None)
         };
 
-        // Phase 2: FUTEX_TABLE is held across the move, so a waiter that
-        // looks for itself on the target never misses an entry in flight.
+        // Phase 2: lock both shards in ascending shard order across the move,
+        // and bump `FUTEX_REQUEUE_SEQ` before releasing so a waiter looking for
+        // itself on the target never misses an entry in flight.
         let mut retired = None;
         let mut deferred = FutexDeferredWakes::new();
-        let source: Option<FutexBucketRef>;
-        let target: Option<FutexBucketRef>;
-        let step = {
-            let table = FUTEX_TABLE.lock();
-            source = table.get(&key1).cloned();
-            target = table.get(&key2).cloned();
+        let mut source: Option<FutexBucketRef> = None;
+        let mut target: Option<FutexBucketRef> = None;
+        let step = with_two_futex_shards(key1, key2, true, |src_opt, tgt_opt| {
+            source = src_opt;
+            target = tgt_opt;
             match source.as_ref() {
                 None => RequeuePiStep::Done(
                     check_requeue_compare(user_uaddr1, Some(expected)).map(|()| 0),
                 ),
-                Some(source) => cmp_requeue_pi_pass(
-                    (key1, user_uaddr1, source),
-                    (key2, user_uaddr2, target.as_ref()),
-                    space2.shared_backing,
-                    nr_requeue,
-                    expected,
-                    (named, resolved),
-                    &mut prepared,
-                    &mut retired,
-                    &mut deferred,
-                ),
+                Some(source) => {
+                    let step = cmp_requeue_pi_pass(
+                        (key1, user_uaddr1, source),
+                        (key2, user_uaddr2, target.as_ref()),
+                        space2.shared_backing,
+                        nr_requeue,
+                        expected,
+                        (named, resolved),
+                        &mut prepared,
+                        &mut retired,
+                        &mut deferred,
+                    );
+                    if matches!(
+                        step,
+                        RequeuePiStep::Done(Ok(n)) if n > 0
+                    ) || matches!(step, RequeuePiStep::Continue { .. })
+                    {
+                        FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (futex requeue-pi seqlock)
+                    }
+                    step
+                }
             }
-        };
+        });
         drop(retired);
         drop(prepared);
         drop(created);
-        let result = match step {
+        let (result, mut cont_handled, mut cont_remaining) = match step {
             // PI review D2-1: a word faulted under the locks before
             // anything moved. Fault both in with no lock held and retry.
-            RequeuePiStep::Done(Err(FutexError::WordFault)) => fault_in_word(user_uaddr1, false)
-                .and_then(|()| fault_in_word(user_uaddr2, true))
+            RequeuePiStep::Done(Err(FutexError::WordFault)) => (
+                fault_in_word(user_uaddr1, false)
+                    .and_then(|()| fault_in_word(user_uaddr2, true))
+                    .err()
+                    .map(Err),
+                0usize,
+                0usize,
+            ),
+            RequeuePiStep::Done(result) => (Some(result), 0usize, 0usize),
+            RequeuePiStep::Continue { handled, remaining } => (None, handled, remaining),
+            RequeuePiStep::Retry => (None, 0usize, 0usize),
+            RequeuePiStep::OwnerExiting(owner, generation) => (
+                wait_for_pi_owner_exit(
+                    owner,
+                    generation,
+                    key2,
+                    space2.shared_backing,
+                    caller.pid,
+                    None,
+                )
                 .err()
                 .map(Err),
-            RequeuePiStep::Done(result) => Some(result),
-            RequeuePiStep::Retry => None,
-            RequeuePiStep::OwnerExiting(owner, generation) => wait_for_pi_owner_exit(
-                owner,
-                generation,
-                key2,
-                space2.shared_backing,
-                caller.pid,
-                None,
-            )
-            .err()
-            .map(Err),
+                0usize,
+                0usize,
+            ),
         };
         if let Some(target) = target.as_ref() {
             // The new owner (or the existing one) gets the requeued
@@ -4899,6 +5195,92 @@ pub fn futex_cmp_requeue_pi_with_keys(
             refresh_pi_boosts(key2, target, None);
         }
         deferred.run();
+        if cont_remaining > 0 {
+            // Drain any remaining requeue-PI waiters across bounded 64-wake
+            // continuation passes without overflowing `FutexDeferredWakes` or
+            // re-checking `expected` / re-acquiring the top waiter.
+            let mut cont_err: Option<FutexError> = None;
+            let mut last_cont_src: Option<FutexBucketRef> = None;
+            let mut last_cont_tgt: Option<FutexBucketRef> = None;
+            while cont_remaining > 0 {
+                let mut cont_deferred = FutexDeferredWakes::new();
+                let mut cont_src: Option<FutexBucketRef> = None;
+                let mut cont_tgt: Option<FutexBucketRef> = None;
+                let move_res = with_two_futex_shards(key1, key2, true, |src_opt, tgt_opt| {
+                    cont_src = src_opt;
+                    cont_tgt = tgt_opt;
+                    let (Some(src_ref), Some(tgt_ref)) = (cont_src.as_ref(), cont_tgt.as_ref())
+                    else {
+                        return Ok((0usize, false));
+                    };
+                    let (mut src, mut tgt) = if key2 < key1 {
+                        let tgt = tgt_ref.lock();
+                        (src_ref.lock(), tgt)
+                    } else {
+                        let src = src_ref.lock();
+                        (src, tgt_ref.lock())
+                    };
+                    let mut lookup = |pid: ProcessId, requeued: bool| {
+                        requeue_pi_waiter_info(pid, key2, requeued)
+                    };
+                    let moved = requeue_pi_move_locked(
+                        &mut src,
+                        key1,
+                        &mut tgt,
+                        key2,
+                        cont_remaining,
+                        &mut lookup,
+                        &mut cont_deferred,
+                    );
+                    tgt.settle_pi_state();
+                    if let Ok(n) = moved {
+                        if n > 0 {
+                            FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (futex requeue-pi seqlock)
+                        }
+                    }
+                    moved.map(|n| (n, cont_deferred.is_full()))
+                });
+                if let Some(t) = cont_tgt.as_ref() {
+                    refresh_pi_boosts(key2, t, None);
+                }
+                cont_deferred.run();
+                if cont_src.is_some() {
+                    last_cont_src = cont_src;
+                }
+                if cont_tgt.is_some() {
+                    last_cont_tgt = cont_tgt;
+                }
+                match move_res {
+                    Ok((moved, deferred_full)) => {
+                        cont_handled = cont_handled.saturating_add(moved);
+                        cont_remaining = cont_remaining.saturating_sub(moved);
+                        if !deferred_full || moved == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        cont_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(source) = source.as_ref() {
+                cleanup_empty_bucket(key1, source);
+            }
+            if let Some(last_src) = last_cont_src.as_ref() {
+                cleanup_empty_bucket(key1, last_src);
+            }
+            if let Some(target) = target.as_ref() {
+                cleanup_empty_bucket(key2, target);
+            }
+            if let Some(last_tgt) = last_cont_tgt.as_ref() {
+                cleanup_empty_bucket(key2, last_tgt);
+            }
+            return match cont_err {
+                Some(e) => Err(e),
+                None => Ok(cont_handled),
+            };
+        }
         if let Some(source) = source.as_ref() {
             cleanup_empty_bucket(key1, source);
         }
@@ -4914,6 +5296,7 @@ pub fn futex_cmp_requeue_pi_with_keys(
 
 enum RequeuePiStep {
     Done(Result<usize, FutexError>),
+    Continue { handled: usize, remaining: usize },
     Retry,
     OwnerExiting(ProcessId, u64),
 }
@@ -5093,7 +5476,15 @@ fn requeue_pi_locked(
         nr_requeue.saturating_add(1)
     };
     let moved = requeue_pi_move_locked(src, key1, tgt, key2, limit, info, deferred);
-    RequeuePiStep::Done(moved.map(|requeued| usize::from(acquired) + requeued))
+    match moved {
+        Ok(requeued) if requeued < limit && deferred.is_full() && !src.waiters.is_empty() => {
+            RequeuePiStep::Continue {
+                handled: usize::from(acquired) + requeued,
+                remaining: limit.saturating_sub(requeued),
+            }
+        }
+        other => RequeuePiStep::Done(other.map(|requeued| usize::from(acquired) + requeued)),
+    }
 }
 
 /// The top waiter of a requeue-PI source: its oldest record, which must be
@@ -5154,17 +5545,23 @@ fn requeue_pi_move_locked(
         if record.requeue_pi_target() != Some(key2) {
             return Err(FutexError::InvalidOperation);
         }
-        src.waiters.pop_front_retaining_capacity();
         let pid = record.pid as ProcessId;
-        if tgt.pi_owner.is_some_and(|owner| owner.pid == pid) {
+        let is_owner_deadlock = tgt.pi_owner.is_some_and(|owner| owner.pid == pid);
+        let fits = tgt.pi_owner.is_some()
+            && tgt.pi_waiters.len() < MAX_FUTEX_WAITERS_PER_BUCKET
+            && tgt.pi_waiters.len() < tgt.pi_waiters.capacity();
+        // Never pop a record that would push into a full `FutexDeferredWakes`
+        // buffer; leave it queued so the caller flushes wakes and continues.
+        if (is_owner_deadlock || !fits) && deferred.is_full() {
+            break;
+        }
+        src.waiters.pop_front_retaining_capacity();
+        if is_owner_deadlock {
             // It owns the PI futex: Linux wakes it with EDEADLK and stops.
             PI_DEADLOCK_MARKS.set(pid);
             defer_requeue_pi_wake(pid, key1, deferred);
             return Err(FutexError::Deadlock);
         }
-        let fits = tgt.pi_owner.is_some()
-            && tgt.pi_waiters.len() < MAX_FUTEX_WAITERS_PER_BUCKET
-            && tgt.pi_waiters.len() < tgt.pi_waiters.capacity();
         let Some((tid, priority)) = info(pid, fits) else {
             // Died inside the wait: drop the stale record.
             continue;
@@ -5216,16 +5613,26 @@ fn requeue_pi_move_locked(
 ///
 /// Now we clean up waiter entries first, before handling owner cleanup.
 fn next_bucket(after: Option<FutexKey>) -> Option<(FutexKey, FutexBucketRef)> {
-    let table = FUTEX_TABLE.lock();
+    if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
     let lower = match after {
         Some(key) => Bound::Excluded(key),
         None => Bound::Unbounded,
     };
-    let next = table
-        .range((lower, Bound::Unbounded))
-        .next()
-        .map(|(key, bucket)| (*key, bucket.clone()));
-    next
+    let mut best: Option<(FutexKey, FutexBucketRef)> = None;
+    for shard in &FUTEX_TABLE {
+        if shard.len.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let table = shard.map.lock();
+        if let Some((&key, bucket)) = table.range((lower, Bound::Unbounded)).next() {
+            if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+                best = Some((key, bucket.clone()));
+            }
+        };
+    }
+    best
 }
 
 /// unlink one bucket whose address space is gone, without a key
@@ -5233,30 +5640,45 @@ fn next_bucket(after: Option<FutexKey>) -> Option<(FutexKey, FutexBucketRef)> {
 /// established table->bucket lock order. Its records belong to tasks that no
 /// longer exist and go with it.
 fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
-    let (queue, removed, retired, retired_records) = {
-        let mut table = FUTEX_TABLE.lock();
-        let key = table
-            .iter()
-            .find(|(_, bucket)| bucket.lock().space_is_dead())
-            .map(|(key, _)| *key)?;
-        let (queue, retired_records) = {
-            let bucket = table
-                .get(&key)
-                .expect("RF180-47 selected futex bucket disappeared under table lock");
-            let mut bucket = bucket.lock();
-            bucket.unlinked = true;
-            bucket.waiters.clear_retaining_capacity();
-            (bucket.queue.clone(), bucket.waiters.take_empty_capacity())
+    if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    for shard in &FUTEX_TABLE {
+        if shard.len.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let (queue, removed, retired, retired_records) = {
+            let mut table = shard.map.lock();
+            let Some(key) = table
+                .iter()
+                .find(|(_, bucket)| bucket.lock().space_is_dead())
+                .map(|(key, _)| *key)
+            else {
+                continue;
+            };
+            let (queue, retired_records) = {
+                let bucket = table
+                    .get(&key)
+                    .expect("RF180-47 selected futex bucket disappeared under table lock");
+                let mut bucket = bucket.lock();
+                bucket.unlinked = true;
+                bucket.waiters.clear_retaining_capacity();
+                (bucket.queue.clone(), bucket.waiters.take_empty_capacity())
+            };
+            let removed = table.remove_retaining_capacity(&key);
+            shard.len.store(table.len(), Ordering::Release);
+            if removed.is_some() {
+                release_global_futex_slot();
+            }
+            let retired = table.take_empty_capacity();
+            (queue, removed, retired, retired_records)
         };
-        let removed = table.remove_retaining_capacity(&key);
-        set_futex_table_len(table.len());
-        let retired = table.take_empty_capacity();
-        (queue, removed, retired, retired_records)
-    };
-    drop(retired_records);
-    drop(retired);
-    drop(removed);
-    Some(queue)
+        drop(retired_records);
+        drop(retired);
+        drop(removed);
+        return Some(queue);
+    }
+    None
 }
 
 /// generation-bound process futex cleanup.
@@ -5386,6 +5808,7 @@ enum FutexBucketPublish {
     Limit,
 }
 
+#[cfg(test)]
 fn publish_futex_bucket_candidate(
     table: &Mutex<AdmittedMap<FutexKey, FutexBucketRef>>,
     key: FutexKey,
@@ -5443,23 +5866,92 @@ fn publish_futex_bucket_candidate(
     }
 }
 
+fn publish_futex_bucket_candidate_sharded(
+    shard: &FutexTableShard,
+    key: FutexKey,
+    space_live_before_lock: usize,
+    candidate: &mut Option<FutexBucketRef>,
+    prepared: &mut Option<PreparedFutexTableCapacity>,
+    retired: &mut Option<RetiredFutexTableCapacity>,
+) -> FutexBucketPublish {
+    let mut table = shard.map.lock();
+    if let Some(existing) = table.get(&key) {
+        return FutexBucketPublish::Ready(existing.clone());
+    }
+
+    if space_live_before_lock >= runtime_max_futex_buckets_per_space() {
+        return FutexBucketPublish::Limit;
+    }
+
+    // Validate capacity BEFORE reserving the global slot, and reserve the
+    // global slot BEFORE installing prepared backing into an empty shard so
+    // hitting the global cap never leaves empty backing pinned on a shard.
+    let need_backing = table.len() == table.capacity();
+    if need_backing {
+        let Some(backing) = prepared.as_ref() else {
+            return FutexBucketPublish::RetryCapacity;
+        };
+        if backing.class() != table.class() || backing.capacity() <= table.len() {
+            return FutexBucketPublish::RetryCapacity;
+        }
+    }
+
+    if !try_reserve_global_futex_slot(runtime_max_futex_buckets_global()) {
+        return FutexBucketPublish::Limit;
+    }
+
+    if need_backing {
+        let backing = prepared.take().expect("validated prepared futex backing");
+        debug_assert!(retired.is_none());
+        *retired = Some(
+            table
+                .install_prepared_deferred(backing)
+                .expect("RF180-47 futex table prepared-capacity invariant"),
+        );
+    }
+
+    let owner = candidate
+        .take()
+        .expect("futex bucket candidate consumed once");
+    FUTEX_EVER_PUBLISHED.store(true, Ordering::Release);
+    match table.insert_unique_reserved(key, owner) {
+        Ok(()) => {
+            shard.len.store(table.len(), Ordering::Release);
+            FutexBucketPublish::Ready(
+                table
+                    .get(&key)
+                    .expect("RF180-47 published futex bucket missing")
+                    .clone(),
+            )
+        }
+        Err((_key, owner)) => {
+            release_global_futex_slot();
+            *candidate = Some(owner);
+            FutexBucketPublish::RetryCapacity
+        }
+    }
+}
+
 fn get_or_create_bucket_with_permit(
     key: FutexKey,
     permit: &FutexPreparePermit,
     space_pin: Option<&FutexSpacePin>,
 ) -> Result<FutexBucketRef, FutexError> {
     debug_assert_eq!(permit.space, key.0);
-    {
-        let table = FUTEX_TABLE.lock();
+    let shard = &FUTEX_TABLE[futex_shard_index(key)];
+    if shard.len.load(Ordering::Acquire) > 0 {
+        let table = shard.map.lock();
         if let Some(bucket) = table.get(&key) {
             return Ok(bucket.clone());
         }
-        let space_live = table.range((key.0, 0)..=(key.0, usize::MAX)).count();
-        if table.len() >= runtime_max_futex_buckets_global()
-            || space_live >= runtime_max_futex_buckets_per_space()
-        {
-            return Err(FutexError::TooManyBuckets);
-        }
+    }
+    // `permit` serializes all creations for `key.0`, so summing per-space
+    // residency across shards outside the shard lock is an exact upper bound.
+    let space_live = count_space_buckets(key.0);
+    if FUTEX_TABLE_LEN.load(Ordering::SeqCst) >= runtime_max_futex_buckets_global()
+        || space_live >= runtime_max_futex_buckets_per_space()
+    {
+        return Err(FutexError::TooManyBuckets);
     }
 
     let queue = try_new_futex_arc(WaitQueue::new(HeapClass::Futex))?;
@@ -5470,14 +5962,15 @@ fn get_or_create_bucket_with_permit(
 
     for _ in 0..FUTEX_REVALIDATE_RETRIES {
         let (len, capacity) = {
-            let table = FUTEX_TABLE.lock();
+            let table = shard.map.lock();
             (table.len(), table.capacity())
         };
         let mut prepared = prepare_futex_map_growth::<FutexKey, FutexBucketRef>(len, capacity)?;
         let mut retired = None;
-        let outcome = publish_futex_bucket_candidate(
-            &FUTEX_TABLE,
+        let outcome = publish_futex_bucket_candidate_sharded(
+            shard,
             key,
+            space_live,
             &mut candidate,
             &mut prepared,
             &mut retired,
@@ -5515,10 +6008,11 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
     // unlinked==true and retries get_or_create_bucket for the live entry. (Previously this
     // took bucket-then-table with the table re-checked separately, leaving the stale-Arc
     // revival gap the audit found.)
+    let shard = &FUTEX_TABLE[futex_shard_index(key)];
     let mut removed = None;
     let mut retired = None;
     {
-        let mut table = FUTEX_TABLE.lock();
+        let mut table = shard.map.lock();
         if let Some(existing) = table.get(&key) {
             // 确保是同一个桶（防止竞态条件下移除新创建的桶）
             if Arc::ptr_eq(existing, bucket) {
@@ -5535,7 +6029,10 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
                     b.unlinked = true; // tombstone published atomically with the removal below
                     drop(b);
                     removed = table.remove_retaining_capacity(&key);
-                    set_futex_table_len(table.len());
+                    shard.len.store(table.len(), Ordering::Release);
+                    if removed.is_some() {
+                        release_global_futex_slot();
+                    }
                     retired = table.take_empty_capacity();
                 }
             }
@@ -5554,75 +6051,86 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
 /// bucket that a task is still attached to, or that holds a record or a PI
 /// waiter, is left in place. Returns how many were left (0 expected).
 ///
-/// Lock order FUTEX_TABLE -> bucket, one bucket per table-lock hold; the
+/// Lock order FUTEX_TABLE shard -> bucket, one bucket per shard-lock hold; the
 /// unlinked buckets and table backing are freed with no lock held, and no
 /// allocation is made. Call from process context with no futex lock held.
 pub fn futex_drop_space(space: usize) -> usize {
+    if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
+        return 0;
+    }
     let mut left = 0usize;
-    let mut after: Option<FutexKey> = None;
-    loop {
-        let lower = match after {
-            Some(key) => Bound::Excluded(key),
-            None => Bound::Included((space, 0)),
-        };
-        let (removed, retired, retired_records, retired_pi) = {
-            let mut table = FUTEX_TABLE.lock();
-            let Some((key, bucket)) = table
-                .range((lower, Bound::Included((space, usize::MAX))))
-                .next()
-                .map(|(key, bucket)| (*key, bucket.clone()))
-            else {
-                break;
+    for shard in &FUTEX_TABLE {
+        if shard.len.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut after: Option<FutexKey> = None;
+        loop {
+            let lower = match after {
+                Some(key) => Bound::Excluded(key),
+                None => Bound::Included((space, 0)),
             };
-            after = Some(key);
-            let unlinked = {
-                let mut b = bucket.lock();
-                let idle = b.waiter_count == 0
-                    && b.waiters.is_empty()
-                    && b.queue.is_empty()
-                    && b.pi_waiters.is_empty();
-                if idle {
-                    // The tombstone is published with the removal below, as
-                    // in cleanup_empty_bucket; a pending fixup or an owner
-                    // with no waiter left goes with the bucket.
-                    b.unlinked = true;
-                    b.pi_owner = None;
-                    Some((
-                        b.waiters.take_empty_capacity(),
-                        b.pi_waiters.take_empty_capacity(),
-                    ))
-                } else {
-                    None
+            let (removed, retired, retired_records, retired_pi) = {
+                let mut table = shard.map.lock();
+                let Some((key, bucket)) = table
+                    .range((lower, Bound::Included((space, usize::MAX))))
+                    .next()
+                    .map(|(key, bucket)| (*key, bucket.clone()))
+                else {
+                    break;
+                };
+                after = Some(key);
+                let unlinked = {
+                    let mut b = bucket.lock();
+                    let idle = b.waiter_count == 0
+                        && b.waiters.is_empty()
+                        && b.queue.is_empty()
+                        && b.pi_waiters.is_empty();
+                    if idle {
+                        // The tombstone is published with the removal below, as
+                        // in cleanup_empty_bucket; a pending fixup or an owner
+                        // with no waiter left goes with the bucket.
+                        b.unlinked = true;
+                        b.pi_owner = None;
+                        Some((
+                            b.waiters.take_empty_capacity(),
+                            b.pi_waiters.take_empty_capacity(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                match unlinked {
+                    Some((retired_records, retired_pi)) => {
+                        let removed = table.remove_retaining_capacity(&key);
+                        shard.len.store(table.len(), Ordering::Release);
+                        if removed.is_some() {
+                            release_global_futex_slot();
+                        }
+                        (
+                            removed,
+                            table.take_empty_capacity(),
+                            retired_records,
+                            retired_pi,
+                        )
+                    }
+                    None => {
+                        left += 1;
+                        (None, None, None, None)
+                    }
                 }
             };
-            match unlinked {
-                Some((retired_records, retired_pi)) => {
-                    let removed = table.remove_retaining_capacity(&key);
-                    set_futex_table_len(table.len());
-                    (
-                        removed,
-                        table.take_empty_capacity(),
-                        retired_records,
-                        retired_pi,
-                    )
-                }
-                None => {
-                    left += 1;
-                    (None, None, None, None)
-                }
-            }
-        };
-        drop(retired_records);
-        drop(retired_pi);
-        drop(retired);
-        drop(removed);
+            drop(retired_records);
+            drop(retired_pi);
+            drop(retired);
+            drop(removed);
+        }
     }
     left
 }
 
 /// 获取活跃的 futex 地址数量（调试用）
 pub fn active_futex_count() -> usize {
-    FUTEX_TABLE.lock().len()
+    FUTEX_TABLE_LEN.load(Ordering::Acquire)
 }
 
 /// FutexTable 类型别名（向后兼容）
@@ -5714,8 +6222,49 @@ enum PiHop {
 /// The chain has out-degree one (`waiting_on_futex`); a fixed owner
 /// bitmap bounds it and stops at a cycle. Nothing is allocated here except
 /// that boost room.
+/// Compact stack collector of PIDs whose effective priority changed during a
+/// PI boost refresh, flushed via `notify_sched_param_changed` strictly after
+/// all futex and PCB locks have been released (so Fair tasks boosted into RT
+/// are re-bucketed and their home CPU is armed).
+struct PiReschedTargets {
+    pids: [ProcessId; 32],
+    len: usize,
+    overflow: bool,
+}
+
+impl PiReschedTargets {
+    const fn new() -> Self {
+        Self {
+            pids: [0; 32],
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, pid: ProcessId) {
+        if self.pids[..self.len].contains(&pid) {
+            return;
+        }
+        if self.len < self.pids.len() {
+            self.pids[self.len] = pid;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn flush(&self) {
+        for &pid in &self.pids[..self.len] {
+            kernel_core::scheduler_hook::notify_sched_param_changed(pid);
+        }
+        if self.overflow || self.len > 0 {
+            request_resched_from_irq();
+        }
+    }
+}
+
 fn refresh_pi_boosts(key: FutexKey, bucket: &FutexBucketRef, previous: Option<ProcessId>) {
-    let mut resched = false;
+    let mut resched = PiReschedTargets::new();
     let mut previous_hop = PiHop::Done;
     let owner_hop = pi_boost_step(
         key,
@@ -5734,17 +6283,69 @@ fn refresh_pi_boosts(key: FutexKey, bucket: &FutexBucketRef, previous: Option<Pr
     if matches!(previous_hop, PiHop::Next { .. }) {
         walk_pi_chain(previous_hop, &mut resched);
     }
-    if resched {
-        request_resched_from_irq();
+    resched.flush();
+}
+
+/// Follow one wait edge of [`refresh_pi_boosts`] owner by owner. Uses a compact
+/// 256-byte inline visited buffer on the kernel stack for normal chains (<= 64
+/// hops) and spills to a cold fallible heap bitmap only for extraordinarily deep
+/// chains (> 64 hops), keeping the 16 KiB kernel stack safe while preserving full
+/// cycle detection up to `PID_MAX`.
+#[inline(never)]
+fn walk_pi_chain(mut next: PiHop, resched: &mut PiReschedTargets) {
+    const INLINE_VISITED_CAP: usize = 64;
+    let mut inline_visited = [0u32; INLINE_VISITED_CAP];
+    let mut steps = 0usize;
+    while let PiHop::Next {
+        waiter,
+        key: next_key,
+    } = next
+    {
+        if waiter == 0 || waiter > process::PID_MAX || steps == MAX_PI_CHAIN_DEPTH {
+            return;
+        }
+        let waiter_u32 = waiter as u32;
+        if inline_visited[..steps].contains(&waiter_u32) {
+            return;
+        }
+        if steps == INLINE_VISITED_CAP {
+            walk_pi_chain_deep(next, &inline_visited, resched);
+            return;
+        }
+        inline_visited[steps] = waiter_u32;
+        steps += 1;
+        let mut unused = PiHop::Done;
+        next = pi_boost_step(next_key, None, Some(waiter), None, &mut unused, resched);
     }
 }
 
-/// Follow one wait edge of [`refresh_pi_boosts`] owner by owner. Not inlined:
-/// each call holds a PID bitmap, and `refresh_pi_boosts` makes two.
+#[cold]
 #[inline(never)]
-fn walk_pi_chain(mut next: PiHop, resched: &mut bool) {
-    let mut visited_owners = [0u64; PI_VISITED_WORDS];
-    let mut steps = 0usize;
+fn walk_pi_chain_deep(
+    mut next: PiHop,
+    already_visited: &[u32; 64],
+    resched: &mut PiReschedTargets,
+) {
+    // Runs strictly outside all futex/PCB locks; fallibly allocate the full PID
+    // cycle bitmap under `HeapClass::Futex` admission rather than placing 4 KiB
+    // on the kernel stack or bypassing heap admission.
+    let mut visited_owners: mm::AdmittedVec<u64> = mm::AdmittedVec::new(HeapClass::Futex);
+    if visited_owners.try_reserve_exact(PI_VISITED_WORDS).is_err() {
+        return;
+    }
+    for _ in 0..PI_VISITED_WORDS {
+        if visited_owners.try_push(0).is_err() {
+            return;
+        }
+    }
+    let bitmap = visited_owners.as_mut_slice();
+    for &pid in already_visited {
+        let p = pid as usize;
+        if p > 0 && p <= process::PID_MAX {
+            bitmap[p / 64] |= 1u64 << (p % 64);
+        }
+    }
+    let mut steps = already_visited.len();
     while let PiHop::Next {
         waiter,
         key: next_key,
@@ -5754,12 +6355,10 @@ fn walk_pi_chain(mut next: PiHop, resched: &mut bool) {
             break;
         }
         let (word, bit) = (waiter / 64, 1u64 << (waiter % 64));
-        if visited_owners[word] & bit != 0 {
-            // A cyclic wait-for graph (an ABBA deadlock, which Linux refuses
-            // with EDEADLK): every owner on it has had the donation.
+        if bitmap[word] & bit != 0 {
             break;
         }
-        visited_owners[word] |= bit;
+        bitmap[word] |= bit;
         steps += 1;
         let mut unused = PiHop::Done;
         next = pi_boost_step(next_key, None, Some(waiter), None, &mut unused, resched);
@@ -5774,7 +6373,7 @@ fn pi_boost_step(
     from: Option<ProcessId>,
     previous: Option<ProcessId>,
     previous_hop: &mut PiHop,
-    resched: &mut bool,
+    resched: &mut PiReschedTargets,
 ) -> PiHop {
     let bucket = match bucket {
         Some(bucket) => bucket.clone(),
@@ -5810,7 +6409,7 @@ fn pi_boost_step_locked(
     from: Option<ProcessId>,
     previous: Option<ProcessId>,
     previous_hop: &mut PiHop,
-    resched: &mut bool,
+    resched: &mut PiReschedTargets,
 ) -> PiHop {
     if let Some(waiter) = from {
         let Some(entry) = b.pi_waiters.get_mut(&waiter) else {
@@ -5844,7 +6443,7 @@ fn set_pi_boost_locked(
     pid: ProcessId,
     key: FutexKey,
     donation: Option<Priority>,
-    resched: &mut bool,
+    resched: &mut PiReschedTargets,
 ) -> PiHop {
     let Some(proc_arc) = process::get_process(pid) else {
         return PiHop::Done;
@@ -5855,7 +6454,7 @@ fn set_pi_boost_locked(
     }
     // Room was checked above, so this cannot fail or allocate.
     if proc.try_update_pi_boost(key, donation).unwrap_or(false) {
-        *resched = true;
+        resched.push(pid);
     }
     match proc.get_waiting_on_futex() {
         Some(next) if next != key => PiHop::Next {
@@ -5913,6 +6512,7 @@ fn drop_pi_boost(pid: ProcessId, key: FutexKey) {
             .unwrap_or(false)
     });
     if changed {
+        kernel_core::scheduler_hook::notify_sched_param_changed(pid);
         request_resched_from_irq();
     }
 }
@@ -6019,7 +6619,6 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                 }
                 if table.iter().all(Option::is_none) {
                     table.clear_retaining_capacity();
-                    set_futex_table_len(0);
                     table.take_empty_capacity()
                 } else {
                     None
@@ -6324,11 +6923,7 @@ mod tests {
     }
 
     fn cleanup_global_test_bucket(key: FutexKey) {
-        let bucket = {
-            let table = FUTEX_TABLE.lock();
-            table.get(&key).cloned()
-        };
-        if let Some(bucket) = bucket {
+        if let Some(bucket) = lookup_bucket(key) {
             cleanup_empty_bucket(key, &bucket);
         }
     }
@@ -7003,7 +7598,7 @@ mod tests {
                 &mut retired,
                 &mut deferred
             ),
-            Ok(Some(1))
+            Ok(Some((0, 1, false)))
         );
         assert!(source.lock().waiters.is_empty());
         assert_eq!(target.lock().waiters.len(), 1);
@@ -8721,5 +9316,97 @@ mod tests {
             assert!(b.waiters.is_empty());
         }
         drain_test_bucket(&bucket);
+    }
+
+    #[test]
+    fn futex_pi_requeue_pi_move_stops_before_deferred_overflow() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        const SRC: FutexKey = (101, 0x1000);
+        const TGT: FutexKey = (101, 0x2000);
+        let total = FUTEX_DEFERRED_WAKES + 5;
+        let src = new_test_bucket();
+        let tgt = new_test_bucket();
+        {
+            let mut sb = src.lock();
+            sb.waiters
+                .try_reserve_exact(total)
+                .expect("reserve requeue-pi records");
+            for i in 0..total {
+                sb.waiters
+                    .push_back_reserved(FutexWaiterRecord::requeue_pi(TGT, 2000 + i as u32))
+                    .expect("push requeue-pi record");
+            }
+            // Target has a PI owner but zero PI-waiter capacity, so every waiter
+            // falls back to a deferred EAGAIN wake.
+            let mut tb = tgt.lock();
+            tb.pi_owner = Some(PiOwner {
+                pid: 999,
+                tid: 999,
+                fixup: false,
+            });
+            let mut info = |pid: ProcessId, _fits: bool| Some((pid as u32, 120));
+            let mut batch1 = FutexDeferredWakes::new();
+            let moved1 =
+                requeue_pi_move_locked(&mut sb, SRC, &mut tb, TGT, total, &mut info, &mut batch1)
+                    .expect("batch1 must not panic on >64 fallback wakes");
+            assert_eq!(moved1, FUTEX_DEFERRED_WAKES);
+            assert!(batch1.is_full());
+            assert_eq!(sb.waiters.len(), 5);
+
+            let mut batch2 = FutexDeferredWakes::new();
+            let moved2 =
+                requeue_pi_move_locked(&mut sb, SRC, &mut tb, TGT, 5, &mut info, &mut batch2)
+                    .expect("batch2 drains remaining waiters");
+            assert_eq!(moved2, 5);
+            assert!(!batch2.is_full());
+            assert!(sb.waiters.is_empty());
+            tb.pi_owner = None;
+        }
+        drain_test_bucket(&src);
+        drain_test_bucket(&tgt);
+        drop(src);
+        drop(tgt);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
+
+    #[test]
+    fn futex_parity_waitv_origin_take_moved_record_sharded() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        const SPACE: usize = 0x5050;
+        const ORIG_A: FutexKey = (SPACE, 0x1000);
+        const ORIG_B: FutexKey = (SPACE, 0x2000);
+        const DEST: FutexKey = (SPACE, 0x3000);
+        const PID: u32 = 4242;
+
+        let dest_bucket = get_or_create_bucket(DEST).expect("sharded dest bucket");
+        {
+            let mut b = dest_bucket.lock();
+            b.waiters
+                .try_reserve_exact(1)
+                .expect("reserve moved record");
+            b.waiters
+                .push_back_reserved(record(ORIG_B, PID, FUTEX_BITSET_MATCH_ANY))
+                .expect("push moved record");
+        }
+
+        // Looking up ORIG_A (which was woken, not moved) must NOT steal ORIG_B's moved record.
+        assert!(take_moved_record_for_origin(ORIG_A, PID).is_none());
+        // Looking up ORIG_B must find and remove it from DEST across sharded FUTEX_TABLE.
+        let (found_key, found_bucket) =
+            take_moved_record_for_origin(ORIG_B, PID).expect("ORIG_B moved record must be found");
+        assert_eq!(found_key, DEST);
+        assert!(Arc::ptr_eq(&found_bucket, &dest_bucket));
+        assert!(dest_bucket.lock().waiters.is_empty());
+
+        drain_test_bucket(&dest_bucket);
+        drop(found_bucket);
+        cleanup_empty_bucket(DEST, &dest_bucket);
+        drop(dest_bucket);
+        assert_eq!(active_futex_count(), 0);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
     }
 }

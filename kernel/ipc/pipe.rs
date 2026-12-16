@@ -1054,18 +1054,21 @@ impl Pipe {
             // can complete immediately.
             {
                 let mut inner = self.inner.lock();
-                if inner.len > 0 {
+                if inner.len > 0 && !inner.read_inflight {
                     let count = inner.read(dst);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    let eof_now = inner.len == 0 && self.writers.load(Ordering::Acquire) == 0;
                     drop(inner);
                     self.write_wait.wake_all();
                     self.notify_wait_key();
-                    if waited {
+                    if eof_now {
+                        self.read_wait.wake_all();
+                    } else if waited {
                         self.pass_on_read_wake();
                     }
                     return Ok(count);
                 }
-                if self.writers.load(Ordering::Acquire) == 0 {
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
                     return Ok(0);
                 }
                 if flags.nonblock {
@@ -1092,18 +1095,21 @@ impl Pipe {
                 .map_err(|_| PipeError::NoMemory)?;
             let arm = {
                 let mut inner = self.inner.lock();
-                if inner.len > 0 {
+                if inner.len > 0 && !inner.read_inflight {
                     let count = inner.read(dst);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    let eof_now = inner.len == 0 && self.writers.load(Ordering::Acquire) == 0;
                     drop(inner);
                     self.write_wait.wake_all();
                     self.notify_wait_key();
-                    if waited {
+                    if eof_now {
+                        self.read_wait.wake_all();
+                    } else if waited {
                         self.pass_on_read_wake();
                     }
                     return Ok(count);
                 }
-                if self.writers.load(Ordering::Acquire) == 0 {
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
                     return Ok(0);
                 }
                 if flags.nonblock {
@@ -1238,11 +1244,16 @@ impl Pipe {
     /// wakes all of them (an atomic writer may need more space than one read
     /// freed, while a smaller writer could proceed).
     fn pass_on_read_wake(&self) {
-        let data_left = {
+        let (data_left, eof_now) = {
             let inner = self.inner.lock();
-            inner.len > 0 && !inner.read_inflight
+            (
+                inner.len > 0 && !inner.read_inflight,
+                inner.len == 0 && !inner.read_inflight && self.writers.load(Ordering::Acquire) == 0,
+            )
         };
-        if data_left {
+        if eof_now {
+            self.read_wait.wake_all();
+        } else if data_left {
             self.read_wait.wake_one();
         }
     }
@@ -1282,15 +1293,24 @@ impl Pipe {
                 inner.finish_read_transaction(count, true);
                 self.readable_len.store(inner.len, Ordering::Release);
                 let data_left = inner.len > 0 && !inner.read_inflight;
+                let eof_now = inner.len == 0
+                    && !inner.read_inflight
+                    && self.writers.load(Ordering::Acquire) == 0;
                 let has_write_waiters = self.write_wait.has_waiters();
-                let has_read_waiters = data_left && self.read_wait.has_waiters();
+                let has_read_waiters = (data_left || eof_now) && self.read_wait.has_waiters();
                 drop(inner);
                 if kernel_core::wait_key::has_active_waiters() {
                     self.notify_wait_key();
                 }
-                let mut woke = has_write_waiters && self.write_wait.wake_all_after_seqcst() > 0;
-                if has_read_waiters && self.read_wait.wake_one_after_seqcst().is_some() {
-                    woke = true;
+                let mut woke = has_write_waiters && self.write_wait.wake_all() > 0;
+                if has_read_waiters {
+                    if eof_now {
+                        if self.read_wait.wake_all() > 0 {
+                            woke = true;
+                        }
+                    } else if self.read_wait.wake_one().is_some() {
+                        woke = true;
+                    }
                 }
                 if woke {
                     kernel_core::wait_kick::flush_wake_kicks();
@@ -1320,6 +1340,9 @@ impl Pipe {
     where
         F: FnMut(&[u8]) -> Result<(), E>,
     {
+        if dst.is_empty() {
+            return Ok(0);
+        }
         let mut waited = false;
         loop {
             if waited {
@@ -1345,14 +1368,23 @@ impl Pipe {
                             inner.finish_read_transaction(count, true);
                             self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
+                            let eof_now = inner.len == 0
+                                && !inner.read_inflight
+                                && self.writers.load(Ordering::Acquire) == 0;
                             drop(inner);
                             // `notify_wait_key` executes a `SeqCst` epoch bump
                             // after releasing `inner`, satisfying the Dekker
                             // barrier for `wake_all_after_seqcst` / `wake_one_after_seqcst`.
                             self.notify_wait_key();
                             let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
-                            // Another reader may have slept on the reservation.
-                            if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
+                            // Another reader may have slept on the reservation; wake all on
+                            // EOF (close_write already fired) or one when unread data remains.
+                            if eof_now {
+                                if self.read_wait.wake_all_after_seqcst() > 0 {
+                                    woke = true;
+                                }
+                            } else if data_left && self.read_wait.wake_one_after_seqcst().is_some()
+                            {
                                 woke = true;
                             }
                             if woke {
@@ -1374,7 +1406,7 @@ impl Pipe {
                         }
                     }
                 }
-                if self.writers.load(Ordering::Acquire) == 0 {
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
                     return Ok(0);
                 }
                 if flags.nonblock {
@@ -1412,14 +1444,23 @@ impl Pipe {
                             inner.finish_read_transaction(count, true);
                             self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
+                            let eof_now = inner.len == 0
+                                && !inner.read_inflight
+                                && self.writers.load(Ordering::Acquire) == 0;
                             drop(inner);
                             // `notify_wait_key` executes a `SeqCst` epoch bump
                             // after releasing `inner`, satisfying the Dekker
                             // barrier for `wake_all_after_seqcst` / `wake_one_after_seqcst`.
                             self.notify_wait_key();
                             let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
-                            // Another reader may have slept on the reservation.
-                            if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
+                            // Another reader may have slept on the reservation; wake all on
+                            // EOF (close_write already fired) or one when unread data remains.
+                            if eof_now {
+                                if self.read_wait.wake_all_after_seqcst() > 0 {
+                                    woke = true;
+                                }
+                            } else if data_left && self.read_wait.wake_one_after_seqcst().is_some()
+                            {
                                 woke = true;
                             }
                             if woke {
@@ -1437,7 +1478,7 @@ impl Pipe {
                         }
                     }
                 }
-                if self.writers.load(Ordering::Acquire) == 0 {
+                if self.writers.load(Ordering::Acquire) == 0 && inner.len == 0 {
                     return Ok(0);
                 }
                 if flags.nonblock {
@@ -1530,15 +1571,27 @@ impl Pipe {
                                 inner.finish_read_transaction(actual, actual > 0);
                                 self.readable_len.store(inner.len, Ordering::Release);
                                 let data_left = inner.len > 0 && !inner.read_inflight;
+                                let eof_now = inner.len == 0
+                                    && !inner.read_inflight
+                                    && self.writers.load(Ordering::Acquire) == 0;
                                 drop(inner);
                                 if actual > 0 {
                                     self.notify_wait_key();
                                     let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
-                                    if data_left && self.read_wait.wake_one_after_seqcst().is_some()
+                                    if eof_now {
+                                        if self.read_wait.wake_all_after_seqcst() > 0 {
+                                            woke = true;
+                                        }
+                                    } else if data_left
+                                        && self.read_wait.wake_one_after_seqcst().is_some()
                                     {
                                         woke = true;
                                     }
                                     if woke {
+                                        kernel_core::wait_kick::flush_wake_kicks();
+                                    }
+                                } else if eof_now {
+                                    if self.read_wait.wake_all() > 0 {
                                         kernel_core::wait_kick::flush_wake_kicks();
                                     }
                                 } else if data_left && self.read_wait.wake_one().is_some() {
@@ -1583,14 +1636,27 @@ impl Pipe {
                             inner.finish_read_transaction(actual, actual > 0);
                             self.readable_len.store(inner.len, Ordering::Release);
                             let data_left = inner.len > 0 && !inner.read_inflight;
+                            let eof_now = inner.len == 0
+                                && !inner.read_inflight
+                                && self.writers.load(Ordering::Acquire) == 0;
                             drop(inner);
                             if actual > 0 {
                                 self.notify_wait_key();
                                 let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
-                                if data_left && self.read_wait.wake_one_after_seqcst().is_some() {
+                                if eof_now {
+                                    if self.read_wait.wake_all_after_seqcst() > 0 {
+                                        woke = true;
+                                    }
+                                } else if data_left
+                                    && self.read_wait.wake_one_after_seqcst().is_some()
+                                {
                                     woke = true;
                                 }
                                 if woke {
+                                    kernel_core::wait_kick::flush_wake_kicks();
+                                }
+                            } else if eof_now {
+                                if self.read_wait.wake_all() > 0 {
                                     kernel_core::wait_kick::flush_wake_kicks();
                                 }
                             } else if data_left && self.read_wait.wake_one().is_some() {
@@ -2736,7 +2802,9 @@ impl FileOps for PipeHandle {
         if data.len() > PIPE_BUF {
             return None;
         }
-        let mut inner = self.pipe.inner.lock();
+        // Non-blocking try_lock avoids 3-way lock inversion when callers hold
+        // `files_table.lock()` (`files_table -> Pipe.inner -> WaitQueue -> PCB -> files_table`).
+        let mut inner = self.pipe.inner.try_lock()?;
         if self.pipe.readers.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -2771,7 +2839,8 @@ impl FileOps for PipeHandle {
         if max_len > PIPE_BUF {
             return None;
         }
-        let mut inner = self.pipe.inner.lock();
+        // Non-blocking try_lock avoids 3-way lock inversion under `files_table.lock()`.
+        let mut inner = self.pipe.inner.try_lock()?;
         if self.pipe.readers.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -2827,6 +2896,9 @@ impl FileOps for PipeHandle {
         // Use `try_lock` so callers holding a peer pipe lock (`tee` zero-copy)
         // never risk AB-BA deadlock and cleanly fall back to staged copy.
         let inner = self.pipe.inner.try_lock()?;
+        if inner.read_inflight {
+            return None;
+        }
         if inner.len == 0 {
             if self.pipe.writers.load(Ordering::Acquire) == 0 {
                 return Some(Ok(0));
