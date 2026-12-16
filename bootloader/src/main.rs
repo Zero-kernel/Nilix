@@ -1268,13 +1268,25 @@ fn discover_installed_os_entry(
         let Some(other_cfg) = try_read_boot_config_best_effort(&mut root_dir) else {
             continue;
         };
-        let is_eligible = |e: &BootEntry| is_installed_os_entry(e) && e.effective_tries != Some(0);
+        let is_eligible = |idx: usize, e: &BootEntry| {
+            is_installed_os_entry(e)
+                && e.effective_tries != Some(0)
+                && (e.effective_tries.is_none()
+                    || (e.id.is_some() && other_cfg.known_good_index.is_some_and(|kg| kg != idx)))
+        };
         let selected_idx = other_cfg
             .entries
             .get(other_cfg.default_index)
-            .filter(|e| is_eligible(e))
+            .filter(|e| is_eligible(other_cfg.default_index, e))
             .map(|_| other_cfg.default_index)
-            .or_else(|| other_cfg.entries.iter().position(is_eligible));
+            .or_else(|| {
+                other_cfg
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, e)| is_eligible(*idx, e))
+                    .map(|(idx, _)| idx)
+            });
         let Some(sel_idx) = selected_idx else {
             continue;
         };
