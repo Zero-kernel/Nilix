@@ -425,7 +425,7 @@ def build_nilix_cfg(
             ),
             (
                 "Nilix OS Live (Interactive Shell)",
-                f"console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.mode=recovery{extra}",
             ),
             (
                 "Nilix OS Live (Kernel Selftest Mode)",
@@ -456,7 +456,7 @@ def build_nilix_cfg(
             ),
             (
                 "Nilix OS Live (Interactive Shell)",
-                f"console=ttyS0 selftest=0 root=live init=/usr/bin/nilix-sh{extra}",
+                f"console=ttyS0 selftest=0 root=live init=/sbin/nilix-init nilix.mode=recovery{extra}",
             ),
             (
                 "Nilix OS Live (Kernel Selftest Mode)",
