@@ -261,24 +261,21 @@ pub fn init(ops: &'static dyn KernelOps) -> Result<(), Errno> {
 pub type LivepatchAuditFn =
     fn(action: u64, patch_id: u64, target_addr: u64, extra: [u64; 3], timestamp: u64);
 
-/// Registered audit callback. Protected by `Mutex` for IRQ-safe access.
-static LIVEPATCH_AUDIT_CB: Mutex<Option<LivepatchAuditFn>> = Mutex::new(None);
+/// Registered audit callback. Uses lock-free `spin::Once` so it is strictly
+/// IRQ-safe and never introduces a lock dependency beneath `PATCH_REG_LOCK`.
+static LIVEPATCH_AUDIT_CB: Once<LivepatchAuditFn> = Once::new();
 
 /// Register the tamper-evident audit callback for livepatch lifecycle events.
 ///
 /// Called from `main.rs` after the audit subsystem is initialized.
 pub fn register_audit_callback(cb: LivepatchAuditFn) {
-    *LIVEPATCH_AUDIT_CB.lock() = Some(cb);
+    LIVEPATCH_AUDIT_CB.call_once(|| cb);
 }
 
-/// Emit a livepatch lifecycle audit event via the registered callback.
-///
-/// Copies the function pointer out of the lock before invoking it to avoid
-/// holding the callback lock across the audit subsystem call path.
+/// Emit a livepatch lifecycle audit event via the registered callback (lock-free).
 #[inline]
 fn emit_livepatch_audit(action: u64, patch_id: u64, target_addr: u64, extra: [u64; 3]) {
-    let cb = { *LIVEPATCH_AUDIT_CB.lock() };
-    if let Some(emit) = cb {
+    if let Some(&emit) = LIVEPATCH_AUDIT_CB.get() {
         emit(action, patch_id, target_addr, extra, read_tsc());
     }
 }
@@ -912,7 +909,10 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
             return Err(Errno::EBUSY);
         }
 
-        ops.check_lsm_kpatch_enable(id)?;
+        if let Err(e) = ops.check_lsm_kpatch_enable(id) {
+            rollback_batch(&enabled_by_batch);
+            return Err(e);
+        }
         if let Err(e) = kpatch_enable(id) {
             rollback_batch(&enabled_by_batch);
             return Err(e);
@@ -961,7 +961,10 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
             continue; // Not enabled — skip.
         }
 
-        ops.check_lsm_kpatch_disable(id)?;
+        if let Err(e) = ops.check_lsm_kpatch_disable(id) {
+            reenable_batch(&disabled_by_batch);
+            return Err(e);
+        }
         if let Err(e) = kpatch_disable(id) {
             reenable_batch(&disabled_by_batch);
             return Err(e);
@@ -1107,11 +1110,13 @@ pub fn rollback_recent_patches(max_age_ticks: u64) -> usize {
 
         // Attempt to restore the original byte (panic-safe path, no sync_cores).
         // SAFETY: We hold TEXT_PATCH_LOCK and have transitioned state.
+        // Keep `slot.state == PatchState::Disabling` (`is_bp_active() == true`)
+        // because peer CPUs were not IPI-synchronized: any peer CPU that already
+        // fetched `INT3` will still redirect safely instead of resuming at
+        // `target + 1`. Clearing `enabled_tsc` prevents double rollback.
         match unsafe { restore_original_byte_inner(slot, ops, false) } {
             Ok(()) => {
                 slot.enabled_tsc.store(0, Ordering::Release);
-                slot.state
-                    .store(PatchState::Disabled as u8, Ordering::Release);
                 rolled_back += 1;
             }
             Err(_) => {
@@ -1321,6 +1326,9 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
             }
         }
         ops.flush_icache(addr, len);
+        // Ensure every peer CPU observes the sealed RX mapping before any
+        // `install_int3_detour` can redirect `#BP` to `exec_addr`.
+        ops.sync_cores();
         exec_addr = addr;
         exec_len = len;
         addr
@@ -1399,6 +1407,10 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
             meta_table[slot_index] = Some(patch.meta);
             slot.state
                 .store(PatchState::Registered as u8, Ordering::Release);
+            // Release both registration locks BEFORE logging or invoking the
+            // audit subsystem (prevents lock-order inversion with AUDIT_RING).
+            drop(meta_table);
+            drop(_guard);
             klog!(
                 Info,
                 "livepatch: loaded id={} deps={}",
@@ -1480,8 +1492,14 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
     };
 
     // Dependency gate — all declared deps must be Enabled.
+    // Once `slot.state` enters `Enabling` (`is_bp_active() == true`), never
+    // roll back to `Registered`: a peer CPU hitting an existing INT3 at
+    // `target` could have observed the slot and redirected RIP, so any failed
+    // enable transitions to `Disabled` (requiring quarantine on unload).
+    let _ = prev;
     if let Err(e) = check_dependencies(slot_index) {
-        slot.state.store(prev as u8, Ordering::Release);
+        slot.state
+            .store(PatchState::Disabled as u8, Ordering::Release);
         return Err(e);
     }
 
@@ -1507,7 +1525,8 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
         }
         Err(e) => {
             slot.enabled_tsc.store(0, Ordering::Release);
-            slot.state.store(prev as u8, Ordering::Release);
+            slot.state
+                .store(PatchState::Disabled as u8, Ordering::Release);
             Err(e)
         }
     }
@@ -1593,17 +1612,16 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     // Dependent gate — refuse unload while active patches depend on us.
     check_no_dependents(slot_index)?;
 
-    // Require patch be fully disabled before freeing exec memory / clearing state.
-    let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-    match st {
-        PatchState::Disabled => {}
+    // Transition directly from `Registered` or `Disabled` into `Loading` via a
+    // single atomic CAS so no concurrent `kpatch_enable` can slip into a
+    // `Registered -> Disabled -> Loading` window and violate exec quarantine.
+    let was_never_enabled = match PatchState::from_u8(slot.state.load(Ordering::Acquire)) {
         PatchState::Registered => {
-            // Never-enabled patches can be unloaded directly; transition to Disabled first.
             if slot
                 .state
                 .compare_exchange(
                     PatchState::Registered as u8,
-                    PatchState::Disabled as u8,
+                    PatchState::Loading as u8,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
@@ -1611,23 +1629,25 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
             {
                 return Err(Errno::EBUSY);
             }
+            true
+        }
+        PatchState::Disabled => {
+            if slot
+                .state
+                .compare_exchange(
+                    PatchState::Disabled as u8,
+                    PatchState::Loading as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return Err(Errno::EBUSY);
+            }
+            false
         }
         _ => return Err(Errno::EBUSY),
-    }
-
-    // Block concurrent enable/disable by moving to a busy state while we tear down.
-    if slot
-        .state
-        .compare_exchange(
-            PatchState::Disabled as u8,
-            PatchState::Loading as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return Err(Errno::EBUSY);
-    }
+    };
 
     let exec_addr = slot.exec_addr.swap(0, Ordering::AcqRel);
     let exec_len = slot.exec_len.swap(0, Ordering::AcqRel);
@@ -1646,17 +1666,26 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     // signed code can omit the hook forever.  The executable region is now
     // quarantined, so this barrier is advisory only and unload never depends
     // on handler cooperation.
-    ops.sync_cores();
+    if was_never_enabled {
+        // Never-enabled patches never installed `INT3` and never redirected any
+        // CPU into `exec_addr`, so their executable memory and table slot can
+        // be reclaimed cleanly without exhausting the 64-slot table.
+        if exec_addr != 0 && exec_len != 0 {
+            unsafe { ops.free_exec(exec_addr, exec_len) };
+        }
+    } else {
+        ops.sync_cores();
 
-    // Never free a blob whose lifetime could still be observed
-    // by a redirected interrupt frame.  If the bounded quarantine is full,
-    // restore the slot and fail closed; no state or allocation is lost.
-    if !quarantine_exec(exec_addr, exec_len) {
-        slot.exec_addr.store(exec_addr, Ordering::Release);
-        slot.exec_len.store(exec_len, Ordering::Release);
-        slot.state
-            .store(PatchState::Disabled as u8, Ordering::Release);
-        return Err(Errno::EBUSY);
+        // Never free a blob whose lifetime could still be observed
+        // by a redirected interrupt frame.  If the bounded quarantine is full,
+        // restore the slot and fail closed; no state or allocation is lost.
+        if !quarantine_exec(exec_addr, exec_len) {
+            slot.exec_addr.store(exec_addr, Ordering::Release);
+            slot.exec_len.store(exec_len, Ordering::Release);
+            slot.state
+                .store(PatchState::Disabled as u8, Ordering::Release);
+            return Err(Errno::EBUSY);
+        }
     }
 
     slot.id.store(0, Ordering::Release);
@@ -1665,28 +1694,21 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     slot.orig_valid.store(0, Ordering::Release);
     slot.orig_byte.store(0, Ordering::Release);
     slot.enabled_tsc.store(0, Ordering::Release);
-    // Do not reset `in_flight`: a handler that was redirected before the
-    // quiescence barrier may still execute its late return hook.  The slot is
-    // retired below, so that hook is ignored instead of decrementing a new
-    // generation's counter.
 
-    // Clear dependency metadata BEFORE advertising the slot as Empty.
-    //
-    // CRITICAL ORDERING: We must hold PATCH_REG_LOCK across both metadata
-    // clear and the Empty transition. Otherwise, a concurrent register_loaded_patch
-    // could claim the slot (sees Empty) and store new metadata, which we would
-    // then overwrite with None.
+    if was_never_enabled {
+        slot.in_flight.store(0, Ordering::Release);
+    }
+
     {
         let _guard = PATCH_REG_LOCK.lock();
         let mut meta_table = PATCH_META_TABLE.lock();
         meta_table[slot_index] = None;
-        // Do not make a slot carrying quarantined executable code reusable.
-        // A late signed-handler callback only has the historical slot index;
-        // retaining a terminal state prevents cross-generation accounting
-        // corruption.  The bounded table therefore fails closed once all
-        // slots have been retired.
-        slot.state
-            .store(PatchState::Retired as u8, Ordering::Release);
+        let final_state = if was_never_enabled {
+            PatchState::Empty
+        } else {
+            PatchState::Retired
+        };
+        slot.state.store(final_state as u8, Ordering::Release);
     }
 
     // `exec_addr/exec_len` are intentionally retained in RETIRED_EXEC.  They
@@ -1875,19 +1897,15 @@ pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
             return false;
         }
 
-        // Track in-flight dispatches for diagnostics and cooperative
-        // handlers. Reclamation is independently protected by retirement.
-        if slot
+        // Track in-flight dispatches with saturating arithmetic. Never refuse
+        // RIP redirection on saturation while `INT3` is installed: returning
+        // `false` would resume `iretq` at `target + 1` (mid-instruction UB).
+        // Unload safety relies on permanent slot/exec retirement, not `in_flight`.
+        let _ = slot
             .in_flight
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_add(1)
-            })
-            .is_err()
-        {
-            // Saturation is fail-closed: do not redirect another frame when
-            // the lifetime accounting cannot represent it.
-            return false;
-        }
+                Some(count.saturating_add(1))
+            });
 
         // Rewrite RIP to patch handler using Volatile::update().
         // The x86_64 crate's InterruptStackFrame wraps the value in Volatile
@@ -2236,6 +2254,13 @@ mod tests {
             .count();
         assert_eq!(after, before + 1);
     }
+
+    #[test]
+    fn validate_patch_target_rejects_livepatch_runtime_functions() {
+        let bp_addr = breakpoint_dispatch as *const () as usize;
+        assert_eq!(validate_patch_target(bp_addr), Err(Errno::EINVAL));
+        assert_eq!(validate_patch_target(0), Err(Errno::EINVAL));
+    }
 }
 
 /// Check if address is within kernel.text section.
@@ -2257,12 +2282,27 @@ fn is_in_exec_alloc(addr: usize, exec_addr: usize, exec_len: usize) -> bool {
     }
 }
 
-/// Validate patch target is within mapped kernel.text.
+/// Validate patch target is within mapped kernel.text and does not overlap
+/// livepatch's own `#BP` dispatch or text-patching runtime functions.
 #[inline]
 fn validate_patch_target(target: usize) -> Result<(), Errno> {
     // Target must always be within mapped kernel .text.
     if target == 0 || !is_kernel_canonical_u64(target as u64) || !is_in_kernel_text(target) {
         return Err(Errno::EINVAL);
+    }
+    // Reject patching livepatch's own #BP / text-patching helpers to prevent
+    // recursive #BP -> #DF -> triple-fault reboot.
+    const NO_KPATCH_GUARD_SPAN: usize = 4096;
+    let protected: [usize; 4] = [
+        breakpoint_dispatch as *const () as usize,
+        kpatch_handler_return as *const () as usize,
+        install_int3_detour as *const () as usize,
+        restore_original_byte_inner as *const () as usize,
+    ];
+    for base in protected {
+        if base != 0 && target >= base && target < base.saturating_add(NO_KPATCH_GUARD_SPAN) {
+            return Err(Errno::EINVAL);
+        }
     }
     Ok(())
 }

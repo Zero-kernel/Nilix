@@ -34,21 +34,21 @@ fn without_local_irqs<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     {
         let rflags: u64;
-        // SAFETY: Reading RFLAGS and temporarily masking local interrupts in Ring 0
-        // restores the exact prior IF bit before returning.
+        // Omit `nomem`: `pushfq`/`pop` touch the stack and omitting `nomem`
+        // acts as a compiler memory barrier so slot writes cannot cross `cli`/`sti`.
         unsafe {
             core::arch::asm!(
                 "pushfq",
                 "pop {0}",
                 "cli",
                 out(reg) rflags,
-                options(nomem, preserves_flags),
+                options(preserves_flags),
             );
         }
         let res = f();
         if (rflags & 0x200) != 0 {
             unsafe {
-                core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+                core::arch::asm!("sti", options(nostack, preserves_flags));
             }
         }
         res
@@ -334,9 +334,12 @@ pub fn is_tracing_on() -> bool {
     TRACING_ON.load(Ordering::Acquire)
 }
 
-/// Enable or disable ring-buffer tracing.
+/// Enable or disable ring-buffer tracing (capability-guarded).
 #[inline]
 pub fn set_tracing_on(on: bool) {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return;
+    }
     TRACING_ON.store(on, Ordering::Release);
 }
 
@@ -346,14 +349,21 @@ pub fn current_tracer() -> TracerKind {
     TracerKind::from_u8(CURRENT_TRACER.load(Ordering::Acquire))
 }
 
-/// Select the active tracer kind.
+/// Select the active tracer kind (capability-guarded).
 #[inline]
 pub fn set_current_tracer(kind: TracerKind) {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return;
+    }
     CURRENT_TRACER.store(kind as u8, Ordering::Release);
 }
 
-/// Clear all visible trace ring entries in O(1) without locking or mutating slots.
+/// Clear all visible trace ring entries in O(1) without locking or mutating slots
+/// (capability-guarded).
 pub fn clear_trace_ring() {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return;
+    }
     let head = TRACE_WRITE_TICKET.load(Ordering::Acquire);
     TRACE_CLEAR_FLOOR.store(head, Ordering::Release);
 }
@@ -466,7 +476,7 @@ pub fn write_trace_marker(pid: u64, timestamp_ns: u64, msg: &[u8]) {
 /// Snapshot the newest visible ring entries in chronological ticket order into `out`.
 /// Returns the number of entries written.
 pub fn snapshot_trace_ring(out: &mut [TraceRingEntry]) -> usize {
-    if out.is_empty() {
+    if crate::ensure_metrics_read_allowed().is_err() || out.is_empty() {
         return 0;
     }
     let floor = TRACE_CLEAR_FLOOR.load(Ordering::Acquire);
@@ -495,6 +505,7 @@ mod tests {
 
     #[test]
     fn trace_ring_marker_snapshot_and_clear() {
+        let _ = crate::install_read_guard(|| true);
         clear_trace_ring();
         set_tracing_on(true);
         write_trace_marker(42, 1_234_567_890, b"hello tracefs\n");

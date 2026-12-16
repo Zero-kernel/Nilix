@@ -257,6 +257,9 @@ pub fn increment_syscall_entry_and_exit_on_cpu(cpu: usize) {
 ///
 /// * `counter` - Specific counter to reset, or `None` to reset all
 pub fn reset_counter(counter: Option<TraceCounter>) {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return;
+    }
     let max = cpu_local::max_cpus().min(cpu_local::MAX_CPUS);
     let mut baselines = RESET_BASELINES.lock();
     match counter {
@@ -354,24 +357,26 @@ pub fn snapshot_counters() -> Result<TraceCounterSnapshot, TraceError> {
 
     let mut total = [0u64; TRACE_COUNTER_COUNT];
     let max = cpu_local::max_cpus().min(cpu_local::MAX_CPUS);
-    let mut per_cpu = Vec::with_capacity(max);
+    let mut per_cpu = Vec::new();
+    // Pre-reserve heap buffer OUTSIDE `RESET_BASELINES` lock (eliminates the
+    // 7,680-byte `[[u64; 15]; 64]` kernel stack frame and avoids OOM panic).
+    if per_cpu.try_reserve_exact(max).is_err() {
+        return Err(TraceError::RegistryFull);
+    }
 
-    // Snapshot raw counts and baselines under `RESET_BASELINES` without
-    // performing heap allocation while holding the lock.
-    let mut cpu_counts = [[0u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS];
     {
         let baselines = RESET_BASELINES.lock();
         for (cpu, slot) in PER_CPU_COUNTERS[..max].iter().enumerate() {
             let raw = slot.snapshot();
+            let mut counts = [0u64; TRACE_COUNTER_COUNT];
             for idx in 0..TRACE_COUNTER_COUNT {
                 let delta = raw[idx].wrapping_sub(baselines[cpu][idx]);
-                cpu_counts[cpu][idx] = delta;
+                counts[idx] = delta;
                 total[idx] = total[idx].saturating_add(delta);
             }
+            // Within pre-reserved capacity -> zero allocation under lock.
+            per_cpu.push(CpuCounterSnapshot { cpu, counts });
         }
-    }
-    for (cpu, counts) in cpu_counts[..max].iter().copied().enumerate() {
-        per_cpu.push(CpuCounterSnapshot { cpu, counts });
     }
 
     Ok(TraceCounterSnapshot { total, per_cpu })

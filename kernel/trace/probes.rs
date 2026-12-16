@@ -101,7 +101,8 @@ static KERNEL_SYMBOLS: Mutex<Vec<KernelSymbolEntry>> = Mutex::new(Vec::new());
 pub type KprobeInstallHook =
     fn(name: &str, symbol: &str, offset: u64, kind: ProbeKind) -> Result<(), ProbeError>;
 pub type KprobeRemoveHook = fn(name: &str);
-pub type UprobeInstallHook = fn(name: &str, binary_path: &str, offset: u64, kind: ProbeKind);
+pub type UprobeInstallHook =
+    fn(name: &str, binary_path: &str, offset: u64, kind: ProbeKind) -> Result<(), ProbeError>;
 pub type UprobeRemoveHook = fn(name: &str);
 
 static KPROBE_PATCH_HOOKS: spin::Once<(KprobeInstallHook, KprobeRemoveHook)> = spin::Once::new();
@@ -189,6 +190,9 @@ pub fn register_kprobe(
     offset: u64,
     kind: ProbeKind,
 ) -> Result<(), ProbeError> {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return Err(ProbeError::InvalidSpec);
+    }
     if !is_valid_probe_name(name) || symbol.is_empty() || symbol.len() > 64 {
         return Err(ProbeError::InvalidSpec);
     }
@@ -233,40 +237,55 @@ pub fn register_kprobe(
 }
 
 /// Unregister a kprobe by name.
+///
+/// Removes the live `INT3` patch BEFORE deleting the table entry so peer CPUs
+/// hitting a live breakpoint never observe `ACTIVE_KPROBES == 0` / missing entry.
 pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return Err(ProbeError::InvalidSpec);
+    }
     let _op_guard = KPROBE_OP_LOCK.lock();
     {
-        let mut table = KPROBE_TABLE.lock();
-        let Some(pos) = table.iter().position(|p| p.name == name) else {
+        let table = KPROBE_TABLE.lock();
+        if !table.iter().any(|p| p.name == name) {
             return Err(ProbeError::NotFound);
-        };
-        table.remove(pos);
-        ACTIVE_KPROBES.store(
-            table.iter().filter(|p| p.enabled).count(),
-            Ordering::Release,
-        );
+        }
     }
     if let Some(&(_, remove)) = KPROBE_PATCH_HOOKS.get() {
         remove(name);
     }
+    let mut table = KPROBE_TABLE.lock();
+    let Some(pos) = table.iter().position(|p| p.name == name) else {
+        return Err(ProbeError::NotFound);
+    };
+    table.remove(pos);
+    ACTIVE_KPROBES.store(
+        table.iter().filter(|p| p.enabled).count(),
+        Ordering::Release,
+    );
     Ok(())
 }
 
 /// Clear all registered kprobes (e.g., `O_TRUNC` on `kprobe_events`).
+///
+/// Removes live `INT3` patches BEFORE clearing the table.
 pub fn clear_kprobes() {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return;
+    }
     let _op_guard = KPROBE_OP_LOCK.lock();
     let names: Vec<String> = {
-        let mut table = KPROBE_TABLE.lock();
-        let names = table.iter().map(|p| p.name.clone()).collect();
-        table.clear();
-        ACTIVE_KPROBES.store(0, Ordering::Release);
-        names
+        let table = KPROBE_TABLE.lock();
+        table.iter().map(|p| p.name.clone()).collect()
     };
     if let Some(&(_, remove)) = KPROBE_PATCH_HOOKS.get() {
-        for name in names {
-            remove(&name);
+        for name in &names {
+            remove(name);
         }
     }
+    let mut table = KPROBE_TABLE.lock();
+    table.clear();
+    ACTIVE_KPROBES.store(0, Ordering::Release);
 }
 
 /// Parse and apply a Linux `kprobe_events` control line:
@@ -363,7 +382,7 @@ fn dispatch_kprobe_slow(
                     category: TraceCategory::Custom,
                     name: "kprobe",
                     timestamp: 0,
-                    cpu: 0,
+                    cpu: cpu_local::current_cpu_id(),
                     args: [pid, entry.offset, arg0, arg1, entry.hits, 0],
                     arg_count: 5,
                     fields: &["pid", "offset", "arg0", "arg1", "hits"],
@@ -376,10 +395,16 @@ fn dispatch_kprobe_slow(
 }
 
 /// Format all registered kprobes in Linux `/sys/kernel/tracing/kprobe_events` syntax.
+///
+/// Snapshots entries under lock and formats outside `KPROBE_TABLE` so `#BP`
+/// `dispatch_kprobe_slow` (`try_lock`) is never starved by formatting allocations.
 pub fn format_kprobe_events() -> String {
-    let table = KPROBE_TABLE.lock();
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return String::new();
+    }
+    let snapshot: Vec<KprobeEntry> = { KPROBE_TABLE.lock().clone() };
     let mut out = String::new();
-    for p in table.iter() {
+    for p in snapshot.iter() {
         if p.offset > 0 {
             let _ = writeln!(
                 out,
@@ -403,6 +428,9 @@ pub fn register_uprobe(
     offset: u64,
     kind: ProbeKind,
 ) -> Result<(), ProbeError> {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return Err(ProbeError::InvalidSpec);
+    }
     if !is_valid_probe_name(name)
         || binary_path.is_empty()
         || !binary_path.starts_with('/')
@@ -433,46 +461,67 @@ pub fn register_uprobe(
         );
     }
     if let Some(&(install, _)) = UPROBE_PATCH_HOOKS.get() {
-        install(name, binary_path, offset, kind);
+        if let Err(err) = install(name, binary_path, offset, kind) {
+            // Roll back table entry on failed installation.
+            let mut table = UPROBE_TABLE.lock();
+            if let Some(pos) = table.iter().position(|p| p.name == name) {
+                table.remove(pos);
+                ACTIVE_UPROBES.store(
+                    table.iter().filter(|p| p.enabled).count(),
+                    Ordering::Release,
+                );
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }
 
-/// Unregister a uprobe by name.
+/// Unregister a uprobe by name (removes live patch BEFORE table entry).
 pub fn unregister_uprobe(name: &str) -> Result<(), ProbeError> {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return Err(ProbeError::InvalidSpec);
+    }
     let _op_guard = UPROBE_OP_LOCK.lock();
     {
-        let mut table = UPROBE_TABLE.lock();
-        let Some(pos) = table.iter().position(|p| p.name == name) else {
+        let table = UPROBE_TABLE.lock();
+        if !table.iter().any(|p| p.name == name) {
             return Err(ProbeError::NotFound);
-        };
-        table.remove(pos);
-        ACTIVE_UPROBES.store(
-            table.iter().filter(|p| p.enabled).count(),
-            Ordering::Release,
-        );
+        }
     }
     if let Some(&(_, remove)) = UPROBE_PATCH_HOOKS.get() {
         remove(name);
     }
+    let mut table = UPROBE_TABLE.lock();
+    let Some(pos) = table.iter().position(|p| p.name == name) else {
+        return Err(ProbeError::NotFound);
+    };
+    table.remove(pos);
+    ACTIVE_UPROBES.store(
+        table.iter().filter(|p| p.enabled).count(),
+        Ordering::Release,
+    );
     Ok(())
 }
 
-/// Clear all registered uprobes.
+/// Clear all registered uprobes (removes live patches BEFORE clearing table).
 pub fn clear_uprobes() {
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return;
+    }
     let _op_guard = UPROBE_OP_LOCK.lock();
     let names: Vec<String> = {
-        let mut table = UPROBE_TABLE.lock();
-        let names = table.iter().map(|p| p.name.clone()).collect();
-        table.clear();
-        ACTIVE_UPROBES.store(0, Ordering::Release);
-        names
+        let table = UPROBE_TABLE.lock();
+        table.iter().map(|p| p.name.clone()).collect()
     };
     if let Some(&(_, remove)) = UPROBE_PATCH_HOOKS.get() {
-        for name in names {
-            remove(&name);
+        for name in &names {
+            remove(name);
         }
     }
+    let mut table = UPROBE_TABLE.lock();
+    table.clear();
+    ACTIVE_UPROBES.store(0, Ordering::Release);
 }
 
 /// Parse and apply a Linux `uprobe_events` control line:
@@ -557,7 +606,7 @@ fn dispatch_uprobe_slow(
                     category: TraceCategory::Custom,
                     name: "uprobe",
                     timestamp: 0,
-                    cpu: 0,
+                    cpu: cpu_local::current_cpu_id(),
                     args: [pid, offset, ip, entry.hits, 0, 0],
                     arg_count: 4,
                     fields: &["pid", "offset", "ip", "hits"],
@@ -571,9 +620,12 @@ fn dispatch_uprobe_slow(
 
 /// Format all registered uprobes in Linux `/sys/kernel/tracing/uprobe_events` syntax.
 pub fn format_uprobe_events() -> String {
-    let table = UPROBE_TABLE.lock();
+    if crate::ensure_metrics_read_allowed().is_err() {
+        return String::new();
+    }
+    let snapshot: Vec<UprobeEntry> = { UPROBE_TABLE.lock().clone() };
     let mut out = String::new();
-    for p in table.iter() {
+    for p in snapshot.iter() {
         let _ = writeln!(
             out,
             "{}:{} {}:{:#x}",

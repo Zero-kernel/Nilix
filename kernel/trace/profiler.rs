@@ -42,8 +42,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use cpu_local::CpuLocal;
 
 use crate::{ensure_metrics_read_allowed, TraceError};
@@ -113,16 +112,17 @@ impl ProfilerSnapshot {
 // Ring Buffer Implementation
 // ============================================================================
 
-/// Single ring slot with seqlock-style publishing.
+/// Single ring slot with lock-free atomic seqlock publishing.
 ///
-/// The seqlock ensures readers don't observe partial writes during IRQ.
-/// Writers increment seq to odd (write in progress), write data, then
-/// increment to even (published). Readers spin until seq is stable and even.
+/// All payload fields are stored as atomics so concurrent timer-ISR writes and
+/// snapshot reads never form a Rust data race (`UnsafeCell` non-atomic UB).
 struct SampleSlot {
     /// Sequence number: even = stable, odd = write in progress.
     seq: AtomicU64,
-    /// The sample data (interior mutability for IRQ writer).
-    data: UnsafeCell<ProfilerSample>,
+    timestamp_ns: AtomicU64,
+    pid: AtomicU64,
+    rip: AtomicU64,
+    cpu: AtomicU32,
 }
 
 impl SampleSlot {
@@ -130,56 +130,60 @@ impl SampleSlot {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            data: UnsafeCell::new(ProfilerSample {
-                timestamp_ns: 0,
-                pid: 0,
-                rip: 0,
-                cpu: 0,
-                _reserved: 0,
-            }),
+            timestamp_ns: AtomicU64::new(0),
+            pid: AtomicU64::new(0),
+            rip: AtomicU64::new(0),
+            cpu: AtomicU32::new(0),
         }
     }
 
-    /// Store a sample with seqlock publishing.
-    ///
-    /// # Safety
+    /// Store a sample with atomic seqlock publishing.
     ///
     /// Must only be called from single-producer context (one CPU's timer ISR).
     #[inline]
     fn store(&self, sample: ProfilerSample) {
         let seq = self.seq.load(Ordering::Relaxed);
-        // Mark write in progress (odd) - Release ordering ensures prior reads complete
+        // Mark write in progress (odd).
         self.seq.store(seq.wrapping_add(1), Ordering::Release);
-        // Write the sample data
-        unsafe {
-            *self.data.get() = sample;
-        }
-        // Publish (even) with Release to make data visible to readers
+        core::sync::atomic::fence(Ordering::Release);
+        self.timestamp_ns
+            .store(sample.timestamp_ns, Ordering::Relaxed);
+        self.pid.store(sample.pid, Ordering::Relaxed);
+        self.rip.store(sample.rip, Ordering::Relaxed);
+        self.cpu.store(sample.cpu, Ordering::Relaxed);
+        // Publish (even) with Release to make all field stores visible to readers.
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
-    /// Load a sample, spinning until stable (not mid-write).
+    /// Load a consistent sample with bounded seqlock retries.
     ///
-    /// Returns when a consistent sample is read.
+    /// Returns `None` if a writer stalls mid-update beyond `MAX_SEQLOCK_RETRIES`
+    /// so `snapshot_profiler` can never hang holding `PROFILER_CONTROL_LOCK`.
     #[inline]
-    fn load_stable(&self) -> ProfilerSample {
-        loop {
+    fn load_stable(&self) -> Option<ProfilerSample> {
+        const MAX_SEQLOCK_RETRIES: usize = 64;
+        for _ in 0..MAX_SEQLOCK_RETRIES {
             let start = self.seq.load(Ordering::Acquire);
-            // If odd, write in progress - spin
-            if start % 2 != 0 {
+            if (start & 1) != 0 {
                 core::hint::spin_loop();
                 continue;
             }
-            // Read the data
-            let sample = unsafe { *self.data.get() };
-            // Verify seq didn't change during read
+            let sample = ProfilerSample {
+                timestamp_ns: self.timestamp_ns.load(Ordering::Relaxed),
+                pid: self.pid.load(Ordering::Relaxed),
+                rip: self.rip.load(Ordering::Relaxed),
+                cpu: self.cpu.load(Ordering::Relaxed),
+                _reserved: 0,
+            };
+            // Acquire fence orders payload loads strictly before the closing seq check.
+            core::sync::atomic::fence(Ordering::Acquire);
             let end = self.seq.load(Ordering::Acquire);
             if start == end {
-                return sample;
+                return Some(sample);
             }
-            // Changed during read - retry
             core::hint::spin_loop();
         }
+        None
     }
 }
 
@@ -229,13 +233,24 @@ impl SampleRing {
         let new_head = head.wrapping_add(1);
         self.head.store(new_head, Ordering::Release);
 
-        // If buffer is now over capacity, advance tail to drop oldest
-        let tail = self.tail.load(Ordering::Relaxed);
-        let span = new_head.wrapping_sub(tail);
-        if span > PROFILER_RING_CAPACITY {
-            // Advance tail to maintain capacity invariant
+        // If buffer is now over capacity, advance tail monotonically via CAS
+        // so we never regress a newer tail published by a concurrent `drain_into`.
+        let mut observed = self.tail.load(Ordering::Acquire);
+        loop {
+            let span = new_head.wrapping_sub(observed);
+            if span <= PROFILER_RING_CAPACITY {
+                break;
+            }
             let new_tail = new_head.wrapping_sub(PROFILER_RING_CAPACITY);
-            self.tail.store(new_tail, Ordering::Relaxed);
+            match self.tail.compare_exchange_weak(
+                observed,
+                new_tail,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => observed = cur,
+            }
         }
     }
 
@@ -253,20 +268,26 @@ impl SampleRing {
             return;
         }
 
-        out.reserve(available);
+        // Fallible reservation prevents OOM kernel panic under `PROFILER_CONTROL_LOCK`.
+        if out.try_reserve(available).is_err() {
+            return;
+        }
 
         // Read samples from oldest (tail) to newest (head-1)
         for offset in 0..available {
             let idx = tail.wrapping_add(offset) % PROFILER_RING_CAPACITY;
-            out.push(self.slots[idx].load_stable());
+            if let Some(sample) = self.slots[idx].load_stable() {
+                out.push(sample);
+            }
         }
 
-        // Advance tail to the snapshot head without regressing a newer tail
-        // published by a concurrent producer that had to drop old samples.
-        // A plain store here can move tail backwards after an overflow push,
-        // causing duplicate reads and violating the ring's monotonicity.
+        // Advance tail to the snapshot head using wrap-safe distance comparison.
         let mut observed = self.tail.load(Ordering::Acquire);
-        while observed < head {
+        loop {
+            let remaining = head.wrapping_sub(observed);
+            if remaining == 0 || remaining > PROFILER_RING_CAPACITY {
+                break;
+            }
             match self.tail.compare_exchange_weak(
                 observed,
                 head,
@@ -369,6 +390,10 @@ pub fn start_profiler() -> Result<(), TraceError> {
 
     // Serialize control-plane operations
     let _guard = PROFILER_CONTROL_LOCK.lock();
+
+    // Stop active sampling BEFORE resetting per-CPU rings so concurrent timer
+    // ISRs cannot race with `ring.reset()`.
+    PROFILER_ENABLED.store(false, Ordering::Release);
 
     // Clear all per-CPU ring buffers before starting
     let max = cpu_local::max_cpus();
