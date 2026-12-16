@@ -608,7 +608,7 @@ pub fn destroy_endpoint(endpoint_id: EndpointId) -> Result<(), IpcError> {
 
     // X-6 修复：清理等待队列，唤醒所有阻塞的接收者
     // 被唤醒的进程会在下次 receive_message 时得到 EndpointNotFound 错误
-    cleanup_wait_queue(endpoint_id);
+    cleanup_wait_queue(ns_id, endpoint_id);
 
     Ok(())
 }
@@ -641,7 +641,7 @@ pub fn cleanup_process_endpoints(ns_id: NamespaceId, pid: ProcessId, generation:
             .lock()
             .remove_one_process_endpoint(ns_id, pid, generation);
         match endpoint_id {
-            Some(id) => cleanup_wait_queue(id),
+            Some(id) => cleanup_wait_queue(ns_id, id),
             None => break,
         }
     }
@@ -791,7 +791,8 @@ unsafe impl Allocator for EndpointWaitQueueArcAllocator {
 }
 
 type EndpointWaitQueueArc = Arc<WaitQueue, EndpointWaitQueueArcAllocator>;
-type EndpointWaitQueueEntry = (EndpointId, EndpointWaitQueueArc);
+type EndpointWaitQueueKey = (NamespaceId, EndpointId);
+type EndpointWaitQueueEntry = (EndpointWaitQueueKey, EndpointWaitQueueArc);
 
 struct EndpointWaitQueueRegistry {
     entries: AdmittedDeque<EndpointWaitQueueEntry>,
@@ -804,34 +805,34 @@ impl EndpointWaitQueueRegistry {
         }
     }
 
-    fn get(&self, endpoint_id: EndpointId) -> Option<&EndpointWaitQueueArc> {
+    fn get(&self, key: EndpointWaitQueueKey) -> Option<&EndpointWaitQueueArc> {
         self.entries
             .iter()
-            .find(|(queued_id, _)| *queued_id == endpoint_id)
+            .find(|(queued_key, _)| *queued_key == key)
             .map(|(_, queue)| queue)
     }
 
-    fn max_id(&self) -> Option<EndpointId> {
-        self.entries.iter().map(|(id, _)| *id).max()
+    fn max_key(&self) -> Option<EndpointWaitQueueKey> {
+        self.entries.iter().map(|(key, _)| *key).max()
     }
 
     fn next_after(
         &self,
-        after: Option<EndpointId>,
-        upper: EndpointId,
-    ) -> Option<(EndpointId, EndpointWaitQueueArc)> {
+        after: Option<EndpointWaitQueueKey>,
+        upper: EndpointWaitQueueKey,
+    ) -> Option<(EndpointWaitQueueKey, EndpointWaitQueueArc)> {
         self.entries
             .iter()
-            .filter(|(id, _)| after.is_none_or(|cursor| *id > cursor) && *id <= upper)
-            .min_by_key(|(id, _)| *id)
-            .map(|(id, queue)| (*id, queue.clone()))
+            .filter(|(key, _)| after.is_none_or(|cursor| *key > cursor) && *key <= upper)
+            .min_by_key(|(key, _)| *key)
+            .map(|(key, queue)| (*key, queue.clone()))
     }
 
-    fn remove_retaining(&mut self, endpoint_id: EndpointId) -> Option<EndpointWaitQueueEntry> {
+    fn remove_retaining(&mut self, key: EndpointWaitQueueKey) -> Option<EndpointWaitQueueEntry> {
         let pos = self
             .entries
             .iter()
-            .position(|(queued_id, _)| *queued_id == endpoint_id)?;
+            .position(|(queued_key, _)| *queued_key == key)?;
         self.entries.remove_retaining_capacity(pos)
     }
 }
@@ -898,13 +899,13 @@ enum EndpointWaitQueuePublish {
 
 fn publish_endpoint_wait_queue_candidate(
     registry: &Mutex<EndpointWaitQueueRegistry>,
-    endpoint_id: EndpointId,
+    key: EndpointWaitQueueKey,
     candidate: &mut Option<EndpointWaitQueueArc>,
     prepared: &mut Option<PreparedAdmittedDequeCapacity<EndpointWaitQueueEntry>>,
     retired: &mut Option<RetiredAdmittedDequeCapacity<EndpointWaitQueueEntry>>,
 ) -> EndpointWaitQueuePublish {
     let mut queues = registry.lock();
-    if let Some(existing) = queues.get(endpoint_id) {
+    if let Some(existing) = queues.get(key) {
         return EndpointWaitQueuePublish::Ready(existing.clone());
     }
 
@@ -931,18 +932,18 @@ fn publish_endpoint_wait_queue_candidate(
     let result = queue.clone();
     queues
         .entries
-        .push_back_reserved((endpoint_id, queue))
+        .push_back_reserved((key, queue))
         .unwrap_or_else(|_| panic!("RF180-42 endpoint registry capacity vanished under lock"));
     EndpointWaitQueuePublish::Ready(result)
 }
 
 fn detach_endpoint_wait_queue_from(
     registry: &Mutex<EndpointWaitQueueRegistry>,
-    endpoint_id: EndpointId,
+    key: EndpointWaitQueueKey,
 ) -> Option<EndpointWaitQueueArc> {
     let (removed, retired) = {
         let mut queues = registry.lock();
-        let removed = queues.remove_retaining(endpoint_id);
+        let removed = queues.remove_retaining(key);
         let retired = queues.entries.take_empty_capacity();
         (removed, retired)
     };
@@ -963,9 +964,13 @@ fn detach_endpoint_wait_queue_from(
 static ENDPOINT_WQS_EVER_CREATED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn get_or_create_wait_queue(endpoint_id: EndpointId) -> Result<EndpointWaitQueueArc, IpcError> {
+fn get_or_create_wait_queue(
+    ns_id: NamespaceId,
+    endpoint_id: EndpointId,
+) -> Result<EndpointWaitQueueArc, IpcError> {
+    let key = (ns_id, endpoint_id);
     ENDPOINT_WQS_EVER_CREATED.store(true, Ordering::Release);
-    if let Some(existing) = ENDPOINT_WAIT_QUEUES.lock().get(endpoint_id).cloned() {
+    if let Some(existing) = ENDPOINT_WAIT_QUEUES.lock().get(key).cloned() {
         return Ok(existing);
     }
 
@@ -980,7 +985,7 @@ fn get_or_create_wait_queue(endpoint_id: EndpointId) -> Result<EndpointWaitQueue
         let mut retired = None;
         let outcome = publish_endpoint_wait_queue_candidate(
             &ENDPOINT_WAIT_QUEUES,
-            endpoint_id,
+            key,
             &mut candidate,
             &mut prepared,
             &mut retired,
@@ -998,13 +1003,15 @@ fn get_or_create_wait_queue(endpoint_id: EndpointId) -> Result<EndpointWaitQueue
 ///
 /// 与send_message相同，但会唤醒在此端点上阻塞等待的进程。
 pub fn send_message_notify(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(), IpcError> {
+    let ns_id = current_ipc_ns_id().ok_or(IpcError::NoCurrentProcess)?;
+
     // 发送消息
     send_message(endpoint_id, data)?;
 
     // X-6: 克隆 Arc 后再释放锁，避免在持有锁时调用 wake
     let wq = {
         let queues = ENDPOINT_WAIT_QUEUES.lock();
-        queues.get(endpoint_id).cloned()
+        queues.get((ns_id, endpoint_id)).cloned()
     };
 
     if let Some(wq) = wq {
@@ -1032,6 +1039,23 @@ pub fn send_message_notify(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(),
 /// 使用 Arc<WaitQueue> 避免 use-after-free，检查 is_closed() 避免永久阻塞。
 /// 如果端点在等待期间被销毁，返回 EndpointNotFound 错误。
 pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessage, IpcError> {
+    let receiver = process::current_pid().ok_or(IpcError::NoCurrentProcess)?;
+    let receiver_generation = process::current_generation().ok_or(IpcError::ProcessNotFound)?;
+    let ns_id = current_ipc_ns_id().ok_or(IpcError::NoCurrentProcess)?;
+
+    // Validate endpoint existence and ownership in the caller's IPC namespace
+    // BEFORE creating or touching any WaitQueue entry, preventing cross-namespace
+    // or unauthorized probes from creating or detaching another namespace's queue.
+    {
+        let registry = ENDPOINTS.lock();
+        let endpoint = registry
+            .endpoint(ns_id, endpoint_id)
+            .ok_or(IpcError::EndpointNotFound)?;
+        if endpoint.owner != receiver || endpoint.owner_generation != receiver_generation {
+            return Err(IpcError::AccessDenied);
+        }
+    }
+
     loop {
         // Use prepare_to_wait/cancel_wait/finish_wait to
         // close the lost-wakeup window. Previously, a sender could call
@@ -1040,7 +1064,7 @@ pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessa
         //
         // Now: register in WaitQueue FIRST, then check for messages.
         // If a message arrived between registration and check, cancel_wait.
-        let wq = get_or_create_wait_queue(endpoint_id)?;
+        let wq = get_or_create_wait_queue(ns_id, endpoint_id)?;
 
         if wq.is_closed() {
             return Err(IpcError::EndpointNotFound);
@@ -1071,7 +1095,15 @@ pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessa
             match receive_message(endpoint_id) {
                 Ok(Some(msg)) => return Ok(msg),
                 Ok(None) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if matches!(e, IpcError::EndpointNotFound) {
+                        drop(detach_endpoint_wait_queue_from(
+                            &ENDPOINT_WAIT_QUEUES,
+                            (ns_id, endpoint_id),
+                        ));
+                    }
+                    return Err(e);
+                }
             }
             if let Some(pid) = cur {
                 if kernel_core::signal::has_deliverable_signal(pid) {
@@ -1109,7 +1141,7 @@ pub fn receive_message_blocking(endpoint_id: EndpointId) -> Result<ReceivedMessa
                 if matches!(e, IpcError::EndpointNotFound) {
                     drop(detach_endpoint_wait_queue_from(
                         &ENDPOINT_WAIT_QUEUES,
-                        endpoint_id,
+                        (ns_id, endpoint_id),
                     ));
                 }
                 return Err(e);
@@ -1170,7 +1202,7 @@ pub fn cleanup_waitqueues_for_pid(pid: ProcessId, generation: u64) {
     // this upper bound cannot miss an old queue or loop on concurrent creation.
     let upper = {
         let wqs = ENDPOINT_WAIT_QUEUES.lock();
-        wqs.max_id()
+        wqs.max_key()
     };
     let Some(upper) = upper else {
         return;
@@ -1182,18 +1214,18 @@ pub fn cleanup_waitqueues_for_pid(pid: ProcessId, generation: u64) {
             let wqs = ENDPOINT_WAIT_QUEUES.lock();
             wqs.next_after(after, upper)
         };
-        let Some((id, queue)) = next else {
+        let Some((key, queue)) = next else {
             break;
         };
         queue.cleanup_for_identity(pid, generation);
-        after = Some(id);
+        after = Some(key);
     }
 }
 
-fn cleanup_wait_queue(endpoint_id: EndpointId) {
+fn cleanup_wait_queue(ns_id: NamespaceId, endpoint_id: EndpointId) {
     // X-6: 先取出 Arc，再释放锁后调用 close()
     // 这避免了在持有锁时调用可能导致调度的操作
-    let wq = detach_endpoint_wait_queue_from(&ENDPOINT_WAIT_QUEUES, endpoint_id);
+    let wq = detach_endpoint_wait_queue_from(&ENDPOINT_WAIT_QUEUES, (ns_id, endpoint_id));
 
     if let Some(wq) = wq {
         // 关闭队列并唤醒所有等待者
@@ -1232,7 +1264,7 @@ mod tests {
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::BlockingIo);
         let registry = Mutex::new(EndpointWaitQueueRegistry::new());
-        let endpoint_id = 0x1804_0042;
+        let endpoint_key: EndpointWaitQueueKey = (NamespaceId::new(1), 0x1804_0042);
 
         let mut winner = Some(try_new_endpoint_wait_queue_arc().expect("winner Arc"));
         let mut winner_backing =
@@ -1240,7 +1272,7 @@ mod tests {
         let mut winner_retired = None;
         let published = match publish_endpoint_wait_queue_candidate(
             &registry,
-            endpoint_id,
+            endpoint_key,
             &mut winner,
             &mut winner_backing,
             &mut winner_retired,
@@ -1272,7 +1304,7 @@ mod tests {
         let mut loser_retired = None;
         let observed = match publish_endpoint_wait_queue_candidate(
             &registry,
-            endpoint_id,
+            endpoint_key,
             &mut loser,
             &mut loser_backing,
             &mut loser_retired,
@@ -1298,8 +1330,12 @@ mod tests {
             "losing publication leaked admission or registry state"
         );
 
-        let removed =
-            detach_endpoint_wait_queue_from(&registry, endpoint_id).expect("winner registry entry");
+        // Cross-namespace detach for the same EndpointId must NOT remove ns1's queue.
+        let foreign_key: EndpointWaitQueueKey = (NamespaceId::new(2), endpoint_key.1);
+        assert!(detach_endpoint_wait_queue_from(&registry, foreign_key).is_none());
+
+        let removed = detach_endpoint_wait_queue_from(&registry, endpoint_key)
+            .expect("winner registry entry");
         assert_eq!(registry.lock().entries.capacity(), 0);
         drop(removed);
         assert_eq!(mm::heap_class_snapshot(HeapClass::BlockingIo), before);

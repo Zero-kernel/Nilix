@@ -171,10 +171,10 @@ pub(crate) use helpers::get_vfs_coredump_callbacks;
 #[cfg(feature = "open_fault_probe")]
 pub use helpers::OpenFaultProbe;
 pub use helpers::{
-    cap_error_to_syscall, drain_deferred_stdin_wakes, has_active_posix_locks,
-    init_blocking_waiter_registries, invoke_power_off, invoke_power_reboot,
-    invoke_vfs_shutdown_sync, lsm_error_to_syscall, lsm_process_ctx_from,
-    lsm_process_ctx_from_credentials, materialize_current_syscall_fpu,
+    cap_error_to_syscall, dec_futex_active_buckets, drain_deferred_stdin_wakes,
+    has_active_posix_locks, inc_futex_active_buckets, init_blocking_waiter_registries,
+    invoke_power_off, invoke_power_reboot, invoke_vfs_shutdown_sync, lsm_error_to_syscall,
+    lsm_process_ctx_from, lsm_process_ctx_from_credentials, materialize_current_syscall_fpu,
     prepare_process_cap_allocation_authorized, register_fd_close_callback,
     register_fd_read_callback, register_fd_write_callback, register_futex_callback,
     register_get_frame_binding_callback, register_mount_ns_materialize_callback,

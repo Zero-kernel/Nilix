@@ -2921,6 +2921,16 @@ pub fn set_futex_active_buckets(len: usize) {
 }
 
 #[inline]
+pub fn inc_futex_active_buckets() {
+    FUTEX_ACTIVE_BUCKETS.fetch_add(1, core::sync::atomic::Ordering::SeqCst); // lint-fetch-add: allow (atomic active futex bucket counter)
+}
+
+#[inline]
+pub fn dec_futex_active_buckets() {
+    FUTEX_ACTIVE_BUCKETS.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
 pub(super) fn futex_has_active_buckets() -> bool {
     FUTEX_ACTIVE_BUCKETS.load(core::sync::atomic::Ordering::SeqCst) != 0
 }
