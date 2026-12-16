@@ -4003,6 +4003,8 @@ fn try_dispatch_tier1_leaf(
         }
         244 => {
             let files_ptr = slot.files_table_ptr();
+            let tg_ptr = slot.thread_group_ptr();
+            let proc_ptr = slot.proc_mutex_ptr();
             let tgid = slot.tgid() as usize;
             if !slot.verify_seqlock() {
                 return None;
@@ -4011,6 +4013,8 @@ fn try_dispatch_tier1_leaf(
                 cpu,
                 pid,
                 files_ptr,
+                tg_ptr,
+                proc_ptr,
                 tgid,
                 arg0 as i32,
                 arg1 as *const u8,
@@ -4788,18 +4792,25 @@ fn try_dispatch_tier1_leaf(
         }
         37 => {
             let tgid = slot.tgid() as ProcessId;
+            let tg_ptr = slot.thread_group_ptr();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_alarm_with_tgid(tgid, arg0 as u32)
+            let group_id =
+                (tg_ptr != 0).then(|| unsafe { crate::process::thread_group_id_from_ptr(tg_ptr) });
+            sys_alarm_with_tgid(tgid, group_id, arg0 as u32)
         }
         38 => {
             let tgid = slot.tgid() as ProcessId;
+            let tg_ptr = slot.thread_group_ptr();
             if !slot.verify_seqlock() {
                 return None;
             }
+            let group_id =
+                (tg_ptr != 0).then(|| unsafe { crate::process::thread_group_id_from_ptr(tg_ptr) });
             sys_setitimer_with_tgid(
                 tgid,
+                group_id,
                 arg0 as i32,
                 arg1 as *const ITimerVal,
                 arg2 as *mut ITimerVal,

@@ -17488,6 +17488,18 @@ impl FastLeafSlot {
     }
 
     #[inline(always)]
+    pub fn proc_mutex_ptr(&self) -> usize {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.proc_mutex_ptr.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            0
+        }
+    }
+
+    #[inline(always)]
     pub fn net_ns_id(&self) -> u64 {
         #[cfg(target_os = "none")]
         {
@@ -17846,6 +17858,32 @@ pub unsafe fn with_files_ptr_locked<R>(files_ptr: usize, f: impl FnOnce(&mut FdS
     let table = &*(files_ptr as *const FilesTable);
     let mut guard = table.lock();
     f(&mut guard)
+}
+
+/// Lock-free read of `ThreadGroup::id()` from a seqlock-verified `FastLeafSlot`
+/// `thread_group_ptr` belonging to the currently executing task on this CPU.
+///
+/// # Safety
+/// `tg_ptr` must be a non-zero `Arc::as_ptr(&proc.thread_group)` validated by
+/// `slot.verify_seqlock()` for the current task (which keeps its `Arc<ThreadGroup>`
+/// alive for the entire syscall).
+#[inline(always)]
+pub unsafe fn thread_group_id_from_ptr(tg_ptr: usize) -> u64 {
+    (&*(tg_ptr as *const ThreadGroup)).id()
+}
+
+/// Read `proc.mm.exec_gen()` via a seqlock-verified `FastLeafSlot` `proc_mutex_ptr`
+/// without acquiring `PROCESS_TABLE`, cloning `Arc<Process>`, or locking `MmLock`.
+///
+/// # Safety
+/// `proc_ptr` must be a non-zero `Arc::as_ptr(proc_ref)` validated by
+/// `slot.verify_seqlock()` for the current task (which stays alive across the
+/// syscall).
+#[inline(always)]
+pub unsafe fn mm_exec_gen_from_proc_ptr(proc_ptr: usize) -> u64 {
+    let mutex = &*(proc_ptr as *const OwnerCpuMutex<Process>);
+    let guard = mutex.lock();
+    guard.mm.exec_gen()
 }
 
 /// Non-blocking `try_lock` on the current task's `Process` via
@@ -20555,13 +20593,13 @@ pub struct SignalIdentity {
     pub mm_exec_gen: u64,
 }
 
-/// Capture `(tgid, thread_group_id, mm_exec_gen)` for the current task under
-/// canonical `PCB -> MmState` lock order.
+/// Capture `(tgid, thread_group_id, mm_exec_gen)` for the current task without
+/// acquiring `MmLock` (uses `MmLock::exec_gen()` lock-free mirror).
 pub fn current_signal_identity() -> Option<SignalIdentity> {
     let pid = current_pid()?;
     let proc_arc = get_process(pid)?;
     let proc = proc_arc.lock();
-    let mm_exec_gen = proc.mm.lock().mm_exec_gen;
+    let mm_exec_gen = proc.mm.exec_gen();
     Some(SignalIdentity {
         tgid: proc.tgid,
         group_id: proc.thread_group.id(),
@@ -20569,16 +20607,25 @@ pub fn current_signal_identity() -> Option<SignalIdentity> {
     })
 }
 
-/// Capture `(tgid, thread_group_id, mm_exec_gen)` for process `pid`.
+/// Capture `(tgid, thread_group_id, mm_exec_gen)` for process `pid` without
+/// acquiring `MmLock`.
 pub fn process_signal_identity(pid: ProcessId) -> Option<SignalIdentity> {
     let proc_arc = get_process(pid)?;
     let proc = proc_arc.lock();
-    let mm_exec_gen = proc.mm.lock().mm_exec_gen;
+    let mm_exec_gen = proc.mm.exec_gen();
     Some(SignalIdentity {
         tgid: proc.tgid,
         group_id: proc.thread_group.id(),
         mm_exec_gen,
     })
+}
+
+/// Capture only `ThreadGroup::id()` for process `pid` without acquiring `MmLock`.
+#[inline]
+pub fn process_group_id(pid: ProcessId) -> Option<u64> {
+    let proc_arc = get_process(pid)?;
+    let id = proc_arc.lock().thread_group.id();
+    Some(id)
 }
 
 /// Returns `true` iff the current process lives in the root user namespace and

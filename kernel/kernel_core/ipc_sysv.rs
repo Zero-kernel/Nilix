@@ -3696,6 +3696,9 @@ impl PosixMq {
         mm_exec_gen: u64,
         sevp: Option<SigEvent>,
     ) -> Result<(), SyscallError> {
+        if sevp.is_none() && ACTIVE_MQ_NOTIFICATIONS.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
         let mut inner = self.inner.lock();
         match sevp {
             None => {

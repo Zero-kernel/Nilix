@@ -4705,6 +4705,14 @@ impl Vfs {
             }
         };
         resolved.mount.clear_expire_mark();
+        // `root_abs_fast` guarantees `euid == 0 <=> CAP_DAC_OVERRIDE & CAP_DAC_READ_SEARCH`.
+        let has_dac_caps = check_uid == 0;
+        // F_OK (mode == 0) only tests existence; R_OK (mode == 4) with
+        // CAP_DAC_READ_SEARCH always succeeds on any resolved inode without
+        // acquiring inode metadata locks to build a full `Stat`.
+        if mode == 0 || (has_dac_caps && (mode & 3) == 0) {
+            return Ok(Some(()));
+        }
         let stat = resolved.inode.stat()?;
         if (mode & 2 != 0)
             && resolved.mount.is_readonly()
@@ -4721,8 +4729,6 @@ impl Vfs {
         {
             return Err(FsError::PermDenied);
         }
-        // `root_abs_fast` guarantees `euid == 0 <=> CAP_DAC_OVERRIDE & CAP_DAC_READ_SEARCH`.
-        let has_dac_caps = check_uid == 0;
         if !permission_bits_allow_with_caps(
             check_uid,
             check_gid,
