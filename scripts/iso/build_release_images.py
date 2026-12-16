@@ -259,14 +259,14 @@ def build_installed_esp_image(
     build_epoch: int,
 ) -> None:
     """Create a deterministic FAT32 ESP image for a pre-installed UEFI disk."""
+    if size_mb < MIN_ESP_MB:
+        raise ValueError(f"ESP size must be >= {MIN_ESP_MB} MiB for compliant FAT32, got {size_mb}")
     mformat = shutil.which("mformat")
     mmd = shutil.which("mmd")
     mcopy = shutil.which("mcopy")
     if not (mformat and mmd and mcopy):
         raise RuntimeError("mtools (mformat, mmd, mcopy) not found in PATH")
 
-    if size_mb < MIN_ESP_MB:
-        raise ValueError(f"ESP size must be >= {MIN_ESP_MB} MiB for compliant FAT32, got {size_mb}")
     size_bytes = size_mb * 1024 * 1024
     with esp_img.open("wb") as f:
         f.truncate(size_bytes)
