@@ -25,7 +25,7 @@
 //!    physical range (for supervisor-executable ranges, no writable alias at all;
 //!    for user-executable ranges, no user-writable alias).
 
-use mm::page_table::{self, RECURSIVE_INDEX};
+use mm::page_table::RECURSIVE_INDEX;
 use x86_64::{
     registers::control::Cr3,
     structures::paging::{PageTable, PageTableFlags},
@@ -236,6 +236,29 @@ where
         first_violation: None,
     };
     let mut exec_ranges = ExecRangeSet::new();
+
+    // Validate PML4[RECURSIVE_INDEX] before skipping recursion: if present, the
+    // recursive page-table mapping must be non-executable and supervisor-only,
+    // otherwise every page-table frame would be exposed as RWX or user-accessible.
+    let rec_entry = &pml4[RECURSIVE_INDEX];
+    let rec_flags = rec_entry.flags();
+    if !rec_entry.is_unused() && rec_flags.contains(PageTableFlags::PRESENT) {
+        if !rec_flags.contains(PageTableFlags::NO_EXECUTE)
+            || rec_flags.contains(PageTableFlags::USER_ACCESSIBLE)
+        {
+            let rec_virt = canonicalize(RECURSIVE_INDEX as u64 * (512 * 1024 * 1024 * 1024));
+            record_violation(
+                &mut summary,
+                Violation {
+                    virt_base: VirtAddr::new(rec_virt),
+                    phys: rec_entry.addr(),
+                    level: PageLevel::P4,
+                    flags: rec_flags,
+                    kind: ViolationKind::DirectRwx,
+                },
+            );
+        }
+    }
 
     let mut scanned_entries = 0usize;
     // Pass 1: Check direct RWX, count low-identity executable pages, and collect
@@ -577,16 +600,63 @@ fn canonicalize(addr: u64) -> u64 {
     }
 }
 
-/// Check a single virtual address for W^X compliance
+/// Check a single virtual address for W^X compliance using effective permissions
+/// accumulated across all parent page-table levels (PML4 -> PDPT -> PD -> PT).
 pub fn check_address(virt_addr: VirtAddr, phys_offset: VirtAddr) -> Result<bool, WxorxError> {
-    unsafe {
-        page_table::with_current_manager(phys_offset, |manager| {
-            match manager.translate_with_flags(virt_addr) {
-                Some((_phys, flags)) => Ok(!is_wxorx_violation(flags)),
-                None => Ok(true), // Unmapped pages don't violate W^X
-            }
-        })
+    let (cr3, _) = Cr3::read();
+    let root_phys = cr3.start_address();
+    let read_table = |phys: PhysAddr| -> &PageTable {
+        let virt = phys_offset + phys.as_u64();
+        unsafe { &*(virt.as_u64() as *const PageTable) }
+    };
+
+    let p4_idx = usize::from(virt_addr.p4_index());
+    let p3_idx = usize::from(virt_addr.p3_index());
+    let p2_idx = usize::from(virt_addr.p2_index());
+    let p1_idx = usize::from(virt_addr.p1_index());
+
+    let pml4 = read_table(root_phys);
+    let p4_entry = &pml4[p4_idx];
+    let p4_flags = p4_entry.flags();
+    if p4_entry.is_unused() || !p4_flags.contains(PageTableFlags::PRESENT) {
+        return Ok(true);
     }
+    if p4_idx == RECURSIVE_INDEX {
+        return Ok(p4_flags.contains(PageTableFlags::NO_EXECUTE)
+            && !p4_flags.contains(PageTableFlags::USER_ACCESSIBLE));
+    }
+    let eff = EffectivePerms::ROOT.combine(p4_flags);
+
+    let pdpt = read_table(p4_entry.addr());
+    let p3_entry = &pdpt[p3_idx];
+    let p3_flags = p3_entry.flags();
+    if p3_entry.is_unused() || !p3_flags.contains(PageTableFlags::PRESENT) {
+        return Ok(true);
+    }
+    let eff = eff.combine(p3_flags);
+    if p3_flags.contains(PageTableFlags::HUGE_PAGE) {
+        return Ok(!(eff.writable && eff.executable));
+    }
+
+    let pd = read_table(p3_entry.addr());
+    let p2_entry = &pd[p2_idx];
+    let p2_flags = p2_entry.flags();
+    if p2_entry.is_unused() || !p2_flags.contains(PageTableFlags::PRESENT) {
+        return Ok(true);
+    }
+    let eff = eff.combine(p2_flags);
+    if p2_flags.contains(PageTableFlags::HUGE_PAGE) {
+        return Ok(!(eff.writable && eff.executable));
+    }
+
+    let pt = read_table(p2_entry.addr());
+    let p1_entry = &pt[p1_idx];
+    let p1_flags = p1_entry.flags();
+    if p1_entry.is_unused() || !p1_flags.contains(PageTableFlags::PRESENT) {
+        return Ok(true);
+    }
+    let eff = eff.combine(p1_flags);
+    Ok(!(eff.writable && eff.executable))
 }
 
 #[cfg(test)]
@@ -810,5 +880,34 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_detects_executable_or_user_recursive_pml4_slot() {
+        let mut h = MockHierarchy::new();
+        let (pml4_phys, pml4) = h.alloc();
+
+        // Executable recursive slot (missing NO_EXECUTE) must fail W^X audit.
+        let rw_exec = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        h.table_mut(pml4)[RECURSIVE_INDEX].set_addr(pml4_phys, rw_exec);
+        let err = validate_hierarchy(pml4_phys, |p| h.read(p))
+            .expect_err("executable recursive PML4 slot must fail");
+        assert!(matches!(err, WxorxError::PolicyViolation(s) if s.violations == 1));
+
+        // User-accessible recursive slot must also fail even with NO_EXECUTE.
+        let u_rw_nx = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+        h.table_mut(pml4)[RECURSIVE_INDEX].set_addr(pml4_phys, u_rw_nx);
+        let err = validate_hierarchy(pml4_phys, |p| h.read(p))
+            .expect_err("user-accessible recursive PML4 slot must fail");
+        assert!(matches!(err, WxorxError::PolicyViolation(s) if s.violations == 1));
+
+        // Supervisor-only RW+NX recursive slot passes cleanly.
+        let k_rw_nx =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        h.table_mut(pml4)[RECURSIVE_INDEX].set_addr(pml4_phys, k_rw_nx);
+        assert!(validate_hierarchy(pml4_phys, |p| h.read(p)).is_ok());
     }
 }

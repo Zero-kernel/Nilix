@@ -328,6 +328,7 @@ const ARCH_CAP_RSBA: u64 = 1 << 2; // RSB Alternate (needs mitigation)
 const ARCH_CAP_SKIP_L1DFL: u64 = 1 << 3; // Skip L1D flush on VMENTRY
 const ARCH_CAP_SSB_NO: u64 = 1 << 4; // Not susceptible to SSB
 const ARCH_CAP_MDS_NO: u64 = 1 << 5; // Not susceptible to MDS
+const ARCH_CAP_RRSBA: u64 = 1 << 19; // Restricted RSB Alternate (eIBRS still needs RSB stuffing)
 
 // ============================================================================
 // Detection Functions
@@ -764,6 +765,21 @@ pub fn init_cpu() -> bool {
     meets_bsp_spectre_floor(&status, ssb_no)
 }
 
+/// Execute `f` with hardware interrupts disabled on bare metal so `IA32_SPEC_CTRL`
+/// MSR read-modify-write and `PER_CPU_SPEC_CTRL` shadow updates remain atomic
+/// against context switches and CPU migration.
+#[inline]
+fn with_spec_ctrl_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
 /// Enable IBRS by setting IA32_SPEC_CTRL.IBRS.
 ///
 /// IBRS restricts indirect branch prediction to prevent cross-privilege
@@ -774,7 +790,7 @@ pub fn enable_ibrs() -> Result<(), SpectreError> {
         return Err(SpectreError::Unsupported("IBRS not supported"));
     }
 
-    unsafe {
+    with_spec_ctrl_irqs_disabled(|| unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
         let next = current | SPEC_CTRL_IBRS;
@@ -785,21 +801,25 @@ pub fn enable_ibrs() -> Result<(), SpectreError> {
         }
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Disable IBRS (not recommended for production).
 pub fn disable_ibrs() -> Result<(), SpectreError> {
-    unsafe {
+    let status = detect();
+    if !status.ibrs_supported {
+        return Err(SpectreError::Unsupported("IBRS not supported"));
+    }
+
+    with_spec_ctrl_irqs_disabled(|| unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
         let next = current & !SPEC_CTRL_IBRS;
         msr.write(next);
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         PER_CPU_SPEC_CTRL[cpu].0.store(next, Ordering::Release);
-    }
+    });
     Ok(())
 }
 
@@ -813,7 +833,7 @@ pub fn enable_stibp() -> Result<(), SpectreError> {
         return Err(SpectreError::Unsupported("STIBP not supported"));
     }
 
-    unsafe {
+    with_spec_ctrl_irqs_disabled(|| unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
         let next = current | SPEC_CTRL_STIBP;
@@ -824,9 +844,8 @@ pub fn enable_stibp() -> Result<(), SpectreError> {
         }
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Enable SSBD (Speculative Store Bypass Disable).
@@ -838,7 +857,7 @@ pub fn enable_ssbd() -> Result<(), SpectreError> {
         return Err(SpectreError::Unsupported("SSBD not supported"));
     }
 
-    unsafe {
+    with_spec_ctrl_irqs_disabled(|| unsafe {
         let mut msr = Msr::new(IA32_SPEC_CTRL);
         let current = msr.read();
         let next = current | SPEC_CTRL_SSBD;
@@ -849,9 +868,8 @@ pub fn enable_ssbd() -> Result<(), SpectreError> {
         }
         let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
         PER_CPU_SPEC_CTRL[cpu].0.store(readback, Ordering::Release);
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Write `IA32_PRED_CMD.IBPB` on bare-metal x86-64 (no-op on hosted builds).
@@ -903,10 +921,29 @@ pub fn try_ibpb() {
 // RSB (Return Stack Buffer) Stuffing
 // ============================================================================
 
+/// Pure decision helper for [`rsb_stuffing_required`] (unit-testable).
+#[inline]
+fn rsb_stuffing_required_from_arch_cap(arch_cap: Option<u64>) -> bool {
+    if let Some(cap) = arch_cap {
+        // Check RSBA / RRSBA BEFORE IBRS_ALL: eIBRS CPUs with RSBA or RRSBA
+        // can still fall back to alternate predictors on RSB underflow and
+        // therefore still require RSB stuffing on context switch.
+        if (cap & (ARCH_CAP_RSBA | ARCH_CAP_RRSBA)) != 0 {
+            return true;
+        }
+        // IBRS_ALL without RSBA/RRSBA means hardware fully handles RSB underflow.
+        if (cap & ARCH_CAP_IBRS_ALL) != 0 {
+            return false;
+        }
+    }
+    // Conservative: stuff RSB if no definitive hardware protection.
+    true
+}
+
 /// Check if RSB stuffing is required for this CPU.
 ///
 /// RSB stuffing is needed when:
-/// - CPU has RSBA (RSB Alternate) set in IA32_ARCH_CAPABILITIES, or
+/// - CPU has RSBA or RRSBA set in IA32_ARCH_CAPABILITIES (even with eIBRS), or
 /// - CPU doesn't have IBRS_ALL (full hardware mitigation), or
 /// - No hardware mitigation is available
 pub fn rsb_stuffing_required() -> bool {
@@ -915,22 +952,10 @@ pub fn rsb_stuffing_required() -> bool {
     }
     let (_, _, _, edx) = cpuid_7_0();
     let has_arch_cap = (edx & (1 << 29)) != 0;
-
-    if has_arch_cap {
-        if let Some(cap) = read_arch_capabilities() {
-            // IBRS_ALL means hardware fully handles branch prediction
-            if (cap & ARCH_CAP_IBRS_ALL) != 0 {
-                return false;
-            }
-            // RSBA means RSB needs mitigation
-            if (cap & ARCH_CAP_RSBA) != 0 {
-                return true;
-            }
-        }
+    if !has_arch_cap {
+        return true;
     }
-
-    // Conservative: stuff RSB if no definitive hardware protection
-    true
+    rsb_stuffing_required_from_arch_cap(read_arch_capabilities())
 }
 
 /// Stuff the Return Stack Buffer (RSB) with safe return addresses.
@@ -1192,6 +1217,9 @@ pub fn exec_barrier() {
 /// Read IA32_ARCH_CAPABILITIES MSR if available.
 #[cfg(target_os = "none")]
 fn read_arch_capabilities() -> Option<u64> {
+    if cpuid_max_basic_leaf() < 7 {
+        return None;
+    }
     let (_, _, _, edx) = cpuid_7_0();
     if (edx & (1 << 29)) == 0 {
         return None;
@@ -1215,37 +1243,28 @@ fn cpuid_max_basic_leaf() -> u32 {
     unsafe { core::arch::x86_64::__cpuid(0).eax }
 }
 
-/// Execute CPUID leaf 7, subleaf 0.
-///
-/// Remove nostack and nomem since push/pop uses stack memory.
+/// Execute CPUID leaf 7, subleaf 0 safely without touching the stack red-zone.
+#[inline]
 fn cpuid_7_0() -> (u32, u32, u32, u32) {
-    let eax: u32;
-    let ebx: u32;
-    let ecx: u32;
-    let edx: u32;
-
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "pop rbx",
-            inout("eax") 7u32 => eax,
-            ebx_out = out(reg) ebx,
-            inout("ecx") 0u32 => ecx,
-            lateout("edx") edx,
-            // No options - push/pop uses both stack and memory
-        );
-    }
-
-    (eax, ebx, ecx, edx)
+    let res = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+    (res.eax, res.ebx, res.ecx, res.edx)
 }
 
-/// Check current SPEC_CTRL MSR value.
+/// Check current SPEC_CTRL MSR value, returning `0` if the CPU does not
+/// implement `IA32_SPEC_CTRL` (avoiding `#GP` on CPUs like `qemu64`).
 pub fn read_spec_ctrl() -> u64 {
+    let status = detect();
+    if !(status.ibrs_supported || status.stibp_supported || status.ssbd_supported) {
+        return 0;
+    }
+    #[cfg(target_os = "none")]
     unsafe {
         let msr = Msr::new(IA32_SPEC_CTRL);
         msr.read()
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
     }
 }
 
@@ -1364,5 +1383,20 @@ mod status_tests {
         assert!(!should_issue_conditional_switch_ibpb(
             false, false, true, true
         ));
+    }
+
+    #[test]
+    fn rsb_stuffing_checks_rsba_and_rrsba_before_ibrs_all() {
+        assert!(rsb_stuffing_required_from_arch_cap(None));
+        assert!(rsb_stuffing_required_from_arch_cap(Some(0)));
+        assert!(rsb_stuffing_required_from_arch_cap(Some(
+            ARCH_CAP_IBRS_ALL | ARCH_CAP_RSBA
+        )));
+        assert!(rsb_stuffing_required_from_arch_cap(Some(
+            ARCH_CAP_IBRS_ALL | ARCH_CAP_RRSBA
+        )));
+        assert!(!rsb_stuffing_required_from_arch_cap(Some(
+            ARCH_CAP_IBRS_ALL | ARCH_CAP_RDCL_NO
+        )));
     }
 }

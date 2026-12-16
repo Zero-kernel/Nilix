@@ -27,7 +27,7 @@
 //! ```
 
 use core::hint::spin_loop;
-use lazy_static::lazy_static;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use spin::Mutex;
 
 use crate::fips::FipsState;
@@ -59,17 +59,87 @@ const RESEED_INTERVAL: u64 = 1024 * 1024; // 1MB
 /// keeps worst-case lock hold times bounded to a single 4KB page.
 const RNG_FILL_CHUNK_SIZE: usize = 4096;
 
-/// Global CSPRNG instance
-lazy_static! {
-    static ref GLOBAL_RNG: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
+/// Cache-line-aligned per-CPU CSPRNG slot to eliminate cross-core spinlock
+/// contention and false sharing across `getrandom`, TCP ISN, and `execve` ASLR.
+#[repr(align(64))]
+struct PerCpuRngSlot {
+    rng: Mutex<Option<ChaCha20Rng>>,
+}
+
+impl PerCpuRngSlot {
+    const fn new() -> Self {
+        Self {
+            rng: Mutex::new(None),
+        }
+    }
+}
+
+/// Per-CPU ChaCha20 CSPRNG instances, lazily seeded from hardware entropy per CPU.
+static PER_CPU_RNG: [PerCpuRngSlot; cpu_local::MAX_CPUS] =
+    [const { PerCpuRngSlot::new() }; cpu_local::MAX_CPUS];
+
+/// Lock-free readiness flag published after [`init_global`] seeds the BSP slot.
+static RNG_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Execute `f` with hardware interrupts masked on bare metal so acquiring a
+/// per-CPU RNG slot can never self-deadlock against an IRQ handler on the same CPU.
+#[inline]
+fn with_rng_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
+#[inline]
+fn current_rng_slot() -> &'static PerCpuRngSlot {
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    &PER_CPU_RNG[cpu]
+}
+
+/// Seed a fresh `ChaCha20Rng` from hardware entropy without holding any lock.
+fn seed_new_chacha20() -> Result<ChaCha20Rng, RngError> {
+    let mut seed = [0u8; 44];
+    if let Err(err) = fill_entropy(&mut seed) {
+        explicit_bzero(&mut seed);
+        return Err(err);
+    }
+
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    key.copy_from_slice(&seed[0..32]);
+    nonce.copy_from_slice(&seed[32..44]);
+
+    let mut rng = ChaCha20Rng::new(&key, &nonce);
+
+    // Clear seed/key/nonce BEFORE second entropy call so they don't remain on
+    // stack if `fill_entropy` fails below.
+    explicit_bzero(&mut seed);
+    explicit_bzero(&mut key);
+    explicit_bzero(&mut nonce);
+
+    // Mix in additional entropy for defense in depth.
+    let mut extra = [0u8; 16];
+    if let Err(err) = fill_entropy(&mut extra) {
+        explicit_bzero(&mut extra);
+        return Err(err);
+    }
+    rng.mix_in(&extra);
+    explicit_bzero(&mut extra);
+
+    Ok(rng)
 }
 
 /// Initialize the global RNG
 ///
 /// This function:
 /// 1. Checks for hardware RNG support (RDRAND/RDSEED)
-/// 2. Seeds a ChaCha20 CSPRNG from hardware entropy
-/// 3. Verifies the RNG is working correctly
+/// 2. Seeds the boot CPU's ChaCha20 CSPRNG from hardware entropy
+/// 3. Marks the per-CPU CSPRNG pool ready (APs lazily seed their own slots)
 ///
 /// # Returns
 ///
@@ -79,49 +149,19 @@ lazy_static! {
 ///
 /// This function should be called early in boot, after CPU feature detection.
 pub fn init_global() -> Result<(), RngError> {
-    // Check hardware support
     if !rdrand_supported() {
         return Err(RngError::RdRandUnsupported);
     }
 
-    // Seed material: 32 bytes key + 12 bytes nonce
-    let mut seed = [0u8; 44];
-    if let Err(err) = fill_entropy(&mut seed) {
-        // Entropy failure can leave a partially filled buffer.
-        explicit_bzero(&mut seed);
-        return Err(err);
-    }
-
-    // Create and initialize the CSPRNG
-    let mut key = [0u8; 32];
-    let mut nonce = [0u8; 12];
-    key.copy_from_slice(&seed[0..32]);
-    nonce.copy_from_slice(&seed[32..44]);
-
-    let mut rng = ChaCha20Rng::new(key, nonce);
-
-    // Clear seed/key/nonce BEFORE second entropy call
-    // so they don't remain on stack if fill_entropy fails below
-    explicit_bzero(&mut seed);
-    explicit_bzero(&mut key);
-    explicit_bzero(&mut nonce);
-
-    // Mix in additional entropy for defense in depth
-    let mut extra = [0u8; 16];
-    if let Err(err) = fill_entropy(&mut extra) {
-        explicit_bzero(&mut extra);
-        return Err(err);
-    }
-    rng.mix_in(&extra);
-
-    // Clear extra entropy from stack
-    explicit_bzero(&mut extra);
-
-    *GLOBAL_RNG.lock() = Some(rng);
+    let rng = seed_new_chacha20()?;
+    with_rng_irqs_disabled(|| {
+        *current_rng_slot().rng.lock() = Some(rng);
+    });
+    RNG_INITIALIZED.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Check if the global CSPRNG is initialized and ready for use.
+/// Check if the global CSPRNG is initialized and ready for use (lock-free, IRQ-safe).
 ///
 /// Allows callers to check RNG readiness before security-critical
 /// operations that require strong entropy (e.g., ISN generation).
@@ -131,10 +171,10 @@ pub fn init_global() -> Result<(), RngError> {
 /// `true` if CSPRNG is initialized and ready, `false` otherwise
 #[inline]
 pub fn is_ready() -> bool {
-    GLOBAL_RNG.lock().is_some()
+    RNG_INITIALIZED.load(Ordering::Acquire)
 }
 
-/// Fill buffer with random bytes from the global CSPRNG
+/// Fill buffer with random bytes from the per-CPU CSPRNG
 ///
 /// # Arguments
 ///
@@ -144,99 +184,120 @@ pub fn is_ready() -> bool {
 ///
 /// `Ok(())` on success, `Err(RngError)` if RNG not initialized
 ///
-/// # R108-3 FIX: Chunked generation
-///
-/// Generates output in `RNG_FILL_CHUNK_SIZE` (4KB) chunks with the global
-/// spin-mutex released between chunks.  This bounds worst-case lock hold time
-/// and reduces cross-core contention for large `getrandom()` calls.
-///
-/// The reseed interval check resets `bytes_generated` only after a successful
-/// entropy mix-in, so transient entropy failures will be retried on
-/// subsequent calls rather than silently continuing without reseeding.
+/// Generates output in `RNG_FILL_CHUNK_SIZE` (4KB) chunks, acquiring both the
+/// FIPS non-approved operation guard and the IRQ-safe per-CPU RNG slot inside
+/// each chunk iteration. This eliminates cross-core spinlock contention, bounds
+/// IRQ-off critical sections, and allows `fips::set_fips_state()` to drain
+/// in-flight callers in microseconds without stalling.
 pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
-    // ChaCha20 is not FIPS 140-2/140-3 approved.
-    // Follow the kdump pattern: check FIPS state before using ChaCha20.
-    //  - Enabled: fall back to direct hardware entropy (RDRAND/RDSEED)
-    //  - Failed:  fail closed — no crypto operations in indeterminate state
-    //  - Disabled: proceed normally with ChaCha20 CSPRNG
-    let _non_fips = match crate::fips::begin_non_fips_operation() {
-        Ok(guard) => guard,
-        Err(FipsState::Enabled) => return fill_entropy(out),
-        Err(FipsState::Failed | FipsState::Disabled) => return Err(RngError::FipsBlocked),
-    };
-
-    for chunk in out.chunks_mut(RNG_FILL_CHUNK_SIZE) {
-        let mut guard = GLOBAL_RNG.lock();
-        let rng = guard.as_mut().ok_or(RngError::NotInitialized)?;
-
-        // Check if we need to reseed
-        if rng.bytes_generated >= RESEED_INTERVAL {
-            let mut seed = [0u8; 32];
-            if fill_entropy(&mut seed).is_ok() {
-                // Only reset counter after successful reseed.
-                // Previously, bytes_generated was reset unconditionally which
-                // masked repeated reseed failures.
-                rng.bytes_generated = 0;
-                rng.mix_in(&seed);
+    if out.is_empty() {
+        match crate::fips::begin_non_fips_operation() {
+            Ok(_guard) => {
+                if !RNG_INITIALIZED.load(Ordering::Acquire) {
+                    return Err(RngError::NotInitialized);
+                }
+                return Ok(());
             }
-            explicit_bzero(&mut seed);
+            Err(FipsState::Enabled) => return Ok(()),
+            Err(FipsState::Failed | FipsState::Disabled) => return Err(RngError::FipsBlocked),
+        }
+    }
+
+    let mut offset = 0usize;
+    while offset < out.len() {
+        // ChaCha20 is not FIPS 140-2/140-3 approved. Check FIPS state per chunk
+        // so enabling FIPS mode drains active callers promptly.
+        //  - Enabled: fall back to direct hardware entropy (RDRAND/RDSEED)
+        //  - Failed:  fail closed — no crypto operations in indeterminate state
+        //  - Disabled: proceed normally with per-CPU ChaCha20 CSPRNG
+        let _non_fips = match crate::fips::begin_non_fips_operation() {
+            Ok(guard) => guard,
+            Err(FipsState::Enabled) => return fill_entropy(&mut out[offset..]),
+            Err(FipsState::Failed | FipsState::Disabled) => return Err(RngError::FipsBlocked),
+        };
+
+        if !RNG_INITIALIZED.load(Ordering::Acquire) {
+            return Err(RngError::NotInitialized);
         }
 
-        rng.fill_bytes(chunk);
-        // Lock is released here (guard dropped) before next chunk iteration,
-        // allowing other CPUs to acquire the RNG for their operations.
+        let end = (offset + RNG_FILL_CHUNK_SIZE).min(out.len());
+        let chunk = &mut out[offset..end];
+
+        // Fast path: try the current CPU's slot under IRQ masking.
+        let needs_seed = with_rng_irqs_disabled(|| {
+            let slot = current_rng_slot();
+            let mut guard = slot.rng.lock();
+            if let Some(rng) = guard.as_mut() {
+                if rng.bytes_generated >= RESEED_INTERVAL {
+                    let mut seed = [0u8; 32];
+                    if fill_entropy(&mut seed).is_ok() {
+                        rng.bytes_generated = 0;
+                        rng.mix_in(&seed);
+                    }
+                    explicit_bzero(&mut seed);
+                }
+                rng.fill_bytes(chunk);
+                false
+            } else {
+                true
+            }
+        });
+
+        if needs_seed {
+            // Lazily seed this AP's slot outside the spinlock.
+            let fresh = seed_new_chacha20()?;
+            with_rng_irqs_disabled(|| {
+                let slot = current_rng_slot();
+                let mut guard = slot.rng.lock();
+                let rng = guard.get_or_insert(fresh);
+                rng.fill_bytes(chunk);
+            });
+        }
+
+        offset = end;
     }
 
     Ok(())
 }
 
-/// Try to fill buffer with random bytes from the global CSPRNG without blocking.
+/// Try to fill buffer with random bytes from the per-CPU CSPRNG without blocking.
 ///
 /// This is intended for contexts where spinning on the RNG mutex could deadlock
-/// (e.g., panic paths with interrupts disabled). If the CSPRNG is available, it
-/// is used. Otherwise, falls back to direct hardware entropy (RDSEED/RDRAND)
-/// without taking any locks.
-///
-/// # G.1 kdump
-///
-/// Used by the crash dump subsystem to generate encryption keys/nonces in
-/// panic context where the main RNG lock may already be held.
-///
-/// # R92-5 FIX
-///
-/// Instead of returning `Err(NotInitialized)` when the lock is contended,
-/// we now fall back to direct hardware entropy. This ensures kdump can
-/// always get entropy for encryption, avoiding plaintext dumps.
+/// (e.g., panic paths with interrupts disabled). If the current CPU's CSPRNG is
+/// available without blocking, it is used. Otherwise, falls back to direct
+/// hardware entropy (RDSEED/RDRAND) without taking any locks.
 pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
-    // Same FIPS gate as fill_random().
     let _non_fips = match crate::fips::begin_non_fips_operation() {
         Ok(guard) => guard,
         Err(FipsState::Enabled) => return fill_entropy(out),
         Err(FipsState::Failed | FipsState::Disabled) => return Err(RngError::FipsBlocked),
     };
 
-    // First, try the CSPRNG if it's available without blocking.
-    if let Some(mut guard) = GLOBAL_RNG.try_lock() {
-        if let Some(rng) = guard.as_mut() {
-            // Check if we need to reseed
-            if rng.bytes_generated >= RESEED_INTERVAL {
-                let mut seed = [0u8; 32];
-                if fill_entropy(&mut seed).is_ok() {
-                    // Only reset counter after successful reseed.
-                    rng.bytes_generated = 0;
-                    rng.mix_in(&seed);
+    if RNG_INITIALIZED.load(Ordering::Acquire) {
+        let filled = with_rng_irqs_disabled(|| {
+            let slot = current_rng_slot();
+            if let Some(mut guard) = slot.rng.try_lock() {
+                if let Some(rng) = guard.as_mut() {
+                    if rng.bytes_generated >= RESEED_INTERVAL {
+                        let mut seed = [0u8; 32];
+                        if fill_entropy(&mut seed).is_ok() {
+                            rng.bytes_generated = 0;
+                            rng.mix_in(&seed);
+                        }
+                        explicit_bzero(&mut seed);
+                    }
+                    rng.fill_bytes(out);
+                    return true;
                 }
-                explicit_bzero(&mut seed);
             }
-
-            rng.fill_bytes(out);
-
+            false
+        });
+        if filled {
             return Ok(());
         }
     }
 
     // Fall back to direct hardware entropy (no locks, panic-safe).
-    // This ensures kdump can always encrypt its output even when CSPRNG is unavailable.
     fill_entropy(out)
 }
 
@@ -315,26 +376,68 @@ pub fn chacha20_xor_keystream(
         }
     };
 
-    let mut cipher = ChaCha20Rng::new(key, nonce);
-    // Wipe the stack copy of the key now that it's been expanded into cipher state.
+    // RFC 8439 §2.4 ChaCha20 encryption (initial block counter = 1, 64B blocks).
+    // Implemented directly over `ChaCha20Rng::chacha20_block` rather than
+    // routing through the FKE CSPRNG so standard RFC 8439 decryptors can
+    // decrypt outputs (e.g. kdump `enc=chacha20`) and no key copy escapes.
+    let mut state = [0u32; 16];
+    state[0] = ChaCha20Rng::CONSTANTS[0];
+    state[1] = ChaCha20Rng::CONSTANTS[1];
+    state[2] = ChaCha20Rng::CONSTANTS[2];
+    state[3] = ChaCha20Rng::CONSTANTS[3];
+    for i in 0..8 {
+        state[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+    }
+    // Wipe the caller-copied key bytes immediately after expanding into state.
     explicit_bzero(&mut key);
 
+    // RFC 8439 starts the stream cipher block counter at 1 (counter 0 is
+    // reserved for Poly1305 one-time key derivation in AEAD constructions).
+    let mut counter: u32 = 1;
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes([
+            nonce[i * 4],
+            nonce[i * 4 + 1],
+            nonce[i * 4 + 2],
+            nonce[i * 4 + 3],
+        ]);
+    }
+
+    let mut block_words = [0u32; 16];
     let mut keystream = [0u8; 64];
-    let mut offset = 0;
+    let mut offset = 0usize;
+    let mut result = Ok(());
     while offset < buf.len() {
+        state[12] = counter;
+        block_words = ChaCha20Rng::chacha20_block(&state);
+        ChaCha20Rng::write_words_to_bytes(&block_words, &mut keystream);
         let chunk = (buf.len() - offset).min(keystream.len());
-        cipher.fill_bytes(&mut keystream[..chunk]);
         for i in 0..chunk {
             buf[offset + i] ^= keystream[i];
         }
         offset += chunk;
+        if offset < buf.len() {
+            match counter.checked_add(1) {
+                Some(next) => counter = next,
+                None => {
+                    result = Err(RngError::ReseedRequired);
+                    break;
+                }
+            }
+        }
     }
 
-    // Defense-in-depth: wipe keystream buffer using write_volatile to
-    // prevent the compiler from optimizing away the zeroing.
+    // Volatile-zero all expanded key state and keystream buffers.
+    for w in state.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    for w in block_words.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
     explicit_bzero(&mut keystream);
 
-    Ok(())
+    result
 }
 
 // ============================================================================
@@ -467,46 +570,53 @@ fn rdseed64() -> Result<u64, RngError> {
     Err(RngError::InsufficientEntropy)
 }
 
-/// Check if RDRAND is supported via CPUID
+/// Cached CPUID hardware RNG capability bits (`RDRAND`, `RDSEED`).
 ///
-/// Remove nostack and nomem since push/pop uses stack memory.
-fn rdrand_supported() -> bool {
-    // CPUID.01H:ECX.RDRAND[bit 30]
-    let ecx: u32;
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            inout("eax") 1u32 => _,
-            lateout("ecx") ecx,
-            lateout("edx") _,
-            // No options - push/pop uses both stack and memory
-        );
+/// Eliminates repeated serializing `CPUID` VMEXITs inside `fill_entropy()`
+/// (previously 2 CPUID instructions per 8 bytes = 1,024 VMEXITs per 4 KiB page).
+const HW_RNG_CAP_PROBED: u8 = 1 << 0;
+const HW_RNG_CAP_RDRAND: u8 = 1 << 1;
+const HW_RNG_CAP_RDSEED: u8 = 1 << 2;
+
+static HW_RNG_CAPS: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+fn probe_hw_rng_caps() -> u8 {
+    let cached = HW_RNG_CAPS.load(Ordering::Acquire);
+    if (cached & HW_RNG_CAP_PROBED) != 0 {
+        return cached;
     }
-    (ecx & (1 << 30)) != 0
+
+    let mut caps = HW_RNG_CAP_PROBED;
+    // SAFETY: CPUID is always supported on x86-64; `__cpuid` / `__cpuid_count`
+    // avoid manual `push rbx`/`pop rbx` and are red-zone safe on all targets.
+    let max_leaf = unsafe { core::arch::x86_64::__cpuid(0).eax };
+    if max_leaf >= 1 {
+        let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
+        if (leaf1.ecx & (1 << 30)) != 0 {
+            caps |= HW_RNG_CAP_RDRAND;
+        }
+    }
+    if max_leaf >= 7 {
+        let leaf7 = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+        if (leaf7.ebx & (1 << 18)) != 0 {
+            caps |= HW_RNG_CAP_RDSEED;
+        }
+    }
+    HW_RNG_CAPS.store(caps, Ordering::Release);
+    caps
 }
 
-/// Check if RDSEED is supported via CPUID
-///
-/// Remove nostack and nomem since push/pop uses stack memory.
+/// Check if RDRAND is supported via cached CPUID leaf 1.
+#[inline]
+fn rdrand_supported() -> bool {
+    (probe_hw_rng_caps() & HW_RNG_CAP_RDRAND) != 0
+}
+
+/// Check if RDSEED is supported via cached CPUID leaf 7 (guarded by max leaf >= 7).
+#[inline]
 fn rdseed_supported() -> bool {
-    // CPUID.07H:EBX.RDSEED[bit 18]
-    let ebx: u32;
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "mov {0:e}, ebx",
-            "pop rbx",
-            out(reg) ebx,
-            inout("eax") 7u32 => _,
-            inout("ecx") 0u32 => _,
-            lateout("edx") _,
-            // No options - push/pop uses both stack and memory
-        );
-    }
-    (ebx & (1 << 18)) != 0
+    (probe_hw_rng_caps() & HW_RNG_CAP_RDSEED) != 0
 }
 
 // ============================================================================
@@ -543,28 +653,34 @@ impl ChaCha20Rng {
     /// amortized scalar ChaCha20 cost for 32-byte `getrandom` calls by ~4.5x.
     const OUTPUT_BYTES_PER_REFILL: usize = 32 + 4 * 64;
 
-    /// Create a new ChaCha20 RNG with given key and nonce
-    pub fn new(key: [u8; 32], nonce: [u8; 12]) -> Self {
-        let mut state = [0u32; 16];
+    /// Create a new ChaCha20 RNG borrowing `key` and `nonce` so no extra
+    /// unzeroized key copy is created on the callee's stack frame.
+    pub fn new(key: &[u8; 32], nonce: &[u8; 12]) -> Self {
+        let mut rng = ChaCha20Rng {
+            state: [0u32; 16],
+            buffer: [0u8; Self::OUTPUT_BYTES_PER_REFILL],
+            available: 0,
+            bytes_generated: 0,
+        };
 
         // Constants
-        state[0] = Self::CONSTANTS[0];
-        state[1] = Self::CONSTANTS[1];
-        state[2] = Self::CONSTANTS[2];
-        state[3] = Self::CONSTANTS[3];
+        rng.state[0] = Self::CONSTANTS[0];
+        rng.state[1] = Self::CONSTANTS[1];
+        rng.state[2] = Self::CONSTANTS[2];
+        rng.state[3] = Self::CONSTANTS[3];
 
         // Key (8 words)
         for i in 0..8 {
-            state[4 + i] =
+            rng.state[4 + i] =
                 u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
         }
 
         // Counter (starts at 0)
-        state[12] = 0;
+        rng.state[12] = 0;
 
         // Nonce (3 words)
         for i in 0..3 {
-            state[13 + i] = u32::from_le_bytes([
+            rng.state[13 + i] = u32::from_le_bytes([
                 nonce[i * 4],
                 nonce[i * 4 + 1],
                 nonce[i * 4 + 2],
@@ -572,14 +688,7 @@ impl ChaCha20Rng {
             ]);
         }
 
-        let mut rng = ChaCha20Rng {
-            state,
-            buffer: [0u8; Self::OUTPUT_BYTES_PER_REFILL],
-            available: 0,
-            bytes_generated: 0,
-        };
-
-        // Pre-fill buffer
+        // Pre-fill buffer (immediately rekeys `rng.state[4..12]` via FKE).
         rng.refill();
         rng
     }
@@ -899,5 +1008,38 @@ mod tests {
         assert_eq!(state[7], 0xcfacafd2);
         assert_eq!(state[8], 0xe46bea80);
         assert_eq!(state[13], 0xccc07c79);
+    }
+
+    #[test]
+    fn test_chacha20_xor_keystream_rfc8439_vector() {
+        // RFC 8439 Section 2.4.2 Test Vector (counter = 1).
+        let key: [u8; 32] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let nonce: [u8; 12] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected_ciphertext: [u8; 114] = [
+            0x6e, 0x2e, 0x35, 0x9a, 0x25, 0x68, 0xf9, 0x80, 0x41, 0xba, 0x07, 0x28, 0xdd, 0x0d,
+            0x69, 0x81, 0xe9, 0x7e, 0x7a, 0xec, 0x1d, 0x43, 0x60, 0xc2, 0x0a, 0x27, 0xaf, 0xcc,
+            0xfd, 0x9f, 0xae, 0x0b, 0xf9, 0x1b, 0x65, 0xc5, 0x52, 0x47, 0x33, 0xab, 0x8f, 0x59,
+            0x3d, 0xab, 0xcd, 0x62, 0xb3, 0x57, 0x16, 0x39, 0xd6, 0x24, 0xe6, 0x51, 0x52, 0xab,
+            0x8f, 0x53, 0x0c, 0x35, 0x9f, 0x08, 0x61, 0xd8, 0x07, 0xca, 0x0d, 0xbf, 0x50, 0x0d,
+            0x6a, 0x61, 0x56, 0xa3, 0x8e, 0x08, 0x8a, 0x22, 0xb6, 0x5e, 0x52, 0xbc, 0x51, 0x4d,
+            0x16, 0xcc, 0xf8, 0x06, 0x81, 0x8c, 0xe9, 0x1a, 0xb7, 0x79, 0x37, 0x36, 0x5a, 0xf9,
+            0x0b, 0xbf, 0x74, 0xa3, 0x5b, 0xe6, 0xb4, 0x0b, 0x8e, 0xed, 0xf2, 0x78, 0x5e, 0x42,
+            0x87, 0x4d,
+        ];
+
+        let mut buf = *plaintext;
+        chacha20_xor_keystream(key, nonce, &mut buf).expect("ChaCha20 encryption must succeed");
+        assert_eq!(buf, expected_ciphertext);
+
+        // Encrypting ciphertext again with the same key/nonce recovers plaintext.
+        chacha20_xor_keystream(key, nonce, &mut buf).expect("ChaCha20 decryption must succeed");
+        assert_eq!(&buf, plaintext);
     }
 }

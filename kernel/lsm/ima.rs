@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
-use audit::crypto::sha256_digest;
+use audit::crypto::{hmac_sha256_digest, sha256_digest, StreamingSha256};
 use cap::{CapId, CapRights};
 
 use crate::policy::{LsmError, LsmPolicy, LsmResult};
@@ -107,6 +107,9 @@ impl StackedLsmPolicy {
 
     #[inline]
     fn eval_all(&self, mut f: impl FnMut(&'static dyn LsmPolicy) -> LsmResult) -> LsmResult {
+        if self.count == 0 {
+            return Err(LsmError::Denied);
+        }
         for i in 0..self.count {
             if let Some(p) = self.policies[i] {
                 f(p)?;
@@ -507,14 +510,24 @@ pub struct ImaMeasurement {
 struct ImaReference {
     path_hash: u64,
     expected_digest: [u8; 32],
+    /// Whether the most recent measurement/appraisal for this reference passed.
+    /// Persisted directly on the reference entry so log ring wrap-around after
+    /// `IMA_LOG_CAPACITY` unrelated measurements never evicts appraisal state.
+    last_appraised_ok: bool,
 }
 
 struct ImaState {
     pcr10: [u8; 32],
     evm_key: [u8; 32],
     evm_key_set: bool,
-    log: Vec<ImaMeasurement>,
-    refs: Vec<ImaReference>,
+    /// Fixed-capacity O(1) ring buffer of recent measurements (zero heap alloc
+    /// and zero O(N) `Vec::remove(0)` shift under spinlock).
+    log: [Option<ImaMeasurement>; IMA_LOG_CAPACITY],
+    log_head: usize,
+    log_len: usize,
+    /// Fixed-capacity reference digest table (zero heap alloc under IRQ-disabled spinlock).
+    refs: [Option<ImaReference>; IMA_REF_CAPACITY],
+    ref_len: usize,
     violations: u64,
 }
 
@@ -524,9 +537,37 @@ impl ImaState {
             pcr10: [0u8; 32],
             evm_key: [0u8; 32],
             evm_key_set: false,
-            log: Vec::new(),
-            refs: Vec::new(),
+            log: [None; IMA_LOG_CAPACITY],
+            log_head: 0,
+            log_len: 0,
+            refs: [None; IMA_REF_CAPACITY],
+            ref_len: 0,
             violations: 0,
+        }
+    }
+
+    #[inline]
+    fn push_log(&mut self, entry: ImaMeasurement) {
+        self.log[self.log_head] = Some(entry);
+        self.log_head = (self.log_head + 1) % IMA_LOG_CAPACITY;
+        if self.log_len < IMA_LOG_CAPACITY {
+            self.log_len += 1;
+        }
+    }
+
+    fn copy_log_into(&self, out: &mut Vec<ImaMeasurement>) {
+        let start = if self.log_len == IMA_LOG_CAPACITY {
+            self.log_head
+        } else {
+            0
+        };
+        for i in 0..self.log_len {
+            let idx = (start + i) % IMA_LOG_CAPACITY;
+            if let Some(entry) = self.log[idx] {
+                if out.len() < out.capacity() {
+                    out.push(entry);
+                }
+            }
         }
     }
 }
@@ -535,23 +576,44 @@ static IMA_MODE: AtomicU8 = AtomicU8::new(ImaMode::Disabled as u8);
 static IMA_SEQ: AtomicU64 = AtomicU64::new(0);
 static IMA_STATE: Mutex<ImaState> = Mutex::new(ImaState::new());
 
-/// Compute RFC 2104 HMAC-SHA256 over `msg` using `key`.
-pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
+/// Execute `f` with hardware interrupts masked on bare-metal x86-64 so
+/// `IMA_STATE` spinlock acquisitions satisfy `LsmPolicy`'s IRQ-safety contract.
+#[inline]
+fn with_ima_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        let rflags: u64;
+        // Omit `nomem`: `pushfq`/`pop` touch the stack, and omitting `nomem`
+        // acts as a compiler memory barrier so lock ops cannot cross `cli`/`sti`.
+        unsafe {
+            core::arch::asm!(
+                "pushfq",
+                "pop {0}",
+                "cli",
+                out(reg) rflags,
+                options(preserves_flags)
+            );
+        }
+        let result = f();
+        if (rflags & (1 << 9)) != 0 {
+            unsafe {
+                core::arch::asm!("sti", options(nostack, preserves_flags));
+            }
+        }
+        result
     }
-    let mut inner_buf = Vec::with_capacity(64 + msg.len());
-    inner_buf.extend_from_slice(&ipad);
-    inner_buf.extend_from_slice(msg);
-    let inner_hash = sha256_digest(&inner_buf);
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    {
+        f()
+    }
+}
 
-    let mut outer_buf = [0u8; 96];
-    outer_buf[..64].copy_from_slice(&opad);
-    outer_buf[64..].copy_from_slice(&inner_hash);
-    sha256_digest(&outer_buf)
+/// Compute RFC 2104 HMAC-SHA256 over `msg` using `key` without heap allocation.
+///
+/// Delegates to `audit::crypto::hmac_sha256_digest` (stack-only streaming
+/// SHA-256 with volatile key/pad zeroization and crypto-stack scrubbing).
+pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    hmac_sha256_digest(key, msg)
 }
 
 /// Compute an EVM HMAC-SHA256 tag covering inode metadata and file content digest.
@@ -565,14 +627,15 @@ pub fn compute_evm_tag(key: &[u8; 32], meta: EvmMetadata, content_digest: &[u8; 
     hmac_sha256(key, &payload)
 }
 
-/// Constant-time 32-byte digest comparison.
+/// Constant-time 32-byte digest comparison hardened against compiler branch
+/// short-circuiting via `core::hint::black_box`.
 #[inline]
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Set global IMA/EVM mode.
@@ -588,43 +651,55 @@ pub fn ima_mode() -> ImaMode {
 
 /// Install the kernel's EVM HMAC verification key.
 pub fn set_evm_key(key: [u8; 32]) {
-    let mut state = IMA_STATE.lock();
-    state.evm_key = key;
-    state.evm_key_set = true;
+    with_ima_irqs_disabled(|| {
+        let mut state = IMA_STATE.lock();
+        state.evm_key = key;
+        state.evm_key_set = true;
+    });
 }
 
-/// Compute a deterministic, content-independent 64-bit FNV-1a identity key for
-/// a canonical VFS path so IMA reference digests stay bound to file identity even
-/// when file bytes are modified.
+/// Compute a deterministic, cryptographically domain-separated 64-bit identity
+/// key (`SHA256("nilix-ima-path-v1:" || path)[..8]`) for a canonical VFS path
+/// so IMA reference digests stay bound to file identity without FNV-1a collision
+/// forgery.
 pub fn hash_ima_path(path: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in path.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    let mut hasher = StreamingSha256::new();
+    hasher.update(b"nilix-ima-path-v1:");
+    hasher.update(path.as_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// Return the number of registered IMA reference digests.
 pub fn ima_reference_count() -> usize {
-    IMA_STATE.lock().refs.len()
+    with_ima_irqs_disabled(|| IMA_STATE.lock().ref_len)
 }
 
 /// Register or update a reference SHA-256 hash for `path_hash`.
 pub fn register_reference_hash(path_hash: u64, expected_digest: [u8; 32]) -> LsmResult {
-    let mut state = IMA_STATE.lock();
-    if let Some(existing) = state.refs.iter_mut().find(|r| r.path_hash == path_hash) {
-        existing.expected_digest = expected_digest;
-        return Ok(());
-    }
-    if state.refs.len() >= IMA_REF_CAPACITY {
-        return Err(LsmError::Internal);
-    }
-    state.refs.push(ImaReference {
-        path_hash,
-        expected_digest,
-    });
-    Ok(())
+    with_ima_irqs_disabled(|| {
+        let mut state = IMA_STATE.lock();
+        let ref_len = state.ref_len;
+        for slot in state.refs[..ref_len].iter_mut().flatten() {
+            if slot.path_hash == path_hash {
+                slot.expected_digest = expected_digest;
+                slot.last_appraised_ok = false;
+                return Ok(());
+            }
+        }
+        if ref_len >= IMA_REF_CAPACITY {
+            return Err(LsmError::Internal);
+        }
+        state.refs[ref_len] = Some(ImaReference {
+            path_hash,
+            expected_digest,
+            last_appraised_ok: false,
+        });
+        state.ref_len = ref_len + 1;
+        Ok(())
+    })
 }
 
 /// Measure `data` with SHA-256, extend PCR-10, and appraise against any registered
@@ -650,53 +725,76 @@ pub fn ima_measure_and_appraise_digest(
         return Ok(digest);
     }
 
-    let mut state = IMA_STATE.lock();
-    // Extend PCR-10: SHA256(pcr_prev || digest).
-    let mut extend_input = [0u8; 64];
-    extend_input[..32].copy_from_slice(&state.pcr10);
-    extend_input[32..].copy_from_slice(&digest);
-    let new_pcr = sha256_digest(&extend_input);
-    state.pcr10 = new_pcr;
+    // Compute any EVM HMAC verification outside the `IMA_STATE` spinlock so
+    // crypto work does not inflate the IRQ-off critical section, then wipe the
+    // temporary stack key copy immediately.
+    let evm_ok = if let Some((meta, supplied_tag)) = evm_check {
+        let key_opt = with_ima_irqs_disabled(|| {
+            let state = IMA_STATE.lock();
+            if state.evm_key_set {
+                Some(state.evm_key)
+            } else {
+                None
+            }
+        });
+        match key_opt {
+            Some(mut key_copy) => {
+                let expected_tag = compute_evm_tag(&key_copy, meta, &digest);
+                for b in key_copy.iter_mut() {
+                    unsafe { core::ptr::write_volatile(b, 0) };
+                }
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                ct_eq_32(&expected_tag, &supplied_tag)
+            }
+            None => false,
+        }
+    } else {
+        true
+    };
 
-    let mut ok = true;
-    match state.refs.iter().find(|r| r.path_hash == path_hash) {
-        Some(reference) => {
-            if !ct_eq_32(&reference.expected_digest, &digest) {
+    let ok = with_ima_irqs_disabled(|| {
+        let mut state = IMA_STATE.lock();
+        // Extend PCR-10: SHA256(pcr_prev || digest).
+        let mut extend_input = [0u8; 64];
+        extend_input[..32].copy_from_slice(&state.pcr10);
+        extend_input[32..].copy_from_slice(&digest);
+        let new_pcr = sha256_digest(&extend_input);
+        state.pcr10 = new_pcr;
+
+        let mut ok = evm_ok;
+        let ref_len = state.ref_len;
+        match state.refs[..ref_len]
+            .iter_mut()
+            .flatten()
+            .find(|r| r.path_hash == path_hash)
+        {
+            Some(reference) => {
+                if !ct_eq_32(&reference.expected_digest, &digest) {
+                    ok = false;
+                }
+                reference.last_appraised_ok = ok;
+            }
+            None if mode == ImaMode::Enforce => {
+                // Enforce mode fails closed when no reference digest is provisioned for
+                // this stable VFS identity (prevents empty-table or unknown-path bypass).
                 ok = false;
             }
+            None => {}
         }
-        None if mode == ImaMode::Enforce => {
-            // Enforce mode fails closed when no reference digest is provisioned for
-            // this stable VFS identity (prevents empty-table or unknown-path bypass).
-            ok = false;
-        }
-        None => {}
-    }
-    if let Some((meta, supplied_tag)) = evm_check {
-        if !state.evm_key_set {
-            ok = false;
-        } else {
-            let expected_tag = compute_evm_tag(&state.evm_key, meta, &digest);
-            if !ct_eq_32(&expected_tag, &supplied_tag) {
-                ok = false;
-            }
-        }
-    }
 
-    if !ok {
-        state.violations = state.violations.saturating_add(1);
-    }
+        if !ok {
+            state.violations = state.violations.saturating_add(1);
+        }
 
-    let seq = IMA_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    if state.log.len() >= IMA_LOG_CAPACITY {
-        state.log.remove(0);
-    }
-    state.log.push(ImaMeasurement {
-        seq,
-        path_hash,
-        digest,
-        pcr_after: new_pcr,
-        appraised_ok: ok,
+        let seq = IMA_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        state.push_log(ImaMeasurement {
+            seq,
+            path_hash,
+            digest,
+            pcr_after: new_pcr,
+            appraised_ok: ok,
+        });
+        ok
     });
 
     if !ok && mode == ImaMode::Enforce {
@@ -707,13 +805,25 @@ pub fn ima_measure_and_appraise_digest(
 
 /// Snapshot the current PCR-10 running aggregate, measurement count, and violation count.
 pub fn ima_status() -> ([u8; 32], usize, u64) {
-    let state = IMA_STATE.lock();
-    (state.pcr10, state.log.len(), state.violations)
+    with_ima_irqs_disabled(|| {
+        let state = IMA_STATE.lock();
+        (state.pcr10, state.log_len, state.violations)
+    })
 }
 
-/// Snapshot recent IMA measurement log entries.
+/// Snapshot recent IMA measurement log entries in chronological order.
+///
+/// Pre-reserves the output buffer fallibly OUTSIDE the IRQ-disabled `IMA_STATE`
+/// spinlock so OOM never panics under lock.
 pub fn ima_measurement_log() -> Vec<ImaMeasurement> {
-    IMA_STATE.lock().log.clone()
+    let mut out = Vec::new();
+    if out.try_reserve_exact(IMA_LOG_CAPACITY).is_err() {
+        return out;
+    }
+    with_ima_irqs_disabled(|| {
+        IMA_STATE.lock().copy_log_into(&mut out);
+    });
+    out
 }
 
 /// Reset IMA state (for tests).
@@ -721,13 +831,18 @@ pub fn ima_measurement_log() -> Vec<ImaMeasurement> {
 fn reset_ima_for_test() {
     IMA_MODE.store(ImaMode::Disabled as u8, Ordering::Release);
     IMA_SEQ.store(0, Ordering::Release);
-    let mut state = IMA_STATE.lock();
-    state.pcr10 = [0u8; 32];
-    state.evm_key = [0u8; 32];
-    state.evm_key_set = false;
-    state.log.clear();
-    state.refs.clear();
-    state.violations = 0;
+    with_ima_irqs_disabled(|| {
+        let mut state = IMA_STATE.lock();
+        state.pcr10 = [0u8; 32];
+        state.evm_key = [0u8; 32];
+        state.evm_key_set = false;
+        state.log = [None; IMA_LOG_CAPACITY];
+        state.log_head = 0;
+        state.log_len = 0;
+        state.refs = [None; IMA_REF_CAPACITY];
+        state.ref_len = 0;
+        state.violations = 0;
+    });
 }
 
 /// Built-in stackable IMA policy: enforces registered file-integrity policies on exec.
@@ -750,39 +865,24 @@ impl LsmPolicy for ImaPolicy {
         if ima_mode() != ImaMode::Enforce {
             return Ok(());
         }
-        let state = IMA_STATE.lock();
-        if state.refs.iter().any(|r| r.path_hash == path_hash) {
-            // Require a verified measurement entry for registered executables.
-            if state
-                .log
+        with_ima_irqs_disabled(|| {
+            let state = IMA_STATE.lock();
+            // Fail closed in Enforce mode: unregistered paths and paths whose
+            // latest appraisal did not succeed are both denied.
+            match state.refs[..state.ref_len]
                 .iter()
-                .rev()
-                .find(|m| m.path_hash == path_hash)
-                .map(|m| m.appraised_ok)
-                .unwrap_or(false)
+                .flatten()
+                .find(|r| r.path_hash == path_hash)
             {
-                return Ok(());
+                Some(r) if r.last_appraised_ok => Ok(()),
+                _ => Err(LsmError::Denied),
             }
-            return Err(LsmError::Denied);
-        }
-        Ok(())
+        })
     }
 
-    fn kpatch_load(&self, _task: &ProcessCtx, _patch_len: usize) -> LsmResult {
-        Ok(())
-    }
-
-    fn kpatch_enable(&self, _task: &ProcessCtx, _patch_id: u64) -> LsmResult {
-        Ok(())
-    }
-
-    fn kpatch_disable(&self, _task: &ProcessCtx, _patch_id: u64) -> LsmResult {
-        Ok(())
-    }
-
-    fn kpatch_unload(&self, _task: &ProcessCtx, _patch_id: u64) -> LsmResult {
-        Ok(())
-    }
+    // kpatch_load / kpatch_enable / kpatch_disable / kpatch_unload:
+    // deliberately NOT overridden so ImaPolicy inherits LsmPolicy's fail-closed
+    // default-deny contract when installed standalone.
 }
 
 /// Global static instance of the IMA policy for stacking.
@@ -876,5 +976,120 @@ mod tests {
         );
 
         reset_ima_for_test();
+    }
+
+    #[test]
+    fn ima_task_exec_fails_closed_and_survives_log_ring_wrap() {
+        let _guard = IMA_TEST_LOCK.lock();
+        reset_ima_for_test();
+        set_ima_mode(ImaMode::Enforce);
+
+        let task = ProcessCtx::new(30, 30, 0, 0, 0, 0);
+        let registered_path = hash_ima_path("/usr/bin/signed");
+        let unregistered_path = hash_ima_path("/tmp/unregistered");
+        let payload = b"#!/bin/sh\necho signed\n";
+        let expected = sha256_digest(payload);
+        register_reference_hash(registered_path, expected).unwrap();
+
+        // Unregistered path must fail closed in Enforce mode.
+        assert_eq!(
+            IMA_POLICY.task_exec(&task, unregistered_path),
+            Err(LsmError::Denied)
+        );
+        // Registered path not yet appraised must also fail closed.
+        assert_eq!(
+            IMA_POLICY.task_exec(&task, registered_path),
+            Err(LsmError::Denied)
+        );
+
+        // After valid appraisal, task_exec succeeds.
+        assert!(ima_measure_and_appraise(registered_path, payload, None).is_ok());
+        assert!(IMA_POLICY.task_exec(&task, registered_path).is_ok());
+
+        // Overfill the 256-entry ring buffer with unrelated measurements;
+        // appraisal status must remain intact on the reference entry.
+        for i in 0..(IMA_LOG_CAPACITY + 32) {
+            let _ = ima_measure_and_appraise(0xdead_0000 + i as u64, b"noise", None);
+        }
+        assert_eq!(ima_measurement_log().len(), IMA_LOG_CAPACITY);
+        assert!(IMA_POLICY.task_exec(&task, registered_path).is_ok());
+
+        // Re-registering a new digest resets appraisal status to unverified.
+        register_reference_hash(registered_path, sha256_digest(b"v2")).unwrap();
+        assert_eq!(
+            IMA_POLICY.task_exec(&task, registered_path),
+            Err(LsmError::Denied)
+        );
+
+        reset_ima_for_test();
+    }
+
+    #[test]
+    fn stacked_empty_fails_closed_and_ima_inherits_kpatch_deny() {
+        let empty = StackedLsmPolicy::new();
+        let root = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        assert_eq!(empty.file_permission(&root, 1, 0), Err(LsmError::Denied));
+        assert_eq!(IMA_POLICY.kpatch_load(&root, 4096), Err(LsmError::Denied));
+        assert_eq!(IMA_POLICY.kpatch_enable(&root, 1), Err(LsmError::Denied));
+        assert_eq!(IMA_POLICY.kpatch_disable(&root, 1), Err(LsmError::Denied));
+        assert_eq!(IMA_POLICY.kpatch_unload(&root, 1), Err(LsmError::Denied));
+    }
+
+    #[test]
+    fn secure_baseline_and_deny_all_hardening_checks() {
+        use crate::policy::{LSM_ATTR_CURRENT, LSM_ATTR_EXEC, SECURE_BASELINE};
+        use crate::{NetControlCtx, NetControlOp};
+
+        let nonroot = ProcessCtx::new(50, 50, 1000, 1000, 1000, 1000);
+        let root = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // Non-root cannot spoof any label on CURRENT/EXEC (e.g. "unconfined " or "root").
+        assert_eq!(
+            SECURE_BASELINE.task_set_self_attr(&nonroot, LSM_ATTR_CURRENT, 1, b"unconfined "),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(
+            SECURE_BASELINE.task_set_self_attr(&nonroot, LSM_ATTR_EXEC, 1, b"root"),
+            Err(LsmError::Denied)
+        );
+        assert!(SECURE_BASELINE
+            .task_set_self_attr(&root, LSM_ATTR_CURRENT, 1, b"confined")
+            .is_ok());
+
+        // file_mmap denies W+X just like memory_mmap/memory_mprotect.
+        assert_eq!(
+            SECURE_BASELINE.file_mmap(&nonroot, 42, 0x2 | 0x4, 0),
+            Err(LsmError::Denied)
+        );
+        assert!(SECURE_BASELINE
+            .file_mmap(&nonroot, 42, 0x1 | 0x4, 0)
+            .is_ok());
+
+        // DenyAllPolicy must deny net_control, net_device_move, and syscall_exit.
+        let net_ctrl = NetControlCtx {
+            op: NetControlOp::ArpLearn,
+            src_ip: 0,
+            dst_ip: 0,
+            proto_data: 0,
+        };
+        assert_eq!(DENY_INST.net_control(&net_ctrl), Err(LsmError::Denied));
+        assert_eq!(
+            DENY_INST.net_device_move(&root, 1, 1, 2),
+            Err(LsmError::Denied)
+        );
+        let sc = SyscallCtx::from_snapshot(
+            1,
+            1,
+            Some(crate::Credentials {
+                uid: 0,
+                gid: 0,
+                euid: 0,
+                egid: 0,
+            }),
+            39,
+            &[0; 6],
+        )
+        .unwrap();
+        assert_eq!(DENY_INST.syscall_exit(&sc, 0), Err(LsmError::Denied));
     }
 }

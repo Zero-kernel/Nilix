@@ -232,14 +232,22 @@ pub fn cleanup_identity_map(
                             }
 
                             let pd_base = identity_pd_base(pdpt_idx, pd_idx);
-                            updated += harden_identity_pd_entry_recursive(
+                            match harden_identity_pd_entry_recursive(
                                 pd_entry,
                                 pd_base,
                                 pdpt_idx,
                                 pd_idx,
                                 current_rsp,
                                 &mut frame_allocator,
-                            )?;
+                            ) {
+                                Ok(n) => updated += n,
+                                Err(err) => {
+                                    if updated > 0 {
+                                        mm::tlb_shootdown::flush_all_local();
+                                    }
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
 
@@ -724,8 +732,9 @@ fn harden_identity_pt(pt: &mut PageTable, pd_base: u64, current_rsp: u64) -> usi
 
 /// Check if a page is part of the bootloader stack region
 ///
-/// We conservatively mark pages containing RSP and up to STACK_GUARD_PAGES below
-/// as stack pages. The stack grows downward, so these pages may be used.
+/// We conservatively mark pages around RSP (`[rsp_page - 32 KiB ..= rsp_page + 16 KiB]`)
+/// as stack pages so both downward stack growth and active caller frames above
+/// `rsp_page` stay writable while non-stack identity pages are hardened RO+NX.
 ///
 /// # Arguments
 ///
@@ -738,16 +747,30 @@ fn is_stack_page(page_vaddr: u64, current_rsp: u64) -> bool {
         return false;
     }
 
-    // Stack guard: preserve the page containing RSP plus 8 pages (32KB) below
-    // This should cover typical bootloader stack usage
-    const STACK_GUARD_PAGES: u64 = 8;
+    const STACK_BELOW_PAGES: u64 = 8; // 32 KiB below RSP for downward growth
+    const STACK_ABOVE_PAGES: u64 = 4; // 16 KiB above RSP for active caller frames
     const PAGE_SIZE: u64 = 4096;
 
     let rsp_page = current_rsp & !0xFFF; // Page containing RSP
-    let stack_bottom = rsp_page.saturating_sub(STACK_GUARD_PAGES * PAGE_SIZE);
+    let stack_bottom = rsp_page.saturating_sub(STACK_BELOW_PAGES * PAGE_SIZE);
+    let stack_top = rsp_page.saturating_add(STACK_ABOVE_PAGES * PAGE_SIZE);
 
-    // Stack region: from stack_bottom to rsp_page (inclusive)
-    page_vaddr >= stack_bottom && page_vaddr <= rsp_page
+    // Stack region: from stack_bottom to stack_top (inclusive)
+    page_vaddr >= stack_bottom && page_vaddr <= stack_top
+}
+
+/// Check if a 2 MiB identity PD region overlaps the preserved bootloader stack window.
+#[inline]
+fn overlaps_stack_2mb_region(pd_base: u64, current_rsp: u64) -> bool {
+    if current_rsp == 0 {
+        return false;
+    }
+    const STACK_BELOW_BYTES: u64 = 8 * 4096;
+    const STACK_ABOVE_BYTES: u64 = 4 * 4096;
+    let rsp_page = current_rsp & !0xFFF;
+    let stack_bottom_pd = rsp_page.saturating_sub(STACK_BELOW_BYTES) & !0x1FFFFF;
+    let stack_top_pd = rsp_page.saturating_add(STACK_ABOVE_BYTES) & !0x1FFFFF;
+    pd_base >= stack_bottom_pd && pd_base <= stack_top_pd
 }
 
 /// Harden a single PD entry using recursive page table access
@@ -756,12 +779,12 @@ fn is_stack_page(page_vaddr: u64, current_rsp: u64) -> bool {
 /// page table frames at any physical address, bypassing the high-half mapping
 /// limitation.
 ///
-/// # L-5 FIX: Split MMIO Huge Pages
+/// # L-5 FIX: Split MMIO & Stack Huge Pages
 ///
-/// When a 2MB huge page contains MMIO regions (VGA, APIC, framebuffer), we
-/// now split it into 512 4KB PTEs instead of marking the entire region writable.
-/// This ensures only actual MMIO pages remain writable, while other pages
-/// (including kernel pages at 0x100000) are marked read-only.
+/// When a 2MB huge page contains MMIO regions (VGA, APIC, framebuffer) or the
+/// active bootloader stack, we split it into 512 4KB PTEs instead of leaving an
+/// entire 2MB identity region writable. Only actual MMIO/stack pages remain
+/// writable, while all other pages (including kernel .text/.rodata) are RO+NX.
 fn harden_identity_pd_entry_recursive(
     pd_entry: &mut PageTableEntry,
     pd_base: u64,
@@ -770,31 +793,15 @@ fn harden_identity_pd_entry_recursive(
     current_rsp: u64,
     frame_allocator: &mut FrameAllocator,
 ) -> Result<usize, HardeningError> {
-    // Calculate the 2MB-aligned base for stack region comparison
-    let stack_pd_base = current_rsp & !0x1FFFFF;
-
     let flags = pd_entry.flags();
     if flags.contains(PageTableFlags::HUGE_PAGE) {
-        // If this 2MB huge page overlaps MMIO, demote to 4KB PTEs
-        // so only the actual MMIO pages remain writable (mmio_flags()).
-        // Previously, the entire 2MB was marked writable, leaving kernel
-        // pages (e.g., at 0x100000) also writable - a security violation.
-        if is_mmio_2mb_region(pd_base) {
-            // Split the 2MB huge page into 512 4KB PTEs
+        // If this 2MB huge page overlaps MMIO or the active bootloader stack,
+        // demote it to 512 4KB PTEs so only the exact MMIO/stack pages remain
+        // writable and no adjacent kernel text/rodata aliases stay writable.
+        if is_mmio_2mb_region(pd_base) || overlaps_stack_2mb_region(pd_base, current_rsp) {
             let pt = unsafe { split_2m_entry(pd_entry, frame_allocator) }
                 .map_err(map_error_to_hardening)?;
-            // Now harden each 4KB page individually: MMIO pages get mmio_flags(),
-            // stack pages stay writable, all other pages get RO + NX
             return Ok(harden_identity_pt(pt, pd_base, current_rsp));
-        }
-
-        // Check if this 2MB region contains the bootloader stack - preserve writability
-        if pd_base == stack_pd_base {
-            // Stack region: keep writable but add NX (code shouldn't run from stack)
-            let mut new_flags = flags;
-            new_flags.insert(PageTableFlags::NO_EXECUTE);
-            pd_entry.set_addr(pd_entry.addr(), new_flags);
-            return Ok(1);
         }
 
         // Normal region: make read-only + NX

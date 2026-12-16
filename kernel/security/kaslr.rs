@@ -383,7 +383,7 @@ const MMAP_OFFSET_GRANULARITY: u64 = 4096;
 /// Called during `Process::new()` and `sys_exec` address-space reset.
 /// Returns `default_base` unchanged on RNG failure (graceful degradation).
 pub fn randomized_mmap_base(default_base: usize) -> usize {
-    if !is_partial_kaslr_enabled() {
+    if !PARTIAL_KASLR_USERSPACE.load(Ordering::Acquire) {
         return default_base;
     }
 
@@ -883,12 +883,16 @@ fn build_kernel_layout_from_linker() -> KernelLayout {
 
 /// Update the global kernel layout from linker symbols
 fn set_kernel_layout(layout: KernelLayout, randomized: bool) {
+    // Store the layout BEFORE publishing KASLR_ENABLED with Release ordering so
+    // any reader observing `is_kaslr_enabled() == true` sees the initialized layout.
+    {
+        let mut guard = KERNEL_LAYOUT.lock();
+        *guard = layout;
+    }
     // Relocation and randomization are separate facts. In
     // particular, deterministic availability relocation must not satisfy the
     // Secure-profile KASLR gate, while a uniformly selected zero slide does.
-    KASLR_ENABLED.store(randomized, Ordering::SeqCst);
-    let mut guard = KERNEL_LAYOUT.lock();
-    *guard = layout;
+    KASLR_ENABLED.store(randomized, Ordering::Release);
 }
 
 #[inline]
@@ -1092,53 +1096,63 @@ impl KptiContext {
 /// writer and reader are always on the same CPU (install during context
 /// switch, read during syscall/interrupt entry on the same CPU), so the
 /// seqlock only protects against interrupt-level concurrency, not cross-CPU.
+#[inline]
+fn with_kaslr_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
 pub fn install_kpti_context(ctx: KptiContext) {
-    // Debug-mode guard — verify interrupts are disabled to prevent
-    // deadlock with interrupt handlers that call current_kpti_context().
-    debug_assert!(
-        !x86_64::instructions::interrupts::are_enabled(),
-        "install_kpti_context: must be called with interrupts disabled"
-    );
+    // Mask interrupts unconditionally (not just in debug builds) so an interrupt
+    // handler calling `current_kpti_context()` on the same CPU can never observe
+    // an odd `kpti_seq` and deadlock.
+    with_kaslr_irqs_disabled(|| {
+        // SMP FIX: Access this CPU's KPTI context via per-CPU storage.
+        let pcpu = cpu_local::current_cpu();
 
-    // SMP FIX: Access this CPU's KPTI context via per-CPU storage.
-    let pcpu = cpu_local::current_cpu();
-
-    // Seqlock write protocol (per-CPU).
-    //
-    // Step 1: Acquire exclusive write access by CAS-ing kpti_seq from an
-    //         even value to odd (write-in-progress).  If another writer is
-    //         active (seq is odd), spin until it completes.
-    let seq = loop {
-        let s = pcpu.kpti_seq.load(Ordering::Relaxed);
-        if (s & 1) != 0 {
-            // Another writer is in progress; wait.
-            core::hint::spin_loop();
-            continue;
-        }
-        match pcpu.kpti_seq.compare_exchange_weak(
-            s,
-            s.wrapping_add(1), // odd → write in progress
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break s,
-            Err(_) => {
+        // Seqlock write protocol (per-CPU).
+        //
+        // Step 1: Acquire exclusive write access by CAS-ing kpti_seq from an
+        //         even value to odd (write-in-progress).  If another writer is
+        //         active (seq is odd), spin until it completes.
+        let seq = loop {
+            let s = pcpu.kpti_seq.load(Ordering::Relaxed);
+            if (s & 1) != 0 {
+                // Another writer is in progress; wait.
                 core::hint::spin_loop();
                 continue;
             }
-        }
-    };
+            match pcpu.kpti_seq.compare_exchange_weak(
+                s,
+                s.wrapping_add(1), // odd → write in progress
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break s,
+                Err(_) => {
+                    core::hint::spin_loop();
+                    continue;
+                }
+            }
+        };
 
-    // Step 2: Write the three context fields.
-    pcpu.kpti_user_cr3.store(ctx.user_cr3, Ordering::Release);
-    pcpu.kpti_kernel_cr3
-        .store(ctx.kernel_cr3, Ordering::Release);
-    pcpu.kpti_pcid.store(ctx.pcid as u64, Ordering::Release);
+        // Step 2: Write the three context fields.
+        pcpu.kpti_user_cr3.store(ctx.user_cr3, Ordering::Release);
+        pcpu.kpti_kernel_cr3
+            .store(ctx.kernel_cr3, Ordering::Release);
+        pcpu.kpti_pcid.store(ctx.pcid as u64, Ordering::Release);
 
-    // Step 3: Publish the completed write by advancing kpti_seq to the
-    //         next even value.  Release ordering ensures all field stores
-    //         are visible before a reader observes the new sequence number.
-    pcpu.kpti_seq.store(seq.wrapping_add(2), Ordering::Release);
+        // Step 3: Publish the completed write by advancing kpti_seq to the
+        //         next even value.  Release ordering ensures all field stores
+        //         are visible before a reader observes the new sequence number.
+        pcpu.kpti_seq.store(seq.wrapping_add(2), Ordering::Release);
+    });
 
     // REMOVED dynamic KPTI_ENABLED toggling.
     //
@@ -1294,13 +1308,13 @@ pub fn flush_tlb() {
 /// Check if KASLR is currently enabled
 #[inline]
 pub fn is_kaslr_enabled() -> bool {
-    KASLR_ENABLED.load(Ordering::Relaxed)
+    KASLR_ENABLED.load(Ordering::Acquire)
 }
 
 /// Check if KPTI is currently enabled
 #[inline]
 pub fn is_kpti_enabled() -> bool {
-    KPTI_ENABLED.load(Ordering::Relaxed)
+    KPTI_ENABLED.load(Ordering::Acquire)
 }
 
 /// Check if any partial KASLR feature is enabled.
@@ -1458,7 +1472,7 @@ fn enable_pcid_if_supported() -> bool {
 /// Check if PCID is currently enabled
 #[inline]
 pub fn is_pcid_enabled() -> bool {
-    PCID_ENABLED.load(Ordering::Relaxed)
+    PCID_ENABLED.load(Ordering::Acquire)
 }
 
 // ============================================================================
@@ -1509,28 +1523,40 @@ pub fn allocate_pcid() -> Option<u16> {
         return None;
     }
 
-    let mut bitmap = PCID_BITMAP.lock();
-
-    // Search for first free PCID (bit not set)
-    // Start from MIN_PCID to skip reserved PCID 0 (and skip fixed KPTI PCIDs when active)
     let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
-    for pcid in MIN_PCID..=MAX_PCID {
-        if kpti_pcid && mm::tlb_shootdown::is_kpti_reserved_pcid(pcid) {
-            continue;
-        }
-        let (idx, mask) = pcid_index_and_mask(pcid);
-        if bitmap[idx] & mask == 0 {
-            // Mark as allocated
-            bitmap[idx] |= mask;
-            // Issue #109 §1.2 (H4): latch fail-closed broadcast mode if any
-            // non-zero PCID is ever allocated without per-PCID residency maps.
-            mm::tlb_shootdown::note_nonzero_pcid_in_use();
-            return Some(pcid);
-        }
-    }
+    with_kaslr_irqs_disabled(|| {
+        let mut bitmap = PCID_BITMAP.lock();
 
-    // All PCIDs exhausted
-    None
+        // Word-level scan using `(!word).trailing_zeros()` (up to 64x faster
+        // than bit-by-bit scanning across all 4096 PCIDs).
+        for (word_idx, word) in bitmap.iter_mut().enumerate() {
+            let base = (word_idx * 64) as u16;
+            // Start with all already-allocated bits masked out; also mask bit 0
+            // (PCID 0 is reserved) on word 0.
+            let mut occupied = *word;
+            if word_idx == 0 {
+                occupied |= 1u64;
+            }
+            while occupied != u64::MAX {
+                let bit = (!occupied).trailing_zeros() as u16;
+                let pcid = base + bit;
+                if pcid > MAX_PCID {
+                    break;
+                }
+                if kpti_pcid && mm::tlb_shootdown::is_kpti_reserved_pcid(pcid) {
+                    occupied |= 1u64 << bit;
+                    continue;
+                }
+                *word |= 1u64 << bit;
+                // Issue #109 §1.2 (H4): latch fail-closed broadcast mode if any
+                // non-zero PCID is ever allocated without per-PCID residency maps.
+                mm::tlb_shootdown::note_nonzero_pcid_in_use();
+                return Some(pcid);
+            }
+        }
+
+        None
+    })
 }
 
 /// Free a previously allocated PCID.
@@ -1565,8 +1591,10 @@ pub fn free_pcid(pcid: u16) {
     }
 
     let (idx, mask) = pcid_index_and_mask(pcid);
-    let mut bitmap = PCID_BITMAP.lock();
-    bitmap[idx] &= !mask;
+    with_kaslr_irqs_disabled(|| {
+        let mut bitmap = PCID_BITMAP.lock();
+        bitmap[idx] &= !mask;
+    });
 }
 
 /// Get the number of currently allocated PCIDs.
@@ -1581,8 +1609,10 @@ pub fn allocated_pcid_count() -> usize {
         return 0;
     }
 
-    let bitmap = PCID_BITMAP.lock();
-    bitmap.iter().map(|w| w.count_ones() as usize).sum()
+    with_kaslr_irqs_disabled(|| {
+        let bitmap = PCID_BITMAP.lock();
+        bitmap.iter().map(|w| w.count_ones() as usize).sum()
+    })
 }
 
 // ============================================================================

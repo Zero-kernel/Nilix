@@ -5,7 +5,7 @@
 //! - **Non-forgeable Handles**: CapId with generation counters prevent use-after-free
 //! - **Rights Restriction**: Capabilities can only delegate reduced rights (monotonic)
 //! - **Fork/Exec Semantics**: CLOEXEC/CLOFORK flags control inheritance
-//! - **IRQ-Safe**: All operations use spinlocks with interrupt disable
+//! - **Process-Context Concurrency**: Spinlock-protected for SMP thread-group sharing (process-context only; never accessed from hard IRQ/NMI handlers)
 //!
 //! # Security Note
 //!
@@ -139,10 +139,12 @@ pub const MAX_CAP_SLOTS: usize = 65535;
 // Capability Table
 // ============================================================================
 
-/// Per-process capability table protected by a spinlock for IRQ safety.
+/// Per-process capability table protected by a process-context spinlock.
 ///
-/// Each process has its own CapTable. The table maps CapId slot indices
-/// to CapEntry objects. Generation counters prevent use-after-free.
+/// Each process has its own CapTable (or shares one across `CLONE_THREAD`
+/// siblings). The table maps CapId slot indices to CapEntry objects, and
+/// generation counters prevent use-after-free. `CapTable` is strictly
+/// process-context (never accessed from hard IRQ or NMI handlers).
 ///
 /// # U.S3 Refcount Invariant (relaxed for U.S2-SLICE-3, CRITICAL-8)
 ///
@@ -202,6 +204,15 @@ struct CapTableInner {
     /// reservation and either installs it allocation-free or returns it through
     /// Drop. Empty-table backing must not be reclaimed while this is non-zero.
     reserved_allocations: usize,
+
+    /// Cached union of rights across all live non-`O_PATH` capability slots
+    /// (recomputed lazily when `ambient_rights_dirty` is true). Enables $O(1)$
+    /// fast-reject (and $O(1)$ exact accept for single-bit rights) in `has_rights`.
+    ambient_rights_union: CapRights,
+
+    /// Set whenever a non-`O_PATH` capability is revoked or its refcount drops
+    /// to zero so `ambient_rights_union` is lazily refreshed on the next query.
+    ambient_rights_dirty: bool,
 }
 
 /// Detached ownership of one unpublished capability-table slot.
@@ -405,6 +416,8 @@ impl CapTable {
             free_charge: None,
             next_generation: 1,
             reserved_allocations: 0,
+            ambient_rights_union: CapRights::empty(),
+            ambient_rights_dirty: false,
         };
         let arc_charge = arc_reservation
             .commit()
@@ -582,12 +595,15 @@ impl CapTable {
     pub fn increment_refcount(&self, cap_id: CapId) -> Result<(), CapError> {
         let inner = self.inner.lock();
         let entry = inner.lookup(cap_id)?;
-        entry.increment_refcount();
-        Ok(())
+        entry.increment_refcount()
     }
 
     /// U.S2-SLICE-2: Decrement refcount for a capability (close).
     /// Returns true if refcount reached 0 (caller should revoke).
+    ///
+    /// Prefer [`Self::decrement_refcount_or_revoke`] on all production paths so
+    /// refcount-zero transitions and slot revocation happen atomically under a
+    /// single lock acquisition.
     ///
     /// # Arguments
     ///
@@ -600,9 +616,18 @@ impl CapTable {
     /// * `Err(CapError::InvalidCapId)` - CapId is invalid or revoked
     #[inline]
     pub fn decrement_refcount(&self, cap_id: CapId) -> Result<bool, CapError> {
-        let inner = self.inner.lock();
-        let entry = inner.lookup(cap_id)?;
-        Ok(entry.decrement_refcount())
+        let mut inner = self.inner.lock();
+        let (reached_zero, non_opath) = {
+            let entry = inner.lookup(cap_id)?;
+            (
+                entry.decrement_refcount(),
+                !entry.flags.contains(CapFlags::O_PATH),
+            )
+        };
+        if reached_zero && non_opath {
+            inner.ambient_rights_dirty = true;
+        }
+        Ok(reached_zero)
     }
 
     /// Atomically decrement a capability's refcount and revoke it under ONE
@@ -611,28 +636,35 @@ impl CapTable {
     /// Retains bounded default-sized backing (`<= DEFAULT_CAP_SLOTS`) so tight
     /// `open`/`eventfd`/`epoll`/`timerfd`/`signalfd`/`pipe`/`socket` + `close`
     /// loops do not churn `Vec` allocations and heap charges on every `0 -> 1 -> 0`
-    /// transition, while still reclaiming overgrown tables once they drain empty.
+    /// transition, while still reclaiming overgrown tables once they drain empty
+    /// (with backing `Vec`/`HeapCharge` drops deferred outside the spinlock).
     #[inline]
     pub fn decrement_refcount_or_revoke(
         &self,
         cap_id: CapId,
     ) -> Result<Option<CapEntry>, CapError> {
-        let mut inner = self.inner.lock();
-        let should_revoke = {
-            let entry = inner.lookup(cap_id)?;
-            entry.decrement_refcount()
-        };
-        if should_revoke {
-            let entry = inner.revoke_retaining_capacity(cap_id)?;
-            if inner.slots.capacity() > DEFAULT_CAP_SLOTS
-                || inner.free.capacity() > DEFAULT_CAP_SLOTS
-            {
-                inner.reclaim_if_unused();
+        let (result, retired) = {
+            let mut inner = self.inner.lock();
+            let should_revoke = {
+                let entry = inner.lookup(cap_id)?;
+                entry.decrement_refcount()
+            };
+            if should_revoke {
+                let entry = inner.revoke_retaining_capacity(cap_id)?;
+                let retired = if inner.slots.capacity() > DEFAULT_CAP_SLOTS
+                    || inner.free.capacity() > DEFAULT_CAP_SLOTS
+                {
+                    inner.take_reclaimable_backing()
+                } else {
+                    None
+                };
+                (Ok(Some(entry)), retired)
+            } else {
+                (Ok(None), None)
             }
-            Ok(Some(entry))
-        } else {
-            Ok(None)
-        }
+        };
+        drop(retired);
+        result
     }
 
     /// U.S3-SLICE-2: Get the current refcount for a capability (self-test only).
@@ -648,31 +680,42 @@ impl CapTable {
     pub fn get_refcount(&self, cap_id: CapId) -> Option<usize> {
         interrupts::without_interrupts(|| {
             let inner = self.inner.lock();
-            let entry = inner.lookup(cap_id).ok()?;
+            let entry = inner.lookup_including_zero_refcount(cap_id).ok()?;
             Some(entry.refcount())
         })
     }
 
-    /// Check if any capability in the table grants the required rights.
+    /// Check if any live non-`O_PATH` capability in the table grants all
+    /// required rights.
     ///
     /// Used by ambient gates such as audit snapshot export to check if
     /// the current process has CAP_AUDIT_READ or similar rights.
     ///
-    /// # Arguments
-    ///
-    /// * `required` - The rights to check for
-    ///
-    /// # Returns
-    ///
-    /// true if any capability in the table grants the required rights
+    /// Excludes `CapFlags::O_PATH` path-only descriptors and zombie
+    /// (`refcount == 0`) slots. Uses a cached `ambient_rights_union` for $O(1)$
+    /// fast-reject and $O(1)$ exact accept on single-bit rights checks.
     pub fn has_rights(&self, required: CapRights) -> bool {
         interrupts::without_interrupts(|| {
-            let inner = self.inner.lock();
-            inner
-                .slots
-                .iter()
-                .flatten()
-                .any(|slot| slot.entry.allows(required))
+            let mut inner = self.inner.lock();
+            let union = inner.refresh_ambient_rights_union();
+            if required.is_empty() {
+                return inner.slots.iter().flatten().any(|slot| {
+                    !slot.entry.flags.contains(CapFlags::O_PATH) && slot.entry.refcount() > 0
+                });
+            }
+            if !union.allows(required) {
+                return false;
+            }
+            // A single required bit in the union is guaranteed to be held by at
+            // least one live non-O_PATH capability slot.
+            if required.bits().is_power_of_two() {
+                return true;
+            }
+            inner.slots.iter().flatten().any(|slot| {
+                !slot.entry.flags.contains(CapFlags::O_PATH)
+                    && slot.entry.refcount() > 0
+                    && slot.entry.allows(required)
+            })
         })
     }
 
@@ -726,6 +769,8 @@ impl CapTable {
             let mut inner = self.inner.lock();
             inner.next_generation = 1;
             inner.reserved_allocations = 0;
+            inner.ambient_rights_union = CapRights::empty();
+            inner.ambient_rights_dirty = false;
 
             let can_retain = expected_owner_key != 0
                 && !inner.slots.is_empty()
@@ -893,6 +938,8 @@ impl CapTable {
                         free_charge: None,
                         next_generation: inner.next_generation,
                         reserved_allocations: 0,
+                        ambient_rights_union: CapRights::empty(),
+                        ambient_rights_dirty: false,
                     },
                     spare,
                 ));
@@ -913,6 +960,8 @@ impl CapTable {
                     free_charge,
                     next_generation: inner.next_generation,
                     reserved_allocations: 0,
+                    ambient_rights_union: CapRights::empty(),
+                    ambient_rights_dirty: true,
                 }
             } else {
                 let mut slots_prepared = match prepare_cap_vec::<Option<CapSlot>>(capacity) {
@@ -944,6 +993,8 @@ impl CapTable {
                     free_charge: Some(free_charge),
                     next_generation: inner.next_generation,
                     reserved_allocations: 0,
+                    ambient_rights_union: CapRights::empty(),
+                    ambient_rights_dirty: true,
                 }
             };
 
@@ -1057,9 +1108,13 @@ impl CapTable {
                     // Overwrite the verbatim-copied refcount with the
                     // child's actual count.
                     if let Some(slot) = &mut inner.slots[idx] {
-                        slot.entry
+                        let prev = slot
+                            .entry
                             .refcount
-                            .store(child_fd_count, core::sync::atomic::Ordering::Relaxed);
+                            .swap(child_fd_count, core::sync::atomic::Ordering::Relaxed);
+                        if prev == 0 && !slot.entry.flags.contains(CapFlags::O_PATH) {
+                            inner.ambient_rights_dirty = true;
+                        }
                     }
                 }
                 None => {}
@@ -1083,11 +1138,12 @@ impl CapTable {
     /// they will get a new (higher) generation counter, preventing
     /// stale CapId references from becoming valid again.
     pub fn apply_cloexec(&self) {
-        // Remove one revoked slot at a time, but destroy the detached
-        // `CapSlot` only after the cap-table lock is released.  CapEntry
-        // variants may own Arcs whose destructors can allocate or take other
-        // locks; dropping them under this spinlock was the last single-layer
-        // CLOEXEC teardown hazard.
+        // Advance a monotonic `cursor` across iterations so `apply_cloexec`
+        // scans the table in strictly O(N) time instead of restarting from 0
+        // (O(N^2)) on every revoked slot, while still dropping detached
+        // `CapSlot` entries outside the spinlock so any `Arc` destructor runs
+        // lock-free.
+        let mut cursor = 0usize;
         loop {
             let revoked = interrupts::without_interrupts(|| {
                 let mut inner = self.inner.lock();
@@ -1100,7 +1156,7 @@ impl CapTable {
                     "R172-06: capability free-list capacity invariant violated"
                 );
 
-                inner.take_cloexec_slot()
+                inner.take_cloexec_slot_from(&mut cursor)
             });
 
             let Some(old_slot) = revoked else { break };
@@ -1117,15 +1173,7 @@ impl CapTable {
     fn reclaim_if_unused_outside_lock(&self) {
         let retired = interrupts::without_interrupts(|| {
             let mut inner = self.inner.lock();
-            if inner.reserved_allocations != 0 || inner.slots.iter().any(Option::is_some) {
-                return None;
-            }
-            Some((
-                core::mem::take(&mut inner.slots),
-                core::mem::take(&mut inner.free),
-                inner.slots_charge.take(),
-                inner.free_charge.take(),
-            ))
+            inner.take_reclaimable_backing()
         });
         drop(retired);
     }
@@ -1138,14 +1186,42 @@ impl Default for CapTable {
 }
 
 impl CapTableInner {
+    #[cfg(test)]
     fn take_cloexec_slot(&mut self) -> Option<CapSlot> {
-        let index = self.slots.iter().position(|slot| {
+        let mut cursor = 0;
+        self.take_cloexec_slot_from(&mut cursor)
+    }
+
+    fn take_cloexec_slot_from(&mut self, cursor: &mut usize) -> Option<CapSlot> {
+        if *cursor >= self.slots.len() {
+            return None;
+        }
+        let rel_idx = self.slots[*cursor..].iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|slot| !slot.entry.inherits_on_exec())
         })?;
+        let index = *cursor + rel_idx;
+        *cursor = index + 1;
         let old_slot = self.slots[index].take()?;
         self.free.push(index as u16);
+        if !old_slot.entry.flags.contains(CapFlags::O_PATH) {
+            self.ambient_rights_dirty = true;
+        }
         Some(old_slot)
+    }
+
+    fn refresh_ambient_rights_union(&mut self) -> CapRights {
+        if self.ambient_rights_dirty {
+            let mut union = CapRights::empty();
+            for slot in self.slots.iter().flatten() {
+                if !slot.entry.flags.contains(CapFlags::O_PATH) && slot.entry.refcount() > 0 {
+                    union |= slot.entry.rights;
+                }
+            }
+            self.ambient_rights_union = union;
+            self.ambient_rights_dirty = false;
+        }
+        self.ambient_rights_union
     }
 
     fn try_with_capacity(capacity: usize) -> Result<Self, CapError> {
@@ -1172,6 +1248,8 @@ impl CapTableInner {
             ),
             next_generation: 1,
             reserved_allocations: 0,
+            ambient_rights_union: CapRights::empty(),
+            ambient_rights_dirty: false,
         })
     }
 
@@ -1191,6 +1269,8 @@ impl CapTableInner {
             free_charge: None,
             next_generation: 1, // Start at 1; 0 is reserved for INVALID
             reserved_allocations: 0,
+            ambient_rights_union: CapRights::empty(),
+            ambient_rights_dirty: false,
         }
     }
 
@@ -1310,8 +1390,16 @@ impl CapTableInner {
         // out of the production cap-table lock hold time.
         #[cfg(debug_assertions)]
         debug_assert!(!self.free.contains(&index));
+        let non_opath_rights = if !entry.flags.contains(CapFlags::O_PATH) && entry.refcount() > 0 {
+            entry.rights
+        } else {
+            CapRights::empty()
+        };
         self.slots[index as usize] = Some(CapSlot { generation, entry });
         self.reserved_allocations -= 1;
+        if !self.ambient_rights_dirty && !non_opath_rights.is_empty() {
+            self.ambient_rights_union |= non_opath_rights;
+        }
 
         CapId::from_parts(index, generation)
     }
@@ -1333,8 +1421,18 @@ impl CapTableInner {
         self.reclaim_if_unused();
     }
 
-    /// Look up a capability by ID.
+    /// Look up a live capability by ID (rejects zombie `refcount == 0` slots).
     fn lookup(&self, cap_id: CapId) -> Result<&CapEntry, CapError> {
+        let entry = self.lookup_including_zero_refcount(cap_id)?;
+        if entry.refcount() == 0 {
+            return Err(CapError::InvalidCapId);
+        }
+        Ok(entry)
+    }
+
+    /// Internal lookup returning the slot entry even if its refcount has reached 0
+    /// (used only by `get_refcount` diagnostics).
+    fn lookup_including_zero_refcount(&self, cap_id: CapId) -> Result<&CapEntry, CapError> {
         if !cap_id.is_valid() {
             return Err(CapError::InvalidCapId);
         }
@@ -1376,6 +1474,9 @@ impl CapTableInner {
                 let old_slot = self.slots[index].take().unwrap();
                 debug_assert!(self.free.capacity() >= self.slots.len());
                 self.free.push(index as u16);
+                if !old_slot.entry.flags.contains(CapFlags::O_PATH) {
+                    self.ambient_rights_dirty = true;
+                }
                 Ok(old_slot.entry)
             }
             _ => Err(CapError::InvalidCapId),
@@ -1434,18 +1535,35 @@ impl CapTableInner {
         }
     }
 
-    fn reclaim_if_unused(&mut self) {
+    #[allow(clippy::type_complexity)]
+    fn take_reclaimable_backing(
+        &mut self,
+    ) -> Option<(
+        Vec<Option<CapSlot>>,
+        Vec<u16>,
+        Option<HeapCharge>,
+        Option<HeapCharge>,
+    )> {
         if self.reserved_allocations != 0 || self.slots.iter().any(Option::is_some) {
-            return;
+            return None;
         }
-        let slots = core::mem::take(&mut self.slots);
-        let free = core::mem::take(&mut self.free);
-        drop(slots);
-        drop(free);
-        let slots_charge = self.slots_charge.take();
-        let free_charge = self.free_charge.take();
-        drop(slots_charge);
-        drop(free_charge);
+        self.ambient_rights_union = CapRights::empty();
+        self.ambient_rights_dirty = false;
+        Some((
+            core::mem::take(&mut self.slots),
+            core::mem::take(&mut self.free),
+            self.slots_charge.take(),
+            self.free_charge.take(),
+        ))
+    }
+
+    fn reclaim_if_unused(&mut self) {
+        if let Some((slots, free, slots_charge, free_charge)) = self.take_reclaimable_backing() {
+            drop(slots);
+            drop(free);
+            drop(slots_charge);
+            drop(free_charge);
+        }
     }
 }
 
@@ -1585,7 +1703,7 @@ mod tests {
                 CapFlags::CLOEXEC,
             ))
             .unwrap();
-        inner.lookup(file).unwrap().increment_refcount();
+        inner.lookup(file).unwrap().increment_refcount().unwrap();
         assert!(inner.take_cloexec_slot().is_some());
         assert!(inner.take_cloexec_slot().is_some());
         assert!(inner.lookup(native_file).is_err());
@@ -1887,20 +2005,82 @@ mod tests {
 
     // Split test — the debug_assert!(prev != 0) will panic on
     // double-decrement in debug builds, so test saturation behavior separately
-    // in release or with #[should_panic] in debug.
+    // on `CapEntry` directly (since `CapTable::lookup` now rejects zombie
+    // `refcount == 0` slots fail-closed).
     #[test]
     #[should_panic(expected = "refcount underflow")]
     fn test_refcount_underflow_detection() {
+        let entry = CapEntry::new(CapObject::Process(1), CapRights::SIGNAL);
+        assert!(entry.decrement_refcount());
+        assert_eq!(entry.refcount(), 0);
+        let _ = entry.decrement_refcount();
+    }
+
+    #[test]
+    fn cap_cloexec_cursor_opath_and_zombie_rejection() {
         let table = CapTable::new();
 
-        // Allocate a capability with refcount=1
-        let entry = CapEntry::new(CapObject::Process(1), CapRights::SIGNAL);
-        let cap_id = table.allocate(entry).unwrap();
+        // Interleave non-CLOEXEC, CLOEXEC, and O_PATH entries.
+        let keep_read = table
+            .allocate(CapEntry::with_flags(
+                CapObject::Process(1),
+                CapRights::READ,
+                CapFlags::empty(),
+            ))
+            .unwrap();
+        let drop_write = table
+            .allocate(CapEntry::with_flags(
+                CapObject::Process(2),
+                CapRights::WRITE,
+                CapFlags::CLOEXEC,
+            ))
+            .unwrap();
+        let opath_admin = table
+            .allocate(CapEntry::with_flags(
+                CapObject::Process(3),
+                CapRights::ADMIN,
+                CapFlags::O_PATH,
+            ))
+            .unwrap();
+        let keep_signal = table
+            .allocate(CapEntry::with_flags(
+                CapObject::Process(4),
+                CapRights::SIGNAL,
+                CapFlags::empty(),
+            ))
+            .unwrap();
+        let drop_exec = table
+            .allocate(CapEntry::with_flags(
+                CapObject::Process(5),
+                CapRights::EXEC,
+                CapFlags::CLOEXEC,
+            ))
+            .unwrap();
 
-        // Decrement to 0
-        let _ = table.decrement_refcount(cap_id).unwrap();
-        assert_eq!(table.get_refcount(cap_id), Some(0));
+        // O_PATH slot must not satisfy ambient has_rights checks.
+        assert!(!table.has_rights(CapRights::ADMIN));
+        assert!(table.has_rights(CapRights::READ));
+        assert!(table.has_rights(CapRights::WRITE));
+        // Multi-bit rights split across two distinct slots must return false.
+        assert!(!table.has_rights(CapRights::READ | CapRights::SIGNAL));
 
-        let _ = table.decrement_refcount(cap_id);
+        // apply_cloexec revokes CLOEXEC slots in O(N) while preserving others.
+        table.apply_cloexec();
+        assert!(table.lookup(keep_read).is_ok());
+        assert!(table.lookup(opath_admin).is_ok());
+        assert!(table.lookup(keep_signal).is_ok());
+        assert!(table.lookup(drop_write).is_err());
+        assert!(table.lookup(drop_exec).is_err());
+        assert!(!table.has_rights(CapRights::WRITE));
+        assert!(!table.has_rights(CapRights::EXEC));
+        assert!(table.has_rights(CapRights::READ));
+        assert!(table.has_rights(CapRights::SIGNAL));
+
+        // Zombie (refcount == 0) slots must fail lookup, increment_refcount, and has_rights.
+        assert!(table.decrement_refcount(keep_signal).unwrap());
+        assert!(table.lookup(keep_signal).is_err());
+        assert!(table.increment_refcount(keep_signal).is_err());
+        assert!(!table.has_rights(CapRights::SIGNAL));
+        assert!(table.revoke(keep_signal).is_ok());
     }
 }

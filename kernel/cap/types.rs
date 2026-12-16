@@ -589,12 +589,26 @@ impl CapEntry {
     }
 
     /// U.S2-SLICE-2: Increment reference count (dup/fork).
+    ///
+    /// Rejects zombie resurrection (`refcount == 0`) and `usize` overflow in
+    /// both debug and release builds so a dying or saturated capability slot
+    /// can never be resurrected or wrapped.
     #[inline]
-    pub fn increment_refcount(&self) {
+    pub fn increment_refcount(&self) -> Result<(), CapError> {
         let result = self
             .refcount
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
-        debug_assert!(result.is_ok(), "CapEntry refcount overflow");
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| {
+                if c == 0 {
+                    None
+                } else {
+                    c.checked_add(1)
+                }
+            });
+        match result {
+            Ok(_) => Ok(()),
+            Err(0) => Err(CapError::InvalidCapId),
+            Err(_) => Err(CapError::OutOfMemory),
+        }
     }
 
     /// U.S2-SLICE-2: Decrement reference count (close).

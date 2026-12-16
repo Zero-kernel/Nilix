@@ -792,6 +792,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 if policy.profile == compliance::HardeningProfile::Secure {
                     lsm::set_policy(&lsm::SECURE_BASELINE);
+                    lsm::seal_policy();
                     if lsm::active_policy_name() != "secure-baseline" {
                         panic!(
                             "Secure profile requires the secure-baseline LSM policy (active: {})",

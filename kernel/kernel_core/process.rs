@@ -9905,7 +9905,7 @@ impl Process {
                         break;
                     }
                     if bumped_caps.try_push(cap_id).is_err() {
-                        let _ = self.cap_table.decrement_refcount(cap_id);
+                        let _ = self.cap_table.decrement_refcount_or_revoke(cap_id);
                         cap_bump_failed = true;
                         break;
                     }
@@ -9913,7 +9913,7 @@ impl Process {
             }
             if cap_bump_failed {
                 for &cap_id in bumped_caps.iter() {
-                    let _ = self.cap_table.decrement_refcount(cap_id);
+                    let _ = self.cap_table.decrement_refcount_or_revoke(cap_id);
                 }
                 if cloned_count > 0 {
                     crate::cgroup::uncharge_fds(charge_cgroup, cloned_count);

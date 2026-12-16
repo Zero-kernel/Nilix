@@ -348,9 +348,10 @@ fn run_scoped(test: &dyn SecurityTest, ctx: &TestContext) -> TestResult {
 
 /// Execute a single test by name.
 pub fn run_test(name: &str, ctx: &TestContext) -> Option<TestOutcome> {
-    let tests: [&dyn SecurityTest; 9] = [
+    let tests: [&dyn SecurityTest; 10] = [
         &QuickValidationTest,
         &WxorxFullValidationTest,
+        &EarlyBootWxorxHandoffTest,
         &RngEntropyTest,
         &KptrGuardTest,
         &SpectreStatusTest,
@@ -549,32 +550,27 @@ impl SecurityTest for KptrGuardTest {
     }
 
     fn run(&self, _ctx: &TestContext) -> TestResult {
-        // Save current state
-        let was_enabled = kptr::is_enabled();
-
-        // Enable for testing
-        kptr::enable();
-
-        // Test with a known kernel-like address
+        // Test with a known kernel-like address without mutating the global
+        // `KPTR_GUARD_ENABLED` toggle (mutating it would temporarily expose
+        // raw pointers on concurrent SMP CPUs).
         let sample_addr = 0xFFFF_FFFF_8010_0000u64;
         let guard = KptrGuard::from_addr(sample_addr);
 
-        // Get obfuscated value
         let obfuscated = guard.obfuscated_value();
         let guarded = guard.guarded_value();
-
-        // Restore original state
-        if !was_enabled {
-            kptr::disable();
-        }
 
         // Verify obfuscation occurred
         if obfuscated == sample_addr {
             return TestResult::Fail("kptr guard did not obfuscate address");
         }
 
-        if guarded == sample_addr && kptr::is_enabled() {
+        if kptr::is_enabled() && guarded == sample_addr {
             return TestResult::Fail("kptr guard not masking when enabled");
+        }
+
+        // Verify NULL stays 0 (matches Linux %p semantics)
+        if KptrGuard::from_addr(0).obfuscated_value() != 0 {
+            return TestResult::Fail("kptr guard must preserve NULL address as 0");
         }
 
         // Verify consistency
@@ -647,27 +643,33 @@ impl SecurityTest for SpectreV1BoundsCheckTest {
     }
 
     fn run(&self, _ctx: &TestContext) -> TestResult {
-        // Test that array bounds are properly checked
-        // This is a compile-time property validated by ensuring bounds checks exist
+        // Exercise a runtime bounds-check + LFENCE speculation barrier using
+        // `black_box` so the compiler cannot constant-fold away the check.
+        let test_array = core::hint::black_box([1u8, 2, 3, 4, 5]);
+        let safe_index = core::hint::black_box(2usize);
+        let unsafe_index = core::hint::black_box(10usize);
 
-        // Simulate accessing an array with bounds check
-        let test_array = [1u8, 2, 3, 4, 5];
-        let safe_index = 2usize; // Valid index
-        let unsafe_index = 10usize; // Out of bounds
+        let array_index_nospec = |idx: usize, len: usize| -> Option<usize> {
+            if idx < len {
+                // SAFETY: LFENCE is always supported on x86-64 (SSE2 baseline).
+                unsafe {
+                    core::arch::asm!("lfence", options(nostack, preserves_flags));
+                }
+                Some(idx)
+            } else {
+                None
+            }
+        };
 
-        // This should work - within bounds
-        if safe_index < test_array.len() {
-            let _value = test_array[safe_index];
-        } else {
-            return TestResult::Fail("Bounds check failed for valid index");
+        match array_index_nospec(safe_index, test_array.len()) {
+            Some(idx) if test_array[idx] == 3 => {}
+            _ => return TestResult::Fail("Bounds check + LFENCE failed for valid index"),
         }
 
-        // This should be prevented by bounds check
-        if unsafe_index < test_array.len() {
-            return TestResult::Fail("Bounds check not enforced");
+        if array_index_nospec(unsafe_index, test_array.len()).is_some() {
+            return TestResult::Fail("Bounds check + LFENCE did not reject out-of-bounds index");
         }
 
-        // The bounds check prevented out-of-bounds access
         TestResult::Pass
     }
 }

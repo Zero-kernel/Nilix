@@ -154,7 +154,7 @@ run_suite drivers 42 0 \
     --lib --locked
 
 # The syscall_test-only guest-oracle policy and missing-subject probe.
-run_suite lsm-syscall-test 7 0 \
+run_suite lsm-syscall-test 10 0 \
     --manifest-path kernel/lsm/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features lsm,syscall_test \
@@ -203,13 +203,13 @@ run_suite seccomp 23 0 \
 # test that is invalid in a hosted process. Keep the security-relevant RF186
 # allocator lifecycle pair executable and count-pinned until that legacy test
 # receives an explicit host-harness conversion.
-run_suite cap-backing 4 10 \
+run_suite cap-backing 4 11 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
     --lib --locked -- cap_backing_
 
-run_suite cap-cloexec 1 13 \
+run_suite cap-cloexec 2 13 \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
@@ -231,7 +231,7 @@ run_suite ipc-robust-futex 41 17 \
     --features mm/host_harness \
     --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_ pipe_fionread_ pipe_lseek_ rwsem_
 
-run_suite crypto 3 0 \
+run_suite crypto 4 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
@@ -284,17 +284,23 @@ run_suite iommu 67 0 \
     --features mm/host_harness \
     --lib --locked
 
-run_suite mitigation-status 5 17 \
+run_suite mitigation-status 6 20 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- spectre::status_tests
 
-run_suite security-wxorx 6 16 \
+run_suite security-wxorx 7 19 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- wxorx::tests
+
+run_suite security-hardening 3 23 \
+    --manifest-path kernel/security/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --features mm/host_harness,cpu_local/host_harness \
+    --lib --locked -- kptr::tests rng::tests
 
 run_suite mitigation-mappings 5 509 \
     --manifest-path kernel/kernel_core/Cargo.toml \

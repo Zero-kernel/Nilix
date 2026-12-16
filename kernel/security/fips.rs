@@ -59,6 +59,8 @@ impl Drop for NonFipsOperationGuard {
 
 /// Enter a non-approved primitive only while FIPS is stably Disabled.
 pub(crate) fn begin_non_fips_operation() -> Result<NonFipsOperationGuard, FipsState> {
+    const MAX_TRANSITION_SPINS: u64 = 10_000_000;
+
     let state = fips_state();
     if state != FipsState::Disabled {
         return Err(state);
@@ -67,7 +69,22 @@ pub(crate) fn begin_non_fips_operation() -> Result<NonFipsOperationGuard, FipsSt
     let mut gate = NON_FIPS_GATE.load(Ordering::Acquire);
     loop {
         if gate & GATE_CLOSED != 0 {
-            return Err(fips_state());
+            // A FIPS transition closed the gate and is draining active callers
+            // before publishing Enabled/Failed. Wait briefly so callers observe
+            // the final target state (e.g., Enabled -> hardware entropy fallback)
+            // instead of a transient Disabled -> FipsBlocked error.
+            let mut spins = 0u64;
+            loop {
+                let current = fips_state();
+                if current != FipsState::Disabled {
+                    return Err(current);
+                }
+                spins = spins.saturating_add(1);
+                if spins >= MAX_TRANSITION_SPINS {
+                    return Err(FipsState::Failed);
+                }
+                core::hint::spin_loop();
+            }
         }
         if gate & GATE_ACTIVE_MASK == GATE_ACTIVE_MASK {
             return Err(FipsState::Failed);
@@ -100,58 +117,87 @@ pub(crate) fn begin_non_fips_operation() -> Result<NonFipsOperationGuard, FipsSt
 ///
 /// Reject no-op Disabled→Disabled transitions (caller should only call this
 /// with Enabled or Failed).
+/// Execute `f` with local interrupts masked on bare metal so an IRQ handler on
+/// the transitioning CPU cannot preempt `set_fips_state` between setting
+/// `GATE_CLOSED` and publishing `FIPS_MODE`.
+#[inline]
+fn with_fips_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
 #[inline]
 pub fn set_fips_state(state: FipsState) {
-    const MAX_GATE_SPINS: u64 = 1_000_000;
+    const MAX_GATE_SPINS: u64 = 10_000_000;
     let desired = state as u8;
     // Refuse Disabled → Disabled (no-op that could mask a bug).
     if desired == FipsState::Disabled as u8 {
         return;
     }
-    // Closing admission and incrementing the active count use the same atomic.
-    // Therefore either an operation is counted before closure (and waited for),
-    // or it observes the closed bit and cannot start.
-    let mut gate = NON_FIPS_GATE.load(Ordering::Acquire);
-    loop {
-        if fips_state() != FipsState::Disabled {
-            return;
-        }
-        if gate & GATE_CLOSED != 0 {
-            let mut spins = 0u64;
-            while fips_state() == FipsState::Disabled {
-                spins = spins.saturating_add(1);
-                if spins >= MAX_GATE_SPINS {
-                    panic!("FIPS state transition stalled while another transition owns the gate");
-                }
-                core::hint::spin_loop();
+    with_fips_irqs_disabled(|| {
+        // Closing admission and incrementing the active count use the same atomic.
+        // Therefore either an operation is counted before closure (and waited for),
+        // or it observes the closed bit and cannot start.
+        let mut gate = NON_FIPS_GATE.load(Ordering::Acquire);
+        loop {
+            if fips_state() != FipsState::Disabled {
+                return;
             }
-            return;
+            if gate & GATE_CLOSED != 0 {
+                let mut spins = 0u64;
+                while fips_state() == FipsState::Disabled {
+                    spins = spins.saturating_add(1);
+                    if spins >= MAX_GATE_SPINS {
+                        // Fail closed without panicking the kernel if another
+                        // transition stalls indefinitely.
+                        let _ = FIPS_MODE.compare_exchange(
+                            FipsState::Disabled as u8,
+                            FipsState::Failed as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                return;
+            }
+            match NON_FIPS_GATE.compare_exchange_weak(
+                gate,
+                gate | GATE_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => gate = observed,
+            }
         }
-        match NON_FIPS_GATE.compare_exchange_weak(
-            gate,
-            gate | GATE_CLOSED,
+
+        let mut spins = 0u64;
+        let mut target = desired;
+        while NON_FIPS_GATE.load(Ordering::Acquire) & GATE_ACTIVE_MASK != 0 {
+            spins = spins.saturating_add(1);
+            if spins >= MAX_GATE_SPINS {
+                // Active non-FIPS callers failed to drain within the bound:
+                // fail closed to FipsState::Failed instead of halting the kernel.
+                target = FipsState::Failed as u8;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        // The gate remains closed permanently because FIPS state is sticky.
+        let _ = FIPS_MODE.compare_exchange(
+            FipsState::Disabled as u8,
+            target,
             Ordering::AcqRel,
             Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(observed) => gate = observed,
-        }
-    }
-
-    let mut spins = 0u64;
-    while NON_FIPS_GATE.load(Ordering::Acquire) & GATE_ACTIVE_MASK != 0 {
-        spins = spins.saturating_add(1);
-        if spins >= MAX_GATE_SPINS {
-            panic!("FIPS state transition stalled on active non-FIPS operations");
-        }
-        core::hint::spin_loop();
-    }
-
-    // The gate remains closed permanently because FIPS state is sticky.
-    let _ = FIPS_MODE.compare_exchange(
-        FipsState::Disabled as u8,
-        desired,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+        );
+    });
 }
