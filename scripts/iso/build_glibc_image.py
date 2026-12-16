@@ -1810,8 +1810,14 @@ def _install_nilix_binaries(
 
 
 def build_glibc_nilix_cfg(
-    edition: str, version: str, root_uuid: uuid.UUID, timeout_secs: int = 3
+    edition: str,
+    version: str,
+    root_uuid: uuid.UUID,
+    timeout_secs: int = 3,
+    *,
+    kernel_sha256: str | None = None,
 ) -> str:
+    sha_line = f"    kernel_sha256 {kernel_sha256.lower()}\n" if kernel_sha256 else ""
     if edition in ("x11", "wayland", "workstation", "gnome", "kde"):
         if edition == "x11":
             label = "X11 + Openbox + GTK3"
@@ -1824,23 +1830,48 @@ def build_glibc_nilix_cfg(
         else:
             label = "Wayland (Weston 14 + seatd + Foot)"
         return (
-            f"# Nilix OS {version} GNU/glibc {edition} UEFI Boot Configuration\n"
+            f"# Nilix OS {version} GNU/glibc {edition} UEFI Boot Configuration (Schema v2)\n"
+            "schema 2\n"
             f"timeout {timeout_secs}\n"
-            "default 0\n\n"
-            f"entry Nilix OS {version} GNU/glibc ({label})\n"
-            "    kernel \\kernel.elf\n"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1\n\n"
+            "default g0001\n"
+            "known_good g0001\n\n"
+            f"entry Nilix OS {version} GNU/glibc ({label}, g0001)\n"
+            "    id g0001\n"
+            "    role known-good\n"
+            "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+            f"{sha_line}"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1 nilix.gen=g0001\n\n"
             f"entry Nilix OS {version} GNU/glibc Console Shell (bash + coreutils)\n"
-            "    kernel \\kernel.elf\n"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init\n"
+            "    id g0001-cli\n"
+            "    role console\n"
+            "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+            f"{sha_line}"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+            f"entry Nilix OS {version} GNU/glibc Recovery Shell\n"
+            "    id recovery\n"
+            "    role recovery\n"
+            "    kernel \\nilix\\fallback\\kernel.elf\n"
+            f"{sha_line}"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.mode=recovery\n"
         )
     return (
-        f"# Nilix OS {version} GNU/glibc Base UEFI Boot Configuration\n"
+        f"# Nilix OS {version} GNU/glibc Base UEFI Boot Configuration (Schema v2)\n"
+        "schema 2\n"
         f"timeout {timeout_secs}\n"
-        "default 0\n\n"
-        f"entry Nilix OS {version} GNU/glibc Base (bash + coreutils)\n"
-        "    kernel \\kernel.elf\n"
-        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init\n"
+        "default g0001\n"
+        "known_good g0001\n\n"
+        f"entry Nilix OS {version} GNU/glibc Base (bash + coreutils, g0001)\n"
+        "    id g0001\n"
+        "    role known-good\n"
+        "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+        f"{sha_line}"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+        f"entry Nilix OS {version} GNU/glibc Recovery Shell\n"
+        "    id recovery\n"
+        "    role recovery\n"
+        "    kernel \\nilix\\fallback\\kernel.elf\n"
+        f"{sha_line}"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.mode=recovery\n"
     )
 
 
@@ -1953,6 +1984,7 @@ def build_glibc_edition(
                 if p.is_dir() and not p.is_symlink():
                     shutil.rmtree(p)
 
+            staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)
             _install_nilix_binaries(rootfs, userspace_dir, staged_efi, staged_kernel)
             _configure_glibc_rootfs(
                 rootfs,
@@ -1964,6 +1996,18 @@ def build_glibc_edition(
                 resolved,
                 skip_glib_schemas=skip_glib_schemas,
             )
+            glibc_base_cmdline = (
+                "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init nilix.gui=1"
+                if edition in ("x11", "wayland", "workstation", "gnome", "kde")
+                else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
+            )
+            # Keep the portable rootfs tarball free of disk-specific generation state
+            # (`root_partuuid` / `g0001`) and hardcoded `keep_generations`; leave retention
+            # unset so `nilix-install` targets (48/128/256 MiB ESP) derive it dynamically.
+            build_release_images.seed_rolling_kernel_policy(
+                rootfs,
+                esp_mb=None,
+            )
             build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
             # 1. Deterministic rootfs tarball
@@ -1971,10 +2015,27 @@ def build_glibc_edition(
 
             layout: dict[str, object] | None = None
             if not rootfs_only:
-                # 2. Deterministic FAT32 ESP
+                # Seed matched-disk retention count and generation index for this 256 MiB GPT disk.
+                build_release_images.seed_rolling_kernel_policy(
+                    rootfs,
+                    esp_mb=build_release_images.INSTALLED_ESP_MB,
+                )
+                build_release_images.seed_rolling_kernel_generation_index(
+                    rootfs,
+                    version=version,
+                    root_uuid=root_uuid,
+                    kernel_sha256=staged_kernel_sha256,
+                    base_cmdline=glibc_base_cmdline,
+                    build_epoch=build_epoch,
+                )
+                build_live_iso._set_tree_mtime(rootfs, build_epoch)
+
+                # 2. Deterministic FAT32 ESP (256 MiB default for rolling kernel generations)
                 nilix_cfg = tmp / "nilix.cfg"
                 nilix_cfg.write_text(
-                    build_glibc_nilix_cfg(edition, version, root_uuid),
+                    build_glibc_nilix_cfg(
+                        edition, version, root_uuid, kernel_sha256=staged_kernel_sha256
+                    ),
                     encoding="utf-8",
                 )
                 esp_img = tmp / "esp.img"

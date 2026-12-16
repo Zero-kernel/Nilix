@@ -20,6 +20,7 @@ metadata, gzip headers, and xz streams are deterministic under
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import gzip
 import hashlib
 import json
@@ -49,10 +50,26 @@ GPT_ARRAY_SECTORS = (GPT_ENTRY_COUNT * GPT_ENTRY_SIZE) // SECTOR_SIZE  # 32
 GPT_TYPE_ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 GPT_TYPE_LINUX_FS = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 
-# Pre-installed persistent disk geometry:
-#   48 MiB FAT32 ESP (4 KiB clusters, matching nilix-install) + 256 MiB Ext3 JBD2 rootfs.
-INSTALLED_ESP_MB = 48
+# Pre-installed persistent disk geometry (P1 rolling kernel architecture):
+#   256 MiB FAT32 ESP (default retention: 5 generations) + 256 MiB Ext3 JBD2 rootfs.
+#   Legacy 48 MiB ESP layout remains supported via automatic capacity degradation (keep=2).
+#   FAT32 requires >= 65,525 data clusters (36 MiB minimum at 512-byte sectors).
+MIN_ESP_MB = 36
+LEGACY_ESP_MB = 48
+INSTALLED_ESP_MB = 256
 INSTALLED_ROOT_MB = 256
+DEFAULT_KERNEL_CHANNEL = "rolling"
+DEFAULT_USERSPACE_CHANNEL = "verified"
+DEV_PUBKEY_PATH = REPO_ROOT / "distro/keys/dev.pub"
+
+
+def keep_generations_for_esp_mb(esp_mb: int) -> int:
+    """Match nilixctl's ESP capacity retention policy."""
+    if esp_mb >= 256:
+        return 5
+    if esp_mb >= 128:
+        return 3
+    return 2
 
 # VHD epoch is 2000-01-01 00:00:00 UTC.
 VHD_EPOCH_UNIX = 946684800
@@ -242,6 +259,8 @@ def build_installed_esp_image(
     build_epoch: int,
 ) -> None:
     """Create a deterministic FAT32 ESP image for a pre-installed UEFI disk."""
+    if size_mb < MIN_ESP_MB:
+        raise ValueError(f"ESP size must be >= {MIN_ESP_MB} MiB for compliant FAT32, got {size_mb}")
     mformat = shutil.which("mformat")
     mmd = shutil.which("mmd")
     mcopy = shutil.which("mcopy")
@@ -263,17 +282,154 @@ def build_installed_esp_image(
         check=True,
         env=env,
     )
-    for d in ("::/EFI", "::/EFI/BOOT", "::/loader"):
+    for d in (
+        "::/EFI",
+        "::/EFI/BOOT",
+        "::/loader",
+        "::/nilix",
+        "::/nilix/gen",
+        "::/nilix/gen/g0001",
+        "::/nilix/fallback",
+    ):
         subprocess.run([mmd, "-i", str(esp_img), d], check=True, env=env)
     for src, dst in (
         (efi_bin, "::/EFI/BOOT/BOOTX64.EFI"),
         (nilix_cfg, "::/loader/nilix.cfg"),
+        (nilix_cfg, "::/loader/nilix.cfg.bak"),
+        (kernel_elf, "::/nilix/gen/g0001/kernel.elf"),
+        (kernel_elf, "::/nilix/fallback/kernel.elf"),
         (kernel_elf, "::/kernel.elf"),
     ):
         os.utime(src, (build_epoch, build_epoch))
         subprocess.run([mcopy, "-m", "-i", str(esp_img), str(src), dst], check=True, env=env)
     build_live_iso._normalize_fat32_dir_timestamps(esp_img, build_epoch)
     os.utime(esp_img, (build_epoch, build_epoch))
+
+
+def seed_rolling_kernel_policy(
+    installed_rootfs: Path,
+    *,
+    esp_mb: int | None = None,
+    channel: str = DEFAULT_KERNEL_CHANNEL,
+    userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
+) -> None:
+    """Seed `/etc/nilix/kernel.toml` and `dev.pub`.
+
+    When `esp_mb` is `None` (portable installer rootfs tarballs), `keep_generations`
+    is intentionally omitted so `nilixctl` derives retention dynamically from the
+    installed ESP partition capacity (48 MiB -> 2, 128 MiB -> 3, 256 MiB -> 5).
+    """
+    if not DEV_PUBKEY_PATH.is_file():
+        raise FileNotFoundError(f"missing development public key: {DEV_PUBKEY_PATH}")
+
+    keys_dir = installed_rootfs / "etc/nilix/keys"
+    for d in (installed_rootfs / "etc/nilix", keys_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+
+    dev_pub_dst = keys_dir / "dev.pub"
+    shutil.copyfile(DEV_PUBKEY_PATH, dev_pub_dst)
+    os.chmod(dev_pub_dst, 0o644)
+
+    keep_line = (
+        f"keep_generations = {keep_generations_for_esp_mb(esp_mb)}\n"
+        if esp_mb is not None
+        else "# keep_generations is derived dynamically from the installed ESP capacity\n"
+    )
+    kernel_toml = (
+        "# Nilix OS Rolling Kernel Policy (P1)\n"
+        f'channel = "{channel}"\n'
+        f'userspace_channel = "{userspace_channel}"\n'
+        f"{keep_line}"
+        "auto_rollback = true\n"
+        "boot_tries = 3\n"
+    )
+    toml_dst = installed_rootfs / "etc/nilix/kernel.toml"
+    toml_dst.write_text(kernel_toml, encoding="utf-8")
+    os.chmod(toml_dst, 0o644)
+
+
+def seed_rolling_kernel_generation_index(
+    installed_rootfs: Path,
+    version: str,
+    root_uuid: uuid.UUID,
+    kernel_sha256: str,
+    base_cmdline: str,
+    build_epoch: int,
+    *,
+    timeout_secs: int = 3,
+    channel: str = DEFAULT_KERNEL_CHANNEL,
+    userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
+) -> None:
+    """Seed disk-specific `/var/lib/nilix/generations/index.json` for a matched GPT disk."""
+    state_dir = installed_rootfs / "var/lib/nilix/generations"
+    for d in (installed_rootfs / "var/lib/nilix", state_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+
+    published_at = datetime.fromtimestamp(build_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    index_obj = {
+        "schema_version": 1,
+        "channel": channel,
+        "userspace_channel": userspace_channel,
+        "last_sequence": 0,
+        "next_gen_seq": 2,
+        "root_partuuid": str(root_uuid),
+        "base_cmdline": base_cmdline,
+        "timeout_secs": timeout_secs,
+        "generations": [
+            {
+                "id": "g0001",
+                "seq": 1,
+                "version": version,
+                "channel": channel,
+                "role": "known-good",
+                "kernel_sha256": kernel_sha256.lower(),
+                "initramfs_sha256": None,
+                "bootinfo_version": 4,
+                "kernel_abi_level": 14,
+                "tries": 0,
+                "pinned": False,
+                "published_at": published_at,
+            }
+        ],
+    }
+    index_dst = state_dir / "index.json"
+    index_dst.write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
+    os.chmod(index_dst, 0o644)
+
+
+def seed_rolling_kernel_rootfs(
+    installed_rootfs: Path,
+    version: str,
+    root_uuid: uuid.UUID,
+    kernel_sha256: str,
+    base_cmdline: str,
+    build_epoch: int,
+    *,
+    timeout_secs: int = 3,
+    esp_mb: int = INSTALLED_ESP_MB,
+    channel: str = DEFAULT_KERNEL_CHANNEL,
+    userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
+) -> None:
+    """Seed `/etc/nilix/kernel.toml`, `dev.pub`, and `g0001` generation state for a matched disk."""
+    seed_rolling_kernel_policy(
+        installed_rootfs,
+        esp_mb=esp_mb,
+        channel=channel,
+        userspace_channel=userspace_channel,
+    )
+    seed_rolling_kernel_generation_index(
+        installed_rootfs,
+        version=version,
+        root_uuid=root_uuid,
+        kernel_sha256=kernel_sha256,
+        base_cmdline=base_cmdline,
+        build_epoch=build_epoch,
+        timeout_secs=timeout_secs,
+        channel=channel,
+        userspace_channel=userspace_channel,
+    )
 
 
 def stage_installed_rootfs(
@@ -284,6 +440,9 @@ def stage_installed_rootfs(
     root_uuid: uuid.UUID,
     build_epoch: int,
     hostname: str = "nilix",
+    kernel_sha256: str | None = None,
+    esp_mb: int = INSTALLED_ESP_MB,
+    timeout_secs: int = 3,
 ) -> None:
     """Create the pre-installed rootfs tree matching `nilix-install`."""
     shutil.copytree(live_rootfs, installed_rootfs, symlinks=True)
@@ -335,6 +494,23 @@ def stage_installed_rootfs(
         dst = installed_rootfs / rel_path
         dst.write_text(content, encoding="utf-8")
         os.chmod(dst, 0o644)
+
+    eff_kernel_sha256 = kernel_sha256
+    if eff_kernel_sha256 is None:
+        staged_boot_kernel = installed_rootfs / "boot/kernel.elf"
+        if staged_boot_kernel.is_file():
+            eff_kernel_sha256 = sha256_file(staged_boot_kernel)
+    if eff_kernel_sha256 is not None:
+        seed_rolling_kernel_rootfs(
+            installed_rootfs,
+            version=ver,
+            root_uuid=root_uuid,
+            kernel_sha256=eff_kernel_sha256,
+            base_cmdline="console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init",
+            build_epoch=build_epoch,
+            timeout_secs=timeout_secs,
+            esp_mb=esp_mb,
+        )
     build_live_iso._set_tree_mtime(installed_rootfs, build_epoch)
 
 
@@ -473,18 +649,33 @@ def build_installed_ext3_image(
         subprocess.run([e2fsck, "-fn", str(root_img)], check=True)
 
 
-def build_installed_nilix_cfg(root_uuid: uuid.UUID, timeout_secs: int = 3) -> str:
+def build_installed_nilix_cfg(
+    root_uuid: uuid.UUID,
+    timeout_secs: int = 3,
+    *,
+    kernel_sha256: str | None = None,
+    version: str = build_live_iso.DEFAULT_VERSION,
+) -> str:
+    sha_line = f"    kernel_sha256 {kernel_sha256.lower()}\n" if kernel_sha256 else ""
     return (
-        "# Nilix OS Installed System Boot Configuration\n"
+        "# Nilix OS Installed System Boot Configuration (Schema v2)\n"
+        "schema 2\n"
         f"timeout {timeout_secs}\n"
-        "default 0\n"
+        "default g0001\n"
+        "known_good g0001\n"
         "\n"
-        "entry Nilix OS (Default)\n"
-        "    kernel \\kernel.elf\n"
-        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init\n"
+        f"entry Nilix OS {version} (g0001, known-good)\n"
+        "    id g0001\n"
+        "    role known-good\n"
+        "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
+        f"{sha_line}"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n"
         "\n"
         "entry Nilix OS (Recovery Shell)\n"
-        "    kernel \\kernel.elf\n"
+        "    id recovery\n"
+        "    role recovery\n"
+        "    kernel \\nilix\\fallback\\kernel.elf\n"
+        f"{sha_line}"
         f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.mode=recovery\n"
     )
 
@@ -612,7 +803,10 @@ def build_all_release_images(
     extra_cmdline: str = "",
     commit: str | None = None,
     reuse_prebuilt_dist: bool = False,
+    esp_mb: int = INSTALLED_ESP_MB,
 ) -> dict[str, object]:
+    if esp_mb < MIN_ESP_MB:
+        raise ValueError(f"--esp-mb must be >= {MIN_ESP_MB} for compliant FAT32, got {esp_mb}")
     ver = build_live_iso.validate_release_version(version)
     efi_bin = esp_dir / "EFI/BOOT/BOOTX64.EFI"
     kernel_elf = esp_dir / "kernel.elf"
@@ -709,6 +903,7 @@ def build_all_release_images(
         root_fs_uuid = deterministic_uuid(f"nilix.os/installed-disk/{ver}/ext3-fs")
         root_hash_seed = deterministic_uuid(f"nilix.os/installed-disk/{ver}/ext3-hash")
 
+        staged_kernel_sha256 = sha256_file(staged_kernel)
         installed_rootfs = td_path / "installed-rootfs"
         stage_installed_rootfs(
             live_rootfs,
@@ -717,10 +912,18 @@ def build_all_release_images(
             esp_uuid=esp_uuid,
             root_uuid=root_uuid,
             build_epoch=build_epoch,
+            kernel_sha256=staged_kernel_sha256,
+            esp_mb=esp_mb,
+            timeout_secs=timeout_secs,
         )
         installed_cfg = td_path / "installed-nilix.cfg"
         installed_cfg.write_text(
-            build_installed_nilix_cfg(root_uuid, timeout_secs=timeout_secs),
+            build_installed_nilix_cfg(
+                root_uuid,
+                timeout_secs=timeout_secs,
+                kernel_sha256=staged_kernel_sha256,
+                version=ver,
+            ),
             encoding="utf-8",
         )
         installed_esp_img = td_path / "installed-esp.img"
@@ -729,7 +932,7 @@ def build_all_release_images(
             staged_efi,
             staged_kernel,
             installed_cfg,
-            size_mb=INSTALLED_ESP_MB,
+            size_mb=esp_mb,
             build_epoch=build_epoch,
         )
         installed_root_img = td_path / "installed-root.img"
@@ -906,8 +1109,10 @@ def build_all_release_images(
                 "disk_guid": disk_layout["disk_guid"],
                 "esp_partuuid": str(esp_uuid),
                 "root_partuuid": str(root_uuid),
-                "esp_mb": INSTALLED_ESP_MB,
+                "esp_mb": esp_mb,
                 "root_mb": INSTALLED_ROOT_MB,
+                "kernel_channel": DEFAULT_KERNEL_CHANNEL,
+                "userspace_channel": DEFAULT_USERSPACE_CHANNEL,
                 "total_bytes": disk_layout["total_bytes"],
             },
             "artifacts": artifacts_meta,
@@ -942,6 +1147,12 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=3)
     parser.add_argument("--extra-cmdline", type=str, default="")
     parser.add_argument("--commit", type=str, default=None)
+    parser.add_argument(
+        "--esp-mb",
+        type=int,
+        default=INSTALLED_ESP_MB,
+        help=f"Installed FAT32 ESP size in MiB (default: {INSTALLED_ESP_MB}; legacy: {LEGACY_ESP_MB})",
+    )
     args = parser.parse_args()
 
     dist_dir = args.dist if args.dist is not None else (REPO_ROOT / "target/userspace-dist")
@@ -955,6 +1166,7 @@ def main() -> int:
         extra_cmdline=args.extra_cmdline,
         commit=args.commit,
         reuse_prebuilt_dist=args.dist is not None,
+        esp_mb=args.esp_mb,
     )
     print(f"[nilix-release] Built Nilix OS v{manifest['version']} multi-format release set in {args.out_dir}:")
     for item in manifest["artifacts"]:  # type: ignore[index]
