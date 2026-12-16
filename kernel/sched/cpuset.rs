@@ -307,8 +307,8 @@ pub fn cpuset_create(
         return Err(CpusetError::TooDeep);
     }
 
-    // Validate mask is subset of parent
-    let parent_mask = parent.cpus();
+    // Validate mask is subset of parent's effective mask
+    let parent_mask = parent.effective_cpus();
     if (cpus & !parent_mask) != 0 {
         return Err(CpusetError::InvalidMask);
     }
@@ -382,52 +382,93 @@ pub fn cpuset_destroy(admin: &CpusetAdmin, id: CpusetId) -> Result<(), CpusetErr
 /// * `cpus` - New CPU mask (must be subset of parent)
 pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(), CpusetError> {
     admin.mediate(lsm::cpuset_op::SET_CPUS, id, cpus)?;
-    let registry_guard = CPUSET_REGISTRY.read();
-    let registry = registry_guard.as_ref().ok_or(CpusetError::NotInitialized)?;
-
-    let cpuset = registry.sets.get(&id).ok_or(CpusetError::NotFound)?;
-
-    // For root, validate against online CPUs
-    if id == CpusetId::ROOT {
-        let online = online_cpu_mask();
-        if (cpus & !online) != 0 {
-            return Err(CpusetError::InvalidMask);
-        }
-    } else {
-        // For non-root, validate against parent
-        // Return error if parent is missing or dropped
-        // This prevents bypassing parent mask constraints after orphaning
-        match &cpuset.parent {
-            Some(parent_weak) => {
-                match parent_weak.upgrade() {
-                    Some(parent) => {
-                        let parent_mask = parent.cpus();
-                        if (cpus & !parent_mask) != 0 {
-                            return Err(CpusetError::InvalidMask);
-                        }
-                    }
-                    None => {
-                        // Parent has been destroyed - hierarchy integrity violated
-                        return Err(CpusetError::InvalidParent);
-                    }
-                }
-            }
-            None => {
-                // Non-root cpuset without parent reference - should not happen
-                return Err(CpusetError::InvalidParent);
-            }
-        }
-    }
-
     if cpus == 0 {
         return Err(CpusetError::EmptyMask);
     }
 
-    cpuset.set_cpus(cpus);
+    let online = online_cpu_mask();
+    let removed = {
+        let registry_guard = CPUSET_REGISTRY.write();
+        let registry = registry_guard.as_ref().ok_or(CpusetError::NotInitialized)?;
+
+        let cpuset = registry.sets.get(&id).ok_or(CpusetError::NotFound)?;
+
+        // For root, validate against online CPUs
+        if id == CpusetId::ROOT {
+            if (cpus & !online) != 0 {
+                return Err(CpusetError::InvalidMask);
+            }
+        } else {
+            // For non-root, validate against parent's effective mask
+            // Return error if parent is missing or dropped
+            // This prevents bypassing parent mask constraints after orphaning
+            match &cpuset.parent {
+                Some(parent_weak) => {
+                    match parent_weak.upgrade() {
+                        Some(parent) => {
+                            let parent_mask = parent.effective_cpus();
+                            if (cpus & !parent_mask) != 0 {
+                                return Err(CpusetError::InvalidMask);
+                            }
+                        }
+                        None => {
+                            // Parent has been destroyed - hierarchy integrity violated
+                            return Err(CpusetError::InvalidParent);
+                        }
+                    }
+                }
+                None => {
+                    // Non-root cpuset without parent reference - should not happen
+                    return Err(CpusetError::InvalidParent);
+                }
+            }
+        }
+
+        let old_mask = cpuset.cpus();
+        let removed = old_mask & !cpus;
+
+        // Narrowing a parent must never strand a descendant with an empty effective mask.
+        if removed != 0 {
+            for candidate in registry.sets.values() {
+                if candidate.id == id {
+                    continue;
+                }
+                let mut eff = candidate.cpus() & online;
+                let mut cursor = candidate.parent.as_ref().and_then(Weak::upgrade);
+                let mut is_descendant = false;
+                for _ in 0..candidate.depth {
+                    let Some(ancestor) = cursor else {
+                        eff = 0;
+                        break;
+                    };
+                    if ancestor.id == id {
+                        eff &= cpus;
+                        is_descendant = true;
+                    } else {
+                        eff &= ancestor.cpus();
+                    }
+                    cursor = ancestor.parent.as_ref().and_then(Weak::upgrade);
+                }
+                if is_descendant && eff == 0 {
+                    return Err(CpusetError::EmptyMask);
+                }
+            }
+        }
+
+        cpuset.set_cpus(cpus);
+        removed
+    };
+
     // C3 (#90): a wider mask can make a queued task dispatchable on a CPU
     // that has ruled its queue out. The tasks of a cpuset are not listed, so
     // every queue is published; each CPU then looks again on its next pass.
     kernel_core::steal_hint::hint().publish_all();
+
+    // Evict any tasks still executing on CPUs removed from this cpuset mask.
+    let removed_online = removed & online;
+    if removed_online != 0 {
+        crate::enhanced_scheduler::Scheduler::kick_cpus_for_cpuset(removed_online);
+    }
     Ok(())
 }
 
@@ -442,9 +483,20 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
 pub fn effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> u64 {
     let online = online_cpu_mask();
 
-    let cpuset_mask = get_cpuset(cpuset_id)
-        .map(|cs| cs.effective_cpus())
-        .unwrap_or(online);
+    let cpuset_mask = {
+        let registry_guard = CPUSET_REGISTRY.read();
+        match registry_guard.as_ref() {
+            // Early boot before `cpuset::init()`: no cpuset isolation active yet.
+            None => online,
+            // Once initialized, a missing/destroyed cpuset MUST fail closed (0),
+            // never open to all online CPUs.
+            Some(registry) => registry
+                .sets
+                .get(&cpuset_id)
+                .map(|cs| cs.effective_cpus())
+                .unwrap_or(0),
+        }
+    };
 
     // task_affinity == 0 means "no restriction"
     let affinity = if task_affinity == 0 {
@@ -465,11 +517,14 @@ pub fn effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> u64 {
 pub fn try_effective_cpus(cpuset_id: CpusetId, task_affinity: u64) -> Option<u64> {
     let online = online_cpu_mask();
     let registry = CPUSET_REGISTRY.try_read()?;
-    let cpuset_mask = registry
-        .as_ref()
-        .and_then(|registry| registry.sets.get(&cpuset_id).cloned())
-        .map(|cpuset| cpuset.effective_cpus())
-        .unwrap_or(online);
+    let cpuset_mask = match registry.as_ref() {
+        None => online,
+        Some(registry) => registry
+            .sets
+            .get(&cpuset_id)
+            .map(|cpuset| cpuset.effective_cpus())
+            .unwrap_or(0),
+    };
     drop(registry);
 
     let affinity = if task_affinity == 0 {
@@ -496,15 +551,21 @@ pub fn is_cpu_allowed(cpu_id: usize, cpuset_id: CpusetId, task_affinity: u64) ->
 }
 
 /// Called when a task joins a cpuset.
+///
+/// Holds `CPUSET_REGISTRY.read()` across the `task_count` increment so a
+/// concurrent `cpuset_destroy` (`write()` lock) cannot observe `task_count == 0`
+/// and delete the cpuset while a task is joining it.
 pub fn task_joined(cpuset_id: CpusetId) {
-    if let Some(cpuset) = get_cpuset(cpuset_id) {
+    let registry_guard = CPUSET_REGISTRY.read();
+    if let Some(cpuset) = registry_guard.as_ref().and_then(|r| r.sets.get(&cpuset_id)) {
         cpuset.task_joined();
     }
 }
 
 /// Called when a task leaves a cpuset.
 pub fn task_left(cpuset_id: CpusetId) {
-    if let Some(cpuset) = get_cpuset(cpuset_id) {
+    let registry_guard = CPUSET_REGISTRY.read();
+    if let Some(cpuset) = registry_guard.as_ref().and_then(|r| r.sets.get(&cpuset_id)) {
         cpuset.task_left();
     }
 }
