@@ -617,7 +617,7 @@ impl HeapOwner {
         let scale = admission_scale();
         let (total_limit, non_exec_limit, class_limit) = if scale >= 2 {
             let non_exec = OWNER_NON_EXEC_BYTES
-                .saturating_mul(scale.min(8))
+                .saturating_mul(scale.min(16))
                 .min(runtime_admitted_heap_bytes() / 4);
             let total = non_exec.saturating_add(crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES);
             let cls = if class == HeapClass::Exec {
@@ -2174,7 +2174,9 @@ mod tests {
             try_reserve_owned(HeapClass::BlockingIo, 1024 * 1024, Some(owner.clone())),
             Err(HeapAdmissionError::BlockingIoOwnerLimit)
         ));
-        let scaled_owner_non_exec = OWNER_NON_EXEC_BYTES.saturating_mul(8).min(admitted_16x / 4);
+        let scaled_owner_non_exec = OWNER_NON_EXEC_BYTES
+            .saturating_mul(16)
+            .min(admitted_16x / 4);
         assert!(matches!(
             try_reserve_owned(
                 HeapClass::CoreProcess,

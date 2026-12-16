@@ -154,13 +154,15 @@ gtk-font-name=DejaVu Sans 10
 gtk-cursor-theme-size=24
 """
 
-FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering defaults for smooth Firefox ESR UX
+FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering defaults for fast, responsive Firefox ESR UX
 pref("gfx.webrender.software", true);
 pref("layers.acceleration.disabled", true);
 pref("widget.dmabuf.force-enabled", false);
 pref("widget.dmabuf.webgl.enabled", false);
+pref("gfx.x11-egl.force-disabled", true);
 pref("webgl.disabled", true);
 pref("media.hardware-video-decoding.enabled", false);
+pref("media.ffmpeg.vaapi.enabled", false);
 pref("security.sandbox.content.level", 0);
 pref("security.sandbox.socket.process.level", 0);
 pref("security.sandbox.rdd.process.level", 0);
@@ -170,9 +172,25 @@ pref("dom.ipc.processPrelaunch.enabled", false);
 pref("dom.ipc.processCount", 2);
 pref("dom.ipc.processCount.webIsolated", 1);
 pref("network.dns.disableIPv6", true);
+pref("toolkit.storage.synchronous", 0);
+pref("browser.cache.disk.enable", false);
+pref("browser.cache.memory.enable", true);
+pref("browser.startup.homepage", "about:blank");
+pref("browser.newtabpage.enabled", false);
+pref("browser.newtabpage.activity-stream.feeds.topsites", false);
+pref("browser.newtabpage.activity-stream.feeds.system.topstories", false);
+pref("browser.safebrowsing.malware.enabled", false);
+pref("browser.safebrowsing.phishing.enabled", false);
 pref("browser.shell.checkDefaultBrowser", false);
 pref("browser.startup.homepage_override.mstone", "ignore");
 pref("browser.aboutwelcome.enabled", false);
+pref("browser.tabs.animate", false);
+pref("toolkit.cosmeticAnimations.enabled", false);
+pref("ui.prefersReducedMotion", 1);
+pref("extensions.pocket.enabled", false);
+pref("app.normandy.enabled", false);
+pref("toolkit.telemetry.enabled", false);
+pref("toolkit.telemetry.unified", false);
 pref("datareporting.policy.dataSubmissionEnabled", false);
 """
 
@@ -185,17 +203,21 @@ FIREFOX_NILIX_WRAPPER = (
     "export MOZ_DISABLE_DMABUF=1\n"
     "export LIBGL_ALWAYS_SOFTWARE=1\n"
     "export NO_AT_BRIDGE=1\n"
-    "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
     "export MOZ_DISABLE_GMP_SANDBOX=1\n"
     "export MOZ_DISABLE_RDD_SANDBOX=1\n"
     "export MOZ_DISABLE_UTILITY_SANDBOX=1\n"
     "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
     "export MOZ_DISABLE_GPU_SANDBOX=1\n"
-    "mkdir -p /root/.mozilla/nilix-profile\n"
-    "if [ ! -f /root/.mozilla/nilix-profile/user.js ] && [ -f /etc/firefox-esr/nilix.js ]; then\n"
-    "    sed 's/^pref(/user_pref(/' /etc/firefox-esr/nilix.js > /root/.mozilla/nilix-profile/user.js 2>/dev/null || true\n"
+    "PROFILE=/root/.mozilla/nilix-profile\n"
+    "mkdir -p \"$PROFILE\"\n"
+    "if [ -f /etc/firefox-esr/nilix.js ]; then\n"
+    "    sed 's/^pref(/user_pref(/' /etc/firefox-esr/nilix.js > \"$PROFILE/user.js\" 2>/dev/null || true\n"
     "fi\n"
-    'exec /usr/bin/firefox-esr --no-remote --profile /root/.mozilla/nilix-profile "$@"\n'
+    "# Prevent repeated Dock clicks during cold startup from spawning duplicate 70-thread instances.\n"
+    "if [ -f \"$PROFILE/.startup-incomplete\" ] && pgrep -f '/usr/lib/firefox-esr/firefox-esr' >/dev/null 2>&1; then\n"
+    "    exit 0\n"
+    "fi\n"
+    'exec /usr/bin/firefox-esr --profile "$PROFILE" "$@"\n'
 )
 
 # Top-level Debian usrmerge directories.
@@ -1599,6 +1621,7 @@ def _configure_glibc_rootfs(
                 "icon-theme='Adwaita'\n"
                 "clock-show-date=true\n"
                 "clock-show-weekday=true\n"
+                "enable-animations=false\n"
                 "\n"
                 "[org.gnome.shell]\n"
                 "disable-user-extensions=false\n"
@@ -1682,7 +1705,7 @@ def _configure_glibc_rootfs(
             "export LIBMOUNT_FORCE_MOUNT2=always\n"
             "export PYTHONDONTWRITEBYTECODE=1\n"
             "export TZ=\"${TZ:-UTC}\"\n"
-            'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /root/.config /root/.local/share /root/.cache\n'
+            'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /var/cache/fontconfig /root/.config /root/.local/share /root/.cache\n'
             'chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp /tmp/.X11-unix\n'
             "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:64\n"
             "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:65\n"

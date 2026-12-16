@@ -61,7 +61,7 @@ fn runtime_uid_non_exec_bytes() -> usize {
     let scale = super::admission_scale();
     if scale >= 2 {
         UID_NON_EXEC_BYTES
-            .saturating_mul(scale.min(8))
+            .saturating_mul(scale.min(24))
             .min(super::runtime_admitted_heap_bytes() / 2)
     } else {
         UID_NON_EXEC_BYTES
