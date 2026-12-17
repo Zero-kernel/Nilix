@@ -64,7 +64,7 @@ pub const CLONE_NEWNET: u64 = 0x4000_0000;
 
 /// Maximum number of network namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
-pub const MAX_NET_NS_COUNT: u32 = 1024;
+pub const MAX_NET_NS_COUNT: u32 = 4096;
 
 /// Current network namespace count (root starts at 1).
 static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);

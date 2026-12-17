@@ -49,7 +49,7 @@ pub const MAX_MNT_NS_LEVEL: u8 = 32;
 /// Prevents DoS via unbounded flat fan-out namespace creation exhausting kernel
 /// heap (each namespace eagerly materializes a VFS mount table clone). Matches
 /// the limit used by PID/IPC/NET/USER namespaces.
-pub const MAX_MNT_NS_COUNT: u32 = 1024;
+pub const MAX_MNT_NS_COUNT: u32 = 4096;
 
 /// Current mount namespace count (root namespace starts at 1).
 static MNT_NS_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);

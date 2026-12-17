@@ -461,9 +461,9 @@ impl LsmPolicy for StackedLsmPolicy {
 // ============================================================================
 
 /// Maximum retained entries in the IMA measurement log.
-pub const IMA_LOG_CAPACITY: usize = 256;
+pub const IMA_LOG_CAPACITY: usize = 4096;
 /// Maximum reference hash rules registered in the IMA appraisal table.
-pub const IMA_REF_CAPACITY: usize = 256;
+pub const IMA_REF_CAPACITY: usize = 4096;
 
 /// IMA/EVM enforcement mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,17 +516,53 @@ struct ImaReference {
     last_appraised_ok: bool,
 }
 
+/// Zero-discriminant slot wrapper so `IMA_STATE` resides in ELF `.bss`
+/// (0 bytes on disk) even at `IMA_LOG_CAPACITY = 4096`.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum ImaLogSlot {
+    Empty = 0,
+    Occupied(ImaMeasurement) = 1,
+}
+
+/// Zero-discriminant slot wrapper so `IMA_STATE.refs` resides in ELF `.bss`
+/// (0 bytes on disk) even at `IMA_REF_CAPACITY = 4096`.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum ImaRefSlot {
+    Empty = 0,
+    Occupied(ImaReference) = 1,
+}
+
+impl ImaRefSlot {
+    #[inline]
+    fn as_ref(&self) -> Option<&ImaReference> {
+        match self {
+            Self::Empty => None,
+            Self::Occupied(r) => Some(r),
+        }
+    }
+
+    #[inline]
+    fn as_mut(&mut self) -> Option<&mut ImaReference> {
+        match self {
+            Self::Empty => None,
+            Self::Occupied(r) => Some(r),
+        }
+    }
+}
+
 struct ImaState {
     pcr10: [u8; 32],
     evm_key: [u8; 32],
     evm_key_set: bool,
     /// Fixed-capacity O(1) ring buffer of recent measurements (zero heap alloc
     /// and zero O(N) `Vec::remove(0)` shift under spinlock).
-    log: [Option<ImaMeasurement>; IMA_LOG_CAPACITY],
+    log: [ImaLogSlot; IMA_LOG_CAPACITY],
     log_head: usize,
     log_len: usize,
     /// Fixed-capacity reference digest table (zero heap alloc under IRQ-disabled spinlock).
-    refs: [Option<ImaReference>; IMA_REF_CAPACITY],
+    refs: [ImaRefSlot; IMA_REF_CAPACITY],
     ref_len: usize,
     violations: u64,
 }
@@ -537,10 +573,10 @@ impl ImaState {
             pcr10: [0u8; 32],
             evm_key: [0u8; 32],
             evm_key_set: false,
-            log: [None; IMA_LOG_CAPACITY],
+            log: [ImaLogSlot::Empty; IMA_LOG_CAPACITY],
             log_head: 0,
             log_len: 0,
-            refs: [None; IMA_REF_CAPACITY],
+            refs: [ImaRefSlot::Empty; IMA_REF_CAPACITY],
             ref_len: 0,
             violations: 0,
         }
@@ -548,7 +584,7 @@ impl ImaState {
 
     #[inline]
     fn push_log(&mut self, entry: ImaMeasurement) {
-        self.log[self.log_head] = Some(entry);
+        self.log[self.log_head] = ImaLogSlot::Occupied(entry);
         self.log_head = (self.log_head + 1) % IMA_LOG_CAPACITY;
         if self.log_len < IMA_LOG_CAPACITY {
             self.log_len += 1;
@@ -563,7 +599,7 @@ impl ImaState {
         };
         for i in 0..self.log_len {
             let idx = (start + i) % IMA_LOG_CAPACITY;
-            if let Some(entry) = self.log[idx] {
+            if let ImaLogSlot::Occupied(entry) = self.log[idx] {
                 if out.len() < out.capacity() {
                     out.push(entry);
                 }
@@ -682,7 +718,10 @@ pub fn register_reference_hash(path_hash: u64, expected_digest: [u8; 32]) -> Lsm
     with_ima_irqs_disabled(|| {
         let mut state = IMA_STATE.lock();
         let ref_len = state.ref_len;
-        for slot in state.refs[..ref_len].iter_mut().flatten() {
+        for slot in state.refs[..ref_len]
+            .iter_mut()
+            .filter_map(ImaRefSlot::as_mut)
+        {
             if slot.path_hash == path_hash {
                 slot.expected_digest = expected_digest;
                 slot.last_appraised_ok = false;
@@ -692,7 +731,7 @@ pub fn register_reference_hash(path_hash: u64, expected_digest: [u8; 32]) -> Lsm
         if ref_len >= IMA_REF_CAPACITY {
             return Err(LsmError::Internal);
         }
-        state.refs[ref_len] = Some(ImaReference {
+        state.refs[ref_len] = ImaRefSlot::Occupied(ImaReference {
             path_hash,
             expected_digest,
             last_appraised_ok: false,
@@ -765,7 +804,7 @@ pub fn ima_measure_and_appraise_digest(
         let ref_len = state.ref_len;
         match state.refs[..ref_len]
             .iter_mut()
-            .flatten()
+            .filter_map(ImaRefSlot::as_mut)
             .find(|r| r.path_hash == path_hash)
         {
             Some(reference) => {
@@ -816,8 +855,12 @@ pub fn ima_status() -> ([u8; 32], usize, u64) {
 /// Pre-reserves the output buffer fallibly OUTSIDE the IRQ-disabled `IMA_STATE`
 /// spinlock so OOM never panics under lock.
 pub fn ima_measurement_log() -> Vec<ImaMeasurement> {
+    let expected = with_ima_irqs_disabled(|| IMA_STATE.lock().log_len);
     let mut out = Vec::new();
-    if out.try_reserve_exact(IMA_LOG_CAPACITY).is_err() {
+    if expected == 0 {
+        return out;
+    }
+    if out.try_reserve_exact(expected).is_err() {
         return out;
     }
     with_ima_irqs_disabled(|| {
@@ -836,10 +879,10 @@ fn reset_ima_for_test() {
         state.pcr10 = [0u8; 32];
         state.evm_key = [0u8; 32];
         state.evm_key_set = false;
-        state.log = [None; IMA_LOG_CAPACITY];
+        state.log.fill(ImaLogSlot::Empty);
         state.log_head = 0;
         state.log_len = 0;
-        state.refs = [None; IMA_REF_CAPACITY];
+        state.refs.fill(ImaRefSlot::Empty);
         state.ref_len = 0;
         state.violations = 0;
     });
@@ -871,7 +914,7 @@ impl LsmPolicy for ImaPolicy {
             // latest appraisal did not succeed are both denied.
             match state.refs[..state.ref_len]
                 .iter()
-                .flatten()
+                .filter_map(ImaRefSlot::as_ref)
                 .find(|r| r.path_hash == path_hash)
             {
                 Some(r) if r.last_appraised_ok => Ok(()),

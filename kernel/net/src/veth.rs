@@ -40,7 +40,7 @@ pub const fn is_veth_ifindex(ifindex: u32) -> bool {
 pub const MAX_IFNAME_LEN: usize = 15;
 
 /// Global upper bound on live `veth` endpoints (64 pairs) to bound kernel memory.
-pub const MAX_VETH_ENDPOINTS: usize = 128;
+pub const MAX_VETH_ENDPOINTS: usize = 1024;
 /// Maximum `veth` endpoints owned by any single non-root namespace.
 pub const MAX_VETH_ENDPOINTS_PER_NS: usize = MAX_VETH_ENDPOINTS / 4; // 32
 /// Global `veth` endpoint slots reserved exclusively for the root namespace (`ns_id == 0`).

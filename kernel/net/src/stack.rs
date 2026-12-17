@@ -6663,13 +6663,13 @@ const LOOPBACK_MAX_L4_PAYLOAD: usize = (u16::MAX as usize) - IPV4_HEADER_MIN_LEN
 const MAX_LOOPBACK_CHAIN: usize = 16;
 
 /// Per-CPU `NET_RX_SOFTIRQ` backlog queue depth (mirrors Linux `netdev_max_backlog`
-/// scaled for bounded kernel memory usage).
-pub const NET_RX_BACKLOG_CAPACITY: usize = 64;
+/// bounded cleanly in `.bss`).
+pub const NET_RX_BACKLOG_CAPACITY: usize = 256;
 
 /// Maximum loopback packets processed per `NET_RX_SOFTIRQ` activation (mirrors
-/// Linux `NAPI_POLL_WEIGHT` / `netdev_budget` = 64). Excess items are deferred
-/// to kernel `soft_progress` so long bursts never starve scheduling or syscall exit.
-pub const NET_RX_SOFTIRQ_BUDGET: usize = 64;
+/// Linux `net.core.netdev_budget` = 300). Excess items are deferred to kernel
+/// `soft_progress` so long bursts never starve scheduling or syscall exit.
+pub const NET_RX_SOFTIRQ_BUDGET: usize = 300;
 
 /// Observable counters for the per-CPU `NET_RX_SOFTIRQ` loopback backlog.
 #[derive(Debug, Default)]
@@ -6783,8 +6783,26 @@ enum LoopbackBacklogItem {
     },
 }
 
+/// Zero-discriminant slot wrapper so `SOFTNET_DATA` lives in ELF `.bss` (0 bytes on disk)
+/// instead of `.data` even at `NET_RX_BACKLOG_CAPACITY = 256`.
+#[repr(u8)]
+enum LoopbackBacklogSlot {
+    Empty = 0,
+    Occupied(LoopbackBacklogItem) = 1,
+}
+
+impl LoopbackBacklogSlot {
+    #[inline]
+    fn take(&mut self) -> Option<LoopbackBacklogItem> {
+        match core::mem::replace(self, Self::Empty) {
+            Self::Empty => None,
+            Self::Occupied(item) => Some(item),
+        }
+    }
+}
+
 struct SoftnetBacklog {
-    ring: [Option<LoopbackBacklogItem>; NET_RX_BACKLOG_CAPACITY],
+    ring: [LoopbackBacklogSlot; NET_RX_BACKLOG_CAPACITY],
     head: usize,
     tail: usize,
     len: usize,
@@ -6795,7 +6813,7 @@ struct SoftnetBacklog {
 impl SoftnetBacklog {
     const fn new() -> Self {
         Self {
-            ring: [const { None }; NET_RX_BACKLOG_CAPACITY],
+            ring: [const { LoopbackBacklogSlot::Empty }; NET_RX_BACKLOG_CAPACITY],
             head: 0,
             tail: 0,
             len: 0,
@@ -6808,7 +6826,7 @@ impl SoftnetBacklog {
         if self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
             return Err(item);
         }
-        self.ring[self.tail] = Some(item);
+        self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item);
         self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len += 1;
         Ok(())
@@ -6833,7 +6851,7 @@ impl SoftnetBacklog {
     fn publish_reserved(&mut self, item: LoopbackBacklogItem) {
         debug_assert!(self.reserved > 0 && self.len < NET_RX_BACKLOG_CAPACITY);
         self.reserved = self.reserved.saturating_sub(1);
-        self.ring[self.tail] = Some(item);
+        self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item);
         self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len += 1;
     }

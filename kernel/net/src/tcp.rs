@@ -244,11 +244,11 @@ pub const TCP_FIN_TIMEOUT_MS: u64 = TCP_INITIAL_RTO_MS;
 /// Maximum FIN retransmission attempts before giving up
 pub const TCP_MAX_FIN_RETRIES: u8 = 5;
 
-/// Maximum SYN backlog per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
-pub const TCP_MAX_SYN_BACKLOG: usize = 512;
+/// Maximum SYN backlog per listening socket (Linux `net.ipv4.tcp_max_syn_backlog` / `somaxconn`).
+pub const TCP_MAX_SYN_BACKLOG: usize = 4096;
 
-/// Maximum pending connections per listening socket (N4.5: raised 128 -> 512 for nginx/redis)
-pub const TCP_MAX_ACCEPT_BACKLOG: usize = 512;
+/// Maximum pending connections per listening socket (Linux `net.core.somaxconn` = 4096).
+pub const TCP_MAX_ACCEPT_BACKLOG: usize = 4096;
 
 /// Maximum active TCP connections (all states) to prevent resource exhaustion
 pub const TCP_MAX_ACTIVE_CONNECTIONS: usize = 4096;
@@ -272,7 +272,7 @@ pub const TCP_MAX_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// remote peers from sending more than rcv_wnd bytes, but this constant
 /// provides defense-in-depth against OOO drain extending the buffer beyond
 /// the advertised window (e.g. after window shrink).
-pub const TCP_MAX_RECV_BUFFER_BYTES: usize = 256 * 1024;
+pub const TCP_MAX_RECV_BUFFER_BYTES: usize = 6 * 1024 * 1024;
 
 // ============================================================================
 // Congestion Control Constants (RFC 5681)

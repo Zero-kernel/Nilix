@@ -9,15 +9,15 @@ use super::*;
 // R2: SocketWaiters is now a fixed `.bss` slot array (below) — no BTreeMap.
 
 /// R2: the SocketWaiters registry is a FIXED, preallocated flat array of
-/// `WAITER_REGISTRY_MAX_ENTRIES` slots living in `.bss` (inside the static
+/// `SOCKET_WAITER_SLOTS` slots living in `.bss` (inside the static
 /// `SOCKET_WAITERS`), so it consumes ZERO heap and performs ZERO allocation under
 /// the SOCKET_WAITERS spinlock — eliminating BOTH the unledgered-heap residual and
 /// the alloc-under-spinlock hard-rule tension that the prior
 /// `BTreeMap<_, VecDeque<_>>` carried (it allocated a node + deque per new waiter
 /// under the lock, and an OOM there hit the alloc-error path on a recoverable
-/// path). All operations are linear scans over the fixed slot array (<= 512 entries,
-/// bounded by `high_water`); FIFO wake order is preserved via a per-slot sequence.
-pub(super) const SOCKET_WAITER_SLOTS: usize = WAITER_REGISTRY_MAX_ENTRIES;
+/// path). Decoupled from `STDIN_WAITERS` (`WAITER_REGISTRY_MAX_ENTRIES = 512`)
+/// so raising socket waiters to 4,096 costs zero boot heap (224 KiB in `.bss`).
+pub(super) const SOCKET_WAITER_SLOTS: usize = 4096;
 
 /// One fixed slot in the flat SocketWaiters registry. `Copy` and all-zero when
 /// empty (`SLOT_OCCUPIED == 0`), so the whole array is a const-initializable
@@ -115,21 +115,21 @@ impl SocketWaiters {
             slots: [SocketWaiterSlot::EMPTY; SOCKET_WAITER_SLOTS],
             active_count: 0,
             high_water: 0,
-            next_seq: 1,
+            // Zero-initialized so static `SOCKET_WAITERS` resides in ELF `.bss`
+            // (0 bytes on disk); `add_or_refresh_waiter` pre-increments before use.
+            next_seq: 0,
         }
     }
 
     /// Heap-allocate a fresh `SocketWaiters` directly in zeroed memory for
-    /// self-tests without placing a 28 KiB array on the kernel stack.
+    /// self-tests without placing a 224 KiB array on the kernel stack.
     pub(super) fn new_boxed() -> alloc::boxed::Box<Self> {
         let mut uninit = alloc::boxed::Box::<Self>::new_uninit();
-        // SAFETY: `SocketWaiterSlot::EMPTY` and all counters are valid all-zero
-        // bit patterns; `next_seq` is set to 1 below.
+        // SAFETY: `SocketWaiterSlot::EMPTY` and all counters (including
+        // `next_seq = 0`) are valid all-zero bit patterns.
         unsafe {
             core::ptr::write_bytes(uninit.as_mut_ptr(), 0, 1);
-            let mut boxed = uninit.assume_init();
-            boxed.next_seq = 1;
-            boxed
+            uninit.assume_init()
         }
     }
 
@@ -195,8 +195,8 @@ impl SocketWaiters {
         } else {
             return false;
         };
-        let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         let mut slot = SocketWaiterSlot {
             flags: SLOT_OCCUPIED,
             queue_addr,
@@ -1548,6 +1548,9 @@ pub fn run_socket_waiter_deferred_free_self_test() {
     assert!(sw.total_entries() == 1);
     // removing a gone entry is a no-op.
     assert!(!sw.remove_waiter(q2, 9, None));
+    // Release `sw` before allocating `full` so 1x 2 MiB boot heap never holds
+    // multiple 224 KiB boxed test registries simultaneously.
+    drop(sw);
 
     // (5) CAPACITY REFUSAL without allocation: fill every slot, then a NEW waiter
     // must be refused (false) while a REFRESH of an existing one still succeeds.
@@ -1567,6 +1570,7 @@ pub fn run_socket_waiter_deferred_free_self_test() {
         full.add_or_refresh_waiter(0xDEAD_0000, 1000, 2, Some(7)),
         "a REFRESH of an existing waiter must still succeed at capacity"
     );
+    drop(full);
 
     // (6) Leaf-only FIFO pop_one & pop_batch + high_water shrink.
     let mut fifo = SocketWaiters::new_boxed();
@@ -3330,7 +3334,7 @@ fn finish_tcp_v4_connect_tx_and_wait(
     tfo_sent: usize,
 ) -> SyscallResult {
     // Blocking connect uses a reasonable timeout to avoid indefinite blocks
-    const TCP_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds (for testing)
+    const TCP_CONNECT_TIMEOUT_NS: u64 = 60_000_000_000; // 60 seconds (Linux tcp_syn_retries ~63s)
 
     // REVIEW FIX: the generic transmit path reserves and publishes
     // conntrack together with device queue acceptance. Pre-seeding here would

@@ -72,7 +72,7 @@ pub type TaskId = u64;
 /// Root is depth 0, so max depth 8 allows 9 levels total.
 /// This prevents stack overflow during recursive operations
 /// and limits lock contention in deep hierarchies.
-pub const MAX_CGROUP_DEPTH: u32 = 8;
+pub const MAX_CGROUP_DEPTH: u32 = 32;
 
 /// Maximum number of cgroups that can exist simultaneously.
 ///
@@ -90,14 +90,8 @@ pub const MAX_CGROUPS: usize = 4096;
 const CGROUP_ARC_SLOTS: usize = MAX_CGROUPS;
 const _: () = assert!(CGROUP_ARC_SLOTS <= u16::MAX as usize + 1);
 
-struct CgroupArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    _charge: HeapCharge,
-}
-
-static CGROUP_ARC_CHARGES: Mutex<[Option<CgroupArcChargeSlot>; CGROUP_ARC_SLOTS]> =
-    Mutex::new([const { None }; CGROUP_ARC_SLOTS]);
+static CGROUP_ARC_CHARGES: Mutex<[mm::BssChargeSlot; CGROUP_ARC_SLOTS]> =
+    Mutex::new([const { mm::BssChargeSlot::empty() }; CGROUP_ARC_SLOTS]);
 static NEXT_CGROUP_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Default)]
@@ -146,12 +140,11 @@ impl CgroupArcAllocator {
         let mut charge = Some(charge);
         let mut slots = CGROUP_ARC_CHARGES.lock();
         for (index, slot) in slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(CgroupArcChargeSlot {
+            if slot.is_empty() {
+                slot.install(
                     generation,
-                    allocated: false,
-                    _charge: charge.take().expect("cgroup Arc charge moved once"),
-                });
+                    charge.take().expect("cgroup Arc charge moved once"),
+                );
                 return Ok(Self {
                     slot: index as u16,
                     generation,
@@ -165,16 +158,14 @@ impl CgroupArcAllocator {
         })
     }
 
-    fn take_slot(self, expected_allocated: bool) -> CgroupArcChargeSlot {
+    fn take_slot(self, expected_allocated: bool) -> HeapCharge {
         let mut slots = CGROUP_ARC_CHARGES.lock();
         let slot = slots
             .get_mut(self.slot as usize)
             .expect("RF180-45 cgroup Arc slot out of range");
-        match slot.as_ref() {
-            Some(entry)
-                if entry.generation == self.generation && entry.allocated == expected_allocated => {
-            }
-            Some(entry) if entry.generation == self.generation => {
+        match slot.generation() {
+            Some(gen) if gen == self.generation && slot.is_allocated() == expected_allocated => {}
+            Some(gen) if gen == self.generation => {
                 panic!("RF180-45 cgroup Arc allocator state mismatch")
             }
             Some(_) => panic!("RF180-45 stale cgroup Arc allocator generation"),
@@ -193,20 +184,20 @@ unsafe impl Allocator for CgroupArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
             let mut slots = CGROUP_ARC_CHARGES.lock();
-            let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) else {
+            let Some(entry) = slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         if self.fail_allocation {
             let mut slots = CGROUP_ARC_CHARGES.lock();
-            if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                if entry.generation == self.generation {
-                    entry.allocated = false;
+            if let Some(entry) = slots.get_mut(self.slot as usize) {
+                if entry.generation() == Some(self.generation) {
+                    entry.set_allocated(false);
                 }
             }
             return Err(AllocError);
@@ -216,9 +207,9 @@ unsafe impl Allocator for CgroupArcAllocator {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
                 let mut slots = CGROUP_ARC_CHARGES.lock();
-                if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                if let Some(entry) = slots.get_mut(self.slot as usize) {
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)
@@ -242,7 +233,7 @@ fn active_cgroup_arc_slots() -> usize {
     CGROUP_ARC_CHARGES
         .lock()
         .iter()
-        .filter(|slot| slot.is_some())
+        .filter(|slot| !slot.is_empty())
         .count()
 }
 
@@ -5097,8 +5088,11 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
     let Some(origin) = try_lookup_cgroup(cgroup_id) else {
         return 100;
     };
-    let mut num: u128 = 100;
-    let mut den: u128 = 1;
+    // Dyadic fixed-point `(mant * 2^exp2)` avoids `u128` overflow across
+    // `MAX_CGROUP_DEPTH = 32` without floating-point instructions or premature
+    // clamping on deep hierarchies.
+    let mut mant: u128 = 100u128 << 50;
+    let mut exp2: i32 = -50;
     let mut depth: u32 = 0;
     let mut cursor = Some(origin);
     while let Some(cgroup) = cursor {
@@ -5107,10 +5101,16 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
                 .cpu_weight_atomic
                 .load(Ordering::Acquire)
                 .clamp(1, 10_000) as u128;
-            // Exact rational accumulation across MAX_CGROUP_DEPTH (<= 8):
-            // max numerator = 100 * 10_000^8 = 1e34 < u128::MAX (~3.4e38).
-            num = num.saturating_mul(w);
-            den = den.saturating_mul(100);
+            // `mant < 2^64`, `w <= 10_000 < 2^14`, so `mant * w < 2^78 << u128::MAX`.
+            mant = (mant * w) / 100;
+            while mant >= (1u128 << 64) {
+                mant >>= 1;
+                exp2 = exp2.saturating_add(1);
+            }
+            while mant > 0 && mant < (1u128 << 50) {
+                mant <<= 1;
+                exp2 = exp2.saturating_sub(1);
+            }
         }
         if depth >= MAX_CGROUP_DEPTH {
             break;
@@ -5118,7 +5118,18 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
         depth = depth.saturating_add(1);
         cursor = cgroup.parent();
     }
-    (num / den.max(1)).clamp(1, 10_000) as u64
+    if exp2 >= 64 {
+        return 10_000;
+    }
+    if exp2 <= -64 || mant == 0 {
+        return 1;
+    }
+    let scaled = if exp2 >= 0 {
+        mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
+    } else {
+        mant >> ((-exp2) as u32)
+    };
+    scaled.clamp(1, 10_000) as u64
 }
 
 /// Checks if a task can be forked based on cgroup pids.max limit.
@@ -7671,71 +7682,133 @@ fn on_oom_kill_event_for_origin(origin: CgroupArc, victim_pid: usize, exit_code:
         return;
     };
 
-    // Collect peers using fixed stack buffers and try_lock (allocation-free, safe under OOM).
-    const MAX_OOM_PEERS: usize = 64;
-    let mut peer_pids = [0usize; MAX_OOM_PEERS];
-    let mut peer_count = 0usize;
-    let mut node_stack: [Option<CgroupArc>; MAX_OOM_PEERS] = core::array::from_fn(|_| None);
+    // Allocation-free, zero-truncation DFS across the entire oom.group subtree:
+    // depth is strictly bounded by `MAX_CGROUP_DEPTH`, so a fixed stack of
+    // `(CgroupArc, Option<CgroupId> /* last child cursor */)` visits every
+    // descendant cgroup (up to `MAX_CGROUPS`), and each node's processes are
+    // drained and killed in 64-PID batches strictly outside `node.processes`.
+    const OOM_PEER_BATCH: usize = 64;
+    const DFS_STACK_CAP: usize = MAX_CGROUP_DEPTH as usize + 2;
+    let mut dfs_stack: [(Option<CgroupArc>, Option<CgroupId>); DFS_STACK_CAP] =
+        core::array::from_fn(|_| (None, None));
     let mut stack_len = 1usize;
     let mut visited = 0usize;
-    node_stack[0] = Some(group_node);
+    let now_tick = crate::get_ticks();
+    dfs_stack[0] = (Some(group_node), None);
 
-    while stack_len > 0 && peer_count < MAX_OOM_PEERS && visited < MAX_CGROUPS {
-        stack_len -= 1;
-        visited += 1;
-        let Some(node) = node_stack[stack_len].take() else {
-            continue;
-        };
-        if let Some(procs) = node.processes.try_lock() {
-            for &tid in procs.iter() {
-                if peer_count >= MAX_OOM_PEERS {
-                    break;
-                }
-                if let Ok(pid) = usize::try_from(tid) {
-                    if pid > 1 && pid != victim_pid {
-                        peer_pids[peer_count] = pid;
-                        peer_count += 1;
+    while stack_len > 0 && visited < MAX_CGROUPS {
+        let top = stack_len - 1;
+        let is_first_visit = dfs_stack[top].1.is_none();
+        if is_first_visit {
+            visited += 1;
+            // Kill every peer task attached directly to this cgroup in bounded batches.
+            let mut last_tid: Option<TaskId> = None;
+            loop {
+                let mut peer_pids = [0usize; OOM_PEER_BATCH];
+                let mut peer_count = 0usize;
+                let mut more = false;
+                if let Some(node) = dfs_stack[top].0.as_ref() {
+                    if let Some(procs) = node.processes.try_lock() {
+                        for &tid in procs.iter() {
+                            if last_tid.is_some_and(|prev| tid <= prev) {
+                                continue;
+                            }
+                            if peer_count >= OOM_PEER_BATCH {
+                                more = true;
+                                break;
+                            }
+                            last_tid = Some(tid);
+                            if let Ok(pid) = usize::try_from(tid) {
+                                if pid > 1 && pid != victim_pid {
+                                    peer_pids[peer_count] = pid;
+                                    peer_count += 1;
+                                }
+                            }
+                        }
                     }
+                }
+                for &pid in &peer_pids[..peer_count] {
+                    if let Some(Some(proc_arc)) = crate::process::try_get_process(pid) {
+                        let post = if let Some(mut proc) = proc_arc.try_lock() {
+                            // Match Linux `oom_kill_memcg_member`: never kill init (PID/TGID 1),
+                            // kernel threads (`memory_space == 0`), or OOM-immune tasks (`oom_score_adj <= -1000`).
+                            if proc.pid <= 1
+                                || proc.tgid <= 1
+                                || proc.memory_space == 0
+                                || proc.oom_score_adj <= -1000
+                            {
+                                crate::process::FatalExitPost::None
+                            } else {
+                                let p = crate::process::request_process_exit_locked(
+                                    &mut proc, exit_code, now_tick,
+                                );
+                                if p != crate::process::FatalExitPost::None {
+                                    proc.group_fatal = true;
+                                }
+                                p
+                            }
+                        } else {
+                            crate::process::FatalExitPost::None
+                        };
+                        let _ = crate::process::finish_process_exit_request(post);
+                    }
+                }
+                if !more {
+                    break;
                 }
             }
         }
-        if let Some(children) = node.children.try_lock() {
-            for &child_id in children.iter() {
-                if stack_len >= MAX_OOM_PEERS {
+
+        // Advance to the next child cgroup using the sorted `CgroupId` cursor.
+        // Snapshot only the next `child_id` under `node.children.try_lock()`,
+        // release `node.children`, and THEN resolve via `CGROUP_REGISTRY` so we
+        // never nest `CGROUP_REGISTRY` inside `node.children` and never skip a
+        // child subtree on transient registry write contention.
+        let mut next_child: Option<(CgroupId, CgroupArc)> = None;
+        loop {
+            let candidate_id: Option<CgroupId> = {
+                let last_child = dfs_stack[top].1;
+                let mut cid = None;
+                if let Some(node) = dfs_stack[top].0.as_ref() {
+                    if let Some(children) = node.children.try_lock() {
+                        for &child_id in children.iter() {
+                            if last_child.is_some_and(|prev| child_id <= prev) {
+                                continue;
+                            }
+                            cid = Some(child_id);
+                            break;
+                        }
+                    }
+                }
+                cid
+            };
+            let Some(child_id) = candidate_id else {
+                break;
+            };
+            dfs_stack[top].1 = Some(child_id);
+            // Retry briefly if another CPU transiently holds `CGROUP_REGISTRY.write()`.
+            let mut resolved = None;
+            for _ in 0..8 {
+                if let Some(reg) = CGROUP_REGISTRY.try_read() {
+                    resolved = reg.get(&child_id).cloned();
                     break;
                 }
-                if let Some(child_arc) = try_lookup_cgroup(child_id) {
-                    node_stack[stack_len] = Some(child_arc);
-                    stack_len += 1;
-                }
+                core::hint::spin_loop();
             }
-        };
-    }
+            if let Some(child_arc) = resolved {
+                next_child = Some((child_id, child_arc));
+                break;
+            }
+        }
 
-    let now_tick = crate::get_ticks();
-    for &pid in &peer_pids[..peer_count] {
-        if let Some(Some(proc_arc)) = crate::process::try_get_process(pid) {
-            let post = if let Some(mut proc) = proc_arc.try_lock() {
-                // Match Linux `oom_kill_memcg_member`: never kill init (PID/TGID 1),
-                // kernel threads (`memory_space == 0`), or OOM-immune tasks (`oom_score_adj <= -1000`).
-                if proc.pid <= 1
-                    || proc.tgid <= 1
-                    || proc.memory_space == 0
-                    || proc.oom_score_adj <= -1000
-                {
-                    crate::process::FatalExitPost::None
-                } else {
-                    let p =
-                        crate::process::request_process_exit_locked(&mut proc, exit_code, now_tick);
-                    if p != crate::process::FatalExitPost::None {
-                        proc.group_fatal = true;
-                    }
-                    p
-                }
-            } else {
-                crate::process::FatalExitPost::None
-            };
-            let _ = crate::process::finish_process_exit_request(post);
+        if let Some((_, child_arc)) = next_child {
+            if stack_len < DFS_STACK_CAP {
+                dfs_stack[stack_len] = (Some(child_arc), None);
+                stack_len += 1;
+            }
+        } else {
+            dfs_stack[top] = (None, None);
+            stack_len -= 1;
         }
     }
 }
@@ -10797,5 +10870,47 @@ mod cgroup_limit_tests {
         delete_cgroup(loose_b.id()).expect("del b");
         delete_cgroup(strict.id()).expect("del strict");
         delete_cgroup(loose.id()).expect("del loose");
+    }
+
+    #[test]
+    fn cgroup_effective_cpu_weight_scale_handles_32_level_deep_hierarchy() {
+        mm::publish_heap_budgets();
+        init();
+        assert_eq!(MAX_CGROUP_DEPTH, 32);
+        let mut chain = alloc::vec::Vec::new();
+        let mut parent = 0u64;
+        for level in 0..MAX_CGROUP_DEPTH {
+            let node = create_cgroup(parent, CgroupControllers::CPU).expect("create deep cgroup");
+            // Alternate extreme weights (10_000 = 100x, 1 = 0.01x) across all 32
+            // levels so naive u128 multiplication (100^32 = 1e64) would overflow,
+            // while balanced pairs must evaluate back to ~100 (1.0x).
+            let w = if level % 2 == 0 { 10_000 } else { 1 };
+            node.cpu_weight_atomic.store(w, Ordering::Release);
+            parent = node.id();
+            chain.push(node);
+        }
+        // Exceeding MAX_CGROUP_DEPTH must fail with DepthLimit.
+        assert_eq!(
+            create_cgroup(parent, CgroupControllers::CPU).err(),
+            Some(CgroupError::DepthLimit)
+        );
+        let leaf_id = chain.last().unwrap().id();
+        assert_eq!(effective_cpu_weight_scale(leaf_id), 100);
+
+        // Set all 32 levels to max weight (10_000): must saturate cleanly to 10_000.
+        for node in &chain {
+            node.cpu_weight_atomic.store(10_000, Ordering::Release);
+        }
+        assert_eq!(effective_cpu_weight_scale(leaf_id), 10_000);
+
+        // Set all 32 levels to min weight (1): must saturate cleanly to 1.
+        for node in &chain {
+            node.cpu_weight_atomic.store(1, Ordering::Release);
+        }
+        assert_eq!(effective_cpu_weight_scale(leaf_id), 1);
+
+        while let Some(node) = chain.pop() {
+            delete_cgroup(node.id()).expect("delete deep cgroup");
+        }
     }
 }

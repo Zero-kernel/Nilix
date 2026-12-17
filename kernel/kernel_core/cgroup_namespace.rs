@@ -28,7 +28,7 @@ pub const MAX_CGROUP_NS_LEVEL: u8 = 32;
 pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 
 /// Maximum number of cgroup namespaces allowed system-wide.
-pub const MAX_CGROUP_NS_COUNT: u32 = 1024;
+pub const MAX_CGROUP_NS_COUNT: u32 = 4096;
 
 /// Current cgroup namespace count (root starts at 1).
 static CGROUP_NS_COUNT: AtomicU32 = AtomicU32::new(1);

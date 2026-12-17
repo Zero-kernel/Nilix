@@ -74,7 +74,22 @@ pub const ARP_PACKET_LEN: usize = 28;
 pub const DEFAULT_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Default maximum ARP cache entries
+/// Default maximum ARP cache entries on 1x small-RAM guests (fits the 1x
+/// `HeapClass::NetnsConfig` subbudget so LRU eviction engages before OOM).
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Upper bound on runtime-scaled ARP cache entries for larger guests (matches
+/// Linux `net.ipv4.neigh.default.gc_thresh3 = 1024`).
+pub const SCALED_CACHE_MAX_ENTRIES: usize = 1024;
+
+/// Effective runtime ARP cache entry ceiling (`256` at 1x, scaling linearly up
+/// to `1024` on >= 512 MiB guests).
+#[inline]
+pub fn runtime_cache_max_entries() -> usize {
+    DEFAULT_CACHE_MAX_ENTRIES
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(SCALED_CACHE_MAX_ENTRIES)
+}
 
 /// Default ARP RX rate limit (packets per second)
 pub const DEFAULT_RX_RATE_PPS: u64 = 50;
@@ -494,15 +509,15 @@ impl ArpCache {
         }
     }
 
-    /// Create a cache with default settings (5 min TTL, 256 entries).
+    /// Create a cache with default settings (5 min TTL, RAM-scaled max entries).
     pub fn with_defaults() -> Self {
-        Self::new(DEFAULT_CACHE_TTL_MS, DEFAULT_CACHE_MAX_ENTRIES)
+        Self::new(DEFAULT_CACHE_TTL_MS, runtime_cache_max_entries())
     }
 
     /// Default-sized cache heap-admitted to `class`
     /// (per-namespace caches charge `HeapClass::NetnsConfig`).
     pub fn with_defaults_in_class(class: HeapClass) -> Self {
-        Self::new_in_class(DEFAULT_CACHE_TTL_MS, DEFAULT_CACHE_MAX_ENTRIES, class)
+        Self::new_in_class(DEFAULT_CACHE_TTL_MS, runtime_cache_max_entries(), class)
     }
 
     /// D3 NETNS-SUBBUDGET-1: Default-sized cache whose entry storage takes
@@ -519,7 +534,7 @@ impl ArpCache {
         ArpCache {
             entries: AdmittedVec::with_ns_budget(class, budget),
             ttl_ms: DEFAULT_CACHE_TTL_MS,
-            max_entries: DEFAULT_CACHE_MAX_ENTRIES,
+            max_entries: runtime_cache_max_entries(),
             rx_rate_limiter: TokenBucket::new(DEFAULT_RX_RATE_PPS, DEFAULT_RX_BURST),
             tx_rate_limiter: TokenBucket::new(DEFAULT_TX_RATE_PPS, DEFAULT_TX_BURST),
             parked: core::array::from_fn(|_| None),
