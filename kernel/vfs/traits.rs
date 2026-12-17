@@ -11,7 +11,7 @@ use core::any::Any;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::Deref;
 use core::ptr::NonNull;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel_core::process::{mutable_file_status_bits, FILE_STATUS_MUTABLE};
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 use mm::{allocation_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
@@ -605,6 +605,14 @@ pub trait Inode: Send + Sync {
         Ok(count)
     }
 
+    /// True when this inode resides on a persistent block-backed filesystem
+    /// (`ext2`, `fat32`) whose `setattr()` performs synchronous disk/journal
+    /// I/O and should serialize on the per-inode striped metadata lock instead
+    /// of holding the global `TOPOLOGY.write()` spinlock.
+    fn is_disk_backed(&self) -> bool {
+        false
+    }
+
     /// Write data at given offset (synchronous / direct inode mutation).
     ///
     /// Default implementation returns NotSupported. Regular files should override.
@@ -731,6 +739,14 @@ pub trait Inode: Send + Sync {
     fn sync_inode(&self, data_only: bool) -> Option<Result<(), FsError>> {
         let _ = data_only;
         None
+    }
+
+    /// Optionally pin the concrete backing inode to store in `VfsMmapBacking`
+    /// at `mmap()` time (used by `OverlayInode` so read-only mappings stay on
+    /// one consistent lower/upper page cache even if another handle triggers a
+    /// mid-VMA copy-up).
+    fn mmap_pin_backing(&self, _require_write: bool) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
     }
 
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`
@@ -1023,6 +1039,11 @@ struct SharedFileOffsetInner {
     has_pending_context: core::sync::atomic::AtomicBool,
     /// True when this open file description incremented `Mount::active_writers`.
     writable_mount_guard: core::sync::atomic::AtomicBool,
+    /// Three-state sleepable per-OFD `f_pos` mutex (`0` = unlocked, `1` = locked
+    /// uncontended, `2` = locked with waiters parked on `WaitKey::FilePos`).
+    /// Serializes seekable `read`/`write` across blocking I/O and userspace
+    /// copyout without holding the `value` spinlock.
+    pos_lock_state: AtomicU8,
     /// Lazily allocated monotonic BSD `flock(2)` owner ID (`0` = never locked).
     /// Released automatically when the last strong reference to this open file
     /// description drops, with zero ABA against the recycle pool.
@@ -1304,6 +1325,7 @@ impl SharedFileOffset {
                 inner.status.store(0, Ordering::Relaxed);
                 inner.has_pending_context.store(false, Ordering::Relaxed);
                 inner.writable_mount_guard.store(false, Ordering::Relaxed);
+                inner.pos_lock_state.store(0, Ordering::Relaxed);
                 inner.flock_owner_id.store(0, Ordering::Relaxed);
                 core::ptr::write(&mut inner.owner, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.inode_write_guard, ManuallyDrop::new(None));
@@ -1326,6 +1348,7 @@ impl SharedFileOffset {
             status: AtomicU32::new(0),
             has_pending_context: core::sync::atomic::AtomicBool::new(false),
             writable_mount_guard: core::sync::atomic::AtomicBool::new(false),
+            pos_lock_state: AtomicU8::new(0),
             flock_owner_id: AtomicU64::new(0),
             owner: ManuallyDrop::new(None),
             inode_write_guard: ManuallyDrop::new(None),
@@ -1562,6 +1585,70 @@ impl SharedFileOffset {
         }
     }
 
+    #[inline]
+    fn pos_lock_state(&self) -> &AtomicU8 {
+        unsafe { &self.ptr.as_ref().pos_lock_state }
+    }
+
+    #[inline]
+    fn pos_wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        kernel_core::wait_key::WaitKey::FilePos(self.ptr.as_ptr() as u64)
+    }
+
+    /// Try to acquire the sleepable per-OFD `f_pos` lock without blocking.
+    /// Used by leaf-safe fast paths running under `FilesTable.lock()`.
+    #[inline]
+    pub(crate) fn try_lock_pos(&self) -> Option<SharedFilePosGuard<'_>> {
+        if self
+            .pos_lock_state()
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(SharedFilePosGuard { offset: self })
+        } else {
+            None
+        }
+    }
+
+    /// Acquire the sleepable per-OFD `f_pos` lock, serializing concurrent
+    /// seekable `read`/`write` operations on a shared open file description
+    /// without ever holding the `value` spinlock across blocking I/O or
+    /// userspace `copyout`.
+    #[inline]
+    pub(crate) fn lock_pos(&self) -> SharedFilePosGuard<'_> {
+        let state = self.pos_lock_state();
+        if state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return SharedFilePosGuard { offset: self };
+        }
+        self.lock_pos_slow()
+    }
+
+    #[cold]
+    fn lock_pos_slow(&self) -> SharedFilePosGuard<'_> {
+        let state = self.pos_lock_state();
+        let wkey = self.pos_wait_key();
+        let wait_guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wkey]);
+        loop {
+            if let Some(ref guard) = wait_guard {
+                guard.prepare_scan();
+            }
+            if state.swap(2, Ordering::Acquire) == 0 {
+                return SharedFilePosGuard { offset: self };
+            }
+            if let Some(ref guard) = wait_guard {
+                guard.wait_or_yield();
+            } else {
+                #[cfg(target_os = "none")]
+                kernel_core::scheduler_hook::drain_and_force_reschedule();
+                #[cfg(not(target_os = "none"))]
+                core::hint::spin_loop();
+            }
+        }
+    }
+
     /// Execute `f` against the mutable file offset.
     ///
     /// Fast path for callers already holding the owning `FilesTable` lock: when
@@ -1639,6 +1726,132 @@ impl Deref for SharedFileOffset {
 pub struct SharedFileOffsetGuard<'a> {
     guard: spin::MutexGuard<'a, u64>,
     mirror: &'a AtomicU64,
+}
+
+/// RAII guard for the sleepable per-OFD `f_pos` mutex.
+pub(crate) struct SharedFilePosGuard<'a> {
+    offset: &'a SharedFileOffset,
+}
+
+impl Drop for SharedFilePosGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.offset.pos_lock_state().swap(0, Ordering::Release) == 2 {
+            kernel_core::wait_key::notify_wait_key(self.offset.pos_wait_key());
+        }
+    }
+}
+
+/// Return `true` when `inode` is a regular file with `S_ISUID` (`0o4000`) or
+/// executable `S_ISGID` (`0o2000 | 0o0010`) bits that must be stripped upon
+/// unprivileged modification (matching Linux `should_remove_suid`).
+#[inline]
+pub(crate) fn inode_has_setid_bits(inode: &dyn Inode) -> bool {
+    if !inode.is_file() {
+        return false;
+    }
+    let Ok(dac) = inode.dac_meta() else {
+        return false;
+    };
+    (dac.perm & 0o4000) != 0 || ((dac.perm & 0o2000) != 0 && (dac.perm & 0o0010) != 0)
+}
+
+/// Strip `S_ISUID` (and `S_ISGID` when group-exec `0o0010` is set) on a regular
+/// file after a data/size modification when the caller does not hold root
+/// `CAP_FSETID` (matching Linux `file_remove_privs`).
+///
+/// MUST NOT be called while holding `TOPOLOGY`, `FilesTable.lock()`, or
+/// `SharedFileOffset.lock()`.
+pub(crate) fn maybe_clear_setid_on_modify_with_cap(inode: &Arc<dyn Inode>, has_cap_fsetid: bool) {
+    if has_cap_fsetid || !inode_has_setid_bits(inode.as_ref()) {
+        return;
+    }
+    if crate::fuse::is_fuse_inode(inode.as_ref()) {
+        let Ok(dac) = inode.dac_meta() else {
+            return;
+        };
+        let mut new_perm = dac.perm;
+        if (dac.perm & 0o4000) != 0 {
+            new_perm &= !0o4000;
+        }
+        if (dac.perm & 0o2000) != 0 && (dac.perm & 0o0010) != 0 {
+            new_perm &= !0o2000;
+        }
+        if new_perm == dac.perm {
+            return;
+        }
+        let unlocked = crate::topology::unlocked_for_userspace_fs();
+        let mutation = unlocked.setup(dac.uid, dac.gid);
+        let attr = crate::types::SetAttr {
+            mode: Some(new_perm),
+            ..Default::default()
+        };
+        let _ = inode.setattr(&attr, &mutation);
+        crate::topology::notify_unlocked_mutation();
+        return;
+    }
+    if inode.is_disk_backed() {
+        let _disk_guard = crate::topology::lock_disk_inode_metadata(inode.fs_id(), inode.ino());
+        let Ok(dac) = inode.dac_meta() else {
+            return;
+        };
+        let mut new_perm = dac.perm;
+        if (dac.perm & 0o4000) != 0 {
+            new_perm &= !0o4000;
+        }
+        if (dac.perm & 0o2000) != 0 && (dac.perm & 0o0010) != 0 {
+            new_perm &= !0o2000;
+        }
+        if new_perm == dac.perm {
+            return;
+        }
+        let unlocked = crate::topology::unlocked_for_userspace_fs();
+        let mutation = unlocked.setup(dac.uid, dac.gid);
+        let attr = crate::types::SetAttr {
+            mode: Some(new_perm),
+            ..Default::default()
+        };
+        let _ = inode.setattr(&attr, &mutation);
+        crate::topology::notify_unlocked_metadata_mutation(false);
+        return;
+    }
+    let mut topology = crate::topology::write_inode_metadata();
+    if inode.as_any().is::<crate::overlayfs::OverlayInode>() {
+        topology.mark_structural();
+    }
+    let Ok(dac) = inode.dac_meta() else {
+        return;
+    };
+    let mut new_perm = dac.perm;
+    if (dac.perm & 0o4000) != 0 {
+        new_perm &= !0o4000;
+    }
+    if (dac.perm & 0o2000) != 0 && (dac.perm & 0o0010) != 0 {
+        new_perm &= !0o2000;
+    }
+    if new_perm == dac.perm {
+        return;
+    }
+    let mutation = topology.setup(dac.uid, dac.gid);
+    let attr = crate::types::SetAttr {
+        mode: Some(new_perm),
+        ..Default::default()
+    };
+    let _ = inode.setattr(&attr, &mutation);
+}
+
+/// Convenience wrapper for write/pwrite paths that resolves `CAP_FSETID` only
+/// on the rare slow path where `inode_has_setid_bits` is true.
+#[inline]
+pub(crate) fn maybe_clear_setid_on_modify(inode: &Arc<dyn Inode>) {
+    if !inode_has_setid_bits(inode.as_ref()) {
+        return;
+    }
+    const CAP_FSETID: u32 = 4;
+    let has_cap_fsetid = crate::context::OperationContext::current()
+        .ok()
+        .is_some_and(|ctx| ctx.has_root_cap(CAP_FSETID));
+    maybe_clear_setid_on_modify_with_cap(inode, has_cap_fsetid);
 }
 
 impl Deref for SharedFileOffsetGuard<'_> {
@@ -2723,8 +2936,12 @@ impl FileHandle {
         }
 
         let flags = self.flags();
-        let mut offset = self.offset.lock();
-        let read_start = *offset;
+        let _pos_guard = if self.seekable {
+            Some(self.offset.lock_pos())
+        } else {
+            None
+        };
+        let read_start = *self.offset.lock();
         let n = if flags.is_direct() {
             if let Some(align) = self.inode.direct_io_align() {
                 if !buf.is_empty()
@@ -2740,10 +2957,10 @@ impl FileHandle {
         } else {
             self.inode.read_at(read_start, buf)?
         };
-        if self.seekable {
-            *offset += n as u64;
+        if self.seekable && n > 0 {
+            *self.offset.lock() = read_start.saturating_add(n as u64);
         }
-        drop(offset);
+        drop(_pos_guard);
         if n > 0 {
             if !flags.is_direct()
                 && self.seekable
@@ -2829,6 +3046,7 @@ impl FileHandle {
                 *self.offset.lock() = final_offset;
             }
             if n > 0 {
+                maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
@@ -2844,10 +3062,10 @@ impl FileHandle {
         // Non-seekable character devices (e.g. /dev/console, /dev/null, /dev/tty)
         // have no EOF concept and fall through to `write_at` as in Linux.
         if flags.is_append() && self.seekable {
-            // Keep this open file description's offset lock across
-            // EOF selection, I/O, and final offset publication. Independent
-            // handles serialize at the inode; clones serialize here.
-            let mut offset = self.offset.lock();
+            // Serialize concurrent writes on this shared OFD via the sleepable
+            // `pos_lock` without holding the `SharedFileOffset` spinlock across
+            // blocking disk/device I/O.
+            let _pos_guard = self.offset.lock_pos();
             let direct_align = if flags.is_direct() {
                 self.inode.direct_io_align()
             } else {
@@ -2863,9 +3081,10 @@ impl FileHandle {
             } else {
                 self.inode.append_write_buffered(data)?
             };
-            *offset = final_offset;
-            drop(offset);
+            *self.offset.lock() = final_offset;
+            drop(_pos_guard);
             if n > 0 {
+                maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
@@ -2877,8 +3096,12 @@ impl FileHandle {
             return Ok(n);
         }
 
-        let mut offset = self.offset.lock();
-        let write_pos = *offset;
+        let _pos_guard = if self.seekable {
+            Some(self.offset.lock_pos())
+        } else {
+            None
+        };
+        let write_pos = *self.offset.lock();
         let direct_align = if flags.is_direct() {
             self.inode.direct_io_align()
         } else {
@@ -2896,11 +3119,12 @@ impl FileHandle {
         } else {
             self.inode.write_buffered_at(write_pos, data)?
         };
-        if self.seekable {
-            *offset += n as u64;
+        if self.seekable && n > 0 {
+            *self.offset.lock() = write_pos.saturating_add(n as u64);
         }
-        drop(offset);
+        drop(_pos_guard);
         if n > 0 {
+            maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
@@ -2972,7 +3196,14 @@ impl FileHandle {
             self.inode.write_buffered_at(offset, data)
         };
         if matches!(res, Ok(n) if n > 0) {
+            maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
         }
         res
     }
@@ -2983,6 +3214,7 @@ impl FileHandle {
         if !self.seekable && !dir_seek {
             return Err(FsError::Seek);
         }
+        let _pos_guard = self.offset.lock_pos();
 
         // For SEEK_END / SEEK_DATA / SEEK_HOLE, compute file size BEFORE taking
         // the SharedFileOffset spinlock so blocking filesystems (FUSE) never
@@ -3271,9 +3503,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
 
         // Exact transactional copyout-before-offset-advance contract
-        // matching `ipc::fd_read_callback`.
-        let mut offset = self.offset.lock();
-        let read_start = *offset;
+        // matching `ipc::fd_read_callback`, serialized via the sleepable
+        // per-OFD `pos_lock` (never holding the `SharedFileOffset` spinlock
+        // across blocking I/O or faulting userspace `copyout`).
+        let _pos_guard = if self.seekable {
+            Some(self.offset.lock_pos())
+        } else {
+            None
+        };
+        let read_start = *self.offset.lock();
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
@@ -3305,7 +3543,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     return Err(FsError::Io);
                 }
             };
-            let next_offset = match offset.checked_add(advance) {
+            let next_offset = match read_start.checked_add(advance) {
                 Some(next) => next,
                 None => {
                     commit_error = Some(SyscallError::EOVERFLOW);
@@ -3349,10 +3587,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
             (Err(error), None) => return Err(SyscallError::from(error)),
         };
-        if let Some(next_offset) = committed_next_offset {
-            *offset = next_offset;
+        if self.seekable {
+            if let Some(next_offset) = committed_next_offset {
+                *self.offset.lock() = next_offset;
+            }
         }
-        drop(offset);
+        drop(_pos_guard);
         if count > 0 && direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir
         {
             trigger_adaptive_readahead(&self.inode, &self.offset, read_start, count);
@@ -3373,8 +3613,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
-        let mut offset = self.offset.lock();
-        let read_start = *offset;
+        let _pos_guard = if self.seekable {
+            Some(self.offset.lock_pos())
+        } else {
+            None
+        };
+        let read_start = *self.offset.lock();
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
@@ -3406,7 +3650,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     return Err(FsError::Io);
                 }
             };
-            let next_offset = match offset.checked_add(advance) {
+            let next_offset = match read_start.checked_add(advance) {
                 Some(next) => next,
                 None => {
                     commit_error = Some(SyscallError::EOVERFLOW);
@@ -3457,10 +3701,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             (Ok(_), None) => return Err(SyscallError::from(FsError::Io)),
             (Err(error), None) => return Err(SyscallError::from(error)),
         };
-        if let Some(next_offset) = committed_next_offset {
-            *offset = next_offset;
+        if self.seekable {
+            if let Some(next_offset) = committed_next_offset {
+                *self.offset.lock() = next_offset;
+            }
         }
-        drop(offset);
+        drop(_pos_guard);
         if count > 0 {
             if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
                 trigger_adaptive_readahead(&self.inode, &self.offset, read_start, count);
@@ -3503,8 +3749,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // match `FileHandle::write` — use inode-level
         // atomic `append_write*` for O_APPEND and `write_buffered_at` for
         // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
-        // atomicity are preserved identically.
-        let mut offset = self.offset.lock();
+        // atomicity are preserved identically, serialized via the sleepable
+        // per-OFD `pos_lock` without holding `SharedFileOffset` spinlock across I/O.
+        let _pos_guard = if self.seekable {
+            Some(self.offset.lock_pos())
+        } else {
+            None
+        };
         if cur_flags.is_append() && self.seekable {
             let (written, final_offset) = if let Some(align) = direct_align {
                 if !buf.is_empty() && !buf.len().is_multiple_of(align) {
@@ -3518,10 +3769,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             .map_err(SyscallError::from)?;
             if self.seekable {
-                *offset = final_offset;
+                *self.offset.lock() = final_offset;
             }
-            drop(offset);
+            drop(_pos_guard);
             if written > 0 {
+                maybe_clear_setid_on_modify(&self.inode);
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
                 emit_file_io_notify(
                     &self.inode,
@@ -3532,7 +3784,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             return Ok(written);
         }
-        let write_pos = *offset;
+        let write_pos = *self.offset.lock();
         let written = if let Some(align) = direct_align {
             if !buf.is_empty()
                 && (!write_pos.is_multiple_of(align as u64) || !buf.len().is_multiple_of(align))
@@ -3546,11 +3798,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             self.inode.write_buffered_at(write_pos, buf)
         }
         .map_err(SyscallError::from)?;
-        if self.seekable {
-            *offset = write_pos.saturating_add(written as u64);
+        if self.seekable && written > 0 {
+            *self.offset.lock() = write_pos.saturating_add(written as u64);
         }
-        drop(offset);
+        drop(_pos_guard);
         if written > 0 {
+            maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
@@ -3681,6 +3934,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Err(SyscallError::EIO);
         }
         if count > 0 {
+            maybe_clear_setid_on_modify(&self.inode);
             crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
             emit_file_io_notify(
                 &self.inode,
@@ -3761,6 +4015,11 @@ impl FileOps for FileHandle {
             }
             return None;
         }
+        let _pos_guard = if !self.offset.is_unshared() {
+            Some(self.offset.try_lock_pos()?)
+        } else {
+            None
+        };
         self.offset.with_offset_mut(|cur_val| {
             let new_offset = match whence {
                 0 => {
@@ -4177,11 +4436,17 @@ impl FileOps for FileHandle {
         if self.is_active_swap_inode() {
             return Some(Err(SyscallError::EBUSY));
         }
-        Some(
-            self.inode
-                .fallocate(mode, offset, len)
-                .map_err(|e| e.into()),
-        )
+        if inode_has_setid_bits(self.inode.as_ref()) {
+            return None;
+        }
+        let res = self
+            .inode
+            .fallocate(mode, offset, len)
+            .map_err(|e| e.into());
+        if res.is_ok() && (mode & (0x02 | 0x10)) != 0 {
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+        }
+        Some(res)
     }
 
     fn try_read_fast_uninit(
@@ -4208,6 +4473,15 @@ impl FileOps for FileHandle {
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
         if !cur_flags.is_readable() {
             return Some(Err(SyscallError::EBADF));
+        }
+        if cur_flags.is_direct() {
+            return None;
+        }
+        // Shared OFDs must take the transactional `read_uninit_with_commit`
+        // path holding `lock_pos()` across `copyout` so an `EFAULT` rollback
+        // cannot clobber a sibling's concurrent read/seek progress.
+        if self.seekable && !self.offset.is_unshared() {
+            return None;
         }
         self.offset.with_offset_mut(|offset| {
             let old_offset = *offset;
@@ -4249,6 +4523,9 @@ impl FileOps for FileHandle {
         }
         if !self.is_dir_cached() {
             return Some(Err(SyscallError::ENOTDIR));
+        }
+        if !self.offset.is_unshared() {
+            return None;
         }
         self.offset.with_offset_mut(|offset| {
             let old_offset = *offset;
@@ -4368,6 +4645,7 @@ impl FileOps for FileHandle {
         noappend: bool,
     ) -> Option<Result<usize, SyscallError>> {
         if !self.is_leaf_safe_cached()
+            || kernel_core::fs_notify::has_active_watches()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
             || self.offset.pty_end().is_some()
@@ -4384,6 +4662,9 @@ impl FileOps for FileHandle {
         if !cur_flags.is_writable() {
             return Some(Err(SyscallError::EBADF));
         }
+        if cur_flags.is_direct() {
+            return None;
+        }
         if !self.is_special_cached() {
             if let FileLifetime::Mount(ref m) = *self.offset.owner() {
                 if m.is_readonly() {
@@ -4396,6 +4677,9 @@ impl FileOps for FileHandle {
         }
         if self.is_active_swap_inode() {
             return Some(Err(SyscallError::EBUSY));
+        }
+        if inode_has_setid_bits(self.inode.as_ref()) {
+            return None;
         }
         let res = if cur_flags.is_append() && !noappend {
             self.inode.append_write(data).map(|(c, _)| c)
@@ -4451,6 +4735,9 @@ impl FileOps for FileHandle {
         }
         if self.is_active_swap_inode() {
             return Some(Err(SyscallError::EBUSY));
+        }
+        if inode_has_setid_bits(self.inode.as_ref()) {
+            return None;
         }
         let res = self.inode.truncate(len);
         if res.is_ok() {
@@ -4636,6 +4923,7 @@ impl FileOps for FileHandle {
 
     fn try_write_fast(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         if !self.is_leaf_safe_cached()
+            || kernel_core::fs_notify::has_active_watches()
             || self.flags.is_path()
             || self.offset.fifo_end().is_some()
             || self.offset.pty_end().is_some()
@@ -4655,6 +4943,9 @@ impl FileOps for FileHandle {
         if !cur_flags.is_writable() {
             return Some(Err(SyscallError::EBADF));
         }
+        if cur_flags.is_direct() {
+            return None;
+        }
         if !self.is_special_cached() {
             if let FileLifetime::Mount(ref m) = *self.offset.owner() {
                 if m.is_readonly() {
@@ -4665,6 +4956,14 @@ impl FileOps for FileHandle {
         if self.is_active_swap_inode() {
             return Some(Err(SyscallError::EBUSY));
         }
+        if inode_has_setid_bits(self.inode.as_ref()) {
+            return None;
+        }
+        let _pos_guard = if self.seekable && !self.offset.is_unshared() {
+            Some(self.offset.try_lock_pos()?)
+        } else {
+            None
+        };
         self.offset.with_offset_mut(|offset| {
             if cur_flags.is_append() && self.seekable {
                 match self.inode.append_write(data) {
@@ -4741,9 +5040,20 @@ impl FileOps for FileHandle {
             lsm::hook_file_permission(&task, inode_stat.ino, perm)
                 .map_err(|_| SyscallError::EACCES)?;
         }
-        let allow_exec = !self.pinned_mount().is_some_and(|m| m.is_noexec());
+        let exec_sealed_noexec = self
+            .inode
+            .get_seals()
+            .ok()
+            .is_some_and(|seals| (seals & crate::ramfs::F_SEAL_EXEC) != 0)
+            && (inode_stat.mode.perm & 0o111) == 0;
+        let allow_exec = !self.pinned_mount().is_some_and(|m| m.is_noexec()) && !exec_sealed_noexec;
+        let mmap_inode = self
+            .inode
+            .mmap_pin_backing(require_write)
+            .map_err(SyscallError::from)?
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let backing = VfsMmapBacking {
-            inode: Arc::clone(&self.inode),
+            inode: mmap_inode,
             _owner: self.offset.owner().clone(),
             writable: self.flags.is_writable(),
             allow_exec,
@@ -4930,8 +5240,23 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn allows_exec(&self) -> bool {
-        // Hardware MMIO device mappings (e.g. /dev/fb0) must never be executable.
-        self.allow_exec && self.inode.mmap_mmio_phys_range().is_none()
+        if !self.allow_exec || self.inode.mmap_mmio_phys_range().is_some() {
+            return false;
+        }
+        // Re-check `F_SEAL_EXEC` dynamically so a memfd sealed non-executable
+        // after `mmap(PROT_READ|PROT_WRITE)` cannot later be `mprotect`'d
+        // `PROT_EXEC`.
+        let sealed_noexec = self
+            .inode
+            .get_seals()
+            .ok()
+            .is_some_and(|seals| (seals & crate::ramfs::F_SEAL_EXEC) != 0)
+            && self
+                .inode
+                .dac_meta()
+                .ok()
+                .is_some_and(|dac| (dac.perm & 0o111) == 0);
+        !sealed_noexec
     }
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {
@@ -5569,5 +5894,223 @@ mod durability_tests {
         // lint-fallible: BOUNDED(test-only fixture)
         let fs = SilentFs(Arc::new(KindInode(FileType::Regular)));
         assert_eq!(fs.sync(), Err(FsError::NotSupported));
+    }
+
+    #[test]
+    fn batch10_shared_offset_unlocked_during_copyout_and_noexec_seal_blocks_mmap_exec() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = crate::ramfs::RamFs::try_new().expect("ramfs");
+        let guard = crate::topology::write();
+        let mutation = guard.setup(0, 0);
+        let inode = fs
+            .create(
+                &fs.root_inode(),
+                "pos_test",
+                FileMode::regular(0o644),
+                &mutation,
+            )
+            .expect("create");
+        drop(guard);
+        inode.write_at(0, b"hello world").expect("seed");
+
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(fs.clone());
+        let fd = inode
+            .open(OpenFlags::new(OpenFlags::O_RDWR), prepared)
+            .expect("open");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+
+        // P0-3: Verify SharedFileOffset spinlock is NOT held during copyout callback.
+        let direct = fh.direct_rw_arm().expect("direct rw");
+        let mut buf = [0u8; 5];
+        let mut try_lock_ok = false;
+        let n = direct
+            .read_with_commit(&mut buf, &mut |bytes| {
+                assert_eq!(bytes, b"hello");
+                try_lock_ok = fh.offset.try_lock().is_some();
+                Ok(())
+            })
+            .expect("read_with_commit ok");
+        assert_eq!(n, 5);
+        assert!(
+            try_lock_ok,
+            "SharedFileOffset spinlock must NOT be held across userspace copyout"
+        );
+        assert_eq!(fh.current_offset(), 5);
+
+        // Failed copyout (EFAULT) must NOT advance the offset.
+        let mut buf2 = [0u8; 6];
+        assert_eq!(
+            direct.read_with_commit(&mut buf2, &mut |_| Err(SyscallError::EFAULT)),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(fh.current_offset(), 5);
+
+        // P1-7: MFD_NOEXEC_SEAL memfd (F_SEAL_EXEC + mode 0o666) must disallow PROT_EXEC mmap.
+        let memfd_inode = fs
+            .create_memfd_inode(true, true, 0, 0)
+            .expect("create_memfd_inode");
+        let mprep = PreparedFileHandle::try_new()
+            .expect("prep")
+            .bind_filesystem(fs.clone());
+        let mfd = memfd_inode
+            .open(OpenFlags::new(OpenFlags::O_RDWR), mprep)
+            .expect("open memfd");
+        let mfh = mfd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("memfd FileHandle");
+        let backing = mfh.mmap_backing(false).expect("mmap_backing");
+        assert!(
+            !backing.allows_exec(),
+            "MFD_NOEXEC_SEAL memfd must deny PROT_EXEC mmap"
+        );
+
+        // Round-2 P2: Sealing a non-executable memfd with F_SEAL_EXEC AFTER mmap
+        // must immediately deny subsequent mprotect(PROT_EXEC) via allows_exec().
+        let late_memfd = fs
+            .create_memfd_inode(true, false, 0, 0)
+            .expect("create sealable memfd");
+        {
+            let g = crate::topology::write();
+            let m = g.setup(0, 0);
+            late_memfd
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o644),
+                        ..Default::default()
+                    },
+                    &m,
+                )
+                .expect("chmod 0o644");
+        }
+        let lprep = PreparedFileHandle::try_new()
+            .expect("lprep")
+            .bind_filesystem(fs);
+        let lfd = late_memfd
+            .clone()
+            .open(OpenFlags::new(OpenFlags::O_RDWR), lprep)
+            .expect("open late memfd");
+        let lfh = lfd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("late FileHandle");
+        let late_backing = lfh.mmap_backing(false).expect("late mmap_backing");
+        assert!(late_backing.allows_exec());
+        late_memfd
+            .add_seals(crate::ramfs::F_SEAL_EXEC)
+            .expect("add F_SEAL_EXEC");
+        assert!(
+            !late_backing.allows_exec(),
+            "post-mmap F_SEAL_EXEC on non-exec memfd must revoke allows_exec()"
+        );
+    }
+
+    #[test]
+    fn batch10_setid_cleared_on_write_pwrite_and_fast_paths_bail_out() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = crate::ramfs::RamFs::try_new().expect("ramfs");
+        let guard = crate::topology::write();
+        let mutation = guard.setup(0, 0);
+        let inode = fs
+            .create(
+                &fs.root_inode(),
+                "suid_file",
+                FileMode::regular(0o6777),
+                &mutation,
+            )
+            .expect("create");
+        drop(guard);
+
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(fs.clone());
+        let fd = inode
+            .clone()
+            .open(OpenFlags::new(OpenFlags::O_RDWR), prepared)
+            .expect("open");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+
+        // P1-4: Fast paths must bail out (return None) when setid bits are set.
+        assert!(fh.try_write_fast(b"a").is_none());
+        assert!(fh.try_pwrite_fast(0, b"a", false).is_none());
+        assert!(fh.try_ftruncate_fast(0).is_none());
+        assert!(fh.try_fallocate_fast(0, 0, 16).is_none());
+
+        // Writing via FileHandle::write strips both S_ISUID and executable S_ISGID.
+        assert_eq!(fh.write(b"abc"), Ok(3));
+        assert_eq!(
+            inode.stat().expect("stat").mode.perm,
+            0o0777,
+            "write must clear S_ISUID and executable S_ISGID"
+        );
+
+        // Non-executable S_ISGID (0o2666, no 0o0010) is preserved on write (Linux parity).
+        {
+            let g = crate::topology::write();
+            let m = g.setup(0, 0);
+            inode
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o2666),
+                        ..Default::default()
+                    },
+                    &m,
+                )
+                .expect("chmod 0o2666");
+        }
+        assert_eq!(fh.write(b"d"), Ok(1));
+        assert_eq!(
+            inode.stat().expect("stat").mode.perm,
+            0o2666,
+            "non-group-exec S_ISGID must remain set on write"
+        );
+
+        // S_ISUID cleared on pwrite.
+        {
+            let g = crate::topology::write();
+            let m = g.setup(0, 0);
+            inode
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o4755),
+                        ..Default::default()
+                    },
+                    &m,
+                )
+                .expect("chmod 0o4755");
+        }
+        assert_eq!(fh.pwrite(0, b"z"), Ok(1));
+        assert_eq!(
+            inode.stat().expect("stat").mode.perm,
+            0o0755,
+            "pwrite must clear S_ISUID"
+        );
+
+        // P2-13: O_DIRECT open must bail out of try_write_fast and try_pwrite_fast.
+        let dprep = PreparedFileHandle::try_new()
+            .expect("dprep")
+            .bind_filesystem(fs);
+        let dfd = inode
+            .open(
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_DIRECT),
+                dprep,
+            )
+            .expect("open O_DIRECT");
+        let dfh = dfd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        assert!(dfh.try_write_fast(b"a").is_none());
+        assert!(dfh.try_pwrite_fast(0, b"a", false).is_none());
     }
 }

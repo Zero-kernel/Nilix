@@ -2931,6 +2931,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 return Err(SyscallError::ENOMEM);
             }
             fill_dm_hdr_status(&mut hdr, &info, false);
+            drop(_lifecycle);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -2948,6 +2949,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     })?;
             let _ = crate::unregister_block_device(&dev_name);
             let _ = block::unregister_device(&dev_name);
+            drop(_lifecycle);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -2959,6 +2961,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 let _ = crate::unregister_block_device(&dev_name);
                 let _ = block::unregister_device(&dev_name);
             }
+            drop(_lifecycle);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -3350,6 +3353,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 })?;
 
             fill_dm_hdr_status(&mut hdr, &info, false);
+            drop(_rescan_guard);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }

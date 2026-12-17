@@ -738,6 +738,7 @@ fn finish_open_with_dac(
     }
     truncate_hook(&context.subject, stat.ino, 0).map_err(|_| FsError::PermDenied)?;
     file.inode.truncate(0)?;
+    crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
     operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(true)
 }
@@ -2440,6 +2441,7 @@ fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
     }
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
     file.inode.truncate(length).map_err(fs_error_to_syscall)?;
+    crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
     operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(())
 }
@@ -2946,7 +2948,12 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
     // memfd seals, and grow-only semantics are enforced under inode locking.
     file.inode
         .fallocate(mode, offset, len)
-        .map_err(fs_error_to_syscall)
+        .map_err(fs_error_to_syscall)?;
+    crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
+    if punch_hole || zero_range {
+        operations::invalidate_exec_image_cache_ino(stat.ino);
+    }
+    Ok(())
 }
 
 /// clone the descriptor's file handle so its filesystem owner stays

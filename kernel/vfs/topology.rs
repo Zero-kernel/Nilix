@@ -1,7 +1,7 @@
 //! Admitted ownership edges with bounded-stack, allocation-free retirement.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use mm::{allocation_charge_bytes, arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -161,6 +161,71 @@ pub(crate) fn notify_unlocked_mutation() {
     let _guard = write();
 }
 
+/// Advance topology sequence (and directory metadata generation / open-path
+/// cache when `structural` is true) after an unlocked disk-backed inode
+/// metadata mutation (`chmod`, `chown`, `utimens`) completes outside `TOPOLOGY`.
+pub(crate) fn notify_unlocked_metadata_mutation(structural: bool) {
+    let mut guard = write_inode_metadata();
+    if structural {
+        guard.mark_structural();
+    }
+}
+
+const DISK_META_LOCK_STRIPES: usize = 16;
+
+static DISK_META_LOCKS: [AtomicU8; DISK_META_LOCK_STRIPES] =
+    [const { AtomicU8::new(0) }; DISK_META_LOCK_STRIPES];
+
+/// Striped zero-heap sleepable mutex serializing `stat() -> setattr()` on
+/// persistent block-backed filesystems (`ext2`/`fat32`) without holding the
+/// global `TOPOLOGY.write()` spinlock across synchronous disk/journal I/O.
+pub(crate) struct DiskMetaLockGuard {
+    stripe: usize,
+}
+
+impl Drop for DiskMetaLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if DISK_META_LOCKS[self.stripe].swap(0, Ordering::Release) == 2 {
+            kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::DiskMeta(
+                self.stripe as u64,
+            ));
+        }
+    }
+}
+
+pub(crate) fn lock_disk_inode_metadata(fs_id: u64, ino: u64) -> DiskMetaLockGuard {
+    let mixed = fs_id
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(ino.wrapping_mul(0x517c_c1b7_2722_0a95));
+    let stripe = ((mixed ^ (mixed >> 32)) as usize) & (DISK_META_LOCK_STRIPES - 1);
+    let slot = &DISK_META_LOCKS[stripe];
+    if slot
+        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        return DiskMetaLockGuard { stripe };
+    }
+    let wkey = kernel_core::wait_key::WaitKey::DiskMeta(stripe as u64);
+    let wait_guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wkey]);
+    loop {
+        if let Some(ref guard) = wait_guard {
+            guard.prepare_scan();
+        }
+        if slot.swap(2, Ordering::Acquire) == 0 {
+            return DiskMetaLockGuard { stripe };
+        }
+        if let Some(ref guard) = wait_guard {
+            guard.wait_or_yield();
+        } else {
+            #[cfg(target_os = "none")]
+            kernel_core::scheduler_hook::drain_and_force_reschedule();
+            #[cfg(not(target_os = "none"))]
+            core::hint::spin_loop();
+        }
+    }
+}
+
 trait DeferredDrain: Send + Sync {
     fn hold(&self);
     fn release(&self);
@@ -178,8 +243,8 @@ impl WriteGuard {
     pub(crate) fn context<'a>(&'a self, authority: &OperationContext) -> MutationContext<'a> {
         MutationContext {
             _guard: self,
-            uid: authority.uid,
-            gid: authority.gid,
+            uid: authority.fsuid,
+            gid: authority.fsgid,
         }
     }
 

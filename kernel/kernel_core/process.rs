@@ -18246,13 +18246,19 @@ pub fn syscall_entry_prepare(
                     },
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
+                let has_chown = (cap_effective & (1u64 << CAP_CHOWN)) != 0;
                 let has_dac_override = (cap_effective & (1u64 << CAP_DAC_OVERRIDE)) != 0;
                 let has_dac_read_search = (cap_effective & (1u64 << CAP_DAC_READ_SEARCH)) != 0;
                 let has_fowner = (cap_effective & (1u64 << CAP_FOWNER)) != 0;
+                let has_fsetid = (cap_effective & (1u64 << CAP_FSETID)) != 0;
                 let dac_caps_match_euid = if c.euid == 0 {
-                    has_dac_override && has_dac_read_search && has_fowner
+                    has_chown && has_dac_override && has_dac_read_search && has_fowner && has_fsetid
                 } else {
-                    !has_dac_override && !has_dac_read_search && !has_fowner
+                    !has_chown
+                        && !has_dac_override
+                        && !has_dac_read_search
+                        && !has_fowner
+                        && !has_fsetid
                 };
                 let root_abs_fast = is_root_user_ns
                     && groups_empty
@@ -19298,9 +19304,11 @@ pub fn current_cgroup_id_fast() -> crate::cgroup::CgroupId {
 // ========== 进程凭证访问 (DAC支持) ==========
 
 /// Linux x86_64 POSIX capability bit numbers and validity mask.
+pub const CAP_CHOWN: u32 = 0;
 pub const CAP_DAC_OVERRIDE: u32 = 1;
 pub const CAP_DAC_READ_SEARCH: u32 = 2;
 pub const CAP_FOWNER: u32 = 3;
+pub const CAP_FSETID: u32 = 4;
 pub const CAP_KILL: u32 = 5;
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;

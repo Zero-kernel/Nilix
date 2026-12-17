@@ -10780,15 +10780,21 @@ pub(super) fn sys_fchmod_fast_on_cpu(
     if files_ptr == 0 {
         return None;
     }
-    unsafe {
+    let cloned = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
-            let Some(desc) = files.get_fd_direct(fd) else {
-                return Some(Err(SyscallError::EBADF));
-            };
-            desc.try_fchmod_fast(mode, euid, egid)
-                .map(|r| r.map(|()| 0))
+            files.get_fd_direct(fd).map(|desc| desc.try_clone_box())
         })
-    }
+    };
+    let desc = match cloned {
+        None => return Some(Err(SyscallError::EBADF)),
+        Some(Ok(desc)) => desc,
+        Some(Err(_)) => return None,
+    };
+    // Release `FilesTable.lock()` BEFORE calling `try_fchmod_fast` (which acquires
+    // `TOPOLOGY`) so it can never form an ABBA cycle with `/proc/<pid>/fd/<fd>`
+    // magic-link resolution (`TOPOLOGY` -> `Process` -> `FilesTable`).
+    desc.try_fchmod_fast(mode, euid, egid)
+        .map(|r| r.map(|()| 0))
 }
 
 #[inline(never)]
@@ -10807,15 +10813,20 @@ pub(super) fn sys_fchown_fast_on_cpu(
     if files_ptr == 0 {
         return None;
     }
-    unsafe {
+    let cloned = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
-            let Some(desc) = files.get_fd_direct(fd) else {
-                return Some(Err(SyscallError::EBADF));
-            };
-            desc.try_fchown_fast(uid, gid, euid, egid)
-                .map(|r| r.map(|()| 0))
+            files.get_fd_direct(fd).map(|desc| desc.try_clone_box())
         })
-    }
+    };
+    let desc = match cloned {
+        None => return Some(Err(SyscallError::EBADF)),
+        Some(Ok(desc)) => desc,
+        Some(Err(_)) => return None,
+    };
+    // Release `FilesTable.lock()` BEFORE calling `try_fchown_fast` (which acquires
+    // `TOPOLOGY`) to prevent ABBA deadlock with magic-link resolution.
+    desc.try_fchown_fast(uid, gid, euid, egid)
+        .map(|r| r.map(|()| 0))
 }
 
 #[inline(never)]
