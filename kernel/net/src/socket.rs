@@ -1682,6 +1682,11 @@ struct TcpSocketState {
     /// keepalive timeout and retained this Closed TCB solely to let an open
     /// descriptor drain already-acknowledged `recv_buffer` bytes.
     retained_for_unread_drain: bool,
+    /// True between a blocking timer's terminal `Closed` transition and
+    /// completion of its deferred `cleanup_tcp_connection_inner`, blocking
+    /// concurrent socket reuse (`connect`/`listen`/deferred TFO) until teardown
+    /// finishes.
+    cleanup_in_progress: bool,
 }
 
 struct PreparedTcpWaiters {
@@ -1715,6 +1720,7 @@ impl TcpSocketState {
             pending_synack_payload: None,
             pending_tfo_segments: None,
             retained_for_unread_drain: false,
+            cleanup_in_progress: false,
         }
     }
 }
@@ -4174,6 +4180,15 @@ impl SocketState {
     // -----------------------------------------------------------------------
     // Listen State Helpers
     // -----------------------------------------------------------------------
+
+    /// True while a deferred timer cleanup owns tearing down the current TCB.
+    #[inline]
+    fn has_tcp_cleanup_in_progress(&self) -> bool {
+        self.tcp
+            .lock()
+            .as_ref()
+            .is_some_and(|ts| ts.cleanup_in_progress)
+    }
 
     /// Record the external link `(ifindex, peer_mac)` for an off-host IPv6 peer.
     pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
@@ -6862,7 +6877,12 @@ impl SocketTable {
     /// SYN-SENT connect-timeout site; `cleanup_tcp_connection` inlines the same
     /// sequence under its already-held guard. The last-ref `impl Drop for
     /// SocketState` is the catch-all for the close-non-keep path that nulls nothing.
-    fn replace_tcp_uncharged(&self, sock: &SocketArc, next: TcpSocketState) {
+    fn replace_tcp_uncharged(
+        &self,
+        sock: &SocketArc,
+        mut next: TcpSocketState,
+        apply_keepalive: bool,
+    ) {
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
             let charged = ts.control.ns_charged_send_bytes;
@@ -6880,6 +6900,10 @@ impl SocketTable {
             }
             ts.pending_tfo_segments = None;
         }
+        if apply_keepalive {
+            sock.apply_keepalive_to_tcb(&mut next.control);
+        }
+        let _ = sock.take_pending_error_if(110);
         *g = Some(next);
     }
 
@@ -9343,8 +9367,11 @@ impl SocketTable {
             return Err(SocketError::Closed);
         }
 
-        // Cannot listen on connected or deferred-TFO-connect socket
-        if sock.remote_port().is_some() || sock.has_deferred_tfo_connect() {
+        // Cannot listen on connected, deferred-TFO-connect, or mid-cleanup socket
+        if sock.remote_port().is_some()
+            || sock.has_deferred_tfo_connect()
+            || sock.has_tcp_cleanup_in_progress()
+        {
             return Err(SocketError::AlreadyConnected);
         }
 
@@ -9434,6 +9461,7 @@ impl SocketTable {
         self.replace_tcp_uncharged(
             sock,
             TcpSocketState::from_prepared(TcpControlBlock::new_listen(lip, lport), tcp_waiters),
+            false,
         );
         sock.install_listen_state(listen_state);
 
@@ -9715,6 +9743,7 @@ impl SocketTable {
             return Err(SocketError::InvalidProtocol);
         }
         if sock.remote_port().is_some()
+            || sock.has_tcp_cleanup_in_progress()
             || sock
                 .tcp_state()
                 .is_some_and(|state| state != TcpState::Closed)
@@ -9764,6 +9793,11 @@ impl SocketTable {
             }
             return Err(err.into());
         }
+        // Detach and refund any retained closed TCB from a prior timed-out
+        // connection so recv() on the new deferred TFO socket cannot observe
+        // stale bytes or a stale ETIMEDOUT from the previous peer.
+        self.detach_tcp_uncharged(sock);
+        let _ = sock.take_pending_error_if(110);
         *sock.deferred_tfo_connect.lock() = Some((dst_ip, dst_port));
         Ok(true)
     }
@@ -10051,8 +10085,11 @@ impl SocketTable {
             return Err(SocketError::InvalidProtocol);
         }
 
-        // Check if already connected, connecting, or has a deferred TFO connect
-        if sock.remote_port().is_some() || (!from_deferred && sock.has_deferred_tfo_connect()) {
+        // Check if already connected, connecting, mid-cleanup, or has a deferred TFO connect
+        if sock.remote_port().is_some()
+            || (!from_deferred && sock.has_deferred_tfo_connect())
+            || sock.has_tcp_cleanup_in_progress()
+        {
             return Err(SocketError::AlreadyConnected);
         }
         if let Some(state) = sock.tcp_state() {
@@ -10465,10 +10502,10 @@ impl SocketTable {
 
         prepared_waiters.state_waiters.bind_socket_id(sock.id);
         prepared_waiters.data_waiters.bind_socket_id(sock.id);
-        sock.apply_keepalive_to_tcb(&mut prepared_tcb);
         self.replace_tcp_uncharged(
             sock,
             TcpSocketState::from_prepared(prepared_tcb, prepared_waiters),
+            true,
         );
         if from_deferred {
             // Clear the deferred destination strictly after publishing the active open
@@ -11561,7 +11598,9 @@ impl SocketTable {
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
                 if tcp_state.retained_for_unread_drain {
                     if !has_unread {
-                        *guard = None;
+                        if !tcp_state.cleanup_in_progress {
+                            *guard = None;
+                        }
                         drop(guard);
                         return Err(RecvTransactionError::Socket(
                             Self::consume_pending_recv_error(sock),
@@ -11645,6 +11684,7 @@ impl SocketTable {
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                     let detach_drained_closed = tcp_state.retained_for_unread_drain
+                        && !tcp_state.cleanup_in_progress
                         && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
@@ -11868,7 +11908,9 @@ impl SocketTable {
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
                 if tcp_state.retained_for_unread_drain {
                     if !has_unread {
-                        *guard = None;
+                        if !tcp_state.cleanup_in_progress {
+                            *guard = None;
+                        }
                         drop(guard);
                         return Err(RecvTransactionError::Socket(
                             Self::consume_pending_recv_error(sock),
@@ -11933,6 +11975,7 @@ impl SocketTable {
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                     let detach_drained_closed = tcp_state.retained_for_unread_drain
+                        && !tcp_state.cleanup_in_progress
                         && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
@@ -12819,8 +12862,14 @@ impl SocketTable {
                 }
                 while let Some(child) = listen_state.accept_queue.pop_front() {
                     child.clear_accept_queue_listener();
+                    #[cfg(feature = "conntrack")]
+                    let ct_close = self.capture_ipv4_ct_close_token(&child);
                     child.mark_closed();
                     self.cleanup_tcp_connection(&child);
+                    #[cfg(feature = "conntrack")]
+                    if let Some((key, token)) = ct_close {
+                        let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
+                    }
                 }
             }
 
@@ -19712,6 +19761,13 @@ impl SocketTable {
                 if should_cleanup {
                     if cleanup_slot_ready {
                         tcp_state.control.state = TcpState::Closed;
+                        tcp_state.cleanup_in_progress = true;
+                        if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                            sock.set_pending_error(110); // ETIMEDOUT
+                            if !sock.is_closed() && !tcp_state.control.recv_buffer.is_empty() {
+                                tcp_state.retained_for_unread_drain = true;
+                            }
+                        }
                         Self::publish_timer_work(&mut to_cleanup, (sock.clone(), cleanup_kind));
                     } else {
                         collection_complete = false;
@@ -19836,28 +19892,7 @@ impl SocketTable {
                 cleanup_kind,
                 TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
             ) {
-                let meta = sock.meta_snapshot();
-                match (
-                    meta.local_ip.map(Ipv4Addr),
-                    meta.local_port,
-                    meta.remote_ip.map(Ipv4Addr),
-                    meta.remote_port,
-                ) {
-                    (Some(lip), Some(lp), Some(rip), Some(rp)) => {
-                        let (key, _) = crate::conntrack::FlowKey::from_packet(
-                            sock.net_ns_id.0,
-                            crate::conntrack::IPPROTO_TCP,
-                            lip,
-                            rip,
-                            lp,
-                            rp,
-                        );
-                        crate::conntrack::conntrack_table()
-                            .tcp_close_token(&key)
-                            .map(|token| (key, token))
-                    }
-                    _ => None,
-                }
+                self.capture_ipv4_ct_close_token(&sock)
             } else {
                 None
             };
@@ -20002,6 +20037,35 @@ impl SocketTable {
     /// If the socket was marked closed by close() (indicating graceful shutdown
     /// initiated by the local side), this function also removes the socket from
     /// the sockets map to prevent memory leaks.
+    #[cfg(feature = "conntrack")]
+    fn capture_ipv4_ct_close_token(
+        &self,
+        sock: &SocketArc,
+    ) -> Option<(crate::conntrack::FlowKey, crate::conntrack::TcpCloseToken)> {
+        let meta = sock.meta_snapshot();
+        match (
+            meta.local_ip.map(Ipv4Addr),
+            meta.local_port,
+            meta.remote_ip.map(Ipv4Addr),
+            meta.remote_port,
+        ) {
+            (Some(lip), Some(lp), Some(rip), Some(rp)) => {
+                let (key, _) = crate::conntrack::FlowKey::from_packet(
+                    sock.net_ns_id.0,
+                    crate::conntrack::IPPROTO_TCP,
+                    lip,
+                    rip,
+                    lp,
+                    rp,
+                );
+                crate::conntrack::conntrack_table()
+                    .tcp_close_token(&key)
+                    .map(|token| (key, token))
+            }
+            _ => None,
+        }
+    }
+
     fn cleanup_tcp_connection(&self, sock: &SocketArc) {
         self.cleanup_tcp_connection_inner(sock, false);
     }
@@ -20134,17 +20198,10 @@ impl SocketTable {
             self.remove_tcp_conn_exact_owner(key, sock);
         }
 
-        // Clear remote metadata to allow retry
-        {
-            let mut meta = sock.meta.lock();
-            meta.remote_ip = None;
-            meta.remote_ip6 = None;
-            meta.remote_port = None;
-            meta.v6_egress_route = None;
-        }
-
         // Close TCP waiters under lock, then wake them AFTER releasing `sock.tcp`
-        // so wake/io_uring hooks can never invert against `sock.tcp`.
+        // so wake/io_uring hooks can never invert against `sock.tcp`. Clear remote
+        // metadata strictly AFTER detaching/retaining the TCB so a concurrent
+        // connect/listen cannot reuse the fd and have its new TCB overwritten.
         let mut tcp_guard = sock.tcp.lock();
         let mut detached_tfo_to_release = None;
         let mut wake_waiters = None;
@@ -20187,6 +20244,7 @@ impl SocketTable {
                 tcp_state.control.fin_sent = false;
                 tcp_state.control.fin_retransmit_in_flight = false;
                 tcp_state.retained_for_unread_drain = true;
+                tcp_state.cleanup_in_progress = false;
                 retain_unread_tcb = true;
             } else {
                 // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
@@ -20203,6 +20261,16 @@ impl SocketTable {
             *tcp_guard = None;
         }
         drop(tcp_guard);
+
+        // Clear remote metadata AFTER `sock.tcp` cleanup has committed so retries
+        // only proceed once teardown can no longer touch `sock.tcp`.
+        {
+            let mut meta = sock.meta.lock();
+            meta.remote_ip = None;
+            meta.remote_ip6 = None;
+            meta.remote_port = None;
+            meta.v6_egress_route = None;
+        }
         if let Some((state_waiters, data_waiters)) = wake_waiters {
             state_waiters.wake_all();
             data_waiters.wake_all();
@@ -21502,6 +21570,7 @@ impl SocketTable {
         tcb.snd_nxt = iss.wrapping_add(1);
         tcb.last_activity = self.time_wait_now().max(1);
         sock.apply_keepalive_to_tcb(&mut tcb);
+        let _ = sock.take_pending_error_if(110);
         sock.attach_tcp(tcb)?;
         sock.sync_keepalive_to_attached_tcp();
         {
@@ -28697,6 +28766,176 @@ mod tests {
             "dual-stack charged explicit bind must preserve its IPv6 mirror"
         );
         table.close(ds_sock.id);
+
+        // 9. Deferred TFO connect on a socket with retained unread bytes and stale
+        //    ETIMEDOUT must detach+refund the old TCB and clear the stale timeout.
+        let ns_tfo = NamespaceId(7489);
+        let tfo_sock = table
+            .create_tcp_socket(test_label(), ns_tfo)
+            .expect("create tfo reuse sock");
+        tfo_sock.bind_local(lip, 43_006);
+        tfo_sock.set_remote(rip, 443);
+        let mut tt = TcpControlBlock::new_client(lip, 43_006, rip, 443, 1_400);
+        tt.state = TcpState::Established;
+        tt.last_activity = 1_000;
+        tt.recv_buffer
+            .try_extend_from_slice(b"old-peer")
+            .expect("seed old peer data");
+        table
+            .try_charge_ns_recv_gate(ns_tfo, &mut tt, 8)
+            .expect("charge 8 recv bytes");
+        tfo_sock.attach_tcp(tt).expect("attach tfo reuse tcb");
+        tfo_sock.set_keepalive(true);
+        tfo_sock.set_tcp_keepidle(10);
+        tfo_sock.set_tcp_keepintvl(5);
+        tfo_sock.set_tcp_keepcnt(1);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_tfo)
+                .copied()
+                .unwrap_or(0),
+            8
+        );
+        let peer_key = crate::tcp::tfo_peer_key_v4(rip);
+        crate::tcp::tfo_cache_store(
+            ns_tfo.0,
+            peer_key,
+            [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            8,
+            Some(1460),
+        );
+        table.time_wait_clock.store(16_000, Ordering::Relaxed);
+        assert!(table
+            .try_defer_fastopen_connect(&tfo_sock, &ctx, CapId::INVALID, lip, rip, 8443)
+            .expect("deferred TFO connect must succeed"));
+        assert!(
+            tfo_sock.tcp.lock().is_none(),
+            "deferred TFO connect must detach old retained TCB"
+        );
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_tfo)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "deferred TFO connect must refund old per-ns recv charge"
+        );
+        assert_eq!(
+            tfo_sock.take_pending_error(),
+            0,
+            "deferred TFO connect must clear stale ETIMEDOUT"
+        );
+        let tfo_recv = table
+            .tcp_recv_with_commit(&tfo_sock, &ctx, CapId::INVALID, 8, Some(0), |_| {
+                Ok::<(), ()>(())
+            })
+            .expect_err("deferred TFO nonblocking recv must return WouldBlock, not stale bytes");
+        assert!(matches!(
+            tfo_recv,
+            RecvTransactionError::Socket(SocketError::WouldBlock)
+        ));
+        table.close(tfo_sock.id);
+
+        // 10. Closing a listener with an unaccepted Established IPv4 child must retire
+        //     the child's conntrack entry to TimeWait instead of pinning it for 5 days.
+        #[cfg(feature = "conntrack")]
+        {
+            use crate::conntrack::{
+                conntrack_table, CtEgressResult, CtProtoState, FlowKey, L4Meta, TcpCtState,
+                IPPROTO_TCP,
+            };
+            let ct = conntrack_table();
+            let ns_lc = NamespaceId(7488);
+            ct.drain_ns(ns_lc.0);
+            let l_sock = table
+                .create_tcp_socket(test_label(), ns_lc)
+                .expect("create close listener");
+            table
+                .bind_tcp(
+                    &l_sock,
+                    &ctx,
+                    CapId::INVALID,
+                    Ipv4Addr::LOCALHOST,
+                    Some(19_415),
+                    true,
+                    BindCharge::None,
+                )
+                .expect("bind close listener");
+            table
+                .listen(&l_sock, &ctx, CapId::INVALID, 4, true)
+                .expect("listen close listener");
+            let c_sock = table
+                .create_tcp_socket(test_label(), ns_lc)
+                .expect("create unaccepted child");
+            let peer_lc = Ipv4Addr([10, 0, 11, 2]);
+            c_sock.bind_local(Ipv4Addr::LOCALHOST, 19_415);
+            c_sock.set_remote(peer_lc, 50_001);
+            let mut ct_tcb =
+                TcpControlBlock::new_client(Ipv4Addr::LOCALHOST, 19_415, peer_lc, 50_001, 1);
+            ct_tcb.state = TcpState::Established;
+            c_sock.attach_tcp(ct_tcb).expect("attach child tcb");
+            assert!(l_sock.push_accept_ready(c_sock.clone()));
+            let (lkey, _) = FlowKey::from_packet(
+                ns_lc.0,
+                IPPROTO_TCP,
+                Ipv4Addr::LOCALHOST,
+                peer_lc,
+                19_415,
+                50_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_lc.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    peer_lc,
+                    19_415,
+                    50_001,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns_lc.0,
+                IPPROTO_TCP,
+                peer_lc,
+                Ipv4Addr::LOCALHOST,
+                50_001,
+                19_415,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_lc.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    peer_lc,
+                    19_415,
+                    50_001,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(ct.tcp_close_token(&lkey).is_some());
+            table.close(l_sock.id);
+            assert_eq!(
+                ct.lookup(&lkey).map(|e| e.state),
+                Some(CtProtoState::Tcp(TcpCtState::TimeWait)),
+                "closing listener must retire unaccepted child's Established conntrack flow"
+            );
+            ct.drain_ns(ns_lc.0);
+        }
     }
 
     #[test]
