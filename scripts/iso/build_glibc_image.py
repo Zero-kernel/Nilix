@@ -1579,6 +1579,7 @@ def build_glibc_edition(
                 confirm_mode=preset_profile.confirm_mode,
                 release_pubkey=release_pubkey,
             )
+            distro_registry.stage_registry_tree(rootfs)
             portable_lock_doc = distro_registry.seed_declarative_profile(
                 rootfs,
                 preset_profile,

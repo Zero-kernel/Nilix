@@ -1003,6 +1003,7 @@ def build_edition_images(
             }
             for meta in resolved_apk
         ]
+        distro_registry.stage_registry_tree(rootfs)
         lock_doc = distro_registry.seed_declarative_profile(
             rootfs,
             preset_profile,

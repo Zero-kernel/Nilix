@@ -290,9 +290,17 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
             lock_path = rootfs / "var/lib/nilix/profiles/p0001/system.lock.json"
             self.assertTrue(lock_path.is_file())
             self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8")), lock_doc)
+            snap_toml = rootfs / "var/lib/nilix/profiles/p0001/system.toml"
+            self.assertTrue(snap_toml.is_file())
+            self.assertEqual(snap_toml.read_text(encoding="utf-8"), sys_toml_text)
             cur_link = rootfs / "var/lib/nilix/profiles/current"
             self.assertTrue(cur_link.is_symlink())
             self.assertEqual(os.readlink(cur_link), "p0001")
+
+            # `stage_registry_tree` installs a valid self-contained copy into `/usr/share/nilix/registry`.
+            distro_registry.stage_registry_tree(rootfs)
+            staged_reg = distro_registry.DistroRegistry(rootfs / "usr/share/nilix/registry")
+            self.assertEqual(len(staged_reg.validate_all()), 9)
 
             # CLI `lock` on the installed `/etc/nilix/system.toml` hashes its exact bytes
             # (preserving `keep_generations = 5` and reflecting any edit to it).

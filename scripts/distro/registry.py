@@ -1175,6 +1175,43 @@ def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
         os.chmod(dst, int(mf.mode, 8))
 
 
+def stage_registry_tree(
+    rootfs: Path,
+    distro_dir: Path = DEFAULT_DISTRO_DIR,
+    dst_rel: str = "usr/share/nilix/registry",
+) -> None:
+    """Install a self-contained copy of `distro/{substrates,blocks,overlays,presets}` into `rootfs`."""
+    src_root = distro_dir.resolve()
+    root_resolved = rootfs.resolve()
+    dst_base = rootfs / dst_rel.lstrip("/")
+    dst_base.mkdir(parents=True, exist_ok=True)
+    dst_base.resolve().relative_to(root_resolved)
+    os.chmod(dst_base, 0o755)
+
+    for subdir in ("substrates", "blocks", "overlays", "presets"):
+        src_sub = src_root / subdir
+        if not src_sub.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(src_sub, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            rel_dir = Path(dirpath).relative_to(src_root)
+            out_dir = dst_base / rel_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.resolve().relative_to(root_resolved)
+            os.chmod(out_dir, 0o755)
+            for fname in filenames:
+                src_file = Path(dirpath) / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                out_file = out_dir / fname
+                if out_file.is_symlink() or out_file.is_file():
+                    out_file.unlink()
+                out_file.write_bytes(src_file.read_bytes())
+                src_mode = src_file.stat().st_mode & 0o777
+                os.chmod(out_file, 0o755 if (src_mode & 0o111) else 0o644)
+
+
 def seed_declarative_profile(
     rootfs: Path,
     profile: ResolvedProfile,
@@ -1213,6 +1250,10 @@ def seed_declarative_profile(
     prof_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(profiles_root, 0o755)
     os.chmod(prof_dir, 0o755)
+
+    snap_toml_path = prof_dir / "system.toml"
+    snap_toml_path.write_text(sys_toml, encoding="utf-8")
+    os.chmod(snap_toml_path, 0o644)
 
     lock_path = prof_dir / "system.lock.json"
     lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
