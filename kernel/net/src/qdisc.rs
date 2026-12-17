@@ -12,10 +12,18 @@ use spin::Mutex;
 
 /// Maximum concurrent active flow buckets per FQ qdisc instance.
 pub const FQ_MAX_FLOWS: usize = 64;
+/// Maximum concurrent active flow buckets for a single non-root namespace.
+pub const FQ_MAX_FLOWS_PER_NS: usize = FQ_MAX_FLOWS / 4; // 16
+/// Flow buckets reserved for the root namespace (`net_ns_id == 0`).
+pub const FQ_ROOT_RESERVE_FLOWS: usize = FQ_MAX_FLOWS / 4; // 16
 /// Default maximum queued packets per individual flow.
 pub const FQ_DEFAULT_FLOW_PLIMIT: usize = 64;
 /// Default global maximum queued packets across all flows in one qdisc.
 pub const FQ_DEFAULT_PLIMIT: usize = 512;
+/// Maximum queued packets for a single non-root namespace (1/4 of default plimit).
+pub const FQ_MAX_PACKETS_PER_NS: usize = FQ_DEFAULT_PLIMIT / 4; // 128
+/// Global packet slots reserved for the root namespace (`net_ns_id == 0`).
+pub const FQ_ROOT_RESERVE_PACKETS: usize = FQ_DEFAULT_PLIMIT / 4; // 128
 /// Default DRR byte quantum per flow round (matches Linux `sch_fq` 2 * 1514).
 pub const FQ_DEFAULT_QUANTUM: u32 = 3028;
 /// Default initial credit granted to newly active flows (Linux `initial_quantum`).
@@ -94,6 +102,7 @@ pub struct FqDequeueItem<T> {
 }
 
 struct FqFlow<T> {
+    net_ns_id: u64,
     flow_hash: u64,
     pacing_rate_bps: u64,
     time_next_packet_ns: u64,
@@ -181,9 +190,44 @@ impl<T> FqPacingQdisc<T> {
         pacing_rate_bps: u64,
         now_ns: u64,
     ) -> Result<u64, (FqEnqueueError, T)> {
+        self.enqueue_for_ns(0, flow_hash, payload, pkt_len, pacing_rate_bps, now_ns)
+    }
+
+    /// Enqueue a packet for `net_ns_id` with per-namespace flow/packet quotas and
+    /// a root-namespace reserve so a non-root tenant cannot starve the host or
+    /// sibling namespaces.
+    pub fn enqueue_for_ns(
+        &mut self,
+        net_ns_id: u64,
+        flow_hash: u64,
+        payload: T,
+        pkt_len: usize,
+        pacing_rate_bps: u64,
+        now_ns: u64,
+    ) -> Result<u64, (FqEnqueueError, T)> {
         if self.total_packets >= self.cfg.plimit {
             self.stats.drops_limit += 1;
             return Err((FqEnqueueError::GlobalLimit, payload));
+        }
+        if net_ns_id != 0 {
+            let root_reserve_pkts = (self.cfg.plimit / 4).min(FQ_ROOT_RESERVE_PACKETS);
+            let non_root_cap = self.cfg.plimit.saturating_sub(root_reserve_pkts);
+            let mut ns_pkts = 0usize;
+            let mut non_root_pkts = 0usize;
+            for f in self.flows.as_slice() {
+                let qlen = f.queue.len();
+                if f.net_ns_id != 0 {
+                    non_root_pkts = non_root_pkts.saturating_add(qlen);
+                    if f.net_ns_id == net_ns_id {
+                        ns_pkts = ns_pkts.saturating_add(qlen);
+                    }
+                }
+            }
+            let per_ns_pkt_cap = (self.cfg.plimit / 4).max(1).min(FQ_MAX_PACKETS_PER_NS);
+            if ns_pkts >= per_ns_pkt_cap || non_root_pkts >= non_root_cap {
+                self.stats.drops_limit += 1;
+                return Err((FqEnqueueError::GlobalLimit, payload));
+            }
         }
 
         let eff_rate = self.effective_rate_bps(pacing_rate_bps);
@@ -195,10 +239,48 @@ impl<T> FqPacingQdisc<T> {
             .flows
             .as_slice()
             .iter()
-            .position(|f| f.flow_hash == flow_hash)
+            .position(|f| f.flow_hash == flow_hash && f.net_ns_id == net_ns_id)
         {
             Some(idx) => idx,
             None => {
+                if net_ns_id != 0 {
+                    // Reclaim idle flows first before checking non-root quotas.
+                    let mut ns_flows = 0usize;
+                    let mut non_root_flows = 0usize;
+                    let mut idle_same_ns = None;
+                    let mut idle_any_non_root = None;
+                    for (i, f) in self.flows.as_slice().iter().enumerate() {
+                        if f.net_ns_id != 0 {
+                            non_root_flows += 1;
+                            if f.net_ns_id == net_ns_id {
+                                ns_flows += 1;
+                            }
+                            if f.queue.is_empty() && f.time_next_packet_ns <= now_ns {
+                                if f.net_ns_id == net_ns_id && idle_same_ns.is_none() {
+                                    idle_same_ns = Some(i);
+                                }
+                                if idle_any_non_root.is_none() {
+                                    idle_any_non_root = Some(i);
+                                }
+                            }
+                        }
+                    }
+                    if ns_flows >= FQ_MAX_FLOWS_PER_NS {
+                        if let Some(pos) = idle_same_ns {
+                            let _ = self.flows.remove(pos);
+                        } else {
+                            self.stats.drops_limit += 1;
+                            return Err((FqEnqueueError::FlowTableFull, payload));
+                        }
+                    } else if non_root_flows >= FQ_MAX_FLOWS.saturating_sub(FQ_ROOT_RESERVE_FLOWS) {
+                        if let Some(pos) = idle_any_non_root {
+                            let _ = self.flows.remove(pos);
+                        } else {
+                            self.stats.drops_limit += 1;
+                            return Err((FqEnqueueError::FlowTableFull, payload));
+                        }
+                    }
+                }
                 // Reclaim an idle empty flow slot if at `FQ_MAX_FLOWS`.
                 if self.flows.len() >= FQ_MAX_FLOWS {
                     if let Some(idle_pos) = self
@@ -214,6 +296,7 @@ impl<T> FqPacingQdisc<T> {
                     }
                 }
                 let flow = FqFlow {
+                    net_ns_id,
                     flow_hash,
                     pacing_rate_bps: eff_rate,
                     time_next_packet_ns: now_ns,
@@ -455,8 +538,16 @@ pub fn fq_enqueue_tcp_v4(
     // `item.segment` already carries the serialized TCP header + payload; add
     // Ethernet (14B) + IPv4 (20B) header overhead once for wire-length pacing.
     let wire_len = item.segment.len().saturating_add(34);
+    let net_ns_id = item.net_ns_id;
     let mut qdisc = FQ_TX_QDISC.lock();
-    let res = qdisc.enqueue(flow_hash, item, wire_len, pacing_rate_bps, now_ns);
+    let res = qdisc.enqueue_for_ns(
+        net_ns_id,
+        flow_hash,
+        item,
+        wire_len,
+        pacing_rate_bps,
+        now_ns,
+    );
     FQ_TX_NEXT_WAKEUP_NS.store(
         qdisc.next_wakeup_ns().unwrap_or(u64::MAX),
         core::sync::atomic::Ordering::Release,
@@ -632,5 +723,25 @@ mod tests {
             FqEnqueueError::FlowLimit
         );
         assert_eq!(q.stats().drops_flow_limit, 1);
+    }
+
+    #[test]
+    fn fq_per_namespace_quota_preserves_root_reserve() {
+        mm::publish_heap_budgets();
+        let mut q: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        let now = 1_000_000u64;
+        // Tenant namespace 10 cannot exceed FQ_MAX_FLOWS_PER_NS active flows.
+        for f in 0..FQ_MAX_FLOWS_PER_NS {
+            assert!(q
+                .enqueue_for_ns(10, f as u64, f as u32, 1000, 0, now)
+                .is_ok());
+        }
+        assert_eq!(
+            q.enqueue_for_ns(10, 999, 999, 1000, 0, now).unwrap_err().0,
+            FqEnqueueError::FlowTableFull
+        );
+        // Root namespace (0) and another namespace (11) remain unaffected.
+        assert!(q.enqueue_for_ns(0, 1, 1, 1000, 0, now).is_ok());
+        assert!(q.enqueue_for_ns(11, 2, 2, 1000, 0, now).is_ok());
     }
 }

@@ -43,10 +43,6 @@ pub const GRO_MAX_COALESCED_BYTES: usize = 16_384;
 /// Maximum UDP GSO segments permitted per datagram (matches Linux `UDP_MAX_SEGMENTS = 64`).
 pub const UDP_GSO_MAX_SEGS: usize = 64;
 
-/// Maximum stack-buffered GSO segment size before falling back to an admitted
-/// heap scratch buffer (covers standard 1500B Ethernet frames with zero alloc).
-const GSO_STACK_BUF_CAP: usize = 2048;
-
 /// Split a single Ethernet + IPv4 + TCP super-frame into MSS-sized wire frames
 /// (each `<= eth + ip + tcp + gso_size`), recomputing IPv4 total length, IPv4
 /// identification, IPv4 header checksum, TCP sequence numbers, PSH/FIN flags
@@ -97,19 +93,9 @@ pub fn segment_tcp_v4_gso(
             frame[ETH_HEADER_SIZE + 18],
             frame[ETH_HEADER_SIZE + 19],
         ]);
-        let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-        let mut heap_buf = if frame.len() > GSO_STACK_BUF_CAP {
-            Some(
-                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
-                    .map_err(|_| TxError::InvalidBuffer)?,
-            )
-        } else {
-            None
-        };
-        let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-            Some(v) => v.as_mut_slice(),
-            None => &mut stack_buf[..frame.len()],
-        };
+        let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
+            .map_err(|_| TxError::InvalidBuffer)?;
+        let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
         seg_buf.copy_from_slice(frame);
         let tcp_csum = compute_tcp_checksum(src_ip, dst_ip, &seg_buf[tcp_off..]);
         seg_buf[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
@@ -142,19 +128,9 @@ pub fn segment_tcp_v4_gso(
     ]);
     let orig_flags = frame[tcp_off + 13];
 
-    let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-    let mut heap_buf = if seg_cap > GSO_STACK_BUF_CAP {
-        Some(
-            mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
-                .map_err(|_| TxError::InvalidBuffer)?,
-        )
-    } else {
-        None
-    };
-    let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-        Some(v) => v.as_mut_slice(),
-        None => &mut stack_buf[..seg_cap],
-    };
+    let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
+        .map_err(|_| TxError::InvalidBuffer)?;
+    let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
 
     let mut offset = 0usize;
     let mut seg_idx = 0usize;
@@ -236,19 +212,9 @@ pub fn segment_tcp_v6_gso(
         dst_bytes.copy_from_slice(&frame[ETH_HEADER_SIZE + 24..ETH_HEADER_SIZE + 40]);
         let src_ip = Ipv6Addr(src_bytes);
         let dst_ip = Ipv6Addr(dst_bytes);
-        let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-        let mut heap_buf = if frame.len() > GSO_STACK_BUF_CAP {
-            Some(
-                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
-                    .map_err(|_| TxError::InvalidBuffer)?,
-            )
-        } else {
-            None
-        };
-        let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-            Some(v) => v.as_mut_slice(),
-            None => &mut stack_buf[..frame.len()],
-        };
+        let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
+            .map_err(|_| TxError::InvalidBuffer)?;
+        let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
         seg_buf.copy_from_slice(frame);
         let tcp_csum = compute_tcp_checksum_v6(src_ip, dst_ip, &seg_buf[tcp_off..]);
         seg_buf[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_csum.to_be_bytes());
@@ -274,19 +240,9 @@ pub fn segment_tcp_v6_gso(
     ]);
     let orig_flags = frame[tcp_off + 13];
 
-    let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-    let mut heap_buf = if seg_cap > GSO_STACK_BUF_CAP {
-        Some(
-            mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
-                .map_err(|_| TxError::InvalidBuffer)?,
-        )
-    } else {
-        None
-    };
-    let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-        Some(v) => v.as_mut_slice(),
-        None => &mut stack_buf[..seg_cap],
-    };
+    let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
+        .map_err(|_| TxError::InvalidBuffer)?;
+    let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
 
     let mut offset = 0usize;
     let mut seg_idx = 0usize;
@@ -376,19 +332,9 @@ pub fn segment_udp_v4_gso(
         frame[ETH_HEADER_SIZE + 19],
     ]);
 
-    let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-    let mut heap_buf = if seg_cap > GSO_STACK_BUF_CAP {
-        Some(
-            mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
-                .map_err(|_| TxError::InvalidBuffer)?,
-        )
-    } else {
-        None
-    };
-    let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-        Some(v) => v.as_mut_slice(),
-        None => &mut stack_buf[..seg_cap],
-    };
+    let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
+        .map_err(|_| TxError::InvalidBuffer)?;
+    let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
 
     let mut offset = 0usize;
     let mut seg_idx = 0usize;
@@ -460,19 +406,9 @@ pub fn segment_udp_v6_gso(
         if UDP_HEADER_LEN + payload.len() > usize::from(u16::MAX) {
             return Err(TxError::InvalidBuffer);
         }
-        let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-        let mut heap_buf = if frame.len() > GSO_STACK_BUF_CAP {
-            Some(
-                mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
-                    .map_err(|_| TxError::InvalidBuffer)?,
-            )
-        } else {
-            None
-        };
-        let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-            Some(v) => v.as_mut_slice(),
-            None => &mut stack_buf[..frame.len()],
-        };
+        let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, frame.len())
+            .map_err(|_| TxError::InvalidBuffer)?;
+        let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
         seg_buf.copy_from_slice(frame);
         let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
         seg_buf[ETH_HEADER_SIZE + 4..ETH_HEADER_SIZE + 6].copy_from_slice(&udp_len.to_be_bytes());
@@ -494,19 +430,9 @@ pub fn segment_udp_v6_gso(
         return Err(TxError::InvalidBuffer);
     }
 
-    let mut stack_buf = [0u8; GSO_STACK_BUF_CAP];
-    let mut heap_buf = if seg_cap > GSO_STACK_BUF_CAP {
-        Some(
-            mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
-                .map_err(|_| TxError::InvalidBuffer)?,
-        )
-    } else {
-        None
-    };
-    let seg_buf: &mut [u8] = match heap_buf.as_mut() {
-        Some(v) => v.as_mut_slice(),
-        None => &mut stack_buf[..seg_cap],
-    };
+    let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, seg_cap)
+        .map_err(|_| TxError::InvalidBuffer)?;
+    let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
 
     let mut offset = 0usize;
     let mut seg_idx = 0usize;
@@ -922,27 +848,13 @@ impl GroTable {
             if can_append {
                 let mut appended = false;
                 if let Some(slot) = self.slots[idx].as_mut() {
-                    if slot.frame.try_reserve(cand.payload.len()).is_ok() {
-                        let orig_len = slot.frame.len();
-                        let mut ok = true;
-                        for &b in cand.payload {
-                            if slot.frame.try_push(b).is_err() {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            slot.frame.as_mut_slice()[slot.tcp_off + 13] |=
-                                cand.flags & (TCP_FLAG_PSH | TCP_FLAG_FIN);
-                            slot.next_seq = slot.next_seq.wrapping_add(cand.payload.len() as u32);
-                            slot.seg_count += 1;
-                            self.merged_segments += 1;
-                            appended = true;
-                        } else {
-                            while slot.frame.len() > orig_len {
-                                let _ = slot.frame.pop();
-                            }
-                        }
+                    if slot.frame.try_extend_from_slice(cand.payload).is_ok() {
+                        slot.frame.as_mut_slice()[slot.tcp_off + 13] |=
+                            cand.flags & (TCP_FLAG_PSH | TCP_FLAG_FIN);
+                        slot.next_seq = slot.next_seq.wrapping_add(cand.payload.len() as u32);
+                        slot.seg_count += 1;
+                        self.merged_segments += 1;
+                        appended = true;
                     }
                 }
                 if appended {
@@ -988,17 +900,12 @@ impl GroTable {
             }
         };
 
-        let mut buf = mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
-        if buf.try_reserve(cand.trimmed_frame.len()).is_err() {
+        let Ok(buf) =
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::SocketPayload, cand.trimmed_frame)
+        else {
             deliver(frame, 1);
             return;
-        }
-        for &b in cand.trimmed_frame {
-            if buf.try_push(b).is_err() {
-                deliver(frame, 1);
-                return;
-            }
-        }
+        };
         self.slots[target_idx] = Some(GroFlowSlot {
             flow_id: cand.flow_id,
             attrs: cand.attrs,

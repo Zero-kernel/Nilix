@@ -6,6 +6,7 @@
 //! derivation (`fe80::`), ICMPv6 Echo Reply, and NDP Neighbor Solicitation /
 //! Neighbor Advertisement wire framing.
 
+#[cfg(test)]
 use alloc::vec::Vec;
 
 use crate::ethernet::EthAddr;
@@ -478,30 +479,33 @@ pub fn build_icmpv6_param_problem(
     Ok(pkt)
 }
 
-/// Build an ICMPv6 Echo Reply payload (RFC 4443 §4.2) for an incoming Echo Request.
+/// Build an ICMPv6 Echo Reply payload (RFC 4443 §4.2) for an incoming Echo Request
+/// into an aggregate-admitted `WirePacket` (`HeapClass::SocketPayload`), enforcing
+/// `ICMP_MAX_ECHO_PAYLOAD` (1472 bytes of echo data + 4-byte id/seq) to bound heap usage.
 /// `req_body` is the slice after the 4-byte ICMPv6 header (identifier + seq + data).
 pub fn build_icmpv6_echo_reply(
     src: Ipv6Addr,
     dst: Ipv6Addr,
     req_body: &[u8],
-) -> Result<Vec<u8>, Ipv6Error> {
+) -> Result<crate::admitted::WirePacket, Ipv6Error> {
+    const MAX_ECHO_BODY_LEN: usize = 4 + crate::icmp::ICMP_MAX_ECHO_PAYLOAD;
     if req_body.len() < 4 {
         return Err(Ipv6Error::Truncated);
+    }
+    if req_body.len() > MAX_ECHO_BODY_LEN {
+        return Err(Ipv6Error::InvalidPayloadLength);
     }
     let total = 4usize
         .checked_add(req_body.len())
         .ok_or(Ipv6Error::InvalidPayloadLength)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total)
+    let mut pkt = crate::admitted::WirePacket::try_zeroed(total)
         .map_err(|_| Ipv6Error::InvalidPayloadLength)?;
-    out.push(ICMPV6_TYPE_ECHO_REPLY);
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(req_body);
-    let cksum = compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, &out);
+    let out = pkt.as_mut_slice();
+    out[0] = ICMPV6_TYPE_ECHO_REPLY;
+    out[4..total].copy_from_slice(req_body);
+    let cksum = compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_ICMPV6, out);
     out[2..4].copy_from_slice(&cksum.to_be_bytes());
-    Ok(out)
+    Ok(pkt)
 }
 
 /// Parse an NDP Neighbor Solicitation body (RFC 4861 §4.3) and return
@@ -627,7 +631,7 @@ mod tests {
         // ICMPv6 Echo Reply checksum verification.
         let echo_reply =
             build_icmpv6_echo_reply(src, dst, &[0x12, 0x34, 0x00, 0x01, b'h', b'i']).unwrap();
-        let (icmp_hdr, icmp_body) = parse_icmpv6(src, dst, &echo_reply).unwrap();
+        let (icmp_hdr, icmp_body) = parse_icmpv6(src, dst, echo_reply.as_slice()).unwrap();
         assert_eq!(icmp_hdr.msg_type, ICMPV6_TYPE_ECHO_REPLY);
         assert_eq!(icmp_body, &[0x12, 0x34, 0x00, 0x01, b'h', b'i']);
 
@@ -643,7 +647,7 @@ mod tests {
         );
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&hdr_bytes);
-        pkt.extend_from_slice(&echo_reply);
+        pkt.extend_from_slice(echo_reply.as_slice());
         let (parsed, payload) = parse_ipv6(&pkt).unwrap();
         assert_eq!(parsed.version, 6);
         assert_eq!(parsed.flow_label, 0x12345);

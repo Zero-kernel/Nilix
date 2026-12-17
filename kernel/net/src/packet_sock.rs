@@ -44,6 +44,10 @@ pub const IPPROTO_RAW: u8 = 255;
 
 /// Maximum live packet + raw IPv4 sockets globally.
 pub const MAX_PACKET_SOCKETS: usize = 64;
+/// Maximum live packet + raw IPv4 sockets for any single non-root namespace.
+pub const MAX_PACKET_SOCKETS_PER_NS: usize = MAX_PACKET_SOCKETS / 4; // 16
+/// Global packet/raw socket slots reserved for the root namespace (`net_ns_id == 0`).
+pub const PACKET_SOCK_ROOT_RESERVE: usize = MAX_PACKET_SOCKETS / 4; // 16
 /// Maximum queued received frames per packet/raw socket.
 pub const MAX_PACKET_RX_FRAMES: usize = 64;
 /// Maximum queued received bytes per packet/raw socket (128 KiB).
@@ -170,6 +174,23 @@ pub fn create_packet_socket(
     let mut reg = PACKET_SOCK_REGISTRY.write();
     if reg.sockets.len() >= MAX_PACKET_SOCKETS {
         return Err(PacketSockError::TableFull);
+    }
+    if net_ns_id != 0 {
+        let mut ns_count = 0usize;
+        let mut non_root_total = 0usize;
+        for entry in reg.sockets.values() {
+            if entry.net_ns_id != 0 {
+                non_root_total += 1;
+                if entry.net_ns_id == net_ns_id {
+                    ns_count += 1;
+                }
+            }
+        }
+        if ns_count >= MAX_PACKET_SOCKETS_PER_NS
+            || non_root_total >= MAX_PACKET_SOCKETS.saturating_sub(PACKET_SOCK_ROOT_RESERVE)
+        {
+            return Err(PacketSockError::TableFull);
+        }
     }
     reg.sockets
         .try_reserve(1)

@@ -769,6 +769,15 @@ impl ConntrackTable {
         self.entries.read().contains_key(key)
     }
 
+    /// Whether a committed, non-expired flow exists for `key` at `now_ms`.
+    pub fn has_live_flow(&self, key: &FlowKey, now_ms: u64) -> bool {
+        let entries = self.entries.read();
+        entries.get(key).is_some_and(|entry_lock| {
+            let entry = entry_lock.lock();
+            entry.pending_egress.is_none() && !entry.is_expired(now_ms)
+        })
+    }
+
     /// Update conntrack state on packet arrival.
     ///
     /// This is the main entry point for packet processing.
@@ -2440,10 +2449,12 @@ impl ConntrackTable {
             let mut entries = self.entries.write();
             let mut actually_removed: u64 = 0;
             for key in &to_remove {
-                // Check if entry actually existed before counting
-                let removable = entries
-                    .get(key)
-                    .is_some_and(|entry_lock| entry_lock.lock().pending_egress.is_none());
+                // Re-verify expiry and pending_egress under the write lock to prevent
+                // deleting a newly created/refreshed active flow (TOCTOU).
+                let removable = entries.get(key).is_some_and(|entry_lock| {
+                    let entry = entry_lock.lock();
+                    entry.pending_egress.is_none() && entry.is_expired(now_ms)
+                });
                 if removable && entries.remove(key).is_some() {
                     actually_removed += 1;
                     // Decrement per-namespace entry count.
@@ -2747,20 +2758,90 @@ where
 /// * `icmp_code` - ICMP message code
 /// * `icmp_id` - Echo identifier (zero for non-echo messages)
 /// * `payload_len` - Length of payload
-/// * `now_ms` - Current time in milliseconds
-pub fn ct_process_icmp(
+/// Verify that an ICMPv4 error message (types 3, 11, 12) quotes an embedded
+/// IPv4+L4 header matching a live, non-expired tracked flow in `net_ns_id`.
+fn icmp_error_matches_live_flow(
+    net_ns_id: u64,
+    outer_dst_ip: Ipv4Addr,
+    embedded: &[u8],
+    now_ms: u64,
+) -> bool {
+    if embedded.len() < 20 {
+        return false;
+    }
+    let version = embedded[0] >> 4;
+    let ihl = (embedded[0] & 0x0f) as usize;
+    if version != 4 || ihl < 5 {
+        return false;
+    }
+    let ihl_bytes = ihl * 4;
+    if embedded.len() < ihl_bytes + 8 {
+        return false;
+    }
+    let orig_proto = embedded[9];
+    let orig_src = Ipv4Addr([embedded[12], embedded[13], embedded[14], embedded[15]]);
+    let orig_dst = Ipv4Addr([embedded[16], embedded[17], embedded[18], embedded[19]]);
+    // An ICMP error must be addressed to the sender of the offending packet.
+    if orig_src != outer_dst_ip {
+        return false;
+    }
+    let l4 = &embedded[ihl_bytes..ihl_bytes + 8];
+    let (orig_src_port, orig_dst_port) = match orig_proto {
+        IPPROTO_TCP | IPPROTO_UDP => (
+            u16::from_be_bytes([l4[0], l4[1]]),
+            u16::from_be_bytes([l4[2], l4[3]]),
+        ),
+        IPPROTO_ICMP => {
+            let emb_type = l4[0];
+            let emb_code = l4[1];
+            if emb_type != 8 && emb_type != 0 {
+                return false;
+            }
+            let emb_id = u16::from_be_bytes([l4[4], l4[5]]);
+            (emb_id, ((emb_type as u16) << 8) | (emb_code as u16))
+        }
+        _ => return false,
+    };
+    let (embedded_key, _) = FlowKey::from_packet(
+        net_ns_id,
+        orig_proto,
+        orig_src,
+        orig_dst,
+        orig_src_port,
+        orig_dst_port,
+    );
+    conntrack_table().has_live_flow(&embedded_key, now_ms)
+}
+
+/// Process an ICMP packet with optional embedded payload for ICMP error validation.
+pub fn ct_process_icmp_with_payload(
     net_ns_id: u64,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     icmp_type: u8,
     icmp_code: u8,
     icmp_id: u16,
+    icmp_payload: &[u8],
     payload_len: usize,
     now_ms: u64,
 ) -> CtUpdateResult {
-    // ICMP error messages (Destination Unreachable, Time Exceeded, etc.)
-    // are RELATED to existing connections
+    // ICMP error messages (Destination Unreachable, Time Exceeded, Parameter Problem)
+    // are RELATED only when their embedded IPv4+L4 header matches a live tracked flow.
     let is_error_type = icmp_type == 3 || icmp_type == 11 || icmp_type == 12;
+
+    if is_error_type {
+        let decision = if icmp_error_matches_live_flow(net_ns_id, dst_ip, icmp_payload, now_ms) {
+            CtDecision::Related
+        } else {
+            CtDecision::Invalid
+        };
+        return CtUpdateResult {
+            decision,
+            state: CtProtoState::Icmp(IcmpCtState::EchoRequest),
+            dir: ConntrackDir::Original,
+            resource_exhausted: false,
+        };
+    }
 
     // Use type/code as pseudo-ports for flow tracking
     // This allows tracking echo request/reply pairs
@@ -2772,21 +2853,6 @@ pub fn ct_process_icmp(
 
     let l4 = L4Meta::new(0, payload_len);
 
-    // ICMP error packets (Dest Unreachable, Time Exceeded,
-    // Parameter Problem) are classified as RELATED. Without parsing the
-    // embedded IP header we cannot verify the original flow, but returning
-    // Related is correct per RFC and allows firewall rules matching
-    // ESTABLISHED/RELATED to pass legitimate ICMP error feedback
-    // (e.g., path MTU discovery, traceroute TTL exceeded).
-    if is_error_type {
-        return CtUpdateResult {
-            decision: CtDecision::Related,
-            state: CtProtoState::Icmp(IcmpCtState::EchoRequest),
-            dir: ConntrackDir::Original,
-            resource_exhausted: false,
-        };
-    }
-
     conntrack_table().update_on_packet(
         net_ns_id,
         IPPROTO_ICMP,
@@ -2795,6 +2861,30 @@ pub fn ct_process_icmp(
         pseudo_src_port,
         pseudo_dst_port,
         &l4,
+        now_ms,
+    )
+}
+
+/// * `now_ms` - Current time in milliseconds
+pub fn ct_process_icmp(
+    net_ns_id: u64,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    icmp_type: u8,
+    icmp_code: u8,
+    icmp_id: u16,
+    payload_len: usize,
+    now_ms: u64,
+) -> CtUpdateResult {
+    ct_process_icmp_with_payload(
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        icmp_type,
+        icmp_code,
+        icmp_id,
+        &[],
+        payload_len,
         now_ms,
     )
 }
@@ -4177,5 +4267,81 @@ mod tests {
         assert_eq!(table.drain_ns(51), CT_MAX_ENTRIES_PER_NS);
         assert_eq!(table.drain_ns(52), CT_MAX_ENTRIES_PER_NS);
         assert_eq!(table.drain_ns(CT_ROOT_NS), root_flows);
+    }
+
+    #[test]
+    fn icmp_error_requires_live_embedded_flow_and_unsolicited_is_invalid() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ns_id = 91_880u64;
+        let _ = ct_drain_ns(ns_id);
+
+        let local = Ipv4Addr([10, 88, 0, 1]);
+        let remote = Ipv4Addr([10, 88, 0, 2]);
+        let router = Ipv4Addr([10, 88, 0, 254]);
+
+        // Unsolicited ICMP Dest Unreachable with empty payload -> Invalid (not Related).
+        let unsol = ct_process_icmp_with_payload(ns_id, router, local, 3, 4, 0, &[], 8, 1000);
+        assert_eq!(unsol.decision, CtDecision::Invalid);
+
+        // Build an embedded IPv4 + UDP header quoting local:50000 -> remote:443.
+        let mut embedded = [0u8; 28];
+        embedded[0] = 0x45;
+        embedded[9] = IPPROTO_UDP;
+        embedded[12..16].copy_from_slice(&local.0);
+        embedded[16..20].copy_from_slice(&remote.0);
+        embedded[20..22].copy_from_slice(&50_000u16.to_be_bytes());
+        embedded[22..24].copy_from_slice(&443u16.to_be_bytes());
+
+        // No live flow yet -> Invalid.
+        let unmatched =
+            ct_process_icmp_with_payload(ns_id, router, local, 3, 4, 0, &embedded, 36, 1000);
+        assert_eq!(unmatched.decision, CtDecision::Invalid);
+
+        // Seed live UDP flow in `ns_id` -> matching ICMPv4 error classifies Related.
+        let res = conntrack_table().update_on_packet(
+            ns_id,
+            IPPROTO_UDP,
+            local,
+            remote,
+            50_000,
+            443,
+            &L4Meta::new(0, 16),
+            1000,
+        );
+        assert_eq!(res.decision, CtDecision::New);
+        let matched =
+            ct_process_icmp_with_payload(ns_id, router, local, 3, 4, 0, &embedded, 36, 1050);
+        assert_eq!(matched.decision, CtDecision::Related);
+
+        // Wrong outer destination (spoofed target) -> Invalid.
+        let spoofed_dst = ct_process_icmp_with_payload(
+            ns_id,
+            router,
+            Ipv4Addr([10, 88, 0, 99]),
+            3,
+            4,
+            0,
+            &embedded,
+            36,
+            1050,
+        );
+        assert_eq!(spoofed_dst.decision, CtDecision::Invalid);
+
+        // Expired flow -> Invalid.
+        let expired = ct_process_icmp_with_payload(
+            ns_id,
+            router,
+            local,
+            3,
+            4,
+            0,
+            &embedded,
+            36,
+            1000 + CT_UDP_TIMEOUT_UNREPLIED_MS + 10,
+        );
+        assert_eq!(expired.decision, CtDecision::Invalid);
+
+        let _ = ct_drain_ns(ns_id);
     }
 }

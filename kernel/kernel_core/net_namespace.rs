@@ -1228,14 +1228,13 @@ impl Drop for NetNamespace {
             net::tuntap::tuntap_drain_ns(self.id.0);
             net::vlan::vlan_drain_ns(self.id.0);
             net::packet_sock::packet_sock_drain_ns(self.id.0);
-            let removed_peers = net::veth::veth_drain_ns(self.id.0);
-            for &(peer_ns_id, peer_ifindex) in removed_peers.as_slice() {
+            net::veth::veth_drain_ns_each(self.id.0, |peer_ns_id, peer_ifindex| {
                 if peer_ns_id == 0 {
                     net::root_remove_routes_for_ifindex(peer_ifindex);
                 } else if let Some(peer_ns) = lookup_net_ns(peer_ns_id) {
                     peer_ns.remove_routes_for_ifindex(peer_ifindex);
                 }
-            }
+            });
             // Backstop the per-cgroup ephemeral-port budget — once this
             // namespace is destroyed, nothing ever allocates an ephemeral port in
             // it again, so the alloc-time reaper would never run and any still

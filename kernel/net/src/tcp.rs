@@ -4777,10 +4777,10 @@ pub struct SynCookieData {
 /// In-flight SYN-ACKs using the previous secret remain valid during
 /// the transition period.
 struct SynCookieSecrets {
-    /// Current active secret for new cookies
-    current: u64,
-    /// Previous secret accepted during rotation grace period
-    previous: u64,
+    /// Current active 128-bit SipHash-2-4 key for new cookies
+    current: [u64; 2],
+    /// Previous 128-bit key accepted during rotation grace period
+    previous: [u64; 2],
     /// Timestamp of last rotation (milliseconds)
     last_rotated_ms: u64,
 }
@@ -4792,7 +4792,10 @@ impl SynCookieSecrets {
         Self {
             current: key,
             // Initialize previous as derived from current (different value)
-            previous: key.rotate_left(17) ^ 0xA5A5_A5A5_A5A5_A5A5,
+            previous: [
+                key[0].rotate_left(17) ^ 0xA5A5_A5A5_A5A5_A5A5,
+                key[1].rotate_right(13) ^ 0x5A5A_5A5A_5A5A_5A5A,
+            ],
             last_rotated_ms: now_ms,
         }
     }
@@ -4802,7 +4805,7 @@ impl SynCookieSecrets {
     /// Rotation occurs when the secret age exceeds TCP_SYN_COOKIE_SECRET_ROTATE_MS.
     /// Both secrets are returned to allow validation of cookies generated with
     /// either the current or previous secret.
-    fn get_secrets(&mut self, now_ms: u64) -> (u64, u64) {
+    fn get_secrets(&mut self, now_ms: u64) -> ([u64; 2], [u64; 2]) {
         let elapsed = now_ms.saturating_sub(self.last_rotated_ms);
         if elapsed > TCP_SYN_COOKIE_SECRET_ROTATE_MS {
             // Rotate: current becomes previous, generate new current
@@ -4826,29 +4829,35 @@ fn syn_cookie_state(now_ms: u64) -> &'static Mutex<SynCookieSecrets> {
         .expect("SYN cookie secrets must be initialized")
 }
 
-/// Get a random key for SYN cookie generation.
+/// Get a 128-bit random key for SYN cookie SipHash-2-4 MAC generation.
 ///
-/// Attempts to use CSPRNG; falls back to ISN secret if unavailable.
+/// Attempts to use CSPRNG; falls back to ISN secret derivation if unavailable.
 #[inline]
-fn syn_cookie_get_key() -> u64 {
+fn syn_cookie_get_key() -> [u64; 2] {
     // Use fill_random (FIPS boundary pub API).
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 16];
     if security::fill_random(&mut buf).is_ok() {
-        u64::from_le_bytes(buf)
+        [
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+        ]
     } else {
-        isn_secret()
+        let s = isn_secret();
+        [s, s.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15]
     }
 }
 
 /// Parameters for SYN cookie MAC computation.
 ///
-/// Packs the 4-tuple and encoded values for hashing.
+/// Packs the namespace ID, 4-tuple, client ISN, and encoded cookie fields.
 #[derive(Clone, Copy)]
 struct SynCookieMacParams {
+    /// Network namespace ID for cross-namespace domain separation
+    net_ns_id: u64,
     /// Packed local and remote IP addresses
     tuple_ip: u64,
-    /// Packed local and remote ports
-    tuple_ports: u64,
+    /// Packed local/remote ports (high 32 bits) and client ISN (low 32 bits)
+    ports_and_client_isn: u64,
     /// Time slot (6 bits)
     time_slot: u8,
     /// MSS table index (3 bits)
@@ -4856,12 +4865,15 @@ struct SynCookieMacParams {
 }
 
 impl SynCookieMacParams {
-    /// Create MAC parameters from connection 4-tuple and encoded values.
+    /// Create MAC parameters from namespace, 4-tuple, client ISN, and encoded values.
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        net_ns_id: u64,
         local_ip: Ipv4Addr,
         local_port: u16,
         remote_ip: Ipv4Addr,
         remote_port: u16,
+        client_isn: u32,
         time_slot: u8,
         mss_index: u8,
     ) -> Self {
@@ -4875,39 +4887,51 @@ impl SynCookieMacParams {
             remote_ip.0[2],
             remote_ip.0[3],
         ]);
-        let tuple_ports = ((local_port as u64) << 48) | ((remote_port as u64) << 32);
+        let ports_and_client_isn =
+            ((local_port as u64) << 48) | ((remote_port as u64) << 32) | (client_isn as u64);
         Self {
+            net_ns_id,
             tuple_ip,
-            tuple_ports,
+            ports_and_client_isn,
             time_slot,
             mss_index,
         }
     }
 }
 
-/// Compute SYN cookie MAC using SipHash-like mixing.
+/// Compute SYN cookie MAC using keyed SipHash-2-4.
 ///
-/// Returns a 23-bit MAC value for cookie verification.
-///
-/// # Security
-///
-/// Uses multiple rounds of multiply-rotate-xor mixing for avalanche effect.
-/// The secret provides keying; the parameters provide domain separation.
+/// Returns a 23-bit MAC value for cookie verification bound to `(net_ns_id, 4-tuple,
+/// client_isn, time_slot, mss_index)`.
 #[inline]
-fn syn_cookie_compute_mac(secret: u64, params: &SynCookieMacParams) -> u32 {
-    // Mix secret with parameters using SipHash-like rounds
-    let mut v0 = secret.rotate_left(7) ^ params.tuple_ip ^ ((params.time_slot as u64) << 24);
-    let mut v1 = secret.rotate_right(11) ^ params.tuple_ports ^ ((params.mss_index as u64) << 8);
+fn syn_cookie_compute_mac(secret: [u64; 2], params: &SynCookieMacParams) -> u32 {
+    let [k0, k1] = secret;
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
 
-    // Round 1
-    v0 = v0.wrapping_add(v1 ^ 0x9E37_79B9_7F4A_7C15).rotate_left(17);
-    v1 ^= v0.rotate_right(19);
-
-    // Round 2
-    let mix = v0.wrapping_add(v1).rotate_left(23) ^ v1;
-
-    // Fold to 23 bits
-    ((mix as u32) ^ ((mix >> 32) as u32)) & TCP_SYN_COOKIE_MAC_MASK
+    // 26 bytes total: net_ns_id (8) + tuple_ip (8) + ports_and_client_isn (8) +
+    // time_slot (1) + mss_index (1); encode length byte 26 in top byte of last word.
+    let tail_word = ((26u64) << 56) | ((params.mss_index as u64) << 8) | (params.time_slot as u64);
+    let words = [
+        params.net_ns_id,
+        params.tuple_ip,
+        params.ports_and_client_isn,
+        tail_word,
+    ];
+    for m in words {
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    let out = v0 ^ v1 ^ v2 ^ v3;
+    ((out as u32) ^ ((out >> 32) as u32)) & TCP_SYN_COOKIE_MAC_MASK
 }
 
 /// Select the best MSS index for SYN cookie encoding.
@@ -4970,12 +4994,15 @@ pub fn syn_cookie_select_mss(offered: Option<u16>) -> (u8, u16) {
 /// The MAC provides authentication - only the server with the secret can
 /// generate valid cookies. The time slot prevents replay attacks beyond
 /// the validity window.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_syn_cookie_isn(
     now_ms: u64,
+    net_ns_id: u64,
     local_ip: Ipv4Addr,
     local_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
+    client_isn: u32,
     mss_index: u8,
 ) -> u32 {
     // Compute current time slot (wrapping within 6-bit range)
@@ -4984,10 +5011,12 @@ pub fn generate_syn_cookie_isn(
 
     // Build MAC parameters
     let params = SynCookieMacParams::new(
+        net_ns_id,
         local_ip,
         local_port,
         remote_ip,
         remote_port,
+        client_isn,
         time_slot as u8,
         mss_index,
     );
@@ -5031,13 +5060,16 @@ pub fn generate_syn_cookie_isn(
 /// Validates the cookie against both current and previous secrets to handle
 /// rotation gracefully. The time slot is checked against the maximum age
 /// to prevent replay attacks. The MSS index is bounds-checked.
+#[allow(clippy::too_many_arguments)]
 pub fn validate_syn_cookie(
     now_ms: u64,
+    net_ns_id: u64,
     cookie_isn: u32,
     local_ip: Ipv4Addr,
     local_port: u16,
     remote_ip: Ipv4Addr,
     remote_port: u16,
+    client_isn: u32,
 ) -> Option<SynCookieData> {
     // Extract encoded fields from cookie
     let mss_index = (cookie_isn & TCP_SYN_COOKIE_MSS_MASK) as usize;
@@ -5063,10 +5095,12 @@ pub fn validate_syn_cookie(
 
     // Build MAC parameters
     let params = SynCookieMacParams::new(
+        net_ns_id,
         local_ip,
         local_port,
         remote_ip,
         remote_port,
+        client_isn,
         time_slot as u8,
         mss_index as u8,
     );
@@ -5965,5 +5999,57 @@ mod tests {
         tcb.rcv_nxt = 2440;
         tcb.record_rcv_adv(2440, 65535);
         assert_eq!(tcb.rcv_adv, Some(67_975));
+    }
+
+    #[test]
+    fn syn_cookie_binds_net_ns_id_and_client_isn() {
+        let local_ip = Ipv4Addr([10, 0, 2, 15]);
+        let remote_ip = Ipv4Addr([10, 0, 2, 2]);
+        let now_ms = 20_000u64;
+        let client_isn = 0x1234_5678u32;
+        let (mss_idx, mss) = syn_cookie_select_mss(Some(1460));
+
+        let cookie = generate_syn_cookie_isn(
+            now_ms, 10, local_ip, 80, remote_ip, 50_000, client_isn, mss_idx,
+        );
+        // Valid in exact same namespace + client ISN.
+        let validated = validate_syn_cookie(
+            now_ms + 1000,
+            10,
+            cookie,
+            local_ip,
+            80,
+            remote_ip,
+            50_000,
+            client_isn,
+        )
+        .expect("matching ns and client ISN must validate");
+        assert_eq!(validated.mss, mss);
+
+        // Cross-namespace forgery must fail.
+        assert!(validate_syn_cookie(
+            now_ms + 1000,
+            11,
+            cookie,
+            local_ip,
+            80,
+            remote_ip,
+            50_000,
+            client_isn,
+        )
+        .is_none());
+
+        // Client ISN replay/substitution must fail.
+        assert!(validate_syn_cookie(
+            now_ms + 1000,
+            10,
+            cookie,
+            local_ip,
+            80,
+            remote_ip,
+            50_000,
+            client_isn.wrapping_add(1),
+        )
+        .is_none());
     }
 }

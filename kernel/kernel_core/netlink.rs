@@ -2740,9 +2740,12 @@ fn handle_nfnetlink_request(
                     {
                         nat_res.map_err(|_| SyscallError::EINVAL)
                     } else {
-                        let fw = net::firewall::firewall_table_for_ns(ns_id);
-                        fw.apply_control_command(cmd)
-                            .map_err(|_| SyscallError::EINVAL)
+                        match net::firewall::try_firewall_table_for_ns(ns_id) {
+                            Some(fw) => fw
+                                .apply_control_command(cmd)
+                                .map_err(|_| SyscallError::EINVAL),
+                            None => Err(SyscallError::ENOMEM),
+                        }
                     };
                     if let Err(err) = bridge_res {
                         let mut rollback_map = NFT_STATE.write();

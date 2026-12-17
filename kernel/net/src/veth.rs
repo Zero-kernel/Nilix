@@ -41,6 +41,10 @@ pub const MAX_IFNAME_LEN: usize = 15;
 
 /// Global upper bound on live `veth` endpoints (64 pairs) to bound kernel memory.
 pub const MAX_VETH_ENDPOINTS: usize = 128;
+/// Maximum `veth` endpoints owned by any single non-root namespace.
+pub const MAX_VETH_ENDPOINTS_PER_NS: usize = MAX_VETH_ENDPOINTS / 4; // 32
+/// Global `veth` endpoint slots reserved exclusively for the root namespace (`ns_id == 0`).
+pub const VETH_ROOT_RESERVE: usize = MAX_VETH_ENDPOINTS / 4; // 32
 
 /// Maximum IPv4 addresses assigned to a single `veth` endpoint.
 pub const MAX_VETH_ADDRS_PER_LINK: usize = 8;
@@ -295,6 +299,44 @@ pub fn create_veth_pair(
     if reg.endpoints.len().saturating_add(2) > MAX_VETH_ENDPOINTS {
         return Err(VethError::TableFull);
     }
+    // Enforce per-namespace quota and root-namespace reserve so one non-root
+    // namespace cannot starve virtual interface creation globally.
+    let add_a_non_root = usize::from(ns_a != 0);
+    let add_b_non_root = usize::from(ns_b != 0);
+    let add_non_root = add_a_non_root + add_b_non_root;
+    if add_non_root > 0 {
+        let mut non_root_total = 0usize;
+        let mut count_a = 0usize;
+        let mut count_b = 0usize;
+        for ep in reg.endpoints.values() {
+            if ep.net_ns_id != 0 {
+                non_root_total += 1;
+                if ep.net_ns_id == ns_a {
+                    count_a += 1;
+                }
+                if ep.net_ns_id == ns_b {
+                    count_b += 1;
+                }
+            }
+        }
+        if non_root_total.saturating_add(add_non_root)
+            > MAX_VETH_ENDPOINTS.saturating_sub(VETH_ROOT_RESERVE)
+        {
+            return Err(VethError::TableFull);
+        }
+        if ns_a == ns_b {
+            if count_a.saturating_add(2) > MAX_VETH_ENDPOINTS_PER_NS {
+                return Err(VethError::TableFull);
+            }
+        } else {
+            if ns_a != 0 && count_a.saturating_add(1) > MAX_VETH_ENDPOINTS_PER_NS {
+                return Err(VethError::TableFull);
+            }
+            if ns_b != 0 && count_b.saturating_add(1) > MAX_VETH_ENDPOINTS_PER_NS {
+                return Err(VethError::TableFull);
+            }
+        }
+    }
     if reg.has_name_in_ns(ns_a, name_a) || reg.has_name_in_ns(ns_b, name_b) {
         return Err(VethError::NameExists);
     }
@@ -465,6 +507,26 @@ pub fn move_veth_to_ns(
         }
         {
             let mut reg = VETH_REGISTRY.write();
+            if target_ns_id != 0 {
+                let target_count = reg
+                    .endpoints
+                    .values()
+                    .filter(|ep| ep.net_ns_id == target_ns_id)
+                    .count();
+                if target_count >= MAX_VETH_ENDPOINTS_PER_NS {
+                    return Err(VethError::TableFull);
+                }
+                if cur_ns_id == 0 {
+                    let non_root_total = reg
+                        .endpoints
+                        .values()
+                        .filter(|ep| ep.net_ns_id != 0)
+                        .count();
+                    if non_root_total >= MAX_VETH_ENDPOINTS.saturating_sub(VETH_ROOT_RESERVE) {
+                        return Err(VethError::TableFull);
+                    }
+                }
+            }
             if reg.has_name_in_ns(target_ns_id, name_str) {
                 return Err(VethError::NameExists);
             }
@@ -710,61 +772,58 @@ pub fn record_veth_transfer(src_ifindex: u32, peer_ifindex: u32, frame_bytes: us
     }
 }
 
-/// Fixed-capacity stack result for zero-allocation [`veth_drain_ns`].
+/// Heap-backed (fallibly admitted) result of [`veth_drain_ns`], keeping the
+/// return value tiny on the kernel stack and avoiding fixed-array truncation
+/// when peer endpoints carry cascading VLANs.
 pub struct DrainedVethPeers {
-    peers: [(u64, u32); MAX_VETH_ENDPOINTS],
-    len: usize,
+    peers: AdmittedVec<(u64, u32)>,
 }
 
 impl DrainedVethPeers {
     #[inline]
     pub fn as_slice(&self) -> &[(u64, u32)] {
-        &self.peers[..self.len]
+        self.peers.as_slice()
     }
 }
 
 /// Drain all `veth` endpoints owned by a dying namespace `ns_id` and tear down
-/// their peers in other namespaces (matching Linux `veth_dellink` on netns exit).
+/// their peers in other namespaces (matching Linux `veth_dellink` on netns exit),
+/// invoking `on_removed(peer_ns_id, removed_ifindex)` for every removed peer
+/// endpoint and cascading VLAN strictly outside `VIRTUAL_IFACE_ADMIN_LOCK` and
+/// `VETH_REGISTRY`.
 ///
-/// Performs zero heap allocations so namespace teardown can never leak endpoints
-/// or lose peer cleanup records under OOM. Returns `(peer_ns_id, peer_ifindex)`
-/// pairs removed from surviving namespaces so the caller can purge stale routes.
-pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
-    let mut peers = [(0u64, 0u32); MAX_VETH_ENDPOINTS];
-    let mut peer_len = 0usize;
-    let mut peer_ips = [(0u64, Ipv4Addr::UNSPECIFIED); MAX_VETH_ENDPOINTS];
-    let mut peer_ip_len = 0usize;
+/// Performs zero heap allocations and uses a tiny single-endpoint stack working
+/// set so namespace teardown can never lose NAT/route cleanup under OOM or bloat
+/// the kernel stack.
+pub fn veth_drain_ns_each<F>(ns_id: u64, mut on_removed: F)
+where
+    F: FnMut(u64, u32),
+{
+    loop {
+        let mut peer_info: Option<(u64, u32)> = None;
+        let mut peer_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
+        let mut peer_ip_len = 0usize;
+        let mut drained_vlans = crate::vlan::DrainedVlans::EMPTY;
+        let mut drained_any = false;
 
-    {
-        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
         {
-            let mut reg = VETH_REGISTRY.write();
-            loop {
-                let mut batch = [0u32; 32];
-                let mut count = 0usize;
-                for (&idx, ep) in reg.endpoints.iter() {
-                    if ep.net_ns_id == ns_id {
-                        batch[count] = idx;
-                        count += 1;
-                        if count == batch.len() {
-                            break;
-                        }
-                    }
-                }
-                if count == 0 {
-                    break;
-                }
-                for &idx in &batch[..count] {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            {
+                let mut reg = VETH_REGISTRY.write();
+                let next_idx = reg
+                    .endpoints
+                    .iter()
+                    .find(|(_, ep)| ep.net_ns_id == ns_id)
+                    .map(|(&idx, _)| idx);
+                if let Some(idx) = next_idx {
                     if let Some(ep) = reg.endpoints.remove(&idx) {
+                        drained_any = true;
                         if let Some(peer) = reg.endpoints.remove(&ep.peer_ifindex) {
                             if peer.net_ns_id != ns_id {
-                                if peer_len < peers.len() {
-                                    peers[peer_len] = (peer.net_ns_id, peer.ifindex);
-                                    peer_len += 1;
-                                }
+                                peer_info = Some((peer.net_ns_id, peer.ifindex));
                                 for a in peer.addrs.as_slice() {
                                     if peer_ip_len < peer_ips.len() {
-                                        peer_ips[peer_ip_len] = (peer.net_ns_id, a.addr);
+                                        peer_ips[peer_ip_len] = a.addr;
                                         peer_ip_len += 1;
                                     }
                                 }
@@ -773,36 +832,42 @@ pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
                     }
                 }
             }
-        }
-        // Detach peer ports from any surviving bridges under VIRTUAL_IFACE_ADMIN_LOCK
-        // so a concurrent `add_bridge_port` in a surviving peer namespace cannot enslave
-        // a deleted peer ifindex. Also cascade-delete any VLANs attached to those peers
-        // and append them to `peers` so the caller purges their routes in surviving namespaces.
-        let initial_peer_len = peer_len;
-        for i in 0..initial_peer_len {
-            let (peer_ns_id, peer_ifindex) = peers[i];
-            crate::bridge::detach_bridge_port_in_ns(peer_ns_id, peer_ifindex);
-            let drained_vlans = crate::vlan::delete_vlans_for_parent(peer_ns_id, peer_ifindex);
-            for &vidx in drained_vlans.as_slice() {
-                if peer_len < peers.len() {
-                    peers[peer_len] = (peer_ns_id, vidx);
-                    peer_len += 1;
-                }
+            // Detach the peer port from any surviving bridge and cascade-delete
+            // its VLANs under VIRTUAL_IFACE_ADMIN_LOCK before releasing the lock.
+            if let Some((peer_ns_id, peer_ifindex)) = peer_info {
+                crate::bridge::detach_bridge_port_in_ns(peer_ns_id, peer_ifindex);
+                drained_vlans = crate::vlan::delete_vlans_for_parent(peer_ns_id, peer_ifindex);
             }
         }
-    }
 
-    for &(peer_ns_id, peer_ifindex) in &peers[..peer_len] {
-        crate::nat::nat_purge_ifindex(peer_ns_id, peer_ifindex);
-    }
-    for &(peer_ns_id, ip) in &peer_ips[..peer_ip_len] {
-        crate::nat::nat_purge_ip(peer_ns_id, ip);
-    }
+        if let Some((peer_ns_id, peer_ifindex)) = peer_info {
+            crate::nat::nat_purge_ifindex(peer_ns_id, peer_ifindex);
+            on_removed(peer_ns_id, peer_ifindex);
+            for &vidx in drained_vlans.as_slice() {
+                crate::nat::nat_purge_ifindex(peer_ns_id, vidx);
+                on_removed(peer_ns_id, vidx);
+            }
+            for &ip in &peer_ips[..peer_ip_len] {
+                crate::nat::nat_purge_ip(peer_ns_id, ip);
+            }
+        }
 
-    DrainedVethPeers {
-        peers,
-        len: peer_len,
+        if !drained_any {
+            break;
+        }
     }
+}
+
+/// Drain all `veth` endpoints owned by a dying namespace `ns_id` and return the
+/// collected `(peer_ns_id, peer_ifindex)` records in a heap-backed [`DrainedVethPeers`].
+/// Callers that require zero-allocation guaranteed route cleanup (such as
+/// `NetNamespace::drop`) should use [`veth_drain_ns_each`] directly.
+pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
+    let mut peers: AdmittedVec<(u64, u32)> = AdmittedVec::new(HeapClass::NetnsConfig);
+    veth_drain_ns_each(ns_id, |peer_ns_id, peer_ifindex| {
+        let _ = peers.try_push((peer_ns_id, peer_ifindex));
+    });
+    DrainedVethPeers { peers }
 }
 
 #[cfg(test)]

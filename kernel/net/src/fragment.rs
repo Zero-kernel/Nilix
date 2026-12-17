@@ -16,7 +16,8 @@
 //! - RFC 5722: Handling of Overlapping IPv4 Fragments
 //! - RFC 8900: IP Fragmentation Considered Fragile
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::ops::Bound;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 
 use mm::HeapClass;
@@ -301,6 +302,9 @@ struct FragmentHole {
 struct RateLimiter {
     tokens: u32,
     last_refill_ms: u64,
+    /// Sub-token numerator remainder (`elapsed_ms * RATE_LIMIT_TOKENS % RATE_LIMIT_WINDOW_MS`)
+    /// so steady fragment arrivals spaced below 1 token interval still accumulate refill credit.
+    refill_remainder: u64,
 }
 
 impl RateLimiter {
@@ -308,15 +312,25 @@ impl RateLimiter {
         Self {
             tokens: RATE_LIMIT_TOKENS,
             last_refill_ms: now_ms,
+            refill_remainder: 0,
         }
     }
 
     fn allow(&mut self, cost: u32, now_ms: u64) -> bool {
-        // Refill tokens based on elapsed time
+        // Refill tokens based on elapsed time without losing sub-token remainders.
         let elapsed = now_ms.saturating_sub(self.last_refill_ms);
-        let refill = ((elapsed as u64 * RATE_LIMIT_TOKENS as u64) / RATE_LIMIT_WINDOW_MS) as u32;
-        self.tokens = self.tokens.saturating_add(refill).min(RATE_LIMIT_TOKENS);
-        self.last_refill_ms = now_ms;
+        let total = elapsed
+            .saturating_mul(RATE_LIMIT_TOKENS as u64)
+            .saturating_add(self.refill_remainder);
+        let refill = (total / RATE_LIMIT_WINDOW_MS).min(RATE_LIMIT_TOKENS as u64) as u32;
+        self.last_refill_ms = self.last_refill_ms.max(now_ms);
+        if self.tokens.saturating_add(refill) >= RATE_LIMIT_TOKENS {
+            self.tokens = RATE_LIMIT_TOKENS;
+            self.refill_remainder = 0;
+        } else {
+            self.tokens = self.tokens.saturating_add(refill);
+            self.refill_remainder = total % RATE_LIMIT_WINDOW_MS;
+        }
 
         if self.tokens >= cost {
             self.tokens -= cost;
@@ -702,6 +716,11 @@ pub struct FragmentCache {
     /// namespace.  Hash collisions are intentional and conservative; they
     /// only serialize the colliding lanes and never weaken namespace limits.
     transaction_slots: [AtomicBool; FRAGMENT_TRANSACTION_SLOTS],
+    /// Number of existing queues temporarily detached by `process_existing_fragment`.
+    /// Mutated under `self.queues.lock()` (or decremented on completion) so
+    /// concurrent `process_new_fragment` transactions reserve capacity and enforce
+    /// `GLOBAL_MAX_QUEUES` for `queues.len() + detached_in_flight + 1`.
+    detached_in_flight: AtomicUsize,
     /// Statistics
     stats: FragmentStats,
 }
@@ -917,6 +936,7 @@ impl FragmentCache {
             per_src_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             transaction_slots: [const { AtomicBool::new(false) }; FRAGMENT_TRANSACTION_SLOTS],
+            detached_in_flight: AtomicUsize::new(0),
             stats: FragmentStats::new(),
         }
     }
@@ -1126,9 +1146,11 @@ impl FragmentCache {
                 return Err(FragmentDropReason::GlobalByteLimit);
             }
             per_ns_charge_bytes(&mut per_ns, key.net_ns_id, payload.len() as u64);
-            queues
+            let owner = queues
                 .remove(&key)
-                .expect("RF180-41 selected fragment owner vanished")
+                .expect("RF180-41 selected fragment owner vanished");
+            self.detached_in_flight.fetch_add(1, Ordering::AcqRel);
+            owner
         };
 
         let mut owner = detached;
@@ -1140,6 +1162,7 @@ impl FragmentCache {
                 {
                     let mut per_src = self.per_src_counts.lock();
                     let mut per_ns = self.per_ns_counts.lock();
+                    self.detached_in_flight.fetch_sub(1, Ordering::AcqRel);
                     if let Some(count) = per_src.get_mut(&source) {
                         *count = count.saturating_sub(1);
                         if *count == 0 {
@@ -1172,11 +1195,39 @@ impl FragmentCache {
                 }
             }
             Ok(false) => {
-                let mut queues = self.queues.lock();
-                assert!(
-                    queues.insert_unique_reserved(key, owner).is_ok(),
-                    "RF180-41 detached fragment queue lost its slot"
-                );
+                let reinsert_failed = {
+                    let mut queues = self.queues.lock();
+                    let res = queues.insert_unique_reserved(key, owner);
+                    self.detached_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    res.err().map(|(_, owner)| owner)
+                };
+                if let Some(owner) = reinsert_failed {
+                    let frags = owner.received_frags as u32;
+                    let bytes = owner.received_bytes as u64;
+                    {
+                        let mut per_src = self.per_src_counts.lock();
+                        let mut per_ns = self.per_ns_counts.lock();
+                        if let Some(count) = per_src.get_mut(&source) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                per_src.remove(&source);
+                            }
+                        }
+                        per_ns_release_queue(&mut per_ns, key.net_ns_id);
+                        per_ns_release_frags(&mut per_ns, key.net_ns_id, frags);
+                        per_ns_release_bytes(&mut per_ns, key.net_ns_id, bytes);
+                        self.stats.active_queues.fetch_sub(1, Ordering::Relaxed);
+                        self.stats
+                            .buffered_fragments
+                            .fetch_sub(frags, Ordering::Relaxed);
+                        self.stats
+                            .buffered_bytes
+                            .fetch_sub(bytes, Ordering::Relaxed);
+                    }
+                    drop(owner);
+                    self.record_drop_reason(FragmentDropReason::GlobalQueueLimit);
+                    return Err(FragmentDropReason::GlobalQueueLimit);
+                }
                 Ok(None)
             }
             Err(reason) => {
@@ -1193,9 +1244,18 @@ impl FragmentCache {
                     let mut queues = self.queues.lock();
                     let mut per_src = self.per_src_counts.lock();
                     let mut per_ns = self.per_ns_counts.lock();
+                    self.detached_in_flight.fetch_sub(1, Ordering::AcqRel);
                     per_ns_release_frags(&mut per_ns, key.net_ns_id, 1);
                     per_ns_release_bytes(&mut per_ns, key.net_ns_id, payload.len() as u64);
-                    if discard {
+                    let drop_owner = if discard {
+                        Some(owner)
+                    } else {
+                        queues
+                            .insert_unique_reserved(key, owner)
+                            .err()
+                            .map(|(_, owner)| owner)
+                    };
+                    if let Some(owner) = drop_owner {
                         let frags = owner.received_frags as u32;
                         let bytes = owner.received_bytes as u64;
                         if let Some(count) = per_src.get_mut(&source) {
@@ -1215,11 +1275,6 @@ impl FragmentCache {
                             .buffered_bytes
                             .fetch_sub(bytes, Ordering::Relaxed);
                         retired_owner = Some(owner);
-                    } else {
-                        assert!(
-                            queues.insert_unique_reserved(key, owner).is_ok(),
-                            "RF180-41 failed fragment lost its queue"
-                        );
                     }
                 }
                 drop(retired_owner);
@@ -1294,9 +1349,10 @@ impl FragmentCache {
             if queues.contains_key(&key) {
                 return Err(FragmentDropReason::Duplicate);
             }
+            let in_flight = self.detached_in_flight.load(Ordering::Acquire);
             let ns = per_ns.get(&key.net_ns_id).copied().unwrap_or_default();
             let need_ns_victim = key.net_ns_id != 0 && ns.queues >= MAX_QUEUES_PER_NS;
-            let need_global_victim = queues.len() >= GLOBAL_MAX_QUEUES;
+            let need_global_victim = queues.len().saturating_add(in_flight) >= GLOBAL_MAX_QUEUES;
             let victim = if need_ns_victim || need_global_victim {
                 let victim_key = queues
                     .iter()
@@ -1368,7 +1424,7 @@ impl FragmentCache {
 
             let queue_plan = if victim.is_none() {
                 queues
-                    .capacity_plan_for(1)
+                    .capacity_plan_for(in_flight.saturating_add(1))
                     .map_err(|_| FragmentDropReason::GlobalQueueLimit)?
             } else {
                 None
@@ -1416,9 +1472,30 @@ impl FragmentCache {
                 return Err(FragmentDropReason::Duplicate);
             }
 
+            let in_flight = self.detached_in_flight.load(Ordering::Acquire);
+            if victim.is_none() && queues.len().saturating_add(in_flight) >= GLOBAL_MAX_QUEUES {
+                return Err(FragmentDropReason::GlobalQueueLimit);
+            }
+            let global_frags = self
+                .stats
+                .buffered_fragments
+                .load(Ordering::Acquire)
+                .saturating_sub(victim.map_or(0, |v| v.frags));
+            let global_bytes = self
+                .stats
+                .buffered_bytes
+                .load(Ordering::Acquire)
+                .saturating_sub(victim.map_or(0, |v| v.bytes));
+            if global_frags as usize >= GLOBAL_MAX_FRAGS {
+                return Err(FragmentDropReason::GlobalFragLimit);
+            }
+            if global_bytes.saturating_add(payload.len() as u64) > GLOBAL_MAX_FRAG_BYTES as u64 {
+                return Err(FragmentDropReason::GlobalByteLimit);
+            }
+
             if victim.is_none() {
                 if let Some(plan) = queues
-                    .capacity_plan_for(1)
+                    .capacity_plan_for(in_flight.saturating_add(1))
                     .map_err(|_| FragmentDropReason::GlobalQueueLimit)?
                 {
                     let prepared = capacity
@@ -1551,50 +1628,78 @@ impl FragmentCache {
     /// each owner is detached. Cleanup remains bounded by the live queue cap;
     /// a busy dataplane simply defers this sweep to the next timer tick.
     pub fn cleanup_expired(&self, now_ms: u64) -> usize {
+        const CLEANUP_BATCH: usize = 32;
         let _transaction = match self.try_cleanup_transaction() {
             Some(permit) => permit,
             None => return 0,
         };
         let mut removed = 0usize;
+        let mut cursor: Option<FragmentKey> = None;
         loop {
-            let retired = {
+            let mut retired: [Option<FragmentQueueOwner>; CLEANUP_BATCH] =
+                [const { None }; CLEANUP_BATCH];
+            let mut batch_len = 0usize;
+            let mut exhausted = true;
+            {
                 let mut queues = self.queues.lock();
                 let mut per_src = self.per_src_counts.lock();
                 let mut per_ns = self.per_ns_counts.lock();
-                let key = queues
-                    .iter()
-                    .find(|(_, owner)| owner.is_expired(now_ms))
-                    .map(|(key, _)| *key);
-                let Some(key) = key else {
-                    break;
+
+                let mut expired_keys: [Option<FragmentKey>; CLEANUP_BATCH] =
+                    [const { None }; CLEANUP_BATCH];
+                let mut last_seen: Option<FragmentKey> = None;
+                let scan_upper = match cursor {
+                    Some(prev) => Bound::Excluded(prev),
+                    None => Bound::Unbounded,
                 };
-                let owner = queues
-                    .remove(&key)
-                    .expect("RF180-41 cleanup-selected fragment owner vanished");
-                let source = (key.net_ns_id, key.src_ip());
-                let frags = owner.received_frags as u32;
-                let bytes = owner.received_bytes as u64;
-                if let Some(count) = per_src.get_mut(&source) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        per_src.remove(&source);
+                for (key, owner) in queues.range((Bound::Unbounded, scan_upper)).rev() {
+                    last_seen = Some(*key);
+                    if owner.is_expired(now_ms) {
+                        expired_keys[batch_len] = Some(*key);
+                        batch_len += 1;
+                        if batch_len == CLEANUP_BATCH {
+                            exhausted = false;
+                            break;
+                        }
                     }
                 }
-                per_ns_release_queue(&mut per_ns, key.net_ns_id);
-                per_ns_release_frags(&mut per_ns, key.net_ns_id, frags);
-                per_ns_release_bytes(&mut per_ns, key.net_ns_id, bytes);
-                self.stats.timeout_drops.fetch_add(1, Ordering::Relaxed);
-                self.stats.active_queues.fetch_sub(1, Ordering::Relaxed);
-                self.stats
-                    .buffered_fragments
-                    .fetch_sub(frags, Ordering::Relaxed);
-                self.stats
-                    .buffered_bytes
-                    .fetch_sub(bytes, Ordering::Relaxed);
-                owner
-            };
-            drop(retired);
-            removed = removed.saturating_add(1);
+                cursor = last_seen;
+
+                for slot in 0..batch_len {
+                    let key = expired_keys[slot].expect("RF180-41 cleanup batch key missing");
+                    let owner = queues
+                        .remove(&key)
+                        .expect("RF180-41 cleanup-selected fragment owner vanished");
+                    let source = (key.net_ns_id, key.src_ip());
+                    let frags = owner.received_frags as u32;
+                    let bytes = owner.received_bytes as u64;
+                    if let Some(count) = per_src.get_mut(&source) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            per_src.remove(&source);
+                        }
+                    }
+                    per_ns_release_queue(&mut per_ns, key.net_ns_id);
+                    per_ns_release_frags(&mut per_ns, key.net_ns_id, frags);
+                    per_ns_release_bytes(&mut per_ns, key.net_ns_id, bytes);
+                    self.stats.timeout_drops.fetch_add(1, Ordering::Relaxed);
+                    self.stats.active_queues.fetch_sub(1, Ordering::Relaxed);
+                    self.stats
+                        .buffered_fragments
+                        .fetch_sub(frags, Ordering::Relaxed);
+                    self.stats
+                        .buffered_bytes
+                        .fetch_sub(bytes, Ordering::Relaxed);
+                    retired[slot] = Some(owner);
+                }
+            }
+            for slot in &mut retired[..batch_len] {
+                drop(slot.take());
+            }
+            removed = removed.saturating_add(batch_len);
+            if exhausted {
+                break;
+            }
         }
         removed
     }
@@ -1964,5 +2069,40 @@ mod tests {
         drop(second);
         drop(first);
         assert!(cache.try_transaction(first_ns).is_some());
+    }
+
+    #[test]
+    fn rate_limiter_sub_token_intervals_do_not_starve_and_batch_cleanup_reclaims_all() {
+        mm::publish_heap_budgets();
+        // P2-2(6): steady arrivals spaced 5ms apart (< 7.8ms per token) must still
+        // accumulate sub-token refill remainder instead of starving forever.
+        let mut rl = RateLimiter::new(0);
+        for _ in 0..RATE_LIMIT_TOKENS {
+            assert!(rl.allow(1, 0));
+        }
+        assert!(!rl.allow(1, 0));
+        let mut allowed = 0u32;
+        for step in 1..=200u64 {
+            if rl.allow(1, step * 5) {
+                allowed += 1;
+            }
+        }
+        assert!(
+            allowed >= RATE_LIMIT_TOKENS / 2,
+            "sub-token arrivals must refill smoothly, got {allowed}"
+        );
+
+        // P2-2(2): batch cleanup_expired removes > CLEANUP_BATCH expired queues cleanly.
+        let cache = FragmentCache::new();
+        for i in 0..40u16 {
+            let hdr = make_header([10, 99, 0, (i % 4 + 1) as u8], 0x2000 + i, 0, true);
+            cache
+                .process_fragment(900 + (i as u64 % 3), &hdr, &[0xaa; 16], 100)
+                .expect("insert fragment");
+        }
+        assert_eq!(cache.stats.active_queues.load(Ordering::Relaxed), 40);
+        assert_eq!(cache.cleanup_expired(100 + FRAG_TIMEOUT_MS + 1), 40);
+        assert_eq!(cache.stats.active_queues.load(Ordering::Relaxed), 0);
+        assert!(cache.queues.lock().is_empty());
     }
 }
