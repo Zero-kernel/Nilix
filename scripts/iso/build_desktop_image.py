@@ -799,6 +799,7 @@ def build_edition_images(
             auto_rollback=preset_profile.auto_rollback,
             boot_tries=preset_profile.boot_tries,
             confirm_mode=preset_profile.confirm_mode,
+            gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
         )
         resolved_apk = initialize_apk_database(
             rootfs, edition, build_epoch, extra_pkgs=extra_pkgs, profile=preset_profile

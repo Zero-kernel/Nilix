@@ -1004,7 +1004,7 @@ disable = ["desktop.apps"]
                     b"Package: sample-tool\n"
                     b"Version: 1.2.3-1\n"
                     b"Architecture: amd64\n"
-                    b"Depends: libc6 (>= 2.38), adduser, systemd | debconf\n"
+                    b"Depends: libc6 (>= 2.38), adduser, debconf (>= 0.5) | debconf-2.0, systemd | udev (>= 149)\n"
                     b"Maintainer: Test <test@nilix.local>\n"
                     b"Description: Sample tool\n"
                     b" Multi-line description.\n"
@@ -1038,26 +1038,44 @@ disable = ["desktop.apps"]
                 + _ar_entry("data.tar.gz", data_buf.getvalue())
             )
             rec = build_glibc_image.extract_deb_into_rootfs(deb_path, rootfs)
+            libc_rec = {
+                "meta": {"Package": "libc6", "Version": "2.41-1", "Architecture": "amd64"},
+                "control": "",
+                "conffiles": "",
+                "md5sums": "",
+                "files": ["/."],
+            }
             count = build_glibc_image.initialize_dpkg_database(
                 rootfs,
-                [rec],
+                [rec, libc_rec],
                 mirror="https://deb.debian.org/debian",
                 suite="trixie",
                 arch="amd64",
                 skip_packages=glibc_base.excluded_packages,
-                root_packages=frozenset({"other-root"}),
+                root_packages=frozenset({"libc6"}),
             )
-            # 1 extracted package + 1 held `nilix-init-compat` provider.
-            self.assertEqual(count, 2)
+            # 2 extracted packages + 1 held `nilix-init-compat` provider.
+            self.assertEqual(count, 3)
             status_txt = (rootfs / "var/lib/dpkg/status").read_text(encoding="utf-8")
             self.assertIn("Package: sample-tool\nStatus: install ok installed", status_txt)
-            self.assertIn("Depends: libc6 (>= 2.38)", status_txt)
-            self.assertNotIn("Depends: libc6 (>= 2.38), adduser", status_txt)
-            self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
-            self.assertIn("udev (= 257.99-nilix1)", status_txt)
+            self.assertIn("Depends: libc6 (>= 2.38)\n", status_txt)
+            self.assertNotIn("debconf-2.0", status_txt)
             self.assertNotIn("debconf", status_txt)
             self.assertNotIn("adduser", status_txt)
+            self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
+            self.assertIn("udev (= 257.99-nilix1)", status_txt)
             self.assertIn("Conffiles:\n /etc/sample.conf ", status_txt)
+
+            # Verify `gui_confirm_grace_secs` propagates through kernel policy seeding.
+            import build_release_images
+
+            build_release_images.seed_rolling_kernel_policy(
+                rootfs,
+                esp_mb=256,
+                gui_confirm_grace_secs=45,
+            )
+            ktoml_txt = (rootfs / "etc/nilix/kernel.toml").read_text(encoding="utf-8")
+            self.assertIn("gui_confirm_grace_secs = 45", ktoml_txt)
             ext_txt = (rootfs / "var/lib/apt/extended_states").read_text(encoding="utf-8")
             self.assertIn("Package: sample-tool\nArchitecture: amd64\nAuto-Installed: 1", ext_txt)
             list_txt = (rootfs / "var/lib/dpkg/info/sample-tool.list").read_text(encoding="utf-8")

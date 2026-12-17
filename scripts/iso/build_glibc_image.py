@@ -552,8 +552,21 @@ def extract_deb_into_rootfs(
     }
 
 
-def _filter_dep_field(field_val: str, skip_packages: frozenset[str]) -> str:
-    """Remove excluded bootstrap/init packages from a Debian dependency field."""
+_NILIX_COMPAT_PROVIDES: tuple[tuple[str, str], ...] = (
+    ("udev", "257.99-nilix1"),
+    ("init", "1.99-nilix1"),
+    ("init-system-helpers", "1.99-nilix1"),
+    ("systemd-sysv", "257.99-nilix1"),
+    ("sysvinit-utils", "3.99-nilix1"),
+)
+
+
+def _filter_dep_field(
+    field_val: str,
+    skip_packages: frozenset[str],
+    available_providers: frozenset[str] | None = None,
+) -> str:
+    """Remove excluded or unsatisfied bootstrap/virtual alternatives from a Debian dependency field."""
     if not field_val.strip():
         return ""
     kept_clauses: list[str] = []
@@ -564,12 +577,45 @@ def _filter_dep_field(field_val: str, skip_packages: frozenset[str]) -> str:
             if not alt:
                 continue
             m = _DEP_TOKEN_RE.match(alt)
-            if m and m.group(1) in skip_packages:
-                continue
+            if m:
+                pkg = m.group(1)
+                if pkg in skip_packages:
+                    continue
+                if available_providers is not None and pkg not in available_providers:
+                    continue
             kept_alts.append(alt)
         if kept_alts:
             kept_clauses.append(" | ".join(kept_alts))
     return ", ".join(kept_clauses)
+
+
+def _collect_seeded_dpkg_providers(deb_records: list[dict[str, object]]) -> frozenset[str]:
+    """Return every concrete package and virtual `Provides` name present in the seeded dpkg status."""
+    providers: set[str] = {"nilix-init-compat", *(name for name, _ in _NILIX_COMPAT_PROVIDES)}
+    for rec in deb_records:
+        meta = rec.get("meta")
+        if isinstance(meta, dict):
+            if meta.get("Package"):
+                providers.add(str(meta["Package"]))
+            if meta.get("Provides"):
+                for item in str(meta["Provides"]).split(","):
+                    m = _DEP_TOKEN_RE.match(item)
+                    if m:
+                        providers.add(m.group(1))
+        control_raw = str(rec.get("control") or "")
+        for raw_line in control_raw.splitlines():
+            if not raw_line.strip():
+                break
+            if raw_line.startswith("Package:"):
+                pkg = raw_line.split(":", 1)[1].strip()
+                if pkg:
+                    providers.add(pkg)
+            elif raw_line.startswith("Provides:"):
+                for item in raw_line.split(":", 1)[1].split(","):
+                    m = _DEP_TOKEN_RE.match(item)
+                    if m:
+                        providers.add(m.group(1))
+    return frozenset(providers)
 
 
 def _format_dpkg_status_stanza(
@@ -577,6 +623,7 @@ def _format_dpkg_status_stanza(
     rootfs: Path,
     default_arch: str,
     skip_packages: frozenset[str],
+    available_providers: frozenset[str] | None = None,
 ) -> tuple[str, str, str]:
     """Return `(pkg_name, info_stem, status_stanza)` for an extracted `.deb`."""
     control_raw = str(record.get("control") or "")
@@ -631,7 +678,7 @@ def _format_dpkg_status_stanza(
         if k in ("Status", "Conffiles", "Filename", "Size", "MD5sum", "SHA1", "SHA256"):
             continue
         if k in ("Pre-Depends", "Depends"):
-            filtered = _filter_dep_field(v, skip_packages)
+            filtered = _filter_dep_field(v, skip_packages, available_providers)
             if not filtered:
                 continue
             v = filtered
@@ -706,11 +753,12 @@ def initialize_dpkg_database(
         _ensure_dir(rootfs, rel, 0o755)
 
     trimmed_prefixes = tuple("/" + t.strip("/") for t in TRIM_DIRS if t.strip("/"))
+    available_providers = _collect_seeded_dpkg_providers(deb_records)
     stanzas: list[tuple[str, str]] = []
     pkg_arches: dict[str, str] = {}
     for rec in deb_records:
         pkg_name, info_stem, stanza = _format_dpkg_status_stanza(
-            rec, rootfs, arch, skip_packages
+            rec, rootfs, arch, skip_packages, available_providers
         )
         if not pkg_name:
             continue
@@ -1717,6 +1765,7 @@ def build_glibc_edition(
                 auto_rollback=preset_profile.auto_rollback,
                 boot_tries=preset_profile.boot_tries,
                 confirm_mode=preset_profile.confirm_mode,
+                gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
                 release_pubkey=release_pubkey,
             )
             distro_registry.stage_registry_tree(rootfs)
@@ -1752,6 +1801,7 @@ def build_glibc_edition(
                     auto_rollback=preset_profile.auto_rollback,
                     boot_tries=preset_profile.boot_tries,
                     confirm_mode=preset_profile.confirm_mode,
+                    gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
                     release_pubkey=release_pubkey,
                 )
                 disk_lock_doc = distro_registry.seed_declarative_profile(
