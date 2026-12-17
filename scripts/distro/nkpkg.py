@@ -511,8 +511,8 @@ def cmd_pack(args: argparse.Namespace) -> int:
         payloads["boot/initramfs.cpio"] = (initrd_bytes, 0o644)
 
     core_sources: list[Path] = []
-    if getattr(args, "core_dir", None):
-        cdir = Path(args.core_dir)
+    for raw_cdir in getattr(args, "core_dir", None) or []:
+        cdir = Path(raw_cdir)
         if not cdir.is_dir():
             raise FileNotFoundError(f"core-dir not found: {cdir}")
         for entry in sorted(cdir.iterdir(), key=lambda p: p.name):
@@ -784,7 +784,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pk.add_argument("--bootloader", default=None)
     pk.add_argument("--initramfs", default=None)
     pk.add_argument("--core-bin", action="append", default=None, help="Repeatable path to native binary placed under core/")
-    pk.add_argument("--core-dir", default=None, help="Directory of native binaries placed under core/")
+    pk.add_argument("--core-dir", action="append", default=None, help="Repeatable directory of native binaries placed under core/")
     pk.add_argument("--git-commit", default="unknown")
     pk.add_argument("--bootinfo-version", type=int, default=DEFAULT_BOOTINFO_VERSION)
     pk.add_argument("--kernel-abi", type=int, default=DEFAULT_KERNEL_ABI_LEVEL)

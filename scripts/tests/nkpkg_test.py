@@ -425,6 +425,9 @@ class NkpkgTests(unittest.TestCase):
             core_dir = td_p / "core-dir"
             core_dir.mkdir()
             (core_dir / "nilix-init").write_bytes(b"\x7fELF-init-bin")
+            core_dir2 = td_p / "core-dir-2"
+            core_dir2.mkdir()
+            (core_dir2 / "nilix-net").write_bytes(b"\x7fELF-net-bin")
             extra_bin = td_p / "nilixctl"
             extra_bin.write_bytes(b"\x7fELF-nilixctl-bin")
 
@@ -438,6 +441,8 @@ class NkpkgTests(unittest.TestCase):
                         str(k),
                         "--core-dir",
                         str(core_dir),
+                        "--core-dir",
+                        str(core_dir2),
                         "--core-bin",
                         str(extra_bin),
                         "--version",
@@ -453,8 +458,10 @@ class NkpkgTests(unittest.TestCase):
 
             manifest, members = nkpkg.extract_verified_nkpkg(out1)
             self.assertIn("core/nilix-init", manifest["files"])
+            self.assertIn("core/nilix-net", manifest["files"])
             self.assertIn("core/nilixctl", manifest["files"])
             self.assertEqual(members["core/nilix-init"], b"\x7fELF-init-bin")
+            self.assertEqual(members["core/nilix-net"], b"\x7fELF-net-bin")
             self.assertEqual(members["core/nilixctl"], b"\x7fELF-nilixctl-bin")
 
             # Duplicate core binary name must be rejected.
