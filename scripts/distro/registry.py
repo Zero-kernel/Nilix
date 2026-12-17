@@ -44,7 +44,7 @@ OCTAL_MODE_RE = re.compile(r"^0?[0-7]{3}$")
 
 VALID_CATEGORIES = frozenset({"core", "display", "desktop", "dev", "app", "service", "toolkit"})
 VALID_LIBCS = frozenset({"glibc", "musl"})
-VALID_PKG_MANAGERS = frozenset({"deb", "apk"})
+VALID_PKG_MANAGERS = frozenset({"deb", "apk", "none"})
 VALID_STRATEGIES = frozenset({"overwrite", "if-unmodified", "create-only"})
 VALID_KERNEL_CHANNELS = frozenset({"stable", "rolling", "nightly", "pinned"})
 VALID_USERSPACE_CHANNELS = frozenset({"verified", "bleeding"})

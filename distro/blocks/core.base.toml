@@ -6,7 +6,7 @@ category = "core"
 summary = "Core POSIX base userland, shells, networking & TLS certs"
 
 [compatibility]
-substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22", "nilix-minimal-live"]
 min_kernel_abi = 12
 provides = ["posix-base"]
 

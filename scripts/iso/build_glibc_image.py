@@ -755,9 +755,11 @@ def initialize_dpkg_database(
                 0o644,
             )
 
-    # Seed a held compatibility provider (`nilix-init-compat`) so newly installed
-    # Debian packages such as `xserver-xorg-core` (`Depends: udev (>= 149)`) satisfy
-    # their init/udev/bootstrap dependencies without pulling upstream systemd/udev.
+    # Seed a held compatibility provider (`nilix-init-compat`) ONLY for the init/udev
+    # packages pinned out by `99-nilix-init.pref`, so newly installed Debian packages
+    # such as `xserver-xorg-core` (`Depends: udev (>= 149)`) resolve cleanly while
+    # packages requiring `debconf` (e.g. `fontconfig-config`) or `adduser` pull their
+    # real Debian implementations cleanly via APT.
     compat_stanza = (
         "Package: nilix-init-compat\n"
         "Status: hold ok installed\n"
@@ -770,11 +772,10 @@ def initialize_dpkg_database(
         "Version: 1:1.0-nilix1\n"
         "Provides: udev (= 257.99-nilix1), init (= 1.99-nilix1), "
         "init-system-helpers (= 1.99-nilix1), systemd-sysv (= 257.99-nilix1), "
-        "sysvinit-utils (= 3.99-nilix1), adduser (= 3.999-nilix1), "
-        "debconf (= 1.9.99-nilix1), debconf-2.0\n"
-        "Description: Nilix OS native init/udev/bootstrap compatibility provider\n"
-        " Satisfies Debian udev/init/debconf/adduser package dependencies while\n"
-        " keeping Nilix native nilix-init and nilix-logind authoritative.\n"
+        "sysvinit-utils (= 3.99-nilix1)\n"
+        "Description: Nilix OS native init/udev compatibility provider\n"
+        " Satisfies Debian udev/init package dependencies while keeping\n"
+        " Nilix native nilix-init and nilix-logind authoritative.\n"
     )
     stanzas.append(("nilix-init-compat", compat_stanza))
     _write_text(rootfs, "var/lib/dpkg/info/nilix-init-compat.list", "/.\n", 0o644)

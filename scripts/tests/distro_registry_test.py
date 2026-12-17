@@ -40,7 +40,7 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
         resolved = self.reg.validate_all()
         self.assertEqual(
             sorted(self.reg.substrates),
-            ["glibc-debian-trixie", "musl-alpine-3.22"],
+            ["glibc-debian-trixie", "musl-alpine-3.22", "nilix-minimal-live"],
         )
         self.assertGreaterEqual(len(self.reg.blocks), 14)
         self.assertEqual(
@@ -1055,6 +1055,8 @@ disable = ["desktop.apps"]
             self.assertNotIn("Depends: libc6 (>= 2.38), adduser", status_txt)
             self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
             self.assertIn("udev (= 257.99-nilix1)", status_txt)
+            self.assertNotIn("debconf", status_txt)
+            self.assertNotIn("adduser", status_txt)
             self.assertIn("Conffiles:\n /etc/sample.conf ", status_txt)
             ext_txt = (rootfs / "var/lib/apt/extended_states").read_text(encoding="utf-8")
             self.assertIn("Package: sample-tool\nArchitecture: amd64\nAuto-Installed: 1", ext_txt)
