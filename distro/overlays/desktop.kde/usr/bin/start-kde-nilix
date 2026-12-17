@@ -1,0 +1,60 @@
+#!/bin/sh
+export HOME=/root
+export USER=root
+export LOGNAME=root
+export SHELL=/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/run/user/0
+export XDG_SESSION_TYPE=wayland
+export XDG_SESSION_ID=1
+export XDG_SEAT=seat0
+export XDG_VTNR=1
+export LIBMOUNT_FORCE_MOUNT2=always
+export PYTHONDONTWRITEBYTECODE=1
+export TZ="${TZ:-UTC}"
+mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /var/cache/fontconfig /root/.config /root/.local/share /root/.cache
+chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp /tmp/.X11-unix
+printf 'I:1\nE:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_SEAT=seat0\nG:seat\nQ:seat\n' > /run/udev/data/c13:64
+printf 'I:2\nE:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_SEAT=seat0\nG:seat\nQ:seat\n' > /run/udev/data/c13:65
+printf 'I:3\nE:ID_SEAT=seat0\nE:ID_PATH=platform-simple-framebuffer.0\nE:ID_FOR_SEAT=drm-platform-simple_framebuffer_0\nG:seat\nG:master-of-seat\nQ:seat\nQ:master-of-seat\n' > /run/udev/data/c226:0
+printf 'I:4\nE:ID_SEAT=seat0\nE:ID_PATH=platform-simple-framebuffer.0\nG:seat\nQ:seat\n' > /run/udev/data/c226:128
+touch /run/udev/tags/seat/c13:64 /run/udev/tags/seat/c13:65 /run/udev/tags/seat/c226:0 /run/udev/tags/seat/c226:128 /run/udev/tags/master-of-seat/c226:0
+if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then
+    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true
+fi
+if [ ! -f /usr/share/mime/mime.cache ] && [ -x /usr/bin/update-mime-database ]; then
+    /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+fi
+rm -f /run/dbus/pid /run/dbus/system_bus_socket
+dbus-daemon --system --fork
+/usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &
+LPID=$!
+i=0
+while [ "$i" -lt 100 ]; do
+    grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null && break
+    sleep 0.2; i=$((i + 1))
+done
+export XDG_CURRENT_DESKTOP=KDE
+export DESKTOP_SESSION=plasma
+export KDE_SESSION_VERSION=6
+export QT_QPA_PLATFORM=wayland
+export QT_QUICK_BACKEND=software
+export KWIN_COMPOSE=Q
+rm -f /usr/share/dbus-1/system-services/org.freedesktop.UDisks2.service /usr/share/dbus-1/system-services/org.freedesktop.UPower.service 2>/dev/null || true
+echo "[nilix-glibc-desktop] Launching KDE Plasma 6 (kwin_wayland + plasmashell)"
+dbus-run-session -- sh -c '
+    kwin_wayland --drm --no-lockscreen --socket=wayland-0 >/var/log/kwin.log 2>&1 &
+    KWPID=$!
+    i=0
+    while [ ! -S /run/user/0/wayland-0 ] && [ "$i" -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+    if [ -S /run/user/0/wayland-0 ]; then
+        echo "[nilix-glibc-desktop] Wayland display wayland-0 ready"
+        WAYLAND_DISPLAY=wayland-0 plasmashell --no-respawn >/var/log/plasmashell.log 2>&1 &
+        PSPID=$!
+        sleep 3
+        WAYLAND_DISPLAY=wayland-0 konsole -e /bin/bash >/var/log/konsole.log 2>&1 &
+        wait "$KWPID"
+        kill "$PSPID" 2>/dev/null || true
+    fi
+'
+kill "$LPID" 2>/dev/null || true

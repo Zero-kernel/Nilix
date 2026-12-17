@@ -48,6 +48,13 @@ install = [
     "gnome-shell-extension-dashtodock",
 ]
 
+[[files]]
+source = "overlays/desktop.gnome/usr/bin/start-gnome-nilix"
+target = "/usr/bin/start-gnome-nilix"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

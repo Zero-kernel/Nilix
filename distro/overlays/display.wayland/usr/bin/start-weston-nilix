@@ -1,0 +1,36 @@
+#!/bin/sh
+export HOME=/root
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/run/user/0
+export SEATD_SOCK=/run/seatd.sock
+export LIBSEAT_BACKEND=seatd
+export LIBMOUNT_FORCE_MOUNT2=always
+export GDK_BACKEND=wayland
+export GTK_THEME=Adwaita:dark
+export MOZ_ENABLE_WAYLAND=1
+mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig
+chmod 0700 "$XDG_RUNTIME_DIR"
+printf 'I:1\nE:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_SEAT=seat0\nG:seat\n' > /run/udev/data/c13:64
+printf 'I:2\nE:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_SEAT=seat0\nG:seat\n' > /run/udev/data/c13:65
+printf 'I:3\nE:ID_SEAT=seat0\nG:seat\n' > /run/udev/data/c226:0
+if [ -z "$(ls -A /var/cache/fontconfig 2>/dev/null)" ] && [ -x /usr/bin/fc-cache ]; then
+    /usr/bin/fc-cache -f >/dev/null 2>&1 || true
+fi
+rm -f /run/seatd.sock
+seatd -u root -g root >/var/log/seatd.log 2>&1 &
+SEATPID=$!
+sleep 0.3
+/usr/bin/weston --backend=drm --renderer=pixman --socket=wayland-0 --config=/etc/xdg/weston/weston.ini --log=/var/log/weston.log >/var/log/weston-stdout.log 2>&1 &
+WPID=$!
+i=0
+while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 40 ]; do sleep 0.2; i=$((i + 1)); done
+if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
+    echo "[nilix-glibc-desktop] Wayland display wayland-0 ready"
+    sleep 1.0
+    WAYLAND_DISPLAY=wayland-0 /usr/bin/foot >/var/log/foot.log 2>&1 &
+else
+    cat /var/log/weston.log /var/log/seatd.log 2>/dev/null || true
+    kill "$WPID" "$SEATPID" 2>/dev/null || true; exit 1
+fi
+wait "$WPID"
+kill "$SEATPID" 2>/dev/null || true

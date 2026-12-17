@@ -57,12 +57,17 @@ def _default_nilixctl() -> Path:
 
 
 def _run_nilixctl(
-    nilixctl: Path, args: list[str], *, expect_ok: bool = True
+    nilixctl: Path,
+    args: list[str],
+    *,
+    expect_ok: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         [str(nilixctl), *args],
         text=True,
         capture_output=True,
+        env=env,
     )
     if expect_ok and proc.returncode != 0:
         raise RuntimeError(
@@ -148,7 +153,8 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
         assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0001"
         assert not (rootfs / "etc/xdg/weston/weston.ini").exists()
 
-        # 3. Real `block add display.wayland` -> p0002, minimal weston.ini, nilix.gui=1 on ESP.
+        # 3. Real `block add display.wayland` -> p0002, minimal weston.ini, start-weston-nilix,
+        #    foot.ini, nilix.gui=1 on ESP, and `--no-pkg` preserves prior package inventory.
         _run_nilixctl(nilixctl, ["block", "add", "display.wayland", *common])
         assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0002"
         weston_path = rootfs / "etc/xdg/weston/weston.ini"
@@ -159,6 +165,16 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
             (distro_dir / "overlays/display.wayland/etc/xdg/weston/weston-minimal.ini").read_bytes()
         ).hexdigest()
         assert hashlib.sha256(weston_path.read_bytes()).hexdigest() == expected_min_sha
+        launcher_path = rootfs / "usr/bin/start-weston-nilix"
+        assert launcher_path.is_file(), "display.wayland must deploy /usr/bin/start-weston-nilix"
+        assert (launcher_path.stat().st_mode & 0o777) == 0o755
+        assert (rootfs / "etc/xdg/foot/foot.ini").is_file()
+        p2_lock = json.loads(
+            (rootfs / "var/lib/nilix/profiles/p0002/system.lock.json").read_text(encoding="utf-8")
+        )
+        assert p2_lock["userspace"].get("pending_packages_sync") is True, p2_lock
+        p2_pkg_names = {p["name"] for p in p2_lock["userspace"]["packages"]}
+        assert "weston" not in p2_pkg_names, "--no-pkg must not claim weston is installed"
         cfg_wl = (esp_dir / "loader/nilix.cfg").read_text(encoding="utf-8")
         assert "nilix.gui=1" in cfg_wl, cfg_wl
         idx_wl = json.loads(
@@ -166,9 +182,42 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
         )
         assert "nilix.gui=1" in idx_wl["base_cmdline"]
 
-        # 4. `block add desktop.apps` -> p0003, upgrades unmodified weston.ini & installs 0755 wrapper.
-        _run_nilixctl(nilixctl, ["block", "add", "desktop.apps", *common])
+        # 3b. Subsequent ordinary `apply` (without `--no-pkg`) reconciles deferred packages
+        #     via `apt-get` (including initial `apt-get update`) and clears `pending_packages_sync`.
+        mock_bin = td_p / "mock-bin"
+        mock_bin.mkdir(parents=True, exist_ok=True)
+        apt_log = td_p / "apt-get.log"
+        mock_apt = mock_bin / "apt-get"
+        mock_apt.write_text(
+            f"#!/bin/sh\necho \"$*\" >> {apt_log}\nexit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_apt, 0o755)
+        mock_env = dict(os.environ)
+        mock_env["PATH"] = f"{mock_bin}:{mock_env.get('PATH', '')}"
+        common_live_pkg = [
+            "--registry",
+            str(reg_installed),
+            "--root",
+            str(rootfs),
+            "--esp",
+            str(esp_dir),
+        ]
+        _run_nilixctl(nilixctl, ["apply", *common_live_pkg], env=mock_env)
         assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0003"
+        apt_calls = apt_log.read_text(encoding="utf-8")
+        assert "update" in apt_calls, apt_calls
+        assert "install -y --no-install-recommends --" in apt_calls, apt_calls
+        assert "weston" in apt_calls, apt_calls
+        p3_lock = json.loads(
+            (rootfs / "var/lib/nilix/profiles/p0003/system.lock.json").read_text(encoding="utf-8")
+        )
+        assert not p3_lock["userspace"].get("pending_packages_sync", False)
+        assert "weston" in {p["name"] for p in p3_lock["userspace"]["packages"]}
+
+        # 4. `block add desktop.apps` -> p0004, upgrades unmodified weston.ini & installs 0755 wrapper.
+        _run_nilixctl(nilixctl, ["block", "add", "desktop.apps", *common])
+        assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0004"
         assert "/usr/bin/firefox-nilix" in weston_path.read_text(encoding="utf-8")
         ff_wrapper = rootfs / "usr/bin/firefox-nilix"
         assert ff_wrapper.is_file()
@@ -182,7 +231,7 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
         assert "drift [modified] /etc/xdg/weston/weston.ini" in st.stdout, st.stdout
 
         _run_nilixctl(nilixctl, ["block", "rm", "desktop.apps", *common])
-        assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0004"
+        assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0005"
         assert weston_path.read_text(encoding="utf-8") == custom_weston
         assert not ff_wrapper.exists()
 
@@ -198,13 +247,15 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
             rootfs / "etc/nilix/system.toml"
         ).read_text(encoding="utf-8") == before_conflict_toml
 
-        # 7. `profile diff p0001 p0002` + `profile rollback p0001` restores pure CLI boot config.
+        # 7. `profile diff p0001 p0002` + `profile rollback p0001` restores pure CLI boot config
+        #    and removes `/usr/bin/start-weston-nilix`.
         diff = _run_nilixctl(nilixctl, ["profile", "diff", "p0001", "p0002", *common])
         assert "+ block display.wayland" in diff.stdout, diff.stdout
 
         _run_nilixctl(nilixctl, ["profile", "rollback", "p0001", *common])
         active_after_rb = os.readlink(rootfs / "var/lib/nilix/profiles/current")
-        assert active_after_rb == "p0005", active_after_rb
+        assert active_after_rb == "p0006", active_after_rb
+        assert not launcher_path.exists(), "rollback to CLI base must remove start-weston-nilix"
         cfg_rb = (esp_dir / "loader/nilix.cfg").read_text(encoding="utf-8")
         assert "nilix.gui=1" not in cfg_rb, cfg_rb
         idx_rb = json.loads(
@@ -214,15 +265,15 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
         toml_rb = (rootfs / "etc/nilix/system.toml").read_text(encoding="utf-8")
         assert "display.wayland" not in toml_rb
 
-        # 8. `profile gc --keep 2` retains only the newest 2 profiles including active `p0005`.
+        # 8. `profile gc --keep 2` retains only the newest 2 profiles including active `p0006`.
         _run_nilixctl(nilixctl, ["profile", "gc", "--keep", "2", *common])
         remaining = sorted(
             p.name
             for p in (rootfs / "var/lib/nilix/profiles").iterdir()
             if p.is_dir() and p.name.startswith("p")
         )
-        assert remaining == ["p0004", "p0005"], remaining
-        assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0005"
+        assert remaining == ["p0005", "p0006"], remaining
+        assert os.readlink(rootfs / "var/lib/nilix/profiles/current") == "p0006"
 
     return {
         "status": "PASS",

@@ -964,6 +964,168 @@ disable = ["desktop.apps"]
         }["/etc/xdg/weston/weston.ini"]
         self.assertEqual(lock_weston["sha256"], weston_mf.sha256)
 
+    def test_glibc_dpkg_database_and_block_aware_boot_scripts(self) -> None:
+        import gzip
+        import io
+        import tarfile
+        import uuid
+
+        iso_dir = str(REPO_ROOT / "scripts/iso")
+        if iso_dir not in sys.path:
+            sys.path.insert(0, iso_dir)
+        import build_desktop_image
+        import build_glibc_image
+
+        # 1. Verify core.base includes apt/dpkg/keyring for glibc so `nilixctl block add`
+        #    has a working package backend on stock glibc-base images.
+        glibc_base = build_glibc_image.DISTRO_REGISTRY.resolve_preset("glibc-base")
+        for req_pkg in ("apt", "dpkg", "debian-archive-keyring", "gpgv"):
+            self.assertIn(req_pkg, glibc_base.packages)
+
+        # 2. Build a synthetic `.deb` ar archive with `control.tar.gz` and `data.tar.gz`,
+        #    extract it, initialize `/var/lib/dpkg` and `/etc/apt`, and verify status/lists.
+        def _ar_entry(name: str, data: bytes) -> bytes:
+            hdr = (
+                f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n"
+            ).encode("ascii")
+            return hdr + data + (b"\n" if len(data) % 2 == 1 else b"")
+
+        with tempfile.TemporaryDirectory(prefix="nilix-dpkg-init-") as td_s:
+            td = Path(td_s)
+            rootfs = td / "rootfs"
+            (rootfs / "usr/bin").mkdir(parents=True)
+            (rootfs / "usr/lib").mkdir(parents=True)
+            os.symlink("usr/bin", rootfs / "bin")
+            os.symlink("usr/lib", rootfs / "lib")
+
+            ctrl_buf = io.BytesIO()
+            with tarfile.open(fileobj=ctrl_buf, mode="w:gz") as ctf:
+                ctrl_bytes = (
+                    b"Package: sample-tool\n"
+                    b"Version: 1.2.3-1\n"
+                    b"Architecture: amd64\n"
+                    b"Depends: libc6 (>= 2.38), adduser, systemd | debconf\n"
+                    b"Maintainer: Test <test@nilix.local>\n"
+                    b"Description: Sample tool\n"
+                    b" Multi-line description.\n"
+                )
+                ti = tarfile.TarInfo("./control")
+                ti.size = len(ctrl_bytes)
+                ctf.addfile(ti, io.BytesIO(ctrl_bytes))
+                cf_bytes = b"/etc/sample.conf\n"
+                ci = tarfile.TarInfo("./conffiles")
+                ci.size = len(cf_bytes)
+                ctf.addfile(ci, io.BytesIO(cf_bytes))
+
+            data_buf = io.BytesIO()
+            with tarfile.open(fileobj=data_buf, mode="w:gz") as dtf:
+                bin_bytes = b"#!/bin/sh\necho hi\n"
+                bi = tarfile.TarInfo("./usr/bin/sample-tool")
+                bi.size = len(bin_bytes)
+                bi.mode = 0o755
+                dtf.addfile(bi, io.BytesIO(bin_bytes))
+                etc_bytes = b"key=value\n"
+                ei = tarfile.TarInfo("./etc/sample.conf")
+                ei.size = len(etc_bytes)
+                ei.mode = 0o644
+                dtf.addfile(ei, io.BytesIO(etc_bytes))
+
+            deb_path = td / "sample-tool_1.2.3-1_amd64.deb"
+            deb_path.write_bytes(
+                b"!<arch>\n"
+                + _ar_entry("debian-binary", b"2.0\n")
+                + _ar_entry("control.tar.gz", ctrl_buf.getvalue())
+                + _ar_entry("data.tar.gz", data_buf.getvalue())
+            )
+            rec = build_glibc_image.extract_deb_into_rootfs(deb_path, rootfs)
+            count = build_glibc_image.initialize_dpkg_database(
+                rootfs,
+                [rec],
+                mirror="https://deb.debian.org/debian",
+                suite="trixie",
+                arch="amd64",
+                skip_packages=glibc_base.excluded_packages,
+            )
+            self.assertEqual(count, 1)
+            status_txt = (rootfs / "var/lib/dpkg/status").read_text(encoding="utf-8")
+            self.assertIn("Package: sample-tool\nStatus: install ok installed", status_txt)
+            self.assertIn("Depends: libc6 (>= 2.38)", status_txt)
+            self.assertNotIn("adduser", status_txt)
+            self.assertNotIn("systemd", status_txt)
+            self.assertIn("Conffiles:\n /etc/sample.conf ", status_txt)
+            list_txt = (rootfs / "var/lib/dpkg/info/sample-tool.list").read_text(encoding="utf-8")
+            self.assertIn("/usr/bin/sample-tool", list_txt)
+            sources_txt = (rootfs / "etc/apt/sources.list").read_text(encoding="utf-8")
+            self.assertIn("https://deb.debian.org/debian trixie main", sources_txt)
+            self.assertTrue((rootfs / "etc/apt/apt.conf.d/99-nilix.conf").is_file())
+            self.assertTrue((rootfs / "etc/apt/preferences.d/99-nilix-init.pref").is_file())
+
+            # 3. Verify BOTH `glibc-base` and `musl-base` ship block-aware `boot-script.sh`
+            #    that dispatches to display launchers when `nilix.gui=1` is enabled.
+            build_glibc_image._configure_glibc_rootfs(
+                rootfs,
+                "base",
+                "1.6.0-test",
+                "trixie",
+                uuid.UUID("11111111-2222-3333-4444-555555555555"),
+                uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                [],
+                skip_glib_schemas=True,
+                profile=glibc_base,
+            )
+            glibc_boot = (rootfs / "etc/nilix/boot-script.sh").read_text(encoding="utf-8")
+            self.assertIn("nilix.gui=1", glibc_boot)
+            self.assertIn("/usr/bin/start-weston-nilix", glibc_boot)
+            self.assertIn("_apt:", (rootfs / "etc/passwd").read_text(encoding="utf-8"))
+
+            musl_root = td / "musl-rootfs"
+            musl_dist = td / "dist"
+            (musl_dist / "sbin").mkdir(parents=True)
+            (musl_dist / "usr/bin").mkdir(parents=True)
+            for rel in (
+                "sbin/nilix-init",
+                "sbin/nilix-net",
+                "sbin/nilix-install",
+                "usr/bin/nilixctl",
+                "usr/bin/nilix-sh",
+                "usr/bin/nilix-run",
+            ):
+                (musl_dist / rel).write_bytes(b"#!/bin/sh\n")
+            fake_efi = td / "BOOTX64.EFI"
+            fake_kern = td / "kernel.elf"
+            fake_efi.write_bytes(b"efi")
+            fake_kern.write_bytes(b"kern")
+            musl_base = build_desktop_image.DISTRO_REGISTRY.resolve_preset("musl-base")
+            build_desktop_image.configure_edition_rootfs(
+                musl_root,
+                "base",
+                "1.6.0-test",
+                musl_dist,
+                fake_efi,
+                fake_kern,
+                uuid.UUID("11111111-2222-3333-4444-555555555555"),
+                uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                profile=musl_base,
+            )
+            musl_boot = (musl_root / "etc/nilix/boot-script.sh").read_text(encoding="utf-8")
+            self.assertIn("nilix.gui=1", musl_boot)
+            self.assertIn("/usr/bin/start-weston-nilix", musl_boot)
+            self.assertIn("/usr/bin/startx-nilix", musl_boot)
+
+        # 4. Verify display blocks ship their launcher scripts in managed_files for both substrates.
+        for preset_name, launcher in (
+            ("musl-wayland", "/usr/bin/start-weston-nilix"),
+            ("glibc-wayland", "/usr/bin/start-weston-nilix"),
+            ("musl-x11", "/usr/bin/startx-nilix"),
+            ("glibc-x11", "/usr/bin/startx-nilix"),
+            ("glibc-gnome", "/usr/bin/start-gnome-nilix"),
+            ("glibc-kde", "/usr/bin/start-kde-nilix"),
+        ):
+            prof = build_glibc_image.DISTRO_REGISTRY.resolve_preset(preset_name)
+            targets = {mf.target: mf for mf in prof.managed_files}
+            self.assertIn(launcher, targets, f"{preset_name} missing launcher {launcher}")
+            self.assertEqual(targets[launcher].mode, "0755")
+
 
 if __name__ == "__main__":
     unittest.main()

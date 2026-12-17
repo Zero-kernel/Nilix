@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+<menu id="root-menu" label="Nilix OS">
+  <item label="Terminal (XTerm)">
+    <action name="Execute"><command>xterm -title "Nilix Terminal" -e /bin/sh -l</command></action>
+  </item>
+  <item label="System Monitor (top)">
+    <action name="Execute"><command>xterm -title "Nilix Top" -e top</command></action>
+  </item>
+  <item label="System Info">
+    <action name="Execute"><command>xterm -title "Nilix System Info" -e /bin/sh -c "/usr/bin/nilix-fetch; exec /bin/sh -l"</command></action>
+  </item>
+  <separator />
+  <item label="Reconfigure Openbox">
+    <action name="Reconfigure" />
+  </item>
+  <item label="Exit X11 Session">
+    <action name="Exit"><prompt>no</prompt></action>
+  </item>
+</menu>
+</openbox_menu>

@@ -87,6 +87,26 @@ mode = "0644"
 strategy = "if-unmodified"
 substrates = ["musl-alpine-3.22"]
 
+[[files]]
+source = "overlays/display.wayland/usr/bin/start-weston-nilix"
+target = "/usr/bin/start-weston-nilix"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
+[[files]]
+source = "overlays/display.wayland/musl/usr/bin/start-weston-nilix"
+target = "/usr/bin/start-weston-nilix"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["musl-alpine-3.22"]
+
+[[files]]
+source = "overlays/display.wayland/etc/xdg/foot/foot.ini"
+target = "/etc/xdg/foot/foot.ini"
+mode = "0644"
+strategy = "if-unmodified"
+
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

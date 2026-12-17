@@ -1,0 +1,19 @@
+#!/bin/sh
+export HOME=/root
+export DISPLAY=:0
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/run/user/0
+mkdir -p /tmp/.X11-unix /var/log /var/cache/fontconfig "$XDG_RUNTIME_DIR"
+chmod 1777 /tmp/.X11-unix && chmod 0700 "$XDG_RUNTIME_DIR"
+rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+/usr/lib/xorg/Xorg :0 -config /etc/X11/xorg.conf -noreset -nolisten tcp -logfile /var/log/Xorg.0.log >/var/log/xorg-stdout.log 2>&1 &
+XPID=$!
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 40 ]; do sleep 0.2; i=$((i + 1)); done
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+    cat /var/log/Xorg.0.log 2>/dev/null || true
+    kill "$XPID" 2>/dev/null || true; exit 1
+fi
+echo "[nilix-glibc-desktop] X11 display :0 ready"
+/root/.xinitrc
+kill "$XPID" 2>/dev/null || true

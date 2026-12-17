@@ -241,6 +241,7 @@ class ResolvedProfile:
     extra_install: tuple[str, ...]
     profile_exclude: tuple[str, ...]
     system_section: dict[str, Any]
+    gui_confirm_grace_secs: int | None = None
 
     def with_extra_install(self, extra_pkgs: tuple[str, ...] | list[str]) -> ResolvedProfile:
         """Return a copy including additional `--extra-pkg` entries (respecting exclusions)."""
@@ -290,6 +291,7 @@ class ResolvedProfile:
             extra_install=new_extra,
             profile_exclude=self.profile_exclude,
             system_section=dict(self.system_section),
+            gui_confirm_grace_secs=self.gui_confirm_grace_secs,
         )
 
 
@@ -719,6 +721,9 @@ class DistroRegistry:
         confirm_mode = kernel_tbl.get("confirm_mode", "auto")
         if confirm_mode not in VALID_CONFIRM_MODES:
             raise ValueError(f"{config_path}: invalid kernel.confirm_mode {confirm_mode!r}")
+        gui_grace = kernel_tbl.get("gui_confirm_grace_secs")
+        if gui_grace is not None and (not _is_strict_int(gui_grace) or not (0 <= gui_grace <= 60)):
+            raise ValueError(f"{config_path}: kernel.gui_confirm_grace_secs must be integer 0..=60")
 
         sub_id = _require_str(us_tbl, "substrate", config_path)
         if sub_id not in self.substrates:
@@ -953,6 +958,7 @@ class DistroRegistry:
             extra_install=extra_install,
             profile_exclude=profile_exclude_tuple,
             system_section=dict(sys_tbl),
+            gui_confirm_grace_secs=gui_grace,
         )
 
     def validate_all(self) -> dict[str, ResolvedProfile]:
@@ -1021,6 +1027,12 @@ def render_system_toml(
             f"auto_rollback = {'true' if profile.auto_rollback else 'false'}",
             f"boot_tries = {profile.boot_tries}",
             f"confirm_mode = {json.dumps(profile.confirm_mode)}",
+        ]
+    )
+    if profile.gui_confirm_grace_secs is not None:
+        lines.append(f"gui_confirm_grace_secs = {profile.gui_confirm_grace_secs}")
+    lines.extend(
+        [
             "",
             "[userspace]",
             f"substrate = {json.dumps(profile.substrate.id)}",
