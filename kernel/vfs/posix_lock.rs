@@ -45,9 +45,9 @@ pub const SEEK_END: i16 = 2;
 pub const OFFSET_MAX: u64 = i64::MAX as u64;
 
 /// Hard upper bounds on concurrent locked inodes, ranges per inode, and active waiters.
-const MAX_LOCKED_INODES: usize = 4096;
-const MAX_RANGES_PER_INODE: usize = 1024;
-const MAX_ACTIVE_WAITERS: usize = 1024;
+const MAX_LOCKED_INODES: usize = 32_768;
+const MAX_RANGES_PER_INODE: usize = 16_384;
+const MAX_ACTIVE_WAITERS: usize = 8192;
 const MAX_DEADLOCK_VISITED: usize = 64;
 
 /// Exact Linux x86_64 `struct flock` ABI layout (32 bytes, 8-byte aligned).
@@ -336,11 +336,11 @@ impl PosixLockTable {
 
     fn register_waiter(&mut self, edge: WaitEdge) -> Result<(), SyscallError> {
         if self.waiters.len() >= MAX_ACTIVE_WAITERS {
-            return Err(SyscallError::ENOMEM);
+            return Err(SyscallError::ENOLCK);
         }
         self.waiters
             .try_push(edge)
-            .map_err(|_| SyscallError::ENOMEM)
+            .map_err(|_| SyscallError::ENOLCK)
     }
 
     fn unregister_waiter(&mut self, waiter_id: u64) {
@@ -372,7 +372,7 @@ impl PosixLockTable {
 
         let Some(inode_idx) = self.inodes.iter().position(|e| e.key == key) else {
             if self.inodes.len() >= MAX_LOCKED_INODES {
-                return Err(SyscallError::ENOMEM);
+                return Err(SyscallError::ENOLCK);
             }
             let mut ranges = AdmittedVec::new(HeapClass::Vfs);
             ranges
@@ -382,10 +382,10 @@ impl PosixLockTable {
                     start,
                     end,
                 })
-                .map_err(|_| SyscallError::ENOMEM)?;
+                .map_err(|_| SyscallError::ENOLCK)?;
             self.inodes
                 .try_push(InodeLockState { key, ranges })
-                .map_err(|_| SyscallError::ENOMEM)?;
+                .map_err(|_| SyscallError::ENOLCK)?;
             if matches!(owner, LockOwner::Process(_)) {
                 self.process_lock_count += 1;
             }
@@ -426,13 +426,13 @@ impl PosixLockTable {
         let remnants = usize::from(has_left_remnant) + usize::from(has_right_remnant);
         let extra_needed = (remnants + 1).saturating_sub(overlap_count);
         if cur_len + extra_needed > MAX_RANGES_PER_INODE {
-            return Err(SyscallError::ENOMEM);
+            return Err(SyscallError::ENOLCK);
         }
         if extra_needed > 0 {
             self.inodes[inode_idx]
                 .ranges
                 .try_reserve(extra_needed)
-                .map_err(|_| SyscallError::ENOMEM)?;
+                .map_err(|_| SyscallError::ENOLCK)?;
         }
 
         let state = &mut self.inodes[inode_idx];
@@ -542,12 +542,12 @@ impl PosixLockTable {
             .any(|r| r.owner == owner && r.start < start && r.end > end);
         if needs_split {
             if self.inodes[inode_idx].ranges.len() + 1 > MAX_RANGES_PER_INODE {
-                return Err(SyscallError::ENOMEM);
+                return Err(SyscallError::ENOLCK);
             }
             self.inodes[inode_idx]
                 .ranges
                 .try_reserve(1)
-                .map_err(|_| SyscallError::ENOMEM)?;
+                .map_err(|_| SyscallError::ENOLCK)?;
         }
 
         let state = &mut self.inodes[inode_idx];

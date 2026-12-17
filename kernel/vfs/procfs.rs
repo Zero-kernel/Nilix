@@ -375,6 +375,17 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysFsEpollDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysFsDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("epoll")?,
+                attached: true,
+            }));
+        }
         if inode.as_any().is::<ProcSysNetDirInode>() {
             let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
                 fs_id: self.fs_id,
@@ -517,6 +528,9 @@ impl FileSystem for ProcFs {
         }
         if let Some(ino_dir) = parent.as_any().downcast_ref::<ProcSysFsInotifyDirInode>() {
             return ino_dir.lookup_child(name);
+        }
+        if let Some(epoll_dir) = parent.as_any().downcast_ref::<ProcSysFsEpollDirInode>() {
+            return epoll_dir.lookup_child(name);
         }
         if let Some(net_sys) = parent.as_any().downcast_ref::<ProcSysNetDirInode>() {
             return net_sys.lookup_child(name);
@@ -4946,6 +4960,114 @@ impl Inode for ProcRandomUuidInode {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InotifySysctlKind {
+    MaxUserWatches,
+    MaxUserInstances,
+    MaxQueuedEvents,
+}
+
+/// Live root-writable `/proc/sys/fs/inotify/*` sysctl inode wired directly to
+/// `kernel_core::fs_notify`.
+struct ProcSysFsInotifyTunInode {
+    fs_id: u64,
+    ino: u64,
+    kind: InotifySysctlKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysFsInotifyTunInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let val = match self.kind {
+            InotifySysctlKind::MaxUserWatches => kernel_core::fs_notify::inotify_max_user_watches(),
+            InotifySysctlKind::MaxUserInstances => {
+                kernel_core::fs_notify::inotify_max_user_instances()
+            }
+            InotifySysctlKind::MaxQueuedEvents => {
+                kernel_core::fs_notify::inotify_max_queued_events()
+            }
+        };
+        let content = try_format_content(format_args!("{}\n", val))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: usize = text.parse().map_err(|_| FsError::Invalid)?;
+        let res = match self.kind {
+            InotifySysctlKind::MaxUserWatches => {
+                kernel_core::fs_notify::set_inotify_max_user_watches(val)
+            }
+            InotifySysctlKind::MaxUserInstances => {
+                kernel_core::fs_notify::set_inotify_max_user_instances(val)
+            }
+            InotifySysctlKind::MaxQueuedEvents => {
+                kernel_core::fs_notify::set_inotify_max_queued_events(val)
+            }
+        };
+        res.map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 struct ProcSysFsInotifyDirInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -4954,22 +5076,22 @@ struct ProcSysFsInotifyDirInode {
 impl ProcSysFsInotifyDirInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         match name {
-            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcSysFsInotifyTunInode {
                 fs_id: self.fs_id,
                 ino: 50,
-                content: "65536\n",
+                kind: InotifySysctlKind::MaxUserWatches,
                 _heap_charge: Some(charge),
             })?),
-            "max_user_instances" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "max_user_instances" => Ok(try_new_procfs_arc(|charge| ProcSysFsInotifyTunInode {
                 fs_id: self.fs_id,
                 ino: 51,
-                content: "128\n",
+                kind: InotifySysctlKind::MaxUserInstances,
                 _heap_charge: Some(charge),
             })?),
-            "max_queued_events" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "max_queued_events" => Ok(try_new_procfs_arc(|charge| ProcSysFsInotifyTunInode {
                 fs_id: self.fs_id,
                 ino: 52,
-                content: "16384\n",
+                kind: InotifySysctlKind::MaxQueuedEvents,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -6893,6 +7015,157 @@ impl Inode for ProcKexecLoadedInode {
     }
 }
 
+/// Read-only live dynamic `usize` sysctl inode under `/proc/sys/fs/*`.
+struct ProcSysFsDynamicUsizeInode {
+    fs_id: u64,
+    ino: u64,
+    getter: fn() -> usize,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysFsDynamicUsizeInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o444),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = try_format_content(format_args!("{}\n", (self.getter)()))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/fs/epoll` directory inode (inode 81).
+struct ProcSysFsEpollDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl ProcSysFsEpollDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        match name {
+            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcSysFsDynamicUsizeInode {
+                fs_id: self.fs_id,
+                ino: 82,
+                getter: kernel_core::epoll::runtime_epoll_max_watches,
+                _heap_charge: Some(charge),
+            })?),
+            _ => Err(FsError::NotFound),
+        }
+    }
+}
+
+impl Inode for ProcSysFsEpollDirInode {
+    fn ino(&self) -> u64 {
+        81
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 81,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name("max_user_watches")?,
+                    ino: 82,
+                    file_type: FileType::Regular,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+fn proc_fs_nr_open() -> usize {
+    kernel_core::process::MAX_FD as usize
+}
+
 /// `/proc/sys/fs` directory inode (inode 16).
 struct ProcSysFsDirInode {
     fs_id: u64,
@@ -6906,19 +7179,30 @@ impl ProcSysFsDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            // Linux 7.x `fs.file-max` defaults to `LONG_MAX` (9223372036854775807).
             "file-max" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
                 fs_id: self.fs_id,
                 ino: 47,
-                content: "65536\n",
+                content: "9223372036854775807\n",
                 _heap_charge: Some(charge),
             })?),
-            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcSysFsDynamicUsizeInode {
                 fs_id: self.fs_id,
                 ino: 48,
-                content: "4096\n",
+                getter: proc_fs_nr_open,
+                _heap_charge: Some(charge),
+            })?),
+            "pipe-max-size" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: 83,
+                content: "1048576\n",
                 _heap_charge: Some(charge),
             })?),
             "inotify" => Ok(try_new_procfs_arc(|charge| ProcSysFsInotifyDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
+            "epoll" => Ok(try_new_procfs_arc(|charge| ProcSysFsEpollDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
@@ -6971,11 +7255,13 @@ impl Inode for ProcSysFsDirInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let entries: [(&str, u64, FileType); 4] = [
+        let entries: [(&str, u64, FileType); 6] = [
             ("binfmt_misc", 17, FileType::Directory),
             ("file-max", 47, FileType::Regular),
             ("nr_open", 48, FileType::Regular),
+            ("pipe-max-size", 83, FileType::Regular),
             ("inotify", 49, FileType::Directory),
+            ("epoll", 81, FileType::Directory),
         ];
         if let Some(&(name, ino, file_type)) = entries.get(offset) {
             return Ok(Some((
@@ -9952,14 +10238,38 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
     out.write_char('\n')
 }
 
-/// Maximum number of mmap entries to emit in /proc/[pid]/maps.
-/// Prevents kernel OOM when a process has 100K+ mmap regions.
+/// Maximum number of mmap entries to emit in `/proc/[pid]/maps` & `smaps`
+/// (scales from 2048 at 1x up to 65_536 on multi-GiB guests).
 const MAX_MAPS_ENTRIES: usize = 2048;
+const MAX_MAPS_ENTRIES_CEILING: usize = 65_536;
 
-/// Maximum byte budget for /proc/[pid]/maps output.
-/// 192 KiB covers large desktop/browser processes (~2000 VMAs) while keeping
-/// procfs heap usage strictly bounded.
+/// Maximum byte budget for `/proc/[pid]/maps` output (192 KiB at 1x, up to 2 MiB scaled).
 const MAX_MAPS_OUTPUT: usize = 192 * 1024;
+const MAX_MAPS_OUTPUT_CEILING: usize = 2 * 1024 * 1024;
+
+/// Maximum byte budget for `/proc/[pid]/smaps` output (128 KiB at 1x, up to 2 MiB scaled).
+const MAX_SMAPS_OUTPUT_CEILING: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn runtime_max_maps_entries() -> usize {
+    MAX_MAPS_ENTRIES
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(MAX_MAPS_ENTRIES_CEILING)
+}
+
+#[inline]
+fn runtime_max_maps_output() -> usize {
+    MAX_MAPS_OUTPUT
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(MAX_MAPS_OUTPUT_CEILING)
+}
+
+#[inline]
+fn runtime_max_smaps_output() -> usize {
+    MAX_SMAPS_OUTPUT
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(MAX_SMAPS_OUTPUT_CEILING)
+}
 
 /// Reserved tail budget inside `MAX_MAPS_OUTPUT` so the `[stack]` VMA is
 /// always emitted even when a process exceeds the mmap entry budget.
@@ -10010,6 +10320,8 @@ fn snapshot_user_stack_range(
 /// to prevent kernel OOM from processes with many mmap regions. When the
 /// budget is exceeded, a `... (truncated)\n` marker is appended.
 fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
+    let max_entries = runtime_max_maps_entries();
+    let max_output = runtime_max_maps_output();
     // Snapshot mmap_regions and stack bounds atomically inside `authorize_proc_ptrace_read`
     // under the target PCB lock, then drop all locks before string formatting.
     let (regions, stack_range) = authorize_proc_ptrace_read(identity, |proc| {
@@ -10017,12 +10329,12 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         // D2 Phase 2: mmap_regions values are MmapEntry; snapshot the raw
         // packed word so the downstream formatting (len/flags decode) is
         // unchanged.
-        let count = mm.mmap_regions.len().min(MAX_MAPS_ENTRIES);
+        let count = mm.mmap_regions.len().min(max_entries);
         let mut regions = AdmittedVec::new(HeapClass::Procfs);
         regions
             .try_reserve_exact(count)
             .map_err(|_| FsError::NoMem)?;
-        for (&start, &entry) in mm.mmap_regions.iter().take(MAX_MAPS_ENTRIES) {
+        for (&start, &entry) in mm.mmap_regions.iter().take(max_entries) {
             let file_meta = mm
                 .file_regions
                 .get(&start)
@@ -10039,16 +10351,23 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         Ok::<_, FsError>((regions, stack))
     })??;
 
+    // Reserve proportionally to actual VMA count instead of eagerly reserving
+    // `max_output` so 1x `HeapClass::Procfs` (512 KiB) never OOMs on small reads.
+    let initial_cap = regions
+        .len()
+        .saturating_mul(80)
+        .saturating_add(256)
+        .min(max_output + 128);
     let mut result = AdmittedString::new(HeapClass::Procfs);
     result
-        .try_reserve(MAX_MAPS_OUTPUT + 128)
+        .try_reserve(initial_cap)
         .map_err(|_| FsError::NoMem)?;
     let mut entries = 0usize;
     let mut truncated = false;
-    let mmap_budget = MAX_MAPS_OUTPUT.saturating_sub(MAPS_STACK_RESERVE);
+    let mmap_budget = max_output.saturating_sub(MAPS_STACK_RESERVE);
 
     for &(start, size, file_meta) in &regions {
-        if entries >= MAX_MAPS_ENTRIES || result.len() > mmap_budget {
+        if entries >= max_entries || result.len() > mmap_budget {
             truncated = true;
             break;
         }
@@ -10093,7 +10412,7 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             stack_bottom, stack_top
         )
         .map_err(|_| FsError::NoMem)?;
-        if result.len() > MAX_MAPS_OUTPUT {
+        if result.len() > max_output {
             result.truncate(before);
             truncated = true;
         }
@@ -10233,14 +10552,16 @@ fn write_vm_flags(
 /// Generate `/proc/[pid]/smaps` content in Linux format, authorized via
 /// `PTRACE_MODE_READ_FSCREDS` + LSM `hook_ptrace(..., READ)`.
 fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
+    let max_entries = runtime_max_maps_entries();
+    let max_smaps_output = runtime_max_smaps_output();
     let (regions, user_stack) = authorize_proc_ptrace_read(identity, |proc| {
         let mm = proc.mm.lock();
-        let count = mm.mmap_regions.len().min(MAX_MAPS_ENTRIES);
+        let count = mm.mmap_regions.len().min(max_entries);
         let mut regions = AdmittedVec::new(HeapClass::Procfs);
         regions
             .try_reserve_exact(count)
             .map_err(|_| FsError::NoMem)?;
-        for (&start, &entry) in mm.mmap_regions.iter().take(MAX_MAPS_ENTRIES) {
+        for (&start, &entry) in mm.mmap_regions.iter().take(max_entries) {
             let file_meta = mm
                 .file_regions
                 .get(&start)
@@ -10340,7 +10661,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     };
 
     for &(start, raw, file_meta, madv_flags) in &regions {
-        if entries >= MAX_MAPS_ENTRIES || result.len() > MAX_SMAPS_OUTPUT {
+        if entries >= max_entries || result.len() > max_smaps_output {
             truncated = true;
             break;
         }
@@ -10361,7 +10682,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             file_meta,
             None,
         )?;
-        if result.len() > MAX_SMAPS_OUTPUT {
+        if result.len() > max_smaps_output {
             result.truncate(before);
             truncated = true;
             break;
@@ -10371,7 +10692,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
 
     if !truncated {
         if let Some((stack_bottom, stack_top)) = user_stack {
-            if entries < MAX_MAPS_ENTRIES {
+            if entries < max_entries {
                 let before = result.len();
                 emit_smaps_entry(
                     &mut result,
@@ -10384,7 +10705,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                     None,
                     Some("[stack]"),
                 )?;
-                if result.len() > MAX_SMAPS_OUTPUT {
+                if result.len() > max_smaps_output {
                     result.truncate(before);
                     truncated = true;
                 }
@@ -12351,5 +12672,67 @@ mod thread_listing_tests {
             !text.contains("avx512"),
             "cpuinfo must not advertise unenabled AVX-512 bits"
         );
+    }
+
+    #[test]
+    fn procfs_sys_fs_linux7_limits_and_live_inotify_tunables() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let proc_fs = ProcFs::try_new().expect("create procfs");
+        let root = proc_fs.root_inode();
+        let sys = proc_fs.lookup(&root, "sys").expect("/proc/sys");
+        let fs_dir = proc_fs.lookup(&sys, "fs").expect("/proc/sys/fs");
+
+        let file_max = proc_fs.lookup(&fs_dir, "file-max").expect("file-max");
+        assert_eq!(read_all(&file_max).trim(), "9223372036854775807");
+
+        let nr_open = proc_fs.lookup(&fs_dir, "nr_open").expect("nr_open");
+        assert_eq!(
+            read_all(&nr_open).trim().parse::<i32>().expect("nr_open"),
+            kernel_core::process::MAX_FD
+        );
+
+        let pipe_max = proc_fs
+            .lookup(&fs_dir, "pipe-max-size")
+            .expect("pipe-max-size");
+        assert_ne!(
+            pipe_max.ino(),
+            PROC_SOFTIRQS_INO,
+            "pipe-max-size inode must not collide with /proc/softirqs"
+        );
+        assert_eq!(read_all(&pipe_max).trim(), "1048576");
+
+        let epoll_dir = proc_fs
+            .lookup(&fs_dir, "epoll")
+            .expect("/proc/sys/fs/epoll");
+        let epoll_watches = proc_fs
+            .lookup(&epoll_dir, "max_user_watches")
+            .expect("epoll max_user_watches");
+        assert_eq!(
+            read_all(&epoll_watches)
+                .trim()
+                .parse::<usize>()
+                .expect("epoll watches"),
+            kernel_core::epoll::runtime_epoll_max_watches()
+        );
+
+        let inotify_dir = proc_fs
+            .lookup(&fs_dir, "inotify")
+            .expect("/proc/sys/fs/inotify");
+        let max_watches = proc_fs
+            .lookup(&inotify_dir, "max_user_watches")
+            .expect("inotify max_user_watches");
+        let orig = kernel_core::fs_notify::inotify_max_user_watches();
+        assert_eq!(
+            read_all(&max_watches)
+                .trim()
+                .parse::<usize>()
+                .expect("inotify watches"),
+            orig
+        );
+        // Live update via atomic setter reflects immediately on readback.
+        kernel_core::fs_notify::set_inotify_max_user_watches(131_072).expect("set watches");
+        assert_eq!(read_all(&max_watches).trim(), "131072");
+        kernel_core::fs_notify::set_inotify_max_user_watches(orig).expect("restore watches");
     }
 }

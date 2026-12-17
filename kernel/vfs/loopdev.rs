@@ -25,7 +25,7 @@ use crate::traits::FileHandle;
 use crate::types::{FileType, FsError};
 
 /// Maximum number of loop devices (`/dev/loop0`..`/dev/loop15`).
-pub const MAX_LOOP_DEVICES: usize = 16;
+pub const MAX_LOOP_DEVICES: usize = 64;
 
 /// Number of loop devices pre-created at boot (`/dev/loop0`..`/dev/loop3`).
 pub const DEFAULT_BOOT_LOOP_DEVICES: u32 = 4;

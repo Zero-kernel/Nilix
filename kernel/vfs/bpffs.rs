@@ -67,7 +67,7 @@ use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, St
 pub const BPF_FS_MAGIC: u64 = 0xcafe_4a11;
 
 /// Maximum pinned entries/subdirectories per bpffs directory.
-const MAX_BPFFS_DIR_ENTRIES: usize = 256;
+const MAX_BPFFS_DIR_ENTRIES: usize = 4096;
 /// Maximum nested subdirectory depth inside bpffs (root = 0).
 const MAX_BPFFS_DEPTH: u8 = 16;
 

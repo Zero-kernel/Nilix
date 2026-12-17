@@ -35,8 +35,8 @@ use spin::Mutex;
 // Constants & POSIX / Linux ABI Definitions
 // ============================================================================
 
-/// Maximum number of simultaneously active PTY pairs.
-pub const MAX_PTYS: usize = 64;
+/// Maximum number of simultaneously active PTY pairs (Linux 7.x `dev.pty.max`-aligned).
+pub const MAX_PTYS: usize = 1024;
 
 /// Capacity (bytes) of each PTY queue (slave input, canonical edit, master input).
 pub const PTY_QUEUE_CAP: usize = 4096;
@@ -1801,14 +1801,22 @@ pub fn set_slave_attrs(
     Ok(())
 }
 
-/// Allocation-free snapshot of active PTY indices for `devpts` `readdir`.
-pub fn list_active_ptys(out: &mut [u32; MAX_PTYS]) -> usize {
+/// Allocation-free O(1)-stack lookup of the `offset`-th active PTY index for `devpts` `readdir`.
+pub fn nth_active_pty(offset: usize) -> Option<u32> {
+    let reg = PTY_REGISTRY.lock();
+    reg.iter().flatten().nth(offset).map(|slot| slot.index)
+}
+
+/// Allocation-free snapshot of active PTY indices into caller-provided buffer.
+pub fn list_active_ptys(out: &mut [u32]) -> usize {
     let reg = PTY_REGISTRY.lock();
     let mut count = 0usize;
     for slot in reg.iter().flatten() {
         if count < out.len() {
             out[count] = slot.index;
             count += 1;
+        } else {
+            break;
         }
     }
     count
@@ -1877,41 +1885,46 @@ pub fn release_session_ctty(sid: ProcessId) {
     if ACTIVE_PTY_SESSIONS.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut pairs: [Option<Arc<PtyPair>>; MAX_PTYS] = [NONE_PTY; MAX_PTYS];
-    let mut count = 0usize;
-    {
-        let reg = PTY_REGISTRY.lock();
-        for slot in reg.iter().flatten() {
-            if count < pairs.len() {
-                pairs[count] = Some(Arc::clone(slot));
-                count += 1;
+    const BATCH: usize = 32;
+    let mut cursor = 0usize;
+    while cursor < MAX_PTYS {
+        let mut pairs: [Option<Arc<PtyPair>>; BATCH] = [NONE_PTY; BATCH];
+        let mut count = 0usize;
+        {
+            let reg = PTY_REGISTRY.lock();
+            while cursor < MAX_PTYS && count < BATCH {
+                if let Some(slot) = &reg[cursor] {
+                    pairs[count] = Some(Arc::clone(slot));
+                    count += 1;
+                }
+                cursor += 1;
             }
         }
-    }
-    for slot in &mut pairs[..count] {
-        if let Some(pair) = slot.take() {
-            let gen = pair.generation;
-            let (was_owner, old_fg) = {
-                let mut st = pair.inner.lock();
-                if st.session_sid == Some(sid) {
-                    let fg = st.fg_pgid;
-                    st.session_sid = None;
-                    st.fg_pgid = 0;
-                    let _ = ACTIVE_PTY_SESSIONS.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |v| Some(v.saturating_sub(1)),
-                    );
-                    (true, fg)
-                } else {
-                    (false, 0)
-                }
-            };
-            if was_owner {
-                crate::process::clear_session_ctty(sid, gen);
-                if old_fg != 0 {
-                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
-                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+        for slot in &mut pairs[..count] {
+            if let Some(pair) = slot.take() {
+                let gen = pair.generation;
+                let (was_owner, old_fg) = {
+                    let mut st = pair.inner.lock();
+                    if st.session_sid == Some(sid) {
+                        let fg = st.fg_pgid;
+                        st.session_sid = None;
+                        st.fg_pgid = 0;
+                        let _ = ACTIVE_PTY_SESSIONS.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                        (true, fg)
+                    } else {
+                        (false, 0)
+                    }
+                };
+                if was_owner {
+                    crate::process::clear_session_ctty(sid, gen);
+                    if old_fg != 0 {
+                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
+                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+                    }
                 }
             }
         }
@@ -1927,47 +1940,52 @@ pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
     if ACTIVE_PTY_SESSIONS.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let mut pairs: [Option<Arc<PtyPair>>; MAX_PTYS] = [NONE_PTY; MAX_PTYS];
-    let mut count = 0usize;
-    {
-        let reg = PTY_REGISTRY.lock();
-        for slot in reg.iter().flatten() {
-            if count < pairs.len() {
-                pairs[count] = Some(Arc::clone(slot));
-                count += 1;
+    const BATCH: usize = 32;
+    let mut cursor = 0usize;
+    let mut hung_any = false;
+    while cursor < MAX_PTYS {
+        let mut pairs: [Option<Arc<PtyPair>>; BATCH] = [NONE_PTY; BATCH];
+        let mut count = 0usize;
+        {
+            let reg = PTY_REGISTRY.lock();
+            while cursor < MAX_PTYS && count < BATCH {
+                if let Some(slot) = &reg[cursor] {
+                    pairs[count] = Some(Arc::clone(slot));
+                    count += 1;
+                }
+                cursor += 1;
             }
         }
-    }
-    let mut hung_any = false;
-    for slot in &mut pairs[..count] {
-        if let Some(pair) = slot.take() {
-            let gen = pair.generation;
-            let (was_owner, old_fg) = {
-                let mut st = pair.inner.lock();
-                if st.session_sid == Some(sid) {
-                    let fg = st.fg_pgid;
-                    st.hungup = true;
-                    st.session_sid = None;
-                    st.fg_pgid = 0;
-                    st.discipline.flush_input();
-                    st.discipline.flush_output();
-                    let _ = ACTIVE_PTY_SESSIONS.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |v| Some(v.saturating_sub(1)),
-                    );
-                    (true, fg)
-                } else {
-                    (false, 0)
-                }
-            };
-            if was_owner {
-                hung_any = true;
-                pair.wake_all_endpoints();
-                crate::process::clear_session_ctty(sid, gen);
-                if old_fg != 0 {
-                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
-                    crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+        for slot in &mut pairs[..count] {
+            if let Some(pair) = slot.take() {
+                let gen = pair.generation;
+                let (was_owner, old_fg) = {
+                    let mut st = pair.inner.lock();
+                    if st.session_sid == Some(sid) {
+                        let fg = st.fg_pgid;
+                        st.hungup = true;
+                        st.session_sid = None;
+                        st.fg_pgid = 0;
+                        st.discipline.flush_input();
+                        st.discipline.flush_output();
+                        let _ = ACTIVE_PTY_SESSIONS.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                        (true, fg)
+                    } else {
+                        (false, 0)
+                    }
+                };
+                if was_owner {
+                    hung_any = true;
+                    pair.wake_all_endpoints();
+                    crate::process::clear_session_ctty(sid, gen);
+                    if old_fg != 0 {
+                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
+                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+                    }
                 }
             }
         }

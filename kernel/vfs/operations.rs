@@ -2514,8 +2514,8 @@ impl Vfs {
                 let mut root_mode: u32 = if fs_name == "tmpfs" { 0o1777 } else { 0o755 };
                 let mut root_uid: u32 = context.fsuid;
                 let mut root_gid: u32 = context.fsgid;
-                let mut max_bytes: usize = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES;
-                let mut max_inodes: u64 = crate::ramfs::DEFAULT_TMPFS_MAX_INODES;
+                let mut max_bytes: Option<usize> = None;
+                let mut max_inodes: Option<u64> = None;
                 if let Some(opts) = non_empty_data {
                     for tok in opts.split(',').filter(|t| !t.is_empty()) {
                         if let Some(val) = tok.strip_prefix("mode=") {
@@ -2559,8 +2559,8 @@ impl Vfs {
                                 if pct > 100 {
                                     return Err(SyscallError::EINVAL);
                                 }
-                                let pool = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES.saturating_mul(2);
-                                max_bytes = if pct == 0 {
+                                let pool = crate::ramfs::runtime_tmpfs_percent_base_bytes();
+                                max_bytes = Some(if pct == 0 {
                                     pool
                                 } else {
                                     let raw = pool
@@ -2568,7 +2568,7 @@ impl Vfs {
                                         .map(|v| v / 100)
                                         .ok_or(SyscallError::EINVAL)?;
                                     raw.div_ceil(4096).saturating_mul(4096)
-                                };
+                                });
                             } else {
                                 let (num_str, mult): (&str, usize) = match val.as_bytes().last() {
                                     Some(b'k' | b'K') => (&val[..val.len() - 1], 1024),
@@ -2586,14 +2586,16 @@ impl Vfs {
                                 if raw == 0 {
                                     // Linux tmpfs: size=0 disables per-mount size cap
                                     // (still bounded by global RamFS memory budget).
-                                    max_bytes = 0;
+                                    max_bytes = Some(0);
                                 } else {
                                     let bytes =
                                         raw.checked_mul(mult).ok_or(SyscallError::EINVAL)?;
-                                    max_bytes = bytes
-                                        .checked_add(4095)
-                                        .map(|b| b & !4095)
-                                        .ok_or(SyscallError::EINVAL)?;
+                                    max_bytes = Some(
+                                        bytes
+                                            .checked_add(4095)
+                                            .map(|b| b & !4095)
+                                            .ok_or(SyscallError::EINVAL)?,
+                                    );
                                 }
                             }
                         } else if fs_name == "tmpfs" && tok.starts_with("nr_inodes=") {
@@ -2612,7 +2614,7 @@ impl Vfs {
                             }
                             let raw = num_str.parse::<u64>().map_err(|_| SyscallError::EINVAL)?;
                             // Linux tmpfs: nr_inodes=0 means unlimited inodes (passed through as Some(0)).
-                            max_inodes = raw.checked_mul(mult).ok_or(SyscallError::EINVAL)?;
+                            max_inodes = Some(raw.checked_mul(mult).ok_or(SyscallError::EINVAL)?);
                         } else if tok == "ro" {
                             mount_flags |= MS_RDONLY;
                         } else if tok == "rw" {
@@ -2650,11 +2652,7 @@ impl Vfs {
                 }
                 if fs_name == "tmpfs" {
                     crate::ramfs::RamFs::try_new_tmpfs_with_options(
-                        root_mode,
-                        root_uid,
-                        root_gid,
-                        Some(max_bytes),
-                        Some(max_inodes),
+                        root_mode, root_uid, root_gid, max_bytes, max_inodes,
                     )
                     .map_err(crate::manager::fs_error_to_syscall)?
                 } else {
@@ -9143,8 +9141,8 @@ impl Vfs {
                                             if pct > 100 {
                                                 return Err(FsError::Invalid);
                                             }
-                                            let pool = crate::ramfs::DEFAULT_TMPFS_MAX_BYTES
-                                                .saturating_mul(2);
+                                            let pool =
+                                                crate::ramfs::runtime_tmpfs_percent_base_bytes();
                                             max_bytes = Some(if pct == 0 {
                                                 pool
                                             } else {

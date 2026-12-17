@@ -20,10 +20,18 @@ pub const XATTR_NAME_MAX: usize = 255;
 pub const XATTR_SIZE_MAX: usize = 65_536;
 /// Linux `XATTR_LIST_MAX` (64 KiB total list buffer).
 pub const XATTR_LIST_MAX: usize = 65_536;
-/// Maximum distinct xattrs per inode (DoS cap).
-const MAX_XATTRS_PER_INODE: usize = 64;
-/// Global xattr payload budget across all inodes (2 MiB).
+/// Maximum distinct xattrs per inode (Linux 7.x-aligned DoS cap).
+const MAX_XATTRS_PER_INODE: usize = 512;
+/// Global xattr payload budget baseline at 1x scale (2 MiB, scales up to 32 MiB with RAM).
 const MAX_TOTAL_XATTR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_XATTR_BYTES_CEILING: usize = 32 * 1024 * 1024;
+
+#[inline]
+fn runtime_max_total_xattr_bytes() -> usize {
+    MAX_TOTAL_XATTR_BYTES
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(MAX_TOTAL_XATTR_BYTES_CEILING)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XattrNamespace {
@@ -247,7 +255,7 @@ pub fn store_setxattr(
                 }
                 let old_len = existing.len();
                 let delta = value.len().saturating_sub(old_len);
-                if total_bytes.saturating_add(delta) > MAX_TOTAL_XATTR_BYTES {
+                if total_bytes.saturating_add(delta) > runtime_max_total_xattr_bytes() {
                     return Err(SyscallError::ENOSPC);
                 }
                 if old_len == value.len() {
@@ -267,7 +275,7 @@ pub fn store_setxattr(
             return Err(SyscallError::ENODATA);
         }
         let add_bytes = name.len().saturating_add(value.len());
-        if store.total_bytes.saturating_add(add_bytes) > MAX_TOTAL_XATTR_BYTES {
+        if store.total_bytes.saturating_add(add_bytes) > runtime_max_total_xattr_bytes() {
             return Err(SyscallError::ENOSPC);
         }
         if let Some(inode_map) = store.inodes.get(&(fs_id, ino)) {

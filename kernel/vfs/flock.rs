@@ -26,8 +26,8 @@ pub const LOCK_UN: i32 = 8;
 
 /// Hard upper bounds on concurrent locked inodes and shared owners per inode
 /// (in addition to `HeapClass::Vfs` byte admission).
-const MAX_FLOCK_INODES: usize = 4096;
-const MAX_FLOCK_OWNERS_PER_INODE: usize = 1024;
+const MAX_FLOCK_INODES: usize = 32_768;
+const MAX_FLOCK_OWNERS_PER_INODE: usize = 16_384;
 
 /// Uniquely identifies an inode across mounted filesystems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,7 +142,7 @@ impl FlockTable {
                         });
                     }
                     if state.owner_count() >= MAX_FLOCK_OWNERS_PER_INODE {
-                        return Err(SyscallError::ENOMEM);
+                        return Err(SyscallError::ENOLCK);
                     }
                     state
                         .extra_owners
@@ -184,7 +184,7 @@ impl FlockTable {
             }
         } else {
             if self.entries.len() >= MAX_FLOCK_INODES {
-                return Err(SyscallError::ENOMEM);
+                return Err(SyscallError::ENOLCK);
             }
             self.entries
                 .try_push(InodeFlockState {

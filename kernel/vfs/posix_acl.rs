@@ -18,8 +18,8 @@ pub const XATTR_NAME_POSIX_ACL_DEFAULT: &str = "system.posix_acl_default";
 
 /// Linux `POSIX_ACL_XATTR_VERSION`.
 pub const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
-/// Maximum entries allowed in a single ACL blob (matches Linux `POSIX_ACL_XATTR_MAX`).
-pub const POSIX_ACL_MAX_ENTRIES: usize = 32;
+/// Maximum entries allowed in a single ACL blob (Linux 7.x-aligned cap).
+pub const POSIX_ACL_MAX_ENTRIES: usize = 512;
 
 /// POSIX ACL entry tag values (`include/uapi/linux/posix_acl.h`).
 pub const ACL_USER_OBJ: u16 = 0x01;

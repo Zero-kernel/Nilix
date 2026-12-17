@@ -37,7 +37,7 @@ use mm::{arc_charge_bytes, try_reserve_heap, AdmittedString, AdmittedVec, HeapCh
 use spin::Mutex;
 
 /// Maximum tracked named cgroup directory mappings (`parent_id -> (child_id, name)`).
-const MAX_CGROUP_NAMES: usize = 256;
+const MAX_CGROUP_NAMES: usize = 4096;
 
 static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
     Mutex::new(AdmittedVec::new(HeapClass::Cgroup));

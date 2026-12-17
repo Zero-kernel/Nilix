@@ -1847,6 +1847,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         },
     );
 
+    // Scale DRM live dumb-buffer quota to 50% of managed physical RAM on multi-GiB guests.
+    if let Some(stats) = mm::buddy_allocator::get_allocator_stats() {
+        let managed_bytes =
+            (stats.total_pages.saturating_sub(stats.reserved_pages) as u64).saturating_mul(4096);
+        drivers::drm_virtio_gpu::set_runtime_max_live_dumb_bytes(managed_bytes / 2);
+    }
+
     // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
     let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
     if let Some((b, d, f)) = drm_report.pci_bdf {
