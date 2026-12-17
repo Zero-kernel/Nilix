@@ -2112,19 +2112,32 @@ impl Scheduler {
                     if kernel_core::steal_hint::hint().queue_cpu(pid) != Some(cpu) {
                         continue;
                     }
-                    if let Some(Some(pcb)) = process::try_get_process(pid) {
-                        let res = eval_candidate(pid, &pcb, true);
-                        if matches!(
-                            res,
-                            Ok(())
-                                | Err(SelectReject::Skipped)
-                                | Err(SelectReject::PcbContended)
-                                | Err(SelectReject::CpusetUnavailable)
-                        ) && live_wake_hint_len < live_wake_hints.len()
-                        {
-                            live_wake_hints[live_wake_hint_len] = pid;
-                            live_wake_hint_len += 1;
+                    match process::try_get_process(pid) {
+                        Some(Some(pcb)) => {
+                            let res = eval_candidate(pid, &pcb, true);
+                            if matches!(
+                                res,
+                                Ok(())
+                                    | Err(SelectReject::Skipped)
+                                    | Err(SelectReject::PcbContended)
+                                    | Err(SelectReject::CpusetUnavailable)
+                            ) && live_wake_hint_len < live_wake_hints.len()
+                            {
+                                live_wake_hints[live_wake_hint_len] = pid;
+                                live_wake_hint_len += 1;
+                            }
                         }
+                        None => {
+                            // Transient `PROCESS_TABLE` write-lock contention:
+                            // preserve the drained wake hint and mark the scan
+                            // inconclusive so it is retried on the next pass.
+                            transient_reject = true;
+                            if live_wake_hint_len < live_wake_hints.len() {
+                                live_wake_hints[live_wake_hint_len] = pid;
+                                live_wake_hint_len += 1;
+                            }
+                        }
+                        Some(None) => {}
                     }
                 }
             }
@@ -5032,6 +5045,11 @@ impl Scheduler {
         let force_idle_for_drain = old_needs_drain || disallowed_drain_handoff;
         let candidate_deferred = force_idle_for_drain && selection.candidate.is_some();
         let candidate = if force_idle_for_drain {
+            if queue.len() > SELECT_VISIT_BUDGET {
+                if let Some((next_pid, _, _)) = selection.candidate {
+                    steal_hint::hint().repush_wake_hint(local_cpu, next_pid);
+                }
+            }
             None
         } else {
             selection.candidate
@@ -5178,6 +5196,15 @@ impl Scheduler {
                                     old.eevdf.exec_start_ns = 0;
                                 }
                                 old.enter_ready_at(kernel_core::get_ticks());
+                                if queue.len() > SELECT_VISIT_BUDGET
+                                    && disallowed_drain_handoff
+                                    && !need_affinity_idle
+                                    && !old_dl_throttled
+                                    && !old_rt_throttled
+                                    && !old_cgroup_throttled
+                                {
+                                    steal_hint::hint().repush_wake_hint(local_cpu, old_pid);
+                                }
                                 let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
                                 drop(old);
                                 drop(queue);
@@ -5398,7 +5425,16 @@ impl Scheduler {
                         // its exact elapsed execution since `exec_start_ns` before
                         // computing `combined_avg` so waking interactive tasks and
                         // newly forked children become strictly eligible immediately.
-                        let _ = old_ref.eevdf.account_elapsed_ns(now_mono_ns);
+                        let (_, slice_expired) = old_ref.eevdf.account_elapsed_ns(now_mono_ns);
+                        if slice_expired {
+                            old_ref.refresh_eevdf_weight();
+                            old_ref.eevdf.slice_remaining_ns = old_ref.eevdf.slice_ns;
+                            old_ref.eevdf.vdeadline = sched_policy::calc_vdeadline(
+                                old_ref.eevdf.vruntime,
+                                old_ref.eevdf.slice_ns,
+                                old_ref.eevdf.weight,
+                            );
+                        }
                         old_ref.time_slice =
                             (old_ref.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
                     }

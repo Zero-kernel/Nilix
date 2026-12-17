@@ -489,17 +489,14 @@ pub fn request_wake_preempt() {
 }
 
 /// Flush pending wake kicks on the current CPU (process context, no lock held):
-/// if `SCHED_FLAG_WAKE_PREEMPT` is armed, dispatch targeted wakeup preemption
-/// (`wait_kick::kick_published`) BEFORE draining halted-only kicks so
-/// `take_pending()` never wipes `published[this]` and triggers a spurious
-/// all-CPU broadcast or drops kicks to busy remote CPUs.
+/// delegates to [`crate::wait_kick::flush_wake_kicks`], which atomically checks
+/// `SCHED_FLAG_WAKE_PREEMPT` under `without_interrupts` and drains either
+/// `published[this]` (for targeted wakeup preemption) or `pending[this]` (for
+/// halted-only kicks) without any racing-IRQ window.
 #[inline]
 pub fn flush_wake_kicks_or_preempt() {
     let flags = current_cpu().sched_pending_flags.load(Ordering::Acquire);
-    if (flags & cpu_local::SCHED_FLAG_WAKE_PREEMPT) != 0 {
-        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-        let _ = crate::wait_kick::kick_published();
-    } else if (flags & cpu_local::SCHED_FLAG_WAKE_KICK) != 0 {
+    if (flags & (cpu_local::SCHED_FLAG_WAKE_PREEMPT | cpu_local::SCHED_FLAG_WAKE_KICK)) != 0 {
         crate::wait_kick::flush_wake_kicks();
     }
 }

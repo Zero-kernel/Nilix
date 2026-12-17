@@ -364,12 +364,18 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
     }
 
     /// The queue CPUs CPU `this` published for; their recorded kicks are
-    /// dropped, because the caller notifies them all.
+    /// dropped, because the caller notifies them all. Also clears
+    /// `SCHED_FLAG_WAKE_PREEMPT` so a subsequent `flush_wake_kicks()` never
+    /// observes a stale preempt flag against an empty `published` mask and
+    /// falls back to a spurious all-CPU broadcast.
     pub fn take_published(&self, this: usize) -> u64 {
         if this >= CPUS {
             return 0;
         }
-        cpu_local::clear_cpu_sched_pending_flag(this, cpu_local::SCHED_FLAG_WAKE_KICK);
+        cpu_local::clear_cpu_sched_pending_flag(
+            this,
+            cpu_local::SCHED_FLAG_WAKE_KICK | cpu_local::SCHED_FLAG_WAKE_PREEMPT,
+        );
         let mask = self.published[this].0.swap(0, Ordering::AcqRel);
         let prev_pending = self.pending[this].0.fetch_and(!mask, Ordering::AcqRel);
         if (prev_pending & !mask) != 0 {
@@ -1313,71 +1319,19 @@ fn set_need_resched(cpu: usize) {
     }
 }
 
-/// Send the kicks this CPU recorded to the CPUs that are still halted. Call
-/// only where no lock is held and not from an interrupt.
-///
-/// Atomically checks `SCHED_FLAG_WAKE_PREEMPT` under `without_interrupts`
-/// before calling `take_pending` so a racing IRQ that armed wakeup preemption
-/// never has its `published[this]` mask wiped (which would otherwise force a
-/// spurious all-CPU broadcast IPI on the subsequent `kick_published()`).
-pub fn flush_wake_kicks() {
-    let Some(kick) = KICK_CPU.get() else {
-        return;
-    };
-    let this = cpu_local::current_cpu_id();
-    let take_if_not_preempt = || {
-        let cur = cpu_local::current_cpu()
-            .sched_pending_flags
-            .load(Ordering::Acquire);
-        if (cur & cpu_local::SCHED_FLAG_WAKE_PREEMPT) != 0 {
-            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-            None
-        } else {
-            Some(KICKS.take_pending(this))
-        }
-    };
+#[inline]
+fn take_published_irq_safe(this: usize) -> u64 {
     #[cfg(target_os = "none")]
-    let taken = x86_64::instructions::interrupts::without_interrupts(take_if_not_preempt);
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| KICKS.take_published(this))
+    }
     #[cfg(not(target_os = "none"))]
-    let taken = take_if_not_preempt();
-    let Some(pending) = taken else {
-        let _ = kick_published();
-        return;
-    };
-    for cpu in cpus_of(pending) {
-        if cpu == this {
-            cpu_local::current_cpu().set_need_resched();
-        } else if KICKS.is_halted(cpu) {
-            set_need_resched(cpu);
-            kick(cpu);
-            KICKS.count(this, |c| &c.kicks);
-        }
+    {
+        KICKS.take_published(this)
     }
 }
 
-/// Lock-free check for whether `cpu` has any pending deferred wake kicks.
-#[inline]
-pub fn has_pending_wake_kicks(cpu: usize) -> bool {
-    cpu < KICKS.pending.len()
-        && (KICKS.pending[cpu].0.load(Ordering::Relaxed) != 0
-            || KICKS.published[cpu].0.load(Ordering::Relaxed) != 0)
-}
-
-/// After a wake that notifies (a signal with a handler, SIGCONT, a kill or
-/// exit request, a child's exit, the reaper wake), with every lock released:
-/// set `need_resched` on this CPU and on every CPU whose queue the
-/// wake published for, and send each remote CPU one IPI unless Dekker proves
-/// it is actively polling in `poll_before_halt` (`!is_halted && is_polling`),
-/// in which case it observes `need_resched=true` directly without an IPI.
-/// The broadcast this replaces notified every CPU. If the wake published for
-/// no queue at all, it falls back to that broadcast.
-///
-/// Returns the mask of remote CPUs actually sent an IPI, or `None` before the
-/// scheduler registered its kick.
-pub fn kick_published() -> Option<u64> {
-    let kick = KICK_CPU.get()?;
-    let this = cpu_local::current_cpu_id();
-    let mask = KICKS.take_published(this);
+fn dispatch_published_kicks(this: usize, mask: u64, kick: fn(usize)) -> Option<u64> {
     KICKS.count(this, |c| &c.notified);
     if mask == 0 {
         return crate::signal::kernel_kick_reschedule().then_some(!bit(this));
@@ -1404,12 +1358,90 @@ pub fn kick_published() -> Option<u64> {
     Some(sent)
 }
 
+/// Send the kicks this CPU recorded to the CPUs that are still halted, or
+/// promote atomically to targeted wakeup preemption when
+/// `SCHED_FLAG_WAKE_PREEMPT` is armed. Call only where no lock is held and not
+/// from an interrupt.
+///
+/// Atomically inspects `SCHED_FLAG_WAKE_PREEMPT` and drains either
+/// `published[this]` (clearing `SCHED_FLAG_WAKE_PREEMPT | SCHED_FLAG_WAKE_KICK`)
+/// or `pending[this]` inside a single `without_interrupts` section so a racing
+/// IRQ can neither lose its published mask nor leave a stale
+/// `SCHED_FLAG_WAKE_PREEMPT` behind an empty mask.
+pub fn flush_wake_kicks() {
+    enum TakenKicks {
+        Pending(u64),
+        Published(u64),
+    }
+
+    let Some(kick) = KICK_CPU.get().copied() else {
+        return;
+    };
+    let this = cpu_local::current_cpu_id();
+    let take_kicks = || {
+        let cur = cpu_local::current_cpu()
+            .sched_pending_flags
+            .load(Ordering::Acquire);
+        if (cur & cpu_local::SCHED_FLAG_WAKE_PREEMPT) != 0 {
+            TakenKicks::Published(KICKS.take_published(this))
+        } else {
+            TakenKicks::Pending(KICKS.take_pending(this))
+        }
+    };
+    #[cfg(target_os = "none")]
+    let taken = x86_64::instructions::interrupts::without_interrupts(take_kicks);
+    #[cfg(not(target_os = "none"))]
+    let taken = take_kicks();
+    match taken {
+        TakenKicks::Published(mask) => {
+            let _ = dispatch_published_kicks(this, mask, kick);
+        }
+        TakenKicks::Pending(pending) => {
+            for cpu in cpus_of(pending) {
+                if cpu == this {
+                    cpu_local::current_cpu().set_need_resched();
+                } else if KICKS.is_halted(cpu) {
+                    set_need_resched(cpu);
+                    kick(cpu);
+                    KICKS.count(this, |c| &c.kicks);
+                }
+            }
+        }
+    }
+}
+
+/// Lock-free check for whether `cpu` has any pending deferred wake kicks.
+#[inline]
+pub fn has_pending_wake_kicks(cpu: usize) -> bool {
+    cpu < KICKS.pending.len()
+        && (KICKS.pending[cpu].0.load(Ordering::Relaxed) != 0
+            || KICKS.published[cpu].0.load(Ordering::Relaxed) != 0)
+}
+
+/// After a wake that notifies (a signal with a handler, SIGCONT, a kill or
+/// exit request, a child's exit, the reaper wake), with every lock released:
+/// set `need_resched` on this CPU and on every CPU whose queue the
+/// wake published for, and send each remote CPU one IPI unless Dekker proves
+/// it is actively polling in `poll_before_halt` (`!is_halted && is_polling`),
+/// in which case it observes `need_resched=true` directly without an IPI.
+/// The broadcast this replaces notified every CPU. If the wake published for
+/// no queue at all, it falls back to that broadcast.
+///
+/// Returns the mask of remote CPUs actually sent an IPI, or `None` before the
+/// scheduler registered its kick.
+pub fn kick_published() -> Option<u64> {
+    let kick = KICK_CPU.get().copied()?;
+    let this = cpu_local::current_cpu_id();
+    let mask = take_published_irq_safe(this);
+    dispatch_published_kicks(this, mask, kick)
+}
+
 /// Broadcast a reschedule kick after a notifying wake that could not resolve
 /// every target's queue CPU (e.g. a `Provisioning` or transiently migrating
 /// task). Drains this CPU's `published` mask first so stale bits do not linger.
 pub fn kick_broadcast() -> bool {
     let this = cpu_local::current_cpu_id();
-    let _ = KICKS.take_published(this);
+    let _ = take_published_irq_safe(this);
     KICKS.count(this, |c| &c.notified);
     crate::signal::kernel_kick_reschedule()
 }
@@ -2481,6 +2513,36 @@ mod tests {
                 .load(Ordering::Acquire)
                 & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
             0
+        );
+    }
+
+    #[test]
+    fn wait_kick_take_published_clears_wake_preempt_preventing_spurious_broadcast() {
+        let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let this = cpu_local::current_cpu_id();
+        let remote = if this == 0 { 1 } else { 0 };
+        register_cpu_kick(|_| {});
+        let _ = KICKS.take_published(this);
+        cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+
+        KICKS.publish(this, remote);
+        cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+        let _ = kick_published();
+        assert_eq!(
+            cpu_local::current_cpu()
+                .sched_pending_flags
+                .load(Ordering::Acquire)
+                & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
+            0,
+            "kick_published must clear SCHED_FLAG_WAKE_PREEMPT atomically with published mask"
+        );
+
+        let notified_before = KICKS.stats().notified;
+        flush_wake_kicks();
+        assert_eq!(
+            KICKS.stats().notified,
+            notified_before,
+            "subsequent flush_wake_kicks must not fall back to a broadcast kick"
         );
     }
 
