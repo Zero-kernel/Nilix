@@ -475,6 +475,7 @@ pub enum SyscallError {
     ENOSPC = -28,       // 设备无空间 (no space left on device)
     EROFS = -30,        // 只读文件系统 (read-only filesystem)
     ENAMETOOLONG = -36, // 文件名过长 (filename too long)
+    ENOLCK = -37,       // 无可用记录锁 (no record locks available)
     // Socket-related errors (Linux ABI)
     ENOTSOCK = -88,        // 套接字操作目标不是套接字
     EDESTADDRREQ = -89,    // 需要目标地址

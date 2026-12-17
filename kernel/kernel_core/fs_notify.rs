@@ -156,13 +156,67 @@ pub const FAN_EVENT_INFO_TYPE_FID: u8 = 1;
 pub const FANOTIFY_FID_INFO_SIZE: usize = 32;
 pub const FANOTIFY_FID_RECORD_SIZE: usize = FANOTIFY_METADATA_SIZE + FANOTIFY_FID_INFO_SIZE;
 
-/// DoS caps (matching `event_fd.rs`).
-pub const INOTIFY_MAX_INSTANCES: usize = 128;
-pub const INOTIFY_MAX_WATCHES: usize = 256;
-pub const INOTIFY_MAX_EVENTS: usize = 1024;
-pub const FANOTIFY_MAX_INSTANCES: usize = 128;
-pub const FANOTIFY_MAX_MARKS: usize = 256;
-pub const FANOTIFY_MAX_EVENTS: usize = 1024;
+/// Linux 7.x-aligned inotify/fanotify defaults and live sysctl ceilings
+/// (all backed by `HeapClass::CoreProcess` `AdmittedMap`/`AdmittedDeque`).
+pub const INOTIFY_MAX_INSTANCES: usize = 1024;
+pub const INOTIFY_MAX_WATCHES: usize = 65_536;
+pub const INOTIFY_MAX_EVENTS: usize = 16_384;
+pub const FANOTIFY_MAX_INSTANCES: usize = 1024;
+pub const FANOTIFY_MAX_MARKS: usize = 65_536;
+pub const FANOTIFY_MAX_EVENTS: usize = 16_384;
+
+pub const INOTIFY_MAX_INSTANCES_CEILING: usize = 65_536;
+pub const INOTIFY_MAX_WATCHES_CEILING: usize = 1_048_576;
+pub const INOTIFY_MAX_EVENTS_CEILING: usize = 1_048_576;
+
+static SYSCTL_INOTIFY_MAX_INSTANCES: AtomicUsize = AtomicUsize::new(INOTIFY_MAX_INSTANCES);
+static SYSCTL_INOTIFY_MAX_WATCHES: AtomicUsize = AtomicUsize::new(INOTIFY_MAX_WATCHES);
+static SYSCTL_INOTIFY_MAX_EVENTS: AtomicUsize = AtomicUsize::new(INOTIFY_MAX_EVENTS);
+
+/// Live value of `/proc/sys/fs/inotify/max_user_instances`.
+#[inline]
+pub fn inotify_max_user_instances() -> usize {
+    SYSCTL_INOTIFY_MAX_INSTANCES.load(Ordering::Acquire)
+}
+
+/// Update `/proc/sys/fs/inotify/max_user_instances` (root-checked by procfs).
+pub fn set_inotify_max_user_instances(val: usize) -> Result<(), SyscallError> {
+    if val == 0 || val > INOTIFY_MAX_INSTANCES_CEILING {
+        return Err(SyscallError::EINVAL);
+    }
+    SYSCTL_INOTIFY_MAX_INSTANCES.store(val, Ordering::Release);
+    Ok(())
+}
+
+/// Live value of `/proc/sys/fs/inotify/max_user_watches`.
+#[inline]
+pub fn inotify_max_user_watches() -> usize {
+    SYSCTL_INOTIFY_MAX_WATCHES.load(Ordering::Acquire)
+}
+
+/// Update `/proc/sys/fs/inotify/max_user_watches` (root-checked by procfs).
+pub fn set_inotify_max_user_watches(val: usize) -> Result<(), SyscallError> {
+    if val == 0 || val > INOTIFY_MAX_WATCHES_CEILING {
+        return Err(SyscallError::EINVAL);
+    }
+    SYSCTL_INOTIFY_MAX_WATCHES.store(val, Ordering::Release);
+    Ok(())
+}
+
+/// Live value of `/proc/sys/fs/inotify/max_queued_events`.
+#[inline]
+pub fn inotify_max_queued_events() -> usize {
+    SYSCTL_INOTIFY_MAX_EVENTS.load(Ordering::Acquire)
+}
+
+/// Update `/proc/sys/fs/inotify/max_queued_events` (root-checked by procfs).
+pub fn set_inotify_max_queued_events(val: usize) -> Result<(), SyscallError> {
+    if val == 0 || val > INOTIFY_MAX_EVENTS_CEILING {
+        return Err(SyscallError::EINVAL);
+    }
+    SYSCTL_INOTIFY_MAX_EVENTS.store(val, Ordering::Release);
+    Ok(())
+}
 
 const O_NONBLOCK_FLAG: u32 = 0o4000;
 const O_CLOEXEC_FLAG: u32 = 0o200_0000;
@@ -293,7 +347,7 @@ pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
     .map_err(|_| SyscallError::ENOMEM)?;
 
     let mut table = INOTIFY_TABLE.write();
-    if table.len() >= INOTIFY_MAX_INSTANCES {
+    if table.len() >= inotify_max_user_instances() {
         return Err(SyscallError::EMFILE);
     }
     table
@@ -411,7 +465,7 @@ impl InotifyInstance {
             return Ok(wd);
         }
 
-        if inner.watches.len() >= INOTIFY_MAX_WATCHES {
+        if inner.watches.len() >= inotify_max_user_watches() {
             return Err(SyscallError::ENOSPC);
         }
         let wd = inner.next_wd;
@@ -427,7 +481,7 @@ impl InotifyInstance {
                 },
             )
             .map_err(|_| SyscallError::ENOMEM)?;
-        // lint-fetch-add: allow (bounded active watch count <= 128*256)
+        // lint-fetch-add: allow (bounded active watch count <= inotify/fanotify ceilings)
         FS_NOTIFY_ACTIVE_WATCHES.fetch_add(1, Ordering::Release);
         Ok(wd)
     }
@@ -464,7 +518,7 @@ impl InotifyInstance {
         cookie: u32,
         name: Option<&str>,
     ) {
-        if inner.queue.len() >= INOTIFY_MAX_EVENTS {
+        if inner.queue.len() >= inotify_max_queued_events() {
             if !inner.overflowed {
                 inner.overflowed = true;
                 let _ = inner.queue.try_push_back(InotifyEvent {
@@ -998,7 +1052,7 @@ impl FanotifyInstance {
                     .marks
                     .try_insert(key, entry)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                // lint-fetch-add: allow (bounded active mark count <= 128*256)
+                // lint-fetch-add: allow (bounded active mark count <= inotify/fanotify ceilings)
                 FS_NOTIFY_ACTIVE_WATCHES.fetch_add(1, Ordering::Release);
             }
             return Ok(());

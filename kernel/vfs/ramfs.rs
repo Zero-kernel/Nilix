@@ -91,24 +91,49 @@ const MAX_FILE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 /// on <=512 MiB RAM and in hosted test builds.
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
-/// Runtime per-file cap (scales on >=1 GiB hosts where RamFS data pages are
-/// backed by physical buddy frames instead of the kernel slab heap).
+/// Runtime managed physical RAM bytes observed from the buddy allocator
+/// (`MAX_TOTAL_BYTES` fallback on 1x / hosted builds so small-RAM tests keep
+/// exact 64 MiB / 32 MiB baselines).
 #[inline]
-fn runtime_max_file_size() -> usize {
-    if mm::heap_admission::admission_scale() >= 4 {
-        64 * 1024 * 1024
-    } else {
-        MAX_FILE_SIZE
-    }
-}
-
-/// Runtime aggregate cap across all ramfs/tmpfs/memfd instances.
-#[inline]
-fn runtime_max_total_bytes() -> usize {
-    if mm::heap_admission::admission_scale() >= 4 {
+pub fn runtime_tmpfs_percent_base_bytes() -> usize {
+    if mm::heap_admission::admission_scale() >= 2 {
+        if let Some(stats) = mm::buddy_allocator::get_allocator_stats() {
+            let managed = stats
+                .total_pages
+                .saturating_sub(stats.reserved_pages)
+                .saturating_mul(4096);
+            if managed > MAX_TOTAL_BYTES {
+                return managed;
+            }
+        }
         256 * 1024 * 1024
     } else {
         MAX_TOTAL_BYTES
+    }
+}
+
+/// Runtime aggregate cap across all ramfs/tmpfs/memfd instances
+/// (75% of managed RAM on `scale >= 2`, preserving 64 MiB on 1x).
+#[inline]
+fn runtime_max_total_bytes() -> usize {
+    if mm::heap_admission::admission_scale() >= 2 {
+        let managed = runtime_tmpfs_percent_base_bytes();
+        (managed / 4).saturating_mul(3).max(256 * 1024 * 1024)
+    } else {
+        MAX_TOTAL_BYTES
+    }
+}
+
+/// Runtime per-file cap (scales to 50% of managed RAM on `scale >= 2` where
+/// RamFS data pages are backed by physical buddy frames, preserving 16 MiB on 1x).
+#[inline]
+fn runtime_max_file_size() -> usize {
+    if mm::heap_admission::admission_scale() >= 2 {
+        (runtime_tmpfs_percent_base_bytes() / 2)
+            .max(64 * 1024 * 1024)
+            .min(runtime_max_total_bytes())
+    } else {
+        MAX_FILE_SIZE
     }
 }
 
@@ -1182,7 +1207,7 @@ impl FileState {
             };
             let need_index_grow = new_pages > self.pages.capacity();
             let target_index_cap = if need_index_grow {
-                let max_pages = Self::page_count_for(MAX_FILE_SIZE).max(new_pages);
+                let max_pages = Self::page_count_for(runtime_max_file_size()).max(new_pages);
                 new_pages
                     .max(self.pages.capacity().saturating_mul(2))
                     .max(8)
@@ -4862,10 +4887,13 @@ impl RamFs {
         max_inodes: Option<u64>,
     ) -> Result<Arc<Self>, FsError> {
         let max_total = runtime_max_total_bytes();
+        // Linux `mm/shmem.c`: default tmpfs size is 50% of managed RAM
+        // (preserving 32 MiB on 1x where percent base == 64 MiB).
+        let default_bytes = (runtime_tmpfs_percent_base_bytes() / 2).min(max_total);
         let eff_bytes = match max_bytes {
             Some(0) => max_total,
             Some(b) => b.min(max_total),
-            None => max_total / 2,
+            None => default_bytes,
         };
         let eff_inodes = match max_inodes {
             Some(0) => u64::MAX,

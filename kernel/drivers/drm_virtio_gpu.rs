@@ -225,21 +225,32 @@ pub struct DrmDumbBuffer {
     pub size: u64,
 }
 
-/// Fixed per-handle fake mmap offset stride (32 MiB per dumb buffer slot).
-pub const DRM_DUMB_MMAP_STRIDE: u64 = 32 * 1024 * 1024;
-/// Maximum pixel bytes per single dumb buffer (32 MiB).
-pub const DRM_MAX_DUMB_BYTES: u64 = 32 * 1024 * 1024;
+/// Fixed per-handle fake mmap offset stride (128 MiB per dumb buffer slot;
+/// MUST remain `>= DRM_MAX_DUMB_BYTES` so adjacent dumb buffer mappings never overlap).
+pub const DRM_DUMB_MMAP_STRIDE: u64 = 128 * 1024 * 1024;
+/// Maximum pixel bytes per single dumb buffer (128 MiB, covers 8K RGBA buffers).
+pub const DRM_MAX_DUMB_BYTES: u64 = 128 * 1024 * 1024;
 /// Global hard cap on live dumb-buffer backing objects across handles,
 /// registered framebuffers, and exported PRIME/dma-buf file descriptors.
-#[cfg(not(test))]
-pub const DRM_MAX_LIVE_BACKINGS: usize = 256;
-#[cfg(test)]
 pub const DRM_MAX_LIVE_BACKINGS: usize = 1024;
-/// Global hard cap on total live pixel memory across all dumb/PRIME backings (512 MiB).
+/// Baseline global cap on total live pixel memory across all dumb/PRIME backings (512 MiB).
+/// Scaled at boot via [`set_runtime_max_live_dumb_bytes`] up to 50% of managed RAM.
 pub const DRM_MAX_LIVE_DUMB_BYTES: u64 = 512 * 1024 * 1024;
 
+static RUNTIME_DRM_MAX_LIVE_DUMB_BYTES: AtomicU64 = AtomicU64::new(DRM_MAX_LIVE_DUMB_BYTES);
 static LIVE_DUMB_BACKINGS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_DUMB_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Configure the runtime live dumb-buffer byte ceiling at boot (at least
+/// [`DRM_MAX_LIVE_DUMB_BYTES`]).
+pub fn set_runtime_max_live_dumb_bytes(bytes: u64) {
+    RUNTIME_DRM_MAX_LIVE_DUMB_BYTES.store(bytes.max(DRM_MAX_LIVE_DUMB_BYTES), Ordering::Release);
+}
+
+#[inline]
+pub fn runtime_max_live_dumb_bytes() -> u64 {
+    RUNTIME_DRM_MAX_LIVE_DUMB_BYTES.load(Ordering::Acquire)
+}
 
 /// RAII reservation of global live DRM dumb-backing quota so PRIME export +
 /// `DESTROY_DUMB` loops cannot bypass `MAX_BUFFERS` to exhaust physical RAM.
@@ -271,7 +282,7 @@ impl DrmBackingQuota {
                 LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
                 return Err(());
             };
-            if next > DRM_MAX_LIVE_DUMB_BYTES {
+            if next > runtime_max_live_dumb_bytes() {
                 LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
                 return Err(());
             }
@@ -2300,5 +2311,26 @@ mod tests {
         resp[36..40].copy_from_slice(&1080u32.to_le_bytes());
         resp[40..44].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(decode_gpu_display_info(&resp), None);
+    }
+
+    #[test]
+    fn drm_dumb_128mib_stride_and_runtime_budget_scaling() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        assert!(
+            DRM_MAX_DUMB_BYTES <= DRM_DUMB_MMAP_STRIDE,
+            "dumb buffer size ceiling must not exceed fake mmap stride"
+        );
+        assert_eq!(DRM_MAX_DUMB_BYTES, 128 * 1024 * 1024);
+        assert_eq!(DRM_DUMB_MMAP_STRIDE, 128 * 1024 * 1024);
+        assert_eq!(DRM_MAX_LIVE_BACKINGS, 1024);
+
+        let prev = runtime_max_live_dumb_bytes();
+        // Setting a larger managed-RAM budget raises the live cap, while values
+        // below the 512 MiB floor clamp cleanly to the floor.
+        set_runtime_max_live_dumb_bytes(1024 * 1024 * 1024);
+        assert_eq!(runtime_max_live_dumb_bytes(), 1024 * 1024 * 1024);
+        set_runtime_max_live_dumb_bytes(64 * 1024 * 1024);
+        assert_eq!(runtime_max_live_dumb_bytes(), DRM_MAX_LIVE_DUMB_BYTES);
+        set_runtime_max_live_dumb_bytes(prev);
     }
 }

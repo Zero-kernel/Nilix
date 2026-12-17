@@ -38,24 +38,39 @@ use crate::types::FsError;
 
 /// Number of independent hash shards in `dcache`.
 pub const DCACHE_SHARDS: usize = 16;
-/// Maximum dentries per shard (`16 * 64 = 1,024` total).
-pub const DCACHE_ENTRIES_PER_SHARD: usize = 64;
+/// Maximum dentries per shard (`16 * 128 = 2,048` total).
+pub const DCACHE_ENTRIES_PER_SHARD: usize = 128;
 /// Hash buckets per `dcache` shard (power of two).
-const DCACHE_BUCKETS_PER_SHARD: usize = 64;
+const DCACHE_BUCKETS_PER_SHARD: usize = 128;
 /// Maximum negative dentries per shard (half of shard capacity so negative
 /// lookup floods can never evict the hot positive working set).
-pub const DCACHE_MAX_NEGATIVE_PER_SHARD: usize = 32;
-/// Maximum inline component name length cached in `dcache`.
-pub const DCACHE_MAX_NAME_LEN: usize = 64;
+pub const DCACHE_MAX_NEGATIVE_PER_SHARD: usize = 64;
+/// Maximum inline component name length cached in `dcache` (Linux `NAME_MAX`).
+pub const DCACHE_MAX_NAME_LEN: usize = 255;
 
 /// Number of independent hash shards in `icache`.
 pub const ICACHE_SHARDS: usize = 16;
-/// Maximum cached inodes per shard (`16 * 64 = 1,024` total).
-pub const ICACHE_ENTRIES_PER_SHARD: usize = 64;
+/// Maximum cached inodes per shard (`16 * 128 = 2,048` total).
+pub const ICACHE_ENTRIES_PER_SHARD: usize = 128;
 /// Hash buckets per `icache` shard (power of two).
-const ICACHE_BUCKETS_PER_SHARD: usize = 64;
+const ICACHE_BUCKETS_PER_SHARD: usize = 128;
+/// Bounded stack batch size for draining `icache` entries outside shard locks.
+const ICACHE_DRAIN_BATCH: usize = 32;
 
-const NONE: u16 = u16::MAX;
+/// Zero-encoded null link so all static `dcache`/`icache` tables and RCU
+/// mirrors stay all-zero in ELF `.bss` (0 bytes on disk). Valid slot `idx`
+/// is encoded as `idx + 1` (`1..=ENTRIES_PER_SHARD`).
+const LINK_NONE: u16 = 0;
+
+#[inline]
+const fn link_of(idx: usize) -> u16 {
+    (idx + 1) as u16
+}
+
+#[inline]
+const fn slot_idx(link: u16) -> usize {
+    (link - 1) as usize
+}
 
 /// Point-in-time diagnostic counters for the VFS `dcache` and `icache`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -196,10 +211,10 @@ impl DentrySlot {
             name_len: 0,
             state: DentryState::Free,
             bucket: 0,
-            hash_prev: NONE,
-            hash_next: NONE,
-            lru_prev: NONE,
-            lru_next: NONE,
+            hash_prev: LINK_NONE,
+            hash_next: LINK_NONE,
+            lru_prev: LINK_NONE,
+            lru_next: LINK_NONE,
         }
     }
 
@@ -240,7 +255,7 @@ impl RcuShardDelta {
         Self {
             buckets: [0; 4],
             bucket_len: 0,
-            slots: [NONE; 4],
+            slots: [0; 4],
             slot_len: 0,
         }
     }
@@ -284,12 +299,12 @@ impl DcacheShard {
         Self {
             initialized: false,
             slots: [DentrySlot::empty(); DCACHE_ENTRIES_PER_SHARD],
-            buckets: [NONE; DCACHE_BUCKETS_PER_SHARD],
-            free_head: NONE,
-            pos_lru_head: NONE,
-            pos_lru_tail: NONE,
-            neg_lru_head: NONE,
-            neg_lru_tail: NONE,
+            buckets: [LINK_NONE; DCACHE_BUCKETS_PER_SHARD],
+            free_head: LINK_NONE,
+            pos_lru_head: LINK_NONE,
+            pos_lru_tail: LINK_NONE,
+            neg_lru_head: LINK_NONE,
+            neg_lru_tail: LINK_NONE,
             pos_count: 0,
             neg_count: 0,
         }
@@ -305,20 +320,20 @@ impl DcacheShard {
     }
 
     fn reset_all(&mut self) {
-        self.buckets = [NONE; DCACHE_BUCKETS_PER_SHARD];
+        self.buckets = [LINK_NONE; DCACHE_BUCKETS_PER_SHARD];
         for i in 0..DCACHE_ENTRIES_PER_SHARD {
             self.slots[i] = DentrySlot::empty();
             self.slots[i].lru_next = if i + 1 < DCACHE_ENTRIES_PER_SHARD {
-                (i + 1) as u16
+                link_of(i + 1)
             } else {
-                NONE
+                LINK_NONE
             };
         }
-        self.free_head = 0;
-        self.pos_lru_head = NONE;
-        self.pos_lru_tail = NONE;
-        self.neg_lru_head = NONE;
-        self.neg_lru_tail = NONE;
+        self.free_head = link_of(0);
+        self.pos_lru_head = LINK_NONE;
+        self.pos_lru_tail = LINK_NONE;
+        self.neg_lru_head = LINK_NONE;
+        self.neg_lru_tail = LINK_NONE;
         self.pos_count = 0;
         self.neg_count = 0;
     }
@@ -328,36 +343,37 @@ impl DcacheShard {
         usize::from(self.pos_count) + usize::from(self.neg_count)
     }
 
-    fn unlink_hash(&mut self, idx: u16) {
-        let s = self.slots[usize::from(idx)];
+    fn unlink_hash(&mut self, idx: usize) {
+        let s = self.slots[idx];
         let prev = s.hash_prev;
         let next = s.hash_next;
         let bucket = usize::from(s.bucket);
-        if prev != NONE {
-            self.slots[usize::from(prev)].hash_next = next;
+        if prev != LINK_NONE {
+            self.slots[slot_idx(prev)].hash_next = next;
         } else {
             self.buckets[bucket] = next;
         }
-        if next != NONE {
-            self.slots[usize::from(next)].hash_prev = prev;
+        if next != LINK_NONE {
+            self.slots[slot_idx(next)].hash_prev = prev;
         }
-        self.slots[usize::from(idx)].hash_prev = NONE;
-        self.slots[usize::from(idx)].hash_next = NONE;
+        self.slots[idx].hash_prev = LINK_NONE;
+        self.slots[idx].hash_next = LINK_NONE;
     }
 
-    fn link_hash_head(&mut self, idx: u16, bucket: usize) {
+    fn link_hash_head(&mut self, idx: usize, bucket: usize) {
+        let link = link_of(idx);
         let old_head = self.buckets[bucket];
-        self.slots[usize::from(idx)].bucket = bucket as u8;
-        self.slots[usize::from(idx)].hash_prev = NONE;
-        self.slots[usize::from(idx)].hash_next = old_head;
-        if old_head != NONE {
-            self.slots[usize::from(old_head)].hash_prev = idx;
+        self.slots[idx].bucket = bucket as u8;
+        self.slots[idx].hash_prev = LINK_NONE;
+        self.slots[idx].hash_next = old_head;
+        if old_head != LINK_NONE {
+            self.slots[slot_idx(old_head)].hash_prev = link;
         }
-        self.buckets[bucket] = idx;
+        self.buckets[bucket] = link;
     }
 
-    fn unlink_lru(&mut self, idx: u16) {
-        let s = self.slots[usize::from(idx)];
+    fn unlink_lru(&mut self, idx: usize) {
+        let s = self.slots[idx];
         let prev = s.lru_prev;
         let next = s.lru_next;
         let (head, tail, count) = match s.state {
@@ -373,22 +389,22 @@ impl DcacheShard {
             ),
             DentryState::Free => return,
         };
-        if prev != NONE {
-            self.slots[usize::from(prev)].lru_next = next;
+        if prev != LINK_NONE {
+            self.slots[slot_idx(prev)].lru_next = next;
         } else {
             *head = next;
         }
-        if next != NONE {
-            self.slots[usize::from(next)].lru_prev = prev;
+        if next != LINK_NONE {
+            self.slots[slot_idx(next)].lru_prev = prev;
         } else {
             *tail = prev;
         }
         *count = count.saturating_sub(1);
-        self.slots[usize::from(idx)].lru_prev = NONE;
-        self.slots[usize::from(idx)].lru_next = NONE;
+        self.slots[idx].lru_prev = LINK_NONE;
+        self.slots[idx].lru_next = LINK_NONE;
     }
 
-    fn link_lru_head(&mut self, idx: u16, state: DentryState) {
+    fn link_lru_head(&mut self, idx: usize, state: DentryState) {
         let (head, tail, count) = match state {
             DentryState::Positive => (
                 &mut self.pos_lru_head,
@@ -402,49 +418,51 @@ impl DcacheShard {
             ),
             DentryState::Free => return,
         };
+        let link = link_of(idx);
         let old_head = *head;
-        self.slots[usize::from(idx)].lru_prev = NONE;
-        self.slots[usize::from(idx)].lru_next = old_head;
-        if old_head != NONE {
-            self.slots[usize::from(old_head)].lru_prev = idx;
+        self.slots[idx].lru_prev = LINK_NONE;
+        self.slots[idx].lru_next = old_head;
+        if old_head != LINK_NONE {
+            self.slots[slot_idx(old_head)].lru_prev = link;
         } else {
-            *tail = idx;
+            *tail = link;
         }
-        *head = idx;
+        *head = link;
         *count = count.saturating_add(1);
     }
 
-    fn release_slot(&mut self, idx: u16) {
+    fn release_slot(&mut self, idx: usize) {
         self.unlink_hash(idx);
         self.unlink_lru(idx);
-        self.slots[usize::from(idx)].state = DentryState::Free;
-        self.slots[usize::from(idx)].fs_id = 0;
-        self.slots[usize::from(idx)].parent_ino = 0;
-        self.slots[usize::from(idx)].child_ino = 0;
-        self.slots[usize::from(idx)].name_len = 0;
-        self.slots[usize::from(idx)].lru_next = self.free_head;
-        self.free_head = idx;
+        self.slots[idx].state = DentryState::Free;
+        self.slots[idx].fs_id = 0;
+        self.slots[idx].parent_ino = 0;
+        self.slots[idx].child_ino = 0;
+        self.slots[idx].name_len = 0;
+        self.slots[idx].lru_next = self.free_head;
+        self.free_head = link_of(idx);
     }
 
-    fn release_slot_tracked(&mut self, idx: u16, delta: &mut RcuShardDelta) {
-        let prev = self.slots[usize::from(idx)].hash_prev;
-        let bucket = self.slots[usize::from(idx)].bucket;
-        if prev != NONE {
-            delta.push_slot(prev);
+    fn release_slot_tracked(&mut self, idx: usize, delta: &mut RcuShardDelta) {
+        let prev = self.slots[idx].hash_prev;
+        let bucket = self.slots[idx].bucket;
+        if prev != LINK_NONE {
+            delta.push_slot(slot_idx(prev) as u16);
         } else {
             delta.push_bucket(bucket);
         }
-        delta.push_slot(idx);
+        delta.push_slot(idx as u16);
         self.release_slot(idx);
     }
 
-    fn pop_free(&mut self) -> Option<u16> {
-        let idx = self.free_head;
-        if idx == NONE {
+    fn pop_free(&mut self) -> Option<usize> {
+        let link = self.free_head;
+        if link == LINK_NONE {
             return None;
         }
-        self.free_head = self.slots[usize::from(idx)].lru_next;
-        self.slots[usize::from(idx)].lru_next = NONE;
+        let idx = slot_idx(link);
+        self.free_head = self.slots[idx].lru_next;
+        self.slots[idx].lru_next = LINK_NONE;
         Some(idx)
     }
 
@@ -455,12 +473,13 @@ impl DcacheShard {
         name: &[u8],
         hash: u64,
         bucket: usize,
-    ) -> Option<u16> {
+    ) -> Option<usize> {
         let mut cur = self.buckets[bucket];
-        while cur != NONE {
-            let slot = &self.slots[usize::from(cur)];
+        while cur != LINK_NONE {
+            let idx = slot_idx(cur);
+            let slot = &self.slots[idx];
             if slot.matches(fs_id, parent_ino, name, hash) {
-                return Some(cur);
+                return Some(idx);
             }
             cur = slot.hash_next;
         }
@@ -479,8 +498,8 @@ impl DcacheShard {
             return None;
         }
         let idx = self.find_slot(fs_id, parent_ino, name, hash, bucket)?;
-        let state = self.slots[usize::from(idx)].state;
-        let child_ino = self.slots[usize::from(idx)].child_ino;
+        let state = self.slots[idx].state;
+        let child_ino = self.slots[idx].child_ino;
         // Promote to LRU head in O(1).
         self.unlink_lru(idx);
         self.link_lru_head(idx, state);
@@ -527,22 +546,22 @@ impl DcacheShard {
         };
 
         if let Some(idx) = self.find_slot(fs_id, parent_ino, name, hash, bucket) {
-            let old_state = self.slots[usize::from(idx)].state;
+            let old_state = self.slots[idx].state;
             self.unlink_lru(idx);
             if new_state == DentryState::Negative
                 && old_state != DentryState::Negative
                 && usize::from(self.neg_count) >= DCACHE_MAX_NEGATIVE_PER_SHARD
-                && self.neg_lru_tail != NONE
+                && self.neg_lru_tail != LINK_NONE
             {
-                let victim = self.neg_lru_tail;
+                let victim = slot_idx(self.neg_lru_tail);
                 self.release_slot_tracked(victim, delta);
                 // lint-fetch-add: allow
                 DCACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
             }
-            self.slots[usize::from(idx)].state = new_state;
-            self.slots[usize::from(idx)].child_ino = new_child_ino;
+            self.slots[idx].state = new_state;
+            self.slots[idx].child_ino = new_child_ino;
             self.link_lru_head(idx, new_state);
-            delta.push_slot(idx);
+            delta.push_slot(idx as u16);
             return false;
         }
 
@@ -550,16 +569,16 @@ impl DcacheShard {
         let idx = match new_state {
             DentryState::Negative => {
                 if usize::from(self.neg_count) >= DCACHE_MAX_NEGATIVE_PER_SHARD
-                    && self.neg_lru_tail != NONE
+                    && self.neg_lru_tail != LINK_NONE
                 {
-                    let victim = self.neg_lru_tail;
+                    let victim = slot_idx(self.neg_lru_tail);
                     self.release_slot_tracked(victim, delta);
                     evicted = true;
                     self.pop_free().expect("just released dcache victim")
                 } else if let Some(free) = self.pop_free() {
                     free
-                } else if self.neg_lru_tail != NONE {
-                    let victim = self.neg_lru_tail;
+                } else if self.neg_lru_tail != LINK_NONE {
+                    let victim = slot_idx(self.neg_lru_tail);
                     self.release_slot_tracked(victim, delta);
                     evicted = true;
                     self.pop_free().expect("just released dcache victim")
@@ -577,10 +596,10 @@ impl DcacheShard {
                     // Always reclaim an idle negative entry before evicting any
                     // positive entry so a full positive working set stays
                     // resident across repeated passes.
-                    let victim = if self.neg_lru_tail != NONE {
-                        self.neg_lru_tail
+                    let victim = if self.neg_lru_tail != LINK_NONE {
+                        slot_idx(self.neg_lru_tail)
                     } else {
-                        self.pos_lru_tail
+                        slot_idx(self.pos_lru_tail)
                     };
                     self.release_slot_tracked(victim, delta);
                     evicted = true;
@@ -590,7 +609,7 @@ impl DcacheShard {
             DentryState::Free => return false,
         };
 
-        let slot = &mut self.slots[usize::from(idx)];
+        let slot = &mut self.slots[idx];
         slot.fs_id = fs_id;
         slot.parent_ino = parent_ino;
         slot.child_ino = new_child_ino;
@@ -601,7 +620,7 @@ impl DcacheShard {
         self.link_hash_head(idx, bucket);
         self.link_lru_head(idx, new_state);
         delta.push_bucket(bucket as u8);
-        delta.push_slot(idx);
+        delta.push_slot(idx as u16);
         evicted
     }
 
@@ -648,7 +667,7 @@ impl DcacheShard {
                 && self.slots[i].fs_id == fs_id
                 && self.slots[i].parent_ino == parent_ino
             {
-                self.release_slot(i as u16);
+                self.release_slot(i);
                 removed += 1;
             }
         }
@@ -662,7 +681,7 @@ impl DcacheShard {
         let mut removed = 0usize;
         for i in 0..DCACHE_ENTRIES_PER_SHARD {
             if self.slots[i].state != DentryState::Free && self.slots[i].fs_id == fs_id {
-                self.release_slot(i as u16);
+                self.release_slot(i);
                 removed += 1;
             }
         }
@@ -685,13 +704,13 @@ impl DcacheShard {
             return 0;
         }
         let mut evicted = 0usize;
-        while evicted < max_evict && self.neg_lru_tail != NONE {
-            let victim = self.neg_lru_tail;
+        while evicted < max_evict && self.neg_lru_tail != LINK_NONE {
+            let victim = slot_idx(self.neg_lru_tail);
             self.release_slot(victim);
             evicted += 1;
         }
-        while evicted < max_evict && self.pos_lru_tail != NONE {
-            let victim = self.pos_lru_tail;
+        while evicted < max_evict && self.pos_lru_tail != LINK_NONE {
+            let victim = slot_idx(self.pos_lru_tail);
             self.release_slot(victim);
             evicted += 1;
         }
@@ -726,11 +745,64 @@ impl CachedInode {
     }
 }
 
+/// Zero-discriminant slot storage for `InodeSlot` so static `ICACHE` is all-zero
+/// and lives in ELF `.bss` instead of `.data`.
+#[repr(u8)]
+enum InodeSlotRef {
+    Empty = 0,
+    Strong(Arc<dyn Inode>) = 1,
+    Weak(Weak<dyn Inode>) = 2,
+}
+
+impl InodeSlotRef {
+    #[inline]
+    fn from_cached(cached: CachedInode) -> Self {
+        match cached {
+            CachedInode::Strong(arc) => Self::Strong(arc),
+            CachedInode::Weak(weak) => Self::Weak(weak),
+        }
+    }
+
+    #[inline]
+    fn into_cached(self) -> Option<CachedInode> {
+        match self {
+            Self::Empty => None,
+            Self::Strong(arc) => Some(CachedInode::Strong(arc)),
+            Self::Weak(weak) => Some(CachedInode::Weak(weak)),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn upgrade(&self) -> Option<Arc<dyn Inode>> {
+        match self {
+            Self::Empty => None,
+            Self::Strong(arc) => Some(Arc::clone(arc)),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Option<CachedInode> {
+        core::mem::replace(self, Self::Empty).into_cached()
+    }
+
+    #[inline]
+    fn replace(&mut self, cached: CachedInode) -> Option<CachedInode> {
+        core::mem::replace(self, Self::from_cached(cached)).into_cached()
+    }
+}
+
 struct InodeSlot {
     fs_id: u64,
     ino: u64,
-    inode: Option<CachedInode>,
-    meta: Option<RcuInodeMeta>,
+    inode: InodeSlotRef,
+    meta: RcuInodeMeta,
+    has_meta: bool,
     bucket: u8,
     hash_prev: u16,
     hash_next: u16,
@@ -743,13 +815,14 @@ impl InodeSlot {
         Self {
             fs_id: 0,
             ino: 0,
-            inode: None,
-            meta: None,
+            inode: InodeSlotRef::Empty,
+            meta: RcuInodeMeta::EMPTY,
+            has_meta: false,
             bucket: 0,
-            hash_prev: NONE,
-            hash_next: NONE,
-            lru_prev: NONE,
-            lru_next: NONE,
+            hash_prev: LINK_NONE,
+            hash_next: LINK_NONE,
+            lru_prev: LINK_NONE,
+            lru_next: LINK_NONE,
         }
     }
 }
@@ -769,10 +842,10 @@ impl IcacheShard {
         Self {
             initialized: false,
             slots: [const { InodeSlot::empty() }; ICACHE_ENTRIES_PER_SHARD],
-            buckets: [NONE; ICACHE_BUCKETS_PER_SHARD],
-            free_head: NONE,
-            lru_head: NONE,
-            lru_tail: NONE,
+            buckets: [LINK_NONE; ICACHE_BUCKETS_PER_SHARD],
+            free_head: LINK_NONE,
+            lru_head: LINK_NONE,
+            lru_tail: LINK_NONE,
             count: 0,
         }
     }
@@ -782,119 +855,128 @@ impl IcacheShard {
         if self.initialized {
             return;
         }
-        self.buckets = [NONE; ICACHE_BUCKETS_PER_SHARD];
+        self.buckets = [LINK_NONE; ICACHE_BUCKETS_PER_SHARD];
         for i in 0..ICACHE_ENTRIES_PER_SHARD {
             self.slots[i].lru_next = if i + 1 < ICACHE_ENTRIES_PER_SHARD {
-                (i + 1) as u16
+                link_of(i + 1)
             } else {
-                NONE
+                LINK_NONE
             };
         }
-        self.free_head = 0;
-        self.lru_head = NONE;
-        self.lru_tail = NONE;
+        self.free_head = link_of(0);
+        self.lru_head = LINK_NONE;
+        self.lru_tail = LINK_NONE;
         self.count = 0;
         self.initialized = true;
     }
 
-    fn unlink_hash(&mut self, idx: u16) {
-        let prev = self.slots[usize::from(idx)].hash_prev;
-        let next = self.slots[usize::from(idx)].hash_next;
-        let bucket = usize::from(self.slots[usize::from(idx)].bucket);
-        if prev != NONE {
-            self.slots[usize::from(prev)].hash_next = next;
+    fn unlink_hash(&mut self, idx: usize) {
+        let prev = self.slots[idx].hash_prev;
+        let next = self.slots[idx].hash_next;
+        let bucket = usize::from(self.slots[idx].bucket);
+        if prev != LINK_NONE {
+            self.slots[slot_idx(prev)].hash_next = next;
         } else {
             self.buckets[bucket] = next;
         }
-        if next != NONE {
-            self.slots[usize::from(next)].hash_prev = prev;
+        if next != LINK_NONE {
+            self.slots[slot_idx(next)].hash_prev = prev;
         }
-        self.slots[usize::from(idx)].hash_prev = NONE;
-        self.slots[usize::from(idx)].hash_next = NONE;
+        self.slots[idx].hash_prev = LINK_NONE;
+        self.slots[idx].hash_next = LINK_NONE;
     }
 
-    fn link_hash_head(&mut self, idx: u16, bucket: usize) {
+    fn link_hash_head(&mut self, idx: usize, bucket: usize) {
+        let link = link_of(idx);
         let old_head = self.buckets[bucket];
-        self.slots[usize::from(idx)].bucket = bucket as u8;
-        self.slots[usize::from(idx)].hash_prev = NONE;
-        self.slots[usize::from(idx)].hash_next = old_head;
-        if old_head != NONE {
-            self.slots[usize::from(old_head)].hash_prev = idx;
+        self.slots[idx].bucket = bucket as u8;
+        self.slots[idx].hash_prev = LINK_NONE;
+        self.slots[idx].hash_next = old_head;
+        if old_head != LINK_NONE {
+            self.slots[slot_idx(old_head)].hash_prev = link;
         }
-        self.buckets[bucket] = idx;
+        self.buckets[bucket] = link;
     }
 
-    fn unlink_lru(&mut self, idx: u16) {
-        let prev = self.slots[usize::from(idx)].lru_prev;
-        let next = self.slots[usize::from(idx)].lru_next;
-        if prev != NONE {
-            self.slots[usize::from(prev)].lru_next = next;
+    fn unlink_lru(&mut self, idx: usize) {
+        let prev = self.slots[idx].lru_prev;
+        let next = self.slots[idx].lru_next;
+        if prev != LINK_NONE {
+            self.slots[slot_idx(prev)].lru_next = next;
         } else {
             self.lru_head = next;
         }
-        if next != NONE {
-            self.slots[usize::from(next)].lru_prev = prev;
+        if next != LINK_NONE {
+            self.slots[slot_idx(next)].lru_prev = prev;
         } else {
             self.lru_tail = prev;
         }
         self.count = self.count.saturating_sub(1);
-        self.slots[usize::from(idx)].lru_prev = NONE;
-        self.slots[usize::from(idx)].lru_next = NONE;
+        self.slots[idx].lru_prev = LINK_NONE;
+        self.slots[idx].lru_next = LINK_NONE;
     }
 
-    fn link_lru_head(&mut self, idx: u16) {
+    fn link_lru_head(&mut self, idx: usize) {
+        let link = link_of(idx);
         let old_head = self.lru_head;
-        self.slots[usize::from(idx)].lru_prev = NONE;
-        self.slots[usize::from(idx)].lru_next = old_head;
-        if old_head != NONE {
-            self.slots[usize::from(old_head)].lru_prev = idx;
+        self.slots[idx].lru_prev = LINK_NONE;
+        self.slots[idx].lru_next = old_head;
+        if old_head != LINK_NONE {
+            self.slots[slot_idx(old_head)].lru_prev = link;
         } else {
-            self.lru_tail = idx;
+            self.lru_tail = link;
         }
-        self.lru_head = idx;
+        self.lru_head = link;
         self.count = self.count.saturating_add(1);
     }
 
-    fn release_slot(&mut self, idx: u16) -> Option<CachedInode> {
+    fn release_slot(&mut self, idx: usize) -> Option<CachedInode> {
         self.unlink_hash(idx);
         self.unlink_lru(idx);
-        let removed = self.slots[usize::from(idx)].inode.take();
-        self.slots[usize::from(idx)].meta = None;
-        self.slots[usize::from(idx)].fs_id = 0;
-        self.slots[usize::from(idx)].ino = 0;
-        self.slots[usize::from(idx)].lru_next = self.free_head;
-        self.free_head = idx;
+        let removed = self.slots[idx].inode.take();
+        self.slots[idx].meta = RcuInodeMeta::EMPTY;
+        self.slots[idx].has_meta = false;
+        self.slots[idx].fs_id = 0;
+        self.slots[idx].ino = 0;
+        self.slots[idx].lru_next = self.free_head;
+        self.free_head = link_of(idx);
         removed
     }
 
-    fn release_slot_tracked(&mut self, idx: u16, delta: &mut RcuShardDelta) -> Option<CachedInode> {
-        let prev = self.slots[usize::from(idx)].hash_prev;
-        let bucket = self.slots[usize::from(idx)].bucket;
-        if prev != NONE {
-            delta.push_slot(prev);
+    fn release_slot_tracked(
+        &mut self,
+        idx: usize,
+        delta: &mut RcuShardDelta,
+    ) -> Option<CachedInode> {
+        let prev = self.slots[idx].hash_prev;
+        let bucket = self.slots[idx].bucket;
+        if prev != LINK_NONE {
+            delta.push_slot(slot_idx(prev) as u16);
         } else {
             delta.push_bucket(bucket);
         }
-        delta.push_slot(idx);
+        delta.push_slot(idx as u16);
         self.release_slot(idx)
     }
 
-    fn pop_free(&mut self) -> Option<u16> {
-        let idx = self.free_head;
-        if idx == NONE {
+    fn pop_free(&mut self) -> Option<usize> {
+        let link = self.free_head;
+        if link == LINK_NONE {
             return None;
         }
-        self.free_head = self.slots[usize::from(idx)].lru_next;
-        self.slots[usize::from(idx)].lru_next = NONE;
+        let idx = slot_idx(link);
+        self.free_head = self.slots[idx].lru_next;
+        self.slots[idx].lru_next = LINK_NONE;
         Some(idx)
     }
 
-    fn find_slot(&self, fs_id: u64, ino: u64, bucket: usize) -> Option<u16> {
+    fn find_slot(&self, fs_id: u64, ino: u64, bucket: usize) -> Option<usize> {
         let mut cur = self.buckets[bucket];
-        while cur != NONE {
-            let slot = &self.slots[usize::from(cur)];
+        while cur != LINK_NONE {
+            let idx = slot_idx(cur);
+            let slot = &self.slots[idx];
             if slot.inode.is_some() && slot.fs_id == fs_id && slot.ino == ino {
-                return Some(cur);
+                return Some(idx);
             }
             cur = slot.hash_next;
         }
@@ -918,10 +1000,7 @@ impl IcacheShard {
             return None;
         }
         let idx = self.find_slot(fs_id, ino, bucket)?;
-        let upgraded = self.slots[usize::from(idx)]
-            .inode
-            .as_ref()
-            .and_then(CachedInode::upgrade);
+        let upgraded = self.slots[idx].inode.upgrade();
         if let Some(arc) = upgraded {
             self.unlink_lru(idx);
             self.link_lru_head(idx);
@@ -957,11 +1036,20 @@ impl IcacheShard {
     ) -> (Option<CachedInode>, bool) {
         self.ensure_init();
         if let Some(idx) = self.find_slot(fs_id, ino, bucket) {
-            let old = self.slots[usize::from(idx)].inode.replace(inode);
-            self.slots[usize::from(idx)].meta = meta;
+            let old = self.slots[idx].inode.replace(inode);
+            match meta {
+                Some(m) => {
+                    self.slots[idx].meta = m;
+                    self.slots[idx].has_meta = true;
+                }
+                None => {
+                    self.slots[idx].meta = RcuInodeMeta::EMPTY;
+                    self.slots[idx].has_meta = false;
+                }
+            }
             self.unlink_lru(idx);
             self.link_lru_head(idx);
-            delta.push_slot(idx);
+            delta.push_slot(idx as u16);
             return (old, false);
         }
 
@@ -970,21 +1058,30 @@ impl IcacheShard {
         let idx = if let Some(free) = self.pop_free() {
             free
         } else {
-            let victim = self.lru_tail;
+            let victim = slot_idx(self.lru_tail);
             evicted_arc = self.release_slot_tracked(victim, delta);
             evicted = true;
             self.pop_free().expect("just released icache victim")
         };
 
-        let slot = &mut self.slots[usize::from(idx)];
+        let slot = &mut self.slots[idx];
         slot.fs_id = fs_id;
         slot.ino = ino;
-        slot.inode = Some(inode);
-        slot.meta = meta;
+        slot.inode = InodeSlotRef::from_cached(inode);
+        match meta {
+            Some(m) => {
+                slot.meta = m;
+                slot.has_meta = true;
+            }
+            None => {
+                slot.meta = RcuInodeMeta::EMPTY;
+                slot.has_meta = false;
+            }
+        }
         self.link_hash_head(idx, bucket);
         self.link_lru_head(idx);
         delta.push_bucket(bucket as u8);
-        delta.push_slot(idx);
+        delta.push_slot(idx as u16);
         (evicted_arc, evicted)
     }
 
@@ -1002,8 +1099,9 @@ impl IcacheShard {
         let Some(idx) = self.find_slot(fs_id, ino, bucket) else {
             return false;
         };
-        self.slots[usize::from(idx)].meta = Some(meta);
-        delta.push_slot(idx);
+        self.slots[idx].meta = meta;
+        self.slots[idx].has_meta = true;
+        delta.push_slot(idx as u16);
         true
     }
 
@@ -1024,69 +1122,49 @@ impl IcacheShard {
     fn remove_by_fs(
         &mut self,
         fs_id: u64,
-        out: &mut [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD],
+        cursor: &mut usize,
+        out: &mut [Option<CachedInode>],
     ) -> usize {
         if !self.initialized || self.count == 0 {
+            *cursor = ICACHE_ENTRIES_PER_SHARD;
             return 0;
         }
         let mut written = 0usize;
-        for i in 0..ICACHE_ENTRIES_PER_SHARD {
+        while *cursor < ICACHE_ENTRIES_PER_SHARD && written < out.len() {
+            let i = *cursor;
+            *cursor += 1;
             if self.slots[i].inode.is_some() && self.slots[i].fs_id == fs_id {
-                if let Some(entry) = self.release_slot(i as u16) {
-                    if written < out.len() {
-                        out[written] = Some(entry);
-                        written += 1;
-                    }
-                }
-            }
-        }
-        written
-    }
-
-    fn clear(&mut self, out: &mut [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD]) -> usize {
-        if !self.initialized || self.count == 0 {
-            return 0;
-        }
-        let mut written = 0usize;
-        for i in 0..ICACHE_ENTRIES_PER_SHARD {
-            if let Some(entry) = self.slots[i].inode.take() {
-                if written < out.len() {
+                if let Some(entry) = self.release_slot(i) {
                     out[written] = Some(entry);
                     written += 1;
                 }
             }
-            self.slots[i].fs_id = 0;
-            self.slots[i].ino = 0;
-            self.slots[i].meta = None;
-            self.slots[i].bucket = 0;
-            self.slots[i].hash_prev = NONE;
-            self.slots[i].hash_next = NONE;
-            self.slots[i].lru_prev = NONE;
-            self.slots[i].lru_next = if i + 1 < ICACHE_ENTRIES_PER_SHARD {
-                (i + 1) as u16
-            } else {
-                NONE
-            };
         }
-        self.buckets = [NONE; ICACHE_BUCKETS_PER_SHARD];
-        self.free_head = 0;
-        self.lru_head = NONE;
-        self.lru_tail = NONE;
-        self.count = 0;
         written
     }
 
-    fn shrink(
-        &mut self,
-        max_evict: usize,
-        out: &mut [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD],
-    ) -> usize {
+    fn clear(&mut self, out: &mut [Option<CachedInode>]) -> usize {
+        if !self.initialized || self.count == 0 {
+            return 0;
+        }
+        let mut written = 0usize;
+        while written < out.len() && self.lru_tail != LINK_NONE {
+            let victim = slot_idx(self.lru_tail);
+            if let Some(entry) = self.release_slot(victim) {
+                out[written] = Some(entry);
+                written += 1;
+            }
+        }
+        written
+    }
+
+    fn shrink(&mut self, max_evict: usize, out: &mut [Option<CachedInode>]) -> usize {
         if !self.initialized || self.count == 0 || max_evict == 0 {
             return 0;
         }
         let mut written = 0usize;
-        while written < max_evict && written < out.len() && self.lru_tail != NONE {
-            let victim = self.lru_tail;
+        while written < max_evict && written < out.len() && self.lru_tail != LINK_NONE {
+            let victim = slot_idx(self.lru_tail);
             if let Some(entry) = self.release_slot(victim) {
                 out[written] = Some(entry);
                 written += 1;
@@ -1122,6 +1200,14 @@ pub(crate) struct RcuInodeMeta {
 }
 
 impl RcuInodeMeta {
+    const EMPTY: Self = Self {
+        uid: 0,
+        gid: 0,
+        perm: 0,
+        file_type: RCU_FT_NONE,
+        dir_meta_gen: 0,
+    };
+
     #[inline]
     pub(crate) fn dac(self) -> DacMeta {
         DacMeta {
@@ -1185,7 +1271,7 @@ impl Drop for SeqlockWriteGuard<'_> {
     }
 }
 
-const NAME_WORDS: usize = DCACHE_MAX_NAME_LEN / 8;
+const NAME_WORDS: usize = DCACHE_MAX_NAME_LEN.div_ceil(8);
 
 #[inline]
 fn pack_name_words(name: &[u8]) -> [u64; NAME_WORDS] {
@@ -1219,7 +1305,7 @@ impl AtomicDentrySlot {
             name_words: [const { AtomicU64::new(0) }; NAME_WORDS],
             name_len: AtomicU8::new(0),
             state: AtomicU8::new(DentryState::Free as u8),
-            hash_next: AtomicU16::new(NONE),
+            hash_next: AtomicU16::new(LINK_NONE),
         }
     }
 
@@ -1259,7 +1345,7 @@ impl RcuDcacheShard {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            buckets: [const { AtomicU16::new(NONE) }; DCACHE_BUCKETS_PER_SHARD],
+            buckets: [const { AtomicU16::new(LINK_NONE) }; DCACHE_BUCKETS_PER_SHARD],
             slots: [const { AtomicDentrySlot::empty() }; DCACHE_ENTRIES_PER_SHARD],
         }
     }
@@ -1323,14 +1409,14 @@ impl RcuDcacheShard {
             let mut result = RcuDcacheResult::Miss;
             let mut hops = 0usize;
             let mut chain_corrupt = false;
-            while cur != NONE {
-                if hops >= DCACHE_ENTRIES_PER_SHARD || usize::from(cur) >= DCACHE_ENTRIES_PER_SHARD
-                {
+            while cur != LINK_NONE {
+                let idx = slot_idx(cur);
+                if hops >= DCACHE_ENTRIES_PER_SHARD || idx >= DCACHE_ENTRIES_PER_SHARD {
                     chain_corrupt = true;
                     break;
                 }
                 hops += 1;
-                let slot = &self.slots[usize::from(cur)];
+                let slot = &self.slots[idx];
                 let st = slot.state.load(Ordering::Relaxed);
                 let next = slot.hash_next.load(Ordering::Relaxed);
                 if st != DentryState::Free as u8
@@ -1390,29 +1476,27 @@ impl AtomicIcacheMetaSlot {
             gid: AtomicU32::new(0),
             perm: AtomicU16::new(0),
             file_type: AtomicU8::new(RCU_FT_NONE),
-            hash_next: AtomicU16::new(NONE),
+            hash_next: AtomicU16::new(LINK_NONE),
         }
     }
 
     #[inline]
     fn store_from(&self, src: &InodeSlot) {
         self.hash_next.store(src.hash_next, Ordering::Relaxed);
-        match (src.inode.is_some(), src.meta) {
-            (true, Some(meta)) => {
-                self.fs_id.store(src.fs_id, Ordering::Relaxed);
-                self.ino.store(src.ino, Ordering::Relaxed);
-                self.dir_meta_gen
-                    .store(meta.dir_meta_gen, Ordering::Relaxed);
-                self.uid.store(meta.uid, Ordering::Relaxed);
-                self.gid.store(meta.gid, Ordering::Relaxed);
-                self.perm.store(meta.perm, Ordering::Relaxed);
-                self.file_type.store(meta.file_type, Ordering::Relaxed);
-            }
-            _ => {
-                self.file_type.store(RCU_FT_NONE, Ordering::Relaxed);
-                self.fs_id.store(0, Ordering::Relaxed);
-                self.ino.store(0, Ordering::Relaxed);
-            }
+        if src.inode.is_some() && src.has_meta {
+            let meta = src.meta;
+            self.fs_id.store(src.fs_id, Ordering::Relaxed);
+            self.ino.store(src.ino, Ordering::Relaxed);
+            self.dir_meta_gen
+                .store(meta.dir_meta_gen, Ordering::Relaxed);
+            self.uid.store(meta.uid, Ordering::Relaxed);
+            self.gid.store(meta.gid, Ordering::Relaxed);
+            self.perm.store(meta.perm, Ordering::Relaxed);
+            self.file_type.store(meta.file_type, Ordering::Relaxed);
+        } else {
+            self.file_type.store(RCU_FT_NONE, Ordering::Relaxed);
+            self.fs_id.store(0, Ordering::Relaxed);
+            self.ino.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -1427,7 +1511,7 @@ impl RcuIcacheMetaShard {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            buckets: [const { AtomicU16::new(NONE) }; ICACHE_BUCKETS_PER_SHARD],
+            buckets: [const { AtomicU16::new(LINK_NONE) }; ICACHE_BUCKETS_PER_SHARD],
             slots: [const { AtomicIcacheMetaSlot::empty() }; ICACHE_ENTRIES_PER_SHARD],
         }
     }
@@ -1481,14 +1565,14 @@ impl RcuIcacheMetaShard {
             let mut result = RcuIcacheMetaResult::Miss;
             let mut hops = 0usize;
             let mut chain_corrupt = false;
-            while cur != NONE {
-                if hops >= ICACHE_ENTRIES_PER_SHARD || usize::from(cur) >= ICACHE_ENTRIES_PER_SHARD
-                {
+            while cur != LINK_NONE {
+                let idx = slot_idx(cur);
+                if hops >= ICACHE_ENTRIES_PER_SHARD || idx >= ICACHE_ENTRIES_PER_SHARD {
                     chain_corrupt = true;
                     break;
                 }
                 hops += 1;
-                let slot = &self.slots[usize::from(cur)];
+                let slot = &self.slots[idx];
                 let ft = slot.file_type.load(Ordering::Relaxed);
                 let next = slot.hash_next.load(Ordering::Relaxed);
                 if ft != RCU_FT_NONE
@@ -1969,19 +2053,22 @@ pub(crate) fn invalidate_fs(fs_id: u64) {
         if shard_idx >= ICACHE_SHARDS {
             break;
         }
-        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
-            [const { None }; ICACHE_ENTRIES_PER_SHARD];
-        let count = {
-            let mut shard = ICACHE[shard_idx].lock();
-            let n = shard.remove_by_fs(fs_id, &mut drained);
-            if n > 0 {
-                ICACHE_META_RCU[shard_idx].sync_from(&shard);
-                sync_icache_bit(shard_idx, usize::from(shard.count));
+        let mut cursor = 0usize;
+        while cursor < ICACHE_ENTRIES_PER_SHARD {
+            let mut drained: [Option<CachedInode>; ICACHE_DRAIN_BATCH] =
+                [const { None }; ICACHE_DRAIN_BATCH];
+            let count = {
+                let mut shard = ICACHE[shard_idx].lock();
+                let n = shard.remove_by_fs(fs_id, &mut cursor, &mut drained);
+                if n > 0 {
+                    ICACHE_META_RCU[shard_idx].sync_from(&shard);
+                    sync_icache_bit(shard_idx, usize::from(shard.count));
+                }
+                n
+            };
+            for slot in drained.iter_mut().take(count) {
+                drop(slot.take());
             }
-            n
-        };
-        for slot in drained.iter_mut().take(count) {
-            drop(slot.take());
         }
     }
 }
@@ -2011,19 +2098,26 @@ pub(crate) fn invalidate_all() {
         if shard_idx >= ICACHE_SHARDS {
             break;
         }
-        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
-            [const { None }; ICACHE_ENTRIES_PER_SHARD];
-        let count = {
-            let mut shard = ICACHE[shard_idx].lock();
-            let n = shard.clear(&mut drained);
-            if n > 0 {
-                ICACHE_META_RCU[shard_idx].sync_from(&shard);
-                sync_icache_bit(shard_idx, 0);
+        let mut drained_total = 0usize;
+        while drained_total < ICACHE_ENTRIES_PER_SHARD {
+            let mut drained: [Option<CachedInode>; ICACHE_DRAIN_BATCH] =
+                [const { None }; ICACHE_DRAIN_BATCH];
+            let count = {
+                let mut shard = ICACHE[shard_idx].lock();
+                let n = shard.clear(&mut drained);
+                if n > 0 {
+                    ICACHE_META_RCU[shard_idx].sync_from(&shard);
+                    sync_icache_bit(shard_idx, usize::from(shard.count));
+                }
+                n
+            };
+            for slot in drained.iter_mut().take(count) {
+                drop(slot.take());
             }
-            n
-        };
-        for slot in drained.iter_mut().take(count) {
-            drop(slot.take());
+            drained_total += count;
+            if count < ICACHE_DRAIN_BATCH {
+                break;
+            }
         }
     }
 }
@@ -2075,21 +2169,29 @@ pub fn shrink_icache(target: usize) -> usize {
         if shard_idx >= ICACHE_SHARDS {
             break;
         }
-        let mut drained: [Option<CachedInode>; ICACHE_ENTRIES_PER_SHARD] =
-            [const { None }; ICACHE_ENTRIES_PER_SHARD];
-        let count = {
-            let mut shard = ICACHE[shard_idx].lock();
-            let n = shard.shrink(target - evicted, &mut drained);
-            if n > 0 {
-                ICACHE_META_RCU[shard_idx].sync_from(&shard);
-                sync_icache_bit(shard_idx, usize::from(shard.count));
+        let mut shard_evicted = 0usize;
+        while evicted < target && shard_evicted < ICACHE_ENTRIES_PER_SHARD {
+            let mut drained: [Option<CachedInode>; ICACHE_DRAIN_BATCH] =
+                [const { None }; ICACHE_DRAIN_BATCH];
+            let want = (target - evicted).min(ICACHE_DRAIN_BATCH);
+            let count = {
+                let mut shard = ICACHE[shard_idx].lock();
+                let n = shard.shrink(want, &mut drained);
+                if n > 0 {
+                    ICACHE_META_RCU[shard_idx].sync_from(&shard);
+                    sync_icache_bit(shard_idx, usize::from(shard.count));
+                }
+                n
+            };
+            for slot in drained.iter_mut().take(count) {
+                drop(slot.take());
             }
-            n
-        };
-        for slot in drained.iter_mut().take(count) {
-            drop(slot.take());
+            evicted += count;
+            shard_evicted += count;
+            if count < want {
+                break;
+            }
         }
-        evicted += count;
     }
     if evicted > 0 {
         // lint-fetch-add: allow
@@ -2293,8 +2395,8 @@ mod tests {
         }
         assert_eq!(shard.pos_count, 16);
 
-        // Flood 200 distinct negative lookups into the same shard.
-        for i in 0..200u64 {
+        // Flood distinct negative lookups past the shard negative cap.
+        for i in 0..(DCACHE_MAX_NEGATIVE_PER_SHARD as u64 + 64) {
             let name = format!("neg_{}", i);
             let h = hash_dentry_key(fs_id, parent_ino, name.as_bytes());
             let (_, b) = dcache_shard_and_bucket(h);
@@ -3001,5 +3103,49 @@ mod tests {
             RcuIcacheMetaResult::Contended
         );
         drop(active_iwriter);
+    }
+
+    #[test]
+    fn dcache_caches_full_name_max_255_bytes_and_rcu_mirror_matches() {
+        let mut shard = DcacheShard::new();
+        let mirror = RcuDcacheShard::new();
+        let fs_id = 0x7777;
+        let parent_ino = 9;
+        let name = [b'x'; DCACHE_MAX_NAME_LEN];
+        assert_eq!(name.len(), 255);
+        let hash = hash_dentry_key(fs_id, parent_ino, &name);
+        let (_, bucket) = dcache_shard_and_bucket(hash);
+        let mut delta = RcuShardDelta::empty();
+        shard.put_tracked(
+            fs_id,
+            parent_ino,
+            &name,
+            hash,
+            bucket,
+            DcacheValue::Positive(999),
+            &mut delta,
+        );
+        mirror.apply_delta(&shard, &delta);
+        assert_eq!(
+            shard.lookup(fs_id, parent_ino, &name, hash, bucket),
+            Some(DcacheValue::Positive(999))
+        );
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, &name, hash, bucket),
+            RcuDcacheResult::Positive(999)
+        );
+        // Differing only in the final 255th byte must miss both shard and RCU mirror.
+        let mut other = name;
+        other[DCACHE_MAX_NAME_LEN - 1] = b'y';
+        let other_hash = hash_dentry_key(fs_id, parent_ino, &other);
+        let (_, other_bucket) = dcache_shard_and_bucket(other_hash);
+        assert_eq!(
+            shard.lookup(fs_id, parent_ino, &other, other_hash, other_bucket),
+            None
+        );
+        assert_eq!(
+            mirror.probe_rcu(fs_id, parent_ino, &other, other_hash, other_bucket),
+            RcuDcacheResult::Miss
+        );
     }
 }

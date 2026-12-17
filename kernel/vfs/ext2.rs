@@ -141,7 +141,7 @@ const DIRECT_ALLOCATION_METADATA_BLOCKS: usize = 4;
 /// (and images with small journals — including the R180-6 synthetic test
 /// image, `s_maxlen == 8` — remain mountable).
 const JOURNAL_TRANSACTION_BLOCKS: u32 = 1 + DIRECT_ALLOCATION_METADATA_BLOCKS as u32 + 1;
-const MAX_JOURNAL_BLOCKS: usize = 16 * 1024;
+const MAX_JOURNAL_BLOCKS: usize = 64 * 1024;
 
 // hostile-but-geometrically-valid images must not turn mount or
 // recovery into an effectively unbounded metadata walk.  These budgets are
@@ -819,6 +819,8 @@ pub fn run_ext2_mutation_scratch_self_test() {
             superblock_image: Ext2BlockBuf::empty(),
             tx_images: Ext2BlockBuf::empty(),
             checkpoint_buf: Ext2BlockBuf::empty(),
+            checkpoint_order: Vec::new(),
+            checkpoint_runs: Vec::new(),
         };
         let entry = JournalOverlayEntry {
             home: 3,
@@ -4913,7 +4915,7 @@ impl Drop for Ext2PageFrame {
     }
 }
 
-const META_CACHE_SETS: usize = 16;
+const META_CACHE_SETS: usize = 128;
 const META_CACHE_WAYS: usize = 2;
 const META_CACHE_SLOTS: usize = META_CACHE_SETS * META_CACHE_WAYS;
 
@@ -4933,27 +4935,52 @@ impl MetaCacheSlot {
     }
 }
 
-/// Bounded 32-slot (16-set x 2-way) write-through metadata read cache.
+/// Bounded 256-slot (128-set x 2-way) write-through metadata read cache.
 ///
 /// Activated strictly after `Ext2Fs::mount()` completes on 4 KiB devices that
 /// advertise `supports_coalesced_write()`. Every physical write updates cached
 /// slots in place (never evicting hot metadata for data/journal traffic) and
-/// any I/O error invalidates the entire cache fail-closed.
+/// any I/O error invalidates the entire cache fail-closed. Slot tables are
+/// heap-allocated lazily on first `store()` so `Ext2Fs` stays tiny on the
+/// mount stack.
 struct MetadataBlockCache {
-    slots: [MetaCacheSlot; META_CACHE_SLOTS],
-    next_way: [u8; META_CACHE_SETS],
+    slots: Vec<MetaCacheSlot>,
+    next_way: Vec<u8>,
 }
 
 impl MetadataBlockCache {
     const fn new() -> Self {
         Self {
-            slots: [const { MetaCacheSlot::empty() }; META_CACHE_SLOTS],
-            next_way: [0; META_CACHE_SETS],
+            slots: Vec::new(),
+            next_way: Vec::new(),
         }
     }
 
+    fn ensure_allocated(&mut self) -> bool {
+        if self.slots.len() == META_CACHE_SLOTS && self.next_way.len() == META_CACHE_SETS {
+            return true;
+        }
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(META_CACHE_SLOTS).is_err() {
+            return false;
+        }
+        let mut next_way = Vec::new();
+        if next_way.try_reserve_exact(META_CACHE_SETS).is_err() {
+            return false;
+        }
+        for _ in 0..META_CACHE_SLOTS {
+            slots.push(MetaCacheSlot::empty());
+        }
+        for _ in 0..META_CACHE_SETS {
+            next_way.push(0);
+        }
+        self.slots = slots;
+        self.next_way = next_way;
+        true
+    }
+
     fn lookup(&self, block_no: u32, out: &mut [u8]) -> bool {
-        if out.len() < PAGE_SIZE {
+        if out.len() < PAGE_SIZE || self.slots.len() < META_CACHE_SLOTS {
             return false;
         }
         let set = (block_no as usize) & (META_CACHE_SETS - 1);
@@ -4971,7 +4998,7 @@ impl MetadataBlockCache {
     }
 
     fn store(&mut self, block_no: u32, data: &[u8]) {
-        if data.len() < PAGE_SIZE {
+        if data.len() < PAGE_SIZE || !self.ensure_allocated() {
             return;
         }
         let set = (block_no as usize) & (META_CACHE_SETS - 1);
@@ -5010,7 +5037,7 @@ impl MetadataBlockCache {
     }
 
     fn update_if_present(&mut self, block_no: u32, data: &[u8]) {
-        if data.len() < PAGE_SIZE {
+        if data.len() < PAGE_SIZE || self.slots.len() < META_CACHE_SLOTS {
             return;
         }
         let set = (block_no as usize) & (META_CACHE_SETS - 1);
@@ -5038,12 +5065,12 @@ impl MetadataBlockCache {
 /// Minimum cap on buffered dirty 4 KiB pages across a mounted `Ext2Fs` (512 KiB,
 /// active on <=256 MiB machines). On larger RAM machines N3.1c scales the live
 /// cap proportionally with `runtime_page_cache_max_pages() / 4` up to
-/// `MAX_DIRTY_PAGES_PER_FS_MAX` (16 MiB) so dirty writeback pressure tracks RAM.
+/// `MAX_DIRTY_PAGES_PER_FS_MAX` (256 MiB) so dirty writeback pressure tracks RAM.
 const MAX_DIRTY_PAGES_PER_FS: usize = 128;
-/// Upper ceiling on buffered dirty 4 KiB pages across a mounted `Ext2Fs` (16 MiB).
-const MAX_DIRTY_PAGES_PER_FS_MAX: usize = 4096;
+/// Upper ceiling on buffered dirty 4 KiB pages across a mounted `Ext2Fs` (256 MiB).
+const MAX_DIRTY_PAGES_PER_FS_MAX: usize = 65_536;
 /// Hard cap on simultaneously pinned dirty inodes per `Ext2Fs`.
-const MAX_DIRTY_INODES_PER_FS: usize = 128;
+const MAX_DIRTY_INODES_PER_FS: usize = 4096;
 /// Stack-allocated batch size per dirty-inode flush pass (keeps stack frames tiny).
 const DIRTY_INODE_FLUSH_BATCH: usize = 32;
 
@@ -5266,10 +5293,10 @@ impl Drop for Ext2BlockBuf {
 
 /// Maximum unique dirty metadata home blocks buffered across an uncheckpointed
 /// delayed-checkpoint JBD2 epoch before forcing a batch checkpoint.
-const PENDING_CHECKPOINT_MAX_BLOCKS: usize = 48;
+const PENDING_CHECKPOINT_MAX_BLOCKS: usize = 128;
 /// Maximum sequential committed transactions held in a single uncheckpointed
 /// JBD2 epoch before forcing a batch checkpoint.
-const PENDING_CHECKPOINT_MAX_TXS: usize = 64;
+const PENDING_CHECKPOINT_MAX_TXS: usize = 128;
 
 struct DirtyInodeEntry {
     inode: Arc<Ext2Inode>,
@@ -5300,20 +5327,33 @@ impl PendingCheckpointEntry {
 /// heap on bare-metal) and NEVER evicted until `checkpoint_pending_journal()`
 /// writes all dirty homes to disk and completes `flush_device()`.
 struct PendingCheckpointBuffer {
-    entries: [PendingCheckpointEntry; PENDING_CHECKPOINT_MAX_BLOCKS],
+    entries: Vec<PendingCheckpointEntry>,
     len: usize,
 }
 
 impl PendingCheckpointBuffer {
     const fn new() -> Self {
         Self {
-            entries: [const { PendingCheckpointEntry::empty() }; PENDING_CHECKPOINT_MAX_BLOCKS],
+            entries: Vec::new(),
             len: 0,
         }
     }
 
+    fn ensure_allocated(&mut self) -> Result<(), FsError> {
+        if self.entries.len() < PENDING_CHECKPOINT_MAX_BLOCKS {
+            let need = PENDING_CHECKPOINT_MAX_BLOCKS - self.entries.len();
+            self.entries
+                .try_reserve_exact(need)
+                .map_err(|_| FsError::NoMem)?;
+            for _ in 0..need {
+                self.entries.push(PendingCheckpointEntry::empty());
+            }
+        }
+        Ok(())
+    }
+
     fn lookup(&self, block_no: u32, out: &mut [u8]) -> bool {
-        if out.len() < PAGE_SIZE {
+        if out.len() < PAGE_SIZE || self.len == 0 {
             return false;
         }
         for entry in &self.entries[..self.len] {
@@ -5341,6 +5381,7 @@ impl PendingCheckpointBuffer {
     /// Pre-allocate any physical frames required to absorb `homes` so recording
     /// post-images after commit Flush #2 is infallible.
     fn prepare_slots(&mut self, homes: &[u32]) -> Result<(), FsError> {
+        self.ensure_allocated()?;
         let mut next_slot = self.len;
         for &home in homes {
             if self.entries[..self.len].iter().any(|e| e.home == home) {
@@ -5419,6 +5460,10 @@ struct Ext2Journal {
     /// Pre-allocated staging buffer for coalescing contiguous home-block
     /// checkpoint runs on devices with `supports_coalesced_write()`.
     checkpoint_buf: Ext2BlockBuf,
+    /// Pre-allocated scratch for sorting delayed-checkpoint homes off the kernel stack.
+    checkpoint_order: Vec<(u32, usize)>,
+    /// Pre-allocated scratch for coalescing contiguous checkpoint runs off the kernel stack.
+    checkpoint_runs: Vec<(u32, usize, usize)>,
 }
 
 impl Ext2Journal {
@@ -5442,6 +5487,8 @@ impl Ext2Journal {
             superblock_image: Ext2BlockBuf::empty(),
             tx_images: Ext2BlockBuf::empty(),
             checkpoint_buf: Ext2BlockBuf::empty(),
+            checkpoint_order: Vec::new(),
+            checkpoint_runs: Vec::new(),
         }
     }
 
@@ -10000,6 +10047,24 @@ impl Ext2Fs {
         };
 
         let superblock_image = Ext2BlockBuf::try_new_zeroed(block_len)?;
+        let mut checkpoint_order = Vec::new();
+        let mut checkpoint_runs = Vec::new();
+        if block_len == PAGE_SIZE {
+            checkpoint_order
+                .try_reserve_exact(PENDING_CHECKPOINT_MAX_BLOCKS)
+                .map_err(|_| FsError::NoMem)?;
+            for _ in 0..PENDING_CHECKPOINT_MAX_BLOCKS {
+                checkpoint_order.push((0, 0));
+            }
+            if self.dev.supports_coalesced_write() {
+                checkpoint_runs
+                    .try_reserve_exact(PENDING_CHECKPOINT_MAX_BLOCKS)
+                    .map_err(|_| FsError::NoMem)?;
+                for _ in 0..PENDING_CHECKPOINT_MAX_BLOCKS {
+                    checkpoint_runs.push((0, 0, 0));
+                }
+            }
+        }
 
         Ok(Ext2Journal {
             blocks,
@@ -10017,6 +10082,8 @@ impl Ext2Fs {
             superblock_image,
             tx_images,
             checkpoint_buf,
+            checkpoint_order,
+            checkpoint_runs,
         })
     }
 
@@ -17523,24 +17590,32 @@ impl Ext2Fs {
         if block_len != PAGE_SIZE {
             return Err(FsError::Invalid);
         }
-        let mut order = [(0u32, 0usize); PENDING_CHECKPOINT_MAX_BLOCKS];
-        let count = {
-            let pending = self.pending_checkpoint.lock();
-            let len = pending.len;
-            for (idx, entry) in pending.entries[..len].iter().enumerate() {
-                order[idx] = (entry.home, idx);
+        let count = self.pending_checkpoint.lock().len;
+        if journal.checkpoint_order.len() < count {
+            let need = count - journal.checkpoint_order.len();
+            journal
+                .checkpoint_order
+                .try_reserve_exact(need)
+                .map_err(|_| FsError::NoMem)?;
+            for _ in 0..need {
+                journal.checkpoint_order.push((0, 0));
             }
-            len
-        };
+        }
+        {
+            let pending = self.pending_checkpoint.lock();
+            for (idx, entry) in pending.entries[..count].iter().enumerate() {
+                journal.checkpoint_order[idx] = (entry.home, idx);
+            }
+        }
         if count > 0 {
             for i in 1..count {
-                let key = order[i];
+                let key = journal.checkpoint_order[i];
                 let mut j = i;
-                while j > 0 && order[j - 1].0 > key.0 {
-                    order[j] = order[j - 1];
+                while j > 0 && journal.checkpoint_order[j - 1].0 > key.0 {
+                    journal.checkpoint_order[j] = journal.checkpoint_order[j - 1];
                     j -= 1;
                 }
-                order[j] = key;
+                journal.checkpoint_order[j] = key;
             }
             let max_io_bytes =
                 (self.dev.max_sectors_per_bio() as usize).saturating_mul(self.sector_size as usize);
@@ -17549,19 +17624,28 @@ impl Ext2Fs {
                 && journal.checkpoint_buf.len() >= JOURNAL_MAX_METADATA_BLOCKS * 2 * block_len;
 
             if can_pair {
-                let mut runs = [(0u32, 0usize, 0usize); PENDING_CHECKPOINT_MAX_BLOCKS];
+                if journal.checkpoint_runs.len() < count {
+                    let need = count - journal.checkpoint_runs.len();
+                    journal
+                        .checkpoint_runs
+                        .try_reserve_exact(need)
+                        .map_err(|_| FsError::NoMem)?;
+                    for _ in 0..need {
+                        journal.checkpoint_runs.push((0, 0, 0));
+                    }
+                }
                 let mut run_count = 0usize;
                 let mut pos = 0usize;
                 while pos < count {
-                    let base = order[pos].0;
+                    let base = journal.checkpoint_order[pos].0;
                     let mut len = 1usize;
                     while pos + len < count
                         && len < max_run_blocks
-                        && order[pos + len].0 == base.wrapping_add(len as u32)
+                        && journal.checkpoint_order[pos + len].0 == base.wrapping_add(len as u32)
                     {
                         len += 1;
                     }
-                    runs[run_count] = (base, pos, len);
+                    journal.checkpoint_runs[run_count] = (base, pos, len);
                     run_count += 1;
                     pos += len;
                 }
@@ -17569,14 +17653,14 @@ impl Ext2Fs {
                 let mut idx = 0usize;
                 while idx < run_count {
                     if idx + 1 < run_count {
-                        let (b0, p0, n0) = runs[idx];
-                        let (b1, p1, n1) = runs[idx + 1];
+                        let (b0, p0, n0) = journal.checkpoint_runs[idx];
+                        let (b1, p1, n1) = journal.checkpoint_runs[idx + 1];
                         let bytes0 = n0 * block_len;
                         let bytes1 = n1 * block_len;
                         {
                             let pending = self.pending_checkpoint.lock();
                             for step in 0..n0 {
-                                let slot = order[p0 + step].1;
+                                let slot = journal.checkpoint_order[p0 + step].1;
                                 let src = pending.entries[slot]
                                     .frame
                                     .as_ref()
@@ -17586,7 +17670,7 @@ impl Ext2Fs {
                                     .copy_from_slice(&src[..block_len]);
                             }
                             for step in 0..n1 {
-                                let slot = order[p1 + step].1;
+                                let slot = journal.checkpoint_order[p1 + step].1;
                                 let src = pending.entries[slot]
                                     .frame
                                     .as_ref()
@@ -17603,12 +17687,12 @@ impl Ext2Fs {
                         )?;
                         idx += 2;
                     } else {
-                        let (b0, p0, n0) = runs[idx];
+                        let (b0, p0, n0) = journal.checkpoint_runs[idx];
                         let bytes0 = n0 * block_len;
                         {
                             let pending = self.pending_checkpoint.lock();
                             for step in 0..n0 {
-                                let slot = order[p0 + step].1;
+                                let slot = journal.checkpoint_order[p0 + step].1;
                                 let src = pending.entries[slot]
                                     .frame
                                     .as_ref()
@@ -17630,7 +17714,7 @@ impl Ext2Fs {
                     }
                 }
             } else {
-                for &(home, slot) in &order[..count] {
+                for &(home, slot) in &journal.checkpoint_order[..count] {
                     {
                         let pending = self.pending_checkpoint.lock();
                         let src = pending.entries[slot]

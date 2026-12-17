@@ -103,7 +103,7 @@ pub const MAX_BIO_BYTES: usize = (MAX_BIO_SECTORS as usize) * (DEFAULT_SECTOR_SI
 pub const MAX_BIO_VECS: usize = 256;
 
 /// Maximum number of registered block devices.
-pub const MAX_BLOCK_DEVICES: usize = 64;
+pub const MAX_BLOCK_DEVICES: usize = 256;
 
 // ============================================================================
 // Error Types

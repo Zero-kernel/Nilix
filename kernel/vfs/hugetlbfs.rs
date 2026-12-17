@@ -82,9 +82,11 @@ fn resize_admitted_bytes(buf: &mut AdmittedVec<u8>, new_len: usize) -> Result<()
     Ok(())
 }
 
-/// Maximum single file payload stored inline in hosted/kernel `hugetlbfs` (16 MiB).
-const MAX_HUGETLB_FILE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_HUGETLB_INODES: usize = 256;
+/// Maximum single `hugetlbfs` file size (16 GiB ceiling; physical 2 MiB
+/// hugepage files are further bounded by the live `mm::hugetlb` pool, while
+/// inline 1 GiB fallback files are bounded by `HeapClass::Vfs` admission).
+const MAX_HUGETLB_FILE_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const MAX_HUGETLB_INODES: usize = 4096;
 
 static NEXT_HUGETLB_FS_ID: AtomicU64 = AtomicU64::new(0x4855_4745_0000_0001);
 

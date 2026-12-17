@@ -2563,7 +2563,7 @@ fn vfs_flock_callback(fd: i32, operation: i32) -> Result<(), SyscallError> {
 ///
 /// Returns `Ok(true)` when `raw` was updated and must be copied back to userspace
 /// (`F_GETLK` / `F_OFD_GETLK`), or `Ok(false)` for lock-mutation commands.
-const MAX_EXPORTED_FILE_HANDLES: usize = 512;
+const MAX_EXPORTED_FILE_HANDLES: usize = 8192;
 
 static EXPORTED_FILE_HANDLES: spin::Mutex<
     mm::AdmittedMap<

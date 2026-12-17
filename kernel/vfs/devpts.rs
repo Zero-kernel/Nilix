@@ -161,12 +161,9 @@ impl Inode for DevPtsRootInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let mut active = [0u32; MAX_PTYS];
-        let count = pty::list_active_ptys(&mut active);
-        if offset >= count {
+        let Some(index) = pty::nth_active_pty(offset) else {
             return Ok(None);
-        }
-        let index = active[offset];
+        };
         let mut name = String::new();
         name.try_reserve(12).map_err(|_| FsError::NoMem)?;
         let _ = write!(&mut name, "{index}");

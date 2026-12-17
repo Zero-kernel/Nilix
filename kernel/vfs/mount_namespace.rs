@@ -76,7 +76,7 @@ pub const MAX_MNT_NS_LEVEL: u8 = 32;
 /// generous for any realistic workload; the limit prevents a CAP_SYS_ADMIN
 /// holder from exhausting kernel heap via a mount storm within a single
 /// namespace.
-pub const MAX_MOUNTS_PER_NS: usize = 4096;
+pub const MAX_MOUNTS_PER_NS: usize = 100_000;
 
 /// Bound every externally supplied mount path before normalization.  The
 /// mount-namespace table is a public API, so relying only on the per-mount

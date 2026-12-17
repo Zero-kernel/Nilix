@@ -34,7 +34,7 @@ const PREVIOUS_LENGTH_OFFSET: usize = PREVIOUS_OFFSET + 4;
 const TYPE_OFFSET: usize = PREVIOUS_LENGTH_OFFSET + 2;
 const TAIL_OFFSET: usize = TYPE_OFFSET + 1;
 pub(super) const INTENT_END: usize = TAIL_OFFSET + 128;
-const MAX_ORPHANS: usize = 1024;
+const MAX_ORPHANS: usize = 8192;
 const NO_PREVIOUS: u32 = u32::MAX;
 const _: () = assert!(INTENT_END <= 1024);
 
