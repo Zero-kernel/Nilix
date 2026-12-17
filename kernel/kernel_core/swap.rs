@@ -32,12 +32,12 @@ use mm::page_table::{
     with_user_root_manager_sync,
 };
 
-/// Maximum simultaneously active swap areas (4-bit `swap_type` supports up to 16;
-/// 8 keeps the static registry compact).
-pub const MAX_SWAP_AREAS: usize = 8;
+/// Maximum simultaneously active swap areas (aligned with Linux `MAX_SWAPFILES = 32`,
+/// backed by the 5-bit `swap_type` field in `mm::page_table::encode_swap_pte`).
+pub const MAX_SWAP_AREAS: usize = 32;
 
-/// Maximum usable swap pages per swap area (262,144 pages = 1 GiB -> 512 KiB slot table).
-const MAX_SWAP_PAGES_PER_AREA: u32 = 262_144;
+/// Maximum usable swap pages per swap area (1,048,576 pages = 4 GiB).
+const MAX_SWAP_PAGES_PER_AREA: u32 = 1_048_576;
 
 /// Maximum bad page entries in a Linux v1 `SWAPSPACE2` header (`1024 + 12 + 637*4 <= 4086`).
 const MAX_SWAP_BADPAGES: u32 = 637;
@@ -2322,6 +2322,23 @@ mod tests {
             decode_swap_pte(updated),
             Some((5, 0x1234_5678, true, false, true))
         );
+
+        // Verify full 5-bit `swap_type` (`0..32`, matching Linux `MAX_SWAPFILES`) roundtrip.
+        for ty in 0u8..MAX_SWAP_AREAS as u8 {
+            let enc = encode_swap_pte(ty, 0x00ab_cdef, true, false, true);
+            assert!(is_swap_pte(enc));
+            assert_eq!(
+                decode_swap_pte(enc),
+                Some((ty, 0x00ab_cdef, true, false, true))
+            );
+            let upd = update_swap_pte_prot(enc, false, true, false);
+            assert_eq!(
+                decode_swap_pte(upd),
+                Some((ty, 0x00ab_cdef, false, true, false)),
+                "update_swap_pte_prot must preserve 5-bit swap_type {}",
+                ty
+            );
+        }
 
         // Present PTE and PROT_NONE (USER=1, PRESENT=0) PTE must NOT look like Swap PTEs.
         assert!(!is_swap_pte(0));

@@ -801,11 +801,26 @@ pub fn run_fork_reconcile_refcount_self_test() {
     );
 }
 
-/// 最大参数总字节数（argv + envp 字符串总大小上限）
+/// Baseline combined `argv` + `envp` string budget on 1x (2 MiB) static heaps.
 pub(super) const MAX_ARG_TOTAL: usize = 256 * 1024;
 
-/// 单个参数最大长度
-pub(super) const MAX_ARG_STRLEN: usize = 4096;
+/// Linux 7.x `ARG_MAX` ceiling (2 MiB) used on RAM-scaled guests.
+pub(super) const MAX_ARG_TOTAL_CEILING: usize = 2 * 1024 * 1024;
+
+/// Runtime RAM-scaled combined `argv` + `envp` byte budget.
+///
+/// Preserves the 256 KiB baseline at `admission_scale() == 1` (fitting within
+/// the 1 MiB `EXEC_TRANSACTION_PEAK_BYTES` transaction cap) and scales up to
+/// Linux's 2 MiB `ARG_MAX` on multi-GiB guests.
+#[inline]
+pub(super) fn runtime_max_arg_total() -> usize {
+    MAX_ARG_TOTAL
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(MAX_ARG_TOTAL_CEILING)
+}
+
+/// 单个参数最大长度（对齐 Linux `MAX_ARG_STRLEN = PAGE_SIZE * 32 = 128 KiB`）
+pub(super) const MAX_ARG_STRLEN: usize = 128 * 1024;
 
 /// 最大单次读写长度（X-2 安全修复：防止内核堆耗尽 DoS）
 ///

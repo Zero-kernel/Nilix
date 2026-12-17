@@ -40,28 +40,24 @@ pub const PIPE_BUF: usize = 4096;
 // Exact-lifetime charged Pipe Arc allocator (RF180-42 convergence)
 // ============================================================================
 
-/// Every live pipe consumes at least one `PIPE_BUF` backing allocation, so the
-/// Pipe class byte gate can never authorize more live Pipe Arc allocations than
-/// this fixed slot count. Static slots avoid recursively allocating metadata for
-/// the allocation being accounted.
-const PIPE_ARC_CHARGE_SLOTS: usize = HeapClass::Pipe.limit_bytes() / PIPE_BUF + 1;
+/// Maximum number of simultaneously live pipe Arc control blocks.
+///
+/// Sized at 16,384 (matching Linux-scale concurrent pipe/FIFO workloads on
+/// multi-GiB RAM rather than the 1x 261-slot floor) while keeping `.bss`
+/// compact (~640 KiB) and preserving `<= u16::MAX` slot indices.
+const PIPE_ARC_CHARGE_SLOTS: usize = 16_384;
+const _: () = assert!(PIPE_ARC_CHARGE_SLOTS >= HeapClass::Pipe.limit_bytes() / PIPE_BUF + 1);
 const _: () = assert!(PIPE_ARC_CHARGE_SLOTS <= u16::MAX as usize);
 
-struct PipeArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    charge: HeapCharge,
-}
-
 struct PipeArcChargeTable {
-    slots: [Option<PipeArcChargeSlot>; PIPE_ARC_CHARGE_SLOTS],
+    slots: [mm::BssChargeSlot; PIPE_ARC_CHARGE_SLOTS],
     next_hint: usize,
 }
 
 impl PipeArcChargeTable {
     const fn new() -> Self {
         Self {
-            slots: [const { None }; PIPE_ARC_CHARGE_SLOTS],
+            slots: [const { mm::BssChargeSlot::empty() }; PIPE_ARC_CHARGE_SLOTS],
             next_hint: 0,
         }
     }
@@ -96,12 +92,11 @@ impl PipeArcAllocator {
         let start = table.next_hint % len;
         for offset in 0..len {
             let index = (start + offset) % len;
-            if table.slots[index].is_none() {
-                table.slots[index] = Some(PipeArcChargeSlot {
+            if table.slots[index].is_empty() {
+                table.slots[index].install(
                     generation,
-                    allocated: false,
-                    charge: charge.take().expect("pipe Arc charge moved once"),
-                });
+                    charge.take().expect("pipe Arc charge moved once"),
+                );
                 table.next_hint = (index + 1) % len;
                 return Ok(Self {
                     slot: index as u16,
@@ -119,15 +114,12 @@ impl PipeArcAllocator {
             .slots
             .get_mut(idx)
             .expect("RF180-42 pipe Arc allocator slot out of range");
-        match slot.as_ref() {
-            Some(entry) if entry.generation == self.generation => {}
+        match slot.generation() {
+            Some(g) if g == self.generation => {}
             Some(_) => panic!("RF180-42 stale pipe Arc allocator generation"),
             None => panic!("RF180-42 pipe Arc charge released twice"),
         }
-        let charge = slot
-            .take()
-            .expect("validated pipe Arc charge disappeared")
-            .charge;
+        let charge = slot.take().expect("validated pipe Arc charge disappeared");
         table.next_hint = idx;
         charge
     }
@@ -142,8 +134,7 @@ impl PipeArcAllocator {
             .lock()
             .slots
             .get(self.slot as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|entry| entry.generation == self.generation)
+            .is_some_and(|entry| entry.generation() == Some(self.generation))
     }
 }
 
@@ -151,30 +142,22 @@ unsafe impl Allocator for PipeArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
             let mut table = PIPE_ARC_CHARGES.lock();
-            let Some(entry) = table
-                .slots
-                .get_mut(self.slot as usize)
-                .and_then(Option::as_mut)
-            else {
+            let Some(entry) = table.slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         match Global.allocate(layout) {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
                 let mut table = PIPE_ARC_CHARGES.lock();
-                if let Some(entry) = table
-                    .slots
-                    .get_mut(self.slot as usize)
-                    .and_then(Option::as_mut)
-                {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                if let Some(entry) = table.slots.get_mut(self.slot as usize) {
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)

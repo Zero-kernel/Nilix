@@ -67,32 +67,19 @@ pub type FutexKey = (ProcessId, usize);
 
 /// Maximum number of simultaneously live process Arc control blocks.
 ///
-/// `HeapClass::CoreProcess` is capped at 512 KiB, and the compile-time assertion
-/// below proves every `Mutex<Process>` payload consumes at least 512 bytes. The
-/// byte ledger therefore rejects a 1025th process Arc before this fixed, heap-
-/// independent registry can be exhausted.
-const PROCESS_ARC_CHARGE_SLOTS: usize = 1024;
+/// Sized at 32,768 (matching `PID_MAX`) so RAM-scaled `HeapClass::CoreProcess`
+/// workloads are never artificially capped at 1,024 processes/threads by this
+/// static charge registry.
+const PROCESS_ARC_CHARGE_SLOTS: usize = 32_768;
 const _: () = assert!(PROCESS_ARC_CHARGE_SLOTS <= (u16::MAX as usize) + 1);
-
-struct ProcessArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    charge: HeapCharge,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProcessArcReleaseError {
-    OutOfRange,
-    StaleGeneration,
-    DoubleRelease,
-}
 
 /// Fixed-capacity O(1) slot table for RF180-40 process `Arc` admission charges.
 ///
-/// Invariant: every index in `0..next_fresh` is either live (`slots[i].is_some()`)
+/// Invariant: every index in `0..next_fresh` is either live (`!slots[i].is_empty()`)
 /// or present exactly once in `free_stack[0..free_len]`, never both.
+/// All-zero `BssChargeSlot` entries keep this table in ELF `.bss` (0 bytes on disk).
 struct ProcessArcChargeTable<const SLOTS: usize> {
-    slots: [Option<ProcessArcChargeSlot>; SLOTS],
+    slots: [mm::BssChargeSlot; SLOTS],
     free_stack: [u16; SLOTS],
     free_len: usize,
     next_fresh: usize,
@@ -101,7 +88,7 @@ struct ProcessArcChargeTable<const SLOTS: usize> {
 impl<const SLOTS: usize> ProcessArcChargeTable<SLOTS> {
     const fn new() -> Self {
         Self {
-            slots: [const { None }; SLOTS],
+            slots: [const { mm::BssChargeSlot::empty() }; SLOTS],
             free_stack: [0; SLOTS],
             free_len: 0,
             next_fresh: 0,
@@ -122,19 +109,17 @@ impl<const SLOTS: usize> ProcessArcChargeTable<SLOTS> {
 
         let slot = &mut self.slots[index];
         assert!(
-            slot.is_none(),
+            slot.is_empty(),
             "RF180-40 process Arc freelist returned occupied slot"
         );
-        *slot = Some(ProcessArcChargeSlot {
-            generation,
-            allocated: false,
-            charge,
-        });
+        slot.install(generation, charge);
         Ok(index as u16)
     }
 
-    fn slot_mut(&mut self, slot: u16) -> Option<&mut ProcessArcChargeSlot> {
-        self.slots.get_mut(slot as usize).and_then(Option::as_mut)
+    fn slot_mut(&mut self, slot: u16) -> Option<&mut mm::BssChargeSlot> {
+        self.slots
+            .get_mut(slot as usize)
+            .filter(|entry| !entry.is_empty())
     }
 
     fn try_take_charge(
@@ -145,15 +130,14 @@ impl<const SLOTS: usize> ProcessArcChargeTable<SLOTS> {
         let Some(slot) = self.slots.get_mut(slot_index as usize) else {
             return Err(ProcessArcReleaseError::OutOfRange);
         };
-        match slot.as_ref() {
-            Some(entry) if entry.generation == generation => {}
+        match slot.generation() {
+            Some(g) if g == generation => {}
             Some(_) => return Err(ProcessArcReleaseError::StaleGeneration),
             None => return Err(ProcessArcReleaseError::DoubleRelease),
         }
         let charge = slot
             .take()
-            .expect("validated process Arc charge disappeared")
-            .charge;
+            .expect("validated process Arc charge disappeared");
         assert!(
             self.free_len < SLOTS,
             "RF180-40 process Arc freelist overflow"
@@ -162,6 +146,13 @@ impl<const SLOTS: usize> ProcessArcChargeTable<SLOTS> {
         self.free_len += 1;
         Ok(charge)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessArcReleaseError {
+    OutOfRange,
+    StaleGeneration,
+    DoubleRelease,
 }
 
 static PROCESS_ARC_CHARGES: Mutex<ProcessArcChargeTable<PROCESS_ARC_CHARGE_SLOTS>> =
@@ -239,10 +230,10 @@ unsafe impl Allocator for ProcessArcAllocator {
             let Some(entry) = table.slot_mut(self.slot) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         match Global.allocate(layout) {
@@ -250,8 +241,8 @@ unsafe impl Allocator for ProcessArcAllocator {
             Err(error) => {
                 let mut table = PROCESS_ARC_CHARGES.lock();
                 if let Some(entry) = table.slot_mut(self.slot) {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)
@@ -5250,9 +5241,11 @@ unsafe fn init_default_rlimits_in_place(dst: *mut [RLimit; RLIMIT_NLIMITS]) {
         rlim_cur: DEFAULT_RLIMIT_NOFILE_SOFT,
         rlim_max: MAX_FD as u64,
     });
-    // Derived from single-sourced mapped floor.
+    // Match Linux x86_64 default `RLIMIT_STACK`: 8 MiB soft, RLIM_INFINITY hard.
+    // The reserved architectural stack window (`USER_STACK_SIZE`, 64 MiB + guard)
+    // allows `setrlimit(RLIMIT_STACK, ...)` to raise stack growth well past 8 MiB.
     elem.add(RLIMIT_STACK).write(RLimit {
-        rlim_cur: crate::elf_loader::USER_STACK_TOP - crate::elf_loader::user_stack_usable_floor(),
+        rlim_cur: crate::elf_loader::DEFAULT_RLIMIT_STACK_BYTES,
         rlim_max: RLIM_INFINITY,
     });
     // Linux default: core dumps disabled (soft=0, hard=RLIM_INFINITY) until opted in.

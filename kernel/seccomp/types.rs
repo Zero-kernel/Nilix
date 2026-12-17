@@ -27,21 +27,16 @@ use spin::Mutex;
 // Charged Seccomp Filter Arc Allocator
 // ============================================================================
 
-/// Every Arc charge is at least the two Arc counters plus allocator-link slack,
-/// or four machine words. Consequently this table can represent every filter
-/// Arc that the CoreProcess byte gate could admit; it does not impose a smaller
-/// object-count limit than the authoritative byte ledger.
-const SECCOMP_ARC_CHARGE_SLOTS: usize =
-    HeapClass::CoreProcess.limit_bytes() / (4 * size_of::<usize>());
+/// Maximum simultaneously live seccomp filter Arc allocations (32,768,
+/// scaling cleanly beyond the 1x 512 KiB `CoreProcess` floor on multi-GiB RAM).
+const SECCOMP_ARC_CHARGE_SLOTS: usize = 32_768;
+const _: () = assert!(
+    SECCOMP_ARC_CHARGE_SLOTS >= HeapClass::CoreProcess.limit_bytes() / (4 * size_of::<usize>())
+);
+const _: () = assert!(SECCOMP_ARC_CHARGE_SLOTS <= u16::MAX as usize);
 
-struct SeccompArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    charge: HeapCharge,
-}
-
-static SECCOMP_ARC_CHARGES: Mutex<[Option<SeccompArcChargeSlot>; SECCOMP_ARC_CHARGE_SLOTS]> =
-    Mutex::new([const { None }; SECCOMP_ARC_CHARGE_SLOTS]);
+static SECCOMP_ARC_CHARGES: Mutex<[mm::BssChargeSlot; SECCOMP_ARC_CHARGE_SLOTS]> =
+    Mutex::new([const { mm::BssChargeSlot::empty() }; SECCOMP_ARC_CHARGE_SLOTS]);
 static NEXT_SECCOMP_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 static SECCOMP_ARC_SEARCH_HINT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -74,12 +69,11 @@ impl SeccompArcAllocator {
         let start = SECCOMP_ARC_SEARCH_HINT.load(Ordering::Relaxed) % SECCOMP_ARC_CHARGE_SLOTS;
         for step in 0..SECCOMP_ARC_CHARGE_SLOTS {
             let index = (start + step) % SECCOMP_ARC_CHARGE_SLOTS;
-            if slots[index].is_none() {
-                slots[index] = Some(SeccompArcChargeSlot {
+            if slots[index].is_empty() {
+                slots[index].install(
                     generation,
-                    allocated: false,
-                    charge: charge.take().expect("seccomp Arc charge moved once"),
-                });
+                    charge.take().expect("seccomp Arc charge moved once"),
+                );
                 SECCOMP_ARC_SEARCH_HINT
                     .store((index + 1) % SECCOMP_ARC_CHARGE_SLOTS, Ordering::Relaxed);
                 return Ok(Self {
@@ -96,15 +90,14 @@ impl SeccompArcAllocator {
         let slot = slots
             .get_mut(self.slot as usize)
             .expect("RF180-28 seccomp Arc allocator slot out of range");
-        match slot.as_ref() {
-            Some(entry) if entry.generation == self.generation => {}
+        match slot.generation() {
+            Some(g) if g == self.generation => {}
             Some(_) => panic!("RF180-28 stale seccomp Arc allocator generation"),
             None => panic!("RF180-28 seccomp Arc charge released twice"),
         }
         let charge = slot
             .take()
-            .expect("validated seccomp Arc charge disappeared")
-            .charge;
+            .expect("validated seccomp Arc charge disappeared");
         SECCOMP_ARC_SEARCH_HINT.store(self.slot as usize, Ordering::Relaxed);
         charge
     }
@@ -118,9 +111,9 @@ impl SeccompArcAllocator {
         SECCOMP_ARC_CHARGES
             .lock()
             .get(self.slot as usize)
-            .and_then(Option::as_ref)
-            .filter(|entry| entry.generation == self.generation)
-            .map_or(0, |entry| entry.charge.bytes())
+            .filter(|entry| entry.generation() == Some(self.generation))
+            .and_then(|entry| entry.charge_ref())
+            .map_or(0, HeapCharge::bytes)
     }
 }
 
@@ -128,22 +121,22 @@ unsafe impl Allocator for SeccompArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
             let mut slots = SECCOMP_ARC_CHARGES.lock();
-            let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) else {
+            let Some(entry) = slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         match Global.allocate(layout) {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
                 let mut slots = SECCOMP_ARC_CHARGES.lock();
-                if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                if let Some(entry) = slots.get_mut(self.slot as usize) {
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)

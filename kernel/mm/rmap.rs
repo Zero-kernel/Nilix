@@ -22,13 +22,13 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Number of cache-line-isolated `rmap` hash shards (power of two).
-pub const RMAP_SHARDS: usize = 16;
+pub const RMAP_SHARDS: usize = 32;
 
-/// Fixed slot capacity per shard (total 8192 live reverse mappings across 16 shards).
-pub const RMAP_SLOTS_PER_SHARD: usize = 512;
+/// Fixed slot capacity per shard (total 32,768 live reverse mappings across 32 shards).
+pub const RMAP_SLOTS_PER_SHARD: usize = 1024;
 
 /// Hash bucket count per shard (power of two).
-const RMAP_BUCKETS_PER_SHARD: usize = 512;
+const RMAP_BUCKETS_PER_SHARD: usize = 1024;
 
 const NONE_SLOT: u16 = u16::MAX;
 
@@ -853,6 +853,28 @@ impl RmapTable {
             removals: AtomicU64::new(0),
             lookups: AtomicU64::new(0),
             overflow_drops: AtomicU64::new(0),
+        }
+    }
+
+    /// Heap-allocate an `RmapTable` shard-by-shard so hosted unit test threads
+    /// (2 MiB default stack) never stage the full 1 MiB table on their stack.
+    #[cfg(test)]
+    fn new_boxed() -> alloc::boxed::Box<Self> {
+        let mut boxed = alloc::boxed::Box::<Self>::new_uninit();
+        let ptr = boxed.as_mut_ptr();
+        // SAFETY: Every field of `RmapTable` is initialized exactly once before `assume_init`.
+        unsafe {
+            let shards_ptr = core::ptr::addr_of_mut!((*ptr).shards) as *mut AlignedRmapShard;
+            for i in 0..RMAP_SHARDS {
+                shards_ptr.add(i).write(AlignedRmapShard::new());
+            }
+            core::ptr::addr_of_mut!((*ptr).split_state).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).active_entries).write(AtomicUsize::new(0));
+            core::ptr::addr_of_mut!((*ptr).inserts).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).removals).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).lookups).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).overflow_drops).write(AtomicU64::new(0));
+            boxed.assume_init()
         }
     }
 
@@ -1835,7 +1857,7 @@ mod tests {
 
     #[test]
     fn rmap_add_dedup_collect_and_remove_multi_as_mappings() {
-        let table = RmapTable::new();
+        let table = RmapTable::new_boxed();
         let frame = 0x0020_0000u64;
 
         assert!(table.add(frame, 10, 0x4000_0000, RMAP_FLAG_ANON));
@@ -1973,7 +1995,7 @@ mod tests {
 
     #[test]
     fn rmap_shard_overflow_fails_closed_and_reclaims_slots() {
-        let table = RmapTable::new();
+        let table = RmapTable::new_boxed();
         let frame = 0x0040_0000u64;
         for i in 0..RMAP_SLOTS_PER_SHARD {
             assert!(table.add(frame, 1, 0x1000_0000 + i * 0x1000, RMAP_FLAG_ANON));
@@ -2004,7 +2026,7 @@ mod tests {
         // Verify per-frame anonymous mapcount metadata preserves exact anonymous
         // residency even when a shard saturates and drops rmap entries.
         const TEST_BASE: u64 = 0x1000_0000;
-        const BACKING_PAGES: usize = 9000;
+        const BACKING_PAGES: usize = 40_000;
         let backing: alloc::vec::Vec<core::sync::atomic::AtomicU32> = (0..BACKING_PAGES)
             .map(|_| core::sync::atomic::AtomicU32::new(0))
             .collect();
@@ -2020,7 +2042,7 @@ mod tests {
         }
         assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 16);
 
-        let sat_table = RmapTable::new();
+        let sat_table = RmapTable::new_boxed();
         crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
             for (i, &phys) in shard0_frames.iter().enumerate() {
                 let ok = sat_table
@@ -2050,7 +2072,7 @@ mod tests {
 
     #[test]
     fn rmap_interior_2m_lookup_resolves_subpage_va_and_truncation() {
-        let table = RmapTable::new();
+        let table = RmapTable::new_boxed();
         let huge_phys = 0x0080_0000u64;
         let huge_va = 0x4000_0000usize;
         assert!(table.add(huge_phys, 7, huge_va, RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M));
@@ -2140,7 +2162,7 @@ mod tests {
     fn rmap_batch_clone_and_remove_4k_preserve_flags_and_lru_accounting() {
         // 1. Local table: parent lookup (exact 4K anon, exact 4K file, covering 2M
         //    huge entry -> subpage, and miss fallback) + batched 4K removal.
-        let table = RmapTable::new();
+        let table = RmapTable::new_boxed();
         let p_anon = 0x0300_0000u64;
         let p_file = 0x0300_1000u64;
         let p_huge = 0x0320_0000u64;
@@ -2227,7 +2249,7 @@ mod tests {
         let backing: alloc::vec::Vec<core::sync::atomic::AtomicU32> = (0..PAGES)
             .map(|_| core::sync::atomic::AtomicU32::new(0))
             .collect();
-        let gtable = RmapTable::new();
+        let gtable = RmapTable::new_boxed();
         crate::memory::with_test_anon_mapcount_zone(BASE, &backing, || {
             let mut phys_list = [0u64; 20];
             let mut va_list = [0usize; 20];

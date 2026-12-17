@@ -141,18 +141,18 @@ fn uid_registry_is_bounded_and_reuses_only_unpinned_slots() {
         owners.push(HeapOwner::try_new_for_uid(42000 + uid as u32).unwrap());
     }
     assert!(matches!(
-        HeapOwner::try_new_for_uid(43000),
+        HeapOwner::try_new_for_uid(99000),
         Err(HeapAdmissionError::UidDomainLimit)
     ));
     let retained = try_reserve_owned(HeapClass::Vfs, 4096, Some(owners.pop().unwrap())).unwrap();
     assert!(matches!(
-        HeapOwner::try_new_for_uid(43000),
+        HeapOwner::try_new_for_uid(99000),
         Err(HeapAdmissionError::UidDomainLimit)
     ));
     // Joining a present UID still works when the registry is full.
     drop(HeapOwner::try_new_for_uid(42000).unwrap());
     drop(retained);
-    drop(HeapOwner::try_new_for_uid(43000).unwrap());
+    drop(HeapOwner::try_new_for_uid(99000).unwrap());
     drop(owners);
     assert_eq!(snapshot(), before);
 }
@@ -284,6 +284,39 @@ fn exec_peak_contention_and_scaled_uid_total_budget() {
         )
         .expect("scaled UID total allows 384 KiB non-exec + 1 MiB exec");
         drop((exec_res, non_exec));
+    }
+
+    // 3) At scale >= 8 (>=2 GiB RAM), multiple concurrent exec transactions
+    //    succeed in parallel for the same UID without false serialization.
+    configure_for_scale(8);
+    assert!(crate::heap_budget::runtime_exec_max_holders() >= 2);
+    {
+        let a = HeapOwner::try_new_for_uid(41098).unwrap();
+        let b = HeapOwner::try_new_for_uid(41098).unwrap();
+        set_current_owner(Some(a));
+        let g1 = crate::heap_budget::TransientPeakGuard::try_acquire_detailed()
+            .expect("first parallel exec peak");
+        set_current_owner(Some(b));
+        let g2 = crate::heap_budget::TransientPeakGuard::try_acquire_detailed()
+            .expect("second parallel exec peak at 8x scale");
+        assert_eq!(crate::heap_budget::transient_peak_holders(), 2);
+        set_current_owner(None);
+        drop((g2, g1));
+    }
+    // 4) Across EVERY RAM scale (1..=MAX_HEAP_SCALE), a single UID's total
+    //    budget strictly leaves >= 128 KiB (and >= 1/8 admitted at scale >= 2)
+    //    of cross-UID headroom for root/init/other principals.
+    for scale in 1..=crate::memory::MAX_HEAP_SCALE {
+        configure_for_scale(scale);
+        let admitted = runtime_admitted_heap_bytes();
+        let uid_total = uid::runtime_uid_total_bytes();
+        assert!(
+            uid_total + 128 * 1024 <= admitted,
+            "scale {} over-commits single UID total ({} vs admitted {})",
+            scale,
+            uid_total,
+            admitted
+        );
     }
     configure_for_scale(prev_scale);
     assert_eq!(snapshot(), before);

@@ -898,9 +898,9 @@ impl ActiveInactiveLru {
 }
 
 /// Fixed-capacity `.bss` global LRU backing `/proc/vmstat` and `kswapd` aging
-/// with zero heap allocation.
-const GLOBAL_LRU_CAPACITY: usize = 2048;
-const GLOBAL_LRU_BUCKETS: usize = 2048;
+/// with zero heap allocation (16,384 pages = 64 MiB tracked directly).
+const GLOBAL_LRU_CAPACITY: usize = 16_384;
+const GLOBAL_LRU_BUCKETS: usize = 16_384;
 
 struct StaticGlobalLru {
     core: LruCore,

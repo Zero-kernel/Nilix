@@ -2460,11 +2460,11 @@ pub(super) fn reconstruct_argv_with_preserve(
         if e.contains(&0) {
             return Err(SyscallError::EINVAL); // gap g6: embedded NUL
         }
-        if out.len() + 1 > MAX_ARG_COUNT {
+        if out.len() + 1 > runtime_max_arg_count() {
             return Err(SyscallError::E2BIG);
         }
         *total = total.checked_add(e.len() + 1).ok_or(SyscallError::E2BIG)?;
-        if *total > MAX_ARG_TOTAL {
+        if *total > runtime_max_arg_total() {
             return Err(SyscallError::E2BIG);
         }
         out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
@@ -2548,19 +2548,21 @@ fn acquire_exec_peak_blocking(
     }
 }
 
-/// N4: Enforce `MAX_ARG_TOTAL` (256 KiB) across `argv` and `envp` combined,
+/// N4: Enforce `runtime_max_arg_total()` (256 KiB at 1x, scaling up to Linux
+/// 2 MiB `ARG_MAX` on multi-GiB guests) across `argv` and `envp` combined,
 /// counting every string plus its NUL terminator (`s.len() + 1`).
 pub(super) fn check_combined_arg_env_budget(
     argv: &[Vec<u8>],
     envp: &[Vec<u8>],
 ) -> Result<usize, SyscallError> {
+    let limit = runtime_max_arg_total();
     let mut total = 0usize;
     for s in argv.iter().chain(envp.iter()) {
         total = total
             .checked_add(s.len())
             .and_then(|n| n.checked_add(1))
             .ok_or(SyscallError::E2BIG)?;
-        if total > MAX_ARG_TOTAL {
+        if total > limit {
             return Err(SyscallError::E2BIG);
         }
     }
@@ -2591,7 +2593,7 @@ pub(super) fn sys_spawn_image(
     }
     // single-holder transient-peak admission — serialize concurrent
     // exec transactions cooperatively instead of failing pipelines with ENOMEM.
-    let peak = acquire_exec_peak_blocking(pid)?;
+    let mut peak = acquire_exec_peak_blocking(pid)?;
     // Stage directly into frame-backed ExecImage above 64 KiB so images
     // up to 16 MiB never exhaust the 2 MiB kernel heap.
     let elf_data = crate::elf_loader::ExecImage::try_from_reader(
@@ -2608,8 +2610,11 @@ pub(super) fn sys_spawn_image(
     )?;
 
     let mut arg_env_bytes = 0usize;
-    let argv_vec = copy_user_str_array_budgeted(argv, &mut arg_env_bytes)?;
-    let envp_vec = copy_user_str_array_budgeted(envp, &mut arg_env_bytes)?;
+    let mut arg_env_entries = 0usize;
+    let argv_vec =
+        copy_user_str_array_budgeted(argv, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
+    let envp_vec =
+        copy_user_str_array_budgeted(envp, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
 
     // execfn = argv[0] when present, else "/exec" (no pathname for a raw image).
     // Fallibly cloned (no infallible `cloned()`/`to_vec()`).
@@ -2662,7 +2667,7 @@ pub(super) fn sys_execve(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    let peak = acquire_exec_peak_blocking(pid)?;
+    let mut peak = acquire_exec_peak_blocking(pid)?;
 
     // FRONT-HALF user copy — runs EXACTLY ONCE; after this, kernel buffers only.
     let path_bytes = copy_user_cstring(pathname)?; // NULL ptr => EFAULT
@@ -2676,8 +2681,11 @@ pub(super) fn sys_execve(
     // Preserve relative bytes: VFS resolves them through the process's owned
     // cwd/root handles, and exec retains those bindings after image replacement.
     let mut arg_env_bytes = 0usize;
-    let argv_vec = copy_user_str_array_budgeted(argv, &mut arg_env_bytes)?;
-    let envp_vec = copy_user_str_array_budgeted(envp, &mut arg_env_bytes)?;
+    let mut arg_env_entries = 0usize;
+    let argv_vec =
+        copy_user_str_array_budgeted(argv, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
+    let envp_vec =
+        copy_user_str_array_budgeted(envp, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
     // AT_EXECFN = the ORIGINAL pathname, threaded UNCHANGED through any shebang.
     let execfn: Vec<u8> = path_bytes;
 
@@ -2696,7 +2704,11 @@ pub(super) fn sys_execve(
         exec_read_file,
         Some((&process, &mut pending_scripts)),
     )?;
-    check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
+    let total_after_shebang = check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
+    let post_shebang_peak =
+        required_exec_arg_peak_bytes(total_after_shebang, cur_argv.len() + envp_vec.len())?;
+    peak.ensure_at_least(post_shebang_peak)
+        .map_err(|_| SyscallError::ENOMEM)?;
     let prepared_exe_path = match (leaf_canonical_path.as_deref(), leaf_file_handle) {
         (Some(abs_path), handle) if !abs_path.is_empty() || handle.is_some() => Some(
             crate::process::PreparedExePath::try_new(abs_path, handle)
@@ -2752,7 +2764,7 @@ pub(super) fn sys_execveat(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    let peak = acquire_exec_peak_blocking(pid)?;
+    let mut peak = acquire_exec_peak_blocking(pid)?;
 
     let path_bytes = copy_user_cstring(pathname)?;
     let orig_path = utf8_path(&path_bytes)?;
@@ -2764,8 +2776,11 @@ pub(super) fn sys_execveat(
     }
 
     let mut arg_env_bytes = 0usize;
-    let argv_vec = copy_user_str_array_budgeted(argv, &mut arg_env_bytes)?;
-    let envp_vec = copy_user_str_array_budgeted(envp, &mut arg_env_bytes)?;
+    let mut arg_env_entries = 0usize;
+    let argv_vec =
+        copy_user_str_array_budgeted(argv, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
+    let envp_vec =
+        copy_user_str_array_budgeted(envp, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
 
     let execfn: Vec<u8> = if !path_bytes.is_empty() {
         path_bytes
@@ -2944,7 +2959,11 @@ pub(super) fn sys_execveat(
         }
     };
 
-    check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
+    let total_after_shebang = check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
+    let post_shebang_peak =
+        required_exec_arg_peak_bytes(total_after_shebang, cur_argv.len() + envp_vec.len())?;
+    peak.ensure_at_least(post_shebang_peak)
+        .map_err(|_| SyscallError::ENOMEM)?;
     let prepared_exe_path = match (leaf_canonical_path.as_deref(), leaf_file_handle) {
         (Some(abs_path), handle) if !abs_path.is_empty() || handle.is_some() => Some(
             crate::process::PreparedExePath::try_new(abs_path, handle)
