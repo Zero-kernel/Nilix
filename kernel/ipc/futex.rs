@@ -1564,13 +1564,22 @@ fn get_or_create_live_bucket_fast(
 /// miss: attempts to claim the preparation gate immediately on the first round,
 /// then re-checks [`lookup_live_bucket`] after any sibling-busy yield so a
 /// racing creator unblocks all waiting siblings in parallel.
-fn get_or_create_live_bucket_after_miss(
+///
+/// Pre-allocates both the initial plain-waiter list (`capacity == 4`) and the
+/// wait queue's internal waiter backing (`capacity == 4`) under the single
+/// creation permit before publishing the bucket into `FUTEX_TABLE`, then drops
+/// the permit immediately (without spinning in `get_live_bucket_with` while
+/// holding the permit). Any post-publish tombstone is handled by
+/// `publish_plain_waiter_with`'s killable `PlainPublish::Retry` loop.
+fn get_or_create_plain_waiter_bucket_after_miss(
     key: FutexKey,
     space_pin: Option<&FutexSpacePin>,
 ) -> Result<FutexBucketRef, FutexError> {
     match FutexPreparePermit::acquire_unless(key.0, false, || lookup_live_bucket(key))? {
         PermitOrExisting::Existing(bucket) => Ok(bucket),
-        PermitOrExisting::Permit(permit) => get_or_create_live_bucket(key, &permit, space_pin),
+        PermitOrExisting::Permit(permit) => {
+            get_or_create_bucket_with_permit_inner(key, &permit, space_pin, true)
+        }
     }
 }
 
@@ -2745,7 +2754,28 @@ fn publish_plain_waiter_with(
     record: FutexWaiterRecord,
     expected: u32,
     word: &dyn LockedWord,
+    fault_in: impl FnMut() -> Result<(), FutexError>,
+) -> Result<(FutexBucketRef, FutexQueueRef), FutexError> {
+    publish_plain_waiter_with_acquire(
+        key,
+        record,
+        expected,
+        word,
+        fault_in,
+        || match lookup_bucket(key) {
+            Some(bucket) => Ok(bucket),
+            None => get_or_create_plain_waiter_bucket_after_miss(key, space_pin),
+        },
+    )
+}
+
+fn publish_plain_waiter_with_acquire(
+    key: FutexKey,
+    record: FutexWaiterRecord,
+    expected: u32,
+    word: &dyn LockedWord,
     mut fault_in: impl FnMut() -> Result<(), FutexError>,
+    mut acquire_bucket: impl FnMut() -> Result<FutexBucketRef, FutexError>,
 ) -> Result<(FutexBucketRef, FutexQueueRef), FutexError> {
     let mut current_bucket: Option<FutexBucketRef> = None;
     let mut prepared: Option<PreparedWaiterList> = None;
@@ -2764,10 +2794,7 @@ fn publish_plain_waiter_with(
     while retries < FUTEX_REVALIDATE_RETRIES {
         let bucket = match current_bucket.take() {
             Some(bucket) => bucket,
-            None => match lookup_bucket(key) {
-                Some(bucket) => bucket,
-                None => get_or_create_live_bucket_after_miss(key, space_pin)?,
-            },
+            None => acquire_bucket()?,
         };
         let mut retired = None;
         let outcome = {
@@ -2837,9 +2864,13 @@ fn publish_plain_waiter_with(
                         match snapshot {
                             None => {
                                 drop(permit);
+                                // Already tombstoned and unlinked from FUTEX_TABLE:
+                                // release its Arc/heap charge immediately instead of
+                                // pinning it in `last` across the next allocation.
+                                drop(bucket);
+                                last = None;
                                 grew_this_attempt = false;
                                 retries += 1;
-                                last = Some(bucket);
                             }
                             Some((len, capacity)) => {
                                 match prepare_waiter_list_growth(len, capacity, 1) {
@@ -2868,9 +2899,34 @@ fn publish_plain_waiter_with(
                 }
             }
             PlainPublish::Retry => {
+                // Already tombstoned and unlinked from FUTEX_TABLE: drop the dead
+                // bucket immediately so its Arc/backing charge is freed before any
+                // fault-in, reschedule, or replacement bucket allocation.
+                drop(bucket);
+                last = None;
                 grew_this_attempt = false;
                 retries += 1;
-                last = Some(bucket);
+                // Re-check the user word immediately after racing a tombstoned
+                // bucket: on a hot mutex whose owner already unlocked, return
+                // EAGAIN right away instead of chasing more bucket churn.
+                match word.read() {
+                    Ok(value) if value != expected => return Err(FutexError::WouldBlock),
+                    Ok(_) => {}
+                    Err(FutexError::WordFault) if faults < FUTEX_REVALIDATE_RETRIES => {
+                        faults += 1;
+                        fault_in()?;
+                    }
+                    Err(FutexError::WordFault) => return Err(FutexError::Fault),
+                    Err(error) => return Err(error),
+                }
+                if process::wait_should_abort(record.pid as ProcessId) {
+                    return Err(FutexError::Interrupted);
+                }
+                core::hint::spin_loop();
+                #[cfg(target_os = "none")]
+                if (retries & 3) == 3 {
+                    kernel_core::force_reschedule();
+                }
             }
             // A word that faults again after each fault-in is being unmapped
             // and remapped under the caller: give up with EFAULT eventually.
@@ -2895,8 +2951,13 @@ fn publish_plain_waiter_with(
     if let Some(bucket) = current_bucket.or(last) {
         cleanup_empty_bucket(key, &bucket);
     }
-    // Retry exhaustion is a resource failure (ENOMEM), not EAGAIN.
-    Err(FutexError::TooManyBuckets)
+    // Every genuine resource failure (bucket cap, waiter limit, gate exhaustion,
+    // heap OOM) already returned `FutexError::TooManyBuckets` directly above.
+    // Reaching here means only concurrent bucket-unlink/growth races exhausted
+    // the bounded retry budget: return `WouldBlock` (`-EAGAIN`) so userspace
+    // re-checks the futex word instead of tripping glibc's `futex_fatal_error`
+    // with a spurious `ENOMEM`.
+    Err(FutexError::WouldBlock)
 }
 
 /// Whether a task may attach to `bucket` and queue its own record there
@@ -5937,6 +5998,15 @@ fn get_or_create_bucket_with_permit(
     permit: &FutexPreparePermit,
     space_pin: Option<&FutexSpacePin>,
 ) -> Result<FutexBucketRef, FutexError> {
+    get_or_create_bucket_with_permit_inner(key, permit, space_pin, false)
+}
+
+fn get_or_create_bucket_with_permit_inner(
+    key: FutexKey,
+    permit: &FutexPreparePermit,
+    space_pin: Option<&FutexSpacePin>,
+    prealloc_waiters: bool,
+) -> Result<FutexBucketRef, FutexError> {
     debug_assert_eq!(permit.space, key.0);
     let shard = &FUTEX_TABLE[futex_shard_index(key)];
     if shard.len.load(Ordering::Acquire) > 0 {
@@ -5954,11 +6024,26 @@ fn get_or_create_bucket_with_permit(
         return Err(FutexError::TooManyBuckets);
     }
 
-    let queue = try_new_futex_arc(WaitQueue::new(HeapClass::Futex))?;
-    let mut candidate = Some(try_new_futex_arc(Mutex::new(FutexBucket::new(
-        queue,
-        space_pin.cloned(),
-    )))?);
+    let queue_val = if prealloc_waiters {
+        WaitQueue::try_new_with_capacity(HeapClass::Futex, 4)
+            .map_err(|_| FutexError::TooManyBuckets)?
+    } else {
+        WaitQueue::new(HeapClass::Futex)
+    };
+    let queue = try_new_futex_arc(queue_val)?;
+    let mut initial_waiters = if prealloc_waiters {
+        prepare_waiter_list_growth(0, 0, 1)?
+    } else {
+        None
+    };
+    let mut bucket = FutexBucket::new(queue, space_pin.cloned());
+    if initial_waiters.is_some() {
+        let mut retired = None;
+        install_waiter_list_backing(&mut bucket.waiters, &mut initial_waiters, &mut retired);
+        drop(retired);
+        drop(initial_waiters);
+    }
+    let mut candidate = Some(try_new_futex_arc(Mutex::new(bucket))?);
 
     for _ in 0..FUTEX_REVALIDATE_RETRIES {
         let (len, capacity) = {
@@ -9270,6 +9355,76 @@ mod tests {
             Err(FutexError::Fault)
         ));
         assert_eq!(persistent_fault_ins, FUTEX_REVALIDATE_RETRIES);
+        assert_eq!(active_futex_count(), 0);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
+
+    #[test]
+    fn futex_parity_plain_waiter_preallocates_and_avoids_spurious_enomem_on_tombstone() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        let space = 0x1900_6000;
+        let key = (space, 0x6000);
+        let record = FutexWaiterRecord {
+            origin: key,
+            pid: 601,
+            bitset: FUTEX_BITSET_MATCH_ANY,
+        };
+
+        // 1. Cold creation via `get_or_create_plain_waiter_bucket_after_miss` must
+        // publish a bucket whose waiter list AND wait queue backing are both
+        // pre-sized (`capacity == 4`), eliminating second-permit round-trips.
+        let cold = get_or_create_plain_waiter_bucket_after_miss(key, None)
+            .expect("cold plain-waiter bucket creation");
+        assert_eq!(cold.lock().waiters.capacity(), 4);
+        assert_eq!(cold.lock().queue.waiters_capacity_for_test(), 4);
+        cleanup_empty_bucket(key, &cold);
+        assert!(cold.lock().unlinked);
+
+        // 2. When `PlainPublish::Retry` encounters a tombstoned (`unlinked == true`)
+        // bucket and the user word already changed, it must short-circuit on the
+        // first retry with `WouldBlock` (`-EAGAIN`), never spinning or returning ENOMEM.
+        let mismatched_word = TestWord::new(1);
+        let mut mismatch_calls = 0usize;
+        assert!(matches!(
+            publish_plain_waiter_with_acquire(
+                key,
+                record,
+                2,
+                &mismatched_word,
+                || Ok(()),
+                || {
+                    mismatch_calls += 1;
+                    Ok(cold.clone())
+                }
+            ),
+            Err(FutexError::WouldBlock)
+        ));
+        assert_eq!(mismatch_calls, 1);
+
+        // 3. Even if every attempt observes a tombstoned bucket while `*word == expected`
+        // for the full `FUTEX_REVALIDATE_RETRIES` budget, `publish_plain_waiter_with_acquire`
+        // must return `WouldBlock` (`-EAGAIN`), never spurious `TooManyBuckets` (`-ENOMEM`).
+        let matching_word = TestWord::new(2);
+        let mut tombstone_calls = 0usize;
+        assert!(matches!(
+            publish_plain_waiter_with_acquire(
+                key,
+                record,
+                2,
+                &matching_word,
+                || Ok(()),
+                || {
+                    tombstone_calls += 1;
+                    Ok(cold.clone())
+                }
+            ),
+            Err(FutexError::WouldBlock)
+        ));
+        assert_eq!(tombstone_calls, FUTEX_REVALIDATE_RETRIES);
+
+        drop(cold);
         assert_eq!(active_futex_count(), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
     }
