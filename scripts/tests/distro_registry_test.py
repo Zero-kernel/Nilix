@@ -1169,6 +1169,56 @@ disable = ["desktop.apps"]
             self.assertIn(launcher, targets, f"{preset_name} missing launcher {launcher}")
             self.assertEqual(targets[launcher].mode, "0755")
 
+    def test_profile_packages_pin_extends_lock_and_roundtrip(self) -> None:
+        reg = distro_registry.DistroRegistry()
+        with tempfile.TemporaryDirectory(prefix="nilix-pin-roundtrip-") as td_str:
+            td = Path(td_str)
+            parent_cfg = td / "parent.toml"
+            parent_cfg.write_text(
+                """schema_version = 1
+[meta]
+name = "glibc-pinned"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "core.nilix-suite", "toolkit.rescue"]
+disable = []
+[packages]
+extra_install = ["jq"]
+exclude = []
+[packages.pin]
+curl = "8.0.0"
+jq = "1.7-1"
+[system]
+hostname = "pinned-host"
+""",
+                encoding="utf-8",
+            )
+            prof = reg.resolve_config(parent_cfg)
+            self.assertEqual(prof.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
+            self.assertEqual(prof.package_pins["curl"], "8.0.0")
+            self.assertEqual(prof.package_pins["jq"], "1.7-1")
+
+            # Offline lockfile records pinned versions & pinned_version field.
+            lock_doc = distro_registry.build_lockfile(prof, source_config_bytes=parent_cfg.read_bytes())
+            by_name = {p["name"]: p for p in lock_doc["userspace"]["packages"]}
+            self.assertEqual(by_name["curl"]["version"], "8.0.0")
+            self.assertEqual(by_name["curl"]["pinned_version"], "8.0.0")
+            self.assertEqual(by_name["jq"]["version"], "1.7-1")
+
+            # `with_extra_install` & `render_system_toml` preserve `[packages.pin]`.
+            prof2 = prof.with_extra_install(["htop"])
+            self.assertEqual(prof2.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
+            rendered = distro_registry.render_system_toml(prof2)
+            self.assertIn("[packages.pin]", rendered)
+            self.assertIn('curl = "8.0.0"', rendered)
+            self.assertIn('jq = "1.7-1"', rendered)
+            rt_cfg = td / "roundtrip.toml"
+            rt_cfg.write_text(rendered, encoding="utf-8")
+            prof_rt = reg.resolve_config(rt_cfg)
+            self.assertEqual(prof_rt.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
+            self.assertEqual(prof_rt.package_pins["curl"], "8.0.0")
+
 
 if __name__ == "__main__":
     unittest.main()

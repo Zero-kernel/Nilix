@@ -242,6 +242,7 @@ class ResolvedProfile:
     profile_exclude: tuple[str, ...]
     system_section: dict[str, Any]
     gui_confirm_grace_secs: int | None = None
+    profile_pins: dict[str, str] = field(default_factory=dict)
 
     def with_extra_install(self, extra_pkgs: tuple[str, ...] | list[str]) -> ResolvedProfile:
         """Return a copy including additional `--extra-pkg` entries (respecting exclusions)."""
@@ -292,6 +293,7 @@ class ResolvedProfile:
             profile_exclude=self.profile_exclude,
             system_section=dict(self.system_section),
             gui_confirm_grace_secs=self.gui_confirm_grace_secs,
+            profile_pins=dict(self.profile_pins),
         )
 
 
@@ -651,7 +653,7 @@ class DistroRegistry:
         )
         merged["blocks"] = {"enable": enable_merged, "disable": disable_merged}
 
-        # Merge [packages] (extra_install and exclude).
+        # Merge [packages] (extra_install, exclude, and pin).
         p_pkg = _require_optional_table(parent, "packages", parent_path)
         c_pkg = _require_optional_table(doc, "packages", resolved_path)
         extra_merged = list(
@@ -670,8 +672,17 @@ class DistroRegistry:
                 )
             )
         )
-        if extra_merged or excl_merged:
-            merged["packages"] = {"extra_install": extra_merged, "exclude": excl_merged}
+        p_pin = _require_optional_table(p_pkg, "pin", parent_path)
+        c_pin = _require_optional_table(c_pkg, "pin", resolved_path)
+        pin_merged = _deep_merge_dicts(p_pin, c_pin)
+        if extra_merged or excl_merged or pin_merged:
+            pkg_out: dict[str, Any] = {
+                "extra_install": extra_merged,
+                "exclude": excl_merged,
+            }
+            if pin_merged:
+                pkg_out["pin"] = pin_merged
+            merged["packages"] = pkg_out
 
         return merged
 
@@ -874,6 +885,25 @@ class DistroRegistry:
         for p in extra_install:
             _add_pkg(p, "system.extra")
 
+        raw_profile_pins = _require_optional_table(pkg_tbl, "pin", config_path)
+        profile_pins: dict[str, str] = {}
+        for p, ver in raw_profile_pins.items():
+            if (
+                not isinstance(p, str)
+                or not p
+                or p.startswith("-")
+                or not all(ch.isalnum() or ch in ".+_-" for ch in p)
+            ):
+                raise ValueError(f"{config_path}: invalid pinned package name {p!r}")
+            if not isinstance(ver, str) or not ver or any(ch.isspace() or ord(ch) < 32 for ch in ver):
+                raise ValueError(f"{config_path}: [packages.pin] version for {p!r} must be a non-empty string without whitespace")
+            if p in pkg_pins and pkg_pins[p] != ver:
+                raise ValueError(
+                    f"{config_path}: conflicting version pins for {p!r}: {pkg_pins[p]!r} vs {ver!r}"
+                )
+            pkg_pins[p] = ver
+            profile_pins[p] = ver
+
         # Managed overlay files (filter by substrate + when/unless block predicates).
         managed_files: list[ManagedFileSpec] = []
         target_owners: dict[str, str] = {}
@@ -959,6 +989,7 @@ class DistroRegistry:
             profile_exclude=profile_exclude_tuple,
             system_section=dict(sys_tbl),
             gui_confirm_grace_secs=gui_grace,
+            profile_pins=profile_pins,
         )
 
     def validate_all(self) -> dict[str, ResolvedProfile]:
@@ -1062,6 +1093,11 @@ def render_system_toml(
             lines.append(f"    {json.dumps(pkg)},")
         lines.append("]")
 
+    if profile.profile_pins:
+        lines.extend(["", "[packages.pin]"])
+        for pkg, ver in sorted(profile.profile_pins.items()):
+            lines.append(f"{_format_toml_key(pkg)} = {json.dumps(ver)}")
+
     if profile.system_section:
         _emit_toml_table(lines, ["system"], profile.system_section)
 
@@ -1114,20 +1150,28 @@ def build_lockfile(
                         f"pinned package {pinned_pkg!r} version mismatch: "
                         f"expected {expected_ver!r}, got {sorted(actual_vers)!r}"
                     )
-        packages_list = sorted(
+        packages_list = []
+        for entry in sorted(
             resolved_packages,
             key=lambda p: (str(p.get("name", "")), str(p.get("version", ""))),
-        )
+        ):
+            item = dict(entry)
+            pname = str(item.get("name", ""))
+            if pname in profile.package_pins and "pinned_version" not in item:
+                item["pinned_version"] = profile.package_pins[pname]
+            packages_list.append(item)
     else:
-        packages_list = [
-            {
+        packages_list = []
+        for pkg in profile.packages:
+            entry: dict[str, Any] = {
                 "name": pkg,
                 "version": profile.package_pins.get(pkg, "unpinned"),
                 "arch": profile.substrate.arch,
                 "requested_by": list(profile.package_requesters.get(pkg, ())),
             }
-            for pkg in profile.packages
-        ]
+            if pkg in profile.package_pins:
+                entry["pinned_version"] = profile.package_pins[pkg]
+            packages_list.append(entry)
 
     managed_files_list = [
         {
