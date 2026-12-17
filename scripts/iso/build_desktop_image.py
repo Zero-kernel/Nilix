@@ -398,10 +398,9 @@ def configure_edition_rootfs(
             rc_txt = rc_txt.replace("<size>9</size>", "<size>10</size>")
             _write_text(rootfs / "root/.config/openbox/rc.xml", rc_txt)
 
-    # Block-aware boot script: always dispatches to whichever display block
-    # launcher (`start-weston-nilix`, `startx-nilix`) is installed when
-    # `nilix.gui=1` is present in `/proc/cmdline`, so `musl-base` systems can
-    # activate `display.wayland` or `display.x11` dynamically via `nilixctl`.
+    # Block-aware boot script: dispatches to the active profile's launcher recorded
+    # in `/etc/nilix/display-launcher` (updated by image build and `nilixctl apply`/
+    # `rollback`) so customized stale launchers from removed blocks are never run.
     _write_text(
         rootfs / "etc/nilix/boot-script.sh",
         "#!/bin/sh\n"
@@ -410,12 +409,20 @@ def configure_edition_rootfs(
         "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
         "chmod 1777 /dev/shm 2>/dev/null || true\n"
         "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-        "    for launcher in /usr/bin/start-weston-nilix /usr/bin/startx-nilix; do\n"
-        '        if [ -x "$launcher" ]; then\n'
-        '            "$launcher"\n'
-        "            break\n"
-        "        fi\n"
-        "    done\n"
+        '    LAUNCHER=""\n'
+        "    if [ -r /etc/nilix/display-launcher ]; then\n"
+        "        LAUNCHER=\"$(head -n 1 /etc/nilix/display-launcher | tr -d '\\r\\n')\"\n"
+        "    fi\n"
+        '    if [ -n "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then\n'
+        '        "$LAUNCHER"\n'
+        "    elif [ ! -e /etc/nilix/display-launcher ]; then\n"
+        "        for cand in /usr/bin/start-weston-nilix /usr/bin/startx-nilix; do\n"
+        '            if [ -x "$cand" ]; then\n'
+        '                "$cand"\n'
+        "                break\n"
+        "            fi\n"
+        "        done\n"
+        "    fi\n"
         "fi\n"
         "exec /bin/sh -l\n",
         0o755,

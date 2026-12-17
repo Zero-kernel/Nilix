@@ -187,12 +187,19 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
         mock_bin = td_p / "mock-bin"
         mock_bin.mkdir(parents=True, exist_ok=True)
         apt_log = td_p / "apt-get.log"
+        mark_log = td_p / "apt-mark.log"
         mock_apt = mock_bin / "apt-get"
         mock_apt.write_text(
             f"#!/bin/sh\necho \"$*\" >> {apt_log}\nexit 0\n",
             encoding="utf-8",
         )
         os.chmod(mock_apt, 0o755)
+        mock_mark = mock_bin / "apt-mark"
+        mock_mark.write_text(
+            f"#!/bin/sh\necho \"$*\" >> {mark_log}\nexit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_mark, 0o755)
         mock_env = dict(os.environ)
         mock_env["PATH"] = f"{mock_bin}:{mock_env.get('PATH', '')}"
         common_live_pkg = [
@@ -209,6 +216,9 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
         assert "update" in apt_calls, apt_calls
         assert "install -y --no-install-recommends --" in apt_calls, apt_calls
         assert "weston" in apt_calls, apt_calls
+        assert (
+            rootfs / "etc/nilix/display-launcher"
+        ).read_text(encoding="utf-8") == "/usr/bin/start-weston-nilix\n"
         p3_lock = json.loads(
             (rootfs / "var/lib/nilix/profiles/p0003/system.lock.json").read_text(encoding="utf-8")
         )
@@ -247,15 +257,25 @@ def run_gate(nilixctl: Path, distro_dir: Path = ROOT / "distro") -> dict[str, ob
             rootfs / "etc/nilix/system.toml"
         ).read_text(encoding="utf-8") == before_conflict_toml
 
-        # 7. `profile diff p0001 p0002` + `profile rollback p0001` restores pure CLI boot config
-        #    and removes `/usr/bin/start-weston-nilix`.
+        # 7. `profile diff p0001 p0002` + live `profile rollback p0001` uses `apt-mark manual/auto`
+        #    + `apt-get autoremove -y` (protecting remaining block deps), restores pure CLI boot
+        #    config, clears `/etc/nilix/display-launcher`, and removes `/usr/bin/start-weston-nilix`.
         diff = _run_nilixctl(nilixctl, ["profile", "diff", "p0001", "p0002", *common])
         assert "+ block display.wayland" in diff.stdout, diff.stdout
 
-        _run_nilixctl(nilixctl, ["profile", "rollback", "p0001", *common])
+        _run_nilixctl(
+            nilixctl, ["profile", "rollback", "p0001", *common_live_pkg], env=mock_env
+        )
         active_after_rb = os.readlink(rootfs / "var/lib/nilix/profiles/current")
         assert active_after_rb == "p0006", active_after_rb
+        mark_calls = mark_log.read_text(encoding="utf-8")
+        assert "manual --" in mark_calls, mark_calls
+        assert "auto --" in mark_calls and "weston" in mark_calls, mark_calls
+        apt_calls_after_rb = apt_log.read_text(encoding="utf-8")
+        assert " autoremove -y" in apt_calls_after_rb, apt_calls_after_rb
+        assert " remove -y" not in apt_calls_after_rb, apt_calls_after_rb
         assert not launcher_path.exists(), "rollback to CLI base must remove start-weston-nilix"
+        assert (rootfs / "etc/nilix/display-launcher").read_text(encoding="utf-8") == ""
         cfg_rb = (esp_dir / "loader/nilix.cfg").read_text(encoding="utf-8")
         assert "nilix.gui=1" not in cfg_rb, cfg_rb
         idx_rb = json.loads(

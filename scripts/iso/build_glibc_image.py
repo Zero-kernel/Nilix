@@ -680,12 +680,16 @@ def initialize_dpkg_database(
     suite: str,
     arch: str,
     skip_packages: frozenset[str] = SKIP_PACKAGES,
+    root_packages: frozenset[str] | None = None,
 ) -> int:
     """Populate `/var/lib/dpkg` and `/etc/apt` so `apt-get` works out-of-the-box.
 
     Registers every pre-extracted Debian package into `/var/lib/dpkg/status` and
-    `/var/lib/dpkg/info/<pkg>.list`, configures `/etc/apt/sources.list`, and pins
-    init-conflicting host packages (`systemd`, `init`) out of APT resolution.
+    `/var/lib/dpkg/info/<pkg>.list`, seeds a held `nilix-init-compat` virtual
+    provider so packages depending on `udev (>= 149)` (such as `xserver-xorg-core`)
+    install cleanly under Nilix's native init policy, marks transitive dependencies
+    auto-installed in `/var/lib/apt/extended_states`, configures `/etc/apt/sources.list`,
+    and pins init-conflicting host packages (`systemd`, `init`, `udev`) out of APT.
     """
     for rel in (
         "var/lib/dpkg",
@@ -703,6 +707,7 @@ def initialize_dpkg_database(
 
     trimmed_prefixes = tuple("/" + t.strip("/") for t in TRIM_DIRS if t.strip("/"))
     stanzas: list[tuple[str, str]] = []
+    pkg_arches: dict[str, str] = {}
     for rec in deb_records:
         pkg_name, info_stem, stanza = _format_dpkg_status_stanza(
             rec, rootfs, arch, skip_packages
@@ -710,6 +715,12 @@ def initialize_dpkg_database(
         if not pkg_name:
             continue
         stanzas.append((pkg_name, stanza))
+        pkg_arch_val = arch
+        for sline in stanza.splitlines():
+            if sline.startswith("Architecture:"):
+                pkg_arch_val = sline.split(":", 1)[1].strip() or arch
+                break
+        pkg_arches[pkg_name] = pkg_arch_val
 
         files_obj = rec.get("files")
         raw_files = files_obj if isinstance(files_obj, list) else ["/. "]
@@ -744,11 +755,54 @@ def initialize_dpkg_database(
                 0o644,
             )
 
+    # Seed a held compatibility provider (`nilix-init-compat`) so newly installed
+    # Debian packages such as `xserver-xorg-core` (`Depends: udev (>= 149)`) satisfy
+    # their init/udev/bootstrap dependencies without pulling upstream systemd/udev.
+    compat_stanza = (
+        "Package: nilix-init-compat\n"
+        "Status: hold ok installed\n"
+        "Priority: required\n"
+        "Section: admin\n"
+        "Installed-Size: 0\n"
+        "Maintainer: Nilix OS <distro@nilix.local>\n"
+        "Architecture: all\n"
+        "Multi-Arch: foreign\n"
+        "Version: 1:1.0-nilix1\n"
+        "Provides: udev (= 257.99-nilix1), init (= 1.99-nilix1), "
+        "init-system-helpers (= 1.99-nilix1), systemd-sysv (= 257.99-nilix1), "
+        "sysvinit-utils (= 3.99-nilix1), adduser (= 3.999-nilix1), "
+        "debconf (= 1.9.99-nilix1), debconf-2.0\n"
+        "Description: Nilix OS native init/udev/bootstrap compatibility provider\n"
+        " Satisfies Debian udev/init/debconf/adduser package dependencies while\n"
+        " keeping Nilix native nilix-init and nilix-logind authoritative.\n"
+    )
+    stanzas.append(("nilix-init-compat", compat_stanza))
+    _write_text(rootfs, "var/lib/dpkg/info/nilix-init-compat.list", "/.\n", 0o644)
+
     stanzas.sort(key=lambda item: item[0])
     status_body = "\n".join(s for _, s in stanzas)
     _write_text(rootfs, "var/lib/dpkg/status", status_body, 0o644)
     _write_text(rootfs, "var/lib/dpkg/available", "", 0o644)
     _write_text(rootfs, "var/lib/dpkg/arch", f"{arch}\n", 0o644)
+
+    # Record transitive dependencies as Auto-Installed in APT's `extended_states`
+    # so `nilixctl` removal via `apt-mark auto` + `apt-get autoremove` protects
+    # dependencies shared with remaining enabled blocks while pruning unused libs.
+    if root_packages is not None:
+        ext_stanzas: list[str] = []
+        for pname in sorted(pkg_arches):
+            if pname in root_packages:
+                continue
+            parch = pkg_arches[pname]
+            ext_stanzas.append(
+                f"Package: {pname}\nArchitecture: {parch}\nAuto-Installed: 1\n"
+            )
+        _write_text(
+            rootfs,
+            "var/lib/apt/extended_states",
+            "\n".join(ext_stanzas),
+            0o644,
+        )
 
     keyring = "/usr/share/keyrings/debian-archive-keyring.gpg"
     sources_line = (
@@ -1339,8 +1393,8 @@ def _configure_glibc_rootfs(
         _compile_glib_schemas(rootfs, skip_glib_schemas)
 
     # Block-aware boot script shared across ALL glibc editions (including `base`),
-    # so enabling `display.wayland`, `display.x11`, `desktop.gnome`, or `desktop.kde`
-    # at runtime via `nilixctl block add` immediately launches its display session on boot.
+    # dispatching strictly via `/etc/nilix/display-launcher` (updated at image build
+    # and by `nilixctl apply`/`rollback`) so stale customized launchers are never run.
     _write_text(
         rootfs,
         "etc/nilix/boot-script.sh",
@@ -1352,12 +1406,20 @@ def _configure_glibc_rootfs(
         "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
         "chmod 1777 /dev/shm 2>/dev/null || true\n"
         "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-        "    for launcher in /usr/bin/start-gnome-nilix /usr/bin/start-kde-nilix /usr/bin/start-weston-nilix /usr/bin/startx-nilix; do\n"
-        '        if [ -x "$launcher" ]; then\n'
-        '            "$launcher"\n'
-        "            break\n"
-        "        fi\n"
-        "    done\n"
+        '    LAUNCHER=""\n'
+        "    if [ -r /etc/nilix/display-launcher ]; then\n"
+        "        LAUNCHER=\"$(head -n 1 /etc/nilix/display-launcher | tr -d '\\r\\n')\"\n"
+        "    fi\n"
+        '    if [ -n "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then\n'
+        '        "$LAUNCHER"\n'
+        "    elif [ ! -e /etc/nilix/display-launcher ]; then\n"
+        "        for cand in /usr/bin/start-gnome-nilix /usr/bin/start-kde-nilix /usr/bin/start-weston-nilix /usr/bin/startx-nilix; do\n"
+        '            if [ -x "$cand" ]; then\n'
+        '                "$cand"\n'
+        "                break\n"
+        "            fi\n"
+        "        done\n"
+        "    fi\n"
         "fi\n"
         "exec /bin/bash -l\n",
         0o755,
@@ -1613,6 +1675,7 @@ def build_glibc_edition(
                 suite=suite,
                 arch=arch,
                 skip_packages=preset_profile.excluded_packages,
+                root_packages=frozenset(preset_profile.packages),
             )
 
             staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)

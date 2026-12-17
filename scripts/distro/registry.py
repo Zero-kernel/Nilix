@@ -1170,6 +1170,33 @@ def build_lockfile(
     }
 
 
+def resolve_active_display_launcher(profile: ResolvedProfile) -> str | None:
+    """Return the active display session launcher for `profile`, or `None` for CLI-only."""
+    blocks = set(profile.resolved_blocks)
+    if "desktop.gnome" in blocks:
+        return "/usr/bin/start-gnome-nilix"
+    if "desktop.kde" in blocks:
+        return "/usr/bin/start-kde-nilix"
+    if "display.wayland" in blocks:
+        return "/usr/bin/start-weston-nilix"
+    if "display.x11" in blocks:
+        return "/usr/bin/startx-nilix"
+    return None
+
+
+def write_display_launcher_state(rootfs: Path, profile: ResolvedProfile) -> None:
+    """Write `/etc/nilix/display-launcher` matching `profile` for `boot-script.sh`."""
+    root_resolved = rootfs.resolve()
+    dst = rootfs / "etc/nilix/display-launcher"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.parent.resolve().relative_to(root_resolved)
+    launcher = resolve_active_display_launcher(profile)
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    dst.write_text(f"{launcher}\n" if launcher else "", encoding="utf-8")
+    os.chmod(dst, 0o644)
+
+
 def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
     """Install every declared overlay file in `profile.managed_files` with its declared mode."""
     root_resolved = rootfs.resolve()
@@ -1185,6 +1212,7 @@ def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
             dst.unlink()
         dst.write_bytes(mf.source_abs.read_bytes())
         os.chmod(dst, int(mf.mode, 8))
+    write_display_launcher_state(rootfs, profile)
 
 
 def stage_registry_tree(

@@ -1045,14 +1045,19 @@ disable = ["desktop.apps"]
                 suite="trixie",
                 arch="amd64",
                 skip_packages=glibc_base.excluded_packages,
+                root_packages=frozenset({"other-root"}),
             )
-            self.assertEqual(count, 1)
+            # 1 extracted package + 1 held `nilix-init-compat` provider.
+            self.assertEqual(count, 2)
             status_txt = (rootfs / "var/lib/dpkg/status").read_text(encoding="utf-8")
             self.assertIn("Package: sample-tool\nStatus: install ok installed", status_txt)
             self.assertIn("Depends: libc6 (>= 2.38)", status_txt)
-            self.assertNotIn("adduser", status_txt)
-            self.assertNotIn("systemd", status_txt)
+            self.assertNotIn("Depends: libc6 (>= 2.38), adduser", status_txt)
+            self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
+            self.assertIn("udev (= 257.99-nilix1)", status_txt)
             self.assertIn("Conffiles:\n /etc/sample.conf ", status_txt)
+            ext_txt = (rootfs / "var/lib/apt/extended_states").read_text(encoding="utf-8")
+            self.assertIn("Package: sample-tool\nArchitecture: amd64\nAuto-Installed: 1", ext_txt)
             list_txt = (rootfs / "var/lib/dpkg/info/sample-tool.list").read_text(encoding="utf-8")
             self.assertIn("/usr/bin/sample-tool", list_txt)
             sources_txt = (rootfs / "etc/apt/sources.list").read_text(encoding="utf-8")
@@ -1061,7 +1066,7 @@ disable = ["desktop.apps"]
             self.assertTrue((rootfs / "etc/apt/preferences.d/99-nilix-init.pref").is_file())
 
             # 3. Verify BOTH `glibc-base` and `musl-base` ship block-aware `boot-script.sh`
-            #    that dispatches to display launchers when `nilix.gui=1` is enabled.
+            #    that dispatches via `/etc/nilix/display-launcher` when `nilix.gui=1` is enabled.
             build_glibc_image._configure_glibc_rootfs(
                 rootfs,
                 "base",
@@ -1075,7 +1080,8 @@ disable = ["desktop.apps"]
             )
             glibc_boot = (rootfs / "etc/nilix/boot-script.sh").read_text(encoding="utf-8")
             self.assertIn("nilix.gui=1", glibc_boot)
-            self.assertIn("/usr/bin/start-weston-nilix", glibc_boot)
+            self.assertIn("/etc/nilix/display-launcher", glibc_boot)
+            self.assertEqual((rootfs / "etc/nilix/display-launcher").read_text(encoding="utf-8"), "")
             self.assertIn("_apt:", (rootfs / "etc/passwd").read_text(encoding="utf-8"))
 
             musl_root = td / "musl-rootfs"
@@ -1109,8 +1115,8 @@ disable = ["desktop.apps"]
             )
             musl_boot = (musl_root / "etc/nilix/boot-script.sh").read_text(encoding="utf-8")
             self.assertIn("nilix.gui=1", musl_boot)
-            self.assertIn("/usr/bin/start-weston-nilix", musl_boot)
-            self.assertIn("/usr/bin/startx-nilix", musl_boot)
+            self.assertIn("/etc/nilix/display-launcher", musl_boot)
+            self.assertEqual((musl_root / "etc/nilix/display-launcher").read_text(encoding="utf-8"), "")
 
         # 4. Verify display blocks ship their launcher scripts in managed_files for both substrates.
         for preset_name, launcher in (
