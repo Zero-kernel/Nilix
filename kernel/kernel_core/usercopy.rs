@@ -933,9 +933,29 @@ pub fn force_init_usercopy_locals() {}
 /// - `enter_irq_disabled`: used for bulk chunked copies (`> 256` bytes) and
 ///   `compare_exchange_user_u32`, preserving the `IF=0` `#PF` retry path tested
 ///   by `ST-K2-FORCED-BUSY-USERCOPY-IF0`.
+#[inline(always)]
+fn read_rflags_raw() -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let flags: u64;
+        unsafe {
+            core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
+        }
+        flags
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        0
+    }
+}
+
+const RFLAGS_IF_BIT: u64 = 1 << 9;
+const RFLAGS_AC_BIT: u64 = 1 << 18;
+
 struct UserCopyScope {
     slot: &'static UserCopyState,
     smap_active: bool,
+    did_stac: bool,
     nofault: bool,
     restore_interrupts: bool,
 }
@@ -965,10 +985,16 @@ impl UserCopyScope {
         let slot = percpu_usercopy_slot(cpu_id);
         let smap_active = smap_enabled_cached();
 
+        let mut did_stac = false;
         if smap_active {
             let prev = slot.smap_depth.load(Ordering::Relaxed);
             slot.smap_depth.store(prev + 1, Ordering::Relaxed);
-            if prev == 0 {
+            // Common unnested path (`prev == 0`) sets AC without reading RFLAGS.
+            // If nested (`prev != 0`, e.g. inside an IRQ/exception handler that
+            // interrupted an outer `enter_fast` after IDT ran `clac_if_smap()`),
+            // inspect hardware `RFLAGS.AC` so we execute `STAC`/`CLAC` iff AC==0.
+            did_stac = prev == 0 || (read_rflags_raw() & RFLAGS_AC_BIT) == 0;
+            if did_stac {
                 // SAFETY: Every IDT handler clears AC at entry (`clac_if_smap`),
                 // Ring-0 is non-preemptible, and `IRETQ` restores RFLAGS.AC.
                 unsafe {
@@ -991,6 +1017,7 @@ impl UserCopyScope {
         Some(Self {
             slot,
             smap_active,
+            did_stac,
             nofault,
             restore_interrupts: false,
         })
@@ -1002,11 +1029,14 @@ impl UserCopyScope {
     fn enter_irq_disabled(buffer_start: usize, len: usize, nofault: bool) -> Option<Self> {
         let smap_active = smap_enabled_cached();
         let mut restore_interrupts = false;
+        let mut did_stac = false;
         if smap_active {
-            restore_interrupts = x86_64::instructions::interrupts::are_enabled();
+            let saved_rflags = read_rflags_raw();
+            restore_interrupts = (saved_rflags & RFLAGS_IF_BIT) != 0;
             if restore_interrupts {
                 x86_64::instructions::interrupts::disable();
             }
+            did_stac = (saved_rflags & RFLAGS_AC_BIT) == 0;
         }
         let cpu_id = current_cpu_id();
         if !ensure_user_address_space_active(cpu_id) {
@@ -1021,12 +1051,10 @@ impl UserCopyScope {
         if smap_active {
             let prev = slot.smap_depth.load(Ordering::Relaxed);
             slot.smap_depth.store(prev + 1, Ordering::Relaxed);
-            if prev == 0 {
+            if did_stac {
                 unsafe {
                     core::arch::asm!("stac", options(nostack, nomem));
                 }
-            } else {
-                restore_interrupts = false;
             }
         }
 
@@ -1044,6 +1072,7 @@ impl UserCopyScope {
         Some(Self {
             slot,
             smap_active,
+            did_stac,
             nofault,
             restore_interrupts,
         })
@@ -1074,13 +1103,13 @@ impl Drop for UserCopyScope {
             self.slot
                 .smap_depth
                 .store(cur_depth.saturating_sub(1), Ordering::Relaxed);
-            if cur_depth == 1 {
+            if self.did_stac || cur_depth == 1 {
                 unsafe {
                     core::arch::asm!("clac", options(nostack, nomem));
                 }
-                if self.restore_interrupts {
-                    x86_64::instructions::interrupts::enable();
-                }
+            }
+            if self.restore_interrupts {
+                x86_64::instructions::interrupts::enable();
             }
         }
     }
@@ -1120,10 +1149,11 @@ fn current_pid_raw() -> usize {
 pub struct UserAccessGuard {
     /// Whether SMAP was active when the guard was created
     smap_active: bool,
+    /// Whether this guard executed `STAC` (and therefore must execute `CLAC` on drop)
+    did_stac: bool,
     /// CPU this guard was created on (per-CPU depth must be balanced on same CPU)
     cpu_id: usize,
-    /// Whether interrupts were enabled when the guard was created
-    /// Only meaningful for the outermost guard (when smap_active && is_outermost)
+    /// Whether THIS guard disabled interrupts on entry (must always re-enable on drop)
     interrupts_were_enabled: bool,
 }
 
@@ -1132,8 +1162,10 @@ impl UserAccessGuard {
     ///
     /// # Nesting Behavior
     ///
-    /// - First guard (depth 0→1): Disables interrupts, executes STAC to disable SMAP
-    /// - Nested guards (depth >1): Only increments counter, no STAC/interrupt change
+    /// - Executes `STAC`/`CLAC` whenever hardware `RFLAGS.AC` was 0 on entry
+    ///   (covering both outermost guards and IRQ/exception handlers that
+    ///   interrupted an `IF=1` `UserCopyScope::enter_fast` after IDT `CLAC`).
+    /// - Always restores interrupts if *this* guard disabled them on entry.
     ///
     /// # R25-10 Fix
     ///
@@ -1144,36 +1176,36 @@ impl UserAccessGuard {
         let smap_active = smap_enabled_cached();
 
         if smap_active {
-            // Disable interrupts before reading cpu_id or setting AC.
-            let mut interrupts_were_enabled = x86_64::instructions::interrupts::are_enabled();
+            // Capture RFLAGS.{IF,AC} and disable interrupts before reading cpu_id or setting AC.
+            let saved_rflags = read_rflags_raw();
+            let interrupts_were_enabled = (saved_rflags & RFLAGS_IF_BIT) != 0;
             if interrupts_were_enabled {
                 x86_64::instructions::interrupts::disable();
             }
+            let did_stac = (saved_rflags & RFLAGS_AC_BIT) == 0;
             let cpu_id = current_cpu_id();
-            // Only execute STAC when this is the outermost guard (depth 0→1).
             // V-5 + Phase 4: IRQs are disabled and `cpu_id` is strictly per-CPU,
             // so load+store avoids a ~20-cycle bus-locked `LOCK XADD` on every usercopy.
-            let prev_depth = with_smap_depth(cpu_id, |d| {
+            with_smap_depth(cpu_id, |d| {
                 let prev = d.load(Ordering::Relaxed);
                 d.store(prev + 1, Ordering::Relaxed);
-                prev
             });
-            if prev_depth == 0 {
+            if did_stac {
                 // Set AC flag to allow supervisor access to user pages
                 unsafe {
                     core::arch::asm!("stac", options(nostack, nomem));
                 }
-            } else {
-                interrupts_were_enabled = false;
             }
             UserAccessGuard {
                 smap_active: true,
+                did_stac,
                 cpu_id,
                 interrupts_were_enabled,
             }
         } else {
             UserAccessGuard {
                 smap_active: false,
+                did_stac: false,
                 cpu_id: current_cpu_id(),
                 interrupts_were_enabled: false,
             }
@@ -1191,10 +1223,12 @@ impl UserAccessGuard {
         let smap_active = smap_enabled_cached();
 
         if smap_active {
-            let mut interrupts_were_enabled = x86_64::instructions::interrupts::are_enabled();
+            let saved_rflags = read_rflags_raw();
+            let interrupts_were_enabled = (saved_rflags & RFLAGS_IF_BIT) != 0;
             if interrupts_were_enabled {
                 x86_64::instructions::interrupts::disable();
             }
+            let did_stac = (saved_rflags & RFLAGS_AC_BIT) == 0;
             let cpu_id = current_cpu_id();
             if !ensure_user_address_space_active(cpu_id) {
                 if interrupts_were_enabled {
@@ -1202,20 +1236,18 @@ impl UserAccessGuard {
                 }
                 return None;
             }
-            let prev_depth = with_smap_depth(cpu_id, |d| {
+            with_smap_depth(cpu_id, |d| {
                 let prev = d.load(Ordering::Relaxed);
                 d.store(prev + 1, Ordering::Relaxed);
-                prev
             });
-            if prev_depth == 0 {
+            if did_stac {
                 unsafe {
                     core::arch::asm!("stac", options(nostack, nomem));
                 }
-            } else {
-                interrupts_were_enabled = false;
             }
             Some(UserAccessGuard {
                 smap_active: true,
+                did_stac,
                 cpu_id,
                 interrupts_were_enabled,
             })
@@ -1226,6 +1258,7 @@ impl UserAccessGuard {
             }
             Some(UserAccessGuard {
                 smap_active: false,
+                did_stac: false,
                 cpu_id,
                 interrupts_were_enabled: false,
             })
@@ -1299,16 +1332,15 @@ impl Drop for UserAccessGuard {
                 d.store(cur_depth - 1, Ordering::Relaxed);
                 cur_depth
             });
-            if prev_depth == 1 {
+            if self.did_stac || prev_depth == 1 {
                 // Clear AC flag to restore SMAP protection
                 unsafe {
                     core::arch::asm!("clac", options(nostack, nomem));
                 }
-                // Restore interrupts after clearing AC flag
-                // Only if they were enabled when we started
-                if self.interrupts_were_enabled {
-                    x86_64::instructions::interrupts::enable();
-                }
+            }
+            // Always restore interrupts if *this* guard disabled them on entry.
+            if self.interrupts_were_enabled {
+                x86_64::instructions::interrupts::enable();
             }
         }
     }

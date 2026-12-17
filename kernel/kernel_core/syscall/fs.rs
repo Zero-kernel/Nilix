@@ -812,7 +812,9 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
                 Ok(0) => break,
                 Ok(n) => {
                     let n = n.min(chunk);
-                    let dst = unsafe { buf.add(total_read) };
+                    let dst = (buf as usize)
+                        .checked_add(total_read)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
                     if let Err(e) = copy_to_user(dst, &tmp.as_slice()[..n]) {
                         if total_read > 0 {
                             return Ok(total_read);
@@ -914,7 +916,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
         let mut cur_off = offset as u64;
         while total_written < count {
             let chunk = (count - total_written).min(PWRITE_CHUNK_BYTES);
-            let src = unsafe { buf.add(total_written) };
+            let src = (buf as usize)
+                .checked_add(total_written)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
             if let Err(e) = copy_from_user(&mut tmp.as_mut_slice()[..chunk], src) {
                 if total_written > 0 {
                     crate::bdi_flush::balance_dirty_pages();
@@ -2093,7 +2097,9 @@ fn sys_write_inner(
         let mut total_written = 0usize;
         while total_written < count {
             let chunk = (count - total_written).min(POSIX_WRITE_CHUNK_BYTES);
-            let ptr = unsafe { buf.add(total_written) };
+            let ptr = (buf as usize)
+                .checked_add(total_written)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
             match sys_write(fd, ptr, chunk, entry_proc) {
                 Ok(0) => break,
                 Ok(n) => {

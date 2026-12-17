@@ -939,7 +939,10 @@ pub(super) fn sys_open_by_handle_at(
         return Err(SyscallError::ESTALE);
     }
     let mut payload = [0u8; 16];
-    copy_from_user(&mut payload, unsafe { handle_ptr.add(8) })?;
+    let payload_ptr = (handle_ptr as usize)
+        .checked_add(8)
+        .ok_or(SyscallError::EFAULT)? as *const u8;
+    copy_from_user(&mut payload, payload_ptr)?;
     let fs_id = u64::from_ne_bytes(payload[0..8].try_into().unwrap());
     let ino = u64::from_ne_bytes(payload[8..16].try_into().unwrap());
 

@@ -765,7 +765,10 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
 /// Fast-leaf `pidfd_send_signal(pidfd, 0, NULL, 0)` (424) targeting the caller's own
 /// thread group (liveness check). Caller emits `audit::emit_syscall_fast` on `Ok`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sys_pidfd_send_signal_self0_fast_on_cpu(
+    cpu: usize,
+    pid: ProcessId,
     files_ptr: usize,
     self_tgid: ProcessId,
     pidfd: i32,
@@ -776,14 +779,25 @@ pub(super) fn sys_pidfd_send_signal_self0_fast_on_cpu(
     if sig != 0 || !uinfo.is_null() || flags != 0 || pidfd < 0 || files_ptr == 0 {
         return None;
     }
-    let target_tgid = unsafe {
+    let pidfd_id = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let desc = files.get_fd_direct(pidfd)?;
             let pfd = desc.as_any().downcast_ref::<PidFdFile>()?;
-            Some(pfd.target_tgid)
+            if pfd.target_tgid != self_tgid {
+                return None;
+            }
+            Some(pfd.pidfd_id)
         })
     }?;
-    if target_tgid != self_tgid {
+    // Verify `target_generation` outside `with_files_ptr_locked` so a stale
+    // pidfd whose TGID was recycled to `self_tgid` falls back to slow path (`ESRCH`).
+    let pfd_inst = event_fd::get_pidfd(pidfd_id)?;
+    let live_gen = if pid == self_tgid {
+        crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| p.generation)?
+    } else {
+        crate::process::with_process_ref(self_tgid, |p| p.lock().generation)?
+    };
+    if pfd_inst.target_tgid != self_tgid || live_gen != pfd_inst.target_generation {
         return None;
     }
     Some(Ok(0))
@@ -808,7 +822,7 @@ pub(super) fn sys_pidfd_getfd_self_fast_on_cpu(
     if flags != 0 || pidfd < 0 || targetfd < 0 || files_ptr == 0 || cap_ptr == 0 {
         return None;
     }
-    let is_self_and_xfer = unsafe {
+    let pidfd_id = unsafe {
         crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
             let pdesc = files.get_fd_direct(pidfd)?;
             let pfd = pdesc.as_any().downcast_ref::<PidFdFile>()?;
@@ -824,10 +838,19 @@ pub(super) fn sys_pidfd_getfd_self_fast_on_cpu(
                     return None;
                 }
             }
-            Some(true)
+            Some(pfd.pidfd_id)
         })
     }?;
-    if !is_self_and_xfer {
+    // Verify `target_generation` strictly outside `with_files_and_cap_ptrs_locked`
+    // (preserving Process -> FilesTable lock order) so a stale pidfd for an exited
+    // process whose TGID was recycled to `self_tgid` falls back to slow path (`ESRCH`).
+    let pfd_inst = event_fd::get_pidfd(pidfd_id)?;
+    let live_gen = if pid == self_tgid {
+        crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| p.generation)?
+    } else {
+        crate::process::with_process_ref(self_tgid, |p| p.lock().generation)?
+    };
+    if pfd_inst.target_tgid != self_tgid || live_gen != pfd_inst.target_generation {
         return None;
     }
     // Duplicate `targetfd` with `O_CLOEXEC` using the existing fast dup path.
@@ -923,17 +946,19 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         caller_ruid,
         caller_rgid,
         caller_has_cap_ptrace,
+        caller_cap_permitted,
         cap_authority,
         credentials,
     ) = {
         let proc = caller_process.lock();
         let creds = proc.shared_credentials();
-        let (ruid, rgid, has_cap_ptrace) = {
+        let (ruid, rgid, has_cap_ptrace, cap_permitted) = {
             let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
             (
                 proc.user_ns.map_uid_from_ns(c.uid),
                 proc.user_ns.map_gid_from_ns(c.gid),
                 c.has_cap(crate::process::CAP_SYS_PTRACE),
+                c.cap_permitted,
             )
         };
         (
@@ -942,6 +967,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             ruid,
             rgid,
             has_cap_ptrace,
+            cap_permitted,
             proc.capability_table_authority(),
             creds,
         )
@@ -959,6 +985,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         gid: u32,
         egid: u32,
         sgid: u32,
+        cap_permitted: u64,
         user_ns: Arc<crate::user_namespace::UserNamespace>,
         mm_ptr: usize,
         mm_dumpable: bool,
@@ -981,10 +1008,18 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         }
         let same_group = Arc::ptr_eq(&t.thread_group, &caller_group);
         let target_ctx = lsm_process_ctx_from(t)?;
-        let (raw_uid, raw_euid, raw_suid, raw_gid, raw_egid, raw_sgid) = {
+        let (raw_uid, raw_euid, raw_suid, raw_gid, raw_egid, raw_sgid, raw_cap_permitted) = {
             let t_creds = t.shared_credentials();
             let tc = t_creds.try_read().ok_or(SyscallError::EAGAIN)?;
-            (tc.uid, tc.euid, tc.suid, tc.gid, tc.egid, tc.sgid)
+            (
+                tc.uid,
+                tc.euid,
+                tc.suid,
+                tc.gid,
+                tc.egid,
+                tc.sgid,
+                tc.cap_permitted,
+            )
         };
         // Lock order: Process -> MmState (canonical across process.rs).
         let (mm_dumpable, mm_user_ns) = {
@@ -992,35 +1027,41 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             (mm.dumpable, Arc::clone(&mm.user_ns))
         };
         let mm_ptr = Arc::as_ptr(&t.mm) as usize;
+        let same_user_ns =
+            Arc::ptr_eq(&caller_user_ns, &t.user_ns) && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
         let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
             || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns))
             && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
                 || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &mm_user_ns));
-        let dac_ok = if same_group || root_admin || (caller_has_cap_ptrace && ns_ok) {
+        let dac_ok = if same_group || root_admin {
             true
         } else {
-            // Linux PTRACE_MODE_ATTACH_REALCREDS requires:
-            // 1) target mm is dumpable,
-            // 2) caller user_ns is same or strict ancestor of BOTH target.user_ns and mm.user_ns,
-            // 3) caller real UID/GID match target's real, effective, and saved IDs.
-            if !mm_dumpable || !ns_ok {
-                false
-            } else {
-                let tu = t.user_ns.map_uid_from_ns(raw_uid);
-                let teu = t.user_ns.map_uid_from_ns(raw_euid);
-                let tsu = t.user_ns.map_uid_from_ns(raw_suid);
-                let tg = t.user_ns.map_gid_from_ns(raw_gid);
-                let teg = t.user_ns.map_gid_from_ns(raw_egid);
-                let tsg = t.user_ns.map_gid_from_ns(raw_sgid);
-                caller_ruid.is_some()
-                    && caller_rgid.is_some()
-                    && caller_ruid == tu
-                    && caller_ruid == teu
-                    && caller_ruid == tsu
-                    && caller_rgid == tg
-                    && caller_rgid == teg
-                    && caller_rgid == tsg
-            }
+            // Delegate to Linux `cap_ptrace_access_check` / `ptrace_dac_permits`:
+            // requires `CAP_SYS_PTRACE` over `ns_ok`, OR (`mm_dumpable`, `same_user_ns`,
+            // matching real/effective/saved UID/GIDs, and permitted capability superset).
+            let tu = t.user_ns.map_uid_from_ns(raw_uid);
+            let teu = t.user_ns.map_uid_from_ns(raw_euid);
+            let tsu = t.user_ns.map_uid_from_ns(raw_suid);
+            let tg = t.user_ns.map_gid_from_ns(raw_gid);
+            let teg = t.user_ns.map_gid_from_ns(raw_egid);
+            let tsg = t.user_ns.map_gid_from_ns(raw_sgid);
+            super::ptrace::ptrace_dac_permits(
+                caller_has_cap_ptrace,
+                ns_ok,
+                same_user_ns,
+                mm_dumpable,
+                caller_ruid,
+                caller_rgid,
+                caller_cap_permitted,
+                tu,
+                teu,
+                tsu,
+                tg,
+                teg,
+                tsg,
+                raw_cap_permitted,
+            )
+            .0
         };
         let snap = TargetAuthSnapshot {
             uid: raw_uid,
@@ -1029,6 +1070,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             gid: raw_gid,
             egid: raw_egid,
             sgid: raw_sgid,
+            cap_permitted: raw_cap_permitted,
             user_ns: Arc::clone(&t.user_ns),
             mm_ptr,
             mm_dumpable,
@@ -1067,6 +1109,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             || snap2.gid != snap1.gid
             || snap2.egid != snap1.egid
             || snap2.sgid != snap1.sgid
+            || snap2.cap_permitted != snap1.cap_permitted
             || snap2.mm_ptr != snap1.mm_ptr
             || snap2.mm_dumpable != snap1.mm_dumpable
             || !Arc::ptr_eq(&snap2.user_ns, &snap1.user_ns)

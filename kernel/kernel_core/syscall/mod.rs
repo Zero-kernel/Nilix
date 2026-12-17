@@ -1150,8 +1150,11 @@ const TIER1_BITMAP: [u64; 8] = {
 
 /// Tier-1 out-of-line fast path for non-blocking usercopy, FD, VFS, MM, pipe,
 /// poll/select/epoll, socket-meta, and timerfd leaf syscalls on clean cached tasks.
+///
+/// Explicitly `#[inline(never)]` so slow syscalls entering `syscall_dispatcher_full`
+/// never carry this function's stack frame / register spills on the 32 KiB kernel stack.
 #[cfg(not(feature = "kcov"))]
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn try_dispatch_tier1_leaf(
     cpu: usize,
@@ -3445,6 +3448,8 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             match sys_pidfd_send_signal_self0_fast_on_cpu(
+                cpu,
+                pid,
                 files_ptr,
                 tgid,
                 arg0 as i32,
@@ -5124,7 +5129,12 @@ fn try_dispatch_tier1_leaf(
                 }
                 105 => {
                     let target = arg0 as u32;
-                    if target == ruid && target == euid && target == suid && fsuid_eq_euid {
+                    if root_ns
+                        && target == ruid
+                        && target == euid
+                        && target == suid
+                        && fsuid_eq_euid
+                    {
                         Ok(0)
                     } else {
                         sys_setuid(target)
@@ -5132,7 +5142,12 @@ fn try_dispatch_tier1_leaf(
                 }
                 106 => {
                     let target = arg0 as u32;
-                    if target == rgid && target == egid && target == sgid && fsgid_eq_egid {
+                    if root_ns
+                        && target == rgid
+                        && target == egid
+                        && target == sgid
+                        && fsgid_eq_egid
+                    {
                         Ok(0)
                     } else {
                         sys_setgid(target)
@@ -5170,7 +5185,7 @@ fn try_dispatch_tier1_leaf(
                     let same_e = e_u == u32::MAX || e_u == euid;
                     let suid_unchanged =
                         (r_u == u32::MAX && (e_u == u32::MAX || e_u == ruid)) || suid == euid;
-                    if same_r && same_e && suid_unchanged && fsuid_eq_euid {
+                    if root_ns && same_r && same_e && suid_unchanged && fsuid_eq_euid {
                         Ok(0)
                     } else {
                         sys_setreuid(r_u, e_u)
@@ -5183,7 +5198,7 @@ fn try_dispatch_tier1_leaf(
                     let same_e = e_g == u32::MAX || e_g == egid;
                     let sgid_unchanged =
                         (r_g == u32::MAX && (e_g == u32::MAX || e_g == rgid)) || sgid == egid;
-                    if same_r && same_e && sgid_unchanged && fsgid_eq_egid {
+                    if root_ns && same_r && same_e && sgid_unchanged && fsgid_eq_egid {
                         Ok(0)
                     } else {
                         sys_setregid(r_g, e_g)
@@ -5202,10 +5217,13 @@ fn try_dispatch_tier1_leaf(
                 }
                 117 => {
                     let (r_u, e_u, s_u) = (arg0 as u32, arg1 as u32, arg2 as u32);
-                    if (r_u == u32::MAX || r_u == ruid)
-                        && (e_u == u32::MAX || e_u == euid)
-                        && (s_u == u32::MAX || s_u == suid)
-                        && (e_u == u32::MAX || fsuid_eq_euid)
+                    let all_noop = r_u == u32::MAX && e_u == u32::MAX && s_u == u32::MAX;
+                    if all_noop
+                        || (root_ns
+                            && (r_u == u32::MAX || r_u == ruid)
+                            && (e_u == u32::MAX || e_u == euid)
+                            && (s_u == u32::MAX || s_u == suid)
+                            && fsuid_eq_euid)
                     {
                         Ok(0)
                     } else {
@@ -5214,10 +5232,13 @@ fn try_dispatch_tier1_leaf(
                 }
                 119 => {
                     let (r_g, e_g, s_g) = (arg0 as u32, arg1 as u32, arg2 as u32);
-                    if (r_g == u32::MAX || r_g == rgid)
-                        && (e_g == u32::MAX || e_g == egid)
-                        && (s_g == u32::MAX || s_g == sgid)
-                        && (e_g == u32::MAX || fsgid_eq_egid)
+                    let all_noop = r_g == u32::MAX && e_g == u32::MAX && s_g == u32::MAX;
+                    if all_noop
+                        || (root_ns
+                            && (r_g == u32::MAX || r_g == rgid)
+                            && (e_g == u32::MAX || e_g == egid)
+                            && (s_g == u32::MAX || s_g == sgid)
+                            && fsgid_eq_egid)
                     {
                         Ok(0)
                     } else {
@@ -9538,5 +9559,141 @@ mod extended_syscall_tests {
         assert_eq!(max_map_count_for_scale(usize::MAX), MAX_MAP_COUNT_CEILING);
         assert!(runtime_max_map_count() >= MAX_MAP_COUNT);
         assert!(runtime_max_map_count() <= MAX_MAP_COUNT_CEILING);
+    }
+
+    #[test]
+    fn batch11b_non_setid_exec_resets_suid_fsuid_sgid_fsgid() {
+        let mut creds = crate::process::Credentials {
+            uid: 1000,
+            euid: 1000,
+            suid: 0,
+            fsuid: 0,
+            gid: 1000,
+            egid: 1000,
+            sgid: 0,
+            fsgid: 0,
+            keepcaps: true,
+            ..crate::process::Credentials::with_ids(0, 0, 0, 0)
+        };
+        apply_post_exec_caps_locked(&mut creds);
+        assert_eq!(creds.suid, 1000);
+        assert_eq!(creds.fsuid, 1000);
+        assert_eq!(creds.sgid, 1000);
+        assert_eq!(creds.fsgid, 1000);
+        assert!(!creds.keepcaps);
+        // Post-exec unprivileged task MUST NOT be able to regain root via stale suid=0.
+        assert_eq!(apply_setuid_locked(&mut creds, 0), Err(SyscallError::EPERM));
+    }
+
+    #[test]
+    fn batch11b_reconcile_cow_mprotect_preserves_swap_wp() {
+        let read =
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
+        let write = read | PageTableFlags::WRITABLE;
+        let swap_wp_page = read | mm::page_table::PTE_SWAP_WP;
+        let reconciled = reconcile_cow_mprotect_flags(swap_wp_page, write);
+        assert!(reconciled.contains(mm::page_table::PTE_SWAP_WP));
+        assert!(!reconciled.contains(PageTableFlags::WRITABLE));
+
+        let cow_swap_wp = read | cow_readonly_flag() | mm::page_table::PTE_SWAP_WP;
+        let reconciled_cow = reconcile_cow_mprotect_flags(cow_swap_wp, write);
+        assert!(reconciled_cow.contains(mm::page_table::PTE_SWAP_WP));
+        assert!(reconciled_cow.contains(cow_flag()));
+        assert!(!reconciled_cow.contains(PageTableFlags::WRITABLE));
+    }
+
+    #[test]
+    fn batch11b_setfsuid_cap_fs_mask_and_userns_id_validation() {
+        mm::publish_heap_budgets();
+        let mut creds = crate::process::Credentials::with_ids(0, 0, 0, 0);
+        let dac_bit = 1u64 << crate::process::CAP_DAC_OVERRIDE;
+        let net_bit = 1u64 << crate::process::CAP_NET_ADMIN;
+        assert_ne!(creds.cap_effective & dac_bit, 0);
+        assert_ne!(creds.cap_effective & net_bit, 0);
+
+        let (old, changed) = apply_setfsuid_locked(&mut creds, 1000, true);
+        assert_eq!((old, changed), (0, true));
+        assert_eq!(creds.fsuid, 1000);
+        assert_eq!(creds.cap_effective & dac_bit, 0);
+        assert_ne!(creds.cap_effective & net_bit, 0);
+
+        let (old2, changed2) = apply_setfsuid_locked(&mut creds, 0, true);
+        assert_eq!((old2, changed2), (1000, true));
+        assert_ne!(creds.cap_effective & dac_bit, 0);
+
+        // Child user namespace without uid_map/gid_map rejects unmapped IDs with EINVAL.
+        let child_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::root_user_namespace(),
+        )
+        .expect("child user_ns");
+        assert_eq!(validate_mapped_uid(&child_ns, 0), Err(SyscallError::EINVAL));
+        assert_eq!(validate_mapped_gid(&child_ns, 0), Err(SyscallError::EINVAL));
+        assert_eq!(validate_mapped_uid(&child_ns, u32::MAX), Ok(()));
+        assert_eq!(validate_mapped_gid(&child_ns, u32::MAX), Ok(()));
+    }
+
+    #[test]
+    fn batch11b_pidfd_getfd_dac_requires_cap_subset_and_same_ns() {
+        let cap_net_raw = 1u64 << crate::process::CAP_NET_RAW;
+        // Same UID/GID, dumpable, same user_ns, but target holds higher cap_permitted -> deny.
+        assert!(
+            !ptrace::ptrace_dac_permits(
+                false,
+                true,
+                true,
+                true,
+                Some(1000),
+                Some(1000),
+                0,
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                cap_net_raw,
+            )
+            .0
+        );
+        // Same UID/GID, dumpable, ancestor (not same) user_ns without CAP_SYS_PTRACE -> deny.
+        assert!(
+            !ptrace::ptrace_dac_permits(
+                false,
+                true,
+                false,
+                true,
+                Some(1000),
+                Some(1000),
+                0,
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                0,
+            )
+            .0
+        );
+        // Same user_ns with matching caps -> allow.
+        assert!(
+            ptrace::ptrace_dac_permits(
+                false,
+                true,
+                true,
+                true,
+                Some(1000),
+                Some(1000),
+                cap_net_raw,
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                Some(1000),
+                cap_net_raw,
+            )
+            .0
+        );
     }
 }

@@ -515,12 +515,18 @@ pub(super) fn sys_futex(
             // against wall-clock `realtime_ns()`, and monotonic ops against
             // `monotonic_ns()`.
             (Some(FutexTimeoutKind::Absolute), Some(abs_ns)) => {
-                let now_ns = if use_realtime {
-                    crate::time::realtime_ns()
+                let (now_ns, target_ns) = if use_realtime {
+                    (crate::time::realtime_ns(), abs_ns)
                 } else {
-                    crate::time::monotonic_ns()
+                    let host_abs = if crate::time_namespace::any_nonzero_timens_offsets() {
+                        crate::process::current_time_ns()
+                            .map_or(abs_ns, |tns| tns.unapply_monotonic_ns(abs_ns))
+                    } else {
+                        abs_ns
+                    };
+                    (crate::time::monotonic_ns(), host_abs)
                 };
-                Some(abs_ns.saturating_sub(now_ns))
+                Some(target_ns.saturating_sub(now_ns))
             }
             _ => None,
         }
@@ -873,9 +879,17 @@ pub(super) fn sys_futex_waitv(
 
     let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
     let is_realtime = clock_bit == FUTEX_CLOCK_REALTIME_OP;
+    // Convert namespace-relative `CLOCK_MONOTONIC` deadline to host monotonic
+    // time once before the wait loop (matching `clock_nanosleep` / Linux timens).
+    let host_deadline_ns = match deadline_ns {
+        Some(dl) if !is_realtime && crate::time_namespace::any_nonzero_timens_offsets() => {
+            Some(crate::process::current_time_ns().map_or(dl, |tns| tns.unapply_monotonic_ns(dl)))
+        }
+        other => other,
+    };
     let slice = entries.as_slice();
     loop {
-        let timeout_ns = if let Some(dl) = deadline_ns {
+        let timeout_ns = if let Some(dl) = host_deadline_ns {
             let now = if is_realtime {
                 crate::time::realtime_ns()
             } else {
