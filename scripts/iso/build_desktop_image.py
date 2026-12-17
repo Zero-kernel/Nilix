@@ -53,15 +53,16 @@ ROOT_SIZE_MB: dict[str, int] = {ed: _MUSL_PRESETS[ed].root_size_mb for ed in VAL
 # libraries match `/lib/apk/db/installed` and its declared `so:` provides.
 TRIM_GLOBS: tuple[str, ...] = _MUSL_SUBSTRATE.trim_globs
 
-def _preset_overlay_text(edition: str, target: str) -> str:
-    for mf in _MUSL_PRESETS[edition].managed_files:
-        if mf.target == target:
+def _block_overlay_text(block_id: str, target: str) -> str:
+    blk = DISTRO_REGISTRY.blocks[block_id]
+    for mf in blk.files:
+        if mf.target == target and (not mf.substrates or _MUSL_SUBSTRATE.id in mf.substrates):
             return mf.source_abs.read_text(encoding="utf-8")
-    raise KeyError(f"missing overlay {target!r} in musl-{edition} preset")
+    raise KeyError(f"missing overlay {target!r} in block {block_id!r} for {_MUSL_SUBSTRATE.id}")
 
 
-XORG_CONF = _preset_overlay_text("x11", "/etc/X11/xorg.conf")
-WESTON_INI = _preset_overlay_text("wayland", "/etc/xdg/weston/weston.ini")
+XORG_CONF = _block_overlay_text("display.x11", "/etc/X11/xorg.conf")
+WESTON_INI = _block_overlay_text("display.wayland", "/etc/xdg/weston/weston.ini")
 
 XRESOURCES = """XTerm*faceName: DejaVu Sans Mono
 XTerm*faceSize: 11
@@ -222,7 +223,9 @@ def configure_edition_rootfs(
     staged_kernel: Path,
     esp_uuid: uuid.UUID,
     root_uuid: uuid.UUID,
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> None:
+    active_profile = profile if profile is not None else _MUSL_PRESETS[edition]
     # Ensure core FHS directories exist.
     for d in (
         "bin",
@@ -475,7 +478,6 @@ def configure_edition_rootfs(
         has_netsurf = (rootfs / "usr/bin/netsurf").exists() or (
             rootfs / "usr/bin/netsurf-gtk3"
         ).exists()
-        _write_text(rootfs / "etc/X11/xorg.conf", XORG_CONF)
         _write_text(rootfs / "root/.Xresources", XRESOURCES)
         _write_text(
             rootfs / "root/.config/openbox/menu.xml",
@@ -554,7 +556,6 @@ def configure_edition_rootfs(
             0o755,
         )
     elif edition == "wayland":
-        _write_text(rootfs / "etc/xdg/weston/weston.ini", WESTON_INI)
         _write_text(rootfs / "etc/xdg/foot/foot.ini", FOOT_INI)
         _write_text(
             rootfs / "usr/bin/start-weston-nilix",
@@ -612,6 +613,7 @@ def configure_edition_rootfs(
             "exec /bin/sh -l\n",
             0o755,
         )
+    distro_registry.install_managed_files(rootfs, active_profile)
 
 
 def build_edition_nilix_cfg(
@@ -693,6 +695,41 @@ APK_CONTROL_SCRIPTS = (
 )
 
 
+def validate_musl_exclusions(
+    profile: distro_registry.ResolvedProfile,
+    resolved_apk: list[dict[str, str]] | None = None,
+) -> None:
+    """Reject exclusions that conflict with mandatory Alpine bootstrap or resolved deps."""
+    bootstrap_pkgs = set(fetch_alpine_sysroot.PROFILES["base"])
+    bootstrap_overlap = sorted(bootstrap_pkgs & set(profile.excluded_packages))
+    if bootstrap_overlap:
+        raise ValueError(
+            f"cannot exclude mandatory musl bootstrap packages: {bootstrap_overlap}"
+        )
+    if resolved_apk is not None:
+        pulled_excluded = sorted(
+            {meta["P"] for meta in resolved_apk} & set(profile.excluded_packages)
+        )
+        if pulled_excluded:
+            raise ValueError(
+                f"excluded packages were pulled in as Alpine dependencies: {pulled_excluded}"
+            )
+
+
+def _compute_apk_index_snapshot(cache_dir: Path) -> str:
+    h = hashlib.sha256()
+    for repo in _MUSL_SUBSTRATE.components:
+        idx_path = cache_dir / repo / "APKINDEX.tar.gz"
+        if not idx_path.is_file():
+            return f"unpinned:{_MUSL_SUBSTRATE.suite}/{_MUSL_SUBSTRATE.arch}"
+        h.update(f"{repo}\0".encode("utf-8"))
+        h.update(idx_path.read_bytes())
+    digest = h.hexdigest()
+    if _MUSL_SUBSTRATE.index_sha256 is not None and digest == _MUSL_SUBSTRATE.index_sha256:
+        return _MUSL_SUBSTRATE.verified_snapshot
+    return f"unpinned:sha256:{digest}"
+
+
 def initialize_apk_database(
     rootfs: Path,
     edition: str,
@@ -711,9 +748,11 @@ def initialize_apk_database(
         if profile is not None
         else _MUSL_PRESETS[edition].with_extra_install((*APK_EXTRA_PKGS, *extra_pkgs))
     )
+    validate_musl_exclusions(active_profile)
     pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
     roots = list(active_profile.packages)
     resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
+    validate_musl_exclusions(active_profile, resolved)
 
     (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
     (rootfs / "var/cache/apk").mkdir(parents=True, exist_ok=True)
@@ -892,6 +931,7 @@ def build_edition_images(
         preset_profile = _MUSL_PRESETS[edition].with_extra_install(
             (*APK_EXTRA_PKGS, *extra_pkgs)
         )
+        validate_musl_exclusions(preset_profile)
         base_bootstrap_pkgs = set(fetch_alpine_sysroot.PROFILES["base"])
         fetch_extra_pkgs = list(
             dict.fromkeys(
@@ -918,9 +958,16 @@ def build_edition_images(
         trim_sysroot(rootfs)
         staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)
         configure_edition_rootfs(
-            rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
+            rootfs,
+            edition,
+            ver,
+            dist_dir,
+            staged_efi,
+            staged_kernel,
+            esp_uuid,
+            root_uuid,
+            profile=preset_profile,
         )
-        distro_registry.install_managed_files(rootfs, preset_profile)
         edition_base_cmdline = " ".join(
             ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
         )
@@ -941,6 +988,7 @@ def build_edition_images(
         resolved_apk = initialize_apk_database(
             rootfs, edition, build_epoch, extra_pkgs=extra_pkgs, profile=preset_profile
         )
+        lock_snapshot = _compute_apk_index_snapshot(fetch_alpine_sysroot.DEFAULT_CACHE_DIR)
         lock_pkgs = [
             {
                 "name": meta["P"],
@@ -964,6 +1012,7 @@ def build_edition_images(
             keep_generations=build_release_images.keep_generations_for_esp_mb(
                 build_release_images.INSTALLED_ESP_MB
             ),
+            snapshot=lock_snapshot,
         )
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 

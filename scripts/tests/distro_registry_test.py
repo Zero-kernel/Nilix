@@ -284,6 +284,7 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
             self.assertEqual(lock_doc["source_config_sha256"], expected_sha)
             self.assertEqual(lock_doc["profile_id"], "p0001")
             self.assertEqual(lock_doc["created_at"], "2025-12-16T00:00:00Z")
+            self.assertTrue(lock_doc["userspace"]["snapshot"].startswith("unpinned:"))
             self.assertEqual(lock_doc["userspace"]["resolved_blocks"], list(prof.resolved_blocks))
 
             lock_path = rootfs / "var/lib/nilix/profiles/p0001/system.lock.json"
@@ -848,6 +849,75 @@ name = "bad-section"
         )
         with self.assertRaisesRegex(ValueError, "trim_globs"):
             distro_registry.DistroRegistry(self.distro_dir)
+
+    def test_create_only_preserves_existing_file_and_musl_exclusion_guards(self) -> None:
+        self._write("overlays/app.co/hostname", "default-host\n")
+        self._write(
+            "blocks/app.co.toml",
+            """schema_version = 1
+[block]
+id = "app.co"
+category = "app"
+summary = "Create-only test"
+[compatibility]
+substrates = ["musl-alpine-3.22"]
+[[files]]
+source = "overlays/app.co/hostname"
+target = "/etc/hostname"
+mode = "0644"
+strategy = "create-only"
+""",
+        )
+        cfg = self._write(
+            "presets/co-test.toml",
+            """schema_version = 1
+[meta]
+name = "co-test"
+[userspace]
+substrate = "musl-alpine-3.22"
+[blocks]
+enable = ["core.base", "app.co"]
+[packages]
+exclude = ["apk-tools"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        prof = reg.resolve_config(cfg)
+        with tempfile.TemporaryDirectory(prefix="nilix-co-test-") as td:
+            rootfs = Path(td) / "rootfs"
+            (rootfs / "etc").mkdir(parents=True)
+            (rootfs / "etc/hostname").write_text("custom-host\n", encoding="utf-8")
+            distro_registry.install_managed_files(rootfs, prof)
+            self.assertEqual((rootfs / "etc/hostname").read_text(encoding="utf-8"), "custom-host\n")
+
+            # Missing file IS created by create-only.
+            (rootfs / "etc/hostname").unlink()
+            distro_registry.install_managed_files(rootfs, prof)
+            self.assertEqual((rootfs / "etc/hostname").read_text(encoding="utf-8"), "default-host\n")
+
+        # Mandatory musl bootstrap package exclusion rejected.
+        with self.assertRaisesRegex(ValueError, "mandatory musl bootstrap"):
+            build_desktop_image.validate_musl_exclusions(prof)
+
+        # Transitive excluded dependency rejected.
+        cfg_trans = self._write(
+            "presets/trans-excl.toml",
+            """schema_version = 1
+[meta]
+name = "trans-excl"
+[userspace]
+substrate = "musl-alpine-3.22"
+[blocks]
+enable = ["core.base"]
+[packages]
+exclude = ["libssl3"]
+""",
+        )
+        prof_trans = reg.resolve_config(cfg_trans)
+        with self.assertRaisesRegex(ValueError, "pulled in as Alpine dependencies"):
+            build_desktop_image.validate_musl_exclusions(
+                prof_trans, [{"P": "libssl3", "V": "3.5.0"}]
+            )
 
 
 if __name__ == "__main__":

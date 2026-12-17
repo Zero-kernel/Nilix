@@ -75,17 +75,18 @@ DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
     + RESCUE_CLI_PACKAGES
 )
 
-def _preset_overlay_text(edition: str, target: str) -> str:
-    for mf in _GLIBC_PRESETS[edition].managed_files:
-        if mf.target == target:
+def _block_overlay_text(block_id: str, target: str) -> str:
+    blk = DISTRO_REGISTRY.blocks[block_id]
+    for mf in blk.files:
+        if mf.target == target and (not mf.substrates or _GLIBC_SUBSTRATE.id in mf.substrates):
             return mf.source_abs.read_text(encoding="utf-8")
-    raise KeyError(f"missing overlay {target!r} in glibc-{edition} preset")
+    raise KeyError(f"missing overlay {target!r} in block {block_id!r} for {_GLIBC_SUBSTRATE.id}")
 
 
-POLISHED_WESTON_INI = _preset_overlay_text("wayland", "/etc/xdg/weston/weston.ini")
-GTK3_DARK_SETTINGS_INI = _preset_overlay_text("wayland", "/etc/gtk-3.0/settings.ini")
-FIREFOX_NILIX_PREFS_JS = _preset_overlay_text("wayland", "/etc/firefox-esr/nilix.js")
-FIREFOX_NILIX_WRAPPER = _preset_overlay_text("wayland", "/usr/bin/firefox-nilix")
+POLISHED_WESTON_INI = _block_overlay_text("display.wayland", "/etc/xdg/weston/weston.ini")
+GTK3_DARK_SETTINGS_INI = _block_overlay_text("desktop.apps", "/etc/gtk-3.0/settings.ini")
+FIREFOX_NILIX_PREFS_JS = _block_overlay_text("desktop.apps", "/etc/firefox-esr/nilix.js")
+FIREFOX_NILIX_WRAPPER = _block_overlay_text("desktop.apps", "/usr/bin/firefox-nilix")
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -596,7 +597,10 @@ def _configure_glibc_rootfs(
     root_uuid: uuid.UUID,
     resolved: list[dict[str, str]],
     skip_glib_schemas: bool = False,
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> None:
+    active_profile = profile if profile is not None else _GLIBC_PRESETS[edition]
+    managed_by_target = {mf.target: mf for mf in active_profile.managed_files}
     # Ensure standard FHS runtime directories exist (confined inside `rootfs`).
     for rel in (
         "dev",
@@ -857,7 +861,6 @@ def _configure_glibc_rootfs(
     )
 
     if edition == "x11":
-        _write_text(rootfs, "etc/X11/xorg.conf", build_desktop_image.XORG_CONF)
         _write_text(rootfs, "root/.Xresources", build_desktop_image.XRESOURCES)
         _write_text(
             rootfs,
@@ -936,17 +939,7 @@ def _configure_glibc_rootfs(
             rootfs / "usr/share/backgrounds/nilix-aurora.png"
         )
         generate_desktop_assets.generate_panel_icons(rootfs / "usr/share/nilix/icons")
-        _write_text(rootfs, "etc/xdg/weston/weston.ini", POLISHED_WESTON_INI)
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
-        _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
-        _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
-        if _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir():
-            _write_text(
-                rootfs,
-                "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
-                FIREFOX_NILIX_PREFS_JS,
-            )
-        _write_text(rootfs, "usr/bin/firefox-nilix", FIREFOX_NILIX_WRAPPER, 0o755)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
@@ -1018,15 +1011,6 @@ def _configure_glibc_rootfs(
         )
         generate_desktop_assets.generate_panel_icons(rootfs / "usr/share/nilix/icons")
         _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
-        _write_text(rootfs, "etc/gtk-3.0/settings.ini", GTK3_DARK_SETTINGS_INI)
-        _write_text(rootfs, "etc/firefox-esr/nilix.js", FIREFOX_NILIX_PREFS_JS)
-        if _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir():
-            _write_text(
-                rootfs,
-                "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
-                FIREFOX_NILIX_PREFS_JS,
-            )
-        _write_text(rootfs, "usr/bin/firefox-nilix", FIREFOX_NILIX_WRAPPER, 0o755)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
@@ -1306,6 +1290,19 @@ def _configure_glibc_rootfs(
         )
 
 
+    distro_registry.install_managed_files(rootfs, active_profile)
+    ff_prefs_mf = managed_by_target.get("/etc/firefox-esr/nilix.js")
+    if (
+        ff_prefs_mf is not None
+        and _safe_dest_path(rootfs, "usr/lib/firefox-esr/browser/defaults/preferences").is_dir()
+    ):
+        _write_text(
+            rootfs,
+            "usr/lib/firefox-esr/browser/defaults/preferences/nilix.js",
+            ff_prefs_mf.source_abs.read_text(encoding="utf-8"),
+        )
+
+
 def _install_nilix_binaries(
     rootfs: Path, userspace_dir: Path, efi_bin: Path, kernel_elf: Path
 ) -> None:
@@ -1454,23 +1451,6 @@ def build_glibc_edition(
             f"{_GLIBC_SUBSTRATE.id!r} (expected {_GLIBC_SUBSTRATE.suite!r}/{_GLIBC_SUBSTRATE.arch!r})"
         )
     effective_packages_sha256 = packages_sha256 or _GLIBC_SUBSTRATE.index_sha256
-    matches_verified_source = (
-        mirror == _GLIBC_SUBSTRATE.mirror
-        and suite == _GLIBC_SUBSTRATE.suite
-        and arch == _GLIBC_SUBSTRATE.arch
-        and (
-            _GLIBC_SUBSTRATE.index_sha256 is None
-            or (
-                effective_packages_sha256 is not None
-                and effective_packages_sha256.lower() == _GLIBC_SUBSTRATE.index_sha256
-            )
-        )
-    )
-    lock_snapshot = (
-        _GLIBC_SUBSTRATE.verified_snapshot
-        if matches_verified_source
-        else f"custom:{suite}/{arch}"
-    )
 
     old_umask = os.umask(0o022)
     try:
@@ -1484,6 +1464,14 @@ def build_glibc_edition(
         packages, provides = load_debian_index(
             mirror, suite, arch, cache_dir, packages_sha256=effective_packages_sha256
         )
+        actual_index_sha256 = _sha256_file(cache_dir / f"Packages-{suite}-{arch}.xz")
+        if (
+            _GLIBC_SUBSTRATE.index_sha256 is not None
+            and actual_index_sha256 == _GLIBC_SUBSTRATE.index_sha256
+        ):
+            lock_snapshot = _GLIBC_SUBSTRATE.verified_snapshot
+        else:
+            lock_snapshot = f"unpinned:sha256:{actual_index_sha256}"
         roots = list(preset_profile.packages)
         resolved = resolve_packages(
             roots, packages, provides, skip_packages=preset_profile.excluded_packages
@@ -1553,8 +1541,8 @@ def build_glibc_edition(
                 root_uuid,
                 resolved,
                 skip_glib_schemas=skip_glib_schemas,
+                profile=preset_profile,
             )
-            distro_registry.install_managed_files(rootfs, preset_profile)
             glibc_base_cmdline = " ".join(
                 ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
             )

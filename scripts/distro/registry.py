@@ -1105,6 +1105,11 @@ def build_lockfile(
         for mf in profile.managed_files
     ]
 
+    default_snapshot = (
+        profile.substrate.verified_snapshot
+        if profile.substrate.index_sha256 is not None
+        else f"unpinned:{profile.substrate.suite}/{profile.substrate.arch}"
+    )
     return {
         "schema_version": 1,
         "profile_id": profile_id,
@@ -1120,7 +1125,7 @@ def build_lockfile(
         "userspace": {
             "substrate": profile.substrate.id,
             "channel": profile.userspace_channel,
-            "snapshot": snapshot if snapshot is not None else profile.substrate.verified_snapshot,
+            "snapshot": snapshot if snapshot is not None else default_snapshot,
             "resolved_blocks": list(profile.resolved_blocks),
             "packages": packages_list,
             "managed_files": managed_files_list,
@@ -1138,6 +1143,8 @@ def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         # Ensure parent path remains confined inside `rootfs` (no symlink traversal escape).
         dst.parent.resolve().relative_to(root_resolved)
+        if mf.strategy == "create-only" and (dst.exists() or dst.is_symlink()):
+            continue
         if dst.is_symlink() or dst.is_file():
             dst.unlink()
         dst.write_bytes(mf.source_abs.read_bytes())
