@@ -62,6 +62,7 @@ use lsm::{
 };
 
 use crate::admitted::{AdmittedMap, AdmittedVec, WirePacket};
+use crate::device::TxError;
 use crate::ipv4::Ipv4Addr;
 use crate::stack::transmit_tcp_segment;
 use crate::tcp::{
@@ -2190,12 +2191,39 @@ struct FinRetransmitWork {
     net_ns_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepaliveTarget {
+    V4(Ipv4Addr),
+    V6 {
+        src: crate::ipv6::Ipv6Addr,
+        dst: crate::ipv6::Ipv6Addr,
+        hops: u8,
+        tc: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepaliveSendOutcome {
+    Sent,
+    PermanentFailure,
+    TransientFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerCleanupKind {
+    Normal,
+    TimeoutClose,
+    KeepaliveTimeout,
+}
+
 struct KeepaliveWork {
     sock: SocketArc,
-    dst_ip: Ipv4Addr,
+    target: KeepaliveTarget,
     packet: WirePacket,
     net_ns_id: u64,
     ack_generation: u64,
+    keepalive_ack_generation: u64,
+    sent_at_ms: u64,
 }
 
 // ============================================================================
@@ -2916,6 +2944,7 @@ impl SocketState {
         let enabled = self.keepalive();
         if !enabled {
             tcb.keepalive_probes_sent = 0;
+            tcb.keepalive_last_probe_ms = 0;
         }
         tcb.keepalive_enabled = enabled;
         tcb.keepalive_idle_ms = (self.tcp_keepidle() as u64).saturating_mul(1000);
@@ -18200,37 +18229,78 @@ impl SocketTable {
         queued
     }
 
+    fn keepalive_tx_outcome(res: Result<(), TxError>) -> KeepaliveSendOutcome {
+        match res {
+            Ok(()) => KeepaliveSendOutcome::Sent,
+            Err(
+                TxError::QueueFull
+                | TxError::NoMemory
+                | TxError::NoBuffers
+                | TxError::NeighborUnresolved,
+            ) => KeepaliveSendOutcome::TransientFailure,
+            Err(
+                TxError::FirewallDenied
+                | TxError::Unreachable
+                | TxError::LinkDown
+                | TxError::InvalidBuffer
+                | TxError::IoError,
+            ) => KeepaliveSendOutcome::PermanentFailure,
+        }
+    }
+
     fn finish_keepalive(&self, work: KeepaliveWork) -> bool {
         let src_ip = work
             .sock
             .local_ip()
             .map(Ipv4Addr)
             .filter(|ip| !ip.is_unspecified());
-        self.finish_keepalive_with_queue(work, |dst_ip, packet, net_ns_id| {
-            crate::stack::transmit_tcp_segment_opts(
-                src_ip,
-                dst_ip,
-                packet,
-                net_ns_id,
-                DEFAULT_IP_TTL,
-            )
-            .is_ok()
+        self.finish_keepalive_with_outcome(work, |target, packet, net_ns_id| {
+            let res = match target {
+                KeepaliveTarget::V4(dst_ip) => crate::stack::transmit_tcp_segment_opts(
+                    src_ip,
+                    dst_ip,
+                    packet,
+                    net_ns_id,
+                    DEFAULT_IP_TTL,
+                ),
+                KeepaliveTarget::V6 { src, dst, hops, tc } => {
+                    if dst.is_loopback() || self.is_bindable_ipv6(NamespaceId(net_ns_id), dst) {
+                        crate::stack::deliver_loopback_v6_chain(
+                            net_ns_id,
+                            src,
+                            dst,
+                            crate::ipv6::IPV6_NEXT_TCP,
+                            hops,
+                            tc,
+                            packet.as_slice(),
+                        )
+                    } else {
+                        Err(TxError::Unreachable)
+                    }
+                }
+            };
+            Self::keepalive_tx_outcome(res)
         })
     }
 
-    fn finish_keepalive_with_queue<F>(&self, work: KeepaliveWork, queue: F) -> bool
+    fn finish_keepalive_with_outcome<F>(&self, work: KeepaliveWork, send: F) -> bool
     where
-        F: FnOnce(Ipv4Addr, &WirePacket, u64) -> bool,
+        F: FnOnce(KeepaliveTarget, &WirePacket, u64) -> KeepaliveSendOutcome,
     {
-        let queued = queue(work.dst_ip, &work.packet, work.net_ns_id);
+        let outcome = send(work.target, &work.packet, work.net_ns_id);
         let mut guard = work.sock.tcp.lock();
         let Some(tcp_state) = guard.as_mut() else {
-            return queued;
+            return outcome != KeepaliveSendOutcome::TransientFailure;
         };
         tcp_state.control.keepalive_probe_in_flight = false;
-        if queued
+        let advance_probe = matches!(
+            outcome,
+            KeepaliveSendOutcome::Sent | KeepaliveSendOutcome::PermanentFailure
+        );
+        if advance_probe
             && tcp_state.control.keepalive_enabled
             && tcp_state.control.peer_ack_generation == work.ack_generation
+            && tcp_state.control.keepalive_ack_generation == work.keepalive_ack_generation
             && matches!(
                 tcp_state.control.state,
                 TcpState::Established | TcpState::CloseWait
@@ -18238,8 +18308,23 @@ impl SocketTable {
         {
             tcp_state.control.keepalive_probes_sent =
                 tcp_state.control.keepalive_probes_sent.saturating_add(1);
+            tcp_state.control.keepalive_last_probe_ms = work.sent_at_ms.max(1);
         }
-        queued
+        outcome != KeepaliveSendOutcome::TransientFailure
+    }
+
+    #[cfg(test)]
+    fn finish_keepalive_with_queue<F>(&self, work: KeepaliveWork, queue: F) -> bool
+    where
+        F: FnOnce(KeepaliveTarget, &WirePacket, u64) -> bool,
+    {
+        self.finish_keepalive_with_outcome(work, |target, packet, net_ns_id| {
+            if queue(target, packet, net_ns_id) {
+                KeepaliveSendOutcome::Sent
+            } else {
+                KeepaliveSendOutcome::TransientFailure
+            }
+        })
     }
 
     /// Run TCP timers for retransmission and optional TIME_WAIT cleanup.
@@ -18857,7 +18942,7 @@ impl SocketTable {
         // Every deferred owner and serialized packet is admitted
         // before publication. Worklist backing uses SocketObject; wire bytes use
         // SocketPayload and retain that charge through transmit/drop.
-        let mut to_cleanup: AdmittedVec<(SocketArc, bool)> =
+        let mut to_cleanup: AdmittedVec<(SocketArc, TimerCleanupKind)> =
             AdmittedVec::new(HeapClass::SocketObject);
         let mut fin_retransmit: AdmittedVec<FinRetransmitWork> =
             AdmittedVec::new(HeapClass::SocketObject);
@@ -18893,6 +18978,21 @@ impl SocketTable {
                 (Some(li), Some(lp), Some(ri), Some(rp)) => Some((li, lp, ri, rp)),
                 _ => None,
             };
+            let v6_key_parts = if sock.domain == SocketDomain::Inet6 {
+                match (
+                    meta.local_ip6.map(crate::ipv6::Ipv6Addr),
+                    meta.local_port,
+                    meta.remote_ip6.map(crate::ipv6::Ipv6Addr),
+                    meta.remote_port,
+                ) {
+                    (Some(li6), Some(lp), Some(ri6), Some(rp)) if !ri6.is_ipv4_mapped() => {
+                        Some((li6, lp, ri6, rp))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             // Prepare the irreversible cleanup handoff before
             // taking the TCB lock. If this socket proves due below, validation,
@@ -18906,7 +19006,7 @@ impl SocketTable {
 
             let mut should_cleanup = false;
             let mut need_fin_retransmit = false;
-            let mut mark_timeout_close = false;
+            let mut cleanup_kind = TimerCleanupKind::Normal;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
                 // TIME_WAIT handling
@@ -18966,7 +19066,7 @@ impl SocketTable {
                         tcp_state.control.last_activity = current_time_ms;
                     } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
                         should_cleanup = true;
-                        mark_timeout_close = true;
+                        cleanup_kind = TimerCleanupKind::TimeoutClose;
                     } else if tcp_state.control.state == TcpState::SynSent
                         && tcp_state.control.tfo_option_sent
                         && !tcp_state.control.tfo_syn_fallback_sent
@@ -19027,7 +19127,7 @@ impl SocketTable {
                         && current_time_ms.saturating_sub(start) >= TCP_FIN_WAIT_2_TIMEOUT_MS
                     {
                         should_cleanup = true;
-                        mark_timeout_close = true;
+                        cleanup_kind = TimerCleanupKind::TimeoutClose;
                     }
                 }
 
@@ -19058,11 +19158,11 @@ impl SocketTable {
                     || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
                 {
                     should_cleanup = true;
-                    mark_timeout_close = true;
+                    cleanup_kind = TimerCleanupKind::TimeoutClose;
                 }
 
                 // Data retransmission
-                if !mark_timeout_close {
+                if cleanup_kind != TimerCleanupKind::TimeoutClose {
                     if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
                         if !tcp_state.control.send_buffer.is_empty()
                             && matches!(
@@ -19242,72 +19342,119 @@ impl SocketTable {
 
                 // TCP keepalive probes per RFC 1122 §4.2.3.6.
                 // Send probes only when idle (no outstanding data) in a state
-                // where the connection should remain alive.
-                if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
-                    if !mark_timeout_close
-                        && tcp_state.control.keepalive_enabled
-                        && !tcp_state.control.keepalive_probe_in_flight
-                        && tcp_state.control.send_buffer.is_empty()
-                        && matches!(
-                            tcp_state.control.state,
-                            TcpState::Established | TcpState::CloseWait
-                        )
-                        && tcp_state.control.last_activity != 0
-                    {
-                        let idle_ms =
-                            current_time_ms.saturating_sub(tcp_state.control.last_activity);
-                        let probes_sent = tcp_state.control.keepalive_probes_sent as u64;
-                        let threshold = tcp_state.control.keepalive_idle_ms.saturating_add(
-                            probes_sent.saturating_mul(tcp_state.control.keepalive_interval_ms),
-                        );
+                // where the connection should remain alive (both IPv4 and native IPv6).
+                if !should_cleanup
+                    && (key_parts.is_some() || v6_key_parts.is_some())
+                    && tcp_state.control.keepalive_enabled
+                    && !tcp_state.control.keepalive_probe_in_flight
+                    && tcp_state.control.send_buffer.is_empty()
+                    && matches!(
+                        tcp_state.control.state,
+                        TcpState::Established | TcpState::CloseWait
+                    )
+                    && tcp_state.control.last_activity != 0
+                {
+                    let probe_due = if tcp_state.control.keepalive_probes_sent == 0 {
+                        current_time_ms.saturating_sub(tcp_state.control.last_activity)
+                            >= tcp_state.control.keepalive_idle_ms
+                    } else {
+                        let last_ref = if tcp_state.control.keepalive_last_probe_ms != 0 {
+                            tcp_state.control.keepalive_last_probe_ms
+                        } else {
+                            tcp_state.control.last_activity
+                        };
+                        current_time_ms.saturating_sub(last_ref)
+                            >= tcp_state.control.keepalive_interval_ms
+                    };
 
-                        if idle_ms >= threshold {
-                            if tcp_state.control.keepalive_probes_sent
-                                >= tcp_state.control.keepalive_probes_max
-                            {
-                                // Connection dead — terminal transition is deferred
-                                // until a cleanup worklist slot is guaranteed.
-                                should_cleanup = true;
-                                mark_timeout_close = true;
-                            } else {
-                                // Send keepalive probe: seq = snd_una - 1 to elicit ACK
-                                let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-                                if keepalive_probes.ensure_capacity_for(1).is_ok() {
-                                    let probe_seq = tcp_state.control.snd_una.wrapping_sub(1);
-                                    let probe_ack = tcp_state.control.rcv_nxt;
-                                    let probe = Self::try_build_tcb_segment(
-                                        &mut tcp_state.control,
+                    if probe_due {
+                        if tcp_state.control.keepalive_probes_sent
+                            >= tcp_state.control.keepalive_probes_max
+                        {
+                            // Connection dead — terminal transition is deferred
+                            // until a cleanup worklist slot is guaranteed. Keep
+                            // an open user descriptor alive with ETIMEDOUT.
+                            should_cleanup = true;
+                            cleanup_kind = TimerCleanupKind::KeepaliveTimeout;
+                        } else {
+                            // Send keepalive probe: seq = snd_una - 1 to elicit ACK
+                            let advertised_wnd = Self::current_adv_window(&tcp_state.control);
+                            if keepalive_probes.ensure_capacity_for(1).is_ok() {
+                                let probe_seq = tcp_state.control.snd_una.wrapping_sub(1);
+                                let probe_ack = tcp_state.control.rcv_nxt;
+                                let built =
+                                    if let Some((local_ip6, local_port, remote_ip6, remote_port)) =
+                                        v6_key_parts
+                                    {
+                                        crate::tcp::build_tcp_segment_v6(
+                                            local_ip6,
+                                            remote_ip6,
+                                            local_port,
+                                            remote_port,
+                                            probe_seq,
+                                            probe_ack,
+                                            TCP_FLAG_ACK,
+                                            advertised_wnd,
+                                            &[],
+                                        )
+                                        .ok()
+                                        .map(|packet| {
+                                            (
+                                                KeepaliveTarget::V6 {
+                                                    src: local_ip6,
+                                                    dst: remote_ip6,
+                                                    hops: sock.ipv6_unicast_hops(),
+                                                    tc: sock.ipv6_tclass(),
+                                                },
+                                                packet,
+                                            )
+                                        })
+                                    } else if let Some((
                                         local_ip,
-                                        remote_ip,
                                         local_port,
+                                        remote_ip,
                                         remote_port,
-                                        probe_seq,
-                                        probe_ack,
-                                        TCP_FLAG_ACK,
-                                        advertised_wnd,
-                                        &[],
-                                        current_time_ms,
-                                    );
-                                    if let Ok(probe) = probe {
-                                        Self::publish_timer_work(
-                                            &mut keepalive_probes,
-                                            KeepaliveWork {
-                                                sock: sock.clone(),
-                                                dst_ip: remote_ip,
-                                                packet: probe,
-                                                net_ns_id: sock.net_ns_id.0,
-                                                ack_generation: tcp_state
-                                                    .control
-                                                    .peer_ack_generation,
-                                            },
-                                        );
-                                        tcp_state.control.keepalive_probe_in_flight = true;
+                                    )) = key_parts
+                                    {
+                                        Self::try_build_tcb_segment(
+                                            &mut tcp_state.control,
+                                            local_ip,
+                                            remote_ip,
+                                            local_port,
+                                            remote_port,
+                                            probe_seq,
+                                            probe_ack,
+                                            TCP_FLAG_ACK,
+                                            advertised_wnd,
+                                            &[],
+                                            current_time_ms,
+                                        )
+                                        .ok()
+                                        .map(|packet| (KeepaliveTarget::V4(remote_ip), packet))
                                     } else {
-                                        collection_complete = false;
-                                    }
+                                        None
+                                    };
+                                if let Some((target, probe)) = built {
+                                    Self::publish_timer_work(
+                                        &mut keepalive_probes,
+                                        KeepaliveWork {
+                                            sock: sock.clone(),
+                                            target,
+                                            packet: probe,
+                                            net_ns_id: sock.net_ns_id.0,
+                                            ack_generation: tcp_state.control.peer_ack_generation,
+                                            keepalive_ack_generation: tcp_state
+                                                .control
+                                                .keepalive_ack_generation,
+                                            sent_at_ms: current_time_ms,
+                                        },
+                                    );
+                                    tcp_state.control.keepalive_probe_in_flight = true;
                                 } else {
                                     collection_complete = false;
                                 }
+                            } else {
+                                collection_complete = false;
                             }
                         }
                     }
@@ -19377,10 +19524,7 @@ impl SocketTable {
                 if should_cleanup {
                     if cleanup_slot_ready {
                         tcp_state.control.state = TcpState::Closed;
-                        Self::publish_timer_work(
-                            &mut to_cleanup,
-                            (sock.clone(), mark_timeout_close),
-                        );
+                        Self::publish_timer_work(&mut to_cleanup, (sock.clone(), cleanup_kind));
                     } else {
                         collection_complete = false;
                     }
@@ -19498,11 +19642,20 @@ impl SocketTable {
         // Cleanup phase (outside sockets lock). Pop work directly; call
         // `mark_closed()` here (after `sockets_guard` is dropped) so waiter
         // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
-        while let Some((sock, mark_timeout_close)) = to_cleanup.pop() {
-            if mark_timeout_close {
-                sock.mark_closed();
+        while let Some((sock, cleanup_kind)) = to_cleanup.pop() {
+            match cleanup_kind {
+                TimerCleanupKind::Normal => {}
+                TimerCleanupKind::TimeoutClose => {
+                    sock.mark_closed();
+                }
+                TimerCleanupKind::KeepaliveTimeout => {
+                    sock.set_pending_error(110); // ETIMEDOUT
+                }
             }
             self.cleanup_tcp_connection(&sock);
+            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                sock.waiters.wake_all();
+            }
             if sock.is_closed() {
                 if self.sockets.write().remove(&sock.id).is_some() {
                     self.dec_ns_count(sock.net_ns_id);
@@ -21059,6 +21212,7 @@ impl SocketTable {
         );
         tcb.state = TcpState::SynSent;
         tcb.snd_nxt = iss.wrapping_add(1);
+        tcb.last_activity = self.time_wait_now().max(1);
         sock.apply_keepalive_to_tcb(&mut tcb);
         sock.attach_tcp(tcb)?;
         sock.sync_keepalive_to_attached_tcp();
@@ -21276,6 +21430,11 @@ impl SocketTable {
                             tcb.snd_una = header.ack_num;
                             tcb.rcv_nxt = header.seq_num.wrapping_add(1);
                             tcb.state = TcpState::Established;
+                            tcb.last_activity = self.time_wait_now().max(1);
+                            tcb.keepalive_probes_sent = 0;
+                            tcb.keepalive_last_probe_ms = 0;
+                            tcb.keepalive_ack_generation =
+                                tcb.keepalive_ack_generation.wrapping_add(1);
                             reply_flags =
                                 Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, cur_rcv_wnd as u16));
                         }
@@ -21303,6 +21462,11 @@ impl SocketTable {
                         {
                             tcb.snd_una = header.ack_num;
                             tcb.state = TcpState::Established;
+                            tcb.last_activity = self.time_wait_now().max(1);
+                            tcb.keepalive_probes_sent = 0;
+                            tcb.keepalive_last_probe_ms = 0;
+                            tcb.keepalive_ack_generation =
+                                tcb.keepalive_ack_generation.wrapping_add(1);
                             let mut need_ack = false;
                             if !payload.is_empty() {
                                 let avail =
@@ -21387,8 +21551,29 @@ impl SocketTable {
                             )
                         };
                         if !seq_ok {
-                            // RFC 9293 §3.10.7.4: out-of-window segment triggers rate-limited ACK.
-                            if allow_challenge_ack(self.time_wait_now()) {
+                            // RFC 1122 §4.2.3.6 keepalive probe (seq == rcv_nxt - 1,
+                            // ACK-only with valid ack_num <= snd_nxt): always reply with
+                            // an ACK and refresh liveness. Other out-of-window segments
+                            // emit a rate-limited RFC 9293 §3.10.7.4 challenge ACK.
+                            let is_keepalive_probe = payload.is_empty()
+                                && has_ack
+                                && !has_syn
+                                && !has_fin
+                                && header.seq_num == tcb.rcv_nxt.wrapping_sub(1)
+                                && seq_le(header.ack_num, tcb.snd_nxt);
+                            if is_keepalive_probe {
+                                tcb.keepalive_probes_sent = 0;
+                                tcb.keepalive_last_probe_ms = 0;
+                                tcb.keepalive_ack_generation =
+                                    tcb.keepalive_ack_generation.wrapping_add(1);
+                                tcb.last_activity = self.time_wait_now().max(1);
+                                reply_flags = Some((
+                                    tcb.snd_nxt,
+                                    tcb.rcv_nxt,
+                                    TCP_FLAG_ACK,
+                                    cur_rcv_wnd as u16,
+                                ));
+                            } else if allow_challenge_ack(self.time_wait_now()) {
                                 reply_flags = Some((
                                     tcb.snd_nxt,
                                     tcb.rcv_nxt,
@@ -21419,10 +21604,16 @@ impl SocketTable {
                                 ));
                             }
                         } else {
+                            tcb.keepalive_probes_sent = 0;
+                            tcb.keepalive_last_probe_ms = 0;
+                            tcb.keepalive_ack_generation =
+                                tcb.keepalive_ack_generation.wrapping_add(1);
+                            tcb.last_activity = self.time_wait_now().max(1);
                             if seq_gt(header.ack_num, tcb.snd_una)
                                 && seq_le(header.ack_num, tcb.snd_nxt)
                             {
                                 tcb.snd_una = header.ack_num;
+                                tcb.peer_ack_generation = tcb.peer_ack_generation.wrapping_add(1);
                             }
                             if tcb.state == TcpState::FinWait1 && tcb.snd_una == tcb.snd_nxt {
                                 tcb.state = TcpState::FinWait2;
@@ -21697,6 +21888,7 @@ impl SocketTable {
                         tcb.state = TcpState::SynReceived;
                         tcb.snd_nxt = iss.wrapping_add(1);
                         tcb.rcv_nxt = header.seq_num.wrapping_add(1);
+                        tcb.last_activity = self.time_wait_now().max(1);
                         if child.attach_tcp(tcb).is_ok() {
                             if let Some(ref mut child_tcp) = *child.tcp.lock() {
                                 child_tcp.owning_listener_id = Some(listener.id);
@@ -23555,11 +23747,13 @@ mod tests {
         assert!(!table.finish_keepalive_with_queue(
             KeepaliveWork {
                 sock: keepalive_sock.clone(),
-                dst_ip: remote_ip,
+                target: KeepaliveTarget::V4(remote_ip),
                 packet: WirePacket::try_copy_from_slice(&[0xcc; 20])
                     .expect("keepalive work packet admission"),
                 net_ns_id: 0,
                 ack_generation: 9,
+                keepalive_ack_generation: 0,
+                sent_at_ms: 100,
             },
             |_, _, _| false,
         ));
@@ -23650,11 +23844,13 @@ mod tests {
         assert!(table.finish_keepalive_with_queue(
             KeepaliveWork {
                 sock: keepalive_sock.clone(),
-                dst_ip: remote_ip,
+                target: KeepaliveTarget::V4(remote_ip),
                 packet: WirePacket::try_copy_from_slice(&[0xee; 20])
                     .expect("keepalive ACK-race work packet admission"),
                 net_ns_id: 0,
                 ack_generation: 1,
+                keepalive_ack_generation: 0,
+                sent_at_ms: 100,
             },
             |_, _, _| true,
         ));
@@ -26793,13 +26989,15 @@ mod tests {
             assert_eq!(ctl.state, TcpState::Established);
         }
 
-        // Disabling SO_KEEPALIVE clears probe counter and suppresses timeout.
+        // Disabling SO_KEEPALIVE clears probe counter and last-probe timestamp,
+        // and suppresses timeout.
         sock.set_keepalive(false);
         {
             let guard = sock.tcp.lock();
             let ctl = &guard.as_ref().expect("tcb").control;
             assert!(!ctl.keepalive_enabled);
             assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.keepalive_last_probe_ms, 0);
         }
         assert!(run_at(90_000));
         assert_eq!(emitted_probes.load(Ordering::Relaxed), 2);
@@ -26813,12 +27011,149 @@ mod tests {
             TcpState::Established
         );
 
-        // Re-enable with TCP_KEEPCNT=1 and verify silent peer times out after
-        // idle (60s) + 1 interval (10s).
+        // Re-enable late (after 90s idle, well past TCP_KEEPIDLE=60s) with
+        // TCP_KEEPCNT=1, keeping the timer clock strictly monotonic. Probe 1
+        // fires at 91_000 and MUST receive a full TCP_KEEPINTVL (10s) response
+        // window before timing out at 101_000 (not 50ms later at 91_050).
         sock.set_tcp_keepcnt(1);
         sock.set_keepalive(true);
-        assert!(run_at(61_000));
+        assert!(run_at(91_000));
         assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 1);
+            assert_eq!(ctl.keepalive_last_probe_ms, 91_000);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+        // 50ms and 9_999ms after the late probe: must NOT time out prematurely.
+        assert!(run_at(91_050));
+        assert!(run_at(100_999));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .expect("tcb survives full response interval")
+                .control
+                .state,
+            TcpState::Established
+        );
+        // At 101_000 (full 10s interval after late probe): silent peer times out.
+        // The still-open user descriptor remains registered with ETIMEDOUT (110)
+        // for getsockopt(SO_ERROR) until userspace calls close().
+        assert!(run_at(101_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        assert!(
+            sock.tcp.lock().is_none(),
+            "silent peer must tear down TCB once keepalive_probes_sent reaches TCP_KEEPCNT"
+        );
+        assert!(
+            !sock.is_closed(),
+            "keepalive timeout must not mark an open user descriptor closed"
+        );
+        assert!(
+            table.sockets.read().contains_key(&sock.id),
+            "keepalive timeout must keep an open descriptor registered for SO_ERROR"
+        );
+        assert_eq!(
+            sock.take_pending_error(),
+            110,
+            "SO_ERROR must report ETIMEDOUT"
+        );
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_permanent_tx_failure_and_long_idle_conntrack_bounds() {
+        mm::publish_heap_budgets();
+        // Established conntrack timeout must exceed the maximum legal TCP_KEEPIDLE
+        // (32_767s) so long-idle connections do not lose conntrack state before the
+        // first keepalive probe is emitted.
+        assert!(
+            crate::conntrack::CT_TCP_TIMEOUT_ESTABLISHED_MS > 32_767 * 1_000,
+            "conntrack established timeout must outlast max TCP_KEEPIDLE"
+        );
+
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Ok(())),
+            KeepaliveSendOutcome::Sent
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::QueueFull)),
+            KeepaliveSendOutcome::TransientFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::NoMemory)),
+            KeepaliveSendOutcome::TransientFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::InvalidBuffer)),
+            KeepaliveSendOutcome::PermanentFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::FirewallDenied)),
+            KeepaliveSendOutcome::PermanentFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::Unreachable)),
+            KeepaliveSendOutcome::PermanentFailure
+        );
+
+        let table = SocketTable::new();
+        let local_ip = Ipv4Addr([10, 0, 0, 1]);
+        let remote_ip = Ipv4Addr([10, 0, 0, 2]);
+        let sock = test_socket(0x4202, SocketType::Stream, SocketProtocol::Tcp);
+        sock.bind_local(local_ip, 41_002);
+        sock.set_remote(remote_ip, 443);
+
+        let mut tcb = TcpControlBlock::new_client(local_ip, 41_002, remote_ip, 443, 500);
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 501;
+        tcb.snd_nxt = 501;
+        tcb.rcv_nxt = 601;
+        tcb.last_activity = 1_000;
+        sock.attach_tcp(tcb).expect("attach tcp");
+        {
+            let mut sockets = table.sockets.write();
+            sockets.ensure_capacity_for(1).expect("reserve sockets");
+            sockets
+                .insert_unique_reserved(sock.id, sock.clone())
+                .expect("insert socket");
+        }
+
+        sock.set_keepalive(true);
+        sock.set_tcp_keepidle(7_201);
+        sock.set_tcp_keepintvl(10);
+        sock.set_tcp_keepcnt(2);
+
+        let failed_attempts = AtomicUsize::new(0);
+        let run_permanent_fail = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_outcome(work, |_target, _pkt, _ns| {
+                    failed_attempts.fetch_add(1, Ordering::Relaxed);
+                    SocketTable::keepalive_tx_outcome(Err(TxError::InvalidBuffer))
+                })
+            })
+        };
+
+        // First probe at idle threshold (7_201s) hits permanent failure (e.g.
+        // conntrack/firewall rejection): must advance probe count and wait a full
+        // interval instead of spinning on every sweep.
+        assert!(run_permanent_fail(7_202_000));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 1);
+        assert!(run_permanent_fail(7_202_050));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 1);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 1);
+            assert_eq!(ctl.keepalive_last_probe_ms, 7_202_000);
+        }
+
+        // Second probe at +10s also hits permanent failure -> probes_sent reaches 2.
+        assert!(run_permanent_fail(7_212_000));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 2);
         assert_eq!(
             sock.tcp
                 .lock()
@@ -26826,17 +27161,216 @@ mod tests {
                 .expect("tcb")
                 .control
                 .keepalive_probes_sent,
-            1
+            2
         );
-        assert!(run_at(71_000));
-        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
-        assert!(
-            sock.tcp
+
+        // After another 10s interval, keepalive expires cleanly instead of retrying forever.
+        assert!(run_permanent_fail(7_222_000));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 2);
+        assert!(sock.tcp.lock().is_none());
+        assert!(!sock.is_closed());
+        assert_eq!(sock.take_pending_error(), 110);
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_native_ipv6_probes_refresh_and_timeout() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7498);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let server_ip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let peer_ip6 = crate::ipv6::Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create v6 listener");
+        listener.set_keepalive(true);
+        listener.set_tcp_keepidle(30);
+        listener.set_tcp_keepintvl(5);
+        listener.set_tcp_keepcnt(2);
+        table
+            .bind_tcp_v6(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                server_ip6,
+                Some(19_602),
+                true,
+            )
+            .expect("bind v6");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6");
+
+        // Seed timer clock before handshake so last_activity is recorded at 1_000 ms.
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        let syn_v6 = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_raw) = table
+            .handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &syn_v6, &[])
+            .expect("v6 SYN-ACK");
+        let syn_ack = crate::tcp::parse_tcp_header(&syn_ack_raw).expect("parse v6 SYN-ACK");
+        let ack_v6 = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_001,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &ack_v6, &[]);
+        let child = listener.pop_accept_ready().expect("accepted v6 child");
+
+        let expected_probe_seq = {
+            let guard = child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v6 child tcb").control;
+            assert_eq!(ctl.state, TcpState::Established);
+            assert_eq!(ctl.last_activity, 1_000);
+            ctl.snd_una.wrapping_sub(1)
+        };
+
+        let emitted = AtomicUsize::new(0);
+        let run_v6 = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |target, packet, _ns| {
+                    let KeepaliveTarget::V6 { src, dst, .. } = target else {
+                        panic!("expected native IPv6 keepalive target");
+                    };
+                    assert_eq!(src, server_ip6);
+                    assert_eq!(dst, peer_ip6);
+                    assert!(
+                        crate::tcp::verify_tcp_checksum_v6(src, dst, packet),
+                        "IPv6 keepalive probe must carry a valid TCPv6 checksum"
+                    );
+                    let hdr = crate::tcp::parse_tcp_header(packet).expect("valid v6 probe header");
+                    assert_eq!(hdr.seq_num, expected_probe_seq);
+                    assert_eq!(hdr.flags & TCP_FLAG_ACK, TCP_FLAG_ACK);
+                    emitted.fetch_add(1, Ordering::Relaxed);
+                    true
+                })
+            })
+        };
+
+        // Before idle threshold (29_999ms): no IPv6 probe.
+        assert!(run_v6(30_999));
+        assert_eq!(emitted.load(Ordering::Relaxed), 0);
+
+        // At idle threshold (30_000ms): first native IPv6 probe emitted.
+        assert!(run_v6(31_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            child
+                .tcp
                 .lock()
                 .as_ref()
-                .is_none_or(|ts| ts.control.state == TcpState::Closed),
-            "silent peer must time out once keepalive_probes_sent reaches TCP_KEEPCNT"
+                .expect("v6 tcb")
+                .control
+                .keepalive_probes_sent,
+            1
         );
+
+        // Peer responds with a duplicate ACK at t=32_000: resets keepalive state
+        // and refreshes last_activity.
+        table.time_wait_clock.store(32_000, Ordering::Relaxed);
+        let peer_reply = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_001,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &peer_reply, &[]);
+        {
+            let guard = child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v6 tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.keepalive_last_probe_ms, 0);
+            assert_eq!(ctl.last_activity, 32_000);
+        }
+
+        // Incoming peer RFC 1122 keepalive probe (seq = rcv_nxt - 1) also elicits
+        // an ACK reply and refreshes last_activity to t=40_000.
+        table.time_wait_clock.store(40_000, Ordering::Relaxed);
+        let peer_probe = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_000,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (r_src, r_dst, reply_pkt) = table
+            .handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &peer_probe, &[])
+            .expect("v6 keepalive probe must elicit ACK");
+        assert_eq!(r_src, server_ip6);
+        assert_eq!(r_dst, peer_ip6);
+        let reply_hdr = crate::tcp::parse_tcp_header(&reply_pkt).expect("parse v6 ACK reply");
+        assert_eq!(reply_hdr.flags & TCP_FLAG_ACK, TCP_FLAG_ACK);
+        assert_eq!(reply_hdr.ack_num, 4_001);
+        assert_eq!(
+            child
+                .tcp
+                .lock()
+                .as_ref()
+                .expect("v6 tcb")
+                .control
+                .last_activity,
+            40_000
+        );
+
+        // Now let the peer go silent from t=40_000:
+        // - t=70_000 (idle 30s): probe 1
+        // - t=75_000 (+5s): probe 2
+        // - t=80_000 (+5s): timeout with ETIMEDOUT while preserving open descriptor.
+        assert!(run_v6(69_999));
+        assert_eq!(emitted.load(Ordering::Relaxed), 1);
+        assert!(run_v6(70_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 2);
+        assert!(run_v6(75_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 3);
+        assert!(run_v6(79_999));
+        assert_eq!(
+            child.tcp.lock().as_ref().expect("tcb alive").control.state,
+            TcpState::Established
+        );
+        assert!(run_v6(80_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 3);
+        assert!(child.tcp.lock().is_none(), "silent IPv6 peer must time out");
+        assert!(
+            !child.is_closed(),
+            "open IPv6 descriptor must survive timeout"
+        );
+        assert!(table.sockets.read().contains_key(&child.id));
+        assert_eq!(child.take_pending_error(), 110);
+
+        table.close(child.id);
+        table.close(listener.id);
     }
 
     #[test]

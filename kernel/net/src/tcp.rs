@@ -1394,10 +1394,16 @@ pub struct TcpControlBlock {
     pub keepalive_probes_max: u8,
     /// Number of keepalive probes sent without receiving a response.
     pub keepalive_probes_sent: u8,
+    /// Monotonic timestamp (ms) when the most recent keepalive probe was emitted (`0` = none).
+    pub keepalive_last_probe_ms: u64,
     /// Monotonic (wrapping) generation advanced for every accepted peer ACK.
     /// Timer completion uses it to avoid counting a probe whose ACK raced the
     /// post-device metadata commit.
     pub(crate) peer_ack_generation: u64,
+    /// Monotonic (wrapping) generation advanced for every accepted peer ACK
+    /// (including duplicate ACKs replying to keepalive probes) so keepalive
+    /// completion never overwrites a synchronous or concurrent liveness reset.
+    pub(crate) keepalive_ack_generation: u64,
     /// A keepalive probe is prepared and awaiting its queue result.
     pub(crate) keepalive_probe_in_flight: bool,
 
@@ -1602,7 +1608,9 @@ impl TcpControlBlock {
             keepalive_interval_ms: 75_000, // 75 seconds
             keepalive_probes_max: 9,
             keepalive_probes_sent: 0,
+            keepalive_last_probe_ms: 0,
             peer_ack_generation: 0,
+            keepalive_ack_generation: 0,
             keepalive_probe_in_flight: false,
             rack_enabled: true,
             rack_xmit_ms: 0,
@@ -2914,6 +2922,8 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
     // zero-window probe responses) proves the connection is alive — reset the
     // keepalive and unanswered zero-window probe counters and refresh activity.
     tcb.keepalive_probes_sent = 0;
+    tcb.keepalive_last_probe_ms = 0;
+    tcb.keepalive_ack_generation = tcb.keepalive_ack_generation.wrapping_add(1);
     tcb.zwp_unanswered_probes = 0;
     tcb.last_activity = now_ms;
 
