@@ -114,7 +114,7 @@ pub enum ScanOutcome {
 /// Per-CPU lock-free ring of recently woken/enqueued PIDs for O(1) runnable
 /// discovery in `select_from_queue_bounded` even when dozens of blocked tasks
 /// remain resident in the same `READY_QUEUE`.
-pub const WAKE_HINT_SLOTS: usize = 8;
+pub const WAKE_HINT_SLOTS: usize = 16;
 
 struct WakeHintRing {
     head: AtomicUsize,
@@ -227,6 +227,17 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
         match self.wake_ring.get(cpu) {
             Some(ring) => ring.0.drain(out),
             None => 0,
+        }
+    }
+
+    /// Re-insert `pid` into `cpu`'s wake-hint ring without bumping `wake_seq`
+    /// when a bounded reschedule defers or declines preemption so the ready
+    /// candidate is not lost behind sleeping residents on queues longer than
+    /// one cursor window.
+    #[inline]
+    pub fn repush_wake_hint(&self, cpu: usize, pid: usize) {
+        if let Some(ring) = self.wake_ring.get(cpu) {
+            ring.0.push(pid);
         }
     }
 
@@ -954,7 +965,7 @@ mod tests {
         h.note_enqueued(101, 1, 1);
         h.note_enqueued(202, 1, 2);
         h.note_enqueued(101, 1, 2); // duplicate should not take a second slot
-        let mut out = [0usize; 8];
+        let mut out = [0usize; WAKE_HINT_SLOTS];
         let n = h.drain_wake_hints(1, &mut out);
         assert_eq!(n, 2);
         assert!(out[..n].contains(&101));
@@ -964,5 +975,21 @@ mod tests {
         // Out-of-range CPU is safely ignored.
         h.note_enqueued(303, usize::MAX, 1);
         assert_eq!(h.drain_wake_hints(usize::MAX, &mut out), 0);
+    }
+
+    #[test]
+    fn repush_wake_hint_restores_pid_without_advancing_wake_seq() {
+        let h = StealHint::<4, 64>::new();
+        h.note_enqueued(42, 2, 1);
+        let seq_before = h.wake_seq(2);
+        let mut out = [0usize; WAKE_HINT_SLOTS];
+        assert_eq!(h.drain_wake_hints(2, &mut out), 1);
+        assert_eq!(out[0], 42);
+        assert_eq!(h.drain_wake_hints(2, &mut out), 0);
+
+        h.repush_wake_hint(2, 42);
+        assert_eq!(h.wake_seq(2), seq_before);
+        assert_eq!(h.drain_wake_hints(2, &mut out), 1);
+        assert_eq!(out[0], 42);
     }
 }

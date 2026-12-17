@@ -757,6 +757,14 @@ pub struct EevdfEntity {
     /// Set on spawn, block, or CPU migration so the next runqueue placement
     /// re-anchors `vruntime = avg_vruntime - clamped_vlag` in the target CPU domain.
     pub needs_vruntime_place: bool,
+    /// Monotonic clock timestamp (ns) when this task last began or accounted
+    /// uninterrupted on-CPU fair/idle execution (`0` while off-CPU or uninitialized).
+    pub exec_start_ns: u64,
+    /// True for newly spawned tasks and interactive tasks that voluntarily block
+    /// before exhausting half their slice; grants an EEVDF minimum-slice request
+    /// (`MIN_SLICE_NS`) without altering fair `vruntime` share, and clears as
+    /// soon as any slice expires without blocking.
+    pub short_burst: bool,
 }
 
 impl EevdfEntity {
@@ -772,6 +780,21 @@ impl EevdfEntity {
             weight: w,
             rt_enqueue_seq: 0,
             needs_vruntime_place: true,
+            exec_start_ns: 0,
+            short_burst: true,
+        }
+    }
+
+    /// Return the EEVDF requested slice duration given the policy/uclamp base
+    /// slice: short-burst interactive and newly forked tasks request a minimum
+    /// EEVDF slice (`MIN_SLICE_NS`) for earlier virtual deadlines while retaining
+    /// identical weighted `vruntime` fairness.
+    #[inline]
+    pub fn adaptive_slice_ns(&self, base_slice_ns: u64) -> u64 {
+        if self.short_burst {
+            base_slice_ns.min(MIN_SLICE_NS)
+        } else {
+            base_slice_ns
         }
     }
 
@@ -796,6 +819,7 @@ impl EevdfEntity {
         self.vdeadline = calc_vdeadline(self.vruntime, self.slice_ns, self.weight);
         self.slice_remaining_ns = self.slice_ns;
         self.needs_vruntime_place = false;
+        self.exec_start_ns = 0;
     }
 
     /// Snapshot and clamp the entity's virtual lag before leaving a CPU (sleep
@@ -805,8 +829,59 @@ impl EevdfEntity {
         if !self.needs_vruntime_place {
             let raw_lag = avg_vruntime.wrapping_sub(self.vruntime);
             self.vlag = clamp_wakeup_lag(raw_lag, self.slice_ns, self.weight);
+            // Tasks that yield/block before consuming half of their slice are
+            // short-burst interactive waiters and keep/re-arm `short_burst`.
+            if self.slice_remaining_ns >= self.slice_ns / 2 {
+                self.short_burst = true;
+            }
         }
         self.needs_vruntime_place = true;
+        self.exec_start_ns = 0;
+    }
+
+    /// Account sub-millisecond on-CPU execution elapsed since `exec_start_ns`
+    /// using the lock-free monotonic clock (`now_mono_ns`), returning
+    /// `(charged_ns, slice_expired)`.
+    ///
+    /// Mirrors Linux EEVDF `update_curr()`: advancing the running task's
+    /// `vruntime` on reschedule/wakeup allows freshly woken interactive tasks
+    /// and newly forked children to immediately become strictly eligible ahead
+    /// of a running CPU-bound task without waiting for a 1 ms timer tick.
+    #[inline]
+    pub fn account_elapsed_ns(&mut self, now_mono_ns: u64) -> (u64, bool) {
+        if now_mono_ns == 0 {
+            return (0, false);
+        }
+        if self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
+            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
+            self.exec_start_ns = now_mono_ns;
+            let expired = self.account_fair_exec(delta);
+            (delta, expired)
+        } else {
+            self.exec_start_ns = now_mono_ns;
+            (0, false)
+        }
+    }
+
+    /// Account tick-boundary execution via `now_mono_ns` when available (preventing
+    /// double-billing after sub-ms `prepare_switch` updates), falling back to
+    /// `fallback_delta_ns` on early boot or host harnesses where `now_mono_ns == 0`.
+    #[inline]
+    pub fn account_elapsed_or_fallback(
+        &mut self,
+        now_mono_ns: u64,
+        fallback_delta_ns: u64,
+    ) -> bool {
+        if now_mono_ns != 0 && self.exec_start_ns != 0 && now_mono_ns > self.exec_start_ns {
+            let delta = (now_mono_ns - self.exec_start_ns).min(MAX_SLICE_NS);
+            self.exec_start_ns = now_mono_ns;
+            self.account_fair_exec(delta)
+        } else {
+            if now_mono_ns != 0 {
+                self.exec_start_ns = now_mono_ns;
+            }
+            self.account_fair_exec(fallback_delta_ns)
+        }
     }
 
     /// Account `delta_ns` of fair execution and return `true` if the current
@@ -820,6 +895,7 @@ impl EevdfEntity {
         self.vruntime = self.vruntime.wrapping_add(delta_v);
         self.slice_remaining_ns = self.slice_remaining_ns.saturating_sub(delta_ns);
         if self.slice_remaining_ns == 0 || vruntime_before_or_eq(self.vdeadline, self.vruntime) {
+            self.short_burst = false;
             self.slice_remaining_ns = self.slice_ns;
             self.vdeadline = calc_vdeadline(self.vruntime, self.slice_ns, self.weight);
             true
@@ -1579,5 +1655,86 @@ mod tests {
 
         reset_uclamp_sysctl_for_test();
         reset_rt_bandwidth_for_test();
+    }
+
+    #[test]
+    fn sub_ms_account_elapsed_enables_immediate_wakeup_preemption_and_no_double_bill() {
+        let mut spinner = EevdfEntity::new_initial(NICE_0_LOAD);
+        spinner.place(10_000_000, true);
+        spinner.exec_start_ns = 1_000_000;
+
+        // Spinner runs 50 us before a peer wakes on the same CPU.
+        let (charged, expired) = spinner.account_elapsed_ns(1_050_000);
+        assert_eq!(charged, 50_000);
+        assert!(!expired);
+        assert_eq!(spinner.vruntime, 10_050_000);
+        assert_eq!(spinner.exec_start_ns, 1_050_000);
+
+        // Freshly woken peer placed at rq avg (10_000_000) is eligible while
+        // spinner (10_050_000) is strictly ineligible relative to combined avg.
+        let mut waiter = EevdfEntity::new_initial(NICE_0_LOAD);
+        waiter.place(10_000_000, false);
+        let combined_avg = compute_weighted_avg_vruntime(
+            &[
+                (waiter.vruntime, waiter.weight),
+                (spinner.vruntime, spinner.weight),
+            ],
+            10_000_000,
+        );
+        let cur_cand = SchedCandidate {
+            pid: 1,
+            class: SchedClass::Fair,
+            effective_priority: 120,
+            rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 0,
+            vruntime: spinner.vruntime,
+            vdeadline: spinner.vdeadline,
+            weight: spinner.weight,
+        };
+        let wake_cand = SchedCandidate {
+            pid: 2,
+            class: SchedClass::Fair,
+            effective_priority: 120,
+            rt_enqueue_seq: 0,
+            dl_abs_deadline_ns: 0,
+            vruntime: waiter.vruntime,
+            vdeadline: waiter.vdeadline,
+            weight: waiter.weight,
+        };
+        assert!(should_preempt_current(
+            &cur_cand,
+            &wake_cand,
+            combined_avg,
+            false
+        ));
+
+        // On the subsequent 1 ms tick (at 2_000_000 ns), only the remaining
+        // 950 us is billed rather than double-charging a full 1 ms tick.
+        let _ = spinner.account_elapsed_or_fallback(2_000_000, 1_000_000);
+        assert_eq!(spinner.vruntime, 11_000_000);
+    }
+
+    #[test]
+    fn short_burst_adaptive_slice_graduates_on_expiry_and_rearms_on_early_block() {
+        let mut task = EevdfEntity::new_initial(NICE_0_LOAD);
+        assert!(task.short_burst);
+        assert_eq!(task.adaptive_slice_ns(DEFAULT_SLICE_NS), MIN_SLICE_NS);
+
+        task.slice_ns = task.adaptive_slice_ns(DEFAULT_SLICE_NS);
+        task.place(0, true);
+        assert_eq!(task.slice_remaining_ns, MIN_SLICE_NS);
+
+        // Exhausting a slice clears short_burst so CPU-bound tasks graduate to base slice.
+        assert!(task.account_fair_exec(MIN_SLICE_NS));
+        assert!(!task.short_burst);
+        assert_eq!(task.adaptive_slice_ns(DEFAULT_SLICE_NS), DEFAULT_SLICE_NS);
+
+        // Voluntarily blocking before consuming half of a base slice re-arms short_burst.
+        task.slice_ns = task.adaptive_slice_ns(DEFAULT_SLICE_NS);
+        task.place(10_000_000, false);
+        assert!(!task.account_fair_exec(50_000));
+        task.save_lag(10_025_000);
+        assert!(task.short_burst);
+        assert_eq!(task.adaptive_slice_ns(DEFAULT_SLICE_NS), MIN_SLICE_NS);
     }
 }

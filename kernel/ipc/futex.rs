@@ -999,7 +999,7 @@ impl<const N: usize> FutexDeferredWakes<N> {
             }
         }
         if any_woken {
-            kernel_core::wait_kick::flush_wake_kicks();
+            kernel_core::flush_wake_kicks_or_preempt();
         }
     }
 }

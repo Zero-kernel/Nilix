@@ -91,6 +91,7 @@ mod pty_ioctl;
 mod sandbox;
 mod signal;
 mod socket;
+pub(crate) use socket::{wake_unix_queue_all_sync, wake_unix_queue_one_sync};
 mod sys;
 mod time;
 mod unix_sock;

@@ -1020,6 +1020,14 @@ impl WaitQueue {
         }
     }
 
+    /// Increment the monotonic wakeup epoch (`SeqCst`) so any concurrent waiter
+    /// performing a Dekker `wait_since(epoch, ...)` re-check observes the wake
+    /// even if it has not yet registered in `SOCKET_WAITERS`.
+    #[inline]
+    pub fn bump_wake_epoch(&self) {
+        self.wakeup_count.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Signal one waiter.
     ///
     /// Wakes the first blocked waiter (FIFO order). If no waiters are blocked,

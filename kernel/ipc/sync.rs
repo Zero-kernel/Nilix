@@ -908,10 +908,16 @@ impl WaitQueue {
     /// `pcb.generation == stamped` so a recycled PID cannot be readied by a
     /// stale queue entry left after signal/kill interrupt of a pipe wait.
     pub fn wake_one(&self) -> Option<ProcessId> {
+        self.wake_one_with_gen().map(|(pid, _)| pid)
+    }
+
+    /// Wake one blocked waiter and return its exact `(pid, generation)` identity
+    /// for synchronous (`WF_SYNC`) wake-affine placement after locks are released.
+    pub fn wake_one_with_gen(&self) -> Option<(ProcessId, u64)> {
         // Dekker fast path: if no waiter is queued AND no waiter is currently
         // arming after the caller's condition publish, skip CLI/STI and lock.
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.wake_one_after_seqcst()
+        self.wake_one_after_seqcst_with_gen()
     }
 
     /// Variant of [`Self::wake_one`] when the caller has ALREADY executed a
@@ -920,6 +926,13 @@ impl WaitQueue {
     /// Dekker ordering without a redundant back-to-back `mfence`.
     #[inline]
     pub fn wake_one_after_seqcst(&self) -> Option<ProcessId> {
+        self.wake_one_after_seqcst_with_gen().map(|(pid, _)| pid)
+    }
+
+    /// Variant of [`Self::wake_one_with_gen`] when the caller has already
+    /// executed a `SeqCst` fence/RMW after publishing the shared wake condition.
+    #[inline]
+    pub fn wake_one_after_seqcst_with_gen(&self) -> Option<(ProcessId, u64)> {
         if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
         {
             return None;
@@ -928,7 +941,7 @@ impl WaitQueue {
     }
 
     #[inline(never)]
-    fn wake_one_locked(&self) -> Option<ProcessId> {
+    fn wake_one_locked(&self) -> Option<(ProcessId, u64)> {
         let mut waiters = self.waiters.lock();
         while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
             self.queued_len.store(waiters.len(), Ordering::Release);
@@ -944,9 +957,10 @@ impl WaitQueue {
                         continue;
                     }
                 }
+                let generation = proc.generation;
                 proc.enter_ready_at(kernel_core::get_ticks());
                 kernel_core::request_wake_preempt();
-                return Some(pid);
+                return Some((pid, generation));
             }
         }
         None

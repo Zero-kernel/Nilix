@@ -452,6 +452,8 @@ struct PaddedTxState {
     tail: AtomicUsize,
     msg_tail: AtomicUsize,
     tx_busy: AtomicBool,
+    last_cpu: core::sync::atomic::AtomicU8,
+    spin_skip: core::sync::atomic::AtomicU8,
 }
 
 #[repr(align(64))]
@@ -459,6 +461,8 @@ struct PaddedRxState {
     head: AtomicUsize,
     msg_head: AtomicUsize,
     rx_busy: AtomicBool,
+    last_cpu: core::sync::atomic::AtomicU8,
+    spin_skip: core::sync::atomic::AtomicU8,
 }
 
 /// Cache-line-isolated lock-free SPSC ring backing for plain `AF_UNIX`
@@ -499,11 +503,15 @@ impl UnixRingStorage {
                 tail: AtomicUsize::new(0),
                 msg_tail: AtomicUsize::new(0),
                 tx_busy: AtomicBool::new(false),
+                last_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+                spin_skip: core::sync::atomic::AtomicU8::new(0),
             },
             rx: PaddedRxState {
                 head: AtomicUsize::new(0),
                 msg_head: AtomicUsize::new(0),
                 rx_busy: AtomicBool::new(false),
+                last_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+                spin_skip: core::sync::atomic::AtomicU8::new(0),
             },
             backing: core::cell::UnsafeCell::new(Some(buf)),
         })
@@ -2889,12 +2897,17 @@ where
                 return Err(err);
             }
             // Publish new tail (`SeqCst`) BEFORE Dekker check of `rx_wait.has_waiters()`.
+            #[cfg(target_os = "none")]
+            ring.tx.last_cpu.store(
+                cpu_local::current_cpu_id().min(254) as u8,
+                Ordering::Relaxed,
+            );
             ring.tx
                 .tail
                 .store(tail.wrapping_add(to_write), Ordering::SeqCst);
             drop(tx_guard);
             if target.rx_wait.has_waiters() {
-                target.rx_wait.wake_one();
+                crate::syscall::wake_unix_queue_one_sync(&target.rx_wait);
             }
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(target.id));
             return Ok(Some(to_write));
@@ -2911,34 +2924,49 @@ where
         // while yielding immediately on `need_resched` or state change.
         #[cfg(target_os = "none")]
         if cpu_local::num_online_cpus() > 1 {
-            const UNIX_SPIN_TSC_BUDGET: u64 = 24_000;
-            const UNIX_SPIN_MAX_ITERS: usize = 512;
-            let spin_start = crate::time::read_tsc();
-            let mut woke_early = false;
-            for _ in 0..UNIX_SPIN_MAX_ITERS {
-                if cpu_local::current_cpu()
-                    .need_resched
-                    .load(Ordering::Relaxed)
-                {
-                    break;
-                }
-                let h = ring.rx.head.load(Ordering::Acquire);
-                let cur_eff = ring.cap.min(target.rcvbuf.load(Ordering::Relaxed) as usize);
-                if tail.wrapping_sub(h) < cur_eff
-                    || (target.fast_flags.load(Ordering::Acquire)
-                        & (FAST_CLOSED | FAST_SHUT_RD | FAST_SLOW_PATH))
-                        != 0
-                {
-                    woke_early = true;
-                    break;
-                }
-                if crate::time::read_tsc().saturating_sub(spin_start) >= UNIX_SPIN_TSC_BUDGET {
-                    break;
-                }
-                core::hint::spin_loop();
+            let this_cpu = cpu_local::current_cpu_id().min(254) as u8;
+            ring.tx.last_cpu.store(this_cpu, Ordering::Relaxed);
+            let skip = ring.tx.spin_skip.load(Ordering::Relaxed);
+            let should_spin = ring.rx.last_cpu.load(Ordering::Relaxed) != this_cpu && skip == 0;
+            if skip > 0 {
+                ring.tx.spin_skip.store(skip - 1, Ordering::Relaxed);
             }
-            if woke_early {
-                continue;
+            if should_spin {
+                const UNIX_SPIN_TSC_BUDGET: u64 = 24_000;
+                const UNIX_SPIN_MAX_ITERS: usize = 512;
+                let spin_start = crate::time::read_tsc();
+                let mut woke_early = false;
+                let mut resched_aborted = false;
+                for _ in 0..UNIX_SPIN_MAX_ITERS {
+                    if cpu_local::current_cpu()
+                        .need_resched
+                        .load(Ordering::Relaxed)
+                    {
+                        resched_aborted = true;
+                        break;
+                    }
+                    let h = ring.rx.head.load(Ordering::Acquire);
+                    let cur_eff = ring.cap.min(target.rcvbuf.load(Ordering::Relaxed) as usize);
+                    if tail.wrapping_sub(h) < cur_eff
+                        || (target.fast_flags.load(Ordering::Acquire)
+                            & (FAST_CLOSED | FAST_SHUT_RD | FAST_SLOW_PATH))
+                            != 0
+                    {
+                        woke_early = true;
+                        break;
+                    }
+                    if crate::time::read_tsc().saturating_sub(spin_start) >= UNIX_SPIN_TSC_BUDGET {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if woke_early {
+                    ring.tx.spin_skip.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                if !resched_aborted {
+                    ring.tx.spin_skip.store(8, Ordering::Relaxed);
+                }
             }
         }
         // Dekker-ordered wait on `target.tx_wait` (zero writes to `tx_wait`
@@ -3104,12 +3132,17 @@ where
                 return Err(err);
             }
             // Publish new head (`SeqCst`) BEFORE Dekker check of `sock.tx_wait.has_waiters()`.
+            #[cfg(target_os = "none")]
+            ring.rx.last_cpu.store(
+                cpu_local::current_cpu_id().min(254) as u8,
+                Ordering::Relaxed,
+            );
             ring.rx
                 .head
                 .store(head.wrapping_add(take), Ordering::SeqCst);
             drop(rx_guard);
             if sock.tx_wait.has_waiters() {
-                sock.tx_wait.wake_all();
+                crate::syscall::wake_unix_queue_all_sync(&sock.tx_wait);
             }
             if crate::wait_key::has_active_watchers() {
                 if let Some(peer) = sock.fast_peer.get().and_then(|w| w.upgrade()) {
@@ -3137,32 +3170,47 @@ where
         // producing on another vCPU, while yielding immediately on `need_resched`.
         #[cfg(target_os = "none")]
         if cpu_local::num_online_cpus() > 1 {
-            const UNIX_SPIN_TSC_BUDGET: u64 = 24_000;
-            const UNIX_SPIN_MAX_ITERS: usize = 512;
-            let spin_start = crate::time::read_tsc();
-            let mut woke_early = false;
-            for _ in 0..UNIX_SPIN_MAX_ITERS {
-                if cpu_local::current_cpu()
-                    .need_resched
-                    .load(Ordering::Relaxed)
-                {
-                    break;
-                }
-                if ring.tx.tail.load(Ordering::Acquire) != head
-                    || (sock.fast_flags.load(Ordering::Acquire)
-                        & (FAST_CLOSED | FAST_SLOW_PATH | FAST_SHUT_RD | FAST_PEER_EOF))
-                        != 0
-                {
-                    woke_early = true;
-                    break;
-                }
-                if crate::time::read_tsc().saturating_sub(spin_start) >= UNIX_SPIN_TSC_BUDGET {
-                    break;
-                }
-                core::hint::spin_loop();
+            let this_cpu = cpu_local::current_cpu_id().min(254) as u8;
+            ring.rx.last_cpu.store(this_cpu, Ordering::Relaxed);
+            let skip = ring.rx.spin_skip.load(Ordering::Relaxed);
+            let should_spin = ring.tx.last_cpu.load(Ordering::Relaxed) != this_cpu && skip == 0;
+            if skip > 0 {
+                ring.rx.spin_skip.store(skip - 1, Ordering::Relaxed);
             }
-            if woke_early {
-                continue;
+            if should_spin {
+                const UNIX_SPIN_TSC_BUDGET: u64 = 24_000;
+                const UNIX_SPIN_MAX_ITERS: usize = 512;
+                let spin_start = crate::time::read_tsc();
+                let mut woke_early = false;
+                let mut resched_aborted = false;
+                for _ in 0..UNIX_SPIN_MAX_ITERS {
+                    if cpu_local::current_cpu()
+                        .need_resched
+                        .load(Ordering::Relaxed)
+                    {
+                        resched_aborted = true;
+                        break;
+                    }
+                    if ring.tx.tail.load(Ordering::Acquire) != head
+                        || (sock.fast_flags.load(Ordering::Acquire)
+                            & (FAST_CLOSED | FAST_SLOW_PATH | FAST_SHUT_RD | FAST_PEER_EOF))
+                            != 0
+                    {
+                        woke_early = true;
+                        break;
+                    }
+                    if crate::time::read_tsc().saturating_sub(spin_start) >= UNIX_SPIN_TSC_BUDGET {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if woke_early {
+                    ring.rx.spin_skip.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                if !resched_aborted {
+                    ring.rx.spin_skip.store(8, Ordering::Relaxed);
+                }
             }
         }
         // Dekker-ordered wait on `sock.rx_wait`:
