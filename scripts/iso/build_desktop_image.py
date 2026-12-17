@@ -34,73 +34,35 @@ import uuid
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(REPO_ROOT / "scripts/distro"))
 sys.path.insert(0, str(REPO_ROOT / "userspace/rootfs"))
 import build_live_iso  # noqa: E402
 import build_release_images  # noqa: E402
 import fetch_alpine_sysroot  # noqa: E402
+import registry as distro_registry  # noqa: E402
 
+DISTRO_REGISTRY = distro_registry.DistroRegistry(REPO_ROOT / "distro")
+_MUSL_SUBSTRATE = DISTRO_REGISTRY.substrates["musl-alpine-3.22"]
 VALID_EDITIONS = ("base", "x11", "wayland")
-ROOT_SIZE_MB = {"base": 96, "x11": 512, "wayland": 512}
+_MUSL_PRESETS: dict[str, distro_registry.ResolvedProfile] = {
+    ed: DISTRO_REGISTRY.resolve_preset(f"musl-{ed}") for ed in VALID_EDITIONS
+}
+ROOT_SIZE_MB: dict[str, int] = {ed: _MUSL_PRESETS[ed].root_size_mb for ed in VALID_EDITIONS}
 
 # Trim only documentation/manpages so every installed package's runtime shared
 # libraries match `/lib/apk/db/installed` and its declared `so:` provides.
-TRIM_GLOBS = (
-    "usr/share/doc",
-    "usr/share/man",
-)
+TRIM_GLOBS: tuple[str, ...] = _MUSL_SUBSTRATE.trim_globs
 
-XORG_CONF = """Section "ServerFlags"
-    Option "AutoAddDevices" "false"
-    Option "AutoEnableDevices" "false"
-    Option "DontVTSwitch" "false"
-    Option "DontZap" "false"
-EndSection
+def _block_overlay_text(block_id: str, target: str) -> str:
+    blk = DISTRO_REGISTRY.blocks[block_id]
+    for mf in blk.files:
+        if mf.target == target and (not mf.substrates or _MUSL_SUBSTRATE.id in mf.substrates):
+            return mf.source_abs.read_text(encoding="utf-8")
+    raise KeyError(f"missing overlay {target!r} in block {block_id!r} for {_MUSL_SUBSTRATE.id}")
 
-Section "Module"
-    Disable "glx"
-    Disable "glamoregl"
-    Disable "dri"
-    Disable "dri2"
-    Disable "dri3"
-EndSection
 
-Section "Device"
-    Identifier "FBDev"
-    Driver "fbdev"
-    Option "fbdev" "/dev/fb0"
-    Option "ShadowFB" "true"
-EndSection
-
-Section "Screen"
-    Identifier "Screen0"
-    Device "FBDev"
-    DefaultDepth 24
-EndSection
-
-Section "InputDevice"
-    Identifier "Keyboard0"
-    Driver "evdev"
-    Option "Device" "/dev/input/event0"
-    Option "CoreKeyboard" "true"
-    Option "XkbRules" "evdev"
-    Option "XkbModel" "pc105"
-    Option "XkbLayout" "us"
-EndSection
-
-Section "InputDevice"
-    Identifier "Mouse0"
-    Driver "evdev"
-    Option "Device" "/dev/input/event1"
-    Option "CorePointer" "true"
-EndSection
-
-Section "ServerLayout"
-    Identifier "DefaultLayout"
-    Screen 0 "Screen0" 0 0
-    InputDevice "Keyboard0" "CoreKeyboard"
-    InputDevice "Mouse0" "CorePointer"
-EndSection
-"""
+XORG_CONF = _block_overlay_text("display.x11", "/etc/X11/xorg.conf")
+WESTON_INI = _block_overlay_text("display.wayland", "/etc/xdg/weston/weston.ini")
 
 XRESOURCES = """XTerm*faceName: DejaVu Sans Mono
 XTerm*faceSize: 11
@@ -214,33 +176,6 @@ clock_padding = 10 4
 clock_background_id = 2
 """
 
-WESTON_INI = """[core]
-backend=drm-backend.so
-renderer=pixman
-idle-time=0
-require-input=false
-
-[shell]
-background-color=0xff0d1117
-panel-color=0xee161b22
-panel-position=bottom
-clock-format=minutes-24h
-locking=false
-
-[launcher]
-icon=/usr/share/weston/terminal.png
-path=/usr/bin/foot
-
-[launcher]
-icon=/usr/share/weston/icon_terminal.png
-path=/usr/bin/weston-terminal
-
-[terminal]
-font=DejaVu Sans Mono
-font-size=13
-term=xterm-256color
-"""
-
 FOOT_INI = """[main]
 font=DejaVu Sans Mono:size=11
 title=Nilix OS — Wayland Terminal
@@ -288,7 +223,9 @@ def configure_edition_rootfs(
     staged_kernel: Path,
     esp_uuid: uuid.UUID,
     root_uuid: uuid.UUID,
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> None:
+    active_profile = profile if profile is not None else _MUSL_PRESETS[edition]
     # Ensure core FHS directories exist.
     for d in (
         "bin",
@@ -541,7 +478,6 @@ def configure_edition_rootfs(
         has_netsurf = (rootfs / "usr/bin/netsurf").exists() or (
             rootfs / "usr/bin/netsurf-gtk3"
         ).exists()
-        _write_text(rootfs / "etc/X11/xorg.conf", XORG_CONF)
         _write_text(rootfs / "root/.Xresources", XRESOURCES)
         _write_text(
             rootfs / "root/.config/openbox/menu.xml",
@@ -620,7 +556,6 @@ def configure_edition_rootfs(
             0o755,
         )
     elif edition == "wayland":
-        _write_text(rootfs / "etc/xdg/weston/weston.ini", WESTON_INI)
         _write_text(rootfs / "etc/xdg/foot/foot.ini", FOOT_INI)
         _write_text(
             rootfs / "usr/bin/start-weston-nilix",
@@ -678,6 +613,7 @@ def configure_edition_rootfs(
             "exec /bin/sh -l\n",
             0o755,
         )
+    distro_registry.install_managed_files(rootfs, active_profile)
 
 
 def build_edition_nilix_cfg(
@@ -687,8 +623,11 @@ def build_edition_nilix_cfg(
     timeout_secs: int = 3,
     *,
     kernel_sha256: str | None = None,
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> str:
+    active_profile = profile if profile is not None else _MUSL_PRESETS[edition]
     sha_line = f"    kernel_sha256 {kernel_sha256.lower()}\n" if kernel_sha256 else ""
+    extra_tokens = f" {' '.join(active_profile.cmdline_append)}" if active_profile.cmdline_append else ""
     if edition in ("x11", "wayland"):
         label = "X11 (Xorg 21 + Openbox + Tint2)" if edition == "x11" else "Wayland (Weston 14 + seatd)"
         return (
@@ -702,7 +641,7 @@ def build_edition_nilix_cfg(
             "    role known-good\n"
             "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
             f"{sha_line}"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1 nilix.gen=g0001\n\n"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init{extra_tokens} nilix.gen=g0001\n\n"
             f"entry Nilix OS {version} Console Shell (BusyBox + apk)\n"
             "    id g0001-cli\n"
             "    role console\n"
@@ -727,7 +666,7 @@ def build_edition_nilix_cfg(
         "    role known-good\n"
         "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
         f"{sha_line}"
-        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init{extra_tokens} nilix.gen=g0001\n\n"
         f"entry Nilix OS {version} Recovery Shell\n"
         "    id recovery\n"
         "    role recovery\n"
@@ -756,18 +695,64 @@ APK_CONTROL_SCRIPTS = (
 )
 
 
-def initialize_apk_database(
-    rootfs: Path, edition: str, build_epoch: int, extra_pkgs: tuple[str, ...] = ()
+def validate_musl_exclusions(
+    profile: distro_registry.ResolvedProfile,
+    resolved_apk: list[dict[str, str]] | None = None,
 ) -> None:
+    """Reject exclusions that conflict with mandatory Alpine bootstrap or resolved deps."""
+    bootstrap_pkgs = set(fetch_alpine_sysroot.PROFILES["base"])
+    bootstrap_overlap = sorted(bootstrap_pkgs & set(profile.excluded_packages))
+    if bootstrap_overlap:
+        raise ValueError(
+            f"cannot exclude mandatory musl bootstrap packages: {bootstrap_overlap}"
+        )
+    if resolved_apk is not None:
+        pulled_excluded = sorted(
+            {meta["P"] for meta in resolved_apk} & set(profile.excluded_packages)
+        )
+        if pulled_excluded:
+            raise ValueError(
+                f"excluded packages were pulled in as Alpine dependencies: {pulled_excluded}"
+            )
+
+
+def _compute_apk_index_snapshot(cache_dir: Path) -> str:
+    h = hashlib.sha256()
+    for repo in _MUSL_SUBSTRATE.components:
+        idx_path = cache_dir / f"APKINDEX-{repo}.tar.gz"
+        if not idx_path.is_file():
+            return f"unpinned:{_MUSL_SUBSTRATE.suite}/{_MUSL_SUBSTRATE.arch}"
+        h.update(f"{repo}\0".encode("utf-8"))
+        h.update(idx_path.read_bytes())
+    digest = h.hexdigest()
+    if _MUSL_SUBSTRATE.index_sha256 is not None and digest == _MUSL_SUBSTRATE.index_sha256:
+        return _MUSL_SUBSTRATE.verified_snapshot
+    return f"unpinned:sha256:{digest}"
+
+
+def initialize_apk_database(
+    rootfs: Path,
+    edition: str,
+    build_epoch: int,
+    extra_pkgs: tuple[str, ...] = (),
+    profile: distro_registry.ResolvedProfile | None = None,
+) -> list[dict[str, str]]:
     """Initialize `/etc/apk` and `/lib/apk/db/{installed,triggers,scripts.tar}` for staged Alpine packages."""
     cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
-    mirror = fetch_alpine_sysroot.DEFAULT_MIRROR
-    branch = fetch_alpine_sysroot.DEFAULT_ALPINE_BRANCH
-    arch = fetch_alpine_sysroot.DEFAULT_ARCH
+    mirror = _MUSL_SUBSTRATE.mirror
+    branch = _MUSL_SUBSTRATE.suite
+    arch = _MUSL_SUBSTRATE.arch
 
+    active_profile = (
+        profile
+        if profile is not None
+        else _MUSL_PRESETS[edition].with_extra_install((*APK_EXTRA_PKGS, *extra_pkgs))
+    )
+    validate_musl_exclusions(active_profile)
     pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
-    roots = list(fetch_alpine_sysroot.PROFILES[edition]) + list(APK_EXTRA_PKGS) + list(extra_pkgs)
+    roots = list(active_profile.packages)
     resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
+    validate_musl_exclusions(active_profile, resolved)
 
     (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
     (rootfs / "var/cache/apk").mkdir(parents=True, exist_ok=True)
@@ -896,6 +881,7 @@ def initialize_apk_database(
             ti.mtime = build_epoch
             stf.addfile(ti, io.BytesIO(payload))
     (db_dir / "scripts.tar").write_bytes(scripts_tar_buf.getvalue())
+    return resolved
 
 
 def build_edition_images(
@@ -942,27 +928,50 @@ def build_edition_images(
             subprocess.run([strip_bin, "--strip-unneeded", str(staged_kernel)], check=True)
 
         rootfs = td_p / "rootfs"
+        preset_profile = _MUSL_PRESETS[edition].with_extra_install(
+            (*APK_EXTRA_PKGS, *extra_pkgs)
+        )
+        validate_musl_exclusions(preset_profile)
+        base_bootstrap_pkgs = set(fetch_alpine_sysroot.PROFILES["base"])
+        fetch_extra_pkgs = list(
+            dict.fromkeys(
+                pkg
+                for pkg in preset_profile.packages
+                if pkg not in base_bootstrap_pkgs
+            )
+        )
         fetch_cmd = [
             sys.executable,
             str(REPO_ROOT / "userspace/rootfs/fetch_alpine_sysroot.py"),
             "--profile",
-            edition,
+            "base",
+            "--mirror",
+            _MUSL_SUBSTRATE.mirror,
+            "--branch",
+            _MUSL_SUBSTRATE.suite,
             "--out",
             str(rootfs),
         ]
-        for extra in (*APK_EXTRA_PKGS, *extra_pkgs):
+        for extra in fetch_extra_pkgs:
             fetch_cmd.extend(["--extra-pkg", extra])
         subprocess.run(fetch_cmd, check=True)
         trim_sysroot(rootfs)
         staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)
         configure_edition_rootfs(
-            rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
+            rootfs,
+            edition,
+            ver,
+            dist_dir,
+            staged_efi,
+            staged_kernel,
+            esp_uuid,
+            root_uuid,
+            profile=preset_profile,
         )
-        edition_base_cmdline = (
-            "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init nilix.gui=1"
-            if edition in ("x11", "wayland")
-            else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
+        edition_base_cmdline = " ".join(
+            ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
         )
+        esp_mb = preset_profile.esp_size_mb
         build_release_images.seed_rolling_kernel_rootfs(
             rootfs,
             version=ver,
@@ -970,17 +979,52 @@ def build_edition_images(
             kernel_sha256=staged_kernel_sha256,
             base_cmdline=edition_base_cmdline,
             build_epoch=build_epoch,
-            esp_mb=build_release_images.INSTALLED_ESP_MB,
+            esp_mb=esp_mb,
+            channel=preset_profile.kernel_channel,
+            userspace_channel=preset_profile.userspace_channel,
+            auto_rollback=preset_profile.auto_rollback,
+            boot_tries=preset_profile.boot_tries,
+            confirm_mode=preset_profile.confirm_mode,
         )
-        initialize_apk_database(rootfs, edition, build_epoch, extra_pkgs=extra_pkgs)
+        resolved_apk = initialize_apk_database(
+            rootfs, edition, build_epoch, extra_pkgs=extra_pkgs, profile=preset_profile
+        )
+        lock_snapshot = _compute_apk_index_snapshot(fetch_alpine_sysroot.DEFAULT_CACHE_DIR)
+        lock_pkgs = [
+            {
+                "name": meta["P"],
+                "version": meta.get("V", ""),
+                "arch": meta.get("A", _MUSL_SUBSTRATE.arch),
+                "checksum": meta.get("C", ""),
+                "size_bytes": int(meta.get("S", "0") or "0"),
+                "requested_by": list(
+                    preset_profile.package_requesters.get(meta["P"], ("dependency",))
+                ),
+            }
+            for meta in resolved_apk
+        ]
+        lock_doc = distro_registry.seed_declarative_profile(
+            rootfs,
+            preset_profile,
+            build_epoch=build_epoch,
+            kernel_version=ver,
+            kernel_sha256=staged_kernel_sha256,
+            resolved_packages=lock_pkgs,
+            keep_generations=build_release_images.keep_generations_for_esp_mb(esp_mb),
+            snapshot=lock_snapshot,
+        )
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
-        # Build FAT32 ESP partition (256 MiB default for rolling kernel generations)
+        # Build FAT32 ESP partition using resolved preset ESP capacity
         esp_img = td_p / "esp.img"
         cfg_file = td_p / "nilix.cfg"
         cfg_file.write_text(
             build_edition_nilix_cfg(
-                edition, ver, root_uuid, kernel_sha256=staged_kernel_sha256
+                edition,
+                ver,
+                root_uuid,
+                kernel_sha256=staged_kernel_sha256,
+                profile=preset_profile,
             ),
             encoding="utf-8",
         )
@@ -989,7 +1033,7 @@ def build_edition_images(
             staged_efi,
             staged_kernel,
             cfg_file,
-            build_release_images.INSTALLED_ESP_MB,
+            esp_mb,
             build_epoch,
         )
 
@@ -1066,6 +1110,11 @@ def build_edition_images(
         manifest = {
             "version": ver,
             "edition": edition,
+            "declarative_preset": preset_profile.name,
+            "resolved_blocks": list(preset_profile.resolved_blocks),
+            "system_lock_sha256": hashlib.sha256(
+                (json.dumps(lock_doc, indent=2) + "\n").encode("utf-8")
+            ).hexdigest(),
             "disk_layout": layout,
             "artifacts": artifact_meta,
         }

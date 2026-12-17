@@ -1,0 +1,32 @@
+schema_version = 1
+
+[meta]
+name = "glibc-wayland"
+display_name = "Nilix OS GNU/glibc Wayland Desktop"
+edition_slug = "wayland"
+
+[kernel]
+channel = "rolling"
+keep_generations = 5
+auto_rollback = true
+boot_tries = 3
+confirm_mode = "auto"
+
+[userspace]
+substrate = "glibc-debian-trixie"
+channel = "verified"
+
+[blocks]
+enable = [
+    "core.base",
+    "core.nilix-suite",
+    "display.wayland",
+    "desktop.apps",
+    "toolkit.rescue",
+]
+
+[image]
+esp_size_mb = 256
+root_size_mb = 1600
+outputs = ["raw-gpt", "qcow2", "rootfs-tar"]
+boot_menu_label = "Wayland Desktop (Weston 14 + Firefox ESR + Rescue)"

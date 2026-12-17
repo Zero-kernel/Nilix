@@ -1,0 +1,43 @@
+schema_version = 1
+
+[substrate]
+id = "glibc-debian-trixie"
+display_name = "GNU/glibc 2.41 (Debian 13 Trixie)"
+libc = "glibc"
+pkg_manager = "deb"
+arch = "amd64"
+coexist_musl_loader = true
+
+[upstream]
+mirror = "https://deb.debian.org/debian"
+suite = "trixie"
+components = ["main"]
+verified_snapshot = "2026-12-01T00:00:00Z"
+index_path = "dists/trixie/main/binary-amd64/Packages.xz"
+
+[policy]
+exclude_packages = [
+    "systemd",
+    "systemd-sysv",
+    "systemd-timesyncd",
+    "systemd-resolved",
+    "udev",
+    "init",
+    "init-system-helpers",
+    "sysvinit-utils",
+    "debconf",
+    "debconf-i18n",
+    "cdebconf",
+    "perl-base",
+    "perl",
+    "passwd",
+    "adduser",
+    "login",
+    "tzdata",
+]
+trim_globs = [
+    "usr/share/doc",
+    "usr/share/man",
+    "usr/share/info",
+    "usr/share/lintian",
+]

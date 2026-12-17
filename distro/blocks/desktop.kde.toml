@@ -1,0 +1,51 @@
+schema_version = 1
+
+[block]
+id = "desktop.kde"
+category = "desktop"
+summary = "KDE Plasma 6 Desktop (KWin Wayland + Konsole + Breeze)"
+
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 14
+requires = ["core.base", "core.nilix-suite", "desktop.apps", "toolkit.rescue"]
+conflicts = ["desktop.gnome"]
+provides = ["display-server", "desktop-environment"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "libgl1-mesa-dri",
+    "libegl-mesa0",
+    "libgles2",
+    "libgbm1",
+    "libdrm2",
+    "libwayland-egl1",
+    "xkb-data",
+    "dbus-daemon",
+    "dbus-bin",
+    "dbus-session-bus-common",
+    "dbus-system-bus-common",
+    "libseat1",
+    "seatd",
+    "elogind",
+    "libelogind0",
+    "gir1.2-glib-2.0",
+    "kwin-wayland",
+    "plasma-desktop",
+    "plasma-workspace",
+    "konsole",
+    "breeze",
+    "breeze-icon-theme",
+    "shared-mime-info",
+    "librsvg2-common",
+    "fonts-dejavu-core",
+    "fontconfig",
+    "fontconfig-config",
+    "xwayland",
+]
+
+[boot]
+cmdline_append = ["nilix.gui=1"]
+
+[sizing]
+estimated_mb = 1800

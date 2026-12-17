@@ -1,0 +1,52 @@
+schema_version = 1
+
+[block]
+id = "core.base"
+category = "core"
+summary = "Core POSIX base userland, shells, networking & TLS certs"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 12
+provides = ["posix-base"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "base-files",
+    "libc6",
+    "libc-bin",
+    "libstdc++6",
+    "libgcc-s1",
+    "bash",
+    "dash",
+    "coreutils",
+    "findutils",
+    "grep",
+    "sed",
+    "gawk",
+    "diffutils",
+    "gzip",
+    "tar",
+    "xz-utils",
+    "util-linux",
+    "mount",
+    "procps",
+    "iproute2",
+    "iputils-ping",
+    "curl",
+    "ca-certificates",
+    "netbase",
+    "ncurses-bin",
+    "less",
+    "nano",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "musl",
+    "busybox",
+    "apk-tools",
+]
+
+[sizing]
+estimated_mb = 180

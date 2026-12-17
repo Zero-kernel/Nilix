@@ -1,0 +1,18 @@
+#!/bin/sh
+export HOME=/root
+export MOZ_ENABLE_WAYLAND=1
+export GDK_BACKEND=wayland
+export MOZ_DISABLE_WAYLAND_PROXY=1
+export MOZ_DISABLE_DMABUF=1
+export LIBGL_ALWAYS_SOFTWARE=1
+export NO_AT_BRIDGE=1
+PROFILE=/root/.mozilla/nilix-profile
+mkdir -p "$PROFILE"
+if [ -f /etc/firefox-esr/nilix.js ]; then
+    sed 's/^pref(/user_pref(/' /etc/firefox-esr/nilix.js > "$PROFILE/user.js" 2>/dev/null || true
+fi
+# Prevent repeated Dock clicks during cold startup from spawning duplicate 70-thread instances.
+if [ -f "$PROFILE/.startup-incomplete" ] && pgrep -f '/usr/lib/firefox-esr/firefox-esr' >/dev/null 2>&1; then
+    exit 0
+fi
+exec /usr/bin/firefox-esr --profile "$PROFILE" "$@"

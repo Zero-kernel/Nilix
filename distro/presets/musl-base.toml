@@ -1,0 +1,29 @@
+schema_version = 1
+
+[meta]
+name = "musl-base"
+display_name = "Nilix OS Minimal/Base CLI (musl)"
+edition_slug = "base"
+
+[kernel]
+channel = "rolling"
+keep_generations = 5
+auto_rollback = true
+boot_tries = 3
+confirm_mode = "auto"
+
+[userspace]
+substrate = "musl-alpine-3.22"
+channel = "verified"
+
+[blocks]
+enable = [
+    "core.base",
+    "core.nilix-suite",
+]
+
+[image]
+esp_size_mb = 256
+root_size_mb = 96
+outputs = ["raw-gpt", "qcow2", "rootfs-tar"]
+boot_menu_label = "Minimal Base CLI (Alpine musl)"

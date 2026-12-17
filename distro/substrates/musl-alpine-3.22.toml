@@ -1,0 +1,23 @@
+schema_version = 1
+
+[substrate]
+id = "musl-alpine-3.22"
+display_name = "musl libc (Alpine v3.22)"
+libc = "musl"
+pkg_manager = "apk"
+arch = "x86_64"
+coexist_musl_loader = false
+
+[upstream]
+mirror = "https://dl-cdn.alpinelinux.org/alpine"
+suite = "v3.22"
+components = ["main", "community"]
+verified_snapshot = "2026-12-01T00:00:00Z"
+index_path = "v3.22/main/x86_64/APKINDEX.tar.gz"
+
+[policy]
+exclude_packages = []
+trim_globs = [
+    "usr/share/doc",
+    "usr/share/man",
+]
