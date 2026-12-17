@@ -190,6 +190,33 @@ pub fn purge_inode_xattrs(fs_id: u64, ino: u64) {
     }
 }
 
+/// Remove all extended attributes and extended file attributes associated with
+/// an entire unmounted filesystem (`fs_id`). Allocation-free.
+pub fn purge_fs_xattrs(fs_id: u64) {
+    if FILE_ATTR_ACTIVE_INODES.load(Ordering::Relaxed) != 0 {
+        let mut attrs = FILE_ATTR_STORE.write();
+        attrs.retain(|(fid, _), _| *fid != fs_id);
+        FILE_ATTR_ACTIVE_INODES.store(attrs.len(), Ordering::Release);
+    }
+    if XATTR_ACTIVE_INODES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut store = XATTR_STORE.write();
+    let mut freed = 0usize;
+    store.inodes.retain(|(fid, _), map| {
+        if *fid == fs_id {
+            for (k, v) in map.iter() {
+                freed = freed.saturating_add(k.len()).saturating_add(v.len());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    store.total_bytes = store.total_bytes.saturating_sub(freed);
+    XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
+}
+
 /// Set or replace an extended attribute on `(fs_id, ino)`.
 pub fn store_setxattr(
     fs_id: u64,

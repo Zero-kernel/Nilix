@@ -18,7 +18,7 @@
 use alloc::sync::{Arc, Weak};
 use core::any::Any;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel_core::FileDescriptor;
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedString, AdmittedVec, HeapCharge,
@@ -183,7 +183,19 @@ pub struct OverlayFs {
     /// so backing mounts cannot be remounted `MS_RDONLY` while mounted writable.
     _upper_writer_guard: Option<crate::path::MountWriterGuard>,
     _work_writer_guard: Option<crate::path::MountWriterGuard>,
+    /// Whether this OverlayFS instance was mounted inside a non-root user
+    /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
+    /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
+    unpriv_userns: AtomicBool,
+    mounter_uid: AtomicU32,
+    mounter_gid: AtomicU32,
     _heap_charge: Option<HeapCharge>,
+}
+
+impl Drop for OverlayFs {
+    fn drop(&mut self) {
+        crate::xattr::purge_fs_xattrs(self.fs_id);
+    }
 }
 
 /// Heap-admitted entry name key usable in `AdmittedMap` with `&str` lookup.
@@ -770,6 +782,9 @@ impl OverlayFs {
             self_weak: spin::Once::new(),
             _upper_writer_guard: upper_writer_guard,
             _work_writer_guard: work_writer_guard,
+            unpriv_userns: AtomicBool::new(false),
+            mounter_uid: AtomicU32::new(0),
+            mounter_gid: AtomicU32::new(0),
             _heap_charge: Some(fs_charge),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -782,6 +797,47 @@ impl OverlayFs {
     #[inline]
     pub fn config(&self) -> OverlayConfig {
         self.config
+    }
+
+    #[inline]
+    pub fn set_unpriv_userns(&self, unpriv: bool, mounter_uid: u32, mounter_gid: u32) {
+        self.mounter_uid.store(mounter_uid, Ordering::Release);
+        self.mounter_gid.store(mounter_gid, Ordering::Release);
+        self.unpriv_userns.store(unpriv, Ordering::Release);
+    }
+
+    /// Build the `SetAttr` metadata for a copy-up target. In an unprivileged
+    /// user namespace mount, strip `S_ISUID|S_ISGID` and adopt the mounter's
+    /// UID/GID rather than preserving unmapped lower ownership or setid bits.
+    #[inline]
+    fn copy_up_setattr(
+        &self,
+        lower_stat: &Stat,
+        include_mode: bool,
+        _context: &MutationContext<'_>,
+    ) -> SetAttr {
+        let unpriv = self.unpriv_userns.load(Ordering::Acquire);
+        let perm = if unpriv {
+            lower_stat.mode.perm & !0o6000
+        } else {
+            lower_stat.mode.perm
+        };
+        let (uid, gid) = if unpriv {
+            (
+                self.mounter_uid.load(Ordering::Acquire),
+                self.mounter_gid.load(Ordering::Acquire),
+            )
+        } else {
+            (lower_stat.uid, lower_stat.gid)
+        };
+        SetAttr {
+            mode: if include_mode { Some(perm) } else { None },
+            uid: Some(uid),
+            gid: Some(gid),
+            atime: Some(lower_stat.atime),
+            mtime: Some(lower_stat.mtime),
+            clear_setid: unpriv,
+        }
     }
 
     #[inline]
@@ -1769,17 +1825,8 @@ impl OverlayFs {
                                 context,
                             ) {
                                 Ok(dir) => {
-                                    if let Err(e) = dir.setattr(
-                                        &SetAttr {
-                                            mode: Some(lower_stat.mode.perm),
-                                            uid: Some(lower_stat.uid),
-                                            gid: Some(lower_stat.gid),
-                                            atime: Some(lower_stat.atime),
-                                            mtime: Some(lower_stat.mtime),
-                                            clear_setid: false,
-                                        },
-                                        context,
-                                    ) {
+                                    let dir_attr = self.copy_up_setattr(&lower_stat, true, context);
+                                    if let Err(e) = dir.setattr(&dir_attr, context) {
                                         let _ = upper_layer.fs.unlink(
                                             &parent_upper,
                                             name,
@@ -1808,17 +1855,8 @@ impl OverlayFs {
                             FileMode::directory(lower_stat.mode.perm),
                             context,
                         )?;
-                        if let Err(e) = dir.setattr(
-                            &SetAttr {
-                                mode: Some(lower_stat.mode.perm),
-                                uid: Some(lower_stat.uid),
-                                gid: Some(lower_stat.gid),
-                                atime: Some(lower_stat.atime),
-                                mtime: Some(lower_stat.mtime),
-                                clear_setid: false,
-                            },
-                            context,
-                        ) {
+                        let dir_attr = self.copy_up_setattr(&lower_stat, true, context);
+                        if let Err(e) = dir.setattr(&dir_attr, context) {
                             let _ = upper_layer.fs.unlink(
                                 &parent_upper,
                                 name,
@@ -1941,17 +1979,8 @@ impl OverlayFs {
             FileMode::regular(lower_stat.mode.perm),
             context,
         )?;
-        if let Err(e) = staged.setattr(
-            &SetAttr {
-                mode: Some(lower_stat.mode.perm),
-                uid: Some(lower_stat.uid),
-                gid: Some(lower_stat.gid),
-                atime: Some(lower_stat.atime),
-                mtime: Some(lower_stat.mtime),
-                clear_setid: false,
-            },
-            context,
-        ) {
+        let staged_attr = self.copy_up_setattr(&lower_stat, true, context);
+        if let Err(e) = staged.setattr(&staged_attr, context) {
             let _ = work_layer.fs.unlink(
                 &work_layer.root,
                 tmp_name.as_str(),
@@ -2284,18 +2313,10 @@ impl OverlayFs {
                     return Err(e);
                 }
 
-                // Preserve mode, owner, and timestamps on the staged copy before publishing.
-                if let Err(e) = staged.setattr(
-                    &SetAttr {
-                        mode: Some(lower_stat.mode.perm),
-                        uid: Some(lower_stat.uid),
-                        gid: Some(lower_stat.gid),
-                        atime: Some(lower_stat.atime),
-                        mtime: Some(lower_stat.mtime),
-                        clear_setid: false,
-                    },
-                    context,
-                ) {
+                // Preserve mode, owner, and timestamps on the staged copy before publishing
+                // (stripping setid and unmapped ownership for unprivileged userns mounts).
+                let staged_attr = self.copy_up_setattr(&lower_stat, true, context);
+                if let Err(e) = staged.setattr(&staged_attr, context) {
                     let _ = work_layer.fs.unlink(
                         &work_layer.root,
                         tmp_name.as_str(),
@@ -2361,17 +2382,8 @@ impl OverlayFs {
                     work_layer
                         .fs
                         .symlink(&work_layer.root, tmp_name.as_str(), target, context)?;
-                if let Err(e) = staged.setattr(
-                    &SetAttr {
-                        mode: None,
-                        uid: Some(lower_stat.uid),
-                        gid: Some(lower_stat.gid),
-                        atime: Some(lower_stat.atime),
-                        mtime: Some(lower_stat.mtime),
-                        clear_setid: false,
-                    },
-                    context,
-                ) {
+                let staged_attr = self.copy_up_setattr(&lower_stat, false, context);
+                if let Err(e) = staged.setattr(&staged_attr, context) {
                     let _ = work_layer.fs.unlink(
                         &work_layer.root,
                         tmp_name.as_str(),
@@ -2429,17 +2441,8 @@ impl OverlayFs {
                     FileMode::new(other, lower_stat.mode.perm),
                     context,
                 )?;
-                if let Err(e) = staged.setattr(
-                    &SetAttr {
-                        mode: Some(lower_stat.mode.perm),
-                        uid: Some(lower_stat.uid),
-                        gid: Some(lower_stat.gid),
-                        atime: Some(lower_stat.atime),
-                        mtime: Some(lower_stat.mtime),
-                        clear_setid: false,
-                    },
-                    context,
-                ) {
+                let staged_attr = self.copy_up_setattr(&lower_stat, true, context);
+                if let Err(e) = staged.setattr(&staged_attr, context) {
                     let _ = work_layer.fs.unlink(
                         &work_layer.root,
                         tmp_name.as_str(),
@@ -2513,7 +2516,14 @@ impl OverlayFs {
             }
         }
         let _ = self.upper_layer()?;
-        let (uid, gid) = node.stat().map(|st| (st.uid, st.gid)).unwrap_or((0, 0));
+        let (uid, gid) = if self.unpriv_userns.load(Ordering::Acquire) {
+            (
+                self.mounter_uid.load(Ordering::Acquire),
+                self.mounter_gid.load(Ordering::Acquire),
+            )
+        } else {
+            node.stat().map(|st| (st.uid, st.gid)).unwrap_or((0, 0))
+        };
         let topology = crate::topology::write();
         let mutation = topology.setup(uid, gid);
         self.copy_up_data_with_context(node, truncate_to_zero, &mutation)
@@ -3147,6 +3157,18 @@ impl FileSystem for OverlayFs {
         }
 
         parent_node.inner.write().children.remove(name);
+        let purge_target_xattrs = is_dir
+            || target
+                .inner
+                .read()
+                .upper
+                .as_ref()
+                .map(|u| u.stat().map(|s| s.nlink == 0).unwrap_or(true))
+                .unwrap_or(true);
+        if purge_target_xattrs {
+            crate::xattr::purge_inode_xattrs(self.fs_id, target.ino);
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, target.ino);
+        }
         {
             let mut tguard = target.inner.write();
             tguard.parent = None;
@@ -3517,6 +3539,15 @@ impl FileSystem for OverlayFs {
         src.inner.write().parent = Some((Arc::clone(&new_parc), owned_new_name));
         if let Some(dest) = existing_dest {
             let dest_is_dir = dest.file_type == FileType::Directory;
+            let purge_dest_xattrs = dest_is_dir
+                || overwritten_upper
+                    .as_ref()
+                    .map(|u| u.stat().map(|s| s.nlink == 0).unwrap_or(true))
+                    .unwrap_or(true);
+            if purge_dest_xattrs {
+                crate::xattr::purge_inode_xattrs(self.fs_id, dest.ino);
+                kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, dest.ino);
+            }
             let mut dguard = dest.inner.write();
             dguard.parent = None;
             if dest_is_dir {
@@ -4246,6 +4277,10 @@ impl Inode for OverlayInode {
             fs.copy_up_full_with_context(self, context)?
         };
         upper.setattr(attr, context)
+    }
+
+    fn mmap_pin_backing(&self, _require_write: bool) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(Some(self.data_backing()?))
     }
 
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {

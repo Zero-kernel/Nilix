@@ -1942,6 +1942,20 @@ fn try_resolve_rcu_walk_context_inner(
         final_link
     };
 
+    // RCU-walk assumes `(fsuid == 0)` iff caller holds full DAC search caps.
+    // Whenever effective capabilities diverge (e.g. uid==0 with dropped
+    // CAP_DAC_OVERRIDE/CAP_DAC_READ_SEARCH, or non-root holding search caps),
+    // fall back to full `context.permits_dac` evaluation.
+    const CAP_DAC_OVERRIDE: u32 = 1;
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    let fsuid_is_root = context.fsuid == 0;
+    if context.has_root_cap(CAP_DAC_OVERRIDE) != fsuid_is_root
+        || context.has_root_cap(CAP_DAC_READ_SEARCH) != fsuid_is_root
+    {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    }
+
     let outcome = rcu_walk_components(
         table,
         topo_seq,
@@ -1953,8 +1967,8 @@ fn try_resolve_rcu_walk_context_inner(
         epoch,
         input,
         effective_final_link,
-        context.uid,
-        context.gid,
+        context.fsuid,
+        context.fsgid,
         &context.groups,
         clear_expire,
         parent_out,
@@ -2322,9 +2336,7 @@ fn cross_down_in_view(
         if no_xdev {
             return Err(FsError::CrossDev);
         }
-        if path.inode.is_dir()
-            && context.uid != 0
-            && !context.permits_dac(&path.inode.dac_meta()?, false, false, true)
+        if path.inode.is_dir() && !context.permits_dac(&path.inode.dac_meta()?, false, false, true)
         {
             return Err(FsError::PermDenied);
         }
@@ -2465,7 +2477,7 @@ fn cross_down_with_locks(
             if no_xdev {
                 return Err(FsError::CrossDev);
             }
-            if path.inode.is_dir() && context.uid != 0 {
+            if path.inode.is_dir() {
                 let blocking = path.mount.fs.is_userspace_blocking();
                 let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
                 if !context.permits_dac(&dac, false, false, true) {
@@ -2527,7 +2539,7 @@ fn cross_down_with_locks(
                 if no_xdev {
                     return Err(FsError::CrossDev);
                 }
-                if context.uid != 0 {
+                if path.inode.is_dir() {
                     let blocking = path.mount.fs.is_userspace_blocking();
                     let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
                     if !context.permits_dac(&dac, false, false, true) {
@@ -2546,7 +2558,7 @@ fn cross_down_with_locks(
     Ok(path)
 }
 
-pub(crate) fn parent_with_locks(
+fn parent_with_locks_raw(
     path: &ResolvedPath,
     boundary: &ResolvedPath,
     locks: &mut ViewLock<'_>,
@@ -2612,6 +2624,32 @@ pub(crate) fn parent_with_locks(
         observed.name,
         observed.attached,
     )))
+}
+
+pub(crate) fn parent_with_locks(
+    path: &ResolvedPath,
+    boundary: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+    visible: bool,
+    no_xdev: bool,
+) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
+    let Some((up, name, attached)) =
+        parent_with_locks_raw(path, boundary, locks, visible, no_xdev)?
+    else {
+        return Ok(None);
+    };
+    // Enforce Linux `path_connected()` for subtree bind mounts: if `up` stayed
+    // on a bind mount whose root is a strict subdirectory of its underlying FS,
+    // verify `up` is still connected beneath `up.mount.root` so a concurrent
+    // rename outside the bind subtree cannot let `..` escape to the host root.
+    if up.mount.id == path.mount.id && up.mount.root_inode().ino() != up.mount.fs.root_inode().ino()
+    {
+        let mount_root = up.mount.root(locks.view().epoch);
+        if !is_beneath_locks(&up, &mount_root, locks, false)? {
+            return Err(FsError::NotFound);
+        }
+    }
+    Ok(Some((up, name, attached)))
 }
 
 fn cross_down(
@@ -2871,7 +2909,7 @@ pub(crate) fn is_beneath_locks(
         if path.same(root) {
             return Ok(true);
         }
-        let Some((up, _, _)) = parent_with_locks(&path, root, locks, visible, false)? else {
+        let Some((up, _, _)) = parent_with_locks_raw(&path, root, locks, visible, false)? else {
             return Ok(false);
         };
         if up.same(&path) {
@@ -4243,7 +4281,7 @@ fn resolve_at_inner(
             return Err(FsError::NotDir);
         }
         let cur_blocking = current.mount.fs.is_userspace_blocking();
-        if context.uid != 0 {
+        {
             let dac = locks.with_released_if(cur_blocking, || current.inode.dac_meta())?;
             if !context.permits_dac(&dac, false, false, true) {
                 return Err(FsError::PermDenied);
@@ -4270,6 +4308,22 @@ fn resolve_at_inner(
             } else if let Some((up, _, _)) =
                 parent_with_locks(&current, &boundary, locks, false, flags.no_xdev())?
             {
+                // Verify `up` remains connected beneath `boundary` when escaping
+                // via `..` would violate RESOLVE_BENEATH, RESOLVE_IN_ROOT, chroot,
+                // or a mid-walk lock release (FUSE/blocking FS).
+                if (flags.beneath()
+                    || flags.in_root()
+                    || context.fs.chrooted
+                    || locks.touched_blocking())
+                    && !up.mount.is_detached()
+                    && !is_beneath_locks(&up, boundary, locks, false)?
+                {
+                    return Err(if flags.beneath() || flags.in_root() {
+                        FsError::CrossDev
+                    } else {
+                        FsError::NotFound
+                    });
+                }
                 current = up;
                 if clear_expire {
                     current.mount.clear_expire_mark();
@@ -4499,7 +4553,7 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(dev_fd.resolve_magic_target()?)
+                Some(locks.with_released_if(true, || dev_fd.resolve_magic_target())?)
             } else if let Some(proc_fd) = next
                 .inode
                 .as_any()
@@ -4508,7 +4562,7 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(proc_fd.resolve_magic_target()?)
+                Some(locks.with_released_if(true, || proc_fd.resolve_magic_target())?)
             } else {
                 None
             };

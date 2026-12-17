@@ -202,6 +202,10 @@ struct Fat32State {
     metas: FallibleOrderedMap<u64, Fat32InodeMeta>,
     loc_to_ino: FallibleOrderedMap<DirEntryLoc, u64>,
     dir_info: FallibleOrderedMap<u32, DirParentInfo>,
+    /// Bounded 1-directory `readdir` snapshot `(dir_cluster, entries)` sorted by
+    /// `short_slot`, invalidated on every directory mutation (`insert_dir_slots`
+    /// and `mark_slots_deleted`) so sequential `readdir` is O(N) instead of O(N^2).
+    dir_cache: Option<(u32, Vec<ParsedDirEntry>)>,
 }
 
 /// Mounted FAT32 (`vfat`) filesystem instance.
@@ -1107,6 +1111,7 @@ impl Fat32Fs {
                 metas,
                 loc_to_ino: FallibleOrderedMap::new(),
                 dir_info: FallibleOrderedMap::new(),
+                dir_cache: None,
             }),
             self_ref: Mutex::new(None),
             root_inode: Mutex::new(None),
@@ -1288,6 +1293,11 @@ impl Fat32Fs {
         };
 
         let mut chosen = None;
+        let bps = self.geom.bytes_per_sector as usize;
+        let mut sec_buf = alloc_zero_vec(bps)?;
+        let fat_base =
+            u64::from(self.geom.reserved_sectors) * u64::from(self.geom.bytes_per_sector);
+        let mut loaded_sec = u64::MAX;
         for pass in 0..2 {
             let (lo, hi) = if pass == 0 {
                 (start, max_cluster)
@@ -1295,7 +1305,15 @@ impl Fat32Fs {
                 (2, start)
             };
             for c in lo..hi {
-                if self.read_fat_entry(c)? == FAT32_FREE {
+                let byte_in_fat = u64::from(c) * 4;
+                let sec = byte_in_fat / (bps as u64);
+                if sec != loaded_sec {
+                    self.read_bytes(fat_base + sec * (bps as u64), &mut sec_buf)?;
+                    loaded_sec = sec;
+                }
+                let off = (byte_in_fat % (bps as u64)) as usize;
+                let val = read_u32_le(&sec_buf, off) & FAT32_MASK;
+                if val == FAT32_FREE {
                     chosen = Some(c);
                     break;
                 }
@@ -1521,6 +1539,7 @@ impl Fat32Fs {
         dir_cluster: u32,
         slots: &[[u8; 32]],
     ) -> Result<(usize, usize), FsError> {
+        st.dir_cache = None;
         if !self.geom.is_valid_cluster(dir_cluster) || slots.is_empty() {
             return Err(FsError::Io);
         }
@@ -2430,6 +2449,7 @@ impl FileSystem for Fat32Fs {
             }
         }
 
+        st.dir_cache = None;
         self.mark_slots_deleted(dir_cluster, entry.first_slot, entry.short_slot)?;
         st.loc_to_ino.remove(&loc);
         if is_dir && entry.first_cluster != 0 {
@@ -2657,6 +2677,7 @@ impl FileSystem for Fat32Fs {
 
         // Delete the old source directory entry now that the destination exists.
         // On I/O failure, roll back the newly inserted destination slots.
+        st.dir_cache = None;
         if let Err(e) = self.mark_slots_deleted(old_dir_cluster, src_first_slot, src_short_slot) {
             let _ = self.mark_slots_deleted(new_dir_cluster, new_first_slot, new_short_slot);
             return Err(e);
@@ -2845,6 +2866,10 @@ impl Inode for Fat32Inode {
         true
     }
 
+    fn is_disk_backed(&self) -> bool {
+        true
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let st = fs.state.lock();
@@ -2905,7 +2930,7 @@ impl Inode for Fat32Inode {
             return Err(FsError::NotDir);
         }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let st = fs.state.lock();
+        let mut st = fs.state.lock();
         let meta = st.metas.get(&self.ino).ok_or(FsError::NotFound)?;
         if meta.unlinked {
             return Ok(None);
@@ -2952,37 +2977,44 @@ impl Inode for Fat32Inode {
         // Cursor for real entries is `short_slot + 2` so deleting earlier entries
         // mid-iteration never skips subsequent entries.
         let min_slot = offset - 2;
-        let entries = fs.scan_directory(dir_cluster)?;
-        for entry in entries.iter() {
+        let cache_hit = st
+            .dir_cache
+            .as_ref()
+            .is_some_and(|(cached_cluster, _)| *cached_cluster == dir_cluster);
+        if !cache_hit {
+            let scanned = fs.scan_directory(dir_cluster)?;
+            st.dir_cache = Some((dir_cluster, scanned));
+        }
+        let entries = &st.dir_cache.as_ref().expect("dir_cache populated").1;
+        let start_idx = entries.partition_point(|e| e.short_slot < min_slot);
+        for entry in &entries[start_idx..] {
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
-            if entry.short_slot >= min_slot {
-                let loc = DirEntryLoc {
-                    parent_cluster: dir_cluster,
-                    short_slot: entry.short_slot,
-                };
-                let ino = st
-                    .loc_to_ino
-                    .get(&loc)
-                    .copied()
-                    .unwrap_or_else(|| make_slot_ino(dir_cluster, entry.short_slot));
-                let file_type = if (entry.attr & ATTR_DIRECTORY) != 0 {
-                    FileType::Directory
-                } else {
-                    FileType::Regular
-                };
-                let name = try_dirent_name(&entry.name)?;
-                let next_offset = entry.short_slot.checked_add(3).ok_or(FsError::Invalid)?;
-                return Ok(Some((
-                    next_offset,
-                    DirEntry {
-                        name,
-                        ino,
-                        file_type,
-                    },
-                )));
-            }
+            let loc = DirEntryLoc {
+                parent_cluster: dir_cluster,
+                short_slot: entry.short_slot,
+            };
+            let ino = st
+                .loc_to_ino
+                .get(&loc)
+                .copied()
+                .unwrap_or_else(|| make_slot_ino(dir_cluster, entry.short_slot));
+            let file_type = if (entry.attr & ATTR_DIRECTORY) != 0 {
+                FileType::Directory
+            } else {
+                FileType::Regular
+            };
+            let name = try_dirent_name(&entry.name)?;
+            let next_offset = entry.short_slot.checked_add(3).ok_or(FsError::Invalid)?;
+            return Ok(Some((
+                next_offset,
+                DirEntry {
+                    name,
+                    ino,
+                    file_type,
+                },
+            )));
         }
         Ok(None)
     }

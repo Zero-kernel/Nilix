@@ -704,6 +704,29 @@ impl MetaCache {
     }
 }
 
+const SQUASHFS_DATA_CACHE_SLOTS: usize = 8;
+
+struct DataCacheSlot {
+    phys_off: u64,
+    size_word: u32,
+    data: Arc<AdmittedVec<u8>>,
+    stamp: u64,
+}
+
+struct DataBlockCache {
+    slots: [Option<DataCacheSlot>; SQUASHFS_DATA_CACHE_SLOTS],
+    clock: u64,
+}
+
+impl DataBlockCache {
+    const fn new() -> Self {
+        Self {
+            slots: [None, None, None, None, None, None, None, None],
+            clock: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MetaCursor {
     block_disk_off: u64,
@@ -772,6 +795,7 @@ pub struct SquashFs {
     dev_capacity: u64,
     sb: SquashFsSuper,
     meta_cache: Mutex<MetaCache>,
+    data_cache: Mutex<DataBlockCache>,
     dir_parents: Mutex<AdmittedMap<u64, (u64, u64)>>,
     cached_inodes: Mutex<AdmittedMap<u64, ()>>,
     self_ref: Mutex<Option<Weak<SquashFs>>>,
@@ -797,6 +821,9 @@ pub struct SquashFsInode {
     parent_ref: u64,
     parent_ino: u64,
     meta: ParsedInode,
+    /// Cached `(blk_idx, phys_off, block_sizes_cursor)` avoiding O(N^2)
+    /// block-list re-walks across sequential reads on large files.
+    last_blk_pos: Mutex<Option<(usize, u64, MetaCursor)>>,
 }
 
 impl SquashFs {
@@ -834,6 +861,7 @@ impl SquashFs {
             dev_capacity,
             sb,
             meta_cache: Mutex::new(MetaCache::new()),
+            data_cache: Mutex::new(DataBlockCache::new()),
             dir_parents: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             cached_inodes: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             self_ref: Mutex::new(None),
@@ -856,6 +884,7 @@ impl SquashFs {
             parent_ref: sb.root_inode_ref,
             parent_ino: root_meta.ino,
             meta: root_meta,
+            last_blk_pos: Mutex::new(None),
         })
         .map_err(|_| FsError::NoMem)?;
         *fs.root_inode.lock() = Some(root_arc);
@@ -1330,13 +1359,25 @@ impl SquashFs {
         Ok(())
     }
 
-    /// Read and decompress one data or fragment block from disk.
+    /// Read (and LRU-cache) one decompressed data or fragment block from disk.
     fn read_data_block(
         &self,
         phys_off: u64,
         size_word: u32,
         expected_max: usize,
-    ) -> Result<AdmittedVec<u8>, FsError> {
+    ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+        {
+            let mut cache = self.data_cache.lock();
+            cache.clock = cache.clock.wrapping_add(1);
+            let now = cache.clock;
+            for slot in cache.slots.iter_mut().flatten() {
+                if slot.phys_off == phys_off && slot.size_word == size_word {
+                    slot.stamp = now;
+                    return Ok(Arc::clone(&slot.data));
+                }
+            }
+        }
+
         let uncompressed = (size_word & SQUASHFS_DATA_UNCOMPRESSED_BIT) != 0;
         let disk_len = (size_word & SQUASHFS_DATA_SIZE_MASK) as usize;
         let max_disk = if uncompressed {
@@ -1350,17 +1391,52 @@ impl SquashFs {
         let mut raw =
             AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len).map_err(|_| FsError::NoMem)?;
         self.read_disk(phys_off, raw.as_mut_slice())?;
-        if uncompressed {
-            Ok(raw)
+        let decoded = if uncompressed {
+            raw
         } else {
             if self.sb.compression != SQUASHFS_COMP_GZIP {
                 return Err(FsError::NotSupported);
             }
-            zlib_decompress(raw.as_slice(), expected_max)
+            zlib_decompress(raw.as_slice(), expected_max)?
+        };
+        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+
+        {
+            let mut cache = self.data_cache.lock();
+            cache.clock = cache.clock.wrapping_add(1);
+            let now = cache.clock;
+            let mut victim_idx = 0usize;
+            let mut oldest_stamp = u64::MAX;
+            for (idx, slot) in cache.slots.iter().enumerate() {
+                match slot {
+                    None => {
+                        victim_idx = idx;
+                        break;
+                    }
+                    Some(existing)
+                        if existing.phys_off == phys_off && existing.size_word == size_word =>
+                    {
+                        victim_idx = idx;
+                        break;
+                    }
+                    Some(existing) if existing.stamp < oldest_stamp => {
+                        oldest_stamp = existing.stamp;
+                        victim_idx = idx;
+                    }
+                    Some(_) => {}
+                }
+            }
+            cache.slots[victim_idx] = Some(DataCacheSlot {
+                phys_off,
+                size_word,
+                data: Arc::clone(&shared),
+                stamp: now,
+            });
         }
+        Ok(shared)
     }
 
-    fn read_fragment_block(&self, fragment_idx: u32) -> Result<AdmittedVec<u8>, FsError> {
+    fn read_fragment_block(&self, fragment_idx: u32) -> Result<Arc<AdmittedVec<u8>>, FsError> {
         if fragment_idx >= self.sb.fragments || self.sb.fragment_table_start == SQUASHFS_INVALID_BLK
         {
             return Err(FsError::Invalid);
@@ -1382,6 +1458,7 @@ impl SquashFs {
         self.read_data_block(start, size_word, self.sb.block_size as usize)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_regular_file(
         &self,
         blocks_start: u64,
@@ -1389,6 +1466,7 @@ impl SquashFs {
         fragment_idx: u32,
         fragment_off: u32,
         block_sizes_cursor: MetaCursor,
+        blk_pos_hint: &Mutex<Option<(usize, u64, MetaCursor)>>,
         offset: u64,
         dst: &mut [u8],
     ) -> Result<usize, FsError> {
@@ -1410,21 +1488,33 @@ impl SquashFs {
 
         let mut total_copied = 0usize;
 
-        // 1. Read any portion residing in full data blocks, scanning `block_list` in 512B chunks
-        // (128 `u32` block sizes per metadata read) to avoid per-entry metadata lock overhead.
+        // 1. Read any portion residing in full data blocks, resuming from the
+        // per-inode cached block-list cursor when `cached_blk <= start_blk` to
+        // keep sequential reads O(1) instead of O(N^2).
         if offset < full_bytes_end {
             const BLOCK_LIST_BATCH: usize = 128;
             let start_blk = (offset / blk_sz) as usize;
             let end_in_full = offset.saturating_add(max_read as u64).min(full_bytes_end);
             let end_blk = end_in_full.div_ceil(blk_sz) as usize;
 
-            let mut cur_cursor = block_sizes_cursor;
-            let mut cur_phys = blocks_start;
+            let (mut blk_idx, mut cur_phys, mut cur_cursor) = match *blk_pos_hint.lock() {
+                Some((cached_blk, cached_phys, cached_cursor)) if cached_blk <= start_blk => {
+                    (cached_blk, cached_phys, cached_cursor)
+                }
+                _ => (0usize, blocks_start, block_sizes_cursor),
+            };
+            let mut saved_hint: Option<(usize, u64, MetaCursor)> = None;
             let mut batch_buf = [0u8; BLOCK_LIST_BATCH * 4];
 
-            let mut blk_idx = 0usize;
             while blk_idx < end_blk {
-                let batch_n = (end_blk - blk_idx).min(BLOCK_LIST_BATCH);
+                let batch_n = if blk_idx < start_blk {
+                    (start_blk - blk_idx).min(BLOCK_LIST_BATCH)
+                } else {
+                    (end_blk - blk_idx).min(BLOCK_LIST_BATCH)
+                };
+                if blk_idx == start_blk {
+                    saved_hint = Some((blk_idx, cur_phys, cur_cursor));
+                }
                 self.read_meta_bytes(&mut cur_cursor, &mut batch_buf[..batch_n * 4])?;
                 for j in 0..batch_n {
                     let cur_blk = blk_idx + j;
@@ -1460,6 +1550,11 @@ impl SquashFs {
                     cur_phys = cur_phys.checked_add(disk_len).ok_or(FsError::Invalid)?;
                 }
                 blk_idx += batch_n;
+            }
+            if end_in_full.is_multiple_of(blk_sz) && end_blk < full_blocks_u64 as usize {
+                *blk_pos_hint.lock() = Some((end_blk, cur_phys, cur_cursor));
+            } else if let Some(hint) = saved_hint {
+                *blk_pos_hint.lock() = Some(hint);
             }
         }
 
@@ -1561,6 +1656,7 @@ impl FileSystem for SquashFs {
                 parent_ref: gp_ref,
                 parent_ino: gp_ino,
                 meta: pmeta,
+                last_blk_pos: Mutex::new(None),
             })
             .map(|a| a as Arc<dyn Inode>)
             .map_err(|_| FsError::NoMem);
@@ -1600,6 +1696,7 @@ impl FileSystem for SquashFs {
             parent_ref: parent_sq.inode_ref,
             parent_ino: parent_sq.meta.ino,
             meta: child_meta,
+            last_blk_pos: Mutex::new(None),
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(child)
@@ -1868,6 +1965,7 @@ impl Inode for SquashFsInode {
                 fragment_idx,
                 fragment_off,
                 block_sizes_cursor,
+                &self.last_blk_pos,
                 offset,
                 buf,
             ),

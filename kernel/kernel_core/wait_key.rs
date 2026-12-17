@@ -107,6 +107,10 @@ pub enum WaitKey {
     Workqueue(u64),
     /// DRM client `/dev/dri/card0` page-flip / vblank event queue readiness (keyed by `owner_id`).
     DrmClient(u64),
+    /// Per-open-file-description sleepable `f_pos` lock contention wait key.
+    FilePos(u64),
+    /// Striped sleepable disk-inode metadata lock contention wait key.
+    DiskMeta(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -150,6 +154,8 @@ impl WaitKey {
             Self::Kthread(id) => (32, id),
             Self::Workqueue(id) => (33, id),
             Self::DrmClient(id) => (34, id),
+            Self::FilePos(id) => (35, id),
+            Self::DiskMeta(id) => (36, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };
@@ -418,6 +424,21 @@ impl PollWaitGuard {
     #[inline]
     pub fn wait_with_timeout(&self, timeout_ns: Option<u64>) -> net::WaitOutcome {
         POLL_WAIT_QUEUES[self.slot].wait_with_timeout(timeout_ns)
+    }
+
+    /// Park until notified by a watched `WaitKey`, explicitly yielding the CPU
+    /// whenever `wait_with_timeout(None)` returns early (e.g., pending signal
+    /// `Interrupted`) so non-preemptive uninterruptible lock loops never spin
+    /// indefinitely without letting the lock holder run.
+    #[inline]
+    pub fn wait_or_yield(&self) {
+        let outcome = self.wait_with_timeout(None);
+        if !matches!(outcome, net::WaitOutcome::Woken) {
+            #[cfg(target_os = "none")]
+            crate::scheduler_hook::drain_and_force_reschedule();
+            #[cfg(not(target_os = "none"))]
+            core::hint::spin_loop();
+        }
     }
 }
 

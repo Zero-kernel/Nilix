@@ -3083,6 +3083,14 @@ impl Vfs {
                     .revalidate()
                     .map_err(crate::manager::fs_error_to_syscall)?;
 
+                const OVERLAY_INHERIT_RESTRICTIVE_FLAGS: u64 =
+                    MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW;
+                let unpriv_userns = !context.user_namespace().is_root();
+                if unpriv_userns {
+                    // Never allow unprivileged userns overlay mounts to expose device nodes.
+                    mount_flags |= MS_NODEV;
+                }
+
                 let mut resolved_lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 for (raw_lower, (pre_lower, lower_blocking)) in
                     lowerdir_raw.split(':').zip(pre_lowers.as_slice().iter())
@@ -3112,6 +3120,14 @@ impl Vfs {
                     if lower_path.mount.fs.is_userspace_blocking() {
                         return Err(SyscallError::EINVAL);
                     }
+                    let lower_stat = lower_path
+                        .inode
+                        .stat()
+                        .map_err(crate::manager::fs_error_to_syscall)?;
+                    if !context.permits(&lower_stat, true, false, true) {
+                        return Err(SyscallError::EACCES);
+                    }
+                    mount_flags |= lower_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
                     resolved_lowers
                         .try_push(crate::overlayfs::OverlayLayer::pinned(
                             Arc::clone(&lower_path.mount.fs),
@@ -3173,6 +3189,34 @@ impl Vfs {
                         if up_path.mount.is_readonly() || wk_path.mount.is_readonly() {
                             return Err(SyscallError::EROFS);
                         }
+                        let up_stat = up_path
+                            .inode
+                            .stat()
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                        let wk_stat = wk_path
+                            .inode
+                            .stat()
+                            .map_err(crate::manager::fs_error_to_syscall)?;
+                        // Enforce full read+write+search DAC permission on both upperdir
+                        // and workdir so unprivileged overlay mounts can never target
+                        // root-owned directories (e.g. `/etc`) for copy-up writes.
+                        if !context.permits(&up_stat, true, true, true)
+                            || !context.permits(&wk_stat, true, true, true)
+                        {
+                            return Err(SyscallError::EACCES);
+                        }
+                        if unpriv_userns {
+                            let user_ns = context.user_namespace();
+                            if user_ns.map_uid_to_ns(up_stat.uid).is_none()
+                                || user_ns.map_gid_to_ns(up_stat.gid).is_none()
+                                || user_ns.map_uid_to_ns(wk_stat.uid).is_none()
+                                || user_ns.map_gid_to_ns(wk_stat.gid).is_none()
+                            {
+                                return Err(SyscallError::EACCES);
+                            }
+                        }
+                        mount_flags |= up_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
+                        mount_flags |= wk_path.mount.flags() & OVERLAY_INHERIT_RESTRICTIVE_FLAGS;
                         if up_path.inode.fs_id() != wk_path.inode.fs_id() {
                             return Err(SyscallError::EINVAL);
                         }
@@ -3218,6 +3262,9 @@ impl Vfs {
                     work_guard,
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
+                if unpriv_userns {
+                    overlay_fs.set_unpriv_userns(true, context.fsuid, context.fsgid);
+                }
 
                 let current = if covered_blocking {
                     view.canonical_same_mount(&covered)
@@ -5154,8 +5201,14 @@ impl Vfs {
             parent.mount.clear_expire_mark();
             (parent.mount, inode, writer_guard)
         };
+        let inode_write_guard = if flags.is_writable() {
+            Some(crate::traits::InodeWriteGuard::try_acquire(&inode)?)
+        } else {
+            None
+        };
         let prepared = prepared
             .with_writer_guard(writer_guard)
+            .with_inode_write_guard(inode_write_guard)
             .bind_mount_only_owned(mount);
         let fd = inode.open(flags, prepared)?;
         Ok(Some(fd))
@@ -5260,7 +5313,7 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
-        if resolved.mount.fs.fs_type() == "overlay" {
+        if resolved.mount.fs.fs_type() == "overlay" || resolved.inode.is_disk_backed() {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -5322,7 +5375,7 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
-        if resolved.mount.fs.fs_type() == "overlay" {
+        if resolved.mount.fs.fs_type() == "overlay" || resolved.inode.is_disk_backed() {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -5401,6 +5454,11 @@ impl Vfs {
         }
         if kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
             return Err(FsError::Busy);
+        }
+        if (stat.mode.perm & 0o4000) != 0
+            || ((stat.mode.perm & 0o2000) != 0 && (stat.mode.perm & 0o0010) != 0)
+        {
+            return Ok(None);
         }
         if euid != 0 {
             let perm = stat.mode.perm;
@@ -5518,7 +5576,7 @@ impl Vfs {
             let _ = resolved.inode.stat()?;
             return Ok(Some(()));
         }
-        if resolved.mount.fs.fs_type() == "overlay" {
+        if resolved.mount.fs.fs_type() == "overlay" || resolved.inode.is_disk_backed() {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -5642,7 +5700,7 @@ impl Vfs {
                 return Err(FsError::PermDenied);
             }
         }
-        if victim_is_dir && self.covered_in_any_namespace(&victim) {
+        if self.covered_in_any_namespace(&victim) {
             return Err(FsError::Busy);
         }
         parent.mount.clear_expire_mark();
@@ -5901,9 +5959,12 @@ impl Vfs {
         if (old_trailing || new_trailing) && !source.is_dir() {
             return Err(FsError::NotDir);
         }
+        if self.covered_in_any_namespace(&source) {
+            return Err(FsError::Busy);
+        }
         if euid == 0 {
             if let Some(dest_inode) = &dest {
-                if dest_inode.is_dir() && self.covered_in_any_namespace(dest_inode) {
+                if self.covered_in_any_namespace(dest_inode) {
                     return Err(FsError::Busy);
                 }
             }
@@ -5943,7 +6004,7 @@ impl Vfs {
                 {
                     return Err(FsError::PermDenied);
                 }
-                if dest_inode.is_dir() && self.covered_in_any_namespace(dest_inode) {
+                if self.covered_in_any_namespace(dest_inode) {
                     return Err(FsError::Busy);
                 }
             }
@@ -6436,10 +6497,16 @@ impl Vfs {
                     None
                 } else {
                     context.revalidate()?;
+                    const CAP_DAC_OVERRIDE: u32 = 1;
+                    const CAP_DAC_READ_SEARCH: u32 = 2;
+                    let fsuid_is_root = context.fsuid == 0;
+                    let caps_match_fsuid = context.has_root_cap(CAP_DAC_OVERRIDE) == fsuid_is_root
+                        && context.has_root_cap(CAP_DAC_READ_SEARCH) == fsuid_is_root;
                     let cache_eligible = base_handle.is_none()
                         && resolve == ResolveFlags::empty()
                         && context.is_root_mount_ns()
                         && context.groups.is_empty()
+                        && caps_match_fsuid
                         && name.starts_with('/')
                         && !name.ends_with('/')
                         && name.len() <= OPEN_PATH_CACHE_MAX_LEN
@@ -6451,73 +6518,84 @@ impl Vfs {
                     } else {
                         None
                     };
-                    let (path, open_stat, guard) =
-                        if let Some((seq, root_mnt_id, root_ino)) = cache_key {
-                            if let Some(hit) = probe_open_path_cache(
-                                seq,
-                                view.epoch,
-                                root_mnt_id,
-                                root_ino,
-                                context.uid,
-                                context.gid,
-                                matches!(final_link, FinalLink::Follow),
-                                false,
-                                name,
+                    let resolved_fast = if let Some((seq, root_mnt_id, root_ino)) = cache_key {
+                        if let Some(hit) = probe_open_path_cache(
+                            seq,
+                            view.epoch,
+                            root_mnt_id,
+                            root_ino,
+                            context.fsuid,
+                            context.fsgid,
+                            matches!(final_link, FinalLink::Follow),
+                            false,
+                            name,
+                        ) {
+                            let (st, g) = check_file(&hit)?;
+                            Some((hit, st, g))
+                        } else {
+                            match path::resolve_at_tracked(
+                                &context, &view, None, name, resolve, final_link, false,
                             ) {
-                                let (st, g) = check_file(&hit)?;
-                                (hit, st, g)
-                            } else {
-                                let (plan, static_no_symlink) = path::resolve_at_tracked(
-                                    &context, &view, None, name, resolve, final_link, false,
-                                )?;
+                                Ok((plan, static_no_symlink)) => {
+                                    let resolved_path = plan.found()?;
+                                    let (st, g) = check_file(&resolved_path)?;
+                                    if static_no_symlink
+                                        && st.file_type == FileType::Regular
+                                        && !resolved_path
+                                            .inode
+                                            .as_any()
+                                            .is::<crate::devfs::DevFdEntryInode>()
+                                        && !resolved_path
+                                            .inode
+                                            .as_any()
+                                            .is::<crate::devfs::DevFdSpecialTargetInode>()
+                                    {
+                                        insert_open_path_cache(
+                                            seq,
+                                            view.epoch,
+                                            root_mnt_id,
+                                            root_ino,
+                                            context.fsuid,
+                                            context.fsgid,
+                                            matches!(final_link, FinalLink::Follow),
+                                            false,
+                                            name,
+                                            &resolved_path,
+                                        );
+                                    }
+                                    Some((resolved_path, st, g))
+                                }
+                                Err(FsError::Again) => None,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    } else {
+                        let base = match base_handle {
+                            Some(h) => Some(h.resolved_path(&view)?),
+                            None => None,
+                        };
+                        match path::resolve_at_tracked(
+                            &context,
+                            &view,
+                            base.as_ref(),
+                            name,
+                            resolve,
+                            final_link,
+                            false,
+                        ) {
+                            Ok((plan, _)) => {
                                 let resolved_path = plan.found()?;
                                 let (st, g) = check_file(&resolved_path)?;
-                                if static_no_symlink
-                                    && st.file_type == FileType::Regular
-                                    && !resolved_path
-                                        .inode
-                                        .as_any()
-                                        .is::<crate::devfs::DevFdEntryInode>()
-                                    && !resolved_path
-                                        .inode
-                                        .as_any()
-                                        .is::<crate::devfs::DevFdSpecialTargetInode>()
-                                {
-                                    insert_open_path_cache(
-                                        seq,
-                                        view.epoch,
-                                        root_mnt_id,
-                                        root_ino,
-                                        context.uid,
-                                        context.gid,
-                                        matches!(final_link, FinalLink::Follow),
-                                        false,
-                                        name,
-                                        &resolved_path,
-                                    );
-                                }
-                                (resolved_path, st, g)
+                                Some((resolved_path, st, g))
                             }
-                        } else {
-                            let base = match base_handle {
-                                Some(h) => Some(h.resolved_path(&view)?),
-                                None => None,
-                            };
-                            let (plan, _) = path::resolve_at_tracked(
-                                &context,
-                                &view,
-                                base.as_ref(),
-                                name,
-                                resolve,
-                                final_link,
-                                false,
-                            )?;
-                            let resolved_path = plan.found()?;
-                            let (st, g) = check_file(&resolved_path)?;
-                            (resolved_path, st, g)
-                        };
-                    let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                    Some((path, summary, guard, None))
+                            Err(FsError::Again) => None,
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    resolved_fast.map(|(path, open_stat, guard)| {
+                        let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
+                        (path, summary, guard, None)
+                    })
                 }
             } else {
                 None
@@ -7502,9 +7580,6 @@ impl Vfs {
     }
 
     fn covered_in_any_namespace(&self, inode: &Arc<dyn Inode>) -> bool {
-        if !inode.is_dir() {
-            return false;
-        }
         self.mount_tables.read().values().any(|table| {
             table.view.read().mounts.values().any(|mount| {
                 mount
@@ -7517,10 +7592,11 @@ impl Vfs {
     }
 
     fn sticky(context: &OperationContext, parent: &Stat, child: &Stat) -> Result<(), FsError> {
+        const CAP_FOWNER: u32 = 3;
         if parent.mode.perm & 0o1000 != 0
-            && context.uid != 0
-            && context.uid != parent.uid
-            && context.uid != child.uid
+            && !context.has_root_cap(CAP_FOWNER)
+            && context.fsuid != parent.uid
+            && context.fsuid != child.uid
         {
             return Err(FsError::PermDenied);
         }
@@ -7804,6 +7880,9 @@ impl Vfs {
                 .map_err(|_| FsError::PermDenied)?;
             }
             if old_parent.mount.fs.is_userspace_blocking() {
+                if self.covered_in_any_namespace(&source) {
+                    return Err(FsError::Busy);
+                }
                 if let Some(dest) = &dest {
                     if self.covered_in_any_namespace(dest) {
                         return Err(FsError::Busy);
@@ -7967,6 +8046,9 @@ impl Vfs {
                 )
             }
         };
+        if self.covered_in_any_namespace(&current_source) {
+            return Err(FsError::Busy);
+        }
         if let Some(dest) = &current_dest {
             if self.covered_in_any_namespace(dest) {
                 return Err(FsError::Busy);
@@ -10990,6 +11072,9 @@ impl Vfs {
                 .map_err(|_| FsError::PermDenied)?;
             }
             if old_parent.mount.fs.is_userspace_blocking() {
+                if self.covered_in_any_namespace(&source) {
+                    return Err(FsError::Busy);
+                }
                 if let Some(dest) = &dest {
                     if self.covered_in_any_namespace(dest) {
                         return Err(FsError::Busy);
@@ -11153,6 +11238,9 @@ impl Vfs {
                 )
             }
         };
+        if self.covered_in_any_namespace(&current_source) {
+            return Err(FsError::Busy);
+        }
         if let Some(dest) = &current_dest {
             if self.covered_in_any_namespace(dest) {
                 return Err(FsError::Busy);
@@ -13141,6 +13229,10 @@ impl Vfs {
             .map_err(|_| FsError::PermDenied)?;
         let res = resolved.inode.truncate(len);
         if res.is_ok() {
+            crate::traits::maybe_clear_setid_on_modify_with_cap(
+                &resolved.inode,
+                context.has_root_cap(4),
+            );
             invalidate_exec_image_cache_ino(stat.ino);
         }
         res
@@ -13152,18 +13244,30 @@ impl Vfs {
         inode: &Arc<dyn Inode>,
         mode: u32,
     ) -> Result<(), FsError> {
-        if crate::fuse::is_fuse_inode(inode.as_ref()) {
+        const CAP_FOWNER: u32 = 3;
+        const CAP_FSETID: u32 = 4;
+        let is_fuse = crate::fuse::is_fuse_inode(inode.as_ref());
+        let is_disk = !is_fuse && inode.is_disk_backed();
+        if is_fuse || is_disk {
+            let _disk_guard = if is_disk {
+                Some(topology::lock_disk_inode_metadata(
+                    inode.fs_id(),
+                    inode.ino(),
+                ))
+            } else {
+                None
+            };
             let stat = inode.stat()?;
             if stat.mode.is_symlink() {
                 return Err(FsError::OpNotSupp);
             }
-            if context.uid != 0 && context.uid != stat.uid {
+            if !context.has_root_cap(CAP_FOWNER) && context.fsuid != stat.uid {
                 return Err(FsError::NotPermitted);
             }
             let mut new_perm = (mode & 0o7777) as u16;
-            if context.uid != 0
+            if !context.has_root_cap(CAP_FSETID)
                 && (new_perm & 0o2000 != 0)
-                && context.gid != stat.gid
+                && context.fsgid != stat.gid
                 && !context.groups.as_slice().contains(&stat.gid)
             {
                 new_perm &= !0o2000;
@@ -13177,7 +13281,11 @@ impl Vfs {
                 ..Default::default()
             };
             let res = inode.setattr(&attr, &mutation);
-            topology::notify_unlocked_mutation();
+            if is_fuse {
+                topology::notify_unlocked_mutation();
+            } else {
+                topology::notify_unlocked_metadata_mutation(stat.mode.is_dir());
+            }
             return res;
         }
         let mut topology = topology::write_inode_metadata();
@@ -13188,14 +13296,14 @@ impl Vfs {
         if stat.mode.is_symlink() {
             return Err(FsError::OpNotSupp);
         }
-        if context.uid != 0 && context.uid != stat.uid {
+        if !context.has_root_cap(CAP_FOWNER) && context.fsuid != stat.uid {
             return Err(FsError::NotPermitted);
         }
         let mut new_perm = (mode & 0o7777) as u16;
-        // POSIX: strip S_ISGID if caller is non-root and not in the file's group.
-        if context.uid != 0
+        // POSIX: strip S_ISGID if caller lacks CAP_FSETID and is not in the file's group.
+        if !context.has_root_cap(CAP_FSETID)
             && (new_perm & 0o2000 != 0)
-            && context.gid != stat.gid
+            && context.fsgid != stat.gid
             && !context.groups.as_slice().contains(&stat.gid)
         {
             new_perm &= !0o2000;
@@ -13291,10 +13399,21 @@ impl Vfs {
                     .ok_or(FsError::Invalid)?,
             )
         };
-        if crate::fuse::is_fuse_inode(inode.as_ref()) {
+        const CAP_CHOWN: u32 = 0;
+        let is_fuse = crate::fuse::is_fuse_inode(inode.as_ref());
+        let is_disk = !is_fuse && inode.is_disk_backed();
+        if is_fuse || is_disk {
+            let _disk_guard = if is_disk {
+                Some(topology::lock_disk_inode_metadata(
+                    inode.fs_id(),
+                    inode.ino(),
+                ))
+            } else {
+                None
+            };
             let stat = inode.stat()?;
-            if context.uid != 0 {
-                if context.uid != stat.uid {
+            if !context.has_root_cap(CAP_CHOWN) {
+                if context.fsuid != stat.uid {
                     return Err(FsError::NotPermitted);
                 }
                 if let Some(new_u) = req_uid {
@@ -13304,7 +13423,7 @@ impl Vfs {
                 }
                 if let Some(new_g) = req_gid {
                     if new_g != stat.gid
-                        && new_g != context.gid
+                        && new_g != context.fsgid
                         && !context.groups.as_slice().contains(&new_g)
                     {
                         return Err(FsError::NotPermitted);
@@ -13324,7 +13443,11 @@ impl Vfs {
                 ..Default::default()
             };
             let res = inode.setattr(&attr, &mutation);
-            topology::notify_unlocked_mutation();
+            if is_fuse {
+                topology::notify_unlocked_mutation();
+            } else {
+                topology::notify_unlocked_metadata_mutation(stat.mode.is_dir());
+            }
             return res;
         }
         let mut topology = topology::write_inode_metadata();
@@ -13332,8 +13455,8 @@ impl Vfs {
         if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
             topology.mark_structural();
         }
-        if context.uid != 0 {
-            if context.uid != stat.uid {
+        if !context.has_root_cap(CAP_CHOWN) {
+            if context.fsuid != stat.uid {
                 return Err(FsError::NotPermitted);
             }
             if let Some(new_u) = req_uid {
@@ -13343,7 +13466,7 @@ impl Vfs {
             }
             if let Some(new_g) = req_gid {
                 if new_g != stat.gid
-                    && new_g != context.gid
+                    && new_g != context.fsgid
                     && !context.groups.as_slice().contains(&new_g)
                 {
                     return Err(FsError::NotPermitted);
@@ -13437,14 +13560,15 @@ impl Vfs {
                             .ok_or(FsError::Invalid)?,
                     )
                 };
-                if context.uid != 0 {
+                const CAP_CHOWN: u32 = 0;
+                if !context.has_root_cap(CAP_CHOWN) {
                     if let Some(new_u) = req_uid {
-                        if new_u != context.uid {
+                        if new_u != context.fsuid {
                             return Err(FsError::NotPermitted);
                         }
                     }
                     if let Some(new_g) = req_gid {
-                        if new_g != context.gid && !context.groups.as_slice().contains(&new_g) {
+                        if new_g != context.fsgid && !context.groups.as_slice().contains(&new_g) {
                             return Err(FsError::NotPermitted);
                         }
                     }
@@ -13534,11 +13658,22 @@ impl Vfs {
             let _ = inode.stat()?;
             return Ok(());
         }
+        const CAP_FOWNER: u32 = 3;
         let has_explicit_set =
             matches!(atime, VfsUtimeSpec::Set { .. }) || matches!(mtime, VfsUtimeSpec::Set { .. });
-        if crate::fuse::is_fuse_inode(inode.as_ref()) {
+        let is_fuse = crate::fuse::is_fuse_inode(inode.as_ref());
+        let is_disk = !is_fuse && inode.is_disk_backed();
+        if is_fuse || is_disk {
+            let _disk_guard = if is_disk {
+                Some(topology::lock_disk_inode_metadata(
+                    inode.fs_id(),
+                    inode.ino(),
+                ))
+            } else {
+                None
+            };
             let stat = inode.stat()?;
-            if context.uid != 0 && context.uid != stat.uid {
+            if !context.has_root_cap(CAP_FOWNER) && context.fsuid != stat.uid {
                 if has_explicit_set {
                     return Err(FsError::NotPermitted);
                 }
@@ -13562,7 +13697,11 @@ impl Vfs {
                 ..Default::default()
             };
             let res = inode.setattr(&attr, &mutation);
-            topology::notify_unlocked_mutation();
+            if is_fuse {
+                topology::notify_unlocked_mutation();
+            } else {
+                topology::notify_unlocked_metadata_mutation(stat.mode.is_dir());
+            }
             return res;
         }
         let mut topology = topology::write_inode_metadata();
@@ -13570,7 +13709,7 @@ impl Vfs {
         if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
             topology.mark_structural();
         }
-        if context.uid != 0 && context.uid != stat.uid {
+        if !context.has_root_cap(CAP_FOWNER) && context.fsuid != stat.uid {
             if has_explicit_set {
                 return Err(FsError::NotPermitted);
             }
@@ -15125,27 +15264,44 @@ mod tests {
             ),
             Err(FsError::CrossDev)
         ));
-        vfs.rename_trusted("/one", "/moved", false).unwrap();
-        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
-        assert_eq!(
-            path::render_cwd(&context, &table.view.read()).unwrap(),
-            "/moved"
-        );
+        vfs.create_trusted("/parent", FileMode::directory(0o755))
+            .unwrap();
+        vfs.create_trusted("/parent/sub", FileMode::directory(0o755))
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/parent/sub", mounted.clone())
+            .unwrap();
+        let sub_ctx = context_at(&vfs, "/", "/parent/sub", 0);
+        // Renaming a live mountpoint itself must fail with EBUSY (Linux parity).
         assert!(matches!(
-            vfs.unlink_trusted("/moved", Some(true)),
+            vfs.rename_trusted("/one", "/moved", false),
             Err(FsError::Busy)
         ));
-        vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/moved")
+        // Renaming an ancestor of a mountpoint succeeds and updates rendered CWD.
+        vfs.rename_trusted("/parent", "/moved_parent", false)
+            .unwrap();
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        assert_eq!(
+            path::render_cwd(&sub_ctx, &table.view.read()).unwrap(),
+            "/moved_parent/sub"
+        );
+        assert!(matches!(
+            vfs.unlink_trusted("/moved_parent/sub", Some(true)),
+            Err(FsError::Busy)
+        ));
+        vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/moved_parent/sub")
+            .unwrap();
+        vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/one")
             .unwrap();
         vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/two")
             .unwrap();
-        vfs.unlink_trusted("/moved", Some(true)).unwrap();
-        vfs.create_trusted("/moved", FileMode::directory(0o755))
+        vfs.unlink_trusted("/moved_parent/sub", Some(true)).unwrap();
+        vfs.create_trusted("/moved_parent/sub", FileMode::directory(0o755))
             .unwrap();
         assert!(matches!(
-            path::render_cwd(&context, &table.view.read()),
+            path::render_cwd(&sub_ctx, &table.view.read()),
             Err(FsError::NotFound)
         ));
+        drop(sub_ctx);
         drop(context);
         drop(mounted);
         assert!(
@@ -15174,6 +15330,7 @@ mod tests {
             .unwrap();
         let mut context = context_at(&vfs, "/", "/public", 0x123456);
         context.gid = 0x234567;
+        context.fsgid = 0x234567;
         let file = vfs
             .create_using("owned", FileMode::regular(0o600), context)
             .unwrap();
@@ -15191,6 +15348,7 @@ mod tests {
             .unwrap();
         let mut owner = context_at(&vfs, "/", "/access", 2000);
         owner.gid = 3333;
+        owner.fsgid = 3333;
         let inode = vfs
             .create_using("group-denies", FileMode::regular(0o004), owner)
             .unwrap();
@@ -18727,10 +18885,36 @@ mod tests {
         //    - Denied for host-only filesystems ("bpf", "ext2") even in owned child mount ns
         //    - Allowed for safe container mounts ("tmpfs", "MS_BIND") & umount2 in owned child mount ns with CAP_SYS_ADMIN
         //    - Inherited mounts across userns boundary are MNT_LOCKED (P1: cannot umount/MS_MOVE/non-rec MS_BIND to unmask)
-        let child_user_ns = kernel_core::user_namespace::UserNamespace::new_child(
-            kernel_core::user_namespace::root_user_namespace(),
-        )
-        .expect("child user_ns");
+        let root_user_ns = kernel_core::user_namespace::root_user_namespace();
+        let child_user_ns =
+            kernel_core::user_namespace::UserNamespace::new_child(root_user_ns.clone())
+                .expect("child user_ns");
+        child_user_ns
+            .set_uid_map_from_parent(
+                alloc::vec![kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("set child user_ns uid_map");
+        child_user_ns
+            .set_gid_map_from_parent(
+                alloc::vec![kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("set child user_ns gid_map");
         let userns_mnt_ns =
             kernel_core::clone_mount_namespace_with_owner(slave_ns.clone(), child_user_ns.clone())
                 .expect("clone userns-owned mount ns");
@@ -19492,6 +19676,477 @@ mod tests {
             vfs.stat_using("/rcu/sub/data", true, context_at(&vfs, "/", "/", 0))
                 .err(),
             Some(FsError::NotFound)
+        );
+    }
+
+    #[test]
+    fn batch10_unpriv_overlay_rejects_unowned_upper_and_inherits_restrictive_flags() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        const MS_NOSUID_T: u64 = 2;
+        const MS_NODEV_T: u64 = 4;
+        const MS_NOEXEC_T: u64 = 8;
+
+        for d in [
+            "/etc_sim",
+            "/low_mnt",
+            "/user_area",
+            "/user_area/upper",
+            "/user_area/work",
+            "/user_area/mnt",
+        ] {
+            vfs.create_trusted(d, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+        // Chown /user_area/* to uid 1000 so unpriv userns (0->1000) owns them.
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+        for d in [
+            "/user_area",
+            "/user_area/upper",
+            "/user_area/work",
+            "/user_area/mnt",
+        ] {
+            let p = vfs
+                .lookup_using(d, ResolveFlags::empty(), FinalLink::Follow, &root_ctx)
+                .expect("lookup");
+            vfs.apply_chown_on_inode(&root_ctx, &p.inode, 1000, 1000)
+                .expect("chown 1000");
+        }
+
+        // Mount tmpfs with MS_NOEXEC | MS_NOSUID at /low_mnt and put a setuid file there.
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/low_mnt",
+            Some("tmpfs"),
+            MS_NOEXEC_T | MS_NOSUID_T,
+            None,
+            true,
+            Some(context_at(&vfs, "/", "/", 0)),
+        )
+        .expect("mount /low_mnt");
+        let lower_file = vfs
+            .create_trusted("/low_mnt/suid_bin", FileMode::regular(0o4777))
+            .expect("create lower setuid file");
+        let _ = lower_file.write_at(0, b"payload").expect("write lower");
+
+        let root_user_ns = kernel_core::user_namespace::root_user_namespace();
+        let child_user_ns =
+            kernel_core::user_namespace::UserNamespace::new_child(root_user_ns.clone())
+                .expect("child user_ns");
+        child_user_ns
+            .set_uid_map_from_parent(
+                alloc::vec![kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("uid_map");
+        child_user_ns
+            .set_gid_map_from_parent(
+                alloc::vec![kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("gid_map");
+        let userns_mnt_ns = kernel_core::clone_mount_namespace_with_owner(
+            ROOT_MNT_NAMESPACE.clone(),
+            child_user_ns.clone(),
+        )
+        .expect("clone mnt ns");
+        vfs.materialize_namespace(&userns_mnt_ns)
+            .expect("materialize");
+
+        let make_unpriv_ctx = || {
+            let mut ctx = vfs.trusted_context(&userns_mnt_ns).expect("ctx");
+            ctx.set_user_namespace(Some(child_user_ns.clone()));
+            ctx.has_cap_sys_admin = true;
+            ctx.cap_effective = kernel_core::process::CAP_VALID_MASK;
+            ctx.uid = 1000;
+            ctx.gid = 1000;
+            ctx.fsuid = 1000;
+            ctx.fsgid = 1000;
+            ctx
+        };
+
+        // P0-1a: Unprivileged overlay targeting root-owned 0755 /etc_sim MUST fail with EACCES.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/user_area/mnt",
+                Some("overlay"),
+                0,
+                Some("lowerdir=/low_mnt,upperdir=/etc_sim,workdir=/user_area/work"),
+                true,
+                Some(make_unpriv_ctx()),
+            ),
+            Err(kernel_core::SyscallError::EACCES),
+            "unprivileged overlay mount must reject root-owned upperdir"
+        );
+
+        // P0-1b: Valid unprivileged overlay inherits MS_NOEXEC | MS_NOSUID | MS_NODEV.
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/user_area/mnt",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/low_mnt,upperdir=/user_area/upper,workdir=/user_area/work"),
+            true,
+            Some(make_unpriv_ctx()),
+        )
+        .expect("valid unpriv overlay mount");
+
+        let ovl_mnt = vfs
+            .lookup_using(
+                "/user_area/mnt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &make_unpriv_ctx(),
+            )
+            .expect("lookup overlay");
+        assert!(ovl_mnt.mount.is_noexec(), "overlay must inherit MS_NOEXEC");
+        assert!(ovl_mnt.mount.is_nosuid(), "overlay must inherit MS_NOSUID");
+        assert!(
+            ovl_mnt.mount.is_nodev(),
+            "unpriv overlay must force MS_NODEV"
+        );
+
+        // Trigger copy-up on lower root-owned 0o4777 file via write-open:
+        // upper copy must have setid stripped and uid == 1000.
+        let (ovl_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/user_area/mnt/suid_bin",
+                OpenFlags::new(OpenFlags::O_RDWR),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                make_unpriv_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("open overlay suid_bin rw");
+        drop(ovl_fd);
+        let upper_copy = vfs
+            .lookup_using(
+                "/user_area/upper/suid_bin",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &make_unpriv_ctx(),
+            )
+            .expect("lookup copied-up upper file");
+        let up_stat = upper_copy.inode.stat().expect("stat upper copy");
+        assert_eq!(
+            up_stat.mode.perm & 0o6000,
+            0,
+            "unpriv overlay copy-up must strip setuid/setgid"
+        );
+        assert_eq!(
+            up_stat.uid, 1000,
+            "unpriv overlay copy-up must use caller uid"
+        );
+
+        // P2-12: OverlayFS unlink must purge XATTR_STORE entries for the unlinked inode.
+        let created = vfs
+            .create_using(
+                "/user_area/mnt/xattr_victim",
+                FileMode::regular(0o644),
+                make_unpriv_ctx(),
+            )
+            .expect("create xattr_victim");
+        let ovl_fs_id = created.fs_id();
+        let ovl_ino = created.ino();
+        crate::xattr::store_setxattr(ovl_fs_id, ovl_ino, "user.leakcheck", b"val", 0)
+            .expect("set xattr");
+        assert!(crate::xattr::store_getxattr(ovl_fs_id, ovl_ino, "user.leakcheck", None).is_ok());
+        drop(created);
+        vfs.unlink_using(
+            "/user_area/mnt/xattr_victim",
+            Some(false),
+            make_unpriv_ctx(),
+        )
+        .expect("unlink xattr_victim");
+        assert!(
+            crate::xattr::store_getxattr(ovl_fs_id, ovl_ino, "user.leakcheck", None).is_err(),
+            "unlink on OverlayFs must purge XATTR_STORE entries"
+        );
+    }
+
+    #[test]
+    fn batch10_dropped_caps_and_setfsuid_cannot_bypass_dac_chmod_chown() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+
+        vfs.create_trusted("/secret_dir", FileMode::directory(0o700))
+            .expect("mkdir");
+        vfs.create_trusted("/secret_dir/file", FileMode::regular(0o600))
+            .expect("create");
+        vfs.create_trusted("/world_dir", FileMode::directory(0o777))
+            .expect("mkdir world");
+        let secret_dir = vfs
+            .lookup_using(
+                "/secret_dir",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .expect("lookup secret_dir")
+            .inode;
+        let secret_file = vfs
+            .lookup_using(
+                "/secret_dir/file",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .expect("lookup secret_file")
+            .inode;
+        vfs.apply_chown_on_inode(&root_ctx, &secret_dir, 1000, 1000)
+            .expect("chown dir 1000");
+        vfs.apply_chown_on_inode(&root_ctx, &secret_file, 1000, 1000)
+            .expect("chown file 1000");
+
+        // Warm dcache/icache with uid 1000 first, then test uid 0 with cap_effective = 0.
+        assert!(vfs
+            .stat_using("/secret_dir/file", true, context_at(&vfs, "/", "/", 1000))
+            .is_ok());
+        let make_root_nocaps = || {
+            let mut ctx = context_at(&vfs, "/", "/", 0);
+            ctx.cap_effective = 0;
+            ctx
+        };
+        assert_eq!(
+            vfs.stat_using("/secret_dir/file", true, make_root_nocaps())
+                .err(),
+            Some(FsError::PermDenied),
+            "uid 0 with dropped DAC caps must not traverse 0700 dir owned by uid 1000"
+        );
+        let root_nocaps = make_root_nocaps();
+        assert_eq!(
+            vfs.apply_chmod_on_inode(&root_nocaps, &secret_file, 0o644)
+                .err(),
+            Some(FsError::NotPermitted),
+            "uid 0 with dropped CAP_FOWNER must not chmod uid 1000 file"
+        );
+        assert_eq!(
+            vfs.apply_chown_on_inode(&root_nocaps, &secret_file, 0, 0)
+                .err(),
+            Some(FsError::NotPermitted),
+            "uid 0 with dropped CAP_CHOWN must not chown uid 1000 file"
+        );
+
+        // euid=0 with setfsuid(1000)/setfsgid(1000) must create files owned by 1000.
+        let mut fsuid_ctx = context_at(&vfs, "/", "/world_dir", 0);
+        fsuid_ctx.fsuid = 1000;
+        fsuid_ctx.fsgid = 1000;
+        let created = vfs
+            .create_using("by_fsuid", FileMode::regular(0o644), fsuid_ctx)
+            .expect("create with fsuid=1000");
+        let st = created.stat().expect("stat");
+        assert_eq!((st.uid, st.gid), (1000, 1000));
+
+        // Round-2 P0: OPEN_PATH_CACHE populated by root (uid=0, full caps) must NOT
+        // allow euid=0 with dropped DAC caps or setfsuid(1000) to bypass 0700 parent dir!
+        vfs.create_trusted("/root_secret", FileMode::directory(0o700))
+            .expect("mkdir root_secret");
+        vfs.create_trusted("/root_secret/pub_file", FileMode::regular(0o644))
+            .expect("create pub_file");
+        let (warm_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/root_secret/pub_file",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("root warm OPEN_PATH_CACHE");
+        drop(warm_fd);
+        let mut root_setfsuid = context_at(&vfs, "/", "/", 0);
+        root_setfsuid.fsuid = 1000;
+        root_setfsuid.fsgid = 1000;
+        root_setfsuid.cap_effective = 0;
+        assert_eq!(
+            vfs.open_at_authorized_with_stat(
+                None,
+                "/root_secret/pub_file",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_setfsuid,
+                true,
+                |_, _, _| Ok(()),
+            )
+            .err(),
+            Some(FsError::PermDenied),
+            "OPEN_PATH_CACHE must not let setfsuid(1000)/dropped-caps root open /root_secret/pub_file"
+        );
+
+        // Round-2 P1: Sticky directory (owned by uid 2000) must deny unlink of
+        // uid 1000's file to uid==0 with dropped CAP_FOWNER.
+        vfs.create_trusted("/sticky_tmp", FileMode::directory(0o1777))
+            .expect("mkdir sticky_tmp");
+        let sticky_dir = vfs
+            .lookup_using(
+                "/sticky_tmp",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx,
+            )
+            .expect("lookup sticky_tmp")
+            .inode;
+        vfs.apply_chown_on_inode(&root_ctx, &sticky_dir, 2000, 2000)
+            .expect("chown sticky_tmp 2000");
+        let victim = vfs
+            .create_using(
+                "/sticky_tmp/owned_by_1000",
+                FileMode::regular(0o644),
+                context_at(&vfs, "/", "/", 1000),
+            )
+            .expect("create victim");
+        drop(victim);
+        assert_eq!(
+            vfs.unlink_using("/sticky_tmp/owned_by_1000", Some(false), make_root_nocaps())
+                .err(),
+            Some(FsError::PermDenied),
+            "uid==0 without CAP_FOWNER must not bypass sticky bit on /sticky_tmp"
+        );
+    }
+
+    #[test]
+    fn batch10_disconnected_bind_mount_cannot_escape_via_dotdot() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        const MS_BIND_T: u64 = 4096;
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+
+        for d in ["/host", "/host/jail", "/host/jail/sub", "/mnt", "/mnt/jail"] {
+            vfs.create_trusted(d, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+        vfs.create_trusted("/host/secret", FileMode::regular(0o644))
+            .expect("create secret");
+
+        let _ = &root_ctx;
+        // Bind-mount /host/jail -> /mnt/jail.
+        vfs.mount_syscall_with_context(
+            Some("/host/jail"),
+            "/mnt/jail",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(context_at(&vfs, "/", "/", 0)),
+        )
+        .expect("bind mount /host/jail -> /mnt/jail");
+
+        // Open a cwd/dirfd context inside /mnt/jail/sub, then move /host/jail/sub
+        // outside /host/jail on the underlying filesystem.
+        let jail_sub_ctx = context_at(&vfs, "/", "/mnt/jail/sub", 0);
+        vfs.rename_trusted("/host/jail/sub", "/host/escaped_sub", false)
+            .expect("move /host/jail/sub -> /host/escaped_sub");
+
+        // Stepping via `..` from the disconnected dir inside the bind mount must
+        // fail closed instead of escaping to `/host/secret`.
+        let escape = vfs.lookup_using(
+            "../secret",
+            ResolveFlags::empty(),
+            FinalLink::Follow,
+            &jail_sub_ctx,
+        );
+        assert!(
+            escape.is_err(),
+            "disconnected directory inside bind mount must NOT escape via `..`"
+        );
+    }
+
+    #[test]
+    fn batch10_single_file_bind_mount_protected_and_fast_open_sets_writecount() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        const MS_BIND_T: u64 = 4096;
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+
+        vfs.create_trusted("/mask_src", FileMode::regular(0o644))
+            .expect("create src");
+        vfs.create_trusted("/mask_dst", FileMode::regular(0o644))
+            .expect("create dst");
+
+        let _ = &root_ctx;
+        vfs.mount_syscall_with_context(
+            Some("/mask_src"),
+            "/mask_dst",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(context_at(&vfs, "/", "/", 0)),
+        )
+        .expect("single-file bind mount");
+
+        // P1-8: Unlinking or renaming a single-file bind mountpoint MUST return EBUSY.
+        assert_eq!(
+            vfs.unlink_using("/mask_dst", Some(false), context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::Busy),
+            "unlink on single-file bind mount must return EBUSY"
+        );
+        assert_eq!(
+            vfs.rename_using(
+                "/mask_dst",
+                "/mask_moved",
+                false,
+                context_at(&vfs, "/", "/", 0)
+            )
+            .err(),
+            Some(FsError::Busy),
+            "rename of single-file bind mount source must return EBUSY"
+        );
+
+        // P1-9: fast_open_create_abs with O_CREAT | O_RDWR must hold InodeWriteGuard
+        // so concurrent try_deny_write_access (execve) returns ETXTBSY (FsError::Busy).
+        lsm::init();
+        let seq = kernel_core::process::syscall_slow_event_seq();
+        let fd = vfs
+            .fast_open_create_abs(
+                "/fast_bin",
+                OpenFlags::O_CREAT | OpenFlags::O_RDWR,
+                0o755,
+                0o022,
+                0,
+                0,
+                seq,
+            )
+            .expect("fast_open_create_abs ok")
+            .expect("fast path taken");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        assert!(
+            fh.inode().try_deny_write_access().is_err(),
+            "writable FD from fast_open_create_abs must block try_deny_write_access (ETXTBSY)"
+        );
+        let inode_ref = Arc::clone(fh.inode());
+        drop(fd);
+        assert!(
+            inode_ref.try_deny_write_access().is_ok(),
+            "dropping fast_open_create_abs FD must release i_writecount"
         );
     }
 }

@@ -19425,8 +19425,7 @@ impl Ext2Inode {
 
         let mut offset = 0u64;
         let file_size = self.size.load(Ordering::Acquire);
-        let raw_guard = self.raw.read();
-        let raw = *raw_guard;
+        let raw = *self.raw.read();
         if raw.links_count == 0 {
             return Err(FsError::NotFound);
         }
@@ -23455,11 +23454,14 @@ impl Inode for Ext2Inode {
         self.fs_id
     }
 
+    fn is_disk_backed(&self) -> bool {
+        true
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
-        let raw_guard = self.raw.read();
-        let raw = *raw_guard;
+        let raw = *self.raw.read();
         let (mtime, ctime) = {
             let dirty = self.dirty.read();
             if dirty.ts_dirty {
@@ -23468,7 +23470,6 @@ impl Inode for Ext2Inode {
                 (raw.mtime, raw.ctime)
             }
         };
-        drop(raw_guard);
         let size = self.size.load(Ordering::Acquire);
         let (uid, gid) = raw.owner_ids(fs.superblock.read().creator_os);
 
@@ -23537,8 +23538,7 @@ impl Inode for Ext2Inode {
         }
 
         let file_size = self.size.load(Ordering::Acquire);
-        let raw_guard = self.raw.read();
-        let raw = *raw_guard;
+        let raw = *self.raw.read();
         if raw.links_count == 0 {
             return Ok(None);
         }

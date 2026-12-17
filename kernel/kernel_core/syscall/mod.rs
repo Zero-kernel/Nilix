@@ -4528,21 +4528,25 @@ fn try_dispatch_tier1_leaf(
             }
         }
         81 => {
-            let files_ptr = slot.files_table_ptr();
-            let fs_ptr = slot.fs_ctx_ptr();
-            let euid_egid = slot.euid_egid();
-            if !slot.verify_seqlock() {
-                return None;
-            }
-            match sys_fchdir_fast_on_cpu(
-                files_ptr,
-                fs_ptr,
-                arg0 as i32,
-                euid_egid as u32,
-                (euid_egid >> 32) as u32,
-            ) {
-                Some(r) => r,
-                None => sys_fchdir(arg0 as i32),
+            if slot.root_abs_fast() {
+                let files_ptr = slot.files_table_ptr();
+                let fs_ptr = slot.fs_ctx_ptr();
+                let euid_egid = slot.euid_egid();
+                if !slot.verify_seqlock() {
+                    return None;
+                }
+                match sys_fchdir_fast_on_cpu(
+                    files_ptr,
+                    fs_ptr,
+                    arg0 as i32,
+                    euid_egid as u32,
+                    (euid_egid >> 32) as u32,
+                ) {
+                    Some(r) => r,
+                    None => sys_fchdir(arg0 as i32),
+                }
+            } else {
+                sys_fchdir(arg0 as i32)
             }
         }
         136 => {
@@ -5020,7 +5024,7 @@ fn try_dispatch_tier1_leaf(
             let sgid = (suid_sgid >> 32) as u32;
             let r = match syscall_num {
                 91 => {
-                    if root_ns && groups_empty {
+                    if root_abs {
                         match sys_fchmod_fast_on_cpu(
                             files_ptr,
                             arg0 as i32,
@@ -5054,7 +5058,7 @@ fn try_dispatch_tier1_leaf(
                     }
                 }
                 93 => {
-                    if root_ns {
+                    if root_abs {
                         match sys_fchown_fast_on_cpu(
                             files_ptr,
                             arg0 as i32,
