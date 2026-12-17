@@ -252,6 +252,42 @@ impl WaitQueue {
         }
     }
 
+    /// Create a wait queue with pre-allocated admitted waiter capacity (trying
+    /// `preferred`, falling back to `1` under tight budget) so cold untimed
+    /// futex waits can arm via the zero-allocation fast path without a second
+    /// detached preparation round-trip.
+    pub fn try_new_with_capacity(
+        class: HeapClass,
+        preferred: usize,
+    ) -> Result<Self, AdmittedAllocError> {
+        let preferred = preferred.max(1);
+        let prepared =
+            match PreparedAdmittedDequeCapacity::<WaitQueueEntry>::try_new(class, preferred) {
+                Ok(p) => p,
+                Err(_) if preferred > 1 => {
+                    PreparedAdmittedDequeCapacity::<WaitQueueEntry>::try_new(class, 1)?
+                }
+                Err(err) => return Err(err),
+            };
+        let mut waiters = AdmittedDeque::new(class);
+        let retired = waiters
+            .install_prepared_deferred(prepared)
+            .expect("WaitQueue fresh deque prepared-capacity invariant");
+        drop(retired);
+        Ok(WaitQueue {
+            waiters: Mutex::new(waiters),
+            closed: AtomicBool::new(false),
+            wait_generation: AtomicU64::new(0),
+            queued_len: AtomicUsize::new(0),
+            arming: AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiters_capacity_for_test(&self) -> usize {
+        self.waiters.lock().capacity()
+    }
+
     /// Lock-free check for whether any waiter is queued or arming on this queue.
     /// Safe without an extra fence when the caller holds the condition lock
     /// (e.g., `Pipe::inner`) that serializes `try_prepare_to_wait_with_capacity`.
