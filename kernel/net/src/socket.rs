@@ -2237,6 +2237,7 @@ enum TimerCleanupKind {
 
 struct KeepaliveWork {
     sock: SocketArc,
+    tcb_waiters: WaitQueueArc,
     target: KeepaliveTarget,
     packet: WirePacket,
     net_ns_id: u64,
@@ -12742,6 +12743,12 @@ impl SocketTable {
                 }
             }
         } else if let Some(sock) = self.remove_socket(socket_id) {
+            #[cfg(feature = "conntrack")]
+            let close_ct = if sock.proto == SocketProtocol::Tcp {
+                self.capture_ipv4_ct_close_token(&sock)
+            } else {
+                None
+            };
             // DEADLOCK FIX (found in J2-6 convergence audit, PE-06): the removal now
             // goes through remove_socket() so the `sockets` write guard is dropped
             // BEFORE this body. In edition 2021 a temporary in an `if let` scrutinee
@@ -12905,6 +12912,10 @@ impl SocketTable {
             // pointer-gated; this final object-local scrub is allocation-free.
             if sock.proto == SocketProtocol::Tcp {
                 self.cleanup_tcp_connection(&sock);
+            }
+            #[cfg(feature = "conntrack")]
+            if let Some((key, token)) = close_ct {
+                let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
             }
             *sock.meta.lock() = SocketMeta::new();
             sock.clear_listen_state();
@@ -18554,6 +18565,9 @@ impl SocketTable {
         let Some(tcp_state) = guard.as_mut() else {
             return outcome != KeepaliveSendOutcome::TransientFailure;
         };
+        if !Arc::ptr_eq(&tcp_state.state_waiters, &work.tcb_waiters) {
+            return outcome != KeepaliveSendOutcome::TransientFailure;
+        }
         tcp_state.control.keepalive_probe_in_flight = false;
         let advance_probe = matches!(
             outcome,
@@ -19702,6 +19716,7 @@ impl SocketTable {
                                         &mut keepalive_probes,
                                         KeepaliveWork {
                                             sock: sock.clone(),
+                                            tcb_waiters: tcp_state.state_waiters.clone(),
                                             target,
                                             packet: probe,
                                             net_ns_id: sock.net_ns_id.0,
@@ -24180,6 +24195,7 @@ mod tests {
         assert!(!table.finish_keepalive_with_queue(
             KeepaliveWork {
                 sock: keepalive_sock.clone(),
+                tcb_waiters: keepalive_sock.tcp_waiters().expect("keepalive waiters"),
                 target: KeepaliveTarget::V4(remote_ip),
                 packet: WirePacket::try_copy_from_slice(&[0xcc; 20])
                     .expect("keepalive work packet admission"),
@@ -24277,6 +24293,7 @@ mod tests {
         assert!(table.finish_keepalive_with_queue(
             KeepaliveWork {
                 sock: keepalive_sock.clone(),
+                tcb_waiters: keepalive_sock.tcp_waiters().expect("keepalive waiters"),
                 target: KeepaliveTarget::V4(remote_ip),
                 packet: WirePacket::try_copy_from_slice(&[0xee; 20])
                     .expect("keepalive ACK-race work packet admission"),
@@ -28966,7 +28983,115 @@ mod tests {
                 "closing listener must retire unaccepted child's Established conntrack flow"
             );
             ct.drain_ns(ns_lc.0);
+
+            // 11. Closing an Established IPv4 socket when FIN allocation fails must
+            //     still retire its tracked Established conntrack flow to TimeWait.
+            let ns_fin_oom = NamespaceId(7487);
+            ct.drain_ns(ns_fin_oom.0);
+            let fin_sock = table
+                .create_tcp_socket(test_label(), ns_fin_oom)
+                .expect("create fin-oom sock");
+            let peer_oom = Ipv4Addr([10, 0, 12, 2]);
+            fin_sock.bind_local(lip, 43_007);
+            fin_sock.set_remote(peer_oom, 443);
+            let mut ft = TcpControlBlock::new_client(lip, 43_007, peer_oom, 443, 1_500);
+            ft.state = TcpState::Established;
+            fin_sock.attach_tcp(ft).expect("attach fin-oom tcb");
+            let (fkey, _) =
+                FlowKey::from_packet(ns_fin_oom.0, IPPROTO_TCP, lip, peer_oom, 43_007, 443);
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_fin_oom.0,
+                    IPPROTO_TCP,
+                    lip,
+                    peer_oom,
+                    43_007,
+                    443,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns_fin_oom.0,
+                IPPROTO_TCP,
+                peer_oom,
+                lip,
+                443,
+                43_007,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_fin_oom.0,
+                    IPPROTO_TCP,
+                    lip,
+                    peer_oom,
+                    43_007,
+                    443,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(ct.tcp_close_token(&fkey).is_some());
+            WirePacket::fail_next_admission_for_test();
+            table.close(fin_sock.id);
+            assert_eq!(
+                ct.lookup(&fkey).map(|e| e.state),
+                Some(CtProtoState::Tcp(TcpCtState::TimeWait)),
+                "FIN-OOM close fallback must retire Established conntrack flow to TimeWait"
+            );
+            ct.drain_ns(ns_fin_oom.0);
         }
+
+        // 12. Stale keepalive probe completion from a replaced TCB must NOT modify the
+        //     new TCB's probe counters even if ACK generations numerically match.
+        let gen_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create gen sock");
+        let mut old_tcb = TcpControlBlock::new_client(lip, 43_008, rip, 443, 1_600);
+        old_tcb.state = TcpState::Established;
+        old_tcb.keepalive_enabled = true;
+        old_tcb.keepalive_probe_in_flight = true;
+        gen_sock.attach_tcp(old_tcb).expect("attach old tcb");
+        let old_waiters = gen_sock.tcp_waiters().expect("old waiters");
+        // Replace with a fresh TCB having identical (0, 0) ACK generations.
+        let mut new_tcb = TcpControlBlock::new_client(lip, 43_008, rip, 443, 2_600);
+        new_tcb.state = TcpState::Established;
+        new_tcb.keepalive_enabled = true;
+        new_tcb.keepalive_probes_sent = 0;
+        new_tcb.keepalive_probe_in_flight = true;
+        gen_sock.attach_tcp(new_tcb).expect("attach new tcb");
+        assert!(table.finish_keepalive_with_queue(
+            KeepaliveWork {
+                sock: gen_sock.clone(),
+                tcb_waiters: old_waiters,
+                target: KeepaliveTarget::V4(rip),
+                packet: WirePacket::try_copy_from_slice(&[0xaa; 20]).expect("probe pkt"),
+                net_ns_id: ns_u.0,
+                ack_generation: 0,
+                keepalive_ack_generation: 0,
+                sent_at_ms: 50_000,
+            },
+            |_, _, _| true,
+        ));
+        {
+            let guard = gen_sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("new tcb").control;
+            assert_eq!(
+                ctl.keepalive_probes_sent, 0,
+                "stale KeepaliveWork must not increment new TCB probe counter"
+            );
+            assert!(
+                ctl.keepalive_probe_in_flight,
+                "stale KeepaliveWork must not clear new TCB in-flight flag"
+            );
+        }
+        table.close(gen_sock.id);
     }
 
     #[test]
