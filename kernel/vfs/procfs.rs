@@ -1430,7 +1430,11 @@ impl Inode for ProcPidIdMapInode {
         // generic VFS DAC check does not reject a valid parent; write_at still
         // repeats the authoritative relationship and namespace checks.
         let creator_write = id_map_parent_still_authorized(&self.identity, &process);
-        let mode = if creator_write || kernel_core::current_is_host_root() {
+        let req_cap = match self.kind {
+            IdMapKind::Uid => kernel_core::process::CAP_SETUID,
+            IdMapKind::Gid => kernel_core::process::CAP_SETGID,
+        };
+        let mode = if creator_write || kernel_core::process::current_has_root_cap(req_cap) {
             0o666
         } else {
             0o644
@@ -4264,7 +4268,9 @@ impl Inode for ProcPidSetgroupsInode {
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
         let creator_write = id_map_parent_still_authorized(&self.identity, &process);
-        let mode = if creator_write || kernel_core::current_is_host_root() {
+        let mode = if creator_write
+            || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID)
+        {
             0o666
         } else {
             0o644
@@ -4303,9 +4309,10 @@ impl Inode for ProcPidSetgroupsInode {
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
         let denied = {
             let p = process.lock();
-            p.try_credentials_read()
-                .map(|c| c.setgroups_denied)
-                .unwrap_or(false)
+            p.user_ns.is_setgroups_denied()
+                || p.try_credentials_read()
+                    .map(|c| c.setgroups_denied)
+                    .unwrap_or(false)
         };
         let content = if denied { "deny\n" } else { "allow\n" };
         read_from_content(content, offset, buf)
@@ -4320,22 +4327,34 @@ impl Inode for ProcPidSetgroupsInode {
         let caller = get_current_pid();
         let authorized = caller == self.identity.pid
             || id_map_parent_still_authorized(&self.identity, &process)
-            || kernel_core::current_is_host_root();
+            || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID);
         if !authorized {
             return Err(FsError::PermDenied);
         }
         let text = core::str::from_utf8(data)
             .map_err(|_| FsError::Invalid)?
             .trim();
-        let creds = process.lock().shared_credentials();
+        let (creds, target_user_ns) = {
+            let p = process.lock();
+            (p.shared_credentials(), p.user_ns.clone())
+        };
         match text {
             "deny" => {
+                // Linux user_namespaces(7): in a non-root user namespace, writing
+                // "deny" after gid_map has already been set (without prior deny) returns EPERM.
+                if !target_user_ns.is_root()
+                    && target_user_ns.gid_map_is_set()
+                    && !target_user_ns.is_setgroups_denied()
+                {
+                    return Err(FsError::PermDenied);
+                }
                 kernel_core::process::set_process_setgroups_denied(self.identity.pid as usize)
                     .map_err(|_| FsError::PermDenied)?;
                 Ok(data.len())
             }
             "allow" => {
-                let denied = creds.try_read().ok_or(FsError::Busy)?.setgroups_denied;
+                let denied = creds.try_read().ok_or(FsError::Busy)?.setgroups_denied
+                    || target_user_ns.is_setgroups_denied();
                 if denied {
                     // Sticky once denied, matching Linux user_namespaces(7).
                     return Err(FsError::PermDenied);
@@ -9184,7 +9203,8 @@ fn id_map_parent_still_authorized(identity: &ProcIdentity, target: &BoundProcess
 fn validate_proc_identity_for_id_map(identity: &ProcIdentity) -> Option<BoundProcess> {
     let process = validate_proc_identity_binding(identity)?;
     if can_access_process(identity.pid, &process)
-        || kernel_core::current_is_host_root()
+        || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETUID)
+        || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID)
         || id_map_parent_still_authorized(identity, &process)
     {
         Some(process)
@@ -9208,18 +9228,27 @@ fn current_id_map_writer_snapshot(
             .cloned()
             .ok_or(FsError::PermDenied)?
     };
-    let (caller_user_ns, caller_euid, caller_egid) = {
+    let req_cap = match kind {
+        IdMapKind::Uid => kernel_core::process::CAP_SETUID,
+        IdMapKind::Gid => kernel_core::process::CAP_SETGID,
+    };
+    let (caller_user_ns, caller_euid, caller_egid, caller_has_cap) = {
         let caller_guard = caller.lock();
         let creds = caller_guard.try_credentials_read().ok_or(FsError::Busy)?;
-        (caller_guard.user_ns.clone(), creds.euid, creds.egid)
+        (
+            caller_guard.user_ns.clone(),
+            creds.euid,
+            creds.egid,
+            creds.has_cap(req_cap),
+        )
     };
     let caller_id = match kind {
         IdMapKind::Uid => caller_euid,
         IdMapKind::Gid => caller_egid,
     };
-    // Host-root status is derived from the same namespace/credential snapshot,
-    // avoiding a second PID-table lookup that could observe a recycled slot.
-    let caller_is_host_root = caller_user_ns.map_uid_from_ns(caller_euid) == Some(0);
+    // Host-root privilege requires root user namespace plus CAP_SETUID/CAP_SETGID
+    // from the same snapshot (never bare euid == 0).
+    let caller_is_host_root = caller_user_ns.is_root() && caller_has_cap;
     Ok((caller_user_ns, caller_id, caller_is_host_root))
 }
 
@@ -10928,7 +10957,15 @@ mod id_map_tests {
         assert_eq!(&rendered[..rendered_len], uid_text);
 
         let gid_text = b"0 65534 1\n";
+        // CVE-2014-8989: unprivileged gid_map write must fail until /proc/<pid>/setgroups
+        // is set to "deny".
+        assert_eq!(gid_map.write_at(0, gid_text), Err(FsError::PermDenied));
+        let setgroups = fs
+            .lookup(&target_dir, "setgroups")
+            .expect("setgroups lookup for direct parent");
+        assert_eq!(setgroups.write_at(0, b"deny\n"), Ok(5));
         assert_eq!(gid_map.write_at(0, gid_text), Ok(gid_text.len()));
+        drop(setgroups);
 
         // A same-UID process is allowed to inspect an already-mapped file, but
         // it is not the target's creator and must not gain write authority.

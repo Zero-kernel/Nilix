@@ -283,6 +283,12 @@ pub struct UserNamespace {
     /// Flag indicating GID map has been written (single-write semantics).
     gid_map_set: AtomicBool,
 
+    /// Sticky `/proc/<pid>/setgroups` = `"deny"` latch (CVE-2014-8989).
+    /// Required before an unprivileged caller (without `CAP_SETGID` in parent)
+    /// may write `gid_map`, and once latched permanently denies `setgroups(2)`
+    /// for all tasks in this user namespace.
+    setgroups_denied: AtomicBool,
+
     _count_permit: Option<NamespaceCountPermit>,
 
     /// Exact heap charge for the namespace Arc allocation.
@@ -317,6 +323,7 @@ impl UserNamespace {
             // Root mapping is implicitly fixed (identity)
             uid_map_set: AtomicBool::new(true),
             gid_map_set: AtomicBool::new(true),
+            setgroups_denied: AtomicBool::new(false),
             _count_permit: None,
             _arc_heap_charge: None,
         }
@@ -378,6 +385,7 @@ impl UserNamespace {
                 // Child starts with unset mappings
                 uid_map_set: AtomicBool::new(false),
                 gid_map_set: AtomicBool::new(false),
+                setgroups_denied: AtomicBool::new(parent.is_setgroups_denied()),
                 _count_permit: Some(count_permit),
                 _arc_heap_charge: None,
             })
@@ -473,6 +481,30 @@ impl UserNamespace {
     #[inline]
     pub fn gid_map_is_set(&self) -> bool {
         self.gid_map_set.load(Ordering::Acquire)
+    }
+
+    /// Latch `setgroups = "deny"` on this user namespace (sticky, Linux
+    /// `user_namespaces(7)` / CVE-2014-8989). Returns `true` if this call
+    /// transitioned the state from allowed to denied.
+    #[inline]
+    pub fn set_setgroups_denied(&self) -> bool {
+        !self.setgroups_denied.swap(true, Ordering::AcqRel)
+    }
+
+    /// Return `true` iff `setgroups` has been permanently denied for this
+    /// user namespace or any of its ancestors.
+    pub fn is_setgroups_denied(&self) -> bool {
+        if self.setgroups_denied.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut cur = self.parent.as_ref();
+        while let Some(ns) = cur {
+            if ns.setgroups_denied.load(Ordering::Acquire) {
+                return true;
+            }
+            cur = ns.parent.as_ref();
+        }
+        false
     }
 
     /// Translate a host UID into this namespace's UID.
@@ -720,14 +752,14 @@ impl UserNamespace {
         // implementation had exactly that flaw).
         let caller_pid = crate::process::current_pid().ok_or(UserNsError::PermissionDenied)?;
         let caller = {
-            let table = crate::process::PROCESS_TABLE.lock();
+            let table = crate::process::PROCESS_TABLE.read();
             table
                 .get(caller_pid)
                 .and_then(|slot| slot.as_ref())
                 .cloned()
                 .ok_or(UserNsError::PermissionDenied)?
         };
-        let (caller_user_ns, caller_euid, caller_egid) = {
+        let (caller_user_ns, caller_euid, caller_egid, has_required_cap) = {
             let caller_guard = caller.lock();
             if matches!(
                 caller_guard.state,
@@ -738,14 +770,26 @@ impl UserNamespace {
             let creds = caller_guard
                 .try_credentials_read()
                 .ok_or(UserNsError::PermissionDenied)?;
-            (caller_guard.user_ns.clone(), creds.euid, creds.egid)
+            let req_cap = match kind {
+                MappingKind::Uid => crate::process::CAP_SETUID,
+                MappingKind::Gid => crate::process::CAP_SETGID,
+            };
+            (
+                caller_guard.user_ns.clone(),
+                creds.euid,
+                creds.egid,
+                creds.has_cap(req_cap),
+            )
         };
         let caller_id = match kind {
             MappingKind::Uid => caller_euid,
             MappingKind::Gid => caller_egid,
         };
-        let caller_is_namespace_root = caller_euid == 0;
-        let caller_is_host_root = caller_user_ns.map_uid_from_ns(caller_euid) == Some(0);
+        // Linux `new_idmap_permitted`: arbitrary ID mappings require explicit
+        // `CAP_SETUID`/`CAP_SETGID` in the parent (or root) user namespace,
+        // never bare `euid == 0`.
+        let caller_is_namespace_root = has_required_cap;
+        let caller_is_host_root = caller_user_ns.is_root() && has_required_cap;
         self.ensure_parent_mapping_allowed(
             mappings,
             kind,
@@ -782,6 +826,13 @@ impl UserNamespace {
         }
 
         if !caller_is_host_root && !caller_is_namespace_root {
+            // CVE-2014-8989: an unprivileged writer (lacking `CAP_SETGID` in
+            // the parent namespace) MUST write `"deny"` to `/proc/<pid>/setgroups`
+            // before publishing `gid_map`, preventing supplementary-group drop
+            // bypasses on negative-group ACLs.
+            if matches!(kind, MappingKind::Gid) && !self.is_setgroups_denied() {
+                return Err(UserNsError::PermissionDenied);
+            }
             // A non-root writer may only map its own parent-namespace ID to a
             // single namespace ID.  This is the unprivileged user-namespace
             // rule and also prevents arbitrary range grants by a same-UID
@@ -1404,5 +1455,44 @@ mod tests {
             1005,
             1,
         ));
+    }
+
+    #[test]
+    fn batch11a_cve_2014_8989_requires_setgroups_deny_for_unpriv_gid_map() {
+        mm::publish_heap_budgets();
+        let root = root_user_namespace();
+        let child = UserNamespace::new_child(root.clone()).expect("child user_ns");
+        let self_map = vec![UidGidMapping {
+            ns_id: 0,
+            host_id: 1000,
+            count: 1,
+        }];
+        // Unprivileged caller (not host root, not ns CAP_SETGID) MUST be denied
+        // gid_map until setgroups is denied on the child namespace.
+        assert_eq!(
+            child.set_gid_map_from_parent(self_map.clone(), &root, 1000, false, false),
+            Err(UserNsError::PermissionDenied)
+        );
+        assert!(!child.gid_map_is_set());
+
+        // Pre-existing nested grandchild MUST observe ancestor setgroups_denied
+        // immediately when parent latches it, and post-deny grandchildren inherit it.
+        let grandchild_before =
+            UserNamespace::new_child(child.clone()).expect("grandchild before deny");
+        assert!(!grandchild_before.is_setgroups_denied());
+
+        // Once setgroups = "deny" is latched, single-extent self gid_map succeeds.
+        assert!(child.set_setgroups_denied());
+        assert!(!child.set_setgroups_denied());
+        assert!(child.is_setgroups_denied());
+        assert!(grandchild_before.is_setgroups_denied());
+        let grandchild_after =
+            UserNamespace::new_child(child.clone()).expect("grandchild after deny");
+        assert!(grandchild_after.is_setgroups_denied());
+        assert_eq!(
+            child.set_gid_map_from_parent(self_map, &root, 1000, false, false),
+            Ok(())
+        );
+        assert!(child.gid_map_is_set());
     }
 }

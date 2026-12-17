@@ -13138,7 +13138,7 @@ pub fn reserve_child_slot(ppid: ProcessId) -> Result<(), ProcessCreateError> {
     if ppid == 0 {
         return Ok(());
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     if let Some(Some(parent_arc)) = table.get(ppid) {
         let mut parent = parent_arc.lock();
         let needed_capacity = parent.children.len() + parent.children_reserved + 1;
@@ -13163,7 +13163,7 @@ pub fn commit_child_slot(ppid: ProcessId, child_pid: ProcessId) {
     if ppid == 0 {
         return;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     if let Some(Some(parent_arc)) = table.get(ppid) {
         let mut parent = parent_arc.lock();
         if parent.children_reserved > 0 {
@@ -13181,7 +13181,7 @@ pub fn cancel_child_slot(ppid: ProcessId) {
     if ppid == 0 {
         return;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     if let Some(Some(parent_arc)) = table.get(ppid) {
         let mut parent = parent_arc.lock();
         if parent.children_reserved > 0 {
@@ -14879,7 +14879,7 @@ pub fn cpu_sched_counters(cpu: usize) -> (u64, u64) {
 /// Returns the count of active threads in the thread group identified by tgid.
 /// Used to detect multi-threaded processes for seccomp TSYNC enforcement.
 pub fn thread_group_size(tgid: ProcessId) -> usize {
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     table
         .iter()
         .filter(|slot| {
@@ -14902,7 +14902,7 @@ pub fn collect_thread_group_siblings(
     tgid: ProcessId,
     exclude_pid: ProcessId,
 ) -> Result<mm::AdmittedVec<ProcessArc>, ()> {
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     let mut siblings = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     for slot in table.iter() {
         if let Some(p_arc) = slot {
@@ -14927,7 +14927,7 @@ pub fn any_live_process_uses_session_keyring(session_serial: i32, exclude_pid: P
     if session_serial <= 0 {
         return false;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     for slot in table.iter() {
         if let Some(p_arc) = slot {
             let p = p_arc.lock();
@@ -14961,7 +14961,7 @@ pub fn address_space_share_count(memory_space: usize) -> usize {
     if memory_space == 0 {
         return 0;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     table
         .iter()
         .filter(|slot| {
@@ -14987,7 +14987,7 @@ pub(crate) fn find_live_process_by_memory_space_and_mm(
     if memory_space == 0 {
         return None;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     for slot in table.iter().flatten() {
         let proc = slot.lock();
         if proc.state != ProcessState::Terminated
@@ -15008,7 +15008,7 @@ pub(crate) fn find_live_process_by_memory_space(memory_space: usize) -> Option<P
     if memory_space == 0 {
         return None;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     for slot in table.iter().flatten() {
         let matched = slot.try_lock().is_some_and(|proc| {
             !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -15035,7 +15035,7 @@ pub(crate) fn mm_has_clear_child_tid_on_range(mm: &Arc<MmLock>, start: usize, en
     if start >= end {
         return false;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     for slot in table.iter().flatten() {
         let proc = slot.lock();
         if proc.state != ProcessState::Terminated && Arc::ptr_eq(&proc.mm, mm) {
@@ -15058,7 +15058,7 @@ pub(crate) fn mm_has_clear_child_tid_on_range(mm: &Arc<MmLock>, start: usize, en
 pub(crate) fn find_next_live_user_process(
     after_pid: Option<ProcessId>,
 ) -> Option<(ProcessId, ProcessArc)> {
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     let start_idx = after_pid.map_or(1, |p| p.saturating_add(1));
     for (idx, slot) in table.iter().enumerate().skip(start_idx) {
         if let Some(proc_arc) = slot {
@@ -15084,7 +15084,7 @@ pub(crate) fn address_space_foreign_sharers(
     if memory_space == 0 {
         return 0;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     table
         .iter()
         .flatten()
@@ -18107,7 +18107,7 @@ pub fn syscall_entry_prepare(
                 c.cap_permitted,
                 c.cap_inheritable,
                 c.supplementary_groups.is_empty(),
-                !c.setgroups_denied,
+                !c.setgroups_denied && !proc.user_ns.is_setgroups_denied(),
                 c.fsuid == c.euid,
                 c.fsgid == c.egid,
             )),
@@ -20485,17 +20485,11 @@ pub fn current_euid() -> Option<u32> {
 /// 未映射的 UID 返回 None。65534 是有效的 host UID，不能用作授权哨兵。
 pub fn current_host_euid() -> Option<u32> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-
-    let ns_euid = proc.credentials.try_read()?.euid;
-    let user_ns = proc.user_ns.clone();
-    // Drop locks before calling into user_ns to avoid holding PROCESS_TABLE
-    // across the uid_map read lock.
-    drop(proc);
-    drop(table);
-
+    let (ns_euid, user_ns) = with_process_ref(pid, |slot| {
+        let proc = slot.lock();
+        let ns_euid = proc.credentials.try_read()?.euid;
+        Some((ns_euid, proc.user_ns.clone()))
+    })??;
     user_ns.map_uid_from_ns(ns_euid)
 }
 
@@ -20562,7 +20556,7 @@ pub(crate) fn clear_session_ctty(sid: ProcessId, expected_ctty: u64) {
     if sid == 0 || expected_ctty == ThreadGroup::CTTY_NONE {
         return;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     for slot in table.iter().flatten() {
         let proc = slot.lock();
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
@@ -20817,16 +20811,11 @@ pub fn current_host_egid() -> Option<u32> {
     const OVERFLOW_GID: u32 = 65534;
 
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-
-    let ns_egid = proc.credentials.try_read()?.egid;
-    let user_ns = proc.user_ns.clone();
-    // Drop locks before calling into user_ns to avoid holding PROCESS_TABLE
-    // across the gid_map read lock.
-    drop(proc);
-    drop(table);
+    let (ns_egid, user_ns) = with_process_ref(pid, |slot| {
+        let proc = slot.lock();
+        let ns_egid = proc.credentials.try_read()?.egid;
+        Some((ns_egid, proc.user_ns.clone()))
+    })??;
 
     Some(user_ns.map_gid_from_ns(ns_egid).unwrap_or(OVERFLOW_GID))
 }
@@ -20837,10 +20826,7 @@ pub fn current_host_egid() -> Option<u32> {
 /// namespace-aware path resolution.
 pub fn current_mount_ns() -> Option<Arc<crate::mount_namespace::MountNamespace>> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.mount_ns.clone())
+    with_process_ref(pid, |process| process.lock().mount_ns.clone())
 }
 
 /// 获取当前进程的IPC命名空间
@@ -20849,28 +20835,19 @@ pub fn current_mount_ns() -> Option<Arc<crate::mount_namespace::MountNamespace>>
 /// System V IPC resources (message queues, semaphores, shared memory).
 pub fn current_ipc_ns() -> Option<Arc<crate::ipc_namespace::IpcNamespace>> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.ipc_ns.clone())
+    with_process_ref(pid, |process| process.lock().ipc_ns.clone())
 }
 
 /// Returns the current process's UTS namespace.
 pub fn current_uts_ns() -> Option<Arc<crate::uts_namespace::UtsNamespace>> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.uts_ns.clone())
+    with_process_ref(pid, |process| process.lock().uts_ns.clone())
 }
 
 /// Returns the current process's cgroup namespace.
 pub fn current_cgroup_ns() -> Option<Arc<crate::cgroup_namespace::CgroupNamespace>> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.cgroup_ns.clone())
+    with_process_ref(pid, |process| process.lock().cgroup_ns.clone())
 }
 
 /// Returns the current process's time namespace.
@@ -20890,10 +20867,7 @@ pub fn current_process_has_timens_offsets() -> bool {
 /// network devices, sockets, and routing tables.
 pub fn current_net_ns() -> Option<Arc<crate::net_namespace::NetNamespace>> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.net_ns.clone())
+    with_process_ref(pid, |process| process.lock().net_ns.clone())
 }
 
 /// 获取当前进程的 IPC 命名空间 ID
@@ -20921,10 +20895,7 @@ pub fn current_net_ns_id() -> Option<cap::NamespaceId> {
 #[inline]
 pub fn current_cgroup_id() -> Option<crate::cgroup::CgroupId> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.cgroup_id)
+    with_process_ref(pid, |process| process.lock().cgroup_id)
 }
 
 /// 获取当前进程的附属组列表
@@ -21036,18 +21007,27 @@ pub const NGROUPS_MAX: usize = 256;
 /// Mark `/proc/<pid>/setgroups` as `"deny"` (sticky, Linux user_namespaces(7)).
 pub fn set_process_setgroups_denied(pid: ProcessId) -> Result<(), CredentialsError> {
     let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
-    let credentials = {
+    let (credentials, user_ns) = {
         let proc = process.lock();
-        Arc::clone(&proc.credentials)
+        (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
-    credentials.mutate(|creds| {
+    let ns_changed = if !user_ns.is_root() {
+        user_ns.set_setgroups_denied()
+    } else {
+        false
+    };
+    let res = credentials.mutate(|creds| {
         if creds.setgroups_denied {
             Ok(CredentialMutation::Unchanged(()))
         } else {
             creds.setgroups_denied = true;
             Ok(CredentialMutation::Changed(()))
         }
-    })
+    });
+    if ns_changed {
+        bump_syscall_slow_event_seq();
+    }
+    res
 }
 
 pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), CredentialsError> {
@@ -21056,12 +21036,12 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
     }
     let pid = current_pid().ok_or(CredentialsError::NoCurrentProcess)?;
     let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
-    let credentials = {
+    let (credentials, user_ns) = {
         let proc = process.lock();
-        Arc::clone(&proc.credentials)
+        (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     let old = credentials.mutate(|creds| {
-        if creds.setgroups_denied || !creds.has_cap(CAP_SETGID) {
+        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -21088,23 +21068,16 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
 ///
 /// # Security
 ///
-/// 只有 root 进程 (euid == 0) 可以添加附属组。
-/// 非特权进程调用此函数将静默失败（返回 None）。
-///
-/// # Arguments
-/// * `gid` - 要添加的组ID
-///
-/// # Returns
-/// 成功返回 Some(())，没有当前进程或权限不足返回 None
+/// 需要持有 `CAP_SETGID` 且未设置 `setgroups_denied`。
 pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
     let pid = current_pid().ok_or(CredentialsError::NoCurrentProcess)?;
     let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
-    let credentials = {
+    let (credentials, user_ns) = {
         let proc = process.lock();
-        Arc::clone(&proc.credentials)
+        (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.euid != 0 {
+        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -26010,7 +25983,7 @@ pub(crate) fn wake_group_child_waiters(group: &Arc<ThreadGroup>, child_pid: Proc
         return false;
     }
     let mut woke = false;
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     let now_tick = crate::get_ticks();
     for slot in table.iter() {
         let Some(arc) = slot else {
@@ -26044,7 +26017,7 @@ pub fn select_process_directed_target(pid: ProcessId, bit: u64) -> ProcessId {
     };
     drop(process);
 
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     select_process_directed_target_locked(&table, pid, &group, bit)
 }
 
@@ -26116,7 +26089,7 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
     };
     drop(process);
 
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
     let mut kick = false;
     for (member, slot) in table.iter().enumerate() {
         if member == pid {
@@ -26162,7 +26135,7 @@ pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) 
     }
     let mut kick = false;
     {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         let now_tick = crate::get_ticks();
         for (member, slot) in table.iter().enumerate() {
             if member == pid {

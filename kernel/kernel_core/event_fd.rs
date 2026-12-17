@@ -1223,7 +1223,14 @@ pub fn close_timerfd(id: u64) {
     drop(tfd);
 }
 
+/// Serializes `NEXT_TIMERFD_EXPIRY_NS` recomputation & publication across
+/// concurrent `timerfd_settime`, `close_timerfd`, and `drain_deferred_timerfds`
+/// so a stale table scan can never overwrite a newly armed shorter deadline.
+/// Lock order: `TIMERFD_EXPIRY_LOCK` -> `TIMERFD_TABLE` -> `TimerFdInstance::inner`.
+static TIMERFD_EXPIRY_LOCK: Mutex<()> = Mutex::new(());
+
 fn recompute_next_timerfd_expiry() {
+    let _expiry_guard = TIMERFD_EXPIRY_LOCK.lock();
     let mut earliest = u64::MAX;
     let table = TIMERFD_TABLE.read();
     for tfd in table.values() {
@@ -1275,6 +1282,7 @@ pub fn drain_deferred_timerfds() {
     let mut earliest = u64::MAX;
 
     {
+        let _expiry_guard = TIMERFD_EXPIRY_LOCK.lock();
         let table = TIMERFD_TABLE.read();
         for (&id, tfd) in table.iter() {
             let mut g = tfd.inner.lock();
@@ -1291,8 +1299,8 @@ pub fn drain_deferred_timerfds() {
                 }
             }
         }
+        NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
     }
-    NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
 
     for &id in &fired_ids[..fired_len] {
         if let Some(tfd) = get_timerfd(id) {
@@ -1712,6 +1720,7 @@ impl SignalFdInstance {
                 if more_matching {
                     self.bump_notify_seq();
                     self.wait_q.wake_one();
+                    wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
                 }
                 return Ok(total_bytes);
             }

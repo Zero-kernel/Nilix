@@ -790,7 +790,7 @@ pub fn rcu_read_unlock() {
         // This ensures we see the latest epoch value and don't store a stale epoch
         // that could cause synchronize_rcu() to block indefinitely.
         let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
-        per_cpu.rcu_epoch.store(epoch, Ordering::Release);
+        per_cpu.rcu_epoch.fetch_max(epoch, Ordering::Release);
     }
 
     // Compiler fence ensures all per-CPU operations complete before re-enabling.
@@ -826,7 +826,7 @@ pub fn rcu_quiescent_state() {
         // in synchronize_rcu(). This prevents storing a stale epoch value that
         // could cause grace period detection to fail.
         let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
-        current_cpu().rcu_epoch.store(epoch, Ordering::Release);
+        current_cpu().rcu_epoch.fetch_max(epoch, Ordering::Release);
     }
 }
 
@@ -853,7 +853,7 @@ pub unsafe fn rcu_quiescent_state_force() {
     // Use Acquire ordering to pair with SeqCst increment in synchronize_rcu().
     // This prevents storing a stale epoch that would stall grace periods.
     let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
-    current_cpu().rcu_epoch.store(epoch, Ordering::Release);
+    current_cpu().rcu_epoch.fetch_max(epoch, Ordering::Release);
 }
 
 // ============================================================================
