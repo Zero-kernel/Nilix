@@ -693,6 +693,15 @@ jobs:
               --out "${sign_tmp}/derived.pub"
             cmp -s "$installed_pub" "${sign_tmp}/derived.pub"
 
+            # For draft releases, enforce index expiry before publishing so an expired
+            # draft can never be promoted via `--draft=false`. Already-published releases
+            # retain `--ignore-expiry` for byte-identical retries of historical assets.
+            release_is_draft="$(jq -r '.isDraft // true' <<<"$release_json")"
+            verify_expiry_args=()
+            if [[ "$release_is_draft" == "false" ]]; then
+              verify_expiry_args=(--ignore-expiry)
+            fi
+
             reused_existing=0
             mkdir -p "${sign_tmp}/existing"
             has_idx="$(jq '[.assets[] | select(.name == "channel-rolling-index.json")] | length' <<<"$release_json")"
@@ -717,11 +726,14 @@ jobs:
                 --pubkey "$installed_pub" \
                 --package "${nkpkg_path}" \
                 --channel rolling \
-                --ignore-expiry; then
+                "${verify_expiry_args[@]}"; then
                 cp "${sign_tmp}/existing/channel-rolling-index.json" dist/channel-rolling-index.json
                 cp "${sign_tmp}/existing/channel-rolling-index.json.sig" dist/channel-rolling-index.json.sig
                 reused_existing=1
                 echo "Reused existing verified channel-rolling-index.json + .sig for ${TAG_NAME}."
+              elif [[ "$release_is_draft" == "true" ]]; then
+                echo "ERROR: existing draft channel-rolling-index.json for ${TAG_NAME} failed verification or expired; refusing to publish stale draft." >&2
+                exit 1
               fi
             elif [[ -f "${sign_tmp}/existing/channel-rolling-index.json" ]]; then
               read -r existing_seq existing_pub_at existing_ttl < <(
@@ -759,12 +771,16 @@ jobs:
                     --pubkey "$installed_pub" \
                     --package "${nkpkg_path}" \
                     --channel rolling \
-                    --ignore-expiry
+                    "${verify_expiry_args[@]}"
                   cp "${sign_tmp}/recovered/index.json" dist/channel-rolling-index.json
                   cp "${sign_tmp}/recovered/index.json.sig" dist/channel-rolling-index.json.sig
                   reused_existing=1
                   echo "Recovered byte-identical channel-rolling-index.json and signed missing .sig for ${TAG_NAME}."
                 fi
+              fi
+              if [[ "$reused_existing" -eq 0 && "$release_is_draft" == "true" ]]; then
+                echo "ERROR: existing draft channel-rolling-index.json for ${TAG_NAME} could not be recovered validly; refusing to publish stale draft." >&2
+                exit 1
               fi
             fi
 
