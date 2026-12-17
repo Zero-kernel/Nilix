@@ -21,6 +21,8 @@ install = [
     "apt",
     "debian-archive-keyring",
     "gpgv",
+    "perl-base",
+    "debconf",
     "bash",
     "dash",
     "coreutils",

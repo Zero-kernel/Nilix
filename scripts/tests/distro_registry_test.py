@@ -976,11 +976,13 @@ disable = ["desktop.apps"]
         import build_desktop_image
         import build_glibc_image
 
-        # 1. Verify core.base includes apt/dpkg/keyring for glibc so `nilixctl block add`
-        #    has a working package backend on stock glibc-base images.
+        # 1. Verify core.base includes apt/dpkg/keyring/perl-base/debconf for glibc so
+        #    `nilixctl block add` has a complete Debian package configuration backend.
         glibc_base = build_glibc_image.DISTRO_REGISTRY.resolve_preset("glibc-base")
-        for req_pkg in ("apt", "dpkg", "debian-archive-keyring", "gpgv"):
+        for req_pkg in ("apt", "dpkg", "debian-archive-keyring", "gpgv", "perl-base", "debconf"):
             self.assertIn(req_pkg, glibc_base.packages)
+        self.assertNotIn("debconf", glibc_base.excluded_packages)
+        self.assertNotIn("perl-base", glibc_base.excluded_packages)
 
         # 2. Build a synthetic `.deb` ar archive with `control.tar.gz` and `data.tar.gz`,
         #    extract it, initialize `/var/lib/dpkg` and `/etc/apt`, and verify status/lists.
@@ -1065,6 +1067,21 @@ disable = ["desktop.apps"]
             self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
             self.assertIn("udev (= 257.99-nilix1)", status_txt)
             self.assertIn("Conffiles:\n /etc/sample.conf ", status_txt)
+            compat_list = (
+                rootfs / "var/lib/dpkg/info/nilix-init-compat.list"
+            ).read_text(encoding="utf-8")
+            for helper in (
+                "usr/sbin/policy-rc.d",
+                "usr/sbin/update-rc.d",
+                "usr/sbin/invoke-rc.d",
+                "usr/sbin/service",
+                "usr/bin/deb-systemd-helper",
+                "usr/bin/deb-systemd-invoke",
+            ):
+                hp = rootfs / helper
+                self.assertTrue(hp.is_file(), helper)
+                self.assertEqual(hp.stat().st_mode & 0o777, 0o755, helper)
+                self.assertIn("/" + helper, compat_list)
 
             # Verify `gui_confirm_grace_secs` propagates through kernel policy seeding.
             import build_release_images

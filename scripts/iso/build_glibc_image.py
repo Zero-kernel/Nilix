@@ -804,16 +804,56 @@ def initialize_dpkg_database(
             )
 
     # Seed a held compatibility provider (`nilix-init-compat`) ONLY for the init/udev
-    # packages pinned out by `99-nilix-init.pref`, so newly installed Debian packages
-    # such as `xserver-xorg-core` (`Depends: udev (>= 149)`) resolve cleanly while
-    # packages requiring `debconf` (e.g. `fontconfig-config`) or `adduser` pull their
-    # real Debian implementations cleanly via APT.
+    # packages pinned out by `99-nilix-init.pref`, along with executable POSIX sh
+    # service-policy helpers (`policy-rc.d`, `update-rc.d`, `invoke-rc.d`, `service`,
+    # `deb-systemd-helper`, `deb-systemd-invoke`) so Debian postinst scripts (such as
+    # `seatd`) configure cleanly without SysV/systemd while real `debconf` + `perl-base`
+    # handle interactive/noninteractive package configuration.
+    compat_helpers: tuple[tuple[str, str], ...] = (
+        (
+            "usr/sbin/policy-rc.d",
+            "#!/bin/sh\n# Debian Policy 9.3.3.2: Nilix manages daemons via /etc/nilix/services\nexit 101\n",
+        ),
+        (
+            "usr/sbin/update-rc.d",
+            "#!/bin/sh\n# Nilix init-system-helpers shim (services are managed by nilix-init)\nexit 0\n",
+        ),
+        (
+            "usr/sbin/invoke-rc.d",
+            "#!/bin/sh\n"
+            "if [ -x /usr/sbin/policy-rc.d ]; then\n"
+            '    /usr/sbin/policy-rc.d "$@"\n'
+            "    rc=$?\n"
+            '    [ "$rc" -eq 101 ] && exit 0\n'
+            "fi\n"
+            "exit 0\n",
+        ),
+        (
+            "usr/sbin/service",
+            "#!/bin/sh\n# Nilix init-system-helpers shim (services are managed by nilix-init)\nexit 0\n",
+        ),
+        (
+            "usr/bin/deb-systemd-helper",
+            "#!/bin/sh\n# Nilix debhelper systemd shim (nilix-init is authoritative)\nexit 0\n",
+        ),
+        (
+            "usr/bin/deb-systemd-invoke",
+            "#!/bin/sh\n# Nilix debhelper systemd shim (nilix-init is authoritative)\nexit 0\n",
+        ),
+    )
+    compat_list_paths: set[str] = {"/.", "/usr", "/usr/bin", "/usr/sbin"}
+    for helper_rel, helper_body in compat_helpers:
+        helper_dst = _safe_dest_path(rootfs, helper_rel)
+        if not os.path.lexists(helper_dst):
+            _write_text(rootfs, helper_rel, helper_body, 0o755)
+        compat_list_paths.add("/" + helper_rel)
+
     compat_stanza = (
         "Package: nilix-init-compat\n"
         "Status: hold ok installed\n"
         "Priority: required\n"
         "Section: admin\n"
-        "Installed-Size: 0\n"
+        "Installed-Size: 8\n"
         "Maintainer: Nilix OS <distro@nilix.local>\n"
         "Architecture: all\n"
         "Multi-Arch: foreign\n"
@@ -822,11 +862,16 @@ def initialize_dpkg_database(
         "init-system-helpers (= 1.99-nilix1), systemd-sysv (= 257.99-nilix1), "
         "sysvinit-utils (= 3.99-nilix1)\n"
         "Description: Nilix OS native init/udev compatibility provider\n"
-        " Satisfies Debian udev/init package dependencies while keeping\n"
-        " Nilix native nilix-init and nilix-logind authoritative.\n"
+        " Supplies policy-rc.d, update-rc.d, invoke-rc.d, service, and deb-systemd\n"
+        " helpers while keeping Nilix native nilix-init and nilix-logind authoritative.\n"
     )
     stanzas.append(("nilix-init-compat", compat_stanza))
-    _write_text(rootfs, "var/lib/dpkg/info/nilix-init-compat.list", "/.\n", 0o644)
+    _write_text(
+        rootfs,
+        "var/lib/dpkg/info/nilix-init-compat.list",
+        "\n".join(sorted(compat_list_paths)) + "\n",
+        0o644,
+    )
 
     stanzas.sort(key=lambda item: item[0])
     status_body = "\n".join(s for _, s in stanzas)
