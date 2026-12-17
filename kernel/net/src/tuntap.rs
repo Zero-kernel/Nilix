@@ -55,6 +55,10 @@ pub const TUN_PI_LEN: usize = 4;
 
 /// Global upper bound on live TUN/TAP devices across all namespaces.
 pub const MAX_TUNTAP_DEVICES: usize = 64;
+/// Maximum TUN/TAP devices owned by a single non-root namespace.
+pub const MAX_TUNTAP_PER_NS: usize = MAX_TUNTAP_DEVICES / 4; // 16
+/// TUN/TAP slots reserved for the root namespace (`ns_id == 0`).
+pub const TUNTAP_ROOT_RESERVE: usize = MAX_TUNTAP_DEVICES / 4; // 16
 /// Maximum IPv4 addresses assigned to a single TUN/TAP device.
 pub const MAX_TUNTAP_ADDRS: usize = 8;
 /// Maximum queued RX packets per TUN/TAP device.
@@ -452,6 +456,23 @@ pub fn attach_or_create_tuntap(
 
     if reg.devices.len() >= MAX_TUNTAP_DEVICES {
         return Err(TunTapError::TableFull);
+    }
+    if ns_id != 0 {
+        let mut ns_count = 0usize;
+        let mut non_root_total = 0usize;
+        for dev in reg.devices.values() {
+            if dev.net_ns_id != 0 {
+                non_root_total += 1;
+                if dev.net_ns_id == ns_id {
+                    ns_count += 1;
+                }
+            }
+        }
+        if ns_count >= MAX_TUNTAP_PER_NS
+            || non_root_total >= MAX_TUNTAP_DEVICES.saturating_sub(TUNTAP_ROOT_RESERVE)
+        {
+            return Err(TunTapError::TableFull);
+        }
     }
 
     let admitted_name = AdmittedString::try_from_str(HeapClass::NetnsConfig, &resolved_name)

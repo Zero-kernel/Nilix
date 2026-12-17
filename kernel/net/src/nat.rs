@@ -224,9 +224,15 @@ impl NatState {
         if preferred_port != 0 && is_free(&self.by_reply, preferred_port) {
             return Some(preferred_port);
         }
+        // Bound per-packet probe attempts under global `NAT_STATE.write()` so
+        // SNAT port exhaustion cannot execute 16k+ conntrack lookups while
+        // holding the global write lock. Advance `next_ephemeral_port` past the
+        // probed window on failure so subsequent packets explore fresh ranges.
+        const MAX_SNAT_PORT_PROBES: usize = 256;
         let span = (NAT_PORT_MAX - NAT_PORT_MIN) as usize + 1;
+        let probes = span.min(MAX_SNAT_PORT_PROBES);
         let start = self.next_ephemeral_port;
-        for offset in 0..span {
+        for offset in 0..probes {
             let port = NAT_PORT_MIN
                 + (((start.saturating_sub(NAT_PORT_MIN)) as usize + offset) % span) as u16;
             if is_free(&self.by_reply, port) {
@@ -238,6 +244,8 @@ impl NatState {
                 return Some(port);
             }
         }
+        self.next_ephemeral_port =
+            NAT_PORT_MIN + (((start.saturating_sub(NAT_PORT_MIN)) as usize + probes) % span) as u16;
         None
     }
 

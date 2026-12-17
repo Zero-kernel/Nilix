@@ -101,8 +101,63 @@ struct SocketArcChargeSlot {
     charge: HeapCharge,
 }
 
-static SOCKET_ARC_CHARGES: Mutex<[Option<SocketArcChargeSlot>; SOCKET_ARC_CHARGE_SLOTS]> =
-    Mutex::new([const { None }; SOCKET_ARC_CHARGE_SLOTS]);
+struct SocketArcChargeTable {
+    slots: [Option<SocketArcChargeSlot>; SOCKET_ARC_CHARGE_SLOTS],
+    free_stack: [u16; SOCKET_ARC_CHARGE_SLOTS],
+    free_top: usize,
+    next_fresh: usize,
+}
+
+impl SocketArcChargeTable {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; SOCKET_ARC_CHARGE_SLOTS],
+            free_stack: [0; SOCKET_ARC_CHARGE_SLOTS],
+            free_top: 0,
+            next_fresh: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self, entry: SocketArcChargeSlot) -> Result<u16, SocketArcChargeSlot> {
+        let index = if self.free_top > 0 {
+            self.free_top -= 1;
+            self.free_stack[self.free_top] as usize
+        } else if self.next_fresh < SOCKET_ARC_CHARGE_SLOTS {
+            let idx = self.next_fresh;
+            self.next_fresh += 1;
+            idx
+        } else {
+            return Err(entry);
+        };
+        debug_assert!(self.slots[index].is_none());
+        self.slots[index] = Some(entry);
+        Ok(index as u16)
+    }
+
+    #[inline]
+    fn free_slot(&mut self, index: u16, expected_generation: u64) -> HeapCharge {
+        let idx = index as usize;
+        let slot = self
+            .slots
+            .get_mut(idx)
+            .expect("RF180-25 socket Arc allocator slot out of range");
+        match slot.as_ref() {
+            Some(entry) if entry.generation == expected_generation => {}
+            Some(_) => panic!("RF180-25 stale socket Arc allocator generation"),
+            None => panic!("RF180-25 socket Arc charge released twice"),
+        }
+        let charge = slot
+            .take()
+            .expect("validated socket Arc charge disappeared")
+            .charge;
+        self.free_stack[self.free_top] = index;
+        self.free_top += 1;
+        charge
+    }
+}
+
+static SOCKET_ARC_CHARGES: Mutex<SocketArcChargeTable> = Mutex::new(SocketArcChargeTable::new());
 static NEXT_SOCKET_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_SOCKET_OWNER_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TCP_EGRESS_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -142,37 +197,21 @@ impl SocketArcAllocator {
             Err(_) => return Err(charge),
         };
 
-        let mut charge = Some(charge);
-        let mut slots = SOCKET_ARC_CHARGES.lock();
-        for (index, slot) in slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(SocketArcChargeSlot {
-                    generation,
-                    allocated: false,
-                    charge: charge.take().expect("socket Arc charge moved once"),
-                });
-                return Ok(Self {
-                    slot: index as u16,
-                    generation,
-                });
-            }
+        let mut table = SOCKET_ARC_CHARGES.lock();
+        match table.alloc_slot(SocketArcChargeSlot {
+            generation,
+            allocated: false,
+            charge,
+        }) {
+            Ok(slot) => Ok(Self { slot, generation }),
+            Err(entry) => Err(entry.charge),
         }
-        Err(charge.expect("socket Arc slot scan retained charge"))
     }
 
     fn take_charge(self) -> HeapCharge {
-        let mut slots = SOCKET_ARC_CHARGES.lock();
-        let slot = slots
-            .get_mut(self.slot as usize)
-            .expect("RF180-25 socket Arc allocator slot out of range");
-        match slot.as_ref() {
-            Some(entry) if entry.generation == self.generation => {}
-            Some(_) => panic!("RF180-25 stale socket Arc allocator generation"),
-            None => panic!("RF180-25 socket Arc charge released twice"),
-        }
-        slot.take()
-            .expect("validated socket Arc charge disappeared")
-            .charge
+        SOCKET_ARC_CHARGES
+            .lock()
+            .free_slot(self.slot, self.generation)
     }
 
     /// Cancel a prepared allocator after `Arc::try_new_in` reports allocation
@@ -186,6 +225,7 @@ impl SocketArcAllocator {
     fn charge_is_live_for_test(self) -> bool {
         SOCKET_ARC_CHARGES
             .lock()
+            .slots
             .get(self.slot as usize)
             .and_then(Option::as_ref)
             .is_some_and(|entry| entry.generation == self.generation)
@@ -195,8 +235,12 @@ impl SocketArcAllocator {
 unsafe impl Allocator for SocketArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
-            let mut slots = SOCKET_ARC_CHARGES.lock();
-            let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) else {
+            let mut table = SOCKET_ARC_CHARGES.lock();
+            let Some(entry) = table
+                .slots
+                .get_mut(self.slot as usize)
+                .and_then(Option::as_mut)
+            else {
                 return Err(AllocError);
             };
             if entry.generation != self.generation || entry.allocated {
@@ -210,8 +254,12 @@ unsafe impl Allocator for SocketArcAllocator {
             Err(error) => {
                 // Arc::try_new_in may retry only after a failed allocation. Roll
                 // the single-use bit back while retaining the charge slot.
-                let mut slots = SOCKET_ARC_CHARGES.lock();
-                if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
+                let mut table = SOCKET_ARC_CHARGES.lock();
+                if let Some(entry) = table
+                    .slots
+                    .get_mut(self.slot as usize)
+                    .and_then(Option::as_mut)
+                {
                     if entry.generation == self.generation {
                         entry.allocated = false;
                     }
@@ -4006,16 +4054,20 @@ impl SocketState {
     ///
     /// Returns false if the accept queue is full.
     fn push_accept_ready(&self, child: SocketArc) -> bool {
-        let mut guard = self.listen.lock();
-        if let Some(state) = guard.as_mut() {
-            let queued = state.queue_accept(child);
-            if queued {
-                state.waiters().wake_one();
+        let (queued, waiters) = {
+            let mut guard = self.listen.lock();
+            if let Some(state) = guard.as_mut() {
+                let queued = state.queue_accept(child);
+                let waiters = if queued { Some(state.waiters()) } else { None };
+                (queued, waiters)
+            } else {
+                (false, None)
             }
-            queued
-        } else {
-            false
+        };
+        if let Some(w) = waiters {
+            w.wake_one();
         }
+        queued
     }
 
     /// Check if this socket is in Listen state.
@@ -5941,6 +5993,25 @@ impl SocketTable {
         counts.retain(|_, v| *v != 0);
     }
 
+    /// Check whether a live IPv6 TCP connection exists for the given 4-tuple
+    /// in `net_ns_id` (used by IPv6 ingress firewall evaluation to classify
+    /// reply/established segments vs unsolicited `New` connections).
+    pub fn has_tcp_v6_conn(
+        &self,
+        net_ns_id: NamespaceId,
+        local_ip: crate::ipv6::Ipv6Addr,
+        local_port: u16,
+        remote_ip: crate::ipv6::Ipv6Addr,
+        remote_port: u16,
+    ) -> bool {
+        let key = (net_ns_id, local_ip.0, local_port, remote_ip.0, remote_port);
+        self.v6_tcp_conns
+            .lock()
+            .get(&key)
+            .and_then(|weak| weak.upgrade())
+            .is_some()
+    }
+
     /// N-6: Insert an IPv6 TCP connection into `v6_tcp_conns` while enforcing
     /// BOTH global `TCP_MAX_ACTIVE_CONNECTIONS` and per-namespace `MAX_CONNS_PER_NS`.
     ///
@@ -6558,10 +6629,12 @@ impl SocketTable {
         }
         let mut counts = self.per_ns_send_bytes.lock();
         if live > charged {
-            let e = counts
-                .get_mut(&ns_id)
-                .expect("R180-11 send counter slot was not prepared before payload growth");
-            *e = e.saturating_add(live - charged);
+            let delta = live - charged;
+            if let Some(e) = counts.get_mut(&ns_id) {
+                *e = e.saturating_add(delta);
+            } else if counts.ensure_capacity_for(1).is_ok() {
+                let _ = counts.insert_unique_reserved(ns_id, delta);
+            }
         } else if let Some(c) = counts.get_mut(&ns_id) {
             let now = c.saturating_sub(charged - live);
             if now == 0 {
@@ -6673,47 +6746,40 @@ impl SocketTable {
         Ok(len)
     }
 
-    /// per-namespace RECV-memory budget PRE-GATE. It takes no byte charge
-    /// and does not move the TCB mirror; it decides whether `grow_by` would push
-    /// the namespace aggregate past the cap and prepares a zero-valued counter
-    /// slot so post-allocation reconciliation is allocation-free. Root (ns 0) /
-    /// zero are admitted. The actual counter move happens later in
-    /// `reconcile_ns_recv` AFTER the buffer mutation,
-    /// because recv's true F-delta is unknown pre-mutation (ooo_insert returns a
-    /// merge-adjusted delta; ooo_drain is net-neutral-except-FIN-clear). `grow_by`
-    /// is the UPPER bound on F-growth (payload.len()/useful.len()), so the gate is
-    /// conservative-strict and never under-counts. SOFT cap — see MAX_RECV_BYTES_PER_NS.
-    /// Caller holds `sock.tcp.lock()`; nests `per_ns_recv_bytes` as a pure leaf.
+    /// Atomically reserve `grow_by` bytes against the per-namespace RECV-memory
+    /// budget and advance `tcb.ns_charged_recv_bytes` (mirroring `try_charge_ns_send`).
+    ///
+    /// Reserving upfront prevents concurrent non-root sockets from overshooting
+    /// `MAX_RECV_BYTES_PER_NS` or deleting the namespace counter slot before
+    /// `reconcile_ns_recv` runs. `reconcile_ns_recv` then refunds any unused
+    /// over-reservation (including on error/OOO-merge/FIN-purge paths).
     fn try_charge_ns_recv_gate(
         &self,
         ns_id: NamespaceId,
-        tcb: &TcpControlBlock,
+        tcb: &mut TcpControlBlock,
         grow_by: usize,
     ) -> Result<(), SocketError> {
         if ns_id == NamespaceId(0) || grow_by == 0 {
             return Ok(());
         }
         let mut counts = self.per_ns_recv_bytes.lock();
-        let live = counts.get(&ns_id).copied().unwrap_or(0);
-        let charged = tcb.ns_charged_recv_bytes;
-        // The namespace footprint EXCLUDING this connection's current contribution,
-        // plus this connection's projected footprint after the growth.
-        let other_conns = live.saturating_sub(charged);
-        let conn_after = charged.saturating_add(grow_by);
-        match other_conns.checked_add(conn_after) {
-            Some(projected) if projected <= Self::MAX_RECV_BYTES_PER_NS => {
-                if !counts.contains_key(&ns_id) {
-                    counts
-                        .ensure_capacity_for(1)
-                        .map_err(|_| SocketError::NoMemory)?;
-                    counts
-                        .insert_unique_reserved(ns_id, 0)
-                        .map_err(|_| SocketError::NoMemory)?;
-                }
-                Ok(())
-            }
-            _ => Err(SocketError::WouldBlock),
+        let current = counts.get(&ns_id).copied().unwrap_or(0);
+        let projected = match current.checked_add(grow_by) {
+            Some(p) if p <= Self::MAX_RECV_BYTES_PER_NS => p,
+            _ => return Err(SocketError::WouldBlock),
+        };
+        if let Some(e) = counts.get_mut(&ns_id) {
+            *e = projected;
+        } else {
+            counts
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            counts
+                .insert_unique_reserved(ns_id, projected)
+                .map_err(|_| SocketError::NoMemory)?;
         }
+        tcb.ns_charged_recv_bytes = tcb.ns_charged_recv_bytes.saturating_add(grow_by);
+        Ok(())
     }
 
     /// Reconcile the namespace RECV counter toward this TCB's LIVE footprint
@@ -6741,10 +6807,12 @@ impl SocketTable {
         }
         let mut counts = self.per_ns_recv_bytes.lock();
         if live > charged {
-            let e = counts
-                .get_mut(&ns_id)
-                .expect("R180-11 recv counter slot was not prepared before payload growth");
-            *e = e.saturating_add(live - charged);
+            let delta = live - charged;
+            if let Some(e) = counts.get_mut(&ns_id) {
+                *e = e.saturating_add(delta);
+            } else if counts.ensure_capacity_for(1).is_ok() {
+                let _ = counts.insert_unique_reserved(ns_id, delta);
+            }
         } else if let Some(c) = counts.get_mut(&ns_id) {
             let now = c.saturating_sub(charged - live);
             if now == 0 {
@@ -7180,7 +7248,7 @@ impl SocketTable {
         let mut rtcb_a =
             TcpControlBlock::new_client(Ipv4Addr([10, 1, 0, 1]), 1, Ipv4Addr([10, 1, 0, 2]), 2, 0);
         table
-            .try_charge_ns_recv_gate(ns_rs, &rtcb_a, SocketTable::MAX_RECV_BYTES_PER_NS)
+            .try_charge_ns_recv_gate(ns_rs, &mut rtcb_a, SocketTable::MAX_RECV_BYTES_PER_NS)
             .expect("J2 recv test gate");
         rtcb_a.ooo_bytes = SocketTable::MAX_RECV_BYTES_PER_NS as u32;
         table.reconcile_ns_recv(ns_rs, &mut rtcb_a);
@@ -7189,27 +7257,36 @@ impl SocketTable {
             Some(SocketTable::MAX_RECV_BYTES_PER_NS),
             "J2-recv: reconcile must charge the full footprint"
         );
-        let rtcb_b =
+        let mut rtcb_b =
             TcpControlBlock::new_client(Ipv4Addr([10, 1, 0, 3]), 3, Ipv4Addr([10, 1, 0, 4]), 4, 0);
         assert!(
-            table.try_charge_ns_recv_gate(ns_rs, &rtcb_b, 1).is_err(),
+            table
+                .try_charge_ns_recv_gate(ns_rs, &mut rtcb_b, 1)
+                .is_err(),
             "J2-recv: one byte over the aggregate cap must be rejected (sibling)"
         );
 
         // (2) Namespace isolation.
-        let rtcb_c =
+        let mut rtcb_c =
             TcpControlBlock::new_client(Ipv4Addr([10, 1, 0, 5]), 5, Ipv4Addr([10, 1, 0, 6]), 6, 0);
         assert!(
-            table.try_charge_ns_recv_gate(ns_rt, &rtcb_c, 4096).is_ok(),
+            table
+                .try_charge_ns_recv_gate(ns_rt, &mut rtcb_c, 4096)
+                .is_ok(),
             "J2-recv: ns_rt must be independent of ns_rs"
         );
+        table.reconcile_ns_recv(ns_rt, &mut rtcb_c);
 
         // (3) Root exemption: gate always Ok; reconcile sets the mirror but no key.
         let mut rtcb_root =
             TcpControlBlock::new_client(Ipv4Addr([10, 1, 0, 7]), 7, Ipv4Addr([10, 1, 0, 8]), 8, 0);
         assert!(
             table
-                .try_charge_ns_recv_gate(root, &rtcb_root, SocketTable::MAX_RECV_BYTES_PER_NS * 4)
+                .try_charge_ns_recv_gate(
+                    root,
+                    &mut rtcb_root,
+                    SocketTable::MAX_RECV_BYTES_PER_NS * 4
+                )
                 .is_ok(),
             "J2-recv: root is exempt from the recv cap"
         );
@@ -7229,7 +7306,7 @@ impl SocketTable {
             0,
         );
         table
-            .try_charge_ns_recv_gate(ns_ru, &rtcb_u, 8192)
+            .try_charge_ns_recv_gate(ns_ru, &mut rtcb_u, 8192)
             .expect("J2 recv test gate");
         rtcb_u.ooo_bytes = 8192;
         table.reconcile_ns_recv(ns_ru, &mut rtcb_u);
@@ -7271,7 +7348,7 @@ impl SocketTable {
                 .expect("J2 recv self-test admitted byte");
         }
         table
-            .try_charge_ns_recv_gate(ns_ru, &rtcb_fin, 5000)
+            .try_charge_ns_recv_gate(ns_ru, &mut rtcb_fin, 5000)
             .expect("J2 recv FIN test gate");
         rtcb_fin.ooo_bytes = 4000;
         table.reconcile_ns_recv(ns_ru, &mut rtcb_fin);
@@ -7306,11 +7383,11 @@ impl SocketTable {
             0,
         );
         table
-            .try_charge_ns_recv_gate(ns_ragg, &rtcb_x, 3000)
+            .try_charge_ns_recv_gate(ns_ragg, &mut rtcb_x, 3000)
             .expect("J2 recv aggregate x gate");
         rtcb_x.ooo_bytes = 3000;
         table
-            .try_charge_ns_recv_gate(ns_ragg, &rtcb_y, 5000)
+            .try_charge_ns_recv_gate(ns_ragg, &mut rtcb_y, 5000)
             .expect("J2 recv aggregate y gate");
         rtcb_y.ooo_bytes = 5000;
         table.reconcile_ns_recv(ns_ragg, &mut rtcb_x);
@@ -7342,11 +7419,15 @@ impl SocketTable {
             0,
         );
         table
-            .try_charge_ns_recv_gate(ns_rx, &rtcb_near, SocketTable::MAX_RECV_BYTES_PER_NS - 1000)
+            .try_charge_ns_recv_gate(
+                ns_rx,
+                &mut rtcb_near,
+                SocketTable::MAX_RECV_BYTES_PER_NS - 1000,
+            )
             .expect("J2 recv near-cap gate");
         rtcb_near.ooo_bytes = (SocketTable::MAX_RECV_BYTES_PER_NS - 1000) as u32;
         table.reconcile_ns_recv(ns_rx, &mut rtcb_near);
-        let rtcb_probe = TcpControlBlock::new_client(
+        let mut rtcb_probe = TcpControlBlock::new_client(
             Ipv4Addr([10, 1, 0, 19]),
             19,
             Ipv4Addr([10, 1, 0, 20]),
@@ -7355,13 +7436,14 @@ impl SocketTable {
         );
         assert!(
             table
-                .try_charge_ns_recv_gate(ns_rx, &rtcb_probe, 500)
+                .try_charge_ns_recv_gate(ns_rx, &mut rtcb_probe, 500)
                 .is_ok(),
             "J2-recv: gate admits below the cap"
         );
+        table.reconcile_ns_recv(ns_rx, &mut rtcb_probe);
         assert!(
             table
-                .try_charge_ns_recv_gate(ns_rx, &rtcb_probe, 2000)
+                .try_charge_ns_recv_gate(ns_rx, &mut rtcb_probe, 2000)
                 .is_err(),
             "J2-recv: gate rejects above the cap (same logic for OOO and in-order)"
         );
@@ -7376,7 +7458,7 @@ impl SocketTable {
         table.reconcile_ns_recv(ns_rx, &mut rtcb_push);
         assert!(
             table
-                .try_charge_ns_recv_gate(ns_rx, &rtcb_probe, 1)
+                .try_charge_ns_recv_gate(ns_rx, &mut rtcb_probe, 1)
                 .is_err(),
             "J2-recv: a reconcile that pushes the ns past the cap re-arms the gate"
         );
@@ -7411,7 +7493,7 @@ impl SocketTable {
                 0,
             );
             gtable
-                .try_charge_ns_recv_gate(rdrop_ns, &tcb, 256 * 1024)
+                .try_charge_ns_recv_gate(rdrop_ns, &mut tcb, 256 * 1024)
                 .expect("J2 recv drop gate");
             tcb.ooo_bytes = 256 * 1024;
             sock.attach_tcp(tcb).expect("J2 recv self-test TCP waiters");
@@ -7454,7 +7536,7 @@ impl SocketTable {
                 0,
             );
             gtable
-                .try_charge_ns_recv_gate(rdetach_ns, &tcb, 128 * 1024)
+                .try_charge_ns_recv_gate(rdetach_ns, &mut tcb, 128 * 1024)
                 .expect("J2 recv detach gate");
             tcb.ooo_bytes = 128 * 1024;
             sock.attach_tcp(tcb).expect("J2 recv self-test TCP waiters");
@@ -8480,11 +8562,13 @@ impl SocketTable {
 
         // Lock-order fix (2026-10-21): the wake takes PROCESS_TABLE, and the
         // fd paths take `sockets` for reading with a PCB held (PROCESS_TABLE ->
-        // PCB scans close that cycle). Release the registry and the connection
-        // table first; the listen guard still owns `accept_waiters`.
+        // PCB scans close that cycle). Also release `listen_guard` before waking
+        // so wake/io_uring hooks never invert against `listener.listen`.
+        let accept_waiters = listen_state.accept_waiters.clone();
         drop(conns);
         drop(sockets);
-        listen_state.accept_waiters.wake_one();
+        drop(listen_guard);
+        accept_waiters.wake_one();
         true
     }
 
@@ -10829,6 +10913,7 @@ impl SocketTable {
             .try_extend_from_slice(&payload[..to_send])
             .is_err()
         {
+            self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
             return Err(SocketError::NoMemory);
         }
         self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
@@ -11798,14 +11883,14 @@ impl SocketTable {
         // and prefer connected UDP sockets matching `(src_ip, src_port)` over unconnected
         // listeners (matching Linux `udp4_lib_lookup2` score precedence, required for
         // `iperf3 -u` where connected stream sockets share the server port via SO_REUSEADDR).
-        let mut connected: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
-            [const { None }; MAX_REUSEPORT_SLOTS];
+        // Store compact 1-byte indices into `live` rather than two additional
+        // `[Option<SocketArc>; MAX_REUSEPORT_SLOTS]` stack arrays (saves ~3 KiB stack).
+        let mut connected_idx = [0u8; MAX_REUSEPORT_SLOTS];
         let mut connected_count = 0usize;
-        let mut matched: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
-            [const { None }; MAX_REUSEPORT_SLOTS];
+        let mut matched_idx = [0u8; MAX_REUSEPORT_SLOTS];
         let mut match_count = 0usize;
-        for slot in live.iter_mut().take(live_count) {
-            let Some(sock) = slot.take() else {
+        for (i, slot) in live.iter().enumerate().take(live_count) {
+            let Some(sock) = slot.as_ref() else {
                 continue;
             };
             let (bound_ip, rem_ip, rem_port) = {
@@ -11822,32 +11907,32 @@ impl SocketTable {
             }
             if let (Some(rip), Some(rport)) = (rem_ip, rem_port) {
                 if Ipv4Addr(rip) == src_ip && rport == src_port {
-                    connected[connected_count] = Some(sock);
+                    connected_idx[connected_count] = i as u8;
                     connected_count += 1;
                 }
                 continue;
             }
-            matched[match_count] = Some(sock);
+            matched_idx[match_count] = i as u8;
             match_count += 1;
         }
         if connected_count > 0 {
-            let idx = if connected_count == 1 {
+            let pick = if connected_count == 1 {
                 0
             } else {
                 (reuseport_flow_hash_v4(src_ip, src_port, dst_ip, dst_port) as usize)
                     % connected_count
             };
-            return connected[idx].take();
+            return live[connected_idx[pick] as usize].take();
         }
         if match_count == 0 {
             return None;
         }
-        let idx = if match_count == 1 {
+        let pick = if match_count == 1 {
             0
         } else {
             (reuseport_flow_hash_v4(src_ip, src_port, dst_ip, dst_port) as usize) % match_count
         };
-        matched[idx].take()
+        live[matched_idx[pick] as usize].take()
     }
 
     fn deliver_udp_to_socket(
@@ -13625,13 +13710,15 @@ impl SocketTable {
                         return None;
                     }
 
-                    // Generate SYN cookie ISN (encodes 4-tuple, time, MSS)
+                    // Generate SYN cookie ISN (encodes net_ns_id, 4-tuple, client ISN, time, MSS)
                     let cookie_iss = generate_syn_cookie_isn(
                         now_ms,
+                        net_ns_id.0,
                         dst_ip,
                         header.dst_port,
                         src_ip,
                         header.src_port,
+                        header.seq_num,
                         mss_index,
                     );
 
@@ -13940,10 +14027,12 @@ impl SocketTable {
                 }
                 let cookie_iss = generate_syn_cookie_isn(
                     now_ms,
+                    net_ns_id.0,
                     dst_ip,
                     header.dst_port,
                     src_ip,
                     header.src_port,
+                    header.seq_num,
                     mss_index,
                 );
                 let syn_ack_options = [TcpOptionKind::Mss(cookie_mss)];
@@ -14000,16 +14089,20 @@ impl SocketTable {
             let now_ms = self.time_wait_now();
 
             // The cookie ISN is (ACK number - 1) since we sent SYN-ACK with ISN,
-            // and client ACK should acknowledge ISN+1
+            // and client ACK should acknowledge ISN+1; client's original SYN ISN
+            // is (header.seq_num - 1).
             let cookie_isn = header.ack_num.wrapping_sub(1);
+            let client_isn = header.seq_num.wrapping_sub(1);
 
             if let Some(cookie_data) = validate_syn_cookie(
                 now_ms,
+                net_ns_id.0,
                 cookie_isn,
                 dst_ip,
                 header.dst_port,
                 src_ip,
                 header.src_port,
+                client_isn,
             ) {
                 SYN_COOKIES_VALIDATED.fetch_add(1, Ordering::Relaxed);
                 // Security: Final ACK must exactly acknowledge our SYN (ISS + 1)
@@ -15061,7 +15154,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -15140,7 +15233,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -15187,7 +15280,7 @@ impl SocketTable {
                             if self
                                 .try_charge_ns_recv_gate(
                                     sock.net_ns_id,
-                                    &tcp_state.control,
+                                    &mut tcp_state.control,
                                     useful.len(),
                                 )
                                 .is_err()
@@ -15485,7 +15578,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -15555,7 +15648,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -15599,7 +15692,7 @@ impl SocketTable {
                             if self
                                 .try_charge_ns_recv_gate(
                                     sock.net_ns_id,
-                                    &tcp_state.control,
+                                    &mut tcp_state.control,
                                     useful.len(),
                                 )
                                 .is_err()
@@ -15880,7 +15973,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -15950,7 +16043,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -15994,7 +16087,7 @@ impl SocketTable {
                             if self
                                 .try_charge_ns_recv_gate(
                                     sock.net_ns_id,
-                                    &tcp_state.control,
+                                    &mut tcp_state.control,
                                     useful.len(),
                                 )
                                 .is_err()
@@ -16715,7 +16808,7 @@ impl SocketTable {
                         if self
                             .try_charge_ns_recv_gate(
                                 sock.net_ns_id,
-                                &tcp_state.control,
+                                &mut tcp_state.control,
                                 payload.len(),
                             )
                             .is_err()
@@ -17192,7 +17285,7 @@ impl SocketTable {
             syn_ack: retired_syn_ack,
             ..
         } = pending;
-        if !already_accepted {
+        let wake_accept = if !already_accepted {
             if !listen_state.publish_accept_reserved(accept_sock) {
                 // Publication failure is a normal resource error,
                 // not an invariant worth panicking over.  `publish_accept_reserved`
@@ -17208,16 +17301,20 @@ impl SocketTable {
                 self.cleanup_tcp_connection(sock);
                 return None;
             }
-            listen_state.waiters().wake_one();
+            Some(listen_state.waiters())
         } else {
             drop(accept_sock);
-        }
+            None
+        };
 
         let wake_data = !payload.is_empty() || fin;
         drop(child_guard);
         drop(listen_guard);
         drop(retired_syn_ack);
         *ingress_handshake_committed = true;
+        if let Some(w) = wake_accept {
+            w.wake_one();
+        }
         if wake_data {
             sock.wake_tcp_data_waiters();
         }
@@ -18652,7 +18749,8 @@ impl SocketTable {
         // Every deferred owner and serialized packet is admitted
         // before publication. Worklist backing uses SocketObject; wire bytes use
         // SocketPayload and retain that charge through transmit/drop.
-        let mut to_cleanup: AdmittedVec<SocketArc> = AdmittedVec::new(HeapClass::SocketObject);
+        let mut to_cleanup: AdmittedVec<(SocketArc, bool)> =
+            AdmittedVec::new(HeapClass::SocketObject);
         let mut fin_retransmit: AdmittedVec<FinRetransmitWork> =
             AdmittedVec::new(HeapClass::SocketObject);
         let mut data_retransmit: AdmittedVec<DataRetransmitWork> =
@@ -18701,7 +18799,6 @@ impl SocketTable {
             let mut should_cleanup = false;
             let mut need_fin_retransmit = false;
             let mut mark_timeout_close = false;
-            let mut queued_timeout_close = false;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
                 // TIME_WAIT handling
@@ -19172,21 +19269,16 @@ impl SocketTable {
                 if should_cleanup {
                     if cleanup_slot_ready {
                         tcp_state.control.state = TcpState::Closed;
-                        Self::publish_timer_work(&mut to_cleanup, sock.clone());
-                        queued_timeout_close = mark_timeout_close;
+                        Self::publish_timer_work(
+                            &mut to_cleanup,
+                            (sock.clone(), mark_timeout_close),
+                        );
                     } else {
                         collection_complete = false;
                     }
                 }
             }
             drop(tcp_guard);
-
-            // mark_closed() re-enters the TCB to wake waiters, so call it only
-            // after the transaction lock is released. The Closed transition and
-            // cleanup Arc are already durably committed at this point.
-            if queued_timeout_close {
-                sock.mark_closed();
-            }
 
             // Defer SYN queue sweep outside sockets lock to avoid
             // AB-BA deadlock with the RX SYN handler path.
@@ -19295,9 +19387,13 @@ impl SocketTable {
             }
         }
 
-        // Cleanup phase (outside sockets lock). Pop work directly; no secondary
-        // ID/namespace vectors are needed, so cleanup remains allocation-free.
-        while let Some(sock) = to_cleanup.pop() {
+        // Cleanup phase (outside sockets lock). Pop work directly; call
+        // `mark_closed()` here (after `sockets_guard` is dropped) so waiter
+        // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
+        while let Some((sock, mark_timeout_close)) = to_cleanup.pop() {
+            if mark_timeout_close {
+                sock.mark_closed();
+            }
             self.cleanup_tcp_connection(&sock);
             if sock.is_closed() {
                 if self.sockets.write().remove(&sock.id).is_some() {
@@ -19519,15 +19615,19 @@ impl SocketTable {
             meta.remote_port = None;
         }
 
-        // Close and wake TCP waiters before dropping the TCB
+        // Close TCP waiters under lock, then wake them AFTER releasing `sock.tcp`
+        // so wake/io_uring hooks can never invert against `sock.tcp`.
         let mut tcp_guard = sock.tcp.lock();
         let mut detached_tfo_to_release = None;
+        let mut wake_waiters = None;
         if let Some(tcp_state) = tcp_guard.as_mut() {
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
-            tcp_state.state_waiters.wake_all();
             tcp_state.data_waiters.close();
-            tcp_state.data_waiters.wake_all();
+            wake_waiters = Some((
+                tcp_state.state_waiters.clone(),
+                tcp_state.data_waiters.clone(),
+            ));
             // Uncharge the residual per-namespace send bytes before the TCB is
             // dropped. LOAD-BEARING for the path where is_closed() is false below
             // (the Arc lives on with the TCB nulled, so impl Drop would find None
@@ -19555,6 +19655,10 @@ impl SocketTable {
         }
         *tcp_guard = None;
         drop(tcp_guard);
+        if let Some((state_waiters, data_waiters)) = wake_waiters {
+            state_waiters.wake_all();
+            data_waiters.wake_all();
+        }
         if let Some(detached) = detached_tfo_to_release {
             self.release_detached_tfo_syn(detached);
         }
@@ -20999,20 +21103,24 @@ impl SocketTable {
                         // v6_tcp_conns accounting, TCB buffers, and per-ns byte quotas.
                     if let Some(lid) = owning_listener_id {
                         let listener_opt = self.sockets.read().get(&lid).cloned();
+                        let mut should_mark_closed = false;
                         if let Some(listener) = listener_opt {
                             if let Some(ref mut lstate) = *listener.listen.lock() {
                                 if old_state == TcpState::SynReceived {
                                     let _ = lstate.take_syn_v6_matching(&conn_key, &sock, self);
-                                    sock.mark_closed();
+                                    should_mark_closed = true;
                                 } else if let Some(pos) = lstate
                                     .accept_queue
                                     .iter()
                                     .position(|c| Arc::ptr_eq(c, &sock))
                                 {
                                     let _ = lstate.accept_queue.remove(pos);
-                                    sock.mark_closed();
+                                    should_mark_closed = true;
                                 }
                             }
+                        }
+                        if should_mark_closed {
+                            sock.mark_closed();
                         }
                     }
                     self.cleanup_tcp_connection(&sock);
@@ -21334,7 +21442,7 @@ impl SocketTable {
                 let Some(owner) = self.sockets.read().get(&lid).cloned() else {
                     return None;
                 };
-                let (claimed, pushed) = {
+                let (claimed, pushed, wake_waiters) = {
                     let mut guard = owner.listen.lock();
                     if let Some(ref mut lstate) = *guard {
                         if lstate
@@ -21342,17 +21450,18 @@ impl SocketTable {
                             .is_some()
                         {
                             let queued = lstate.queue_accept(sock.clone());
-                            if queued {
-                                lstate.waiters().wake_one();
-                            }
-                            (true, queued)
+                            let waiters = if queued { Some(lstate.waiters()) } else { None };
+                            (true, queued, waiters)
                         } else {
-                            (false, false)
+                            (false, false, None)
                         }
                     } else {
-                        (false, false)
+                        (false, false, None)
                     }
                 };
+                if let Some(w) = wake_waiters {
+                    w.wake_one();
+                }
                 if !claimed {
                     // Timeout reaper or listener close already owns teardown.
                     return None;
@@ -23852,11 +23961,11 @@ mod tests {
 
         tcb.recv_buffer.fail_next_growth_for_test();
         table
-            .try_charge_ns_recv_gate(namespace, &tcb, 4)
+            .try_charge_ns_recv_gate(namespace, &mut tcb, 4)
             .expect("recv counter-slot admission");
         assert_eq!(
             table.per_ns_recv_bytes.lock().get(&namespace).copied(),
-            Some(0)
+            Some(4)
         );
         assert!(tcb
             .recv_buffer
@@ -23867,7 +23976,7 @@ mod tests {
 
         tcb.ooo_queue.fail_next_growth_for_test();
         table
-            .try_charge_ns_recv_gate(namespace, &tcb, 4)
+            .try_charge_ns_recv_gate(namespace, &mut tcb, 4)
             .expect("OOO counter-slot admission");
         assert_eq!(tcb.ooo_insert(100, &[5, 6, 7, 8], false), 0);
         table.reconcile_ns_recv(namespace, &mut tcb);
@@ -26419,5 +26528,59 @@ mod tests {
         table.close(connected.id);
         table.close(listener.id);
         table.close(foreign.id);
+    }
+
+    #[test]
+    fn ns_recv_gate_atomic_reservation_prevents_sibling_drain_panic_and_quota_bypass() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(91_881);
+        let mut s1 = TcpControlBlock::new_client(
+            Ipv4Addr([10, 2, 0, 1]),
+            1000,
+            Ipv4Addr([10, 2, 0, 2]),
+            2000,
+            0,
+        );
+        let mut s2 = TcpControlBlock::new_client(
+            Ipv4Addr([10, 2, 0, 3]),
+            1001,
+            Ipv4Addr([10, 2, 0, 4]),
+            2001,
+            0,
+        );
+
+        // s2 reserves and drains while s1 holds an in-flight reservation:
+        // per_ns_recv_bytes[ns] must stay > 0 so s1's reconcile never panics.
+        table
+            .try_charge_ns_recv_gate(ns, &mut s2, 4096)
+            .expect("s2 reserve");
+        s2.ooo_bytes = 4096;
+        table.reconcile_ns_recv(ns, &mut s2);
+
+        table
+            .try_charge_ns_recv_gate(ns, &mut s1, 2048)
+            .expect("s1 reserve");
+        // s2 drains to 0 while s1 has not yet mutated its recv_buffer.
+        s2.ooo_bytes = 0;
+        table.reconcile_ns_recv(ns, &mut s2);
+        assert_eq!(table.per_ns_recv_bytes.lock().get(&ns).copied(), Some(2048));
+
+        // Now s1 commits its bytes and reconciles without panic.
+        s1.ooo_bytes = 2048;
+        table.reconcile_ns_recv(ns, &mut s1);
+        assert_eq!(table.per_ns_recv_bytes.lock().get(&ns).copied(), Some(2048));
+
+        // Concurrent sibling cannot bypass MAX_RECV_BYTES_PER_NS while s1 holds a reservation.
+        let rem = SocketTable::MAX_RECV_BYTES_PER_NS - 2048;
+        table
+            .try_charge_ns_recv_gate(ns, &mut s1, rem)
+            .expect("s1 fill cap");
+        assert!(table.try_charge_ns_recv_gate(ns, &mut s2, 1).is_err());
+
+        // Cleanup refunds unused reservation back to 0 and prunes the row.
+        s1.ooo_bytes = 0;
+        table.reconcile_ns_recv(ns, &mut s1);
+        assert!(!table.per_ns_recv_bytes.lock().contains_key(&ns));
     }
 }
