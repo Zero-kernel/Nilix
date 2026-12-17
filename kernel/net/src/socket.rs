@@ -4067,8 +4067,10 @@ impl SocketState {
                         SockPollReadiness {
                             readable,
                             writable,
-                            hup: false,
-                            err: self.has_errqueue_pending(),
+                            hup: state.is_closed(),
+                            err: self.has_errqueue_pending()
+                                || (state.is_closed()
+                                    && self.opt_pending_error.load(Ordering::Acquire) != 0),
                             rdhup: cb.fin_received,
                         }
                     }
@@ -4565,8 +4567,11 @@ pub enum SocketError {
     NotBound,
     /// Socket is closed
     Closed,
-    /// Operation timed out
+    /// Operation timed out (e.g., SO_RCVTIMEO / connect wait timeout)
     Timeout,
+    /// Peer connection timed out (e.g., TCP keepalive expiry — always ETIMEDOUT,
+    /// distinct from `SO_RCVTIMEO` expiry which maps to `EAGAIN`).
+    ConnectionTimedOut,
     /// Payload exceeds TCP/UDP size limits
     MessageTooLarge,
     /// No current process context
@@ -11425,6 +11430,17 @@ impl SocketTable {
         )
     }
 
+    #[inline]
+    fn consume_pending_recv_error(sock: &SocketArc) -> SocketError {
+        if sock.is_closed() {
+            return SocketError::Closed;
+        }
+        match sock.take_pending_error() {
+            110 => SocketError::ConnectionTimedOut, // ETIMEDOUT
+            _ => SocketError::Closed,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tcp_recv_with_commit_inner<E, F>(
         &self,
@@ -11486,7 +11502,9 @@ impl SocketTable {
                         }
                     }
                 }
-                return Err(RecvTransactionError::Socket(SocketError::Closed));
+                return Err(RecvTransactionError::Socket(
+                    Self::consume_pending_recv_error(sock),
+                ));
             };
 
             {
@@ -11497,19 +11515,28 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
                 let mut guard = sock.tcp.lock();
-                let tcp_state = guard
-                    .as_mut()
-                    .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
-                if tcp_state.control.state.is_closed() {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed));
-                }
+                let Some(tcp_state) = guard.as_mut() else {
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
+                };
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
-                if !tcp_state.control.state.can_receive() && !tfo_early {
+                let has_unread = !tcp_state.control.recv_buffer.is_empty();
+                if tcp_state.control.state.is_closed() {
+                    if !has_unread {
+                        *guard = None;
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
+                } else if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
 
-                if !tcp_state.control.recv_buffer.is_empty() {
+                if has_unread {
                     let requested = core::cmp::min(max_len, tcp_state.control.recv_buffer.len());
                     drop(guard);
 
@@ -11575,6 +11602,8 @@ impl SocketTable {
                     tcp_state.control.recv_buffer.drain_prefix(actual);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    let detach_drained_closed = tcp_state.control.state.is_closed()
+                        && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
                     {
@@ -11635,6 +11664,9 @@ impl SocketTable {
                         (None, None)
                     };
 
+                    if detach_drained_closed {
+                        *guard = None;
+                    }
                     drop(guard);
                     drop(_operation);
                     sock.rx_bytes.fetch_add(actual as u64, Ordering::Relaxed);
@@ -11688,7 +11720,18 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Timeout))
                 }
                 WaitOutcome::Closed => {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed))
+                    if !sock.is_closed()
+                        && sock
+                            .tcp
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|ts| !ts.control.recv_buffer.is_empty())
+                    {
+                        continue;
+                    }
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
                 }
                 WaitOutcome::NoProcess => {
                     return Err(RecvTransactionError::Socket(SocketError::NoProcess))
@@ -11761,7 +11804,9 @@ impl SocketTable {
                         }
                     }
                 }
-                return Err(RecvTransactionError::Socket(SocketError::Closed));
+                return Err(RecvTransactionError::Socket(
+                    Self::consume_pending_recv_error(sock),
+                ));
             };
 
             {
@@ -11770,19 +11815,28 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
                 let mut guard = sock.tcp.lock();
-                let tcp_state = guard
-                    .as_mut()
-                    .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
-                if tcp_state.control.state.is_closed() {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed));
-                }
+                let Some(tcp_state) = guard.as_mut() else {
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
+                };
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
-                if !tcp_state.control.state.can_receive() && !tfo_early {
+                let has_unread = !tcp_state.control.recv_buffer.is_empty();
+                if tcp_state.control.state.is_closed() {
+                    if !has_unread {
+                        *guard = None;
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
+                } else if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
 
-                if !tcp_state.control.recv_buffer.is_empty() {
+                if has_unread {
                     let requested = core::cmp::min(buf.len(), tcp_state.control.recv_buffer.len());
                     drop(guard);
 
@@ -11829,6 +11883,8 @@ impl SocketTable {
                     tcp_state.control.recv_buffer.drain_prefix(drain_n);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    let detach_drained_closed = tcp_state.control.state.is_closed()
+                        && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
                     {
@@ -11885,6 +11941,9 @@ impl SocketTable {
                         (None, None)
                     };
 
+                    if detach_drained_closed {
+                        *guard = None;
+                    }
                     drop(guard);
                     drop(_operation);
                     sock.rx_bytes.fetch_add(drain_n as u64, Ordering::Relaxed);
@@ -11936,7 +11995,18 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Timeout))
                 }
                 WaitOutcome::Closed => {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed))
+                    if !sock.is_closed()
+                        && sock
+                            .tcp
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|ts| !ts.control.recv_buffer.is_empty())
+                    {
+                        continue;
+                    }
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
                 }
                 WaitOutcome::NoProcess => {
                     return Err(RecvTransactionError::Socket(SocketError::NoProcess))
@@ -19713,7 +19783,10 @@ impl SocketTable {
         // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
         while let Some((sock, cleanup_kind)) = to_cleanup.pop() {
             #[cfg(feature = "conntrack")]
-            let ct_close = if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+            let ct_close = if matches!(
+                cleanup_kind,
+                TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
+            ) {
                 let meta = sock.meta_snapshot();
                 match (
                     meta.local_ip.map(Ipv4Addr),
@@ -19772,7 +19845,9 @@ impl SocketTable {
                     }
                 }
             }
-            self.cleanup_tcp_connection(&sock);
+            let preserve_unread_recv =
+                cleanup_kind == TimerCleanupKind::KeepaliveTimeout && !sock.is_closed();
+            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv);
             #[cfg(feature = "conntrack")]
             if let Some((key, token)) = ct_close {
                 let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
@@ -19879,6 +19954,10 @@ impl SocketTable {
     /// initiated by the local side), this function also removes the socket from
     /// the sockets map to prevent memory leaks.
     fn cleanup_tcp_connection(&self, sock: &SocketArc) {
+        self.cleanup_tcp_connection_inner(sock, false);
+    }
+
+    fn cleanup_tcp_connection_inner(&self, sock: &SocketArc, preserve_unread_recv: bool) {
         let meta = sock.meta_snapshot();
 
         // Only remove local port binding if this socket owns it.
@@ -19945,23 +20024,36 @@ impl SocketTable {
                 m.local_port = None;
             }
             if sock.domain == SocketDomain::Inet6 {
-                let v6_uncharge = {
+                let (v6_uncharge, v6_relinquished) = {
                     let mut v6t = self.v6_tcp_bindings.lock();
+                    let owned = Self::peek_binding_kind(&v6t, binding_key, Arc::as_ptr(sock));
                     if sock.is_closed() {
-                        Self::remove_binding_charged(&mut v6t, binding_key, Some(Arc::as_ptr(sock)))
+                        (
+                            Self::remove_binding_charged(
+                                &mut v6t,
+                                binding_key,
+                                Some(Arc::as_ptr(sock)),
+                            ),
+                            owned.is_some(),
+                        )
                     } else {
                         match Self::resolve_while_alive_teardown(
                             &mut v6t,
                             binding_key,
                             Arc::as_ptr(sock),
                         ) {
-                            TeardownAction::Removed(c) => c,
-                            TeardownAction::SkipExplicit => None,
+                            TeardownAction::Removed(c) => (c, owned.is_some()),
+                            TeardownAction::SkipExplicit => (None, false),
                         }
                     }
                 };
                 if let Some(cgid) = v6_uncharge {
                     self.enqueue_port_uncharge(cgid, 1);
+                }
+                if v6_relinquished {
+                    let mut m = sock.meta.lock();
+                    m.local_ip6 = None;
+                    m.local_port = None;
                 }
             }
         }
@@ -20006,6 +20098,7 @@ impl SocketTable {
         let mut tcp_guard = sock.tcp.lock();
         let mut detached_tfo_to_release = None;
         let mut wake_waiters = None;
+        let mut retain_unread_tcb = false;
         if let Some(tcp_state) = tcp_guard.as_mut() {
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
@@ -20015,31 +20108,49 @@ impl SocketTable {
                 tcp_state.data_waiters.clone(),
             ));
             // Uncharge the residual per-namespace send bytes before the TCB is
-            // dropped. LOAD-BEARING for the path where is_closed() is false below
-            // (the Arc lives on with the TCB nulled, so impl Drop would find None
-            // and uncharge 0 — this is then the only uncharge that runs). Mirrors
-            // detach_tcp_uncharged under the already-held guard (no re-lock). Only
-            // sock.tcp is held here (tcp_bindings/tcp_conns released above), so
-            // per_ns_send_bytes stays a pure leaf.
+            // dropped (or retained only for unread receive drain).
             let charged = tcp_state.control.ns_charged_send_bytes;
             if charged > 0 {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
                 tcp_state.control.ns_charged_send_bytes = 0;
             }
-            // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
-            // is_closed()==false path: the Arc lives on with the TCB nulled, so Drop
-            // later finds None and this is the only recv uncharge that runs).
-            let rcharged = tcp_state.control.ns_charged_recv_bytes;
-            if rcharged > 0 {
-                self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
-                tcp_state.control.ns_charged_recv_bytes = 0;
-            }
+            tcp_state.control.send_buffer.clear();
+            tcp_state.control.send_buffer_bytes = 0;
             if let Some((_, staged_charged)) = tcp_state.pending_synack_payload.take() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
             }
             tcp_state.pending_tfo_segments = None;
+
+            if preserve_unread_recv
+                && !sock.is_closed()
+                && !tcp_state.control.recv_buffer.is_empty()
+            {
+                // Keep queued acknowledged receive bytes and their per-namespace
+                // receive charge intact for an open descriptor until drained or
+                // closed; drop out-of-order segments and disable all timers.
+                tcp_state.control.ooo_queue.clear();
+                tcp_state.control.ooo_bytes = 0;
+                self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                tcp_state.control.state = TcpState::Closed;
+                tcp_state.control.keepalive_enabled = false;
+                tcp_state.control.keepalive_probe_in_flight = false;
+                tcp_state.control.fin_sent = false;
+                tcp_state.control.fin_retransmit_in_flight = false;
+                retain_unread_tcb = true;
+            } else {
+                // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
+                // is_closed()==false path: the Arc lives on with the TCB nulled, so Drop
+                // later finds None and this is the only recv uncharge that runs).
+                let rcharged = tcp_state.control.ns_charged_recv_bytes;
+                if rcharged > 0 {
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
+                    tcp_state.control.ns_charged_recv_bytes = 0;
+                }
+            }
         }
-        *tcp_guard = None;
+        if !retain_unread_tcb {
+            *tcp_guard = None;
+        }
         drop(tcp_guard);
         if let Some((state_waiters, data_waiters)) = wake_waiters {
             state_waiters.wake_all();
@@ -28093,6 +28204,312 @@ mod tests {
 
         table.close(s1.id);
         table.close(s2.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_unread_drain_recv_timeout_data_conntrack_and_v6_unbind() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // 1. Keepalive timeout in CloseWait with unread bytes in recv_buffer must:
+        //    - preserve the unread bytes and their per-ns recv charge until drained,
+        //    - report readable/hup/err in poll_readiness(),
+        //    - allow recv() to drain all queued bytes cleanly (releasing charge & TCB),
+        //    - then report SocketError::ConnectionTimedOut (distinct from SO_RCVTIMEO Timeout).
+        let table = SocketTable::new();
+        let ns_u = NamespaceId(7492);
+        let sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create unread sock");
+        let lip = Ipv4Addr([10, 0, 10, 1]);
+        let rip = Ipv4Addr([10, 0, 10, 2]);
+        sock.bind_local(lip, 43_001);
+        sock.set_remote(rip, 443);
+        let mut tcb = TcpControlBlock::new_client(lip, 43_001, rip, 443, 700);
+        tcb.state = TcpState::CloseWait;
+        tcb.fin_received = true;
+        tcb.snd_una = 701;
+        tcb.snd_nxt = 701;
+        tcb.rcv_nxt = 806;
+        tcb.last_activity = 1_000;
+        tcb.recv_buffer
+            .try_extend_from_slice(b"hello")
+            .expect("seed unread recv_buffer");
+        table
+            .try_charge_ns_recv_gate(ns_u, &mut tcb, 5)
+            .expect("charge 5 recv bytes");
+        sock.attach_tcp(tcb).expect("attach unread tcb");
+        sock.set_keepalive(true);
+        sock.set_tcp_keepidle(10);
+        sock.set_tcp_keepintvl(5);
+        sock.set_tcp_keepcnt(1);
+
+        let run_ka = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |_t, _p, _ns| true)
+            })
+        };
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+
+        // TCB retained in Closed state with unread bytes and charge intact.
+        assert!(!sock.is_closed());
+        assert_eq!(sock.tcp_state(), Some(TcpState::Closed));
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_u)
+                .copied()
+                .unwrap_or(0),
+            5,
+            "unread recv charge must survive keepalive timeout until drained"
+        );
+        let ready = sock.poll_readiness();
+        assert!(ready.readable && ready.hup && ready.err);
+
+        // Drain the buffered bytes in two reads: first 2 bytes, then remaining 3 bytes.
+        let mut drained = alloc::vec::Vec::new();
+        let n1 = table
+            .tcp_recv_with_commit(&sock, &ctx, CapId::INVALID, 2, Some(0), |data| {
+                drained.extend_from_slice(data);
+                Ok::<(), ()>(())
+            })
+            .expect("drain first 2 unread bytes");
+        assert_eq!(n1, 2);
+        assert_eq!(drained.as_slice(), b"he");
+        let n2 = table
+            .tcp_recv_with_commit(&sock, &ctx, CapId::INVALID, 8, Some(0), |data| {
+                drained.extend_from_slice(data);
+                Ok::<(), ()>(())
+            })
+            .expect("drain remaining 3 unread bytes");
+        assert_eq!(n2, 3);
+        assert_eq!(drained.as_slice(), b"hello");
+        assert!(
+            sock.tcp.lock().is_none(),
+            "TCB must detach once final unread byte is drained"
+        );
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_u)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "per-ns recv charge must return to 0 after draining unread bytes"
+        );
+
+        // Next recv after draining consumes ETIMEDOUT as ConnectionTimedOut (NOT Closed/Timeout).
+        let err = table
+            .tcp_recv_with_commit(
+                &sock,
+                &ctx,
+                CapId::INVALID,
+                8,
+                Some(0),
+                |_| Ok::<(), ()>(()),
+            )
+            .expect_err("recv after keepalive timeout must surface ConnectionTimedOut");
+        assert!(matches!(
+            err,
+            RecvTransactionError::Socket(SocketError::ConnectionTimedOut)
+        ));
+        table.close(sock.id);
+
+        // 2. Empty-stream recv (both commit and unlocked-partial paths) reports
+        //    ConnectionTimedOut when keepalive expires.
+        let empty_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create empty sock");
+        empty_sock.bind_local(lip, 43_002);
+        empty_sock.set_remote(rip, 443);
+        let mut et = TcpControlBlock::new_client(lip, 43_002, rip, 443, 900);
+        et.state = TcpState::Established;
+        et.last_activity = 1_000;
+        empty_sock.attach_tcp(et).expect("attach empty tcb");
+        empty_sock.set_keepalive(true);
+        empty_sock.set_tcp_keepidle(10);
+        empty_sock.set_tcp_keepintvl(5);
+        empty_sock.set_tcp_keepcnt(1);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        let mut scratch = [0u8; 8];
+        let splice_err = table
+            .tcp_recv_with_unlocked_partial_commit(
+                &empty_sock,
+                &ctx,
+                CapId::INVALID,
+                &mut scratch,
+                Some(0),
+                |_| Ok::<usize, ()>(0),
+            )
+            .expect_err("empty recv after keepalive timeout must report ConnectionTimedOut");
+        assert!(matches!(
+            splice_err,
+            RecvTransactionError::Socket(SocketError::ConnectionTimedOut)
+        ));
+        table.close(empty_sock.id);
+
+        // 3. Data retry exhaustion (TimeoutClose) must also retire tracked Established
+        //    IPv4 conntrack flows to TimeWait rather than pinning slots for 5 days.
+        #[cfg(feature = "conntrack")]
+        {
+            use crate::conntrack::{
+                conntrack_table, CtEgressResult, CtProtoState, FlowKey, L4Meta, TcpCtState,
+                IPPROTO_TCP,
+            };
+            let ct = conntrack_table();
+            let ns_ct = NamespaceId(7491);
+            ct.drain_ns(ns_ct.0);
+            let data_sock = table
+                .create_tcp_socket(test_label(), ns_ct)
+                .expect("create data timeout sock");
+            data_sock.bind_local(lip, 43_003);
+            data_sock.set_remote(rip, 443);
+            let mut dt = TcpControlBlock::new_client(lip, 43_003, rip, 443, 1_100);
+            dt.state = TcpState::Established;
+            dt.retries = TCP_MAX_RETRIES;
+            data_sock.attach_tcp(dt).expect("attach data timeout tcb");
+            let (ct_key, _) = FlowKey::from_packet(ns_ct.0, IPPROTO_TCP, lip, rip, 43_003, 443);
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_ct.0,
+                    IPPROTO_TCP,
+                    lip,
+                    rip,
+                    43_003,
+                    443,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns_ct.0,
+                IPPROTO_TCP,
+                rip,
+                lip,
+                443,
+                43_003,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_ct.0,
+                    IPPROTO_TCP,
+                    lip,
+                    rip,
+                    43_003,
+                    443,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(ct.tcp_close_token(&ct_key).is_some());
+            assert!(table.run_tcp_timers_blocking(20_000, true));
+            assert_eq!(
+                ct.lookup(&ct_key).map(|e| e.state),
+                Some(CtProtoState::Tcp(TcpCtState::TimeWait)),
+                "data retry TimeoutClose must retire Established conntrack flow to TimeWait"
+            );
+            ct.drain_ns(ns_ct.0);
+        }
+
+        // 4. Implicitly bound native IPv6 client relinquishing its ephemeral binding on
+        //    keepalive expiry must clear meta.local_ip6 and meta.local_port so a later
+        //    connect() allocates and charges a fresh binding instead of ghost-reusing it.
+        let global_table = socket_table();
+        let ns_v6 = NamespaceId(0);
+        let srv6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 srv");
+        global_table
+            .bind_tcp_v6(
+                &srv6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                Some(19_614),
+                true,
+            )
+            .expect("bind v6 srv");
+        global_table
+            .listen(&srv6, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6 srv");
+
+        let cli6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 cli");
+        cli6.set_keepalive(true);
+        cli6.set_tcp_keepidle(10);
+        cli6.set_tcp_keepintvl(5);
+        cli6.set_tcp_keepcnt(1);
+        global_table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        global_table
+            .tcp_v6_connect_loopback(
+                &cli6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                19_614,
+            )
+            .expect("connect implicitly bound v6 cli");
+        let old_port = cli6
+            .meta_snapshot()
+            .local_port
+            .expect("implicit ephemeral v6 port");
+        let acc6 = global_table
+            .poll_accept_ready(&srv6)
+            .expect("poll v6 accept")
+            .expect("v6 child");
+
+        // Simulate blocked output rules causing permanent probe failure -> keepalive timeout.
+        assert!(
+            global_table.run_tcp_timers_blocking_with_keepalive(11_000, true, |work| {
+                global_table.finish_keepalive_with_outcome(work, |_t, _p, _ns| {
+                    KeepaliveSendOutcome::PermanentFailure
+                })
+            })
+        );
+        assert!(
+            global_table.run_tcp_timers_blocking_with_keepalive(16_000, true, |work| {
+                global_table.finish_keepalive_with_outcome(work, |_t, _p, _ns| {
+                    KeepaliveSendOutcome::PermanentFailure
+                })
+            })
+        );
+        assert!(!cli6.is_closed());
+        assert!(
+            !global_table
+                .v6_tcp_bindings
+                .lock()
+                .contains_key(&(ns_v6, old_port)),
+            "ephemeral IPv6 binding must be removed on keepalive timeout"
+        );
+        assert_eq!(
+            cli6.meta_snapshot().local_port,
+            None,
+            "relinquished IPv6 ephemeral local_port must be cleared"
+        );
+        assert_eq!(
+            cli6.meta_snapshot().local_ip6,
+            None,
+            "relinquished IPv6 ephemeral local_ip6 must be cleared"
+        );
+
+        global_table.close(cli6.id);
+        global_table.close(acc6.id);
+        global_table.close(srv6.id);
     }
 
     #[test]
