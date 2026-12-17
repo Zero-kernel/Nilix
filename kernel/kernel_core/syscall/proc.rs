@@ -6600,11 +6600,20 @@ pub(super) fn apply_setresgid_locked(
 }
 
 /// Pure Linux `setfsuid(2)` transition: returns `(old_fsuid, changed)`.
+/// Applies Linux `cap_task_fix_setuid(LSM_SETID_FS)` effective capability
+/// adjustments for `CAP_FS_MASK` when transitioning `fsuid` across `0`.
 pub(super) fn apply_setfsuid_locked(
     creds: &mut crate::process::Credentials,
     fsuid: u32,
     lsm_allowed: bool,
 ) -> (u32, bool) {
+    const CAP_FS_MASK: u64 = (1u64 << crate::process::CAP_CHOWN)
+        | (1u64 << crate::process::CAP_DAC_OVERRIDE)
+        | (1u64 << crate::process::CAP_DAC_READ_SEARCH)
+        | (1u64 << crate::process::CAP_FOWNER)
+        | (1u64 << crate::process::CAP_FSETID)
+        | (1u64 << crate::process::CAP_MKNOD)
+        | (1u64 << crate::process::CAP_MAC_OVERRIDE);
     let old = creds.fsuid;
     if fsuid == u32::MAX || !lsm_allowed {
         return (old, false);
@@ -6616,6 +6625,11 @@ pub(super) fn apply_setfsuid_locked(
         || fsuid == old;
     if allowed && fsuid != old {
         creds.fsuid = fsuid;
+        if old == 0 && fsuid != 0 {
+            creds.cap_effective &= !CAP_FS_MASK;
+        } else if old != 0 && fsuid == 0 {
+            creds.cap_effective |= creds.cap_permitted & CAP_FS_MASK;
+        }
         return (old, true);
     }
     (old, false)
@@ -6698,13 +6712,40 @@ fn current_creds_and_mm() -> Result<
     (
         Arc<crate::process::SharedCredentials>,
         Arc<crate::process::MmLock>,
+        Arc<crate::user_namespace::UserNamespace>,
     ),
     SyscallError,
 > {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let proc = proc_arc.lock();
-    Ok((proc.shared_credentials(), Arc::clone(&proc.mm)))
+    Ok((
+        proc.shared_credentials(),
+        Arc::clone(&proc.mm),
+        Arc::clone(&proc.user_ns),
+    ))
+}
+
+#[inline]
+pub(super) fn validate_mapped_uid(
+    user_ns: &crate::user_namespace::UserNamespace,
+    uid: u32,
+) -> Result<(), SyscallError> {
+    if uid != u32::MAX && user_ns.map_uid_from_ns(uid).is_none() {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn validate_mapped_gid(
+    user_ns: &crate::user_namespace::UserNamespace,
+    gid: u32,
+) -> Result<(), SyscallError> {
+    if gid != u32::MAX && user_ns.map_gid_from_ns(gid).is_none() {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
 }
 
 /// `setuid(105)`
@@ -6716,7 +6757,8 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, uid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    validate_mapped_uid(&user_ns, uid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
@@ -6756,7 +6798,8 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, u32::MAX, gid).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    validate_mapped_gid(&user_ns, gid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
@@ -6793,7 +6836,9 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setresuid(&ctx, ruid, euid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    validate_mapped_uid(&user_ns, ruid)?;
+    validate_mapped_uid(&user_ns, euid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
@@ -6830,7 +6875,9 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setresuid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    validate_mapped_gid(&user_ns, rgid)?;
+    validate_mapped_gid(&user_ns, egid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
@@ -6870,7 +6917,10 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     if ruid == u32::MAX && euid == u32::MAX && suid == u32::MAX {
         return Ok(0);
     }
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    validate_mapped_uid(&user_ns, ruid)?;
+    validate_mapped_uid(&user_ns, euid)?;
+    validate_mapped_uid(&user_ns, suid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
@@ -6933,7 +6983,10 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     if rgid == u32::MAX && egid == u32::MAX && sgid == u32::MAX {
         return Ok(0);
     }
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    validate_mapped_gid(&user_ns, rgid)?;
+    validate_mapped_gid(&user_ns, egid)?;
+    validate_mapped_gid(&user_ns, sgid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
@@ -7005,11 +7058,14 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, fsuid, u32::MAX).is_ok()
     };
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let effective_allowed = lsm_allowed && user_ns.map_uid_from_ns(fsuid).is_some();
+    let mut did_change = false;
     let prev = shared
         .mutate(|creds| {
-            let (old, changed) = apply_setfsuid_locked(creds, fsuid, lsm_allowed);
+            let (old, changed) = apply_setfsuid_locked(creds, fsuid, effective_allowed);
             if changed {
+                did_change = true;
                 mm_arc.lock().dumpable = false;
             }
             Ok(if changed {
@@ -7019,6 +7075,9 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
             })
         })
         .map_err(creds_err_to_syscall)?;
+    if did_change {
+        crate::process::bump_syscall_slow_event_seq();
+    }
     Ok(prev as usize)
 }
 
@@ -7040,11 +7099,14 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, u32::MAX, fsgid).is_ok()
     };
-    let (shared, mm_arc) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let effective_allowed = lsm_allowed && user_ns.map_gid_from_ns(fsgid).is_some();
+    let mut did_change = false;
     let prev = shared
         .mutate(|creds| {
-            let (old, changed) = apply_setfsgid_locked(creds, fsgid, lsm_allowed);
+            let (old, changed) = apply_setfsgid_locked(creds, fsgid, effective_allowed);
             if changed {
+                did_change = true;
                 mm_arc.lock().dumpable = false;
             }
             Ok(if changed {
@@ -7054,6 +7116,9 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
             })
         })
         .map_err(creds_err_to_syscall)?;
+    if did_change {
+        crate::process::bump_syscall_slow_event_seq();
+    }
     Ok(prev as usize)
 }
 

@@ -181,16 +181,18 @@ pub(super) fn sys_prlimit64(
     let old = {
         let mut proc = self_proc.lock();
         let old = proc.rlimits[idx];
-        // Raising the hard limit requires host root; check inline under PCB lock
-        // only when needed (avoids re-locking PROCESS_TABLE on the common path).
-        let is_root = if nv.rlim_max > old.rlim_max {
-            proc.try_credentials_read()
-                .map(|c| proc.user_ns.map_uid_from_ns(c.euid) == Some(0))
-                .unwrap_or(false)
+        // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
+        // `do_prlimit`); check inline under PCB lock only when needed.
+        let can_raise_max = if nv.rlim_max > old.rlim_max {
+            proc.user_ns.is_root()
+                && proc
+                    .try_credentials_read()
+                    .map(|c| c.has_cap(crate::process::CAP_SYS_RESOURCE))
+                    .unwrap_or(false)
         } else {
             false
         };
-        let stored = validate_rlimit_change(old, nv, is_root)?;
+        let stored = validate_rlimit_change(old, nv, can_raise_max)?;
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             proc.rlimits[idx] = stored;
             crate::process::bump_syscall_slow_event_seq();

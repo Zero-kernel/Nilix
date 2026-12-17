@@ -1999,14 +1999,20 @@ pub(super) fn exec_from_bytes(
         } else {
             None
         };
-        if pending_exec_creds.is_some() {
-            // Linux clears pdeathsig on privilege-changing execve so an unprivileged
-            // parent cannot signal a setuid/setgid child upon parent exit.
+        if pending_exec_creds.is_some() || stack_creds.at_secure {
+            // Linux `begin_new_exec` clears pdeathsig whenever AT_SECURE is set
+            // (including existing uid != euid / gid != egid) or a setuid/setgid
+            // transition occurred, so an unprivileged parent cannot signal a
+            // nondumpable child upon parent exit.
             proc.pdeathsig = 0;
         }
         let non_setid_creds_arc = if pending_exec_creds.is_none() {
             proc.try_credentials_read().and_then(|c| {
                 let needs_update = c.keepcaps
+                    || c.suid != c.euid
+                    || c.fsuid != c.euid
+                    || c.sgid != c.egid
+                    || c.fsgid != c.egid
                     || (c.euid == 0
                         && (c.cap_permitted & !c.cap_bounding != 0
                             || c.cap_effective & !c.cap_bounding != 0))
@@ -2268,10 +2274,16 @@ pub(super) fn exec_from_bytes(
     Ok(0)
 }
 
-/// Apply Linux post-`execve` capability transitions for a non-setid execution:
-/// always clear `keepcaps`, clamp root capabilities by `cap_bounding`, and reset
-/// non-root `cap_permitted`/`cap_effective` strictly to `cap_ambient` (no file caps).
+/// Apply Linux post-`execve` credential and capability transitions for a
+/// non-setid execution: synchronize `suid`/`fsuid` to `euid` and `sgid`/`fsgid`
+/// to `egid` (POSIX `execve(2)`), always clear `keepcaps`, clamp root
+/// capabilities by `cap_bounding`, and reset non-root `cap_permitted` /
+/// `cap_effective` strictly to `cap_ambient` (no file caps).
 pub(super) fn apply_post_exec_caps_locked(creds: &mut crate::process::Credentials) {
+    creds.suid = creds.euid;
+    creds.fsuid = creds.euid;
+    creds.sgid = creds.egid;
+    creds.fsgid = creds.egid;
     creds.keepcaps = false;
     if creds.euid == 0 {
         let bound = creds.cap_bounding & crate::process::CAP_VALID_MASK;

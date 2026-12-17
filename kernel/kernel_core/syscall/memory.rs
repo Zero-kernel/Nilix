@@ -6555,6 +6555,7 @@ fn sys_munmap_impl(
     // Phase 2 (no Process lock): perform PT unmap via with_current_manager().
     // Phase 3 (Process lock): remove PCB record and uncharge cgroup.
     // Phase 1 operates on shared MmState via mm Arc.
+    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
     let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys, unmap_sfp) = {
         let mut proc = process.lock();
         let tgid = proc.tgid;
@@ -7435,6 +7436,39 @@ fn sys_munmap_impl(
     Ok(0)
 }
 
+/// RAII guard that increments `mm.swap_out_inhibit` and waits for any in-flight
+/// `kswapd` / `kcompactd` / `khugepaged` `swap_out_in_progress` quiesce window
+/// to drain before returning. Prevents `mprotect`, `munmap`, `mlock`, and
+/// `mlockall` from racing with `PTE_SWAP_WP` without returning non-POSIX `EAGAIN`.
+struct SwapOutInhibitGuard(Arc<crate::process::MmLock>);
+
+impl SwapOutInhibitGuard {
+    fn acquire_and_wait(process: &ProcessArc) -> Self {
+        let mm_arc = {
+            let proc = process.lock();
+            Arc::clone(&proc.mm)
+        };
+        let mut in_flight = {
+            let mut mm = mm_arc.lock();
+            mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
+            mm.swap_out_in_progress
+        };
+        let guard = Self(Arc::clone(&mm_arc));
+        while in_flight {
+            crate::scheduler_hook::force_reschedule();
+            in_flight = mm_arc.lock().swap_out_in_progress;
+        }
+        guard
+    }
+}
+
+impl Drop for SwapOutInhibitGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.lock();
+        guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
+    }
+}
+
 /// mprotect 保护标志
 pub(super) const PROT_READ: i32 = 0x1;
 pub(super) const PROT_WRITE: i32 = 0x2;
@@ -7449,6 +7483,7 @@ pub(super) fn reconcile_cow_mprotect_flags(
     mut requested: PageTableFlags,
 ) -> PageTableFlags {
     let has_uffd_wp = current.contains(mm::page_table::PTE_UFFD_WP);
+    let has_swap_wp = current.contains(mm::page_table::PTE_SWAP_WP);
     let tracked = current.contains(cow_flag()) || current.contains(cow_readonly_flag());
     if tracked {
         if requested.contains(PageTableFlags::WRITABLE) {
@@ -7460,11 +7495,16 @@ pub(super) fn reconcile_cow_mprotect_flags(
             requested.insert(cow_readonly_flag());
         }
     }
-    // Preserve software userfaultfd write-protection across mprotect transitions
-    // so `mprotect(PROT_READ|PROT_WRITE)` can never bypass `PTE_UFFD_WP`.
+    // Preserve software userfaultfd and swap/migration/collapse write-protection
+    // across mprotect transitions so `mprotect(PROT_READ|PROT_WRITE)` can never
+    // bypass `PTE_UFFD_WP` or `PTE_SWAP_WP` writer quiescing.
     if has_uffd_wp {
         requested.remove(PageTableFlags::WRITABLE);
         requested.insert(mm::page_table::PTE_UFFD_WP);
+    }
+    if has_swap_wp {
+        requested.remove(PageTableFlags::WRITABLE);
+        requested.insert(mm::page_table::PTE_SWAP_WP);
     }
     // Preserve hardware device-memory cache attributes (e.g. /dev/fb0 MMIO VRAM)
     // across mprotect permission changes so MMIO PTEs never become write-back RAM.
@@ -7628,6 +7668,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.fork_in_progress {
                     return Some(Err(SyscallError::EAGAIN));
                 }
+                if mm.swap_out_in_progress {
+                    // Fall through to the slow path, which waits cleanly via
+                    // `SwapOutInhibitGuard` instead of returning non-POSIX EAGAIN.
+                    return None;
+                }
                 if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
                     return Some(Err(SyscallError::EPERM));
                 }
@@ -7664,7 +7709,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 | PageTableFlags::NO_EXECUTE
                                 | cow_flag()
                                 | cow_readonly_flag()
-                                | mm::page_table::PTE_UFFD_WP;
+                                | mm::page_table::PTE_UFFD_WP
+                                | mm::page_table::PTE_SWAP_WP;
                             match manager.update_user_page_flags_no_flush(page, |current_flags| {
                                 let reconciled =
                                     reconcile_cow_mprotect_flags(current_flags, pte_flags);
@@ -7725,6 +7771,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    // Hold `SwapOutInhibitGuard` across Phase 0, ELF/brk, and Paths A/B/C so
+    // `kswapd`/`kcompactd`/`khugepaged` `PTE_SWAP_WP` quiescing drains before
+    // any PTE or VMA permission update and cannot re-enter mid-mprotect.
+    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     // Phase 0: Under process lock, classify each mmap_regions entry in
     // [addr, end) by its current PROT_NONE status.  This determines whether
@@ -7906,10 +7956,43 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 .try_reserve_exact(page_count)
                 .map_err(|_| SyscallError::ENOMEM)?;
             // Hold `mm_arc` across PTE inspection/update (canonical MmState -> PT_LOCK
-            // order) and re-read `mm.mdwe_flags` to close concurrent PR_SET_MDWE races.
+            // order) and re-verify every invariant checked before dropping `mm` so a
+            // concurrent `CLONE_VM` sibling cannot swap a read-only `MAP_SHARED` file,
+            // sealed range, or in-flight fork/migration beneath this ELF/brk mprotect.
             let mm_guard = mm_arc.lock();
+            if mm_guard.fork_in_progress || mm_guard.swap_out_in_progress {
+                return Err(SyscallError::EAGAIN);
+            }
+            if mm_guard.is_range_sealed(addr, end) {
+                return Err(SyscallError::EPERM);
+            }
+            if mm_guard
+                .has_vma_overlap_checked(addr, end)
+                .map_err(|()| SyscallError::ENOMEM)?
+            {
+                return Err(SyscallError::ENOMEM);
+            }
+            let live_brk_hi = (mm_guard.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+            let live_brk_lo = mm_guard.brk_start & !(PAGE_SIZE - 1);
+            let live_covers_brk = mm_guard.brk_start != 0
+                && live_brk_hi > live_brk_lo
+                && addr >= live_brk_lo
+                && end <= live_brk_hi;
+            let live_covers_elf = mm_guard
+                .elf_segments
+                .as_deref()
+                .is_some_and(|segs| elf_segments_cover(segs, addr, end));
+            if !live_covers_elf && !live_covers_brk {
+                return Err(SyscallError::ENOMEM);
+            }
             let live_mdwe_flags = mm_guard.mdwe_flags;
-            check_mprotect_wx_policy(strict_wx, live_mdwe_flags, prot, covers_elf, covers_brk)?;
+            check_mprotect_wx_policy(
+                strict_wx,
+                live_mdwe_flags,
+                prot,
+                live_covers_elf,
+                live_covers_brk,
+            )?;
             let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
             let res: Result<(), SyscallError> = unsafe {
                 with_current_manager(VirtAddr::new(0), |manager| {
@@ -9595,6 +9678,16 @@ fn sys_mremap_shared_file(
 
         let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
         if new_len > old_len {
+            let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+            if rlim_as != crate::process::RLIM_INFINITY {
+                let projected_as = mm
+                    .vm_charged_bytes
+                    .saturating_add(mm.elf_charged_bytes)
+                    .saturating_add((new_len - old_len) as u64);
+                if projected_as > rlim_as {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
             check_mmap_wx_policy(
                 user_strict_wxorx(),
                 mm.mdwe_flags,
@@ -10144,6 +10237,18 @@ pub(super) fn sys_mremap(
             .is_err()
             {
                 return Err(SyscallError::EPERM);
+            }
+
+            // Enforce RLIMIT_AS on VMA growth when finite.
+            let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+            if rlim_as != crate::process::RLIM_INFINITY {
+                let projected_as = mm
+                    .vm_charged_bytes
+                    .saturating_add(mm.elf_charged_bytes)
+                    .saturating_add(tail_len as u64);
+                if projected_as > rlim_as {
+                    return Err(SyscallError::ENOMEM);
+                }
             }
 
             // style bound: the transient peak is the live map plus the
@@ -12818,7 +12923,7 @@ pub(super) fn sys_madvise_on_cpu(
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
-        if mm.fork_in_progress {
+        if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
         verify_vma_coverage(&mm, addr, end)?;
@@ -13519,6 +13624,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     let (mm_arc, lazy_to_populate, file_to_populate) = {
         let proc = process.lock();
@@ -13825,54 +13931,81 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    let page_covered_by_mm = |mm: &crate::process::MmState, va: usize| -> bool {
+    let mm_covered_end = |mm: &crate::process::MmState, va: usize| -> Option<usize> {
         if mm.vvar_va != 0 && va == mm.vvar_va {
-            return true;
+            return Some(va.saturating_add(0x1000));
         }
         if mm.vdso_va != 0 && va == mm.vdso_va {
-            return true;
+            return Some(va.saturating_add(0x1000));
         }
         if mm.brk_start != 0 && mm.brk > mm.brk_start {
+            let brk_lo = mm.brk_start & !0xfff;
             let brk_end = (mm.brk.saturating_add(0xfff)) & !0xfff;
-            if va >= (mm.brk_start & !0xfff) && va < brk_end {
-                return true;
+            if va >= brk_lo && va < brk_end {
+                return Some(brk_end);
             }
         }
         if let Some((&start, &entry)) = mm.mmap_regions.range(..=va).next_back() {
-            let len = mmap_region_len(entry);
-            if va < start.saturating_add(len) {
-                return true;
+            let span_end = start.saturating_add(mmap_region_len(entry));
+            if va < span_end {
+                return Some(span_end);
             }
         }
-        false
+        None
     };
 
     // Phase 1: Validate full range coverage before writing any bytes to `vec`
     // so an unmapped hole / guard page fails atomically with `ENOMEM`, while
     // permitting live user stack, ELF segments, brk, vDSO, and mmap regions.
+    // Bounded to at most 256 VMA/PTE steps per lock acquisition with O(VMA)
+    // interval jumps and `cond_resched()` between slices so huge lazy/PROT_NONE
+    // mappings never cause a non-preemptible CPU lockup.
     {
-        let proc = process.lock();
-        let root_phys = proc.memory_space as u64;
-        if root_phys == 0 {
-            return Err(SyscallError::ENOMEM);
-        }
-        let mm = proc.mm.lock();
-        let checked = unsafe {
-            mm::page_table::with_user_root_manager(root_phys, |mgr| -> Result<(), SyscallError> {
-                for i in 0..pages {
-                    let va = addr + (i << 12);
-                    let present_user = mgr.is_user_page_resident(x86_64::VirtAddr::new(va as u64));
-                    if !present_user && !page_covered_by_mm(&mm, va) {
-                        return Err(SyscallError::ENOMEM);
-                    }
+        let mut cursor = addr;
+        while cursor < end {
+            let next_cursor = {
+                let proc = process.lock();
+                let root_phys = proc.memory_space as u64;
+                if root_phys == 0 {
+                    return Err(SyscallError::ENOMEM);
                 }
-                Ok(())
-            })
-        };
-        match checked {
-            Some(Ok(())) => {}
-            Some(Err(e)) => return Err(e),
-            None => return Err(SyscallError::ENOMEM),
+                let mm = proc.mm.lock();
+                let checked = unsafe {
+                    mm::page_table::with_user_root_manager(
+                        root_phys,
+                        |mgr| -> Result<usize, SyscallError> {
+                            let mut va = cursor;
+                            let mut steps = 0usize;
+                            while va < end && steps < 256 {
+                                steps += 1;
+                                if let Some(span_end) = mm_covered_end(&mm, va) {
+                                    va = span_end.min(end);
+                                    continue;
+                                }
+                                let present_user =
+                                    mgr.is_user_page_resident(x86_64::VirtAddr::new(va as u64));
+                                if !present_user {
+                                    return Err(SyscallError::ENOMEM);
+                                }
+                                va = va.saturating_add(0x1000);
+                            }
+                            Ok(va)
+                        },
+                    )
+                };
+                match checked {
+                    Some(Ok(next_va)) => next_va,
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(SyscallError::ENOMEM),
+                }
+            };
+            if next_cursor <= cursor {
+                return Err(SyscallError::ENOMEM);
+            }
+            cursor = next_cursor;
+            if cursor < end {
+                crate::scheduler_hook::cond_resched();
+            }
         }
     }
 
@@ -14030,6 +14163,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
 
     let lock_current = (flags & MCL_CURRENT) != 0;
     let lock_onfault = (flags & MCL_ONFAULT) != 0;
+    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     let (mm_arc, swap_targets, lazy_to_populate, file_to_populate) = {
         let proc = process.lock();

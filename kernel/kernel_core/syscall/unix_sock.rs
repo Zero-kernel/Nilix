@@ -1252,9 +1252,9 @@ pub(super) fn sys_unix_sendto_resolved(
             validate_user_ptr(buf, len)?;
         }
         match unix_socket::send_unix_stream_direct(&sock, len, cred, timeout, |off, dst| {
-            // SAFETY: `off + dst.len() <= len` and `validate_user_ptr(buf, len)`
-            // succeeded above; `copy_from_user` re-checks range and faults safely.
-            let src = unsafe { buf.add(off) };
+            let src = (buf as usize)
+                .checked_add(off)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
             copy_from_user(dst, src)
         }) {
             Ok(Some(n)) => return Ok(n),
@@ -1273,7 +1273,9 @@ pub(super) fn sys_unix_sendto_resolved(
             validate_user_ptr(buf, len)?;
         }
         match unix_socket::send_unix_dgram_direct(&sock, len, timeout, |off, dst| {
-            let src = unsafe { buf.add(off) };
+            let src = (buf as usize)
+                .checked_add(off)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
             copy_from_user(dst, src)
         }) {
             Ok(Some(n)) => return Ok(n),
@@ -1479,9 +1481,9 @@ pub(super) fn sys_unix_recvfrom_resolved(
     // receives (no MSG_PEEK, no MSG_TRUNC, no src_addr).
     if sock.ty == UnixSockType::Stream && !is_peek && !is_trunc && src_addr.is_null() && len > 0 {
         if let Some(n) = unix_socket::recv_unix_stream_fast(&sock, len, timeout, |off, slice| {
-            // SAFETY: `off + slice.len() <= len` and `validate_user_ptr_mut(buf, len)`
-            // succeeded above; `copy_to_user` re-checks range and faults safely.
-            let dst = unsafe { buf.add(off) };
+            let dst = (buf as usize)
+                .checked_add(off)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
             copy_to_user(dst, slice)
         })? {
             return Ok(n);
@@ -1489,7 +1491,9 @@ pub(super) fn sys_unix_recvfrom_resolved(
     } else if sock.ty == UnixSockType::Dgram && !is_peek && !is_trunc && src_addr.is_null() {
         if let Some((n, _truncated)) =
             unix_socket::recv_unix_dgram_fast(&sock, len, timeout, |off, slice| {
-                let dst = unsafe { buf.add(off) };
+                let dst = (buf as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
                 copy_to_user(dst, slice)
             })?
         {
@@ -1598,14 +1602,18 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
             len,
             UnixPeerCred::default(),
             |off, dst| {
-                let src = unsafe { buf.add(off) };
+                let src = (buf as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)? as *const u8;
                 crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
                     .map_err(|_| SyscallError::EFAULT)
             },
         ),
         UnixSockType::Dgram => {
             unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
-                let src = unsafe { buf.add(off) };
+                let src = (buf as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)? as *const u8;
                 crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, dst, src)
                     .map_err(|_| SyscallError::EFAULT)
             })
@@ -1678,7 +1686,9 @@ fn sys_recvfrom_unix_fast_ex_on_cpu(
     let res = match sock.ty {
         UnixSockType::Stream if len > 0 => {
             unix_socket::recv_unix_stream_fast(&sock, len, Some(0), |off, slice| {
-                let dst = unsafe { buf.add(off) };
+                let dst = (buf as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
                 crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
                     .map_err(|_| SyscallError::EFAULT)
             })
@@ -1686,7 +1696,9 @@ fn sys_recvfrom_unix_fast_ex_on_cpu(
         }
         UnixSockType::Dgram => {
             unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
-                let dst = unsafe { buf.add(off) };
+                let dst = (buf as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
                 crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, dst, slice)
                     .map_err(|_| SyscallError::EFAULT)
             })
@@ -1810,8 +1822,10 @@ pub(super) fn sys_recvmsg_unix_fast_on_cpu(
             // `MSG_TRUNC` on datagram truncation or clear stale input flags.
             let out_flags: i32 = if truncated { MSG_TRUNC as i32 } else { 0 };
             if out_flags != hdr.msg_flags {
-                let flags_ptr = unsafe { (msg as *mut u8).add(48) };
-                if let Err(e) = copy_to_user(flags_ptr, &out_flags.to_ne_bytes()) {
+                let Some(flags_addr) = (msg as usize).checked_add(48) else {
+                    return Some(Err(SyscallError::EFAULT));
+                };
+                if let Err(e) = copy_to_user(flags_addr as *mut u8, &out_flags.to_ne_bytes()) {
                     return Some(Err(e));
                 }
             }
@@ -1935,7 +1949,9 @@ pub(super) fn sys_sendmmsg_unix_fast_on_cpu(
             });
         }
         match unix_socket::send_unix_dgram_direct(&sock, len, Some(0), |off, dst| {
-            let src = unsafe { buf.add(off) };
+            let src = (buf as usize)
+                .checked_add(off)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
             copy_from_user(dst, src)
         }) {
             Ok(Some(sent)) => {
@@ -2083,7 +2099,9 @@ pub(super) fn sys_recvmmsg_unix_fast_on_cpu(
             });
         }
         match unix_socket::recv_unix_dgram_fast(&sock, len, Some(0), |off, slice| {
-            let dst = unsafe { buf.add(off) };
+            let dst = (buf as usize)
+                .checked_add(off)
+                .ok_or(SyscallError::EFAULT)? as *mut u8;
             copy_to_user(dst, slice)
         }) {
             Ok(Some((n, truncated))) => {
