@@ -20,6 +20,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -111,6 +112,42 @@ def _require_openssl() -> str:
             "neither Python 'cryptography' nor 'openssl' CLI is available for Ed25519"
         )
     return openssl
+
+
+CORE_BIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_core_binary_name(name: str) -> str:
+    if not name or name in (".", "..") or "/" in name or "\\" in name or not CORE_BIN_NAME_RE.match(name):
+        raise ValueError(f"invalid core binary name: {name!r}")
+    return name
+
+
+def ed25519_pubkey_from_pem(priv_pem: bytes, *, force_openssl: bool = False) -> bytes:
+    """Derive 32-byte raw Ed25519 public key from a PKCS#8 PEM private key."""
+    if _HAS_CRYPTOGRAPHY and not force_openssl:
+        priv = serialization.load_pem_private_key(priv_pem, password=None)
+        if not isinstance(priv, Ed25519PrivateKey):
+            raise ValueError("private key is not Ed25519")
+        return priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+
+    openssl = _require_openssl()
+    with tempfile.TemporaryDirectory(prefix="nilix-ed25519-pub-") as td:
+        key_file = Path(td) / "k.pem"
+        key_file.write_bytes(priv_pem)
+        os.chmod(key_file, 0o600)
+        spki = subprocess.run(
+            [openssl, "pkey", "-in", str(key_file), "-pubout", "-outform", "DER"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout
+        if len(spki) != 44 or not spki.startswith(ED25519_SPKI_PREFIX):
+            raise ValueError("private key is not Ed25519")
+        return spki[12:]
 
 
 def ed25519_generate_keypair(*, force_openssl: bool = False) -> tuple[bytes, bytes]:
@@ -395,9 +432,28 @@ def extract_verified_nkpkg(pkg_path: Path) -> tuple[dict[str, object], dict[str,
     for rel in members:
         if rel != "manifest.json" and rel not in files_map:
             raise ValueError(f"archive contains undeclared file {rel!r}")
+        if rel.startswith("core/"):
+            validate_core_binary_name(rel[len("core/"):])
 
     validate_kernel_elf(members["boot/kernel.elf"])
     return manifest, members
+
+
+def cmd_pubkey(args: argparse.Namespace) -> int:
+    key_path = Path(args.key)
+    raw_pub = ed25519_pubkey_from_pem(key_path.read_bytes())
+    pub_text = (
+        f"# Nilix Ed25519 public key ({args.name})\n"
+        f"{format_pubkey(raw_pub)}"
+    )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(pub_text, encoding="utf-8")
+        os.chmod(out_path, 0o644)
+    else:
+        sys.stdout.write(pub_text)
+    return 0
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
@@ -454,6 +510,33 @@ def cmd_pack(args: argparse.Namespace) -> int:
             raise ValueError("initramfs archive is empty")
         payloads["boot/initramfs.cpio"] = (initrd_bytes, 0o644)
 
+    core_sources: list[Path] = []
+    if getattr(args, "core_dir", None):
+        cdir = Path(args.core_dir)
+        if not cdir.is_dir():
+            raise FileNotFoundError(f"core-dir not found: {cdir}")
+        for entry in sorted(cdir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file() or entry.name.startswith("."):
+                continue
+            core_sources.append(entry)
+    for raw_bin in getattr(args, "core_bin", None) or []:
+        bp = Path(raw_bin)
+        if bp.is_symlink() or not bp.is_file():
+            raise FileNotFoundError(f"core binary not found or not a regular file: {bp}")
+        core_sources.append(bp)
+
+    core_names: list[str] = []
+    for bp in core_sources:
+        cname = validate_core_binary_name(bp.name)
+        rel = f"core/{cname}"
+        if rel in payloads:
+            raise ValueError(f"duplicate core binary member: {rel}")
+        cdata = bp.read_bytes()
+        if not cdata:
+            raise ValueError(f"core binary {bp} is empty")
+        payloads[rel] = (cdata, 0o755)
+        core_names.append(cname)
+
     for rel_path, (data, _) in payloads.items():
         if len(data) > MAX_FILE_BYTES:
             raise ValueError(
@@ -496,19 +579,17 @@ def cmd_pack(args: argparse.Namespace) -> int:
     sha_sidecar = out_path.with_name(out_path.name + ".sha256")
     sha_sidecar.write_text(f"{outer_sha}  {out_path.name}\n", encoding="utf-8")
 
-    print(
-        json.dumps(
-            {
-                "package": str(out_path),
-                "sha256": outer_sha,
-                "size_bytes": out_path.stat().st_size,
-                "version": args.version,
-                "channel": args.channel,
-                "kernel_sha256": files_map["boot/kernel.elf"],
-            },
-            indent=2,
-        )
-    )
+    summary = {
+        "package": str(out_path),
+        "sha256": outer_sha,
+        "size_bytes": out_path.stat().st_size,
+        "version": args.version,
+        "channel": args.channel,
+        "kernel_sha256": files_map["boot/kernel.elf"],
+    }
+    if core_names:
+        summary["core_files"] = sorted(core_names)
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -689,6 +770,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     kg.add_argument("--force", action="store_true")
     kg.set_defaults(func=cmd_keygen)
 
+    pkpub = sub.add_parser("pubkey", help="Derive Nilix Ed25519 .pub file from a PEM private key")
+    pkpub.add_argument("--key", required=True)
+    pkpub.add_argument("--out", default=None)
+    pkpub.add_argument("--name", default="release")
+    pkpub.set_defaults(func=cmd_pubkey)
+
     pk = sub.add_parser("pack", help="Build deterministic .nkpkg.tar.zst kernel package")
     pk.add_argument("--kernel", required=True)
     pk.add_argument("--version", required=True)
@@ -696,6 +783,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pk.add_argument("--out", required=True)
     pk.add_argument("--bootloader", default=None)
     pk.add_argument("--initramfs", default=None)
+    pk.add_argument("--core-bin", action="append", default=None, help="Repeatable path to native binary placed under core/")
+    pk.add_argument("--core-dir", default=None, help="Directory of native binaries placed under core/")
     pk.add_argument("--git-commit", default="unknown")
     pk.add_argument("--bootinfo-version", type=int, default=DEFAULT_BOOTINFO_VERSION)
     pk.add_argument("--kernel-abi", type=int, default=DEFAULT_KERNEL_ABI_LEVEL)

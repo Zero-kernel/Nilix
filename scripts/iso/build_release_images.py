@@ -343,6 +343,7 @@ def seed_rolling_kernel_policy(
         f"{keep_line}"
         "auto_rollback = true\n"
         "boot_tries = 3\n"
+        'confirm_mode = "auto"\n'
     )
     toml_dst = installed_rootfs / "etc/nilix/kernel.toml"
     toml_dst.write_text(kernel_toml, encoding="utf-8")

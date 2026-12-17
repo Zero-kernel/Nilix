@@ -165,6 +165,8 @@ jobs:
           VOLUME_PREFIX: ${{ steps.meta.outputs.volume_prefix }}
           ISO_NAME: ${{ steps.meta.outputs.iso_name }}
           GIT_COMMIT: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
           rm -rf dist build/iso-stage
           mkdir -p dist build/iso-stage
@@ -258,6 +260,87 @@ jobs:
           fi
           rm -f build/iso-stage/server-cli-repro.iso
 
+          # Build deterministic rolling kernel package (.nkpkg.tar.zst) with bundled
+          # BOOTX64.EFI + core native suite binaries and verify reproducibility.
+          nkpkg_name="nilix-kernel-${RELEASE_VERSION}-x86_64.nkpkg.tar.zst"
+          nkpkg_path="dist/${nkpkg_name}"
+          python3 scripts/distro/nkpkg.py pack \
+            --kernel esp/kernel.elf \
+            --bootloader esp/EFI/BOOT/BOOTX64.EFI \
+            --core-bin target/userspace-dist/sbin/nilix-init \
+            --core-bin target/userspace-dist/sbin/nilix-net \
+            --core-bin target/userspace-dist/sbin/nilix-install \
+            --core-bin target/userspace-dist/usr/bin/nilixctl \
+            --version "${RELEASE_VERSION}" \
+            --channel rolling \
+            --git-commit "${GIT_COMMIT}" \
+            --epoch "${SOURCE_DATE_EPOCH}" \
+            --out "${nkpkg_path}"
+          python3 scripts/distro/nkpkg.py pack \
+            --kernel esp/kernel.elf \
+            --bootloader esp/EFI/BOOT/BOOTX64.EFI \
+            --core-bin target/userspace-dist/sbin/nilix-init \
+            --core-bin target/userspace-dist/sbin/nilix-net \
+            --core-bin target/userspace-dist/sbin/nilix-install \
+            --core-bin target/userspace-dist/usr/bin/nilixctl \
+            --version "${RELEASE_VERSION}" \
+            --channel rolling \
+            --git-commit "${GIT_COMMIT}" \
+            --epoch "${SOURCE_DATE_EPOCH}" \
+            --out build/iso-stage/nkpkg-repro.tar.zst
+          nk_sha1="$(sha256sum "${nkpkg_path}" | awk '{print $1}')"
+          nk_sha2="$(sha256sum build/iso-stage/nkpkg-repro.tar.zst | awk '{print $1}')"
+          if [[ "$nk_sha1" != "$nk_sha2" ]]; then
+            echo "ERROR: .nkpkg.tar.zst build is not reproducible (${nk_sha1} != ${nk_sha2})" >&2
+            exit 1
+          fi
+          rm -f build/iso-stage/nkpkg-repro.tar.zst
+
+          # Sign channel index when NILIX_KERNEL_SIGNING_KEY is configured; otherwise
+          # run an ephemeral keygen + sign + verify self-check without publishing
+          # an untrusted ephemeral signature.
+          nkpkg_sign_tmp="$(mktemp -d --tmpdir nilix-nkpkg-sign-XXXXXX)"
+          trap 'rm -rf -- "$nkpkg_sign_tmp"' EXIT
+          if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
+            printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${nkpkg_sign_tmp}/release.key"
+            chmod 0600 "${nkpkg_sign_tmp}/release.key"
+            python3 scripts/distro/nkpkg.py pubkey \
+              --key "${nkpkg_sign_tmp}/release.key" \
+              --name release \
+              --out "${nkpkg_sign_tmp}/release.pub"
+            python3 scripts/distro/nkpkg.py index \
+              --channel rolling \
+              --sequence "${GITHUB_RUN_NUMBER}" \
+              --package "${nkpkg_path}" \
+              --key "${nkpkg_sign_tmp}/release.key" \
+              --url "${nkpkg_name}" \
+              --out-dir "${nkpkg_sign_tmp}/channel"
+            python3 scripts/distro/nkpkg.py verify \
+              --index "${nkpkg_sign_tmp}/channel/index.json" \
+              --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
+              --pubkey "${nkpkg_sign_tmp}/release.pub" \
+              --package "${nkpkg_path}" \
+              --channel rolling
+            cp "${nkpkg_sign_tmp}/channel/index.json" dist/channel-rolling-index.json
+            cp "${nkpkg_sign_tmp}/channel/index.json.sig" dist/channel-rolling-index.json.sig
+          else
+            python3 scripts/distro/nkpkg.py keygen --out-dir "${nkpkg_sign_tmp}" --name ci-ephemeral
+            python3 scripts/distro/nkpkg.py index \
+              --channel rolling \
+              --sequence "${GITHUB_RUN_NUMBER}" \
+              --package "${nkpkg_path}" \
+              --key "${nkpkg_sign_tmp}/ci-ephemeral.key" \
+              --url "${nkpkg_name}" \
+              --out-dir "${nkpkg_sign_tmp}/channel"
+            python3 scripts/distro/nkpkg.py verify \
+              --index "${nkpkg_sign_tmp}/channel/index.json" \
+              --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
+              --pubkey "${nkpkg_sign_tmp}/ci-ephemeral.pub" \
+              --package "${nkpkg_path}" \
+              --channel rolling
+            echo "Note: NILIX_KERNEL_SIGNING_KEY secret not set; verified nkpkg signing pipeline with ephemeral key only."
+          fi
+
           # Generate unified RELEASE_MANIFEST.json + SHA256SUMS.txt and assert every ISO < 2 GiB
           python3 - dist build/iso-stage build/release-payloads "$RELEASE_VERSION" "$GIT_COMMIT" <<'PY'
           import hashlib, json, sys
@@ -314,6 +397,40 @@ jobs:
                   "bytes": size,
                   "sha256": meta["sha256"],
               })
+
+          def file_sha256(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          nkpkg_fname = f"nilix-kernel-{ver}-x86_64.nkpkg.tar.zst"
+          nkpkg_fpath = dist_dir / nkpkg_fname
+          if not nkpkg_fpath.is_file():
+              raise FileNotFoundError(f"missing expected nkpkg artifact: {nkpkg_fpath}")
+          artifacts.append({
+              "name": nkpkg_fname,
+              "format": "nkpkg.tar.zst",
+              "role": "rolling-kernel-package",
+              "description": "Deterministic Rolling Kernel Package (kernel.elf + BOOTX64.EFI + core native suite)",
+              "bytes": nkpkg_fpath.stat().st_size,
+              "sha256": file_sha256(nkpkg_fpath),
+          })
+          for extra_name, extra_fmt, extra_role, extra_desc in (
+              ("channel-rolling-index.json", "json", "rolling-channel-index", "Signed rolling kernel channel index"),
+              ("channel-rolling-index.json.sig", "sig", "rolling-channel-sig", "Ed25519 detached signature for channel-rolling-index.json"),
+          ):
+              ep = dist_dir / extra_name
+              if ep.is_file():
+                  artifacts.append({
+                      "name": extra_name,
+                      "format": extra_fmt,
+                      "role": extra_role,
+                      "description": extra_desc,
+                      "bytes": ep.stat().st_size,
+                      "sha256": file_sha256(ep),
+                  })
 
           editions_meta = {}
           for ed in ("base", "wayland", "gnome", "kde"):
@@ -418,6 +535,11 @@ jobs:
             --esp esp \
             --dist target/userspace-dist \
             --timeout 300
+
+      - name: Verify Bootloader Rollback & Rolling Kernel QEMU/OVMF gates (P0 + P1)
+        run: |
+          python3 scripts/gates/boot/boot_rollback_gate.py --timeout 60
+          python3 scripts/gates/boot/kernel_rolling_gate.py --timeout 120
 
       - name: Upload ISO release artifacts
         uses: actions/upload-artifact@v7

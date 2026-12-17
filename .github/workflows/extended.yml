@@ -34,6 +34,7 @@ jobs:
           - {name: smp-8-16, group: extended-smp, timeout: 120}
           - {name: smp-32, group: extended-smp-32, timeout: 120}
           - {name: ext3, group: extended-ext3, timeout: 40}
+          - {name: distro-rolling, group: extended-distro, timeout: 45}
           - {name: iommu, group: iommu, timeout: 60}
           - {name: stress-memory, group: extended-stress, profile: memory, cpus: 4, timeout: 70}
           - {name: stress-cpu, group: extended-stress, profile: cpu, cpus: 4, timeout: 70}
