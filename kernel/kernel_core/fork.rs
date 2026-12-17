@@ -1680,7 +1680,7 @@ fn fork_prepare_child_state(
         if parent_files.cloexec_fds.has_high_words() {
             child_files
                 .cloexec_fds
-                .ensure_high_words()
+                .ensure_high_words_len(parent_files.cloexec_fds.high_words_len())
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
         }
         for (&fd, desc) in parent_files.fd_table.iter() {
@@ -1707,7 +1707,7 @@ fn fork_prepare_child_state(
         child_files.appraised_script_fds = parent_files.appraised_script_fds;
         if parent_files.has_high_appraised_script_fds() {
             child_files
-                .ensure_high_reservations()
+                .ensure_high_reservations_stride(parent_files.high_reservations_stride())
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
             child_files.copy_high_appraised_script_fds_from(&parent_files);
         }

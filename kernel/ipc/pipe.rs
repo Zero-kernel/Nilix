@@ -500,9 +500,17 @@ pub struct Pipe {
     /// `Release` on every read/write commit). Enables zero-lock `poll_status_*`
     /// probing for `epoll_wait` and bounded SMP pre-park adaptive polling.
     readable_len: AtomicUsize,
-    /// Atomic mirror of `inner.capacity` (updated under `inner` lock with
-    /// `Release` on `F_SETPIPE_SZ` resize).
+    /// Logical pipe capacity reported by `F_GETPIPE_SZ` (64 KiB on `scale >= 2`,
+    /// 16 KiB on 1x, or resized value after `F_SETPIPE_SZ`).
     capacity: AtomicUsize,
+    /// Currently allocated backing ring size (mirrors `inner.capacity`, e.g.
+    /// starts at 16 KiB and lazily grows to `capacity` on first large write).
+    backing_capacity: AtomicUsize,
+    /// Set when demand-growing backing up to `capacity` fails under heap
+    /// admission pressure so `poll`/`epoll` reports `POLLOUT` against
+    /// `backing_capacity` instead of spinning `POLLOUT -> EAGAIN`. Cleared on
+    /// reader drain, successful grow, `set_capacity`, or recycle.
+    grow_oom_capped: core::sync::atomic::AtomicBool,
     /// Last CPU observed writing to this pipe (`u8::MAX` = unknown).
     /// Used by `smp_pre_park_read_poll` to skip spinning when reader and writer
     /// share the same CPU (spinning would starve the co-located writer).
@@ -780,11 +788,7 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
         drop(pipe);
         return;
     };
-    let target_cap = runtime_default_pipe_capacity();
-    if p.capacity.load(Ordering::Acquire) != target_cap {
-        drop(pipe);
-        return;
-    }
+    let backing_cap = DEFAULT_PIPE_CAPACITY;
     {
         let mut inner = p.inner.lock();
         let owner_key = inner
@@ -792,15 +796,15 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
             .as_ref()
             .map_or(0, HeapCharge::owner_key);
         // Require the `PipeArc` allocator charge and buffer charge to belong to
-        // the SAME `HeapOwner` (if another process resized this pipe via
-        // `F_SETPIPE_SZ`, drop the `PipeArc` now so the original owner's
-        // `arc_charge` is released immediately instead of being pinned).
+        // the SAME `HeapOwner` (if another process resized or grew this pipe,
+        // drop the `PipeArc` now so the original owner's `arc_charge` is
+        // released immediately instead of being pinned).
         if owner_key == 0
             || arc_owner != owner_key
             || mm::heap_admission::current_owner_key() != owner_key
-            || inner.capacity != target_cap
-            || inner.buffer.len() != target_cap
-            || inner.buffer.capacity() != target_cap
+            || inner.capacity != backing_cap
+            || inner.buffer.len() != backing_cap
+            || inner.buffer.capacity() != backing_cap
         {
             drop(inner);
             drop(pipe);
@@ -814,6 +818,10 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
         inner.len = 0;
         inner.read_inflight = false;
     }
+    p.capacity
+        .store(runtime_default_pipe_capacity(), Ordering::Relaxed);
+    p.backing_capacity.store(backing_cap, Ordering::Relaxed);
+    p.grow_oom_capped.store(false, Ordering::Relaxed);
     p.readable_len.store(0, Ordering::Relaxed);
     p.read_status.store(0, Ordering::Relaxed);
     p.write_status.store(0, Ordering::Relaxed);
@@ -840,14 +848,14 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
 }
 
 fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
-    let target_cap = runtime_default_pipe_capacity();
+    let backing_cap = DEFAULT_PIPE_CAPACITY;
     let owner_key = storage.buffer_charge.owner_key();
     if owner_key == 0 || mm::heap_admission::current_owner_key() != owner_key {
         return;
     }
-    if storage.inner.capacity != target_cap
-        || storage.inner.buffer.len() != target_cap
-        || storage.inner.buffer.capacity() != target_cap
+    if storage.inner.capacity != backing_cap
+        || storage.inner.buffer.len() != backing_cap
+        || storage.inner.buffer.capacity() != backing_cap
     {
         return;
     }
@@ -882,7 +890,7 @@ fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        let target_cap = runtime_default_pipe_capacity();
+        let backing_cap = DEFAULT_PIPE_CAPACITY;
         let (buf_and_charge, recycled) = {
             let mut inner = self.inner.lock();
             if let Some(charge) = inner.buffer_charge.take() {
@@ -891,9 +899,9 @@ impl Drop for Pipe {
                     && mm::heap_admission::current_owner_key() == owner_key
                     && PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire)
                         < PIPE_STORAGE_POOL_GLOBAL_CAP
-                    && inner.capacity == target_cap
-                    && inner.buffer.len() == target_cap
-                    && inner.buffer.capacity() == target_cap
+                    && inner.capacity == backing_cap
+                    && inner.buffer.len() == backing_cap
+                    && inner.buffer.capacity() == backing_cap
                 {
                     let buffer = core::mem::take(&mut inner.buffer);
                     let ever_written = inner.ever_written;
@@ -907,7 +915,7 @@ impl Drop for Pipe {
                         Some(PreparedPipeStorage {
                             inner: PipeInner {
                                 buffer,
-                                capacity: target_cap,
+                                capacity: backing_cap,
                                 read_pos: 0,
                                 len: 0,
                                 read_inflight: false,
@@ -936,15 +944,22 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
-    /// 创建新管道
-    fn new(id: PipeId, mut storage: PreparedPipeStorage, arc_allocator: PipeArcAllocator) -> Self {
-        let capacity = storage.inner.capacity;
+    /// 创建新管道（逻辑容量可大于初始 backing 容量，按需首次超写时透明扩容至逻辑容量）
+    fn new(
+        id: PipeId,
+        logical_capacity: usize,
+        mut storage: PreparedPipeStorage,
+        arc_allocator: PipeArcAllocator,
+    ) -> Self {
+        let backing_capacity = storage.inner.capacity;
         storage.inner.buffer_charge = Some(storage.buffer_charge);
         Pipe {
             id,
             inner: Mutex::new(storage.inner),
             readable_len: AtomicUsize::new(0),
-            capacity: AtomicUsize::new(capacity),
+            capacity: AtomicUsize::new(logical_capacity),
+            backing_capacity: AtomicUsize::new(backing_capacity),
+            grow_oom_capped: core::sync::atomic::AtomicBool::new(false),
             last_writer_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
             last_reader_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
             read_spin_skip: core::sync::atomic::AtomicU8::new(0),
@@ -959,10 +974,107 @@ impl Pipe {
         }
     }
 
-    /// Current pipe ring buffer capacity in bytes (`fcntl(F_GETPIPE_SZ)`).
+    /// Current pipe logical capacity in bytes (`fcntl(F_GETPIPE_SZ)`).
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity.load(Ordering::Acquire)
+    }
+
+    /// Effective writable ceiling observed by `poll`/`epoll`: equals logical
+    /// `capacity` normally, or `backing_capacity` while `grow_oom_capped` is
+    /// latched so `POLLOUT -> EAGAIN` never spins under heap pressure.
+    #[inline]
+    fn effective_poll_write_capacity(&self) -> usize {
+        if self.grow_oom_capped.load(Ordering::Acquire) {
+            self.backing_capacity.load(Ordering::Acquire)
+        } else {
+            self.capacity.load(Ordering::Acquire)
+        }
+    }
+
+    #[inline]
+    fn clear_grow_oom_cap(&self) {
+        if self.grow_oom_capped.load(Ordering::Relaxed) {
+            self.grow_oom_capped.store(false, Ordering::Release);
+        }
+    }
+
+    /// Demand-grow the backing ring buffer up to `target` (typically
+    /// `self.capacity()`, e.g. 16 KiB -> 64 KiB on first large write, mirroring
+    /// Linux's on-demand pipe page allocation). Returns `true` iff the backing
+    /// buffer grew; on OOM or concurrent `read_inflight` returns `false` so
+    /// callers gracefully fall back to the existing 16 KiB ring.
+    fn try_grow_backing_to(&self, target: usize) -> bool {
+        if target > MAX_PIPE_CAPACITY {
+            return false;
+        }
+        {
+            let inner = self.inner.lock();
+            if inner.capacity >= target || inner.read_inflight {
+                return false;
+            }
+        }
+        let Ok(est_bytes) = vec_charge_bytes::<u8>(target) else {
+            self.grow_oom_capped.store(true, Ordering::Release);
+            return false;
+        };
+        let Ok(mut reservation) = try_reserve_heap(HeapClass::Pipe, est_bytes) else {
+            self.grow_oom_capped.store(true, Ordering::Release);
+            return false;
+        };
+        let mut new_buf = Vec::new();
+        if new_buf.try_reserve_exact(target).is_err() {
+            self.grow_oom_capped.store(true, Ordering::Release);
+            return false;
+        }
+        new_buf.resize(target, 0);
+        let Ok(actual_bytes) = vec_charge_bytes::<u8>(new_buf.capacity()) else {
+            self.grow_oom_capped.store(true, Ordering::Release);
+            return false;
+        };
+        if actual_bytes != est_bytes && reservation.resize(actual_bytes).is_err() {
+            self.grow_oom_capped.store(true, Ordering::Release);
+            return false;
+        }
+        let Ok(new_charge) = reservation.commit() else {
+            self.grow_oom_capped.store(true, Ordering::Release);
+            return false;
+        };
+        let (old_buf, old_charge) = {
+            let mut inner = self.inner.lock();
+            let logical = self.capacity.load(Ordering::Acquire);
+            if inner.capacity >= target || inner.read_inflight || logical < target {
+                drop(inner);
+                drop(new_buf);
+                drop(new_charge);
+                return false;
+            }
+            let old_cap = inner.capacity;
+            let len = inner.len;
+            if len > 0 {
+                let first = core::cmp::min(len, old_cap - inner.read_pos);
+                new_buf[..first]
+                    .copy_from_slice(&inner.buffer[inner.read_pos..inner.read_pos + first]);
+                if len > first {
+                    new_buf[first..len].copy_from_slice(&inner.buffer[..len - first]);
+                }
+            }
+            let old_buf = core::mem::replace(&mut inner.buffer, new_buf);
+            let old_charge = inner.buffer_charge.replace(new_charge);
+            inner.capacity = target;
+            inner.read_pos = 0;
+            if len > 0 {
+                inner.ever_written = true;
+            }
+            self.backing_capacity.store(target, Ordering::Release);
+            self.grow_oom_capped.store(false, Ordering::Release);
+            (old_buf, old_charge)
+        };
+        drop(old_buf);
+        drop(old_charge);
+        self.write_wait.wake_all();
+        self.notify_wait_key();
+        true
     }
 
     /// Resize the pipe ring buffer (`fcntl(F_SETPIPE_SZ)`), rounding up to a
@@ -981,6 +1093,8 @@ impl Pipe {
                 return Err(PipeError::Busy);
             }
             if rounded == inner.capacity {
+                self.capacity.store(rounded, Ordering::Release);
+                self.grow_oom_capped.store(false, Ordering::Release);
                 return Ok(rounded);
             }
         }
@@ -1013,6 +1127,8 @@ impl Pipe {
             }
             let old_cap = inner.capacity;
             if rounded == old_cap {
+                self.capacity.store(rounded, Ordering::Release);
+                self.grow_oom_capped.store(false, Ordering::Release);
                 drop(inner);
                 drop(new_buf);
                 drop(new_charge);
@@ -1035,7 +1151,9 @@ impl Pipe {
             if len > 0 {
                 inner.ever_written = true;
             }
+            self.backing_capacity.store(rounded, Ordering::Release);
             self.capacity.store(rounded, Ordering::Release);
+            self.grow_oom_capped.store(false, Ordering::Release);
             (old_buf, old_charge, rounded > old_cap)
         };
         // Free old buffer strictly BEFORE releasing its admission charge.
@@ -1061,6 +1179,7 @@ impl Pipe {
 
     #[inline]
     fn record_reader_cpu(&self) {
+        self.clear_grow_oom_cap();
         #[cfg(target_os = "none")]
         {
             self.last_reader_cpu.store(
@@ -1159,7 +1278,11 @@ impl Pipe {
         let spin_start = kernel_core::time::read_tsc();
         for iter in 0..PIPE_SPIN_MAX_ITERS {
             let used = self.readable_len.load(Ordering::Acquire);
-            if self.capacity.load(Ordering::Acquire).saturating_sub(used) >= needed_space
+            if self
+                .backing_capacity
+                .load(Ordering::Acquire)
+                .saturating_sub(used)
+                >= needed_space
                 || self.readers.load(Ordering::Acquire) == 0
                 || self.write_wait.is_closed()
             {
@@ -1710,8 +1833,7 @@ impl Pipe {
     /// Snapshot of currently available free bytes in the pipe ring buffer.
     #[inline]
     pub fn available_write_space(&self) -> usize {
-        self.capacity
-            .load(Ordering::Acquire)
+        self.effective_poll_write_capacity()
             .saturating_sub(self.readable_len.load(Ordering::Acquire))
     }
 
@@ -1757,6 +1879,9 @@ impl Pipe {
                                 let actual = consumed.min(count);
                                 inner.finish_read_transaction(actual, actual > 0);
                                 self.readable_len.store(inner.len, Ordering::Release);
+                                if actual > 0 {
+                                    self.clear_grow_oom_cap();
+                                }
                                 let data_left = inner.len > 0 && !inner.read_inflight;
                                 let eof_now = inner.len == 0
                                     && !inner.read_inflight
@@ -1822,6 +1947,9 @@ impl Pipe {
                             let actual = consumed.min(count);
                             inner.finish_read_transaction(actual, actual > 0);
                             self.readable_len.store(inner.len, Ordering::Release);
+                            if actual > 0 {
+                                self.clear_grow_oom_cap();
+                            }
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             let eof_now = inner.len == 0
                                 && !inner.read_inflight
@@ -1930,6 +2058,12 @@ impl Pipe {
                     }
                     return Ok(written);
                 }
+                let logical_cap = self.capacity.load(Ordering::Acquire);
+                let need_grow = inner.capacity < logical_cap;
+                drop(inner);
+                if need_grow && self.try_grow_backing_to(logical_cap) {
+                    continue;
+                }
                 if flags.nonblock {
                     return Err(PipeError::WouldBlock);
                 }
@@ -2033,6 +2167,8 @@ impl Pipe {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
                     self.record_writer_cpu();
+                    let logical_cap = self.capacity.load(Ordering::Acquire);
+                    let need_grow = inner.capacity < logical_cap;
                     drop(inner);
                     if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
                         kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
@@ -2042,8 +2178,16 @@ impl Pipe {
                     if total_written == src.len() {
                         return Ok(total_written);
                     }
+                    if need_grow && self.try_grow_backing_to(logical_cap) {
+                        continue;
+                    }
                 } else {
+                    let logical_cap = self.capacity.load(Ordering::Acquire);
+                    let need_grow = inner.capacity < logical_cap;
                     drop(inner);
+                    if need_grow && self.try_grow_backing_to(logical_cap) {
+                        continue;
+                    }
                 }
                 if flags.nonblock {
                     return if total_written > 0 {
@@ -2165,6 +2309,12 @@ impl Pipe {
                         kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
+                }
+                let logical_cap = self.capacity.load(Ordering::Acquire);
+                let need_grow = inner.capacity < logical_cap;
+                drop(inner);
+                if need_grow && self.try_grow_backing_to(logical_cap) {
+                    continue;
                 }
                 if flags.nonblock {
                     return Err(PipeError::WouldBlock);
@@ -2398,7 +2548,7 @@ impl kernel_core::poll::PollProbeOps for Pipe {
         let used = self.readable_len.load(Ordering::Acquire);
         let readers = self.readers.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
-            writable: used < self.capacity.load(Ordering::Acquire),
+            writable: used < self.effective_poll_write_capacity(),
             err: readers == 0,
             readable: false,
             hup: false,
@@ -3193,7 +3343,7 @@ impl FileOps for PipeHandle {
             if readers == 0 {
                 revents |= POLLERR;
             }
-            if used < self.pipe.capacity.load(Ordering::Acquire) {
+            if used < self.pipe.effective_poll_write_capacity() {
                 revents |= events & (POLLOUT | POLLWRNORM);
             }
             Some(revents)
@@ -3295,7 +3445,15 @@ static NEXT_PIPE_ID: AtomicUsize = AtomicUsize::new(1);
 ///
 /// 返回 (读端句柄, 写端句柄)
 pub fn create_pipe(flags: PipeFlags) -> Result<(PipeHandle, PipeHandle), PipeError> {
-    create_pipe_with_capacity(runtime_default_pipe_capacity(), flags)
+    // Report Linux 7.x logical capacity (64 KiB on scale >= 2, 16 KiB on 1x)
+    // while allocating only 16 KiB backing initially and demand-growing on the
+    // first write that exceeds 16 KiB (matching Linux's lazy pipe pages and
+    // keeping high-pipe-count workloads like `hackbench` compact in slab heap).
+    create_pipe_with_logical_and_backing(
+        runtime_default_pipe_capacity(),
+        DEFAULT_PIPE_CAPACITY,
+        flags,
+    )
 }
 
 /// 创建指定容量的管道
@@ -3303,24 +3461,37 @@ pub fn create_pipe_with_capacity(
     capacity: usize,
     flags: PipeFlags,
 ) -> Result<(PipeHandle, PipeHandle), PipeError> {
+    create_pipe_with_logical_and_backing(capacity, capacity, flags)
+}
+
+fn create_pipe_with_logical_and_backing(
+    logical_capacity: usize,
+    backing_capacity: usize,
+    flags: PipeFlags,
+) -> Result<(PipeHandle, PipeHandle), PipeError> {
     // A pipe smaller than PIPE_BUF can never satisfy the promised
     // all-or-nothing short-write contract and would block forever.
-    if capacity < PIPE_BUF || capacity > MAX_PIPE_CAPACITY {
+    if logical_capacity < PIPE_BUF
+        || logical_capacity > MAX_PIPE_CAPACITY
+        || backing_capacity < PIPE_BUF
+        || backing_capacity > logical_capacity
+    {
         return Err(PipeError::InvalidCapacity);
     }
 
-    // Fast path: pop a scrubbed, pre-charged PipeArc or buffer owned by
+    // Fast path: pop a scrubbed, pre-charged 16 KiB PipeArc or buffer owned by
     // the same HeapOwner before falling back to heap admission + allocation.
-    let recycled_storage = if capacity == runtime_default_pipe_capacity() {
+    let recycled_storage = if backing_capacity == DEFAULT_PIPE_CAPACITY {
         match try_pop_recycled_pipe_entry(mm::heap_admission::current_owner_key()) {
             Some(RecycledPipeEntry::Arc(mut pipe)) => {
-                if pipe.capacity.load(Ordering::Acquire) == capacity {
+                if pipe.inner.lock().capacity == backing_capacity {
                     let id = NEXT_PIPE_ID
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
                         .map_err(|_| PipeError::PipeIdExhausted)?
                         as PipeId;
                     if let Some(p) = Arc::get_mut(&mut pipe) {
                         p.id = id;
+                        p.capacity.store(logical_capacity, Ordering::Release);
                         let read_handle = PipeHandle::new_read(pipe.clone(), flags);
                         let write_handle = PipeHandle::new_write(pipe, flags);
                         return Ok((read_handle, write_handle));
@@ -3330,7 +3501,9 @@ pub fn create_pipe_with_capacity(
                 None
             }
             Some(RecycledPipeEntry::Storage(storage)) => {
-                if storage.inner.capacity == capacity && storage.inner.buffer.len() == capacity {
+                if storage.inner.capacity == backing_capacity
+                    && storage.inner.buffer.len() == backing_capacity
+                {
                     Some(storage)
                 } else {
                     RecycledPipeEntry::Storage(storage).drop_without_repush();
@@ -3355,13 +3528,13 @@ pub fn create_pipe_with_capacity(
         Some(storage) => storage,
         None => {
             let estimated_buffer =
-                vec_charge_bytes::<u8>(capacity).map_err(|_| PipeError::NoMemory)?;
+                vec_charge_bytes::<u8>(backing_capacity).map_err(|_| PipeError::NoMemory)?;
             let mut buffer_reservation = try_reserve_heap(HeapClass::Pipe, estimated_buffer)
                 .map_err(|_| PipeError::NoMemory)?;
 
             // Allocation is fallible and remains private. Reconcile the allocator's
             // actual capacity before the object can become reachable (skip when exact).
-            let inner = PipeInner::new(capacity)?;
+            let inner = PipeInner::new(backing_capacity)?;
             let actual_buffer =
                 vec_charge_bytes::<u8>(inner.buffer.capacity()).map_err(|_| PipeError::NoMemory)?;
             if actual_buffer != estimated_buffer {
@@ -3392,7 +3565,10 @@ pub fn create_pipe_with_capacity(
         drop(charge);
         PipeError::NoMemory
     })?;
-    let pipe = match Arc::try_new_in(Pipe::new(id, storage, allocator), allocator) {
+    let pipe = match Arc::try_new_in(
+        Pipe::new(id, logical_capacity, storage, allocator),
+        allocator,
+    ) {
         Ok(pipe) => pipe,
         Err(_) => {
             allocator.cancel_failed_allocation();
@@ -3801,6 +3977,28 @@ mod tests {
 
         drop(read_end);
         drop(write_end);
+
+        // Demand-backed 64 KiB pipe: starts with 16 KiB backing, reports 64 KiB
+        // to F_GETPIPE_SZ, and transparently grows on a >16 KiB nonblocking write.
+        let (r2, w2) = create_pipe_with_logical_and_backing(
+            LINUX_DEFAULT_PIPE_CAPACITY,
+            DEFAULT_PIPE_CAPACITY,
+            PipeFlags {
+                nonblock: true,
+                cloexec: false,
+            },
+        )
+        .expect("demand-backed 64 KiB pipe");
+        assert_eq!(r2.pipe_size(), Ok(LINUX_DEFAULT_PIPE_CAPACITY));
+        assert_eq!(r2.pipe.inner.lock().capacity, DEFAULT_PIPE_CAPACITY);
+        let big = alloc::vec![0x5Au8; 40_000];
+        assert_eq!(w2.write(&big), Ok(40_000));
+        assert_eq!(r2.pipe.inner.lock().capacity, LINUX_DEFAULT_PIPE_CAPACITY);
+        let mut read_back = alloc::vec![0u8; 40_000];
+        assert_eq!(r2.read(&mut read_back), Ok(40_000));
+        assert_eq!(read_back, big);
+        drop(r2);
+        drop(w2);
         let _ = drain_all_recycled_pipe_storage();
     }
 

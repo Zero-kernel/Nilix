@@ -2820,10 +2820,13 @@ fn sys_clone_with_extra(
             // refusal the snapshots are dropped only after the PCB lock.
             let child_files = Arc::clone(&child.files);
             let mut child_files = child_files.lock();
-            let needs_high_cloexec = parent_cloexec_snapshot.iter().any(|&fd| fd >= 128);
-            let needs_high_appraised = parent_fd_table_snapshot
+            let max_cloexec_fd = parent_cloexec_snapshot.iter().copied().max().unwrap_or(-1);
+            let max_appraised_fd = parent_fd_table_snapshot
                 .iter()
-                .any(|&(fd, _, is_appraised)| is_appraised && fd >= 128);
+                .filter(|(_, _, is_appraised)| *is_appraised)
+                .map(|(fd, _, _)| *fd)
+                .max()
+                .unwrap_or(-1);
             let storage_ready = child_files
                 .fd_table
                 .ensure_capacity_for(parent_fd_table_snapshot.len())
@@ -2833,14 +2836,19 @@ fn sys_clone_with_extra(
                         .ensure_capacity_for(parent_cloexec_snapshot.len())
                 })
                 .and_then(|()| {
-                    if needs_high_cloexec {
-                        child_files.cloexec_fds.ensure_high_words()
+                    if max_cloexec_fd >= 128 {
+                        child_files
+                            .cloexec_fds
+                            .ensure_capacity_for_fd(max_cloexec_fd)
                     } else {
                         Ok(())
                     }
                 })
                 .is_ok()
-                && (!needs_high_appraised || child_files.ensure_high_reservations().is_ok());
+                && (max_appraised_fd < 128
+                    || child_files
+                        .ensure_high_reservations_for_fd(max_appraised_fd)
+                        .is_ok());
             if !storage_ready {
                 drop(child_files);
                 child.state = ProcessState::Terminated;
