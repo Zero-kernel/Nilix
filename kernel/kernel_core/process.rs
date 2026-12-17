@@ -547,8 +547,9 @@ pub type CpusetTaskLeftCallback = fn(u32);
 /// skip pattern in syscall_entry_stub to bypass the CR3 switch entirely).
 pub type KptiCr3UpdateCallback = fn(u64, u64, u64);
 
-/// 最大文件描述符数量（每进程，提升至 4096 以支持 Go/Python/runc 等并发工作负载）
-pub const MAX_FD: i32 = 4096;
+/// 最大文件描述符数量（每进程，提升至 65,536 对齐现代 Linux/容器默认硬限制；
+/// `RLIMIT_NOFILE` 软限制仍为 1024，支持程序按需 `setrlimit` 提升至 65,536）
+pub const MAX_FD: i32 = 65_536;
 const FD_RESERVATION_WORDS: usize = (MAX_FD as usize + 63) / 64;
 /// Linux `files_struct` / `fdtable` style inline fast-path bitmap: 128 FDs (16 bytes)
 /// stay inline in `FdState` with zero heap cost; FDs `128..MAX_FD` expand on demand.
@@ -853,6 +854,18 @@ pub trait FileOps: Send + Sync {
     /// holding `FilesTable.lock()` because it acquires no secondary locks.
     fn fionread_bytes_lockfree(&self) -> Option<usize> {
         None
+    }
+
+    /// Query pipe buffer capacity in bytes for `fcntl(F_GETPIPE_SZ)`.
+    /// Non-pipe descriptors return `Err(SyscallError::EINVAL)` per Linux ABI.
+    fn pipe_size(&self) -> Result<usize, SyscallError> {
+        Err(SyscallError::EINVAL)
+    }
+
+    /// Resize pipe buffer capacity in bytes for `fcntl(F_SETPIPE_SZ)`.
+    /// Non-pipe descriptors return `Err(SyscallError::EINVAL)` per Linux ABI.
+    fn set_pipe_size(&self, _new_size: usize) -> Result<usize, SyscallError> {
+        Err(SyscallError::EINVAL)
     }
 
     /// Lock-free VFS directory check for `*at` dirfd fast paths:
@@ -5204,11 +5217,33 @@ pub const RLIMIT_NLIMITS: usize = 16;
 // Linux x86-64 resource indices (the ones referenced by name; the array spans 0..16).
 pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_CORE: usize = 4;
+pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
+pub const RLIMIT_SIGPENDING: usize = 11;
+pub const RLIMIT_MSGQUEUE: usize = 12;
+pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 pub const RLIMIT_RTTIME: usize = 15;
+
+/// Linux 7.x default `RLIMIT_MEMLOCK` (8 MiB = 8,388,608 bytes).
+pub const DEFAULT_RLIMIT_MEMLOCK_BYTES: u64 = 8 * 1024 * 1024;
+/// Linux 7.x default `RLIMIT_MSGQUEUE` (`MQ_BYTES_MAX` = 819,200 bytes).
+pub const DEFAULT_RLIMIT_MSGQUEUE_BYTES: u64 = 819_200;
+
+/// Compute Linux 7.x RAM-scaled default `RLIMIT_NPROC` / `RLIMIT_SIGPENDING`
+/// (`threads_max / 2`, where `threads_max = total_ram / 128 KiB`), clamped to
+/// `[1024, PID_MAX]` so small-RAM guests never starve while multi-GiB systems
+/// match Linux `set_max_threads()` proportions.
+#[inline]
+pub fn default_rlimit_nproc() -> u64 {
+    let total_bytes = mm::buddy_allocator::get_allocator_stats()
+        .map(|s| (s.total_pages as u64).saturating_mul(4096))
+        .unwrap_or(0);
+    let threads_max = total_bytes / (128 * 1024);
+    (threads_max / 2).clamp(1024, PID_MAX as u64)
+}
 
 /// Default resource limits for a freshly-created process.
 ///
@@ -5233,9 +5268,9 @@ unsafe fn init_default_rlimits_in_place(dst: *mut [RLimit; RLIMIT_NLIMITS]) {
     for i in 0..RLIMIT_NLIMITS {
         elem.add(i).write(inf);
     }
-    // Match Linux `INR_OPEN_CUR = 1024` / `INR_OPEN_MAX = 4096`: legacy binaries
+    // Match Linux `INR_OPEN_CUR = 1024` / hard `MAX_FD = 65_536`: legacy binaries
     // (and `FD_SETSIZE = 1024` callers such as `hello_musl`) observe soft limit 1024,
-    // while Go, Python, and `runc` raise `rlim_cur` up to `MAX_FD` (4096) via `setrlimit`.
+    // while Go, Python, and `runc` raise `rlim_cur` up to `MAX_FD` (65_536) via `setrlimit`.
     const DEFAULT_RLIMIT_NOFILE_SOFT: u64 = 1024;
     elem.add(RLIMIT_NOFILE).write(RLimit {
         rlim_cur: DEFAULT_RLIMIT_NOFILE_SOFT,
@@ -5252,6 +5287,31 @@ unsafe fn init_default_rlimits_in_place(dst: *mut [RLimit; RLIMIT_NLIMITS]) {
     elem.add(RLIMIT_CORE).write(RLimit {
         rlim_cur: 0,
         rlim_max: RLIM_INFINITY,
+    });
+    // Linux 7.x default: RLIMIT_NPROC and RLIMIT_SIGPENDING = threads_max / 2.
+    let nproc = default_rlimit_nproc();
+    elem.add(RLIMIT_NPROC).write(RLimit {
+        rlim_cur: nproc,
+        rlim_max: nproc,
+    });
+    // Linux 7.x default: RLIMIT_MEMLOCK = 8 MiB (CAP_IPC_LOCK bypasses).
+    elem.add(RLIMIT_MEMLOCK).write(RLimit {
+        rlim_cur: DEFAULT_RLIMIT_MEMLOCK_BYTES,
+        rlim_max: DEFAULT_RLIMIT_MEMLOCK_BYTES,
+    });
+    elem.add(RLIMIT_SIGPENDING).write(RLimit {
+        rlim_cur: nproc,
+        rlim_max: nproc,
+    });
+    // Linux 7.x default: RLIMIT_MSGQUEUE = 819,200 bytes.
+    elem.add(RLIMIT_MSGQUEUE).write(RLimit {
+        rlim_cur: DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+        rlim_max: DEFAULT_RLIMIT_MSGQUEUE_BYTES,
+    });
+    // Linux 7.x default: RLIMIT_NICE = 0/0 (unprivileged tasks cannot lower nice).
+    elem.add(RLIMIT_NICE).write(RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     });
     // Linux default: unprivileged tasks cannot raise real-time priority without
     // CAP_SYS_NICE unless RLIMIT_RTPRIO is explicitly raised.
@@ -5309,12 +5369,13 @@ impl TaskKcovState {
 /// (mirrors Linux `struct files_struct` / `struct fdtable` expansion).
 ///
 /// FDs `0..128` live in `low` (16 bytes inline, zero heap allocations); FDs `128..MAX_FD`
-/// lazily allocate `FD_HIGH_WORDS` words under `HeapClass::CoreProcess` when needed.
+/// expand incrementally (8 -> 16 -> 32 -> ... -> `FD_HIGH_WORDS` words) under
+/// `HeapClass::CoreProcess` proportional to the highest FD actually used.
 #[derive(Debug)]
 pub struct CloexecSet {
     low: [u64; FD_INLINE_WORDS],
     high: AdmittedVec<u64>,
-    len: u16,
+    len: u32,
 }
 
 pub struct CloexecIter<'a> {
@@ -5373,21 +5434,40 @@ impl CloexecSet {
     }
 
     #[inline]
-    pub fn ensure_high_words(&mut self) -> Result<(), mm::AdmittedAllocError> {
-        if !self.high.is_empty() {
+    pub fn high_words_len(&self) -> usize {
+        self.high.len()
+    }
+
+    /// Expand `high` incrementally (doubling from 8 words = 512 FDs = 64 bytes
+    /// up to `FD_HIGH_WORDS`) so moderate high-FD workloads (e.g. FD 128..512)
+    /// never pay the full 65,536-FD bitmap cost.
+    #[inline]
+    pub fn ensure_high_words_len(
+        &mut self,
+        min_words: usize,
+    ) -> Result<(), mm::AdmittedAllocError> {
+        let capped = min_words.min(FD_HIGH_WORDS);
+        if self.high.len() >= capped {
             return Ok(());
         }
-        self.high.try_reserve_exact(FD_HIGH_WORDS)?;
-        for _ in 0..FD_HIGH_WORDS {
+        let target = capped.next_power_of_two().max(8).min(FD_HIGH_WORDS);
+        self.high.try_reserve_exact(target - self.high.len())?;
+        while self.high.len() < target {
             let _ = self.high.push_reserved(0);
         }
         Ok(())
     }
 
     #[inline]
+    pub fn ensure_high_words(&mut self) -> Result<(), mm::AdmittedAllocError> {
+        self.ensure_high_words_len(FD_HIGH_WORDS)
+    }
+
+    #[inline]
     pub fn ensure_capacity_for_fd(&mut self, fd: i32) -> Result<(), mm::AdmittedAllocError> {
         if fd >= FD_INLINE_MAX && fd < MAX_FD {
-            self.ensure_high_words()?;
+            let word_idx = (fd as usize) >> 6;
+            self.ensure_high_words_len(word_idx - FD_INLINE_WORDS + 1)?;
         }
         Ok(())
     }
@@ -5413,8 +5493,12 @@ impl CloexecSet {
 
     #[inline]
     pub fn ensure_capacity_for(&mut self, additional: usize) -> Result<(), mm::AdmittedAllocError> {
-        if (self.len as usize).saturating_add(additional) > FD_INLINE_MAX as usize {
-            self.ensure_high_words()?;
+        let total_fds = (self.len as usize)
+            .saturating_add(additional)
+            .min(MAX_FD as usize);
+        if total_fds > FD_INLINE_MAX as usize {
+            let needed_words = total_fds.div_ceil(64).saturating_sub(FD_INLINE_WORDS);
+            self.ensure_high_words_len(needed_words)?;
         }
         Ok(())
     }
@@ -5524,10 +5608,11 @@ pub struct FdState {
     /// Subset of `fd_reservations` with `FD_CLOEXEC` (`0..128` inline fast path).
     pub(crate) fd_cloexec_reservations: [u64; FD_INLINE_WORDS],
 
-    /// On-demand expanded bitmaps for FDs `128..MAX_FD`:
-    /// - `[0..FD_HIGH_WORDS]` = reservations
-    /// - `[FD_HIGH_WORDS..2*FD_HIGH_WORDS]` = cloexec reservations
-    /// - `[2*FD_HIGH_WORDS..3*FD_HIGH_WORDS]` = IMA-appraised script FDs
+    /// On-demand incrementally expanded bitmaps for FDs `128..MAX_FD`
+    /// (`stride = fd_high_reservations.len() / 3`):
+    /// - `[0..stride]` = reservations
+    /// - `[stride..2*stride]` = cloexec reservations
+    /// - `[2*stride..3*stride]` = IMA-appraised script FDs
     pub(crate) fd_high_reservations: AdmittedVec<u64>,
 
     /// `files.max` charges currently held by `fd_reservations`. Kept separate
@@ -5705,19 +5790,54 @@ impl FdState {
     /// inline-drop timing are tagged `D2-FD-DROP-UNDER-LOCK` at the call site.
     /// Both failure arms are charge-neutral: the no-slot arm never charged,
     /// and the charge arm's `try_charge_fds` already failed.
+    /// Current per-section word stride of `fd_high_reservations` (`len / 3`).
     #[inline]
-    pub(crate) fn ensure_high_reservations(&mut self) -> Result<(), ()> {
-        let needed = 3 * FD_HIGH_WORDS;
-        if self.fd_high_reservations.len() >= needed {
+    pub(crate) fn high_reservations_stride(&self) -> usize {
+        self.fd_high_reservations.len() / 3
+    }
+
+    /// Expand `fd_high_reservations` incrementally so the 3 high-FD bitmaps
+    /// (`reserved`, `cloexec_reserved`, `appraised_script`) each cover at least
+    /// `min_stride` u64 words (`8 -> 16 -> ... -> FD_HIGH_WORDS`).
+    #[inline]
+    pub(crate) fn ensure_high_reservations_stride(&mut self, min_stride: usize) -> Result<(), ()> {
+        let req = min_stride.min(FD_HIGH_WORDS);
+        let old_stride = self.high_reservations_stride();
+        if old_stride >= req {
             return Ok(());
         }
-        self.fd_high_reservations
-            .try_reserve_exact(needed)
-            .map_err(|_| ())?;
-        while self.fd_high_reservations.len() < needed {
-            self.fd_high_reservations.push_reserved(0).map_err(|_| ())?;
+        let new_stride = req.next_power_of_two().max(8).min(FD_HIGH_WORDS);
+        let mut grown = AdmittedVec::new(HeapClass::CoreProcess);
+        grown.try_reserve_exact(3 * new_stride).map_err(|_| ())?;
+        for _ in 0..(3 * new_stride) {
+            grown.push_reserved(0).map_err(|_| ())?;
+        }
+        if old_stride > 0 {
+            let src = self.fd_high_reservations.as_slice();
+            let dst = grown.as_mut_slice();
+            dst[..old_stride].copy_from_slice(&src[..old_stride]);
+            dst[new_stride..new_stride + old_stride]
+                .copy_from_slice(&src[old_stride..2 * old_stride]);
+            dst[2 * new_stride..2 * new_stride + old_stride]
+                .copy_from_slice(&src[2 * old_stride..3 * old_stride]);
+        }
+        self.fd_high_reservations = grown;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn ensure_high_reservations_for_fd(&mut self, fd: i32) -> Result<(), ()> {
+        if fd >= FD_INLINE_MAX && fd < MAX_FD {
+            let word_idx = (fd as usize) / 64;
+            self.ensure_high_reservations_stride(word_idx - FD_INLINE_WORDS + 1)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn ensure_high_reservations(&mut self) -> Result<(), ()> {
+        self.ensure_high_reservations_stride(FD_HIGH_WORDS)
     }
 
     #[inline]
@@ -5731,9 +5851,14 @@ impl FdState {
         if word_idx < FD_INLINE_WORDS {
             (self.fd_reservations[word_idx] & mask) != 0
         } else {
+            let stride = self.high_reservations_stride();
+            let rel = word_idx - FD_INLINE_WORDS;
+            if rel >= stride {
+                return false;
+            }
             self.fd_high_reservations
                 .as_slice()
-                .get(word_idx - FD_INLINE_WORDS)
+                .get(rel)
                 .is_some_and(|word| (*word & mask) != 0)
         }
     }
@@ -5749,9 +5874,13 @@ impl FdState {
         let Some(word) = (if word_idx < FD_INLINE_WORDS {
             Some(&mut self.fd_reservations[word_idx])
         } else {
-            self.fd_high_reservations
-                .as_mut_slice()
-                .get_mut(word_idx - FD_INLINE_WORDS)
+            let stride = self.high_reservations_stride();
+            let rel = word_idx - FD_INLINE_WORDS;
+            if rel >= stride {
+                None
+            } else {
+                self.fd_high_reservations.as_mut_slice().get_mut(rel)
+            }
         }) else {
             return false;
         };
@@ -5775,9 +5904,14 @@ impl FdState {
         if word_idx < FD_INLINE_WORDS {
             (self.fd_cloexec_reservations[word_idx] & mask) != 0
         } else {
+            let stride = self.high_reservations_stride();
+            let rel = word_idx - FD_INLINE_WORDS;
+            if rel >= stride {
+                return false;
+            }
             self.fd_high_reservations
                 .as_slice()
-                .get(FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+                .get(stride + rel)
                 .is_some_and(|word| (*word & mask) != 0)
         }
     }
@@ -5793,9 +5927,15 @@ impl FdState {
         let Some(word) = (if word_idx < FD_INLINE_WORDS {
             Some(&mut self.fd_cloexec_reservations[word_idx])
         } else {
-            self.fd_high_reservations
-                .as_mut_slice()
-                .get_mut(FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+            let stride = self.high_reservations_stride();
+            let rel = word_idx - FD_INLINE_WORDS;
+            if rel >= stride {
+                None
+            } else {
+                self.fd_high_reservations
+                    .as_mut_slice()
+                    .get_mut(stride + rel)
+            }
         }) else {
             return false;
         };
@@ -5820,12 +5960,16 @@ impl FdState {
             .iter()
             .map(|word| word.count_ones() as usize)
             .sum();
-        let high_cnt: usize = self
-            .fd_high_reservations
-            .as_slice()
-            .get(FD_HIGH_WORDS..2 * FD_HIGH_WORDS)
-            .map(|s| s.iter().map(|w| w.count_ones() as usize).sum())
-            .unwrap_or(0);
+        let stride = self.high_reservations_stride();
+        let high_cnt: usize = if stride > 0 {
+            self.fd_high_reservations
+                .as_slice()
+                .get(stride..2 * stride)
+                .map(|s| s.iter().map(|w| w.count_ones() as usize).sum())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         low_cnt + high_cnt
     }
 
@@ -5841,7 +5985,7 @@ impl FdState {
             .ensure_capacity_for(fd_additional)
             .map_err(|_| ())?;
         if fd >= FD_INLINE_MAX {
-            self.ensure_high_reservations()?;
+            self.ensure_high_reservations_for_fd(fd)?;
         }
 
         if cloexec {
@@ -5861,21 +6005,30 @@ impl FdState {
 
     #[inline]
     pub(crate) fn has_high_appraised_script_fds(&self) -> bool {
-        self.fd_high_reservations
-            .as_slice()
-            .get(2 * FD_HIGH_WORDS..3 * FD_HIGH_WORDS)
-            .is_some_and(|s| s.iter().any(|&w| w != 0))
+        let stride = self.high_reservations_stride();
+        stride > 0
+            && self
+                .fd_high_reservations
+                .as_slice()
+                .get(2 * stride..3 * stride)
+                .is_some_and(|s| s.iter().any(|&w| w != 0))
     }
 
     #[inline]
     pub(crate) fn copy_high_appraised_script_fds_from(&mut self, src: &Self) {
+        let src_stride = src.high_reservations_stride();
+        let dst_stride = self.high_reservations_stride();
+        let copy_len = src_stride.min(dst_stride);
+        if copy_len == 0 {
+            return;
+        }
         if let (Some(src_slice), Some(dst_slice)) = (
             src.fd_high_reservations
                 .as_slice()
-                .get(2 * FD_HIGH_WORDS..3 * FD_HIGH_WORDS),
+                .get(2 * src_stride..2 * src_stride + copy_len),
             self.fd_high_reservations
                 .as_mut_slice()
-                .get_mut(2 * FD_HIGH_WORDS..3 * FD_HIGH_WORDS),
+                .get_mut(2 * dst_stride..2 * dst_stride + copy_len),
         ) {
             dst_slice.copy_from_slice(src_slice);
         }
@@ -5892,17 +6045,22 @@ impl FdState {
         if word_idx < FD_INLINE_WORDS {
             (self.appraised_script_fds[word_idx] & mask) != 0
         } else {
+            let stride = self.high_reservations_stride();
+            let rel = word_idx - FD_INLINE_WORDS;
+            if rel >= stride {
+                return false;
+            }
             self.fd_high_reservations
                 .as_slice()
-                .get(2 * FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
+                .get(2 * stride + rel)
                 .is_some_and(|word| (*word & mask) != 0)
         }
     }
 
     #[inline]
-    pub(crate) fn set_appraised_script_fd(&mut self, fd: i32, pinned: bool) {
+    pub(crate) fn set_appraised_script_fd(&mut self, fd: i32, pinned: bool) -> Result<(), ()> {
         if !(0..MAX_FD).contains(&fd) {
-            return;
+            return Ok(());
         }
         let fd = fd as usize;
         let word_idx = fd / 64;
@@ -5913,27 +6071,37 @@ impl FdState {
             } else {
                 self.appraised_script_fds[word_idx] &= !mask;
             }
+            Ok(())
         } else {
-            if pinned && self.ensure_high_reservations().is_err() {
-                return;
+            if pinned {
+                self.ensure_high_reservations_for_fd(fd as i32)?;
             }
-            if let Some(word) = self
-                .fd_high_reservations
-                .as_mut_slice()
-                .get_mut(2 * FD_HIGH_WORDS + (word_idx - FD_INLINE_WORDS))
-            {
-                if pinned {
-                    *word |= mask;
-                } else {
-                    *word &= !mask;
+            let stride = self.high_reservations_stride();
+            let rel = word_idx - FD_INLINE_WORDS;
+            if rel < stride {
+                if let Some(word) = self
+                    .fd_high_reservations
+                    .as_mut_slice()
+                    .get_mut(2 * stride + rel)
+                {
+                    if pinned {
+                        *word |= mask;
+                    } else {
+                        *word &= !mask;
+                    }
+                    return Ok(());
                 }
             }
+            if pinned {
+                return Err(());
+            }
+            Ok(())
         }
     }
 
     #[inline]
     fn remove_fd_entry_preserving_reservations(&mut self, fd: i32) -> Option<FileDescriptor> {
-        self.set_appraised_script_fd(fd, false);
+        let _ = self.set_appraised_script_fd(fd, false);
         if self.fd_reservations_charged_count == 0 {
             self.fd_table.remove(&fd)
         } else {
@@ -6261,7 +6429,7 @@ impl FdState {
         }
         // Occupied → insert returns the old entry (its charge is reused, count
         // unchanged); empty → returns None.
-        self.set_appraised_script_fd(fd, false);
+        let _ = self.set_appraised_script_fd(fd, false);
         let displaced = if occupied {
             self.fd_table
                 .try_insert(fd, desc)
@@ -6550,7 +6718,7 @@ impl FdState {
         if !self.cloexec_fds.is_empty() {
             let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
         }
-        self.set_appraised_script_fd(fd, false);
+        let _ = self.set_appraised_script_fd(fd, false);
         let removed = if self.fd_table.len() > 1 {
             self.fd_table.remove_retaining_capacity(&fd)
         } else {
@@ -6599,9 +6767,12 @@ impl FdState {
         }
         let mut count = 0usize;
         let has_cloexec = !self.cloexec_fds.is_empty();
-        for fd in lo..=hi {
-            let Some(desc) = self.fd_table.get(&fd) else {
-                continue;
+        // Iterate only occupied FDs via B-tree range cursor so sparse high FDs
+        // (e.g., `close_range(3, ~0U, 0)` with FD 65535 open) stay O(open_fds).
+        let mut cursor = lo;
+        while cursor <= hi {
+            let Some((&fd, desc)) = self.fd_table.range(cursor..=hi).next() else {
+                break;
             };
             if desc.cap_id().is_some() || count >= out.len() {
                 return (count, Some(fd));
@@ -6609,7 +6780,7 @@ impl FdState {
             if has_cloexec {
                 let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
             }
-            self.set_appraised_script_fd(fd, false);
+            let _ = self.set_appraised_script_fd(fd, false);
             let removed = if self.fd_table.len() > 1 {
                 self.fd_table.remove_retaining_capacity(&fd)
             } else {
@@ -6620,6 +6791,10 @@ impl FdState {
                 out[count].write(desc);
                 count += 1;
             }
+            let Some(next) = fd.checked_add(1) else {
+                break;
+            };
+            cursor = next;
         }
         (count, None)
     }
@@ -6704,7 +6879,7 @@ impl FdState {
         if !self.cloexec_fds.is_empty() {
             let _ = self.cloexec_fds.remove_retaining_capacity(&fd);
         }
-        self.set_appraised_script_fd(fd, false);
+        let _ = self.set_appraised_script_fd(fd, false);
         let removed = if self.fd_table.len() > 1 {
             self.fd_table.remove_retaining_capacity(&fd)
         } else {
@@ -9863,9 +10038,14 @@ impl Process {
                     .ensure_capacity_for(cloexec_count)
                     .is_err()
                 || (old_state.cloexec_fds.has_high_words()
-                    && new_state.cloexec_fds.ensure_high_words().is_err())
+                    && new_state
+                        .cloexec_fds
+                        .ensure_high_words_len(old_state.cloexec_fds.high_words_len())
+                        .is_err())
                 || (old_state.has_high_appraised_script_fds()
-                    && new_state.ensure_high_reservations().is_err())
+                    && new_state
+                        .ensure_high_reservations_stride(old_state.high_reservations_stride())
+                        .is_err())
             {
                 drop(new_state);
                 drop(old_state);
@@ -9919,7 +10099,7 @@ impl Process {
                 let was_appraised = old_state.is_appraised_script_fd(fd);
                 let _ = new_state.fd_table.insert_unique_reserved(fd, desc);
                 if was_appraised {
-                    new_state.set_appraised_script_fd(fd, true);
+                    let _ = new_state.set_appraised_script_fd(fd, true);
                 }
             }
             for fd in old_state.cloexec_fds.iter() {
@@ -9942,13 +10122,13 @@ impl Process {
     pub fn set_fd_cloexec_range(&mut self, lo: i32, hi: i32) -> Result<(), SyscallError> {
         let mut files = self.files.lock();
         let mut to_add = 0usize;
-        let mut needs_high = false;
+        let mut max_high_fd: i32 = -1;
         for &fd in files.fd_table.keys() {
             if fd >= lo && fd <= hi && !files.fd_is_reserved(fd) && !files.cloexec_fds.contains(&fd)
             {
                 to_add += 1;
-                if fd >= FD_INLINE_MAX {
-                    needs_high = true;
+                if fd >= FD_INLINE_MAX && fd > max_high_fd {
+                    max_high_fd = fd;
                 }
             }
         }
@@ -9963,10 +10143,10 @@ impl Process {
             .cloexec_fds
             .ensure_capacity_for(additional)
             .map_err(|_| SyscallError::ENOMEM)?;
-        if needs_high {
+        if max_high_fd >= FD_INLINE_MAX {
             files
                 .cloexec_fds
-                .ensure_high_words()
+                .ensure_capacity_for_fd(max_high_fd)
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         let mut batch = [0i32; 32];
@@ -20925,18 +21105,29 @@ pub fn current_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, Creden
 pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, CredentialsError> {
     const OVERFLOW_GID: u32 = 65534;
 
-    let Some((ns_groups, len, user_ns)) = snapshot_current_groups() else {
+    let Some(pid) = current_pid() else {
         return Ok(None);
     };
+    let Some(proc) = get_process(pid) else {
+        return Ok(None);
+    };
+    let (credentials, user_ns) = {
+        let guard = proc.lock();
+        (Arc::clone(&guard.credentials), Arc::clone(&guard.user_ns))
+    };
+    let creds = credentials
+        .try_read()
+        .ok_or(CredentialsError::PermissionDenied)?;
     let mut host_groups = AdmittedVec::new(HeapClass::CoreProcess);
     host_groups
-        .try_reserve_exact(len)
+        .try_reserve_exact(creds.supplementary_groups.len())
         .map_err(|_| CredentialsError::OutOfMemory)?;
-    for &group in &ns_groups[..len] {
+    for &group in creds.supplementary_groups.iter() {
         host_groups
             .push_reserved(user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID))
             .map_err(|_| CredentialsError::OutOfMemory)?;
     }
+    drop(creds);
     normalize_groups(&mut host_groups);
     Ok(Some(host_groups))
 }
@@ -20944,27 +21135,17 @@ pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, C
 /// allocation-free host-group authorization predicate.
 pub fn current_in_host_supplementary_group(host_gid: u32) -> Option<bool> {
     const OVERFLOW_GID: u32 = 65534;
-    let (groups, len, user_ns) = snapshot_current_groups()?;
-    Some(
-        groups[..len]
-            .iter()
-            .any(|&group| user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID) == host_gid),
-    )
-}
-
-fn snapshot_current_groups() -> Option<(
-    [u32; NGROUPS_MAX],
-    usize,
-    Arc<crate::user_namespace::UserNamespace>,
-)> {
     let pid = current_pid()?;
     let process = get_process(pid)?;
     let proc = process.lock();
     let credentials = proc.credentials.try_read()?;
-    let len = credentials.supplementary_groups.len().min(NGROUPS_MAX);
-    let mut groups = [0u32; NGROUPS_MAX];
-    groups[..len].copy_from_slice(&credentials.supplementary_groups[..len]);
-    Some((groups, len, Arc::clone(&proc.user_ns)))
+    let user_ns = &proc.user_ns;
+    Some(
+        credentials
+            .supplementary_groups
+            .iter()
+            .any(|&group| user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID) == host_gid),
+    )
 }
 
 fn normalize_groups(groups: &mut AdmittedVec<u32>) {
@@ -20980,11 +21161,8 @@ fn normalize_groups(groups: &mut AdmittedVec<u32>) {
     });
 }
 
-/// Maximum number of supplementary groups per process
-///
-/// This limit prevents memory exhaustion and keeps permission check performance reasonable.
-/// Linux uses NGROUPS_MAX (typically 65536), but we use a smaller value for kernel simplicity.
-pub const NGROUPS_MAX: usize = 256;
+/// Maximum number of supplementary groups per process (aligned with Linux `NGROUPS_MAX = 65536`).
+pub const NGROUPS_MAX: usize = 65_536;
 
 /// 设置当前进程的附属组列表
 ///
@@ -29567,12 +29745,23 @@ mod process_hotpath_tests {
     #[test]
     fn fd_ceiling_4096_rlimit_and_reservation_bitmap() {
         mm::publish_heap_budgets();
-        assert_eq!(MAX_FD, 4096);
-        assert_eq!(FD_RESERVATION_WORDS, 64);
+        assert_eq!(MAX_FD, 65_536);
+        assert_eq!(FD_RESERVATION_WORDS, 1024);
 
         let limits = default_rlimits();
         assert_eq!(limits[RLIMIT_NOFILE].rlim_cur, 1024);
-        assert_eq!(limits[RLIMIT_NOFILE].rlim_max, 4096);
+        assert_eq!(limits[RLIMIT_NOFILE].rlim_max, 65_536);
+        assert_eq!(
+            limits[RLIMIT_MEMLOCK].rlim_cur,
+            DEFAULT_RLIMIT_MEMLOCK_BYTES
+        );
+        assert_eq!(
+            limits[RLIMIT_MSGQUEUE].rlim_cur,
+            DEFAULT_RLIMIT_MSGQUEUE_BYTES
+        );
+        assert_eq!(limits[RLIMIT_NICE].rlim_cur, 0);
+        assert_eq!(limits[RLIMIT_NPROC].rlim_cur, default_rlimit_nproc());
+        assert_eq!(limits[RLIMIT_SIGPENDING].rlim_cur, default_rlimit_nproc());
 
         let mut fds = FdState::new();
         // Low FDs (0..128) stay strictly inline with zero heap allocation.
@@ -29582,33 +29771,47 @@ mod process_hotpath_tests {
         assert_eq!(fds.cloexec_fds.insert_reserved(3), Ok(true));
         assert!(!fds.cloexec_fds.has_high_words());
 
-        // High FDs (128..4096) expand on demand (Linux fdtable model).
+        // High FDs (128..65536) expand incrementally on demand (Linux fdtable model).
+        fds.ensure_high_reservations_for_fd(160)
+            .expect("incremental high fd reservations for fd 160");
+        assert_eq!(fds.high_reservations_stride(), 8);
+        assert!(!fds.set_fd_reserved(160, true));
+        assert!(fds.fd_is_reserved(160));
+        fds.cloexec_fds
+            .ensure_capacity_for_fd(160)
+            .expect("incremental high cloexec for fd 160");
+        assert_eq!(fds.cloexec_fds.high_words_len(), 8);
+        assert_eq!(fds.cloexec_fds.insert_reserved(160), Ok(true));
+
+        // Expanding further to FD 65535 preserves earlier high-FD bits.
         fds.ensure_high_reservations()
             .expect("expand high fd reservations");
         fds.cloexec_fds
-            .ensure_capacity_for_fd(4095)
+            .ensure_capacity_for_fd(65_535)
             .expect("expand high cloexec bitmap");
+        assert!(fds.fd_is_reserved(160));
+        assert!(fds.cloexec_fds.contains(&160));
         assert!(!fds.fd_is_reserved(512));
-        assert!(!fds.fd_is_reserved(4095));
+        assert!(!fds.fd_is_reserved(65_535));
         assert!(!fds.set_fd_reserved(512, true));
         assert!(fds.fd_is_reserved(512));
-        assert!(!fds.set_fd_reserved(4095, true));
-        assert!(fds.fd_is_reserved(4095));
+        assert!(!fds.set_fd_reserved(65_535, true));
+        assert!(fds.fd_is_reserved(65_535));
         assert_eq!(fds.cloexec_fds.insert_reserved(512), Ok(true));
-        assert_eq!(fds.cloexec_fds.insert_reserved(4095), Ok(true));
+        assert_eq!(fds.cloexec_fds.insert_reserved(65_535), Ok(true));
         let listed: alloc::vec::Vec<i32> = fds.cloexec_fds.iter().collect();
-        assert_eq!(listed, alloc::vec![3, 512, 4095]);
+        assert_eq!(listed, alloc::vec![3, 160, 512, 65_535]);
 
         // Out-of-range fds fail closed without panicking.
-        assert!(!fds.set_fd_reserved(4096, true));
-        assert!(!fds.fd_is_reserved(4096));
+        assert!(!fds.set_fd_reserved(65_536, true));
+        assert!(!fds.fd_is_reserved(65_536));
         assert!(!fds.set_fd_reserved(-1, true));
         assert!(!fds.fd_is_reserved(-1));
         assert!(fds.set_fd_reserved(3, false));
         assert!(fds.set_fd_reserved(512, false));
         assert!(!fds.fd_is_reserved(512));
-        assert!(fds.set_fd_reserved(4095, false));
-        assert!(!fds.fd_is_reserved(4095));
+        assert!(fds.set_fd_reserved(65_535, false));
+        assert!(!fds.fd_is_reserved(65_535));
     }
 
     #[test]

@@ -957,9 +957,11 @@ pub fn poll_net_rx_ingress() {
 // sets `PROCESS_TIMER_DEFERRED` for process-context delivery.
 
 /// Maximum number of active POSIX `timer_create` timers per process (thread group).
-pub const MAX_POSIX_TIMERS_PER_PROCESS: usize = 32;
+pub const MAX_POSIX_TIMERS_PER_PROCESS: usize = 256;
+/// Global safety cap on POSIX `timer_create` timers across all processes.
+const MAX_GLOBAL_POSIX_TIMERS: usize = 4096;
 /// Global safety cap on `ITIMER_REAL` entries to prevent unbounded kernel heap growth.
-const MAX_GLOBAL_ITIMERS: usize = 512;
+const MAX_GLOBAL_ITIMERS: usize = 4096;
 /// Maximum expired timers dispatched per single deferred-drain pass (stack-allocated).
 const TIMER_DRAIN_BATCH: usize = 16;
 
@@ -1036,30 +1038,30 @@ enum TimerFireEvent {
 }
 
 struct TimerRegistry {
-    itimers: Vec<RealITimerEntry>,
-    posix: Vec<PosixTimerEntry>,
+    itimers: mm::AdmittedVec<RealITimerEntry>,
+    posix: mm::AdmittedVec<PosixTimerEntry>,
     next_timer_id: i32,
 }
 
 impl TimerRegistry {
     const fn new() -> Self {
         Self {
-            itimers: Vec::new(),
-            posix: Vec::new(),
+            itimers: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            posix: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             next_timer_id: 1,
         }
     }
 
     fn recompute_next_expiry(&self) -> u64 {
         let mut min_ns = u64::MAX;
-        for t in &self.itimers {
+        for t in self.itimers.iter() {
             if let Some(exp) = t.expiry_ns {
                 if exp < min_ns {
                     min_ns = exp;
                 }
             }
         }
-        for t in &self.posix {
+        for t in self.posix.iter() {
             if let Some(exp) = t.expiry_ns {
                 if exp < min_ns {
                     min_ns = exp;
@@ -1169,16 +1171,17 @@ pub(crate) fn set_real_itimer_with_group(
     let mut reg = TIMER_REGISTRY.lock();
     let prev = if let Some(pos) = reg.itimers.iter().position(|e| e.tgid == tgid) {
         let old = remaining_pair(
-            reg.itimers[pos].expiry_ns,
-            reg.itimers[pos].interval_ns,
+            reg.itimers.as_slice()[pos].expiry_ns,
+            reg.itimers.as_slice()[pos].interval_ns,
             now,
         );
         if new_expiry.is_none() {
-            reg.itimers.swap_remove(pos);
+            let _ = reg.itimers.remove(pos);
         } else {
-            reg.itimers[pos].group_id = group_id;
-            reg.itimers[pos].expiry_ns = new_expiry;
-            reg.itimers[pos].interval_ns = interval_ns;
+            let entry = &mut reg.itimers.as_mut_slice()[pos];
+            entry.group_id = group_id;
+            entry.expiry_ns = new_expiry;
+            entry.interval_ns = interval_ns;
         }
         old
     } else {
@@ -1189,7 +1192,7 @@ pub(crate) fn set_real_itimer_with_group(
             reg.itimers
                 .try_reserve(1)
                 .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
-            reg.itimers.push(RealITimerEntry {
+            let _ = reg.itimers.push_reserved(RealITimerEntry {
                 tgid,
                 group_id,
                 expiry_ns: Some(exp),
@@ -1226,7 +1229,7 @@ pub(crate) fn create_posix_timer_with_identity(
 ) -> Result<i32, crate::syscall::SyscallError> {
     let mut reg = TIMER_REGISTRY.lock();
     let owned = reg.posix.iter().filter(|e| e.tgid == tgid).count();
-    if owned >= MAX_POSIX_TIMERS_PER_PROCESS {
+    if owned >= MAX_POSIX_TIMERS_PER_PROCESS || reg.posix.len() >= MAX_GLOBAL_POSIX_TIMERS {
         return Err(crate::syscall::SyscallError::EAGAIN);
     }
     reg.posix
@@ -1244,7 +1247,7 @@ pub(crate) fn create_posix_timer_with_identity(
         sig: crate::signal::Signal::SIGALRM,
         sival: id as u64,
     });
-    reg.posix.push(PosixTimerEntry {
+    let _ = reg.posix.push_reserved(PosixTimerEntry {
         tgid,
         group_id,
         mm_exec_gen,
@@ -1363,7 +1366,7 @@ pub(crate) fn delete_posix_timer(
         .iter()
         .position(|e| e.tgid == tgid && e.timer_id == timer_id)
         .ok_or(crate::syscall::SyscallError::EINVAL)?;
-    reg.posix.swap_remove(pos);
+    let _ = reg.posix.remove(pos);
     reg.publish_next_expiry();
     Ok(())
 }
@@ -1461,8 +1464,8 @@ pub fn drain_deferred_process_timers() {
         // 1. Scan ITIMER_REAL entries (removing disarmed one-shots).
         let mut idx = 0usize;
         while idx < reg.itimers.len() {
-            let Some(exp) = reg.itimers[idx].expiry_ns else {
-                reg.itimers.swap_remove(idx);
+            let Some(exp) = reg.itimers.as_slice()[idx].expiry_ns else {
+                let _ = reg.itimers.remove(idx);
                 continue;
             };
             if now < exp {
@@ -1473,9 +1476,9 @@ pub fn drain_deferred_process_timers() {
                 more_pending = true;
                 break;
             }
-            let tgid = reg.itimers[idx].tgid;
-            let group_id = reg.itimers[idx].group_id;
-            let interval_ns = reg.itimers[idx].interval_ns;
+            let tgid = reg.itimers.as_slice()[idx].tgid;
+            let group_id = reg.itimers.as_slice()[idx].group_id;
+            let interval_ns = reg.itimers.as_slice()[idx].interval_ns;
             let (next_exp, _overrun) = advance_expired_timer(exp, interval_ns, now);
             batch[count] = Some(TimerFireEvent::Process {
                 tgid,
@@ -1493,10 +1496,10 @@ pub fn drain_deferred_process_timers() {
             });
             count += 1;
             if let Some(next) = next_exp {
-                reg.itimers[idx].expiry_ns = Some(next);
+                reg.itimers.as_mut_slice()[idx].expiry_ns = Some(next);
                 idx += 1;
             } else {
-                reg.itimers.swap_remove(idx);
+                let _ = reg.itimers.remove(idx);
             }
         }
 
@@ -1734,6 +1737,7 @@ mod tsc_timekeeper_tests {
 
     #[test]
     fn posix_thread_timer_neutralized_on_thread_exit_preserving_timer_id() {
+        mm::publish_heap_budgets();
         let tgid = 98_420;
         let tid = 98_421;
         let timer_id = create_posix_timer(

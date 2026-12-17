@@ -4571,6 +4571,7 @@ mod signal_tests {
 
     #[test]
     fn rt_sigqueue_fifo_and_bounded_capacity() {
+        mm::publish_heap_budgets();
         let sig34 = Signal::from_raw(34).unwrap();
         let sig35 = Signal::from_raw(35).unwrap();
         assert!(sig34.is_realtime());

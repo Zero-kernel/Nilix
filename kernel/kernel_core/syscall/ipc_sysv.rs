@@ -361,9 +361,24 @@ pub(super) fn sys_semtimedop(
     let auth = current_ipc_auth()?;
     let timeout_ns = copy_user_timespec_rel_ns(timeout)?;
 
-    let mut ops = [Sembuf::default(); SEM_MAX_OPS];
+    const INLINE_OPS: usize = 32;
+    let mut inline_ops = [Sembuf::default(); INLINE_OPS];
+    let mut heap_ops: mm::AdmittedVec<Sembuf> = mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+    let ops: &mut [Sembuf] = if nsops <= INLINE_OPS {
+        &mut inline_ops[..nsops]
+    } else {
+        heap_ops
+            .try_reserve_exact(nsops)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..nsops {
+            heap_ops
+                .push_reserved(Sembuf::default())
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        heap_ops.as_mut_slice()
+    };
     let elem_size = core::mem::size_of::<Sembuf>();
-    for (i, slot) in ops.iter_mut().take(nsops).enumerate() {
+    for (i, slot) in ops.iter_mut().enumerate() {
         let ptr = (sops as usize)
             .checked_add(i * elem_size)
             .ok_or(SyscallError::EFAULT)? as *const u8;
@@ -374,7 +389,7 @@ pub(super) fn sys_semtimedop(
     ipc_sysv::sem_timedop(
         auth.ipc_ns_id,
         semid,
-        &ops[..nsops],
+        ops,
         timeout_ns,
         auth.tgid,
         auth.euid,

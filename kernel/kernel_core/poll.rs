@@ -36,11 +36,9 @@ pub const POLLRDHUP: i16 = 0x2000;
 /// be suppressed by the caller's interest set).
 pub const POLL_ALWAYS: i16 = POLLERR | POLLHUP | POLLNVAL;
 
-/// Upper bound on `nfds` for poll/ppoll and on the effective fd range for
-/// select/pselect6. select is additionally clamped to `MAX_FD` (1024) in the
-/// handler; this constant bounds the poll array + the fd_set logical width so a
-/// crafted `nfds` cannot drive an unbounded allocation.
-pub const POLL_MAX_NFDS: usize = 1024;
+/// Upper bound on `nfds` for poll/ppoll (aligned with `MAX_FD = 65,536` so
+/// processes with raised `RLIMIT_NOFILE` can poll all open descriptors).
+pub const POLL_MAX_NFDS: usize = crate::process::MAX_FD as usize;
 /// select(2) fd_set logical width. Mirrors Linux FD_SETSIZE; the actual scanned
 /// range is `min(nfds, MAX_FD)` because this kernel's fd_table caps at MAX_FD.
 pub const FD_SETSIZE: usize = 1024;

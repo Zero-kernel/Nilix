@@ -452,6 +452,8 @@ pub(super) fn sys_fcntl(
     const F_OFD_SETLK: i32 = 37;
     const F_OFD_SETLKW: i32 = 38;
     const F_DUPFD_CLOEXEC: i32 = 1030;
+    const F_SETPIPE_SZ: i32 = 1031;
+    const F_GETPIPE_SZ: i32 = 1032;
     const F_ADD_SEALS: i32 = 1033;
     const F_GET_SEALS: i32 = 1034;
 
@@ -574,6 +576,42 @@ pub(super) fn sys_fcntl(
             descriptor.set_status_flags(arg as u32)?;
             Ok(0)
         }),
+
+        F_GETPIPE_SZ => {
+            let cloned = with_current_proc(&mut |process_arc| {
+                let proc = process_arc.lock();
+                let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                let res = descriptor.pipe_size();
+                res
+            })?;
+            Ok(cloned)
+        }
+
+        F_SETPIPE_SZ => {
+            // Linux `fs/pipe.c`: reject negative `i32`/`long` and any 64-bit
+            // size > `i32::MAX` without truncating upper 32 bits.
+            if arg > i32::MAX as u64 {
+                return Err(SyscallError::EINVAL);
+            }
+            let raw_size = arg as usize;
+            // Clone the descriptor under PCB lock and perform heap-admitted pipe
+            // buffer resize strictly outside the Process lock.
+            let mut desc_opt: Option<crate::process::FileDescriptor> = None;
+            with_current_proc(&mut |process_arc| {
+                let proc = process_arc.lock();
+                let descriptor = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+                desc_opt = Some(
+                    descriptor
+                        .try_clone_box()
+                        .map_err(|_| SyscallError::ENOMEM)?,
+                );
+                Ok(0)
+            })?;
+            let desc = desc_opt.ok_or(SyscallError::EBADF)?;
+            let new_size = desc.set_pipe_size(raw_size as usize)?;
+            drop(desc);
+            Ok(new_size)
+        }
 
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
             if fd < 0 {

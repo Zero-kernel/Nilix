@@ -1475,8 +1475,19 @@ struct SymlinkState {
     _heap_charge: HeapCharge,
 }
 
-/// Bounded FIFO (named pipe) ring buffer capacity.
+/// Bounded FIFO (named pipe) ring buffer capacity (1x baseline = 4 KiB;
+/// RAM-scaled guests use Linux's 64 KiB pipe/FIFO default).
 const FIFO_CAPACITY: usize = 4096;
+const FIFO_CAPACITY_SCALED: usize = 65_536;
+
+#[inline]
+fn runtime_fifo_capacity() -> usize {
+    if mm::heap_admission::admission_scale() >= 2 {
+        FIFO_CAPACITY_SCALED
+    } else {
+        FIFO_CAPACITY
+    }
+}
 
 struct FifoBuffer {
     buf: Vec<u8>,
@@ -1503,16 +1514,16 @@ impl FifoChannel {
         let key_id = NEXT_FIFO_WAIT_KEY_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
             .map_err(|_| FsError::NoSpace)?;
+        let cap = runtime_fifo_capacity();
         let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
-        let est_buf = string_buffer_charge(FIFO_CAPACITY)?;
+        let est_buf = string_buffer_charge(cap)?;
         let mut reservation = heap_no_space(try_reserve_heap(
             HeapClass::RamFs,
             checked_charge_add(arc_bytes, est_buf)?,
         ))?;
         let mut buf = Vec::new();
-        buf.try_reserve_exact(FIFO_CAPACITY)
-            .map_err(|_| FsError::NoSpace)?;
-        buf.resize(FIFO_CAPACITY, 0);
+        buf.try_reserve_exact(cap).map_err(|_| FsError::NoSpace)?;
+        buf.resize(cap, 0);
         let actual_buf = string_buffer_charge(buf.capacity())?;
         heap_no_space(reservation.resize(checked_charge_add(arc_bytes, actual_buf)?))?;
         let charge = heap_no_space(reservation.commit())?;
