@@ -1,0 +1,27 @@
+schema_version = 1
+
+[block]
+id = "dev.java"
+uefi_component_id = "java"
+uefi_default = false
+uefi_order = 8
+category = "dev"
+summary = "Java 21 (OpenJDK)"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 13
+requires = ["core.base"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "default-jdk-headless",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "openjdk21-jre-headless",
+]
+
+[sizing]
+estimated_mb = 260

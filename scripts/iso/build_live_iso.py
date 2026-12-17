@@ -31,6 +31,20 @@ USERSPACE_ROOT = REPO_ROOT / "userspace"
 ROOTFS_DIR = USERSPACE_ROOT / "rootfs"
 SYSTEM_DIR = USERSPACE_ROOT / "system"
 
+_DISTRO_SCRIPTS_DIR = REPO_ROOT / "scripts/distro"
+if str(_DISTRO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_DISTRO_SCRIPTS_DIR))
+import registry as distro_registry  # noqa: E402
+
+_DISTRO_REGISTRY_CACHE: distro_registry.DistroRegistry | None = None
+
+
+def _get_uefi_components() -> list[tuple[str, str, bool]]:
+    global _DISTRO_REGISTRY_CACHE
+    if _DISTRO_REGISTRY_CACHE is None:
+        _DISTRO_REGISTRY_CACHE = distro_registry.DistroRegistry(REPO_ROOT / "distro")
+    return _DISTRO_REGISTRY_CACHE.uefi_components()
+
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_VOLUME_ID = "NILIX_LIVE"
 DEFAULT_VERSION = "1.0.0"
@@ -432,16 +446,7 @@ def build_nilix_cfg(
     if iso_flavor not in ISO_FLAVORS:
         raise ValueError(f"unsupported iso_flavor {iso_flavor!r} (expected one of {ISO_FLAVORS})")
     extra = f" {extra_cmdline.strip()}" if extra_cmdline.strip() else ""
-    components = [
-        ("wayland", "Wayland Desktop (Weston 14 + Foot)", True),
-        ("x11", "X11 Desktop (Xorg 21 + Openbox + Tint2)", False),
-        ("gcc", "C/C++ Toolchain (GCC 14 + make + git)", True),
-        ("rust", "Rust Toolchain (rustc + cargo)", True),
-        ("python", "Python 3 Runtime", True),
-        ("node", "Node.js 20 Runtime", False),
-        ("go", "Go 1.24 Toolchain", False),
-        ("java", "Java 21 (OpenJDK)", False),
-    ]
+    components = _get_uefi_components()
     if iso_flavor == "all-in-one":
         entries = [
             (

@@ -47,537 +47,55 @@ import uuid
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(REPO_ROOT / "scripts/distro"))
 import build_desktop_image  # noqa: E402
 import build_live_iso  # noqa: E402
 import build_release_images  # noqa: E402
+import registry as distro_registry  # noqa: E402
 
-DEFAULT_MIRROR = "https://deb.debian.org/debian"
-DEFAULT_SUITE = "trixie"
-DEFAULT_ARCH = "amd64"
+DISTRO_REGISTRY = distro_registry.DistroRegistry(REPO_ROOT / "distro")
+_GLIBC_SUBSTRATE = DISTRO_REGISTRY.substrates["glibc-debian-trixie"]
+
+DEFAULT_MIRROR = _GLIBC_SUBSTRATE.mirror
+DEFAULT_SUITE = _GLIBC_SUBSTRATE.suite
+DEFAULT_ARCH = _GLIBC_SUBSTRATE.arch
 DEFAULT_CACHE_DIR = REPO_ROOT / "build" / ".cache" / f"debian-{DEFAULT_SUITE}"
 
 VALID_EDITIONS = ("base", "x11", "wayland", "workstation", "gnome", "kde")
-ROOT_SIZE_MB = {
-    "base": 448,
-    "x11": 896,
-    "wayland": 1600,
-    "workstation": 3200,
-    "gnome": 2800,
-    "kde": 3200,
+_GLIBC_PRESETS: dict[str, distro_registry.ResolvedProfile] = {
+    ed: DISTRO_REGISTRY.resolve_preset(f"glibc-{ed}") for ed in VALID_EDITIONS
 }
+ROOT_SIZE_MB: dict[str, int] = {ed: _GLIBC_PRESETS[ed].root_size_mb for ed in VALID_EDITIONS}
 
-# Shared Live Rescue Disk (抢救盘) & system repair CLI toolkit included in ALL editions
-# (including `base` / Server CLI) so every Nilix OS ISO and installed system works as
-# a self-contained rescue & repair environment out of the box.
 RESCUE_CLI_PACKAGES: tuple[str, ...] = (
-    "e2fsprogs",
-    "dosfstools",
-    "parted",
-    "fdisk",
-    "htop",
-    "lsof",
-    "strace",
-    "openssh-client",
-    "rsync",
-    "zstd",
-    "unzip",
-    "vim-tiny",
-    "netcat-openbsd",
+    DISTRO_REGISTRY.blocks["toolkit.rescue"].packages["glibc-debian-trixie"].install
 )
-
-# Shared Fedora-style GTK3 desktop apps + Rescue Disk (抢救盘) toolkit bundled into
-# `wayland`, `workstation`, `gnome`, and `kde` editions so both the Live Desktop ISOs
-# and installed systems include polished Adwaita-Dark GUI apps, Firefox ESR, and repair tools.
 DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
-    # GTK3 + Python GI runtime + Adwaita Dark theme & icons
-    "python3",
-    "python3-gi",
-    "gir1.2-gtk-3.0",
-    "gir1.2-gdkpixbuf-2.0",
-    "gir1.2-pango-1.0",
-    "adwaita-icon-theme",
-    "gnome-themes-extra",
-    # Preinstalled desktop GUI apps
-    "firefox-esr",
-    "pcmanfm",
-    "mousepad",
-    "lxtask",
-    *RESCUE_CLI_PACKAGES,
+    DISTRO_REGISTRY.blocks["desktop.apps"].packages["glibc-debian-trixie"].install
+    + RESCUE_CLI_PACKAGES
 )
 
-POLISHED_WESTON_INI = """[core]
-backend=drm-backend.so
-renderer=pixman
-idle-time=0
-require-input=false
-
-[shell]
-background-image=/usr/share/backgrounds/nilix-aurora.png
-background-type=scale-crop
-background-color=0xff0f172a
-panel-color=0xee0f172a
-panel-position=bottom
-clock-format=minutes-24h
-locking=false
-
-[launcher]
-icon=/usr/share/nilix/icons/files.png
-path=/usr/bin/pcmanfm
-
-[launcher]
-icon=/usr/share/nilix/icons/browser.png
-path=/usr/bin/firefox-nilix
-
-[launcher]
-icon=/usr/share/nilix/icons/editor.png
-path=/usr/bin/mousepad
-
-[launcher]
-icon=/usr/share/nilix/icons/monitor.png
-path=/usr/bin/lxtask
-
-[launcher]
-icon=/usr/share/nilix/icons/terminal.png
-path=/usr/bin/foot
-
-[terminal]
-font=DejaVu Sans Mono
-font-size=13
-term=xterm-256color
-"""
-
-GTK3_DARK_SETTINGS_INI = """[Settings]
-gtk-theme-name=Adwaita-dark
-gtk-application-prefer-dark-theme=1
-gtk-icon-theme-name=hicolor
-gtk-font-name=DejaVu Sans 10
-gtk-cursor-theme-size=24
-"""
-
-FIREFOX_NILIX_PREFS_JS = """// Nilix OS Wayland software-rendering compatibility defaults for Firefox ESR
-pref("gfx.webrender.software", true);
-pref("layers.acceleration.disabled", true);
-pref("widget.dmabuf.force-enabled", false);
-pref("widget.dmabuf.webgl.enabled", false);
-pref("webgl.disabled", true);
-pref("media.hardware-video-decoding.enabled", false);
-pref("network.dns.disableIPv6", true);
-pref("browser.shell.checkDefaultBrowser", false);
-"""
-
-FIREFOX_NILIX_WRAPPER = (
-    "#!/bin/sh\n"
-    "export HOME=/root\n"
-    "export MOZ_ENABLE_WAYLAND=1\n"
-    "export GDK_BACKEND=wayland\n"
-    "export MOZ_DISABLE_WAYLAND_PROXY=1\n"
-    "export MOZ_DISABLE_DMABUF=1\n"
-    "export LIBGL_ALWAYS_SOFTWARE=1\n"
-    "export NO_AT_BRIDGE=1\n"
-    "PROFILE=/root/.mozilla/nilix-profile\n"
-    "mkdir -p \"$PROFILE\"\n"
-    "if [ -f /etc/firefox-esr/nilix.js ]; then\n"
-    "    sed 's/^pref(/user_pref(/' /etc/firefox-esr/nilix.js > \"$PROFILE/user.js\" 2>/dev/null || true\n"
-    "fi\n"
-    "# Prevent repeated Dock clicks during cold startup from spawning duplicate 70-thread instances.\n"
-    "if [ -f \"$PROFILE/.startup-incomplete\" ] && pgrep -f '/usr/lib/firefox-esr/firefox-esr' >/dev/null 2>&1; then\n"
-    "    exit 0\n"
-    "fi\n"
-    'exec /usr/bin/firefox-esr --profile "$PROFILE" "$@"\n'
-)
+_OVERLAY_MAP = {
+    mf.target: mf.source_abs
+    for blk in DISTRO_REGISTRY.blocks.values()
+    for mf in blk.files
+}
+POLISHED_WESTON_INI = _OVERLAY_MAP["/etc/xdg/weston/weston.ini"].read_text(encoding="utf-8")
+GTK3_DARK_SETTINGS_INI = _OVERLAY_MAP["/etc/gtk-3.0/settings.ini"].read_text(encoding="utf-8")
+FIREFOX_NILIX_PREFS_JS = _OVERLAY_MAP["/etc/firefox-esr/nilix.js"].read_text(encoding="utf-8")
+FIREFOX_NILIX_WRAPPER = _OVERLAY_MAP["/usr/bin/firefox-nilix"].read_text(encoding="utf-8")
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
 
 # Documentation / lintian paths trimmed for compact, deterministic images.
-TRIM_DIRS = (
-    "usr/share/doc",
-    "usr/share/man",
-    "usr/share/info",
-    "usr/share/lintian",
-)
+TRIM_DIRS: tuple[str, ...] = _GLIBC_SUBSTRATE.trim_globs
 
-# Packages intentionally omitted when computing a minimal Nilix-init closure
-# (Nilix provides its own init, networking, and device nodes rather than systemd).
-SKIP_PACKAGES = frozenset(
-    {
-        "systemd",
-        "systemd-sysv",
-        "systemd-timesyncd",
-        "systemd-resolved",
-        "udev",
-        "init",
-        "init-system-helpers",
-        "sysvinit-utils",
-        "debconf",
-        "debconf-i18n",
-        "cdebconf",
-        "perl-base",
-        "perl",
-        "passwd",
-        "adduser",
-        "login",
-        "tzdata",
-    }
-)
+# Packages intentionally omitted when computing a minimal Nilix-init closure.
+SKIP_PACKAGES: frozenset[str] = _GLIBC_SUBSTRATE.exclude_packages
 
 PROFILES: dict[str, tuple[str, ...]] = {
-    "base": (
-        "base-files",
-        "libc6",
-        "libc-bin",
-        "libstdc++6",
-        "libgcc-s1",
-        "bash",
-        "dash",
-        "coreutils",
-        "findutils",
-        "grep",
-        "sed",
-        "gawk",
-        "diffutils",
-        "gzip",
-        "tar",
-        "xz-utils",
-        "util-linux",
-        "mount",
-        "procps",
-        "iproute2",
-        "iputils-ping",
-        "curl",
-        "ca-certificates",
-        "netbase",
-        "ncurses-bin",
-        "less",
-        "nano",
-        *RESCUE_CLI_PACKAGES,
-    ),
-    "x11": (
-        "base-files",
-        "libc6",
-        "libc-bin",
-        "libstdc++6",
-        "libgcc-s1",
-        "bash",
-        "dash",
-        "coreutils",
-        "findutils",
-        "grep",
-        "sed",
-        "gawk",
-        "diffutils",
-        "gzip",
-        "tar",
-        "xz-utils",
-        "util-linux",
-        "mount",
-        "procps",
-        "iproute2",
-        "iputils-ping",
-        "curl",
-        "ca-certificates",
-        "netbase",
-        "ncurses-bin",
-        "less",
-        "nano",
-        "xserver-xorg-core",
-        "xserver-xorg-video-fbdev",
-        "xserver-xorg-input-evdev",
-        "x11-xkb-utils",
-        "xkb-data",
-        "xinit",
-        "x11-xserver-utils",
-        "xauth",
-        "openbox",
-        "tint2",
-        "xterm",
-        "fonts-dejavu-core",
-        "fontconfig",
-        "fontconfig-config",
-        "libgtk-3-0t64",
-        "libnss3",
-        "libnspr4",
-        "libgbm1",
-        "libasound2t64",
-        "libatk1.0-0t64",
-        "libatk-bridge2.0-0t64",
-        "libcups2t64",
-        "libdrm2",
-        "libxkbfile1",
-        "libxshmfence1",
-        "libxss1",
-        "libxtst6",
-        "libsecret-1-0",
-        "libdbus-1-3",
-        "libexpat1",
-        "libgl1",
-        "libegl1",
-        "libvulkan1",
-        "shared-mime-info",
-        "gsettings-desktop-schemas",
-    ),
-    "wayland": (
-        "base-files",
-        "libc6",
-        "libc-bin",
-        "libstdc++6",
-        "libgcc-s1",
-        "bash",
-        "dash",
-        "coreutils",
-        "findutils",
-        "grep",
-        "sed",
-        "gawk",
-        "diffutils",
-        "gzip",
-        "tar",
-        "xz-utils",
-        "util-linux",
-        "mount",
-        "procps",
-        "iproute2",
-        "iputils-ping",
-        "curl",
-        "ca-certificates",
-        "netbase",
-        "ncurses-bin",
-        "less",
-        "nano",
-        "weston",
-        "seatd",
-        "foot",
-        "xkb-data",
-        "fonts-dejavu-core",
-        "fontconfig",
-        "fontconfig-config",
-        "libgtk-3-0t64",
-        "libwayland-client0",
-        "libwayland-cursor0",
-        "libwayland-egl1",
-        "libxkbcommon0",
-        "libnss3",
-        "libnspr4",
-        "libgbm1",
-        "libasound2t64",
-        "libatk1.0-0t64",
-        "libatk-bridge2.0-0t64",
-        "libcups2t64",
-        "libdrm2",
-        "libxkbfile1",
-        "libxshmfence1",
-        "libxss1",
-        "libxtst6",
-        "libsecret-1-0",
-        "libdbus-1-3",
-        "libexpat1",
-        "libgl1",
-        "libegl1",
-        "libvulkan1",
-        "shared-mime-info",
-        "gsettings-desktop-schemas",
-    ) + DESKTOP_APPS_AND_RESCUE_PACKAGES,
-    "workstation": (
-        "base-files",
-        "libc6",
-        "libc-bin",
-        "libstdc++6",
-        "libgcc-s1",
-        "bash",
-        "dash",
-        "coreutils",
-        "findutils",
-        "grep",
-        "sed",
-        "gawk",
-        "diffutils",
-        "gzip",
-        "tar",
-        "xz-utils",
-        "util-linux",
-        "mount",
-        "procps",
-        "iproute2",
-        "iputils-ping",
-        "curl",
-        "ca-certificates",
-        "netbase",
-        "ncurses-bin",
-        "less",
-        "nano",
-        "weston",
-        "seatd",
-        "foot",
-        "xkb-data",
-        "fonts-dejavu-core",
-        "fontconfig",
-        "fontconfig-config",
-        "libgtk-3-0t64",
-        "libwayland-client0",
-        "libwayland-cursor0",
-        "libwayland-egl1",
-        "libxkbcommon0",
-        "libnss3",
-        "libnspr4",
-        "libgbm1",
-        "libasound2t64",
-        "libatk1.0-0t64",
-        "libatk-bridge2.0-0t64",
-        "libcups2t64",
-        "libdrm2",
-        "libxkbfile1",
-        "libxshmfence1",
-        "libxss1",
-        "libxtst6",
-        "libsecret-1-0",
-        "libdbus-1-3",
-        "libexpat1",
-        "libgl1",
-        "libegl1",
-        "libvulkan1",
-        "shared-mime-info",
-        "gsettings-desktop-schemas",
-        *DESKTOP_APPS_AND_RESCUE_PACKAGES,
-        # Polyglot Developer Workstation toolchains (C/C++, Rust, Python, Node.js, Go, Java)
-        "gcc",
-        "g++",
-        "libc6-dev",
-        "make",
-        "git",
-        "pkg-config",
-        "rustc",
-        "cargo",
-        "python3",
-        "nodejs",
-        "golang-go",
-        "default-jdk-headless",
-    ),
-    "gnome": (
-        "base-files",
-        "libc6",
-        "libc-bin",
-        "libstdc++6",
-        "libgcc-s1",
-        "bash",
-        "dash",
-        "coreutils",
-        "findutils",
-        "grep",
-        "sed",
-        "gawk",
-        "diffutils",
-        "gzip",
-        "tar",
-        "xz-utils",
-        "util-linux",
-        "mount",
-        "procps",
-        "iproute2",
-        "iputils-ping",
-        "curl",
-        "ca-certificates",
-        "netbase",
-        "ncurses-bin",
-        "less",
-        "nano",
-        # OpenGL ES 3.2 / EGL 1.5 / GBM / Mesa llvmpipe + DRM
-        "libgl1-mesa-dri",
-        "libegl-mesa0",
-        "libgles2",
-        "libgbm1",
-        "libdrm2",
-        "libwayland-egl1",
-        "xkb-data",
-        # D-Bus + org.freedesktop.login1 / libseat session stack
-        "dbus-daemon",
-        "dbus-bin",
-        "dbus-session-bus-common",
-        "dbus-system-bus-common",
-        "libseat1",
-        "seatd",
-        "elogind",
-        "libelogind0",
-        "gir1.2-glib-2.0",
-        # Upstream GNOME Shell 48 + Mutter 48.7 + GJS + dconf + SVG icons + fonts
-        "gnome-shell",
-        "mutter",
-        "gnome-session-bin",
-        "gjs",
-        "dconf-service",
-        "dconf-cli",
-        "gsettings-desktop-schemas",
-        "shared-mime-info",
-        "librsvg2-common",
-        "fonts-cantarell",
-        "fonts-dejavu-core",
-        "fontconfig",
-        "fontconfig-config",
-        "xwayland",
-        "foot",
-        "gnome-shell-extension-dashtodock",
-        *DESKTOP_APPS_AND_RESCUE_PACKAGES,
-    ),
-    "kde": (
-        "base-files",
-        "libc6",
-        "libc-bin",
-        "libstdc++6",
-        "libgcc-s1",
-        "bash",
-        "dash",
-        "coreutils",
-        "findutils",
-        "grep",
-        "sed",
-        "gawk",
-        "diffutils",
-        "gzip",
-        "tar",
-        "xz-utils",
-        "util-linux",
-        "mount",
-        "procps",
-        "iproute2",
-        "iputils-ping",
-        "curl",
-        "ca-certificates",
-        "netbase",
-        "ncurses-bin",
-        "less",
-        "nano",
-        # OpenGL ES 3.2 / EGL 1.5 / GBM / Mesa llvmpipe + DRM
-        "libgl1-mesa-dri",
-        "libegl-mesa0",
-        "libgles2",
-        "libgbm1",
-        "libdrm2",
-        "libwayland-egl1",
-        "xkb-data",
-        # D-Bus + org.freedesktop.login1 / libseat session stack
-        "dbus-daemon",
-        "dbus-bin",
-        "dbus-session-bus-common",
-        "dbus-system-bus-common",
-        "libseat1",
-        "seatd",
-        "elogind",
-        "libelogind0",
-        "gir1.2-glib-2.0",
-        # Upstream KDE Plasma 6 (kwin_wayland + plasmashell + Konsole + Breeze)
-        "kwin-wayland",
-        "plasma-desktop",
-        "plasma-workspace",
-        "konsole",
-        "breeze",
-        "breeze-icon-theme",
-        "shared-mime-info",
-        "librsvg2-common",
-        "fonts-dejavu-core",
-        "fontconfig",
-        "fontconfig-config",
-        "xwayland",
-        *DESKTOP_APPS_AND_RESCUE_PACKAGES,
-    ),
+    ed: _GLIBC_PRESETS[ed].packages for ed in VALID_EDITIONS
 }
 
 _DEP_TOKEN_RE = re.compile(r"^\s*([a-z0-9][a-z0-9+.-]*)(?::[a-z0-9-]+)?")
@@ -1997,11 +1515,21 @@ def build_glibc_edition(
                 resolved,
                 skip_glib_schemas=skip_glib_schemas,
             )
-            glibc_base_cmdline = (
-                "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init nilix.gui=1"
-                if edition in ("x11", "wayland", "workstation", "gnome", "kde")
-                else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
+            preset_profile = _GLIBC_PRESETS[edition].with_extra_install(extra_pkgs)
+            glibc_base_cmdline = " ".join(
+                ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
             )
+            lock_pkgs = [
+                {
+                    "name": p["Package"],
+                    "version": p.get("Version", ""),
+                    "arch": p.get("Architecture", arch),
+                    "sha256": p.get("SHA256", ""),
+                    "size_bytes": int(p.get("Size", "0") or "0"),
+                    "requested_by": list(preset_profile.package_requesters.get(p["Package"], ("dependency",))),
+                }
+                for p in resolved
+            ]
             # Keep the portable rootfs tarball free of disk-specific generation state
             # (`root_partuuid` / `g0001`) and hardcoded `keep_generations`; leave retention
             # unset so `nilix-install` targets (48/128/256 MiB ESP) derive it dynamically.
@@ -2009,6 +1537,15 @@ def build_glibc_edition(
                 rootfs,
                 esp_mb=None,
                 release_pubkey=release_pubkey,
+            )
+            lock_doc = distro_registry.seed_declarative_profile(
+                rootfs,
+                preset_profile,
+                build_epoch=build_epoch,
+                kernel_version=version,
+                kernel_sha256=staged_kernel_sha256,
+                resolved_packages=lock_pkgs,
+                keep_generations=None,
             )
             build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
@@ -2018,10 +1555,22 @@ def build_glibc_edition(
             layout: dict[str, object] | None = None
             if not rootfs_only:
                 # Seed matched-disk retention count and generation index for this 256 MiB GPT disk.
+                matched_keep = build_release_images.keep_generations_for_esp_mb(
+                    build_release_images.INSTALLED_ESP_MB
+                )
                 build_release_images.seed_rolling_kernel_policy(
                     rootfs,
                     esp_mb=build_release_images.INSTALLED_ESP_MB,
                     release_pubkey=release_pubkey,
+                )
+                lock_doc = distro_registry.seed_declarative_profile(
+                    rootfs,
+                    preset_profile,
+                    build_epoch=build_epoch,
+                    kernel_version=version,
+                    kernel_sha256=staged_kernel_sha256,
+                    resolved_packages=lock_pkgs,
+                    keep_generations=matched_keep,
                 )
                 build_release_images.seed_rolling_kernel_generation_index(
                     rootfs,
@@ -2134,6 +1683,11 @@ def build_glibc_edition(
             "name": "Nilix OS",
             "version": version,
             "edition": f"glibc-{edition}",
+            "declarative_preset": preset_profile.name,
+            "resolved_blocks": list(preset_profile.resolved_blocks),
+            "system_lock_sha256": hashlib.sha256(
+                (json.dumps(lock_doc, indent=2) + "\n").encode("utf-8")
+            ).hexdigest(),
             "libc": f"glibc (Debian {suite} {arch})",
             "build_epoch": build_epoch,
             "package_count": len(resolved),

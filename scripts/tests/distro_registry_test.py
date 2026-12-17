@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Unit and parity tests for the Nilix P2 Declarative Block Registry & Lockfile Engine."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (
+    REPO_ROOT / "scripts" / "distro",
+    REPO_ROOT / "scripts" / "iso",
+    REPO_ROOT / "userspace" / "rootfs",
+):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import build_desktop_image  # noqa: E402
+import build_glibc_image  # noqa: E402
+import build_live_iso  # noqa: E402
+import fetch_alpine_sysroot  # noqa: E402
+import registry as distro_registry  # noqa: E402
+
+
+class DistroRegistryRealRepoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.reg = distro_registry.DistroRegistry(REPO_ROOT / "distro")
+
+    def test_validate_all_real_registry_presets_and_counts(self) -> None:
+        resolved = self.reg.validate_all()
+        self.assertEqual(
+            sorted(self.reg.substrates),
+            ["glibc-debian-trixie", "musl-alpine-3.22"],
+        )
+        self.assertGreaterEqual(len(self.reg.blocks), 14)
+        self.assertEqual(
+            sorted(resolved),
+            [
+                "glibc-base",
+                "glibc-gnome",
+                "glibc-kde",
+                "glibc-wayland",
+                "glibc-workstation",
+                "glibc-x11",
+                "musl-base",
+                "musl-wayland",
+                "musl-x11",
+            ],
+        )
+        for pname, prof in resolved.items():
+            self.assertIn("core.base", prof.resolved_blocks, pname)
+            self.assertIn("core.nilix-suite", prof.resolved_blocks, pname)
+            self.assertGreaterEqual(prof.esp_size_mb, 256, pname)
+            self.assertGreater(len(prof.packages), 0, pname)
+
+    def test_glibc_workstation_inherits_wayland_and_dev_blocks(self) -> None:
+        wayland = self.reg.resolve_preset("glibc-wayland")
+        ws = self.reg.resolve_preset("glibc-workstation")
+        for blk in wayland.resolved_blocks:
+            self.assertIn(blk, ws.resolved_blocks)
+        for dev_blk in ("dev.gcc", "dev.rust", "dev.python", "dev.node", "dev.go", "dev.java"):
+            self.assertIn(dev_blk, ws.resolved_blocks)
+        self.assertEqual(ws.root_size_mb, 3200)
+        self.assertIn("nilix.gui=1", ws.cmdline_append)
+
+    def test_musl_presets_match_fetch_alpine_sysroot_profiles(self) -> None:
+        for ed in ("base", "x11", "wayland"):
+            prof = self.reg.resolve_preset(f"musl-{ed}")
+            self.assertEqual(prof.packages, fetch_alpine_sysroot.PROFILES[ed])
+            self.assertEqual(build_desktop_image.ROOT_SIZE_MB[ed], prof.root_size_mb)
+        self.assertEqual(
+            build_desktop_image.TRIM_GLOBS,
+            self.reg.substrates["musl-alpine-3.22"].trim_globs,
+        )
+        self.assertIn('Driver "fbdev"', build_desktop_image.XORG_CONF)
+
+    def test_glibc_builder_uses_registry_truth(self) -> None:
+        for ed in build_glibc_image.VALID_EDITIONS:
+            prof = self.reg.resolve_preset(f"glibc-{ed}")
+            self.assertEqual(build_glibc_image.PROFILES[ed], prof.packages)
+            self.assertEqual(build_glibc_image.ROOT_SIZE_MB[ed], prof.root_size_mb)
+            if ed == "base":
+                self.assertEqual(prof.cmdline_append, ())
+            else:
+                self.assertEqual(prof.cmdline_append, ("nilix.gui=1",))
+        self.assertEqual(
+            build_glibc_image.SKIP_PACKAGES,
+            self.reg.substrates["glibc-debian-trixie"].exclude_packages,
+        )
+        self.assertEqual(
+            build_glibc_image.TRIM_DIRS,
+            self.reg.substrates["glibc-debian-trixie"].trim_globs,
+        )
+        self.assertIn("backend=drm-backend.so", build_glibc_image.POLISHED_WESTON_INI)
+        self.assertIn("Adwaita-dark", build_glibc_image.GTK3_DARK_SETTINGS_INI)
+        self.assertIn("gfx.webrender.software", build_glibc_image.FIREFOX_NILIX_PREFS_JS)
+        self.assertIn("MOZ_ENABLE_WAYLAND=1", build_glibc_image.FIREFOX_NILIX_WRAPPER)
+
+    def test_uefi_components_match_live_iso_builder(self) -> None:
+        comps = self.reg.uefi_components()
+        self.assertLessEqual(len(comps), distro_registry.MAX_BOOT_COMPONENTS)
+        self.assertEqual(
+            comps,
+            [
+                ("wayland", "Wayland Desktop (Weston 14 + Foot)", True),
+                ("x11", "X11 Desktop (Xorg 21 + Openbox + Tint2)", False),
+                ("gcc", "C/C++ Toolchain (GCC 14 + make + git)", True),
+                ("rust", "Rust Toolchain (rustc + cargo)", True),
+                ("python", "Python 3 Runtime", True),
+                ("node", "Node.js 20 Runtime", False),
+                ("go", "Go 1.24 Toolchain", False),
+                ("java", "Java 21 (OpenJDK)", False),
+            ],
+        )
+        for flavor in build_live_iso.ISO_FLAVORS:
+            cfg = build_live_iso.build_nilix_cfg(5, "", has_live_desktop=True, iso_flavor=flavor)
+            for cid, summary, default_on in comps:
+                expected_line = f"component {cid} {summary}" + (" [default]" if default_on else "")
+                self.assertIn(expected_line, cfg, f"missing component in flavor={flavor}")
+
+    def test_render_system_toml_roundtrip_and_seed_declarative_profile(self) -> None:
+        base_prof = self.reg.resolve_preset("glibc-workstation")
+        prof = base_prof.with_extra_install(("ripgrep", "systemd"))
+        # Excluded substrate package `systemd` must stay filtered out of `packages`.
+        self.assertIn("ripgrep", prof.packages)
+        self.assertEqual(prof.package_requesters["ripgrep"], ("system.extra",))
+        self.assertNotIn("systemd", prof.packages)
+
+        with tempfile.TemporaryDirectory(prefix="nilix-reg-seed-") as td:
+            td_p = Path(td)
+            rootfs = td_p / "rootfs"
+            rootfs.mkdir()
+
+            lock_doc = distro_registry.seed_declarative_profile(
+                rootfs,
+                prof,
+                build_epoch=1765843200,
+                kernel_version="1.5.0-test",
+                kernel_sha256="a" * 64,
+                keep_generations=5,
+            )
+
+            sys_toml_path = rootfs / "etc/nilix/system.toml"
+            sys_toml_text = sys_toml_path.read_text(encoding="utf-8")
+            self.assertNotIn("[image]", sys_toml_text)
+            self.assertIn("keep_generations = 5", sys_toml_text)
+            self.assertIn('"ripgrep"', sys_toml_text)
+
+            # Rendered `/etc/nilix/system.toml` must round-trip cleanly through `resolve_config`.
+            reparsed = self.reg.resolve_config(sys_toml_path)
+            self.assertEqual(reparsed.name, prof.name)
+            self.assertEqual(reparsed.substrate.id, prof.substrate.id)
+            self.assertEqual(reparsed.resolved_blocks, prof.resolved_blocks)
+            self.assertEqual(reparsed.packages, prof.packages)
+            self.assertEqual(reparsed.extra_install, prof.extra_install)
+            self.assertEqual(reparsed.keep_generations, 5)
+
+            # Lockfile SHA-256 matches exact `/etc/nilix/system.toml` bytes and `current` symlink.
+            expected_sha = hashlib.sha256(sys_toml_text.encode("utf-8")).hexdigest()
+            self.assertEqual(lock_doc["source_config_sha256"], expected_sha)
+            self.assertEqual(lock_doc["profile_id"], "p0001")
+            self.assertEqual(lock_doc["created_at"], "2025-12-16T00:00:00Z")
+            self.assertEqual(lock_doc["userspace"]["resolved_blocks"], list(prof.resolved_blocks))
+
+            lock_path = rootfs / "var/lib/nilix/profiles/p0001/system.lock.json"
+            self.assertTrue(lock_path.is_file())
+            self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8")), lock_doc)
+            cur_link = rootfs / "var/lib/nilix/profiles/current"
+            self.assertTrue(cur_link.is_symlink())
+            self.assertEqual(os.readlink(cur_link), "p0001")
+
+    def test_portable_render_omits_keep_generations(self) -> None:
+        prof = self.reg.resolve_preset("glibc-base")
+        text = distro_registry.render_system_toml(prof, keep_generations=None)
+        self.assertNotIn("keep_generations =", text)
+        self.assertNotIn("[image]", text)
+
+    def test_cli_subcommands(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = distro_registry.main(["validate"])
+        self.assertEqual(rc, 0)
+        summary = json.loads(buf.getvalue())
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(len(summary["presets"]), 9)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = distro_registry.main(["resolve", "musl-wayland"])
+        self.assertEqual(rc, 0)
+        resolved = json.loads(buf.getvalue())
+        self.assertEqual(resolved["substrate"], "musl-alpine-3.22")
+        self.assertEqual(resolved["cmdline_append"], ["nilix.gui=1"])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = distro_registry.main(["lock", "glibc-base", "--epoch", "1765843200"])
+        self.assertEqual(rc, 0)
+        lock = json.loads(buf.getvalue())
+        self.assertEqual(lock["profile_id"], "p0001")
+        self.assertEqual(lock["userspace"]["substrate"], "glibc-debian-trixie")
+
+
+class DistroRegistrySandboxTests(unittest.TestCase):
+    """Tests operating on an isolated temporary copy of `distro/`."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="nilix-distro-sandbox-")
+        self.distro_dir = Path(self._td.name) / "distro"
+        shutil.copytree(REPO_ROOT / "distro", self.distro_dir)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.distro_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_extends_deep_merge_reenable_exclude_and_auto_sizing(self) -> None:
+        self._write(
+            "presets/custom-parent.toml",
+            """schema_version = 1
+[meta]
+name = "custom-parent"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "core.nilix-suite", "toolkit.rescue"]
+disable = ["toolkit.rescue"]
+[packages]
+extra_install = ["jq"]
+exclude = ["nano"]
+[system]
+hostname = "parent-host"
+[system.network]
+mode = "dhcp"
+dns = ["1.1.1.1"]
+""",
+        )
+        child_path = self._write(
+            "presets/custom-child.toml",
+            """schema_version = 1
+[meta]
+name = "custom-child"
+extends = "presets/custom-parent.toml"
+[blocks]
+enable = ["toolkit.rescue"]
+[image]
+root_size_mb = "auto"
+[system.network]
+interface = "eth0"
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        prof = reg.resolve_config(child_path)
+        self.assertIn("toolkit.rescue", prof.resolved_blocks)
+        self.assertIn("jq", prof.packages)
+        self.assertNotIn("nano", prof.packages)
+        self.assertIn("nano", prof.profile_exclude)
+        self.assertEqual(prof.system_section["hostname"], "parent-host")
+        self.assertEqual(prof.system_section["network"]["mode"], "dhcp")
+        self.assertEqual(prof.system_section["network"]["interface"], "eth0")
+        self.assertGreaterEqual(prof.root_size_mb, distro_registry.MIN_ROOT_MB)
+
+        # Round-trip rendered TOML preserves [packages].exclude and nested [system.network].
+        rendered = distro_registry.render_system_toml(prof, keep_generations=4)
+        rt_path = self._write("presets/roundtrip.toml", rendered)
+        rt = reg.resolve_config(rt_path)
+        self.assertEqual(rt.packages, prof.packages)
+        self.assertEqual(rt.profile_exclude, prof.profile_exclude)
+        self.assertEqual(rt.system_section, prof.system_section)
+
+    def test_recommends_skips_conflicting_or_incompatible_recommendations(self) -> None:
+        self._write(
+            "blocks/app.alpha.toml",
+            """schema_version = 1
+[block]
+id = "app.alpha"
+category = "app"
+summary = "Alpha app"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 14
+requires = ["core.base"]
+recommends = ["desktop.kde", "app.future", "toolkit.rescue"]
+conflicts = []
+""",
+        )
+        self._write(
+            "blocks/app.future.toml",
+            """schema_version = 1
+[block]
+id = "app.future"
+category = "app"
+summary = "Future ABI app"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 99
+requires = ["core.base"]
+""",
+        )
+        cfg = self._write(
+            "presets/rec-test.toml",
+            """schema_version = 1
+[meta]
+name = "rec-test"
+[userspace]
+substrate = "glibc-debian-trixie"
+recommends = true
+[blocks]
+enable = ["desktop.gnome", "app.alpha"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        prof = reg.resolve_config(cfg, kernel_abi_level=14)
+        self.assertIn("desktop.gnome", prof.resolved_blocks)
+        self.assertIn("toolkit.rescue", prof.resolved_blocks)
+        # desktop.kde conflicts with explicit desktop.gnome; app.future exceeds ABI 14.
+        self.assertNotIn("desktop.kde", prof.resolved_blocks)
+        self.assertNotIn("app.future", prof.resolved_blocks)
+
+    def test_rejects_conflicting_blocks(self) -> None:
+        cfg = self._write(
+            "presets/bad-conflict.toml",
+            """schema_version = 1
+[meta]
+name = "bad-conflict"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["desktop.gnome", "desktop.kde"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "conflicting blocks"):
+            reg.resolve_config(cfg)
+
+    def test_rejects_substrate_mismatch(self) -> None:
+        cfg = self._write(
+            "presets/bad-sub.toml",
+            """schema_version = 1
+[meta]
+name = "bad-sub"
+[userspace]
+substrate = "musl-alpine-3.22"
+[blocks]
+enable = ["core.base", "desktop.gnome"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "does not support substrate"):
+            reg.resolve_config(cfg)
+
+    def test_rejects_min_kernel_abi_violation(self) -> None:
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "min_kernel_abi"):
+            reg.resolve_preset("glibc-gnome", kernel_abi_level=10)
+
+    def test_rejects_disabling_required_block(self) -> None:
+        cfg = self._write(
+            "presets/bad-disable.toml",
+            """schema_version = 1
+[meta]
+name = "bad-disable"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["display.wayland"]
+disable = ["core.base"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "disabled but required"):
+            reg.resolve_config(cfg)
+
+    def test_rejects_cyclic_requires(self) -> None:
+        self._write(
+            "blocks/app.cyca.toml",
+            """schema_version = 1
+[block]
+id = "app.cyca"
+category = "app"
+summary = "Cycle A"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+requires = ["app.cycb"]
+""",
+        )
+        self._write(
+            "blocks/app.cycb.toml",
+            """schema_version = 1
+[block]
+id = "app.cycb"
+category = "app"
+summary = "Cycle B"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+requires = ["app.cyca"]
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "cyclic block requires"):
+            distro_registry.DistroRegistry(self.distro_dir)
+
+    def test_rejects_cyclic_and_escaping_extends(self) -> None:
+        a = self._write(
+            "presets/cyc-a.toml",
+            """schema_version = 1
+[meta]
+name = "cyc-a"
+extends = "presets/cyc-b.toml"
+""",
+        )
+        self._write(
+            "presets/cyc-b.toml",
+            """schema_version = 1
+[meta]
+name = "cyc-b"
+extends = "presets/cyc-a.toml"
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "cyclic extends"):
+            reg.resolve_config(a)
+
+        esc = self._write(
+            "presets/esc.toml",
+            """schema_version = 1
+[meta]
+name = "esc"
+extends = "../outside.toml"
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "escapes distro dir"):
+            reg.resolve_config(esc)
+
+    def test_rejects_overlay_traversal_and_symlink_escape(self) -> None:
+        outside = Path(self._td.name) / "secret.txt"
+        outside.write_text("secret", encoding="utf-8")
+        sym = self.distro_dir / "overlays" / "escape-link.txt"
+        os.symlink(outside, sym)
+
+        self._write(
+            "blocks/app.badoverlay.toml",
+            """schema_version = 1
+[block]
+id = "app.badoverlay"
+category = "app"
+summary = "Bad overlay"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+[[files]]
+source = "overlays/escape-link.txt"
+target = "/etc/secret"
+mode = "0644"
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "escapes overlays"):
+            distro_registry.DistroRegistry(self.distro_dir)
+
+    def test_rejects_duplicate_managed_file_target_across_blocks(self) -> None:
+        self._write("overlays/app.dup/a.conf", "a\n")
+        self._write(
+            "blocks/app.dup.toml",
+            """schema_version = 1
+[block]
+id = "app.dup"
+category = "app"
+summary = "Duplicate target"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+[[files]]
+source = "overlays/app.dup/a.conf"
+target = "/etc/X11/xorg.conf"
+mode = "0644"
+""",
+        )
+        cfg = self._write(
+            "presets/dup-target.toml",
+            """schema_version = 1
+[meta]
+name = "dup-target"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["display.x11", "app.dup"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "conflicting managed file target"):
+            reg.resolve_config(cfg)
+
+    def test_rejects_uefi_component_overflow_and_duplicates(self) -> None:
+        # Real registry has 8 components; adding 5 more exceeds MAX_BOOT_COMPONENTS=12.
+        for i in range(5):
+            self._write(
+                f"blocks/app.extra{i}.toml",
+                f"""schema_version = 1
+[block]
+id = "app.extra{i}"
+category = "app"
+summary = "Extra {i}"
+uefi_component_id = "extra{i}"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+""",
+            )
+        with self.assertRaisesRegex(ValueError, "MAX_BOOT_COMPONENTS"):
+            distro_registry.DistroRegistry(self.distro_dir)
+
+    def test_rejects_cmdline_budget_overflow_and_pin_conflict(self) -> None:
+        self._write(
+            "blocks/app.longcmd.toml",
+            f"""schema_version = 1
+[block]
+id = "app.longcmd"
+category = "app"
+summary = "Long cmdline"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+[boot]
+cmdline_append = ["{'x' * 120}"]
+""",
+        )
+        cfg = self._write(
+            "presets/longcmd.toml",
+            """schema_version = 1
+[meta]
+name = "longcmd"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "app.longcmd"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "256-byte BootInfo budget"):
+            reg.resolve_config(cfg)
+
+        self._write(
+            "blocks/app.pina.toml",
+            """schema_version = 1
+[block]
+id = "app.pina"
+category = "app"
+summary = "Pin A"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+[packages."glibc-debian-trixie"]
+install = ["curl"]
+pin = { curl = "8.0.0" }
+""",
+        )
+        self._write(
+            "blocks/app.pinb.toml",
+            """schema_version = 1
+[block]
+id = "app.pinb"
+category = "app"
+summary = "Pin B"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+[packages."glibc-debian-trixie"]
+install = ["curl"]
+pin = { curl = "8.1.0" }
+""",
+        )
+        pin_cfg = self._write(
+            "presets/pin-conflict.toml",
+            """schema_version = 1
+[meta]
+name = "pin-conflict"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["app.pina", "app.pinb"]
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "conflicting version pins"):
+            reg.resolve_config(pin_cfg)
+
+    def test_rejects_bool_as_int_bad_profile_id_and_unsafe_trim_globs(self) -> None:
+        bad_bool = self._write(
+            "presets/bad-bool.toml",
+            """schema_version = true
+[meta]
+name = "bad-bool"
+""",
+        )
+        reg = distro_registry.DistroRegistry(self.distro_dir)
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            reg.resolve_config(bad_bool)
+
+        bad_tries = self._write(
+            "presets/bad-tries.toml",
+            """schema_version = 1
+[meta]
+name = "bad-tries"
+[kernel]
+boot_tries = true
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base"]
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "boot_tries"):
+            reg.resolve_config(bad_tries)
+
+        bad_section = self._write(
+            "presets/bad-section.toml",
+            """schema_version = 1
+kernel = "rolling"
+[meta]
+name = "bad-section"
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "must be a TOML table"):
+            reg.resolve_config(bad_section)
+
+        prof = reg.resolve_preset("glibc-base")
+        with self.assertRaisesRegex(ValueError, "invalid profile_id"):
+            distro_registry.build_lockfile(prof, profile_id="../escape")
+        with self.assertRaisesRegex(ValueError, "keep_generations"):
+            distro_registry.render_system_toml(prof, keep_generations=True)  # type: ignore[arg-type]
+
+        # Unsafe trim_globs rejected during substrate load.
+        sub_path = self.distro_dir / "substrates" / "musl-alpine-3.22.toml"
+        sub_path.write_text(
+            sub_path.read_text(encoding="utf-8").replace(
+                '"usr/share/doc"', '"../etc/passwd"'
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "trim_globs"):
+            distro_registry.DistroRegistry(self.distro_dir)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,41 @@
+schema_version = 1
+
+[block]
+id = "toolkit.rescue"
+category = "toolkit"
+summary = "Disk repair, filesystem & live rescue CLI toolkit"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 12
+requires = ["core.base"]
+provides = ["rescue-toolkit"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "e2fsprogs",
+    "dosfstools",
+    "parted",
+    "fdisk",
+    "htop",
+    "lsof",
+    "strace",
+    "openssh-client",
+    "rsync",
+    "zstd",
+    "unzip",
+    "vim-tiny",
+    "netcat-openbsd",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "e2fsprogs",
+    "dosfstools",
+    "parted",
+    "rsync",
+    "zstd",
+]
+
+[sizing]
+estimated_mb = 64

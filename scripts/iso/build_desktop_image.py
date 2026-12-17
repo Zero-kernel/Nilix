@@ -34,73 +34,31 @@ import uuid
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(REPO_ROOT / "scripts/distro"))
 sys.path.insert(0, str(REPO_ROOT / "userspace/rootfs"))
 import build_live_iso  # noqa: E402
 import build_release_images  # noqa: E402
 import fetch_alpine_sysroot  # noqa: E402
+import registry as distro_registry  # noqa: E402
 
+DISTRO_REGISTRY = distro_registry.DistroRegistry(REPO_ROOT / "distro")
+_MUSL_SUBSTRATE = DISTRO_REGISTRY.substrates["musl-alpine-3.22"]
 VALID_EDITIONS = ("base", "x11", "wayland")
-ROOT_SIZE_MB = {"base": 96, "x11": 512, "wayland": 512}
+_MUSL_PRESETS: dict[str, distro_registry.ResolvedProfile] = {
+    ed: DISTRO_REGISTRY.resolve_preset(f"musl-{ed}") for ed in VALID_EDITIONS
+}
+ROOT_SIZE_MB: dict[str, int] = {ed: _MUSL_PRESETS[ed].root_size_mb for ed in VALID_EDITIONS}
 
 # Trim only documentation/manpages so every installed package's runtime shared
 # libraries match `/lib/apk/db/installed` and its declared `so:` provides.
-TRIM_GLOBS = (
-    "usr/share/doc",
-    "usr/share/man",
-)
+TRIM_GLOBS: tuple[str, ...] = _MUSL_SUBSTRATE.trim_globs
 
-XORG_CONF = """Section "ServerFlags"
-    Option "AutoAddDevices" "false"
-    Option "AutoEnableDevices" "false"
-    Option "DontVTSwitch" "false"
-    Option "DontZap" "false"
-EndSection
-
-Section "Module"
-    Disable "glx"
-    Disable "glamoregl"
-    Disable "dri"
-    Disable "dri2"
-    Disable "dri3"
-EndSection
-
-Section "Device"
-    Identifier "FBDev"
-    Driver "fbdev"
-    Option "fbdev" "/dev/fb0"
-    Option "ShadowFB" "true"
-EndSection
-
-Section "Screen"
-    Identifier "Screen0"
-    Device "FBDev"
-    DefaultDepth 24
-EndSection
-
-Section "InputDevice"
-    Identifier "Keyboard0"
-    Driver "evdev"
-    Option "Device" "/dev/input/event0"
-    Option "CoreKeyboard" "true"
-    Option "XkbRules" "evdev"
-    Option "XkbModel" "pc105"
-    Option "XkbLayout" "us"
-EndSection
-
-Section "InputDevice"
-    Identifier "Mouse0"
-    Driver "evdev"
-    Option "Device" "/dev/input/event1"
-    Option "CorePointer" "true"
-EndSection
-
-Section "ServerLayout"
-    Identifier "DefaultLayout"
-    Screen 0 "Screen0" 0 0
-    InputDevice "Keyboard0" "CoreKeyboard"
-    InputDevice "Mouse0" "CorePointer"
-EndSection
-"""
+_MUSL_OVERLAY_MAP = {
+    mf.target: mf.source_abs
+    for blk in DISTRO_REGISTRY.blocks.values()
+    for mf in blk.files
+}
+XORG_CONF = _MUSL_OVERLAY_MAP["/etc/X11/xorg.conf"].read_text(encoding="utf-8")
 
 XRESOURCES = """XTerm*faceName: DejaVu Sans Mono
 XTerm*faceSize: 11
@@ -758,15 +716,15 @@ APK_CONTROL_SCRIPTS = (
 
 def initialize_apk_database(
     rootfs: Path, edition: str, build_epoch: int, extra_pkgs: tuple[str, ...] = ()
-) -> None:
+) -> list[dict[str, str]]:
     """Initialize `/etc/apk` and `/lib/apk/db/{installed,triggers,scripts.tar}` for staged Alpine packages."""
     cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
-    mirror = fetch_alpine_sysroot.DEFAULT_MIRROR
-    branch = fetch_alpine_sysroot.DEFAULT_ALPINE_BRANCH
-    arch = fetch_alpine_sysroot.DEFAULT_ARCH
+    mirror = _MUSL_SUBSTRATE.mirror
+    branch = _MUSL_SUBSTRATE.suite
+    arch = _MUSL_SUBSTRATE.arch
 
     pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
-    roots = list(fetch_alpine_sysroot.PROFILES[edition]) + list(APK_EXTRA_PKGS) + list(extra_pkgs)
+    roots = list(_MUSL_PRESETS[edition].packages) + list(APK_EXTRA_PKGS) + list(extra_pkgs)
     resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
 
     (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
@@ -896,6 +854,7 @@ def initialize_apk_database(
             ti.mtime = build_epoch
             stf.addfile(ti, io.BytesIO(payload))
     (db_dir / "scripts.tar").write_bytes(scripts_tar_buf.getvalue())
+    return resolved
 
 
 def build_edition_images(
@@ -942,15 +901,30 @@ def build_edition_images(
             subprocess.run([strip_bin, "--strip-unneeded", str(staged_kernel)], check=True)
 
         rootfs = td_p / "rootfs"
+        preset_profile = _MUSL_PRESETS[edition].with_extra_install(
+            (*APK_EXTRA_PKGS, *extra_pkgs)
+        )
+        base_bootstrap_pkgs = set(fetch_alpine_sysroot.PROFILES["base"])
+        fetch_extra_pkgs = list(
+            dict.fromkeys(
+                pkg
+                for pkg in (*preset_profile.packages, *APK_EXTRA_PKGS, *extra_pkgs)
+                if pkg not in base_bootstrap_pkgs
+            )
+        )
         fetch_cmd = [
             sys.executable,
             str(REPO_ROOT / "userspace/rootfs/fetch_alpine_sysroot.py"),
             "--profile",
-            edition,
+            "base",
+            "--mirror",
+            _MUSL_SUBSTRATE.mirror,
+            "--branch",
+            _MUSL_SUBSTRATE.suite,
             "--out",
             str(rootfs),
         ]
-        for extra in (*APK_EXTRA_PKGS, *extra_pkgs):
+        for extra in fetch_extra_pkgs:
             fetch_cmd.extend(["--extra-pkg", extra])
         subprocess.run(fetch_cmd, check=True)
         trim_sysroot(rootfs)
@@ -958,10 +932,8 @@ def build_edition_images(
         configure_edition_rootfs(
             rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
         )
-        edition_base_cmdline = (
-            "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init nilix.gui=1"
-            if edition in ("x11", "wayland")
-            else "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init"
+        edition_base_cmdline = " ".join(
+            ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
         )
         build_release_images.seed_rolling_kernel_rootfs(
             rootfs,
@@ -972,7 +944,31 @@ def build_edition_images(
             build_epoch=build_epoch,
             esp_mb=build_release_images.INSTALLED_ESP_MB,
         )
-        initialize_apk_database(rootfs, edition, build_epoch, extra_pkgs=extra_pkgs)
+        resolved_apk = initialize_apk_database(rootfs, edition, build_epoch, extra_pkgs=extra_pkgs)
+        lock_pkgs = [
+            {
+                "name": meta["P"],
+                "version": meta.get("V", ""),
+                "arch": meta.get("A", _MUSL_SUBSTRATE.arch),
+                "checksum": meta.get("C", ""),
+                "size_bytes": int(meta.get("S", "0") or "0"),
+                "requested_by": list(
+                    preset_profile.package_requesters.get(meta["P"], ("dependency",))
+                ),
+            }
+            for meta in resolved_apk
+        ]
+        lock_doc = distro_registry.seed_declarative_profile(
+            rootfs,
+            preset_profile,
+            build_epoch=build_epoch,
+            kernel_version=ver,
+            kernel_sha256=staged_kernel_sha256,
+            resolved_packages=lock_pkgs,
+            keep_generations=build_release_images.keep_generations_for_esp_mb(
+                build_release_images.INSTALLED_ESP_MB
+            ),
+        )
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
         # Build FAT32 ESP partition (256 MiB default for rolling kernel generations)
@@ -1066,6 +1062,11 @@ def build_edition_images(
         manifest = {
             "version": ver,
             "edition": edition,
+            "declarative_preset": preset_profile.name,
+            "resolved_blocks": list(preset_profile.resolved_blocks),
+            "system_lock_sha256": hashlib.sha256(
+                (json.dumps(lock_doc, indent=2) + "\n").encode("utf-8")
+            ).hexdigest(),
             "disk_layout": layout,
             "artifacts": artifact_meta,
         }

@@ -1,0 +1,27 @@
+schema_version = 1
+
+[block]
+id = "dev.node"
+uefi_component_id = "node"
+uefi_default = false
+uefi_order = 6
+category = "dev"
+summary = "Node.js 20 Runtime"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 12
+requires = ["core.base"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "nodejs",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "nodejs",
+]
+
+[sizing]
+estimated_mb = 120

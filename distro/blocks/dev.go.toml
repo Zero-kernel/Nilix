@@ -1,0 +1,27 @@
+schema_version = 1
+
+[block]
+id = "dev.go"
+uefi_component_id = "go"
+uefi_default = false
+uefi_order = 7
+category = "dev"
+summary = "Go 1.24 Toolchain"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 12
+requires = ["core.base"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "golang-go",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "go",
+]
+
+[sizing]
+estimated_mb = 240

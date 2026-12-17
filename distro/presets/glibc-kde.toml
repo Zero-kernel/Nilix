@@ -1,0 +1,32 @@
+schema_version = 1
+
+[meta]
+name = "glibc-kde"
+display_name = "Nilix OS GNU/glibc KDE Plasma 6"
+edition_slug = "kde"
+
+[kernel]
+channel = "rolling"
+keep_generations = 5
+auto_rollback = true
+boot_tries = 3
+confirm_mode = "auto"
+
+[userspace]
+substrate = "glibc-debian-trixie"
+channel = "verified"
+
+[blocks]
+enable = [
+    "core.base",
+    "core.nilix-suite",
+    "desktop.kde",
+    "desktop.apps",
+    "toolkit.rescue",
+]
+
+[image]
+esp_size_mb = 256
+root_size_mb = 3200
+outputs = ["raw-gpt", "qcow2", "rootfs-tar"]
+boot_menu_label = "KDE Plasma 6 (KWin Wayland + Konsole + Breeze)"

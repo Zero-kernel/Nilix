@@ -1,0 +1,29 @@
+schema_version = 1
+
+[block]
+id = "dev.rust"
+uefi_component_id = "rust"
+uefi_default = true
+uefi_order = 4
+category = "dev"
+summary = "Rust Toolchain (rustc + cargo)"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 12
+requires = ["core.base", "dev.gcc"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "rustc",
+    "cargo",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "rust",
+    "cargo",
+]
+
+[sizing]
+estimated_mb = 420

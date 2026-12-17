@@ -1,0 +1,34 @@
+schema_version = 1
+
+[meta]
+name = "glibc-workstation"
+display_name = "Nilix OS GNU/glibc Developer Workstation"
+edition_slug = "workstation"
+extends = "presets/glibc-wayland.toml"
+
+[kernel]
+channel = "rolling"
+keep_generations = 5
+auto_rollback = true
+boot_tries = 3
+confirm_mode = "auto"
+
+[userspace]
+substrate = "glibc-debian-trixie"
+channel = "verified"
+
+[blocks]
+enable = [
+    "dev.gcc",
+    "dev.rust",
+    "dev.python",
+    "dev.node",
+    "dev.go",
+    "dev.java",
+]
+
+[image]
+esp_size_mb = 256
+root_size_mb = 3200
+outputs = ["raw-gpt", "qcow2", "rootfs-tar"]
+boot_menu_label = "Wayland Workstation (Weston 14 + GCC/Rust/Python/Node/Go/Java)"

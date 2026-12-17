@@ -1,0 +1,36 @@
+schema_version = 1
+
+[block]
+id = "dev.gcc"
+uefi_component_id = "gcc"
+uefi_default = true
+uefi_order = 3
+category = "dev"
+summary = "C/C++ Toolchain (GCC 14 + make + git)"
+
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+min_kernel_abi = 12
+requires = ["core.base"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "gcc",
+    "g++",
+    "libc6-dev",
+    "make",
+    "git",
+    "pkg-config",
+]
+
+[packages."musl-alpine-3.22"]
+install = [
+    "musl-dev",
+    "gcc",
+    "binutils",
+    "linux-headers",
+    "make",
+]
+
+[sizing]
+estimated_mb = 280

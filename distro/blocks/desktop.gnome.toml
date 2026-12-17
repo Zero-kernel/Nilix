@@ -1,0 +1,58 @@
+schema_version = 1
+
+[block]
+id = "desktop.gnome"
+category = "desktop"
+summary = "GNOME Shell 48 Workstation (Mutter + GLES 3.2 + D-Bus)"
+
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 14
+requires = ["core.base", "core.nilix-suite", "desktop.apps", "toolkit.rescue"]
+conflicts = ["desktop.kde"]
+provides = ["display-server", "desktop-environment"]
+
+[packages.glibc-debian-trixie]
+install = [
+    "libgl1-mesa-dri",
+    "libegl-mesa0",
+    "libgles2",
+    "libgbm1",
+    "libdrm2",
+    "libwayland-egl1",
+    "xkb-data",
+    "dbus-daemon",
+    "dbus-bin",
+    "dbus-session-bus-common",
+    "dbus-system-bus-common",
+    "libseat1",
+    "seatd",
+    "elogind",
+    "libelogind0",
+    "gir1.2-glib-2.0",
+    "gnome-shell",
+    "mutter",
+    "gnome-session-bin",
+    "gjs",
+    "dconf-service",
+    "dconf-cli",
+    "gsettings-desktop-schemas",
+    "shared-mime-info",
+    "librsvg2-common",
+    "fonts-cantarell",
+    "fonts-dejavu-core",
+    "fontconfig",
+    "fontconfig-config",
+    "xwayland",
+    "foot",
+    "gnome-shell-extension-dashtodock",
+]
+
+[services]
+enable = ["dbus", "seatd", "nilix-logind-shim", "nilix-session-gnome"]
+
+[boot]
+cmdline_append = ["nilix.gui=1"]
+
+[sizing]
+estimated_mb = 1500
