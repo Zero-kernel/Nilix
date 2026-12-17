@@ -465,7 +465,14 @@ impl NvmeQueuePair {
             write_volatile(cq_db as *mut u32, self.cq_head as u32);
         }
 
-        if cqe.cid != expected_cid || !cqe.is_success() {
+        if cqe.cid != expected_cid {
+            // A mismatched completion ID means the command we submitted may
+            // still be executing DMA against our shared bounce/PRP buffers;
+            // signal `needs_quiesce = true` so callers immediately offline and
+            // disable the controller (`CC.EN = 0`) before reusing DMA memory.
+            return Err((BlockError::Io, true));
+        }
+        if !cqe.is_success() {
             return Err((BlockError::Io, false));
         }
         Ok(cqe)
@@ -1147,10 +1154,12 @@ fn init_nvme_controller(
     let bar0_virt = bar0_mapping.virt_base();
     guard.bar0_mapping = Some(bar0_mapping);
 
-    // Mark `pci_enabled` BEFORE writing Command so even a partial enable (MSE=1, BME=0)
-    // is cleared on rollback.
+    // Mark `pci_enabled` BEFORE writing Command so even a partial enable is
+    // cleared on rollback. Enable ONLY Memory Space before resetting `CC.EN=0`
+    // so a warm-boot controller with stale firmware queue pointers cannot DMA
+    // before we quiesce it and install freshly allocated ASQ/ACQ addresses.
     guard.pci_enabled = true;
-    if !pcie::enable_memory_and_bus_master(bdf) {
+    if !pcie::enable_memory_space_only(bdf) {
         return Err(BlockError::Io);
     }
 
@@ -1192,7 +1201,9 @@ fn init_nvme_controller(
         Some(alloc_dma_buffer(NVME_IO_BOUNCE_BYTES).map_err(|_| BlockError::NoMem)?);
     guard.identify_dma = Some(alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?);
 
-    // 7. Program Admin Queue attributes & base addresses, then enable controller.
+    // 7. Program Admin Queue attributes & base addresses, then enable Bus Master
+    // and controller (`CC.EN = 1`) only after `CSTS.RDY == 0` and fresh ASQ/ACQ
+    // addresses are installed.
     let aqa = (((qdepth as u32 - 1) & 0x0FFF) << 16) | ((qdepth as u32 - 1) & 0x0FFF);
     NvmeNamespaceDevice::reg_write32(bar0_virt, NVME_REG_AQA, aqa);
     NvmeNamespaceDevice::reg_write64(
@@ -1205,6 +1216,9 @@ fn init_nvme_controller(
         NVME_REG_ACQ,
         guard.admin_q.as_ref().unwrap().cq_dma.iova(),
     );
+    if !pcie::enable_memory_and_bus_master(bdf) {
+        return Err(BlockError::Io);
+    }
 
     // Mask pin/MSI interrupts before enabling controller (MSI-X is not yet active).
     NvmeNamespaceDevice::reg_write32(bar0_virt, NVME_REG_INTMS, u32::MAX);

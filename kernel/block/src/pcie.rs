@@ -907,10 +907,14 @@ fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
         return None;
     }
 
+    // Size 64-bit BARs atomically by writing all-ones to both dwords before
+    // reading back, then restore both original dwords and command register.
     config_write32_locked(bdf, bar_off, u32::MAX);
+    if is_64bit {
+        config_write32_locked(bdf, bar_off + 4, u32::MAX);
+    }
     let size_lo = config_read32_locked(bdf, bar_off);
     let size_hi = if is_64bit {
-        config_write32_locked(bdf, bar_off + 4, u32::MAX);
         config_read32_locked(bdf, bar_off + 4)
     } else {
         u32::MAX
@@ -931,7 +935,7 @@ fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
     if size == 0 || !size.is_power_of_two() || (phys_base & (size - 1)) != 0 {
         return None;
     }
-    phys_base.checked_add(size)?;
+    mm::checked_physical_range(phys_base, size)?;
 
     Some(PciBarInfo {
         phys_base,
@@ -1143,9 +1147,32 @@ fn configure_msix(
         let Some(table_phys) = pre.bar.phys_base.checked_add(table_offset) else {
             return Err(ir_handle);
         };
+        let Some(bar_end) = pre.bar.phys_base.checked_add(pre.bar.size) else {
+            return Err(ir_handle);
+        };
         let page_phys = table_phys & !0xFFFu64;
         let page_off = table_phys - page_phys;
-        let map_len = ((page_off + table_bytes as u64 + 4095) & !0xFFFu64) as usize;
+        let Some(map_len_u64) = page_off
+            .checked_add(table_bytes as u64)
+            .and_then(|v| v.checked_add(4095))
+            .map(|v| v & !0xFFFu64)
+        else {
+            return Err(ir_handle);
+        };
+        let Some(page_end) = page_phys.checked_add(map_len_u64) else {
+            return Err(ir_handle);
+        };
+        // Reject sub-page BARs whose page-rounded mapping would escape the BAR
+        // aperture into adjacent MMIO/RAM pages.
+        if page_phys < pre.bar.phys_base
+            || page_end > bar_end
+            || mm::checked_physical_range(page_phys, map_len_u64).is_none()
+        {
+            return Err(ir_handle);
+        }
+        let Ok(map_len) = usize::try_from(map_len_u64) else {
+            return Err(ir_handle);
+        };
         let Ok(mapping) = crate::map_single_mmio_window(page_phys, map_len) else {
             return Err(ir_handle);
         };

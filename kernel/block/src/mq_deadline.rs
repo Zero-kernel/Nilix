@@ -45,6 +45,11 @@ impl DeadlineRequest {
     pub const fn end_sector(&self) -> u64 {
         self.sector.saturating_add(self.nr_sectors as u64)
     }
+
+    #[inline]
+    pub const fn checked_end_sector(&self) -> Option<u64> {
+        self.sector.checked_add(self.nr_sectors as u64)
+    }
 }
 
 /// Configurable `mq-deadline` tunables (matching `/sys/block/<dev>/queue/iosched/*`).
@@ -141,33 +146,42 @@ impl DirectionQueue {
         if let Some((&prev_key, prev_req)) =
             self.by_lba.range(..=(req.sector, u64::MAX)).next_back()
         {
-            if prev_req.end_sector() == req.sector {
+            if prev_req.checked_end_sector() == Some(req.sector) {
                 if let Some(combined) = prev_req.nr_sectors.checked_add(req.nr_sectors) {
                     if combined <= MAX_MERGED_SECTORS {
                         if let Some(entry) = self.by_lba.get_mut(&prev_key) {
                             entry.nr_sectors = combined;
+                            entry.expire_ms = entry.expire_ms.min(req.expire_ms);
                             return true;
                         }
                     }
                 }
             }
         }
-        // 2. Front-merge: look for an entry starting exactly at req.end_sector().
+        // 2. Front-merge: look for an entry starting exactly at req.checked_end_sector().
         if allow_front {
-            let target_start = req.end_sector();
-            if let Some((&next_key, &next_req)) = self.by_lba.range((target_start, 0)..).next() {
-                if next_req.sector == target_start {
-                    if let Some(combined) = next_req.nr_sectors.checked_add(req.nr_sectors) {
-                        if combined <= MAX_MERGED_SECTORS {
-                            let mut merged = next_req;
-                            merged.sector = req.sector;
-                            merged.nr_sectors = combined;
-                            merged.expire_ms = merged.expire_ms.min(req.expire_ms);
-                            self.by_lba.remove(&next_key);
-                            let new_key = (merged.sector, merged.tag);
-                            self.by_lba.insert(new_key, merged);
-                            self.fifo.push_back(new_key);
-                            return true;
+            if let Some(target_start) = req.checked_end_sector() {
+                if let Some((&next_key, &next_req)) = self.by_lba.range((target_start, 0)..).next()
+                {
+                    if next_req.sector == target_start {
+                        if let Some(combined) = next_req.nr_sectors.checked_add(req.nr_sectors) {
+                            if combined <= MAX_MERGED_SECTORS {
+                                let mut merged = next_req;
+                                merged.sector = req.sector;
+                                merged.nr_sectors = combined;
+                                merged.expire_ms = merged.expire_ms.min(req.expire_ms);
+                                self.by_lba.remove(&next_key);
+                                let new_key = (merged.sector, merged.tag);
+                                self.by_lba.insert(new_key, merged);
+                                // Update the existing FIFO entry in-place to preserve
+                                // deadline ordering and avoid leaving a zombie FIFO entry.
+                                if let Some(slot) = self.fifo.iter_mut().find(|k| **k == next_key) {
+                                    *slot = new_key;
+                                } else {
+                                    self.fifo.push_back(new_key);
+                                }
+                                return true;
+                            }
                         }
                     }
                 }
@@ -189,6 +203,8 @@ struct MqDeadlineInner {
 }
 
 /// Single hardware-context `mq-deadline` scheduler queue.
+/// Cache-line padded (`align(64)`) to prevent false sharing across hardware queues.
+#[repr(align(64))]
 pub struct MqDeadlineQueue {
     inner: Mutex<MqDeadlineInner>,
 }
@@ -428,5 +444,26 @@ mod tests {
         let d = q.dispatch_next(5100).expect("expired write");
         assert_eq!(d.direction, IoDirection::Write);
         assert_eq!(d.tag, 1);
+    }
+
+    #[test]
+    fn mq_deadline_front_merge_preserves_fifo_and_blocks_u64_max_wrap() {
+        let q = MqDeadlineQueue::new(MqDeadlineConfig::default());
+        // Request near u64::MAX must NOT falsely merge with u64::MAX.
+        assert!(!q.enqueue(1, IoDirection::Read, u64::MAX - 4, 8, 0));
+        assert!(!q.enqueue(2, IoDirection::Read, u64::MAX, 1, 0));
+        assert_eq!(q.dispatch_next(0).unwrap().tag, 1);
+        assert_eq!(q.dispatch_next(0).unwrap().tag, 2);
+
+        // Front-merge preserves earlier FIFO position without leaving zombie entries.
+        let q2 = MqDeadlineQueue::new(MqDeadlineConfig::default());
+        assert!(!q2.enqueue(10, IoDirection::Read, 200, 8, 0)); // expires at 500ms
+        assert!(!q2.enqueue(11, IoDirection::Read, 50, 8, 100)); // expires at 600ms
+        assert!(q2.enqueue(12, IoDirection::Read, 192, 8, 200)); // front-merges into tag 10
+                                                                 // At t = 550ms, merged tag 10 (at sector 192) is expired and MUST beat tag 11!
+        let first = q2.dispatch_next(550).expect("expired front-merged request");
+        assert_eq!((first.tag, first.sector, first.nr_sectors), (10, 192, 16));
+        let second = q2.dispatch_next(550).expect("second request");
+        assert_eq!(second.tag, 11);
     }
 }

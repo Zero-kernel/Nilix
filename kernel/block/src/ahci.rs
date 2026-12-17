@@ -945,10 +945,9 @@ impl AhciBlockDevice {
                 let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
                 let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
                 let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
-                // Scrub bounce window prior to DMA read.
-                unsafe {
-                    core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
-                }
+                // The bounce buffer is allocated zeroed and scrubbed after every
+                // completed read/write (so no prior data remains), avoiding a
+                // redundant pre-read 128 KiB memset under `self.state` spinlock.
                 execute_slot0_command(
                     self.hba.abar_virt,
                     self.port,
@@ -1306,9 +1305,8 @@ impl AhciAtapiDevice {
                 let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
                 let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
                 let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
-                unsafe {
-                    core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
-                }
+                // Bounce buffer is zeroed at allocation and scrubbed after every
+                // completed read, avoiding redundant pre-read memset under lock.
                 execute_slot0_atapi_packet(
                     self.hba.abar_virt,
                     self.port,

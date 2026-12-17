@@ -55,7 +55,9 @@ unsafe fn inl(port: u16) -> u32 {
 /// * `dev` - Device number on the bus (0-31)
 /// * `func` - Function number (0-7)
 /// * `offset` - Register offset in configuration space (must be 4-byte aligned)
-pub fn pci_config_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+/// Internal unlocked 32-bit PCI config read. Caller must hold `iommu::PCI_CONFIG_LOCK`.
+#[inline]
+fn pci_config_read32_locked(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     let aligned = (offset & 0xFC) as u32;
     let address = 0x8000_0000u32
         | ((bus as u32) << 16)
@@ -68,43 +70,76 @@ pub fn pci_config_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
 }
 
-/// Write 16 bits into PCI configuration space (read-modify-write).
+/// Read 32 bits from PCI configuration space under `iommu::PCI_CONFIG_LOCK`
+/// (IRQ-masked on bare metal).
+pub fn pci_config_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
+            pci_config_read32_locked(bus, dev, func, offset)
+        })
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
+        pci_config_read32_locked(bus, dev, func, offset)
+    }
+}
+
+/// Write 16 bits into PCI configuration space using a native 16-bit port write
+/// (`0xCFC + (offset & 2)`) so adjacent W1C PCI Status bits are never clobbered.
 ///
-/// # Arguments
-/// * `bus` - PCI bus number
-/// * `dev` - Device number
-/// * `func` - Function number
-/// * `offset` - Register offset (2-byte aligned)
-/// * `val` - Value to write
-pub fn pci_config_write16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
-    let aligned = offset & 0xFC;
-    let shift = ((offset & 2) * 8) as u32;
-    let mut dword = pci_config_read32(bus, dev, func, aligned);
-    let mask = !(0xFFFFu32 << shift);
-    dword = (dword & mask) | ((val as u32) << shift);
+/// Internal caller must already hold `iommu::PCI_CONFIG_LOCK`.
+#[inline]
+fn pci_config_write16_locked(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+    let aligned = (offset & 0xFC) as u32;
     let address = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
         | ((func as u32) << 8)
-        | (aligned as u32);
+        | aligned;
+    let data_port = PCI_CONFIG_DATA + u16::from(offset & 2);
     unsafe {
         outl(PCI_CONFIG_ADDRESS, address);
-        outl(PCI_CONFIG_DATA, dword);
+        outw(data_port, val);
     }
+}
+
+/// Write 16 bits into PCI configuration space under `iommu::PCI_CONFIG_LOCK`
+/// (IRQ-masked on bare metal) using a native 16-bit port write (`0xCFC + (offset & 2)`).
+pub fn pci_config_write16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
+            pci_config_write16_locked(bus, dev, func, offset, val);
+        });
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
+        pci_config_write16_locked(bus, dev, func, offset, val);
+    }
+}
+
+#[inline]
+unsafe fn outw(port: u16, val: u16) {
+    core::arch::asm!("out dx, ax", in("dx") port, in("ax") val, options(nostack, preserves_flags));
 }
 
 /// Read 8-bit value from PCI configuration space.
 #[inline]
 fn pci_config_read8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
     let shift = (offset & 3) * 8;
-    (pci_config_read32(bus, dev, func, offset & 0xFC) >> shift) as u8
+    (pci_config_read32_locked(bus, dev, func, offset & 0xFC) >> shift) as u8
 }
 
 /// Read 16-bit value from PCI configuration space.
 #[inline]
 fn pci_config_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
     let shift = (offset & 2) * 8;
-    (pci_config_read32(bus, dev, func, offset & 0xFC) >> shift) as u16
+    (pci_config_read32_locked(bus, dev, func, offset & 0xFC) >> shift) as u16
 }
 
 /// Clear and verify PCI bus-master enable on refusal paths.
@@ -116,10 +151,10 @@ fn pci_config_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
 /// PCI config lock; keep the clear and readback in that same transaction.
 #[must_use = "failure to disable PCI decoders must be handled fail-closed"]
 fn clear_memory_and_bus_master(bus: u8, dev: u8, func: u8) -> bool {
-    let cmd = (pci_config_read32(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+    let cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
     let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
-    pci_config_write16(bus, dev, func, PCI_COMMAND_OFFSET, cmd & !disabled);
-    let verify = (pci_config_read32(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+    pci_config_write16_locked(bus, dev, func, PCI_COMMAND_OFFSET, cmd & !disabled);
+    let verify = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
     let cleared = verify & disabled == 0;
     if !cleared {
         klog!(
@@ -210,7 +245,7 @@ fn size_bar(bus: u8, dev: u8, func: u8, bar: u8) -> Option<ValidatedBar> {
         return None;
     }
     let off = PCI_BAR0_OFFSET + bar * 4;
-    let low = pci_config_read32(bus, dev, func, off);
+    let low = pci_config_read32_locked(bus, dev, func, off);
 
     // Check if this is an I/O BAR (bit 0 = 1)
     if low & 1 != 0 {
@@ -230,7 +265,7 @@ fn size_bar(bus: u8, dev: u8, func: u8, bar: u8) -> Option<ValidatedBar> {
     }
 
     let high = if is_64bit {
-        pci_config_read32(bus, dev, func, off + 4)
+        pci_config_read32_locked(bus, dev, func, off + 4)
     } else {
         0
     };
@@ -331,7 +366,7 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
     let mut bar_cache: [Option<ValidatedBar>; 6] = [None; 6];
     let mut bar = 0u8;
     while bar < 6 {
-        let low = pci_config_read32(bus, dev, func, PCI_BAR0_OFFSET + bar * 4);
+        let low = pci_config_read32_locked(bus, dev, func, PCI_BAR0_OFFSET + bar * 4);
         let consumes_pair = low & 1 == 0 && ((low >> 1) & 0x3) == 2;
         bar_cache[usize::from(bar)] = size_bar(bus, dev, func, bar);
         bar = bar.saturating_add(if consumes_pair { 2 } else { 1 });
@@ -373,10 +408,10 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
             // offset 12-15: length
             let cfg_type = pci_config_read8(bus, dev, func, ptr + 3);
             let bar = pci_config_read8(bus, dev, func, ptr + 4);
-            let offset = pci_config_read32(bus, dev, func, ptr + 8);
+            let offset = pci_config_read32_locked(bus, dev, func, ptr + 8);
             // The capability's declared length, previously read only for
             // the notify cap. Every window needs a recorded extent to validate.
-            let cap_window_len = pci_config_read32(bus, dev, func, ptr + 12);
+            let cap_window_len = pci_config_read32_locked(bus, dev, func, ptr + 12);
 
             found_caps += 1;
 
@@ -423,7 +458,7 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
                             // optional multiplier rather than overflow.
                             if cap_len >= 20 && ptr <= 0xEF {
                                 caps.notify_off_multiplier =
-                                    pci_config_read32(bus, dev, func, ptr + 16);
+                                    pci_config_read32_locked(bus, dev, func, ptr + 16);
                             }
                         }
                         VIRTIO_PCI_CAP_ISR_CFG => {
@@ -465,10 +500,10 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
 /// * `None` - No compatible virtio-blk device found
 pub fn probe_virtio_blk(
     iommu_required: bool,
-) -> Option<(PciDeviceId, VirtioPciAddrs, &'static str)> {
+) -> Option<(PciDeviceId, VirtioPciAddrs, &'static str, bool)> {
     // Acquire shared PCI config lock to prevent concurrent
     // access with IOMMU's PCI operations on SMP.
-    let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
+    let mut pci_lock = iommu::PCI_CONFIG_LOCK.lock();
 
     // Scan all PCI buses (0-255)
     for bus in 0u8..=255 {
@@ -478,7 +513,7 @@ pub fn probe_virtio_blk(
             let max_func = if header_type & 0x80 != 0 { 8 } else { 1 };
 
             for func in 0u8..max_func {
-                let id = pci_config_read32(bus, dev, func, 0x00);
+                let id = pci_config_read32_locked(bus, dev, func, 0x00);
 
                 // Check for valid device (0xFFFF vendor = no device)
                 let vendor = (id & 0xFFFF) as u16;
@@ -515,8 +550,8 @@ pub fn probe_virtio_blk(
                 klog_always!("[BLOCK-PROBE] pci device found; IOMMU attach begin");
                 let attachment = attach_device(pci_id);
                 klog_always!("[BLOCK-PROBE] pci IOMMU attach returned");
-                match attachment {
-                    Ok(()) => {}
+                let iommu_attached = match attachment {
+                    Ok(()) => true,
                     Err(iommu::IommuError::NotAvailable) => {
                         // Secure profile refuses bus-master for a
                         // device that cannot be IOMMU-isolated (fail closed).
@@ -538,6 +573,7 @@ pub fn probe_virtio_blk(
                             dev,
                             func
                         );
+                        false
                     }
                     Err(err) => {
                         // Other IOMMU errors - fail closed (skip device)
@@ -552,18 +588,18 @@ pub fn probe_virtio_blk(
                         // BME already cleared above.
                         continue;
                     }
-                }
+                };
 
                 // Size BARs and validate every declared capability window while
                 // Memory Space decode is still off. Enable decode/DMA only after
                 // that containment proof succeeds.
                 if let Some(mut caps) = read_virtio_pci_caps(bus, dev, func) {
-                    let mut cmd =
-                        (pci_config_read32(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+                    let mut cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET)
+                        & 0xFFFF) as u16;
                     cmd |= PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
-                    pci_config_write16(bus, dev, func, PCI_COMMAND_OFFSET, cmd);
-                    let enabled =
-                        (pci_config_read32(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+                    pci_config_write16_locked(bus, dev, func, PCI_COMMAND_OFFSET, cmd);
+                    let enabled = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET)
+                        & 0xFFFF) as u16;
                     let required = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
                     if enabled & required != required {
                         if !clear_memory_and_bus_master(bus, dev, func) {
@@ -571,6 +607,13 @@ pub fn probe_virtio_blk(
                                 "RF186-4: cannot restore fail-closed PCI command for {:02x}:{:02x}.{}",
                                 bus, dev, func
                             );
+                        }
+                        if iommu_attached {
+                            // Release PCI_CONFIG_LOCK across iommu::detach_device()
+                            // which acquires PCI_CONFIG_LOCK internally.
+                            drop(pci_lock);
+                            let _ = iommu::detach_device(pci_id);
+                            pci_lock = iommu::PCI_CONFIG_LOCK.lock();
                         }
                         continue;
                     }
@@ -593,7 +636,8 @@ pub fn probe_virtio_blk(
                         subsystem_id,
                         caps.common_cfg.phys()
                     );
-                    return Some((pci_id, caps, "vda"));
+                    let _ = pci_lock;
+                    return Some((pci_id, caps, "vda", iommu_attached));
                 } else {
                     // Keep both decoders disabled when capability validation
                     // fails; verify the fail-closed state before continuing.
@@ -612,6 +656,11 @@ pub fn probe_virtio_blk(
                         "    virtio-blk ({}) at PCI {:02x}:{:02x}.{} lacks modern capabilities (bus master disabled)",
                         dev_type, bus, dev, func
                     );
+                    if iommu_attached {
+                        drop(pci_lock);
+                        let _ = iommu::detach_device(pci_id);
+                        pci_lock = iommu::PCI_CONFIG_LOCK.lock();
+                    }
                 }
             }
         }

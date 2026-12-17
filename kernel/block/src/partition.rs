@@ -526,7 +526,8 @@ fn parse_mbr(
                 Some(next_ebr)
                     if next_ebr >= ext_base
                         && next_ebr < ext_end
-                        && !visited[..visited_len].contains(&next_ebr) =>
+                        && !visited[..visited_len].contains(&next_ebr)
+                        && !overlaps_existing(&out, next_ebr, 1) =>
                 {
                     cur_ebr = next_ebr;
                 }
