@@ -7759,6 +7759,88 @@ impl Inode for ProcSysVmOvercommitInode {
     }
 }
 
+/// `/proc/sys/vm/max_map_count` (ino 46) — live-wired to
+/// `kernel_core::syscall::vm_max_map_count` / `set_vm_max_map_count` (`64..=1_048_576`).
+struct ProcSysVmMaxMapCountInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysVmMaxMapCountInode {
+    fn ino(&self) -> u64 {
+        46
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 46,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let content = try_format_content(format_args!(
+            "{}\n",
+            kernel_core::syscall::vm_max_map_count()
+        ))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: usize = text.parse().map_err(|_| FsError::Invalid)?;
+        kernel_core::syscall::set_vm_max_map_count(val).map_err(|()| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// `/proc/sys/vm/swappiness` (ino 74) — live-wired to `mm::reclaim::swappiness` (`0..=200`).
 struct ProcSysVmSwappinessInode {
     fs_id: u64,
@@ -7966,10 +8048,8 @@ impl ProcSysVmDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
-            "max_map_count" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+            "max_map_count" => Ok(try_new_procfs_arc(|charge| ProcSysVmMaxMapCountInode {
                 fs_id: self.fs_id,
-                ino: 46,
-                content: "65536\n",
                 _heap_charge: Some(charge),
             })?),
             "swappiness" => Ok(try_new_procfs_arc(|charge| ProcSysVmSwappinessInode {
@@ -11822,14 +11902,25 @@ mod thread_listing_tests {
         overcommit
             .write_at(0, orig_oc.as_bytes())
             .expect("restore overcommit");
+        let max_map_count = proc_fs
+            .lookup(&vm_dir, "max_map_count")
+            .expect("max_map_count");
         assert_eq!(
-            read_all(
-                &proc_fs
-                    .lookup(&vm_dir, "max_map_count")
-                    .expect("max_map_count")
-            ),
-            "65536\n"
+            read_all(&max_map_count),
+            alloc::format!("{}\n", kernel_core::syscall::vm_max_map_count())
         );
+        max_map_count
+            .truncate(0)
+            .expect("root truncate on max_map_count (O_WRONLY|O_TRUNC)");
+        max_map_count
+            .write_at(0, b"1048576\n")
+            .expect("set max_map_count 1048576");
+        assert_eq!(read_all(&max_map_count), "1048576\n");
+        assert!(matches!(
+            max_map_count.write_at(0, b"0\n"),
+            Err(FsError::Invalid)
+        ));
+        kernel_core::syscall::reset_vm_max_map_count_override();
         let swappiness = proc_fs.lookup(&vm_dir, "swappiness").expect("swappiness");
         let orig_swap = read_all(&swappiness);
         assert_eq!(orig_swap, "60\n");

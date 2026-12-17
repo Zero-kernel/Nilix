@@ -227,14 +227,8 @@ const FUTEX_ARC_MIN_CHARGE: usize = if FUTEX_QUEUE_ARC_MIN_CHARGE < FUTEX_BUCKET
 const FUTEX_ARC_CHARGE_SLOTS: usize = FUTEX_MAX_RUNTIME_BYTES / FUTEX_ARC_MIN_CHARGE + 1;
 const _: () = assert!(FUTEX_ARC_CHARGE_SLOTS <= u16::MAX as usize);
 
-struct FutexArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    charge: HeapCharge,
-}
-
-static FUTEX_ARC_CHARGES: Mutex<[Option<FutexArcChargeSlot>; FUTEX_ARC_CHARGE_SLOTS]> =
-    Mutex::new([const { None }; FUTEX_ARC_CHARGE_SLOTS]);
+static FUTEX_ARC_CHARGES: Mutex<[mm::BssChargeSlot; FUTEX_ARC_CHARGE_SLOTS]> =
+    Mutex::new([const { mm::BssChargeSlot::empty() }; FUTEX_ARC_CHARGE_SLOTS]);
 static FUTEX_ARC_CHARGE_HINT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 static NEXT_FUTEX_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -268,12 +262,11 @@ impl FutexArcAllocator {
         for offset in 0..len {
             let index = (start + offset) % len;
             let slot = &mut slots[index];
-            if slot.is_none() {
-                *slot = Some(FutexArcChargeSlot {
+            if slot.is_empty() {
+                slot.install(
                     generation,
-                    allocated: false,
-                    charge: charge.take().expect("futex Arc charge moved once"),
-                });
+                    charge.take().expect("futex Arc charge moved once"),
+                );
                 FUTEX_ARC_CHARGE_HINT.store((index + 1) % len, Ordering::Relaxed);
                 return Ok(Self {
                     slot: index as u16,
@@ -289,15 +282,12 @@ impl FutexArcAllocator {
         let slot = slots
             .get_mut(self.slot as usize)
             .expect("RF180-47 futex Arc allocator slot out of range");
-        match slot.as_ref() {
-            Some(entry) if entry.generation == self.generation => {}
+        match slot.generation() {
+            Some(g) if g == self.generation => {}
             Some(_) => panic!("RF180-47 stale futex Arc allocator generation"),
             None => panic!("RF180-47 futex Arc charge released twice"),
         }
-        let charge = slot
-            .take()
-            .expect("validated futex Arc charge disappeared")
-            .charge;
+        let charge = slot.take().expect("validated futex Arc charge disappeared");
         FUTEX_ARC_CHARGE_HINT.store(self.slot as usize, Ordering::Relaxed);
         charge
     }
@@ -311,8 +301,7 @@ impl FutexArcAllocator {
         FUTEX_ARC_CHARGES
             .lock()
             .get(self.slot as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|entry| entry.generation == self.generation)
+            .is_some_and(|entry| entry.generation() == Some(self.generation))
     }
 }
 
@@ -325,13 +314,13 @@ unsafe impl Allocator for FutexArcAllocator {
 
         {
             let mut slots = FUTEX_ARC_CHARGES.lock();
-            let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) else {
+            let Some(entry) = slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         #[cfg(test)]
@@ -347,9 +336,9 @@ unsafe impl Allocator for FutexArcAllocator {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
                 let mut slots = FUTEX_ARC_CHARGES.lock();
-                if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                if let Some(entry) = slots.get_mut(self.slot as usize) {
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)

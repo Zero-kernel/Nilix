@@ -44,7 +44,7 @@ pub const UID_NON_EXEC_BYTES: usize = 768 * 1024;
 pub const UID_HEAP_BYTES: usize = super::OWNER_HEAP_BYTES + 128 * 1024;
 pub const UID_BLOCKING_IO_BYTES: usize = 256 * 1024;
 const _: () = assert!(UID_HEAP_BYTES + 128 * 1024 <= super::ADMITTED_HEAP_BYTES);
-pub(super) const MAX_UID_DOMAINS: usize = 64;
+pub(super) const MAX_UID_DOMAINS: usize = 1024;
 
 /// Runtime per-UID total ceiling (non-exec + exec transaction peak).
 ///
@@ -61,17 +61,22 @@ fn runtime_uid_non_exec_bytes() -> usize {
     let scale = super::admission_scale();
     if scale >= 2 {
         UID_NON_EXEC_BYTES
-            .saturating_mul(scale.min(24))
-            .min(super::runtime_admitted_heap_bytes() / 2)
+            .saturating_mul(scale.min(96))
+            .min(super::runtime_admitted_heap_bytes() * 2 / 3)
     } else {
         UID_NON_EXEC_BYTES
     }
 }
 
 #[inline]
-fn runtime_uid_total_bytes() -> usize {
+pub(super) fn runtime_uid_total_bytes() -> usize {
     if super::admission_scale() >= 2 {
-        runtime_uid_non_exec_bytes().saturating_add(crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES)
+        let admitted = super::runtime_admitted_heap_bytes();
+        let cross_uid_headroom = (admitted / 8).max(128 * 1024);
+        let exec_budget = runtime_uid_class_limit(HeapClass::Exec);
+        runtime_uid_non_exec_bytes()
+            .saturating_add(exec_budget)
+            .min(admitted.saturating_sub(cross_uid_headroom))
     } else {
         UID_HEAP_BYTES
     }
@@ -81,7 +86,9 @@ fn runtime_uid_total_bytes() -> usize {
 fn runtime_uid_blocking_io_bytes() -> usize {
     let scale = super::admission_scale();
     if scale >= 2 {
-        UID_BLOCKING_IO_BYTES.saturating_mul(scale.min(4))
+        UID_BLOCKING_IO_BYTES
+            .saturating_mul(scale.min(32))
+            .min(super::runtime_admitted_heap_bytes() / 4)
     } else {
         UID_BLOCKING_IO_BYTES
     }
@@ -90,7 +97,23 @@ fn runtime_uid_blocking_io_bytes() -> usize {
 #[inline]
 fn runtime_uid_class_limit(class: HeapClass) -> usize {
     if class == HeapClass::Exec {
-        class.limit_bytes()
+        if super::admission_scale() >= 2 {
+            // Leave exec headroom for other UIDs (e.g. root/init) whenever
+            // multiple concurrent exec holders are enabled, while allowing a
+            // single giant RAM-scaled argv/envp exec up to 7/8 of Exec class.
+            let holders = crate::heap_budget::runtime_exec_max_holders();
+            let uid_holders = if holders >= 2 {
+                (holders * 3 / 4).max(1)
+            } else {
+                1
+            };
+            class
+                .limit_bytes()
+                .saturating_mul(uid_holders)
+                .min(class.runtime_limit_bytes() / 8 * 7)
+        } else {
+            class.limit_bytes()
+        }
     } else if super::admission_scale() >= 2 {
         class.runtime_limit_bytes() / 8 * 7
     } else {
@@ -106,11 +129,14 @@ struct Budget {
 }
 
 impl Budget {
+    /// All-zero initializer so the 1024-slot `BUDGETS` array resides in ELF
+    /// `.bss` (`SHT_NOBITS`, 0 bytes on disk) instead of `.data`. All reserve
+    /// paths pass explicit runtime limits via `try_charge_with_limit`.
     const fn new() -> Self {
         Self {
-            total: NsByteBudget::new(UID_HEAP_BYTES),
-            non_exec: NsByteBudget::new(UID_NON_EXEC_BYTES),
-            blocking_io: NsByteBudget::new(UID_BLOCKING_IO_BYTES),
+            total: NsByteBudget::new(0),
+            non_exec: NsByteBudget::new(0),
+            blocking_io: NsByteBudget::new(0),
             classes: [const { AtomicU64::new(0) }; HEAP_CLASS_COUNT],
         }
     }
@@ -167,7 +193,9 @@ impl UidLease {
     }
 
     pub fn snapshot(&self) -> NsBudgetSnapshot {
-        BUDGETS[self.slot].total.snapshot()
+        let mut snap = BUDGETS[self.slot].total.snapshot();
+        snap.limit_bytes = UID_HEAP_BYTES;
+        snap
     }
 
     pub fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {

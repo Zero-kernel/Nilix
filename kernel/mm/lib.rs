@@ -72,12 +72,12 @@ pub use heap_admission::{
     admission_scale, allocation_charge_bytes, arc_charge_bytes, check_coexistence,
     class_snapshot as heap_class_snapshot, run_heap_admission_boundary_self_test,
     run_heap_admission_self_test, runtime_admitted_heap_bytes, snapshot as heap_admission_snapshot,
-    try_reserve as try_reserve_heap, vec_charge_bytes, vec_growth_charge_bytes, CoexistenceVerdict,
-    HeapAdmissionError, HeapAdmissionSnapshot, HeapCharge, HeapClass, HeapReservation,
-    NsBudgetError, NsBudgetLease, NsBudgetSnapshot, NsByteBudget, ADMITTED_HEAP_BYTES,
-    BOOT_PEAK_USED_MAX_BYTES, BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES, FUTEX_MAX_RUNTIME_SCALE,
-    HEAP_CLASS_COUNT, LARGEST_SINGLE_ALLOCATION_BYTES, NORMAL_UNADMITTED_RESERVE_BYTES,
-    REGISTERED_FIXED_RESERVE_BYTES,
+    try_reserve as try_reserve_heap, vec_charge_bytes, vec_growth_charge_bytes, BssChargeSlot,
+    CoexistenceVerdict, HeapAdmissionError, HeapAdmissionSnapshot, HeapCharge, HeapClass,
+    HeapReservation, NsBudgetError, NsBudgetLease, NsBudgetSnapshot, NsByteBudget,
+    ADMITTED_HEAP_BYTES, BOOT_PEAK_USED_MAX_BYTES, BOOT_UNLEDGERED_FOOTPRINT_MAX_BYTES,
+    FUTEX_MAX_RUNTIME_SCALE, HEAP_CLASS_COUNT, LARGEST_SINGLE_ALLOCATION_BYTES,
+    NORMAL_UNADMITTED_RESERVE_BYTES, REGISTERED_FIXED_RESERVE_BYTES,
 };
 pub use heap_budget::{
     budget_bytes, general_residual_bytes, hard_floor_bytes, hard_floors_sum_bytes,

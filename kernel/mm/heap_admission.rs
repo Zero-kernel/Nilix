@@ -133,10 +133,10 @@ pub enum HeapClass {
 pub const HEAP_CLASS_COUNT: usize = 17;
 
 /// Maximum RAM-scaling multiplier for `HeapClass::Futex` (1x = 128 KiB hard floor,
-/// up to 8x = 1 MiB on RAM-scaled desktop/server guests so multi-threaded browsers
-/// like Firefox ESR and desktop compositors do not hit the 1x 33-bucket/process cap).
+/// up to 24x = 3 MiB on RAM-scaled desktop/server guests so high-concurrency
+/// workloads like Firefox, JVM, Go, and `stress-ng` never hit spurious `ENOMEM`).
 /// Also sizes the static `FUTEX_ARC_CHARGES` and `FUTEX_PREPARE_GATES` tables in `ipc`.
-pub const FUTEX_MAX_RUNTIME_SCALE: usize = 8;
+pub const FUTEX_MAX_RUNTIME_SCALE: usize = 24;
 
 impl HeapClass {
     /// Authoritative class table for exhaustive boundary tests and
@@ -544,6 +544,42 @@ pub const OWNER_BLOCKING_IO_BYTES: usize = 128 * 1024;
 const _: () = assert!(OWNER_HEAP_BYTES + 256 * 1024 <= ADMITTED_HEAP_BYTES);
 const _: () = assert!(OWNER_NON_EXEC_BYTES < ADMITTED_HEAP_BYTES / 2);
 
+/// Runtime RAM-scaled per-owner non-exec heap ceiling.
+///
+/// Preserves [`OWNER_NON_EXEC_BYTES`] (512 KiB) at `admission_scale() == 1`
+/// and scales up to 32 MiB (bounded by 1/3 of the runtime admitted heap) on
+/// multi-GiB guests so heavy processes (browsers, compilers, JVMs) do not hit
+/// premature per-process `ENOMEM`.
+#[inline]
+pub fn runtime_owner_non_exec_bytes() -> usize {
+    let scale = admission_scale();
+    if scale >= 2 {
+        OWNER_NON_EXEC_BYTES
+            .saturating_mul(scale.min(64))
+            .min(runtime_admitted_heap_bytes() / 3)
+    } else {
+        OWNER_NON_EXEC_BYTES
+    }
+}
+
+/// Runtime RAM-scaled per-owner blocking-I/O ceiling.
+///
+/// Preserves [`OWNER_BLOCKING_IO_BYTES`] (128 KiB) at `admission_scale() == 1`
+/// and scales up to 4 MiB (bounded by 1/8 of the runtime admitted heap) on
+/// multi-GiB guests so full `MAX_RW_SIZE` (1 MiB) `read`/`write`/`readv`/`writev`
+/// calls succeed without spurious `ENOMEM`.
+#[inline]
+pub fn runtime_owner_blocking_io_bytes() -> usize {
+    let scale = admission_scale();
+    if scale >= 2 {
+        OWNER_BLOCKING_IO_BYTES
+            .saturating_mul(scale.min(32))
+            .min(runtime_admitted_heap_bytes() / 8)
+    } else {
+        OWNER_BLOCKING_IO_BYTES
+    }
+}
+
 /// Stable allocation identity, independent of reusable PIDs and CPU migration.
 /// Reservations retain this Arc until the actual allocation is released.
 pub struct HeapOwner {
@@ -615,24 +651,33 @@ impl HeapOwner {
 
     fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
         let scale = admission_scale();
-        let (total_limit, non_exec_limit, class_limit) = if scale >= 2 {
-            let non_exec = OWNER_NON_EXEC_BYTES
-                .saturating_mul(scale.min(16))
-                .min(runtime_admitted_heap_bytes() / 4);
-            let total = non_exec.saturating_add(crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES);
+        let (total_limit, non_exec_limit, blocking_io_limit, class_limit) = if scale >= 2 {
+            let admitted = runtime_admitted_heap_bytes();
+            let non_exec = runtime_owner_non_exec_bytes();
+            let exec_cls = (HeapClass::Exec.runtime_limit_bytes() / 4 * 3)
+                .max(crate::heap_budget::EXEC_TRANSACTION_PEAK_BYTES);
+            let total = non_exec
+                .saturating_add(exec_cls)
+                .min(admitted.saturating_sub((admitted / 4).max(256 * 1024)));
+            let blocking_io = runtime_owner_blocking_io_bytes();
             let cls = if class == HeapClass::Exec {
-                class.limit_bytes()
+                exec_cls
             } else {
                 class.runtime_limit_bytes() / 4 * 3
             };
-            (total, non_exec, cls)
+            (total, non_exec, blocking_io, cls)
         } else {
             let cls = if class == HeapClass::Exec {
                 class.limit_bytes()
             } else {
                 class.limit_bytes() / 4 * 3
             };
-            (OWNER_HEAP_BYTES, OWNER_NON_EXEC_BYTES, cls)
+            (
+                OWNER_HEAP_BYTES,
+                OWNER_NON_EXEC_BYTES,
+                OWNER_BLOCKING_IO_BYTES,
+                cls,
+            )
         };
         self.total
             .try_charge_with_limit(bytes, total_limit)
@@ -654,7 +699,12 @@ impl HeapOwner {
             self.release_total(class, bytes);
             return Err(HeapAdmissionError::OwnerClassLimit);
         }
-        if class == HeapClass::BlockingIo && self.blocking_io.try_charge(bytes).is_err() {
+        if class == HeapClass::BlockingIo
+            && self
+                .blocking_io
+                .try_charge_with_limit(bytes, blocking_io_limit)
+                .is_err()
+        {
             subtract_reserved(&self.classes[class.index()], bytes).expect("owner class rollback");
             self.release_total(class, bytes);
             return Err(HeapAdmissionError::BlockingIoOwnerLimit);
@@ -765,12 +815,13 @@ pub fn current_host_uid() -> Option<u32> {
     current_owner().and_then(|owner| owner.host_uid())
 }
 
-/// Remaining unreserved bytes in the current task's `OWNER_NON_EXEC_BYTES`
-/// budget (`None` when running without a per-process owner context).
+/// Remaining unreserved bytes in the current task's runtime-scaled
+/// `runtime_owner_non_exec_bytes()` budget (`None` when running without a
+/// per-process owner context).
 pub fn current_owner_non_exec_remaining() -> Option<usize> {
     let owner = current_owner()?;
     let snap = owner.non_exec.snapshot();
-    Some(snap.limit_bytes.saturating_sub(snap.used_bytes))
+    Some(runtime_owner_non_exec_bytes().saturating_sub(snap.used_bytes))
 }
 
 /// Stable pointer identity of the current task's `HeapOwner` (`0` for boot/IRQ
@@ -1796,10 +1847,30 @@ pub struct NsByteBudget {
     used_bytes: AtomicU64,
     rejected: AtomicU64,
     closed: AtomicBool,
-    /// Optional charge for the retained `Arc<NsByteBudget>` allocation. The
-    /// charge lives in the Arc payload, so clones cannot outlive its ledger
-    /// ownership.
-    _arc_heap_charge: Option<HeapCharge>,
+    /// `true` iff `_arc_heap_charge` is initialized. Packed alongside `closed`
+    /// so `NsByteBudget` stays 56 bytes (zero size growth vs `Option<HeapCharge>`)
+    /// while remaining all-zero when empty so `uid::BUDGETS` resides in `.bss`.
+    has_arc_charge: bool,
+    /// Optional charge for the retained `Arc<NsByteBudget>` allocation.
+    _arc_heap_charge: core::mem::MaybeUninit<HeapCharge>,
+}
+
+// SAFETY: `HeapCharge` is `Send + Sync`-compatible via ownership; `_arc_heap_charge`
+// is written once before sharing (`retain_arc_heap_charge(mut self, ...)`) and
+// read only in `Drop::drop(&mut self)`.
+unsafe impl Send for NsByteBudget {}
+unsafe impl Sync for NsByteBudget {}
+
+impl Drop for NsByteBudget {
+    fn drop(&mut self) {
+        if self.has_arc_charge {
+            self.has_arc_charge = false;
+            // SAFETY: `_arc_heap_charge` is initialized iff `has_arc_charge` was `true`.
+            unsafe {
+                self._arc_heap_charge.assume_init_drop();
+            }
+        }
+    }
 }
 
 impl NsByteBudget {
@@ -1809,15 +1880,17 @@ impl NsByteBudget {
             used_bytes: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            _arc_heap_charge: None,
+            has_arc_charge: false,
+            _arc_heap_charge: core::mem::MaybeUninit::zeroed(),
         }
     }
 
     /// Attach the already-committed charge for the Arc allocation that will
     /// own this value. Intended for fallible retained-object constructors.
     pub fn retain_arc_heap_charge(mut self, charge: HeapCharge) -> Self {
-        debug_assert!(self._arc_heap_charge.is_none());
-        self._arc_heap_charge = Some(charge);
+        debug_assert!(!self.has_arc_charge);
+        self._arc_heap_charge.write(charge);
+        self.has_arc_charge = true;
         self
     }
 
@@ -1941,6 +2014,90 @@ impl NsBudgetLease {
 impl Drop for NsBudgetLease {
     fn drop(&mut self) {
         self.budget.release(self.bytes);
+    }
+}
+
+/// All-zero `.bss`-backed slot holding an optional `(generation, allocated, HeapCharge)`.
+///
+/// `generation == 0` marks an empty slot (all allocator generation counters start at `1`),
+/// so `[BssChargeSlot::empty(); N]` is all-zero and resides in ELF `.bss` (`SHT_NOBITS`)
+/// rather than `.data`, avoiding Rust's non-zero niche discriminant for `Option<...>`.
+pub struct BssChargeSlot {
+    generation: u64,
+    allocated: bool,
+    charge: core::mem::MaybeUninit<HeapCharge>,
+}
+
+// SAFETY: `HeapCharge` is `Send`, and access to `BssChargeSlot` is always synchronized
+// by the owning table's mutex (`Mutex<...>`).
+unsafe impl Send for BssChargeSlot {}
+
+impl BssChargeSlot {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            generation: 0,
+            allocated: false,
+            charge: core::mem::MaybeUninit::zeroed(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.generation == 0
+    }
+
+    #[inline]
+    pub fn generation(&self) -> Option<u64> {
+        (self.generation != 0).then_some(self.generation)
+    }
+
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        self.generation != 0 && self.allocated
+    }
+
+    #[inline]
+    pub fn set_allocated(&mut self, allocated: bool) {
+        debug_assert!(self.generation != 0);
+        self.allocated = allocated;
+    }
+
+    #[inline]
+    pub fn install(&mut self, generation: u64, charge: HeapCharge) {
+        assert!(generation != 0, "BssChargeSlot generation must be non-zero");
+        assert!(self.generation == 0, "BssChargeSlot overwrite of live slot");
+        self.charge.write(charge);
+        self.allocated = false;
+        self.generation = generation;
+    }
+
+    #[inline]
+    pub fn charge_ref(&self) -> Option<&HeapCharge> {
+        if self.generation != 0 {
+            // SAFETY: `charge` is initialized iff `self.generation != 0`.
+            Some(unsafe { self.charge.assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn take(&mut self) -> Option<HeapCharge> {
+        if self.generation == 0 {
+            return None;
+        }
+        self.generation = 0;
+        self.allocated = false;
+        // SAFETY: `charge` was initialized when `generation` was set non-zero;
+        // clearing `generation` first guarantees it is read at most once.
+        Some(unsafe { self.charge.assume_init_read() })
+    }
+}
+
+impl Drop for BssChargeSlot {
+    fn drop(&mut self) {
+        let _ = self.take();
     }
 }
 
@@ -2166,28 +2323,35 @@ mod tests {
                 - (crate::heap_budget::page_cache_meta_bytes_for_scale(16)
                     - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES)
         );
-        // Futex scales up to FUTEX_MAX_RUNTIME_SCALE (8x = 1 MiB); other classes scale fully.
+        // Futex scales up to FUTEX_MAX_RUNTIME_SCALE (24x = 3 MiB); at 16x it is 16x.
         assert_eq!(
             HeapClass::Futex.runtime_limit_bytes(),
-            HeapClass::Futex.limit_bytes() * super::FUTEX_MAX_RUNTIME_SCALE
+            HeapClass::Futex.limit_bytes() * 16usize.min(super::FUTEX_MAX_RUNTIME_SCALE)
         );
         assert_eq!(
             HeapClass::CoreProcess.runtime_limit_bytes(),
             HeapClass::CoreProcess.limit_bytes() * 16
         );
         // Per-principal snapshot reports the 1x baseline while runtime
-        // `HeapOwner::reserve` scales `non_exec` & ordinary class ceilings with
-        // RAM (mirroring `heap_uid.rs`) and keeps `BlockingIo` tightly bounded.
+        // `HeapOwner::reserve` scales `non_exec`, `blocking_io`, & ordinary class
+        // ceilings with RAM (mirroring `heap_uid.rs`).
         let owner = HeapOwner::try_new_for_uid(49999).expect("scaled owner");
         assert_eq!(owner.snapshot().limit_bytes, OWNER_HEAP_BYTES);
         assert_eq!(owner.uid_snapshot().unwrap().limit_bytes, UID_HEAP_BYTES);
+        let scaled_owner_bio = super::runtime_owner_blocking_io_bytes();
+        assert!(scaled_owner_bio >= 1024 * 1024);
+        let bio_ok = try_reserve_owned(HeapClass::BlockingIo, 1024 * 1024, Some(owner.clone()))
+            .expect("1 MiB BlockingIo must succeed at 16x scale");
+        drop(bio_ok);
         assert!(matches!(
-            try_reserve_owned(HeapClass::BlockingIo, 1024 * 1024, Some(owner.clone())),
+            try_reserve_owned(
+                HeapClass::BlockingIo,
+                scaled_owner_bio + 1,
+                Some(owner.clone()),
+            ),
             Err(HeapAdmissionError::BlockingIoOwnerLimit)
         ));
-        let scaled_owner_non_exec = OWNER_NON_EXEC_BYTES
-            .saturating_mul(16)
-            .min(admitted_16x / 4);
+        let scaled_owner_non_exec = super::runtime_owner_non_exec_bytes();
         assert!(matches!(
             try_reserve_owned(
                 HeapClass::CoreProcess,
@@ -2196,6 +2360,14 @@ mod tests {
             ),
             Err(HeapAdmissionError::OwnerLimit)
         ));
+        // `current_owner_non_exec_remaining()` must reflect the runtime-scaled
+        // ceiling rather than the stale 1x 512 KiB baseline.
+        set_current_owner(Some(owner.clone()));
+        assert_eq!(
+            current_owner_non_exec_remaining(),
+            Some(scaled_owner_non_exec)
+        );
+        set_current_owner(None);
         drop(owner);
 
         // Unowned/aggregate class reservations scale cleanly past the 1x class limit.
@@ -2226,13 +2398,14 @@ mod tests {
         drop(reservation);
         assert_eq!(owner.snapshot().used_bytes, 0);
 
-        // BlockingIo stays pinned to its 1x anti-DoS per-owner ceiling.
+        // BlockingIo scales with RAM at 8x (1 MiB) and still enforces its runtime ceiling.
+        let bio_limit = super::runtime_owner_blocking_io_bytes();
+        assert_eq!(bio_limit, OWNER_BLOCKING_IO_BYTES * 8);
+        let full_io = try_reserve_owned(HeapClass::BlockingIo, bio_limit, Some(owner.clone()))
+            .expect("1 MiB BlockingIo fits at 8x scale");
+        drop(full_io);
         assert!(matches!(
-            try_reserve_owned(
-                HeapClass::BlockingIo,
-                OWNER_BLOCKING_IO_BYTES + 1,
-                Some(owner.clone()),
-            ),
+            try_reserve_owned(HeapClass::BlockingIo, bio_limit + 1, Some(owner.clone())),
             Err(HeapAdmissionError::BlockingIoOwnerLimit)
         ));
 

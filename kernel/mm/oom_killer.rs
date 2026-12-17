@@ -260,12 +260,27 @@ pub fn poll_and_handle_oom() {
     OOM_RUNNING.store(false, Ordering::Release);
 }
 
+/// Check whether `(free_pages, total_pages)` is still under OOM pressure for an
+/// allocation of `nr_pages_needed` pages.
+///
+/// Uses Linux-style `ZoneWatermarks::from_total_pages(total_pages).min_pages`
+/// (capped at 4096 pages = 16 MiB) rather than an uncapped 5% of total RAM so
+/// multi-GiB guests do not prematurely OOM-kill tasks with hundreds of MiB free.
+#[inline]
+fn is_under_pressure_for_counts(
+    free_pages: usize,
+    total_pages: usize,
+    nr_pages_needed: usize,
+) -> bool {
+    let min_watermark = crate::reclaim::ZoneWatermarks::from_total_pages(total_pages).min_pages;
+    free_pages < nr_pages_needed || free_pages < min_watermark
+}
+
 /// Check if system is still under memory pressure
 fn still_under_pressure(nr_pages_needed: usize) -> bool {
     match buddy_allocator::get_allocator_stats() {
         Some(stats) => {
-            stats.free_pages < nr_pages_needed
-                || (stats.free_pages * 100 / stats.total_pages.max(1)) < LOW_WATERMARK_PCT
+            is_under_pressure_for_counts(stats.free_pages, stats.total_pages, nr_pages_needed)
         }
         None => true,
     }
@@ -478,5 +493,19 @@ mod tests {
         let mut nicer = base;
         nicer.nice = 1;
         assert!(score_process(&nicer) > score_process(&base));
+    }
+
+    #[test]
+    fn large_ram_pressure_uses_capped_min_watermark_not_uncapped_five_percent() {
+        use super::is_under_pressure_for_counts;
+
+        // 16 GiB guest = 4,194,304 4 KiB pages. 100 MiB free (25,600 pages, ~0.6% < 5%)
+        // is well above the capped 16 MiB (4,096-page) min watermark and must NOT trigger OOM.
+        let total_16gib = 16 * 1024 * 1024 / 4;
+        assert!(!is_under_pressure_for_counts(25_600, total_16gib, 1));
+        assert!(!is_under_pressure_for_counts(4_096, total_16gib, 1));
+        // Below min_pages (4,096) or below requested nr_pages_needed DOES trigger pressure.
+        assert!(is_under_pressure_for_counts(4_095, total_16gib, 1));
+        assert!(is_under_pressure_for_counts(8_192, total_16gib, 10_000));
     }
 }

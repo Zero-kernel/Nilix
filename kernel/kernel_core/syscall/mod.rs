@@ -50,8 +50,23 @@ use trace::counters::{increment_counter, increment_counter_on_cpu, TraceCounter}
 extern crate compliance;
 extern crate livepatch;
 
-/// 最大参数数量（防止恶意用户传递过多参数，支持编译工具链长命令行）
+/// Baseline maximum argument/environment entry count on 1x (2 MiB) static heaps.
 const MAX_ARG_COUNT: usize = 1024;
+
+/// Scaled upper bound on argument/environment entry count on multi-GiB guests
+/// (total bytes and per-entry metadata remain strictly admitted via `HeapClass::Exec`).
+const MAX_ARG_COUNT_CEILING: usize = 32_768;
+
+/// Runtime RAM-scaled maximum `argv` or `envp` entry count.
+///
+/// Preserves the 1x 1,024-entry baseline on tiny 2 MiB heaps and scales linearly
+/// up to [`MAX_ARG_COUNT_CEILING`] (32,768) on multi-GiB guests.
+#[inline]
+pub(super) fn runtime_max_arg_count() -> usize {
+    MAX_ARG_COUNT
+        .saturating_mul(mm::heap_admission::admission_scale())
+        .min(MAX_ARG_COUNT_CEILING)
+}
 
 mod abi;
 mod aio_legacy_compat;
@@ -304,32 +319,70 @@ pub(crate) const MAX_MAP_COUNT: usize = {
     }
 };
 
-/// Upper ceiling matching `/proc/sys/vm/max_map_count` (`65536`) when the
-/// runtime buddy-backed dynamic heap is scaled above the 2 MiB baseline.
-pub(crate) const MAX_MAP_COUNT_CEILING: usize = 65_536;
+/// Upper ceiling aligned with Linux 7.x / Fedora `/proc/sys/vm/max_map_count`
+/// (`1,048,576`) when the runtime buddy-backed dynamic heap is scaled above the
+/// 2 MiB baseline.
+pub const MAX_MAP_COUNT_CEILING: usize = 1_048_576;
+
+/// Minimum allowed value for `/proc/sys/vm/max_map_count`.
+pub const MIN_MAP_COUNT_SYSCTL: usize = 64;
+
+/// Optional runtime override set via `/proc/sys/vm/max_map_count` (`0` = use
+/// RAM-scaled default).
+static VM_MAX_MAP_COUNT_OVERRIDE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Pure scale -> per-process VMA cap formula.
 ///
 /// Preserves the 1x static-heap baseline (`MAX_MAP_COUNT`, 4096) on tiny heaps
-/// and scales linearly with `heap_admission::admission_scale()` up to
-/// [`MAX_MAP_COUNT_CEILING`] (65,536). Each VMA entry remains strictly charged
-/// through `AdmittedMap<usize, MmapEntry>` (`HeapClass::CoreProcess`) and
-/// per-owner / per-UID heap admission limits.
+/// and scales cleanly up to [`MAX_MAP_COUNT_CEILING`] (1,048,576, matching
+/// Linux 7.x / Fedora) on multi-GiB guests. Each VMA entry remains strictly
+/// charged through `AdmittedMap<usize, MmapEntry>` (`HeapClass::CoreProcess`)
+/// and per-owner / per-UID heap admission limits.
 #[inline]
 pub(crate) const fn max_map_count_for_scale(scale: usize) -> usize {
-    let clamped = if scale < 1 { 1 } else { scale };
-    let scaled = MAX_MAP_COUNT.saturating_mul(clamped);
-    if scaled > MAX_MAP_COUNT_CEILING {
-        MAX_MAP_COUNT_CEILING
+    if scale <= 1 {
+        MAX_MAP_COUNT
     } else {
-        scaled
+        let scaled = 65_536usize.saturating_mul(scale / 2);
+        if scaled > MAX_MAP_COUNT_CEILING {
+            MAX_MAP_COUNT_CEILING
+        } else {
+            scaled
+        }
     }
 }
 
-/// Runtime RAM-scaled per-process VMA ceiling.
+/// Live value of `/proc/sys/vm/max_map_count` (sysctl override if configured,
+/// otherwise the RAM-scaled runtime default).
+#[inline]
+pub fn vm_max_map_count() -> usize {
+    let ov = VM_MAX_MAP_COUNT_OVERRIDE.load(core::sync::atomic::Ordering::Acquire);
+    if ov != 0 {
+        ov
+    } else {
+        max_map_count_for_scale(mm::heap_admission::admission_scale())
+    }
+}
+
+/// Update `/proc/sys/vm/max_map_count` at runtime (root / CAP_SYS_ADMIN only).
+pub fn set_vm_max_map_count(val: usize) -> Result<(), ()> {
+    if !(MIN_MAP_COUNT_SYSCTL..=MAX_MAP_COUNT_CEILING).contains(&val) {
+        return Err(());
+    }
+    VM_MAX_MAP_COUNT_OVERRIDE.store(val, core::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Reset `/proc/sys/vm/max_map_count` back to the RAM-scaled automatic default.
+pub fn reset_vm_max_map_count_override() {
+    VM_MAX_MAP_COUNT_OVERRIDE.store(0, core::sync::atomic::Ordering::Release);
+}
+
+/// Runtime per-process VMA ceiling enforced by `mmap`/`mremap`/`mprotect`/`fork`.
 #[inline]
 pub(crate) fn runtime_max_map_count() -> usize {
-    max_map_count_for_scale(mm::heap_admission::admission_scale())
+    vm_max_map_count()
 }
 
 /// 系统调用号定义（参考Linux系统调用表）
@@ -8529,17 +8582,15 @@ pub fn run_rlimit_self_test() {
     assert_eq!(d[RLIMIT_NOFILE].rlim_cur, 1024);
     assert_eq!(d[RLIMIT_NOFILE].rlim_max, crate::process::MAX_FD as u64);
     assert_eq!(d[0].rlim_cur, RLIM_INFINITY); // CPU index = infinity
-                                              // STACK soft limit reports the ACTUAL writable stack = reserved window minus
-                                              // the permanently-unmapped low guard page (must NOT overstate the mapped extent).
+                                              // STACK soft limit matches Linux x86_64 default 8 MiB and fits well within
+                                              // the architectural writable stack window (`USER_STACK_SIZE - USER_STACK_GUARD_SIZE`).
     assert_eq!(
         d[RLIMIT_STACK].rlim_cur,
-        (crate::elf_loader::USER_STACK_SIZE - crate::elf_loader::USER_STACK_GUARD_SIZE) as u64
+        crate::elf_loader::DEFAULT_RLIMIT_STACK_BYTES
     );
-    // Pin the limit to the single-sourced geometry helper so this test and the
-    // stack-window geometry test agree (a guard-size change moves both together).
-    assert_eq!(
-        d[RLIMIT_STACK].rlim_cur,
-        crate::elf_loader::USER_STACK_TOP - crate::elf_loader::user_stack_usable_floor()
+    assert!(
+        d[RLIMIT_STACK].rlim_cur
+            <= crate::elf_loader::USER_STACK_TOP - crate::elf_loader::user_stack_usable_floor()
     );
     assert_eq!(d[RLIMIT_STACK].rlim_max, RLIM_INFINITY);
     let old = RLimit {
@@ -9551,15 +9602,22 @@ mod extended_syscall_tests {
     fn runtime_max_map_count_scales_with_heap_and_caps_at_linux_default() {
         assert_eq!(max_map_count_for_scale(0), MAX_MAP_COUNT);
         assert_eq!(max_map_count_for_scale(1), MAX_MAP_COUNT);
-        assert_eq!(
-            max_map_count_for_scale(2),
-            MAX_MAP_COUNT.saturating_mul(2).min(MAX_MAP_COUNT_CEILING)
-        );
-        assert_eq!(max_map_count_for_scale(16), MAX_MAP_COUNT_CEILING);
-        assert_eq!(max_map_count_for_scale(31), MAX_MAP_COUNT_CEILING);
+        assert_eq!(max_map_count_for_scale(2), 65_536);
+        assert_eq!(max_map_count_for_scale(16), 524_288);
+        assert_eq!(max_map_count_for_scale(32), MAX_MAP_COUNT_CEILING);
         assert_eq!(max_map_count_for_scale(usize::MAX), MAX_MAP_COUNT_CEILING);
         assert!(runtime_max_map_count() >= MAX_MAP_COUNT);
         assert!(runtime_max_map_count() <= MAX_MAP_COUNT_CEILING);
+        // Sysctl override round-trip.
+        assert!(set_vm_max_map_count(0).is_err());
+        assert!(set_vm_max_map_count(MAX_MAP_COUNT_CEILING + 1).is_err());
+        assert!(set_vm_max_map_count(262_144).is_ok());
+        assert_eq!(runtime_max_map_count(), 262_144);
+        reset_vm_max_map_count_override();
+        assert_eq!(
+            runtime_max_map_count(),
+            max_map_count_for_scale(mm::heap_admission::admission_scale())
+        );
     }
 
     #[test]

@@ -295,6 +295,22 @@ static TRANSIENT_PEAK_HOLDERS: AtomicUsize = AtomicUsize::new(0);
 /// misreport contention as `UidLimit` / spurious `ENOMEM`).
 static TRANSIENT_PEAK_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+/// Maximum concurrent full-transaction `execve()` holders permitted for the
+/// current runtime heap scale.
+///
+/// Preserves single-holder serialization (`1`) on tiny 1x heaps while allowing
+/// parallel multi-core `execve()` transactions (up to 16 concurrent holders,
+/// bounded so total exec reservations never exceed half of the admitted heap)
+/// on RAM-scaled desktop/server guests.
+#[inline]
+pub fn runtime_exec_max_holders() -> usize {
+    if heap_admission::admission_scale() < 2 {
+        1
+    } else {
+        (heap_admission::runtime_admitted_heap_bytes() / (2 * TRANSIENT_PEAK_BYTES)).clamp(1, 16)
+    }
+}
+
 /// RAII guard for the complete exec-transaction peak.
 #[must_use = "dropping TransientPeakGuard releases the peak slot"]
 pub struct TransientPeakGuard {
@@ -315,6 +331,23 @@ impl TransientPeakGuard {
         Self::try_acquire_bytes_detailed(TRANSIENT_PEAK_BYTES)
     }
 
+    /// Grow this exec transaction's `HeapClass::Exec` reservation above the 1 MiB
+    /// baseline when a RAM-scaled `execve()` stages >256 KiB of `argv`/`envp` or
+    /// >1024 entries, keeping the full transaction strictly accounted in one RAII
+    /// guard (including across multithreaded exec handoff).
+    pub fn ensure_at_least(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), heap_admission::HeapAdmissionError> {
+        let Some(res) = self.reservation.as_mut() else {
+            return Err(heap_admission::HeapAdmissionError::CorruptState);
+        };
+        if bytes <= res.bytes() {
+            return Ok(());
+        }
+        res.resize(bytes)
+    }
+
     fn try_acquire_bytes(bytes: usize) -> Result<Self, ()> {
         Self::try_acquire_bytes_detailed(bytes).map_err(|_| ())
     }
@@ -323,7 +356,9 @@ impl TransientPeakGuard {
         bytes: usize,
     ) -> Result<Self, heap_admission::HeapAdmissionError> {
         let _guard = TRANSIENT_PEAK_LOCK.lock();
-        if bytes >= TRANSIENT_PEAK_BYTES && TRANSIENT_PEAK_HOLDERS.load(Ordering::Acquire) > 0 {
+        if bytes >= TRANSIENT_PEAK_BYTES
+            && TRANSIENT_PEAK_HOLDERS.load(Ordering::Acquire) >= runtime_exec_max_holders()
+        {
             return Err(heap_admission::HeapAdmissionError::ClassLimit);
         }
         let reservation = heap_admission::try_reserve(heap_admission::HeapClass::Exec, bytes)?;

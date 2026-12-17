@@ -1052,34 +1052,96 @@ pub(super) fn try_str_to_string(s: &str) -> Result<String, SyscallError> {
 }
 
 /// 逐字节读取直到遇到 NUL 终止符，限制最大长度防止恶意无限字符串。
-pub(super) fn copy_user_cstring(ptr: *const u8) -> Result<Vec<u8>, SyscallError> {
+/// Copy a NUL-terminated userspace C-string up to `max_len` bytes (clamped to
+/// `MAX_ARG_STRLEN`), staging short strings (`<= 256 B`) on the stack and
+/// allocating exact capacity so empty/short strings never waste 256 B each.
+pub(super) fn copy_user_cstring_bounded(
+    ptr: *const u8,
+    max_len: usize,
+) -> Result<Vec<u8>, SyscallError> {
     if ptr.is_null() {
         return Err(SyscallError::EFAULT);
     }
 
-    // Pre-reserve capacity for the cstring buffer. The old code
-    // used infallible push() per byte, up to MAX_ARG_STRLEN (4096) iterations.
-    // Under OOM, any push could trigger alloc_error_handler → kernel panic.
-    let mut buf = Vec::new();
-    buf.try_reserve(256).map_err(|_| SyscallError::ENOMEM)?;
+    let limit = max_len.min(MAX_ARG_STRLEN);
+    let mut stack_buf = [0u8; 256];
+    let stack_cap = limit.min(stack_buf.len());
+    let mut heap_buf: Option<Vec<u8>> = None;
 
-    for i in 0..=MAX_ARG_STRLEN {
+    for i in 0..=limit {
         let mut byte = [0u8; 1];
         let src_addr = (ptr as usize).wrapping_add(i) as *const u8;
         crate::usercopy::copy_from_user_safe(&mut byte, src_addr)
             .map_err(|_| SyscallError::EFAULT)?;
 
         if byte[0] == 0 {
-            return Ok(buf);
+            return match heap_buf {
+                Some(mut v) => {
+                    v.shrink_to_fit();
+                    Ok(v)
+                }
+                None => {
+                    let mut v = Vec::new();
+                    if i > 0 {
+                        v.try_reserve_exact(i).map_err(|_| SyscallError::ENOMEM)?;
+                        v.extend_from_slice(&stack_buf[..i]);
+                    }
+                    Ok(v)
+                }
+            };
         }
-        if buf.try_reserve(1).is_err() {
-            return Err(SyscallError::ENOMEM);
+
+        if i < stack_cap {
+            stack_buf[i] = byte[0];
+        } else {
+            let v = match heap_buf.as_mut() {
+                Some(v) => v,
+                None => {
+                    let mut v = Vec::new();
+                    v.try_reserve(stack_cap.saturating_add(256).min(limit))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    v.extend_from_slice(&stack_buf[..stack_cap]);
+                    heap_buf = Some(v);
+                    heap_buf.as_mut().unwrap()
+                }
+            };
+            if v.try_reserve(1).is_err() {
+                return Err(SyscallError::ENOMEM);
+            }
+            v.push(byte[0]);
         }
-        buf.push(byte[0]);
     }
 
     // 字符串超过最大长度限制
     Err(SyscallError::E2BIG)
+}
+
+pub(super) fn copy_user_cstring(ptr: *const u8) -> Result<Vec<u8>, SyscallError> {
+    copy_user_cstring_bounded(ptr, MAX_ARG_STRLEN)
+}
+
+/// Compute the conservative `HeapClass::Exec` transaction byte reservation needed
+/// for `(total_str_bytes, total_entries)` so RAM-scaled `argv`/`envp` staging
+/// (>256 KiB or >1,024 entries) is strictly admitted before allocation.
+#[inline]
+pub(super) fn required_exec_arg_peak_bytes(
+    total_str_bytes: usize,
+    total_entries: usize,
+) -> Result<usize, SyscallError> {
+    let extra_str = total_str_bytes.saturating_sub(MAX_ARG_TOTAL);
+    let extra_entries = total_entries.saturating_sub(MAX_ARG_COUNT);
+    if extra_str == 0 && extra_entries == 0 {
+        return Ok(mm::EXEC_TRANSACTION_PEAK_BYTES);
+    }
+    // 4x string excess covers original Vec + Vec growth slack + shebang clone +
+    // user_stack::assemble_buffer; 96 B/entry covers Vec<u8> header + doubling +
+    // argv_ptrs/envp_ptrs + initial-stack pointer word + allocator slack.
+    let str_charge = extra_str.checked_mul(4).ok_or(SyscallError::ENOMEM)?;
+    let entry_charge = extra_entries.checked_mul(96).ok_or(SyscallError::ENOMEM)?;
+    mm::EXEC_TRANSACTION_PEAK_BYTES
+        .checked_add(str_charge)
+        .and_then(|v| v.checked_add(entry_charge))
+        .ok_or(SyscallError::ENOMEM)
 }
 
 /// 将用户空间的字符串指针数组（以 NULL 结尾）复制到内核
@@ -1088,11 +1150,15 @@ pub(super) fn copy_user_cstring(ptr: *const u8) -> Result<Vec<u8>, SyscallError>
 ///
 /// 用于 exec 的 argv 和 envp 参数
 /// N4: Copy a NULL-terminated userspace string pointer array while debiting a
-/// shared `total_bytes` budget (capped at `MAX_ARG_TOTAL` across `argv` + `envp`
-/// combined, including every NUL terminator).
+/// shared `total_bytes` budget (capped at `runtime_max_arg_total()` across
+/// `argv` + `envp` combined, including every NUL terminator) and dynamically
+/// expanding the caller's `TransientPeakGuard` whenever scaled arguments exceed
+/// the 1x 256 KiB / 1,024-entry baseline.
 pub(super) fn copy_user_str_array_budgeted(
     list_ptr: *const *const u8,
     total_bytes: &mut usize,
+    total_entries: &mut usize,
+    peak: &mut mm::TransientPeakGuard,
 ) -> Result<Vec<Vec<u8>>, SyscallError> {
     // NULL 指针表示空数组
     if list_ptr.is_null() {
@@ -1101,11 +1167,11 @@ pub(super) fn copy_user_str_array_budgeted(
 
     let word = mem::size_of::<usize>();
     let base = list_ptr as usize;
-    // Fallible allocation for argument list. The old infallible
-    // push could panic under OOM with up to MAX_ARG_COUNT (256) entries.
     let mut items: Vec<Vec<u8>> = Vec::new();
 
-    for idx in 0..MAX_ARG_COUNT {
+    let max_arg_total = runtime_max_arg_total();
+    let max_arg_count = runtime_max_arg_count();
+    for idx in 0..max_arg_count {
         let entry_addr = base.checked_add(idx * word).ok_or(SyscallError::EFAULT)?;
 
         let mut raw_ptr = [0u8; core::mem::size_of::<usize>()];
@@ -1117,22 +1183,41 @@ pub(super) fn copy_user_str_array_budgeted(
             break;
         }
 
-        let s = copy_user_cstring(entry)?;
+        // Admit the prospective entry slot before copying string bytes.
+        let next_entries = total_entries.checked_add(1).ok_or(SyscallError::E2BIG)?;
+        let remaining_bytes = max_arg_total.saturating_sub(*total_bytes);
+        if remaining_bytes == 0 {
+            return Err(SyscallError::E2BIG);
+        }
+        // Admit worst-case prospective byte reservation before growing past 1x.
+        let pre_peak = required_exec_arg_peak_bytes(*total_bytes, next_entries)?;
+        peak.ensure_at_least(pre_peak)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
+        // Cap per-string copy to remaining budget (minus 1 B for NUL) so a
+        // huge string cannot transiently over-allocate past `max_arg_total`.
+        let max_str_len = remaining_bytes - 1;
+        let s = copy_user_cstring_bounded(entry, max_str_len)?;
         let next_total = total_bytes
             .checked_add(s.len())
             .and_then(|n| n.checked_add(1))
             .ok_or(SyscallError::E2BIG)?;
-        if next_total > MAX_ARG_TOTAL {
+        if next_total > max_arg_total {
             return Err(SyscallError::E2BIG);
         }
+        let post_peak = required_exec_arg_peak_bytes(next_total, next_entries)?;
+        peak.ensure_at_least(post_peak)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
         *total_bytes = next_total;
+        *total_entries = next_entries;
 
         items.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
         items.push(s);
     }
 
     // 检查是否超过最大参数数量（没有遇到 NULL 终止）
-    if items.len() == MAX_ARG_COUNT {
+    if items.len() == max_arg_count {
         return Err(SyscallError::E2BIG);
     }
 

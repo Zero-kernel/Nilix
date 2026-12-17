@@ -676,19 +676,15 @@ use crate::sync::WaitQueue;
 
 const ENDPOINT_WAIT_QUEUE_ARC_MIN_CHARGE: usize =
     core::mem::size_of::<WaitQueue>() + 4 * core::mem::size_of::<usize>();
-const ENDPOINT_WAIT_QUEUE_ARC_SLOTS: usize =
-    HeapClass::BlockingIo.limit_bytes() / ENDPOINT_WAIT_QUEUE_ARC_MIN_CHARGE + 1;
+const ENDPOINT_WAIT_QUEUE_ARC_SLOTS: usize = 16_384;
+const _: () = assert!(
+    ENDPOINT_WAIT_QUEUE_ARC_SLOTS
+        >= HeapClass::BlockingIo.limit_bytes() / ENDPOINT_WAIT_QUEUE_ARC_MIN_CHARGE + 1
+);
 const _: () = assert!(ENDPOINT_WAIT_QUEUE_ARC_SLOTS <= u16::MAX as usize);
 
-struct EndpointWaitQueueArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    charge: HeapCharge,
-}
-
-static ENDPOINT_WAIT_QUEUE_ARC_CHARGES: Mutex<
-    [Option<EndpointWaitQueueArcChargeSlot>; ENDPOINT_WAIT_QUEUE_ARC_SLOTS],
-> = Mutex::new([const { None }; ENDPOINT_WAIT_QUEUE_ARC_SLOTS]);
+static ENDPOINT_WAIT_QUEUE_ARC_CHARGES: Mutex<[mm::BssChargeSlot; ENDPOINT_WAIT_QUEUE_ARC_SLOTS]> =
+    Mutex::new([const { mm::BssChargeSlot::empty() }; ENDPOINT_WAIT_QUEUE_ARC_SLOTS]);
 static NEXT_ENDPOINT_WAIT_QUEUE_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug)]
@@ -711,14 +707,13 @@ impl EndpointWaitQueueArcAllocator {
         let mut charge = Some(charge);
         let mut slots = ENDPOINT_WAIT_QUEUE_ARC_CHARGES.lock();
         for (index, slot) in slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(EndpointWaitQueueArcChargeSlot {
+            if slot.is_empty() {
+                slot.install(
                     generation,
-                    allocated: false,
-                    charge: charge
+                    charge
                         .take()
                         .expect("endpoint wait-queue Arc charge moved once"),
-                });
+                );
                 return Ok(Self {
                     slot: index as u16,
                     generation,
@@ -733,14 +728,13 @@ impl EndpointWaitQueueArcAllocator {
         let slot = slots
             .get_mut(self.slot as usize)
             .expect("RF180-42 endpoint wait-queue Arc slot out of range");
-        match slot.as_ref() {
-            Some(entry) if entry.generation == self.generation => {}
+        match slot.generation() {
+            Some(g) if g == self.generation => {}
             Some(_) => panic!("RF180-42 stale endpoint wait-queue Arc generation"),
             None => panic!("RF180-42 endpoint wait-queue Arc charge released twice"),
         }
         slot.take()
             .expect("validated endpoint wait-queue Arc charge disappeared")
-            .charge
     }
 
     fn cancel_failed_allocation(self) {
@@ -752,8 +746,7 @@ impl EndpointWaitQueueArcAllocator {
         ENDPOINT_WAIT_QUEUE_ARC_CHARGES
             .lock()
             .get(self.slot as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|entry| entry.generation == self.generation)
+            .is_some_and(|entry| entry.generation() == Some(self.generation))
     }
 }
 
@@ -761,22 +754,22 @@ unsafe impl Allocator for EndpointWaitQueueArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
             let mut slots = ENDPOINT_WAIT_QUEUE_ARC_CHARGES.lock();
-            let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) else {
+            let Some(entry) = slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         match Global.allocate(layout) {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
                 let mut slots = ENDPOINT_WAIT_QUEUE_ARC_CHARGES.lock();
-                if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                if let Some(entry) = slots.get_mut(self.slot as usize) {
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)

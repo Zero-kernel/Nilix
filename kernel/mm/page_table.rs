@@ -170,7 +170,7 @@ pub const PTE_SWAP_WP: PageTableFlags = PageTableFlags::BIT_53;
 /// - Bit 0 (`PRESENT`): `0`
 /// - Bit 2 (`USER_ACCESSIBLE`): `0` (distinguishes from non-present `PROT_NONE` frames)
 /// - Bit 11 (`PTE_SWAP_SIGNATURE`): `1`
-/// - Bits `[15:12]`: `swap_type` (`0..16`)
+/// - Bits `[15:12]` + Bit 51 (`PTE_SWAP_TYPE_HI`): `swap_type` (`0..32`, Linux `MAX_SWAPFILES`)
 /// - Bits `[47:16]`: `swap_slot` (`1..u32::MAX`)
 /// - Bit 48: saved `PROT_WRITE`
 /// - Bit 49: saved `PROT_EXEC`
@@ -179,6 +179,7 @@ pub const PTE_SWAP_SIGNATURE: u64 = 1 << 11;
 pub const PTE_SWAP_PROT_WRITE: u64 = 1 << 48;
 pub const PTE_SWAP_PROT_EXEC: u64 = 1 << 49;
 pub const PTE_SWAP_PROT_READ: u64 = 1 << 50;
+pub const PTE_SWAP_TYPE_HI: u64 = 1 << 51;
 const PTE_SWAP_PRESENT_BIT: u64 = 1 << 0;
 const PTE_SWAP_USER_BIT: u64 = 1 << 2;
 
@@ -190,7 +191,7 @@ pub const fn is_swap_pte(raw: u64) -> bool {
 
 /// Encode `(swap_type, swap_slot, prot_r, prot_w, prot_x)` into a raw Swap PTE.
 ///
-/// `swap_type` must be `< 16` and `swap_slot` must be `>= 1`.
+/// `swap_type` must be `< 32` and `swap_slot` must be `>= 1`.
 #[inline]
 pub const fn encode_swap_pte(
     swap_type: u8,
@@ -201,6 +202,9 @@ pub const fn encode_swap_pte(
 ) -> u64 {
     let mut raw =
         PTE_SWAP_SIGNATURE | (((swap_type as u64) & 0xf) << 12) | ((swap_slot as u64) << 16);
+    if (swap_type & 0x10) != 0 {
+        raw |= PTE_SWAP_TYPE_HI;
+    }
     if prot_w {
         raw |= PTE_SWAP_PROT_WRITE;
     }
@@ -219,7 +223,12 @@ pub const fn decode_swap_pte(raw: u64) -> Option<(u8, u32, bool, bool, bool)> {
     if !is_swap_pte(raw) {
         return None;
     }
-    let swap_type = ((raw >> 12) & 0xf) as u8;
+    let swap_type = (((raw >> 12) & 0xf) as u8)
+        | if (raw & PTE_SWAP_TYPE_HI) != 0 {
+            0x10
+        } else {
+            0
+        };
     let swap_slot = ((raw >> 16) & 0xffff_ffff) as u32;
     if swap_slot == 0 {
         return None;

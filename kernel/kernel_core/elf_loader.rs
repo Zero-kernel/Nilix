@@ -35,8 +35,15 @@ pub const USER_BASE: usize = 0x0040_0000;
 /// 划出，永不映射。
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_E000;
 
-/// 用户栈保留窗口大小（默认 8MB，含低端 1 页守护，对齐 Linux x86_64 默认 RLIMIT_STACK）
-pub const USER_STACK_SIZE: usize = 0x80_0000;
+/// Linux x86_64 default soft `RLIMIT_STACK` (exact 8 MiB = 8,388,608 bytes).
+pub const DEFAULT_RLIMIT_STACK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Architectural user stack reserved window size (64 MiB usable + 4 KiB low guard page).
+///
+/// Processes start with Linux's default `RLIMIT_STACK` soft limit of 8 MiB
+/// (`DEFAULT_RLIMIT_STACK_BYTES`) and can raise `RLIMIT_STACK` via `setrlimit(2)`
+/// to grow their main stack on demand up to 64 MiB without aliasing `brk`/`mmap`.
+pub const USER_STACK_SIZE: usize = 64 * 1024 * 1024 + USER_STACK_GUARD_SIZE;
 
 /// Eager-mapped top region size (16 KB = 4 pages).
 ///

@@ -89,21 +89,14 @@ use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 
 /// Maximum number of simultaneously live socket-owned Arc allocations.
 ///
-/// The SocketObject class is capped at 256 KiB. Even a zero-sized Arc payload
-/// is charged at least 32 bytes (two Arc counters plus allocator-link slack),
-/// so the byte admission gate can never authorize more than 8192 live Arc
-/// allocations. The slots live in static storage and therefore do not consume
-/// or recursively depend on the heap they account.
-const SOCKET_ARC_CHARGE_SLOTS: usize = 8192;
-
-struct SocketArcChargeSlot {
-    generation: u64,
-    allocated: bool,
-    charge: HeapCharge,
-}
+/// Sized at 32,768 so RAM-scaled `HeapClass::SocketObject` workloads (servers,
+/// browsers, test suites) are never capped by a stale 1x static slot table.
+/// Static storage avoids recursively depending on the heap being accounted.
+const SOCKET_ARC_CHARGE_SLOTS: usize = 32_768;
+const _: () = assert!(SOCKET_ARC_CHARGE_SLOTS <= u16::MAX as usize);
 
 struct SocketArcChargeTable {
-    slots: [Option<SocketArcChargeSlot>; SOCKET_ARC_CHARGE_SLOTS],
+    slots: [mm::BssChargeSlot; SOCKET_ARC_CHARGE_SLOTS],
     free_stack: [u16; SOCKET_ARC_CHARGE_SLOTS],
     free_top: usize,
     next_fresh: usize,
@@ -112,7 +105,7 @@ struct SocketArcChargeTable {
 impl SocketArcChargeTable {
     const fn new() -> Self {
         Self {
-            slots: [const { None }; SOCKET_ARC_CHARGE_SLOTS],
+            slots: [const { mm::BssChargeSlot::empty() }; SOCKET_ARC_CHARGE_SLOTS],
             free_stack: [0; SOCKET_ARC_CHARGE_SLOTS],
             free_top: 0,
             next_fresh: 0,
@@ -120,7 +113,7 @@ impl SocketArcChargeTable {
     }
 
     #[inline]
-    fn alloc_slot(&mut self, entry: SocketArcChargeSlot) -> Result<u16, SocketArcChargeSlot> {
+    fn alloc_slot(&mut self, generation: u64, charge: HeapCharge) -> Result<u16, HeapCharge> {
         let index = if self.free_top > 0 {
             self.free_top -= 1;
             self.free_stack[self.free_top] as usize
@@ -129,10 +122,10 @@ impl SocketArcChargeTable {
             self.next_fresh += 1;
             idx
         } else {
-            return Err(entry);
+            return Err(charge);
         };
-        debug_assert!(self.slots[index].is_none());
-        self.slots[index] = Some(entry);
+        debug_assert!(self.slots[index].is_empty());
+        self.slots[index].install(generation, charge);
         Ok(index as u16)
     }
 
@@ -143,15 +136,14 @@ impl SocketArcChargeTable {
             .slots
             .get_mut(idx)
             .expect("RF180-25 socket Arc allocator slot out of range");
-        match slot.as_ref() {
-            Some(entry) if entry.generation == expected_generation => {}
+        match slot.generation() {
+            Some(g) if g == expected_generation => {}
             Some(_) => panic!("RF180-25 stale socket Arc allocator generation"),
             None => panic!("RF180-25 socket Arc charge released twice"),
         }
         let charge = slot
             .take()
-            .expect("validated socket Arc charge disappeared")
-            .charge;
+            .expect("validated socket Arc charge disappeared");
         self.free_stack[self.free_top] = index;
         self.free_top += 1;
         charge
@@ -199,13 +191,9 @@ impl SocketArcAllocator {
         };
 
         let mut table = SOCKET_ARC_CHARGES.lock();
-        match table.alloc_slot(SocketArcChargeSlot {
-            generation,
-            allocated: false,
-            charge,
-        }) {
+        match table.alloc_slot(generation, charge) {
             Ok(slot) => Ok(Self { slot, generation }),
-            Err(entry) => Err(entry.charge),
+            Err(returned_charge) => Err(returned_charge),
         }
     }
 
@@ -228,8 +216,7 @@ impl SocketArcAllocator {
             .lock()
             .slots
             .get(self.slot as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|entry| entry.generation == self.generation)
+            .is_some_and(|entry| entry.generation() == Some(self.generation))
     }
 }
 
@@ -237,17 +224,13 @@ unsafe impl Allocator for SocketArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
             let mut table = SOCKET_ARC_CHARGES.lock();
-            let Some(entry) = table
-                .slots
-                .get_mut(self.slot as usize)
-                .and_then(Option::as_mut)
-            else {
+            let Some(entry) = table.slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.generation() != Some(self.generation) || entry.is_allocated() {
                 return Err(AllocError);
             }
-            entry.allocated = true;
+            entry.set_allocated(true);
         }
 
         match Global.allocate(layout) {
@@ -256,13 +239,9 @@ unsafe impl Allocator for SocketArcAllocator {
                 // Arc::try_new_in may retry only after a failed allocation. Roll
                 // the single-use bit back while retaining the charge slot.
                 let mut table = SOCKET_ARC_CHARGES.lock();
-                if let Some(entry) = table
-                    .slots
-                    .get_mut(self.slot as usize)
-                    .and_then(Option::as_mut)
-                {
-                    if entry.generation == self.generation {
-                        entry.allocated = false;
+                if let Some(entry) = table.slots.get_mut(self.slot as usize) {
+                    if entry.generation() == Some(self.generation) {
+                        entry.set_allocated(false);
                     }
                 }
                 Err(error)
