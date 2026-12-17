@@ -11548,13 +11548,15 @@ impl SocketTable {
             return Ok(0);
         }
 
+        let mut expected_drain_waiters: Option<WaitQueueArc> = None;
+
         loop {
             let Some(waiters) = sock.tcp_data_waiters() else {
                 // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
                 // yet created its TCB until the first write/send transmits SYN+DATA.
                 // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
                 // waits on `sock.waiters` for another thread's write or socket close.
-                if sock.has_deferred_tfo_connect() {
+                if expected_drain_waiters.is_none() && sock.has_deferred_tfo_connect() {
                     if timeout_ns == Some(0) {
                         return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
                     }
@@ -11593,6 +11595,16 @@ impl SocketTable {
                         Self::consume_pending_recv_error(sock),
                     ));
                 };
+                if let Some(ref expected) = expected_drain_waiters {
+                    if !tcp_state.retained_for_unread_drain
+                        || !Arc::ptr_eq(&tcp_state.data_waiters, expected)
+                    {
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
+                }
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
@@ -11803,12 +11815,13 @@ impl SocketTable {
                 }
                 WaitOutcome::Closed => {
                     if !sock.is_closed()
-                        && sock
-                            .tcp
-                            .lock()
-                            .as_ref()
-                            .is_some_and(|ts| !ts.control.recv_buffer.is_empty())
+                        && sock.tcp.lock().as_ref().is_some_and(|ts| {
+                            ts.retained_for_unread_drain
+                                && Arc::ptr_eq(&ts.data_waiters, &waiters)
+                                && !ts.control.recv_buffer.is_empty()
+                        })
                     {
+                        expected_drain_waiters = Some(waiters);
                         continue;
                     }
                     return Err(RecvTransactionError::Socket(
@@ -11860,13 +11873,15 @@ impl SocketTable {
             return Ok(0);
         }
 
+        let mut expected_drain_waiters: Option<WaitQueueArc> = None;
+
         loop {
             let Some(waiters) = sock.tcp_data_waiters() else {
                 // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
                 // yet created its TCB until the first write/send transmits SYN+DATA.
                 // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
                 // waits on `sock.waiters` for another thread's write or socket close.
-                if sock.has_deferred_tfo_connect() {
+                if expected_drain_waiters.is_none() && sock.has_deferred_tfo_connect() {
                     if timeout_ns == Some(0) {
                         return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
                     }
@@ -11903,6 +11918,16 @@ impl SocketTable {
                         Self::consume_pending_recv_error(sock),
                     ));
                 };
+                if let Some(ref expected) = expected_drain_waiters {
+                    if !tcp_state.retained_for_unread_drain
+                        || !Arc::ptr_eq(&tcp_state.data_waiters, expected)
+                    {
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
+                }
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
@@ -12088,12 +12113,13 @@ impl SocketTable {
                 }
                 WaitOutcome::Closed => {
                     if !sock.is_closed()
-                        && sock
-                            .tcp
-                            .lock()
-                            .as_ref()
-                            .is_some_and(|ts| !ts.control.recv_buffer.is_empty())
+                        && sock.tcp.lock().as_ref().is_some_and(|ts| {
+                            ts.retained_for_unread_drain
+                                && Arc::ptr_eq(&ts.data_waiters, &waiters)
+                                && !ts.control.recv_buffer.is_empty()
+                        })
                     {
+                        expected_drain_waiters = Some(waiters);
                         continue;
                     }
                     return Err(RecvTransactionError::Socket(
@@ -19903,12 +19929,13 @@ impl SocketTable {
                     sock.mark_closed();
                 }
                 TimerCleanupKind::KeepaliveTimeout => {
-                    sock.set_pending_error(110); // ETIMEDOUT
-                                                 // If this child is still unaccepted in its listener's
-                                                 // `accept_queue`, retire it atomically under the listener
-                                                 // lock so its socket entry and namespace quota do not leak.
-                                                 // Already-accepted descriptors keep `!sock.is_closed()` so
-                                                 // userspace can observe `ETIMEDOUT` via `getsockopt(SO_ERROR)`.
+                    // `ETIMEDOUT` (110) was already published atomically under
+                    // `sock.tcp.lock()` when transitioning to `Closed`.
+                    // If this child is still unaccepted in its listener's
+                    // `accept_queue`, retire it atomically under the listener
+                    // lock so its socket entry and namespace quota do not leak.
+                    // Already-accepted descriptors keep `!sock.is_closed()` so
+                    // userspace can observe `ETIMEDOUT` via `getsockopt(SO_ERROR)`.
                     let lid = sock.accept_queue_listener_id();
                     if lid != 0 {
                         let listener_opt = self.sockets.read().get(&lid).cloned();
@@ -21526,7 +21553,11 @@ impl SocketTable {
         if sock.is_closed() {
             return Err(SocketError::Closed);
         }
-        if sock.is_listening() || sock.tcp_state().is_some() || sock.has_deferred_tfo_connect() {
+        if sock.is_listening()
+            || sock.remote_port().is_some()
+            || sock.tcp_state().is_some()
+            || sock.has_deferred_tfo_connect()
+        {
             return Err(SocketError::AlreadyConnected);
         }
 
