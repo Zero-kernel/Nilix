@@ -178,6 +178,7 @@ class ManagedFileSpec:
     strategy: str
     owner_block: str
     sha256: str
+    substrates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -223,6 +224,7 @@ class ResolvedProfile:
     userspace_channel: str
     recommends: bool
     resolved_blocks: tuple[str, ...]
+    disabled_blocks: tuple[str, ...]
     packages: tuple[str, ...]
     package_requesters: dict[str, tuple[str, ...]]
     package_pins: dict[str, str]
@@ -271,6 +273,7 @@ class ResolvedProfile:
             userspace_channel=self.userspace_channel,
             recommends=self.recommends,
             resolved_blocks=self.resolved_blocks,
+            disabled_blocks=self.disabled_blocks,
             packages=tuple(pkg_order),
             package_requesters={k: tuple(v) for k, v in pkg_req.items()},
             package_pins=dict(self.package_pins),
@@ -433,16 +436,31 @@ class DistroRegistry:
             if not isinstance(raw_files, list):
                 raise ValueError(f"{path}: [[files]] must be a list of tables")
             managed_files: list[ManagedFileSpec] = []
-            seen_targets: set[str] = set()
+            seen_targets_by_sub: dict[str, set[str]] = {}
             for entry in raw_files:
                 if not isinstance(entry, dict):
                     raise ValueError(f"{path}: each [[files]] entry must be a table")
                 src = _require_str(entry, "source", path)
                 src_abs = _resolve_overlay_source(self.distro_dir, src, path)
                 target = _normalize_target_path(_require_str(entry, "target", path), path)
-                if target in seen_targets:
-                    raise ValueError(f"{path}: duplicate [[files]] target {target!r}")
-                seen_targets.add(target)
+                file_subs: tuple[str, ...] = ()
+                if "substrates" in entry:
+                    file_subs = _require_str_list(entry, "substrates", path, default_empty=False)
+                    if not file_subs:
+                        raise ValueError(f"{path}: [[files]].substrates must not be empty")
+                    for fs in file_subs:
+                        if fs not in substrates:
+                            raise ValueError(
+                                f"{path}: [[files]].substrates references {fs!r} not in compatibility.substrates"
+                            )
+                effective_subs = file_subs if file_subs else substrates
+                for fs in effective_subs:
+                    sub_seen = seen_targets_by_sub.setdefault(fs, set())
+                    if target in sub_seen:
+                        raise ValueError(
+                            f"{path}: duplicate [[files]] target {target!r} for substrate {fs!r}"
+                        )
+                    sub_seen.add(target)
                 mode = _require_str(entry, "mode", path)
                 if not OCTAL_MODE_RE.fullmatch(mode):
                     raise ValueError(f"{path}: invalid octal mode {mode!r}")
@@ -458,6 +476,7 @@ class DistroRegistry:
                         strategy=strategy,
                         owner_block=bid,
                         sha256=_sha256_file(src_abs),
+                        substrates=file_subs,
                     )
                 )
 
@@ -830,11 +849,13 @@ class DistroRegistry:
         for p in extra_install:
             _add_pkg(p, "system.extra")
 
-        # Managed overlay files (reject duplicate target across blocks).
+        # Managed overlay files (filter by substrate; reject duplicate target across blocks).
         managed_files: list[ManagedFileSpec] = []
         target_owners: dict[str, str] = {}
         for bid in resolved_order:
             for mf in self.blocks[bid].files:
+                if mf.substrates and substrate.id not in mf.substrates:
+                    continue
                 if mf.target in target_owners:
                     raise ValueError(
                         f"{config_path}: conflicting managed file target {mf.target!r} "
@@ -893,6 +914,7 @@ class DistroRegistry:
             userspace_channel=us_channel,
             recommends=recommends,
             resolved_blocks=tuple(resolved_order),
+            disabled_blocks=tuple(sorted(disable_set)),
             packages=tuple(pkg_order),
             package_requesters={k: tuple(v) for k, v in pkg_requesters.items()},
             package_pins=pkg_pins,
@@ -987,7 +1009,13 @@ def render_system_toml(
     )
     for bid in profile.resolved_blocks:
         lines.append(f"    {json.dumps(bid)},")
-    lines.extend(["]", "disable = []"])
+    if profile.disabled_blocks:
+        lines.extend(["]", "disable = ["])
+        for bid in profile.disabled_blocks:
+            lines.append(f"    {json.dumps(bid)},")
+        lines.append("]")
+    else:
+        lines.extend(["]", "disable = []"])
 
     if profile.extra_install or profile.profile_exclude:
         lines.extend(["", "[packages]", "extra_install = ["])
@@ -1015,15 +1043,40 @@ def build_lockfile(
     kernel_abi_level: int = DEFAULT_KERNEL_ABI_LEVEL,
     resolved_packages: list[dict[str, Any]] | None = None,
     keep_generations: int | None = None,
+    source_config_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Generate deterministic `system.lock.json` matching RFC §4.5."""
     if not PROFILE_ID_RE.fullmatch(profile_id):
         raise ValueError(f"invalid profile_id {profile_id!r} (expected e.g. 'p0001')")
     created_at = datetime.fromtimestamp(build_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    sys_toml = render_system_toml(profile, keep_generations=keep_generations)
-    src_sha = _sha256_bytes(sys_toml.encode("utf-8"))
+    if source_config_bytes is not None:
+        src_sha = _sha256_bytes(source_config_bytes)
+    else:
+        sys_toml = render_system_toml(profile, keep_generations=keep_generations)
+        src_sha = _sha256_bytes(sys_toml.encode("utf-8"))
 
     if resolved_packages is not None:
+        if profile.package_pins:
+            resolved_versions: dict[str, set[str]] = {}
+            for entry in resolved_packages:
+                pname = str(entry.get("name", ""))
+                pver = str(entry.get("version", ""))
+                if pname:
+                    resolved_versions.setdefault(pname, set()).add(pver)
+            for pinned_pkg, expected_ver in sorted(profile.package_pins.items()):
+                if pinned_pkg in profile.excluded_packages:
+                    continue
+                actual_vers = resolved_versions.get(pinned_pkg)
+                if not actual_vers:
+                    raise ValueError(
+                        f"pinned package {pinned_pkg!r} (expected version {expected_ver!r}) "
+                        "is missing from resolved packages"
+                    )
+                if actual_vers != {expected_ver}:
+                    raise ValueError(
+                        f"pinned package {pinned_pkg!r} version mismatch: "
+                        f"expected {expected_ver!r}, got {sorted(actual_vers)!r}"
+                    )
         packages_list = sorted(
             resolved_packages,
             key=lambda p: (str(p.get("name", "")), str(p.get("version", ""))),
@@ -1182,7 +1235,13 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
 
 def _cmd_lock(args: argparse.Namespace) -> int:
     reg = DistroRegistry(Path(args.distro_dir))
-    prof = _resolve_target(reg, args.target, args.kernel_abi)
+    target_path = Path(args.target)
+    if target_path.is_file():
+        prof = reg.resolve_config(target_path, kernel_abi_level=args.kernel_abi)
+        src_bytes: bytes | None = target_path.read_bytes()
+    else:
+        prof = reg.resolve_preset(args.target, kernel_abi_level=args.kernel_abi)
+        src_bytes = None
     lock_doc = build_lockfile(
         prof,
         profile_id=args.profile_id,
@@ -1190,6 +1249,7 @@ def _cmd_lock(args: argparse.Namespace) -> int:
         kernel_version=args.kernel_version,
         kernel_sha256=args.kernel_sha256,
         kernel_abi_level=args.kernel_abi,
+        source_config_bytes=src_bytes,
     )
     out_text = json.dumps(lock_doc, indent=2) + "\n"
     if args.out:

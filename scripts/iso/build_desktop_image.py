@@ -57,8 +57,10 @@ _MUSL_OVERLAY_MAP = {
     mf.target: mf.source_abs
     for blk in DISTRO_REGISTRY.blocks.values()
     for mf in blk.files
+    if not mf.substrates or _MUSL_SUBSTRATE.id in mf.substrates
 }
 XORG_CONF = _MUSL_OVERLAY_MAP["/etc/X11/xorg.conf"].read_text(encoding="utf-8")
+WESTON_INI = _MUSL_OVERLAY_MAP["/etc/xdg/weston/weston.ini"].read_text(encoding="utf-8")
 
 XRESOURCES = """XTerm*faceName: DejaVu Sans Mono
 XTerm*faceSize: 11
@@ -170,33 +172,6 @@ time1_font = DejaVu Sans Bold 10
 clock_font_color = #e6edf3 100
 clock_padding = 10 4
 clock_background_id = 2
-"""
-
-WESTON_INI = """[core]
-backend=drm-backend.so
-renderer=pixman
-idle-time=0
-require-input=false
-
-[shell]
-background-color=0xff0d1117
-panel-color=0xee161b22
-panel-position=bottom
-clock-format=minutes-24h
-locking=false
-
-[launcher]
-icon=/usr/share/weston/terminal.png
-path=/usr/bin/foot
-
-[launcher]
-icon=/usr/share/weston/icon_terminal.png
-path=/usr/bin/weston-terminal
-
-[terminal]
-font=DejaVu Sans Mono
-font-size=13
-term=xterm-256color
 """
 
 FOOT_INI = """[main]

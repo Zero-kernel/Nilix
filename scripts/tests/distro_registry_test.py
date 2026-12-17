@@ -81,6 +81,38 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
             self.reg.substrates["musl-alpine-3.22"].trim_globs,
         )
         self.assertIn('Driver "fbdev"', build_desktop_image.XORG_CONF)
+        # Verify musl-wayland and glibc-wayland each hash their own installed weston.ini.
+        musl_wl = self.reg.resolve_preset("musl-wayland")
+        glibc_wl = self.reg.resolve_preset("glibc-wayland")
+        musl_weston = {mf.target: mf for mf in musl_wl.managed_files}["/etc/xdg/weston/weston.ini"]
+        glibc_weston = {mf.target: mf for mf in glibc_wl.managed_files}["/etc/xdg/weston/weston.ini"]
+        self.assertEqual(
+            musl_weston.sha256,
+            hashlib.sha256(build_desktop_image.WESTON_INI.encode("utf-8")).hexdigest(),
+        )
+        self.assertEqual(
+            glibc_weston.sha256,
+            hashlib.sha256(build_glibc_image.POLISHED_WESTON_INI.encode("utf-8")).hexdigest(),
+        )
+        self.assertNotEqual(musl_weston.sha256, glibc_weston.sha256)
+
+    def test_glibc_record_stanza_preserves_architecture_and_size(self) -> None:
+        pkgs: dict[str, dict[str, str]] = {}
+        provs: dict[str, list[str]] = {}
+        build_glibc_image._record_stanza(
+            {
+                "Package": "ca-certificates",
+                "Version": "20240203",
+                "Architecture": "all",
+                "Size": "159232",
+                "Filename": "pool/main/c/ca-certificates/ca-certificates_20240203_all.deb",
+                "SHA256": "A" * 64,
+            },
+            pkgs,
+            provs,
+        )
+        self.assertEqual(pkgs["ca-certificates"]["Architecture"], "all")
+        self.assertEqual(pkgs["ca-certificates"]["Size"], "159232")
 
     def test_glibc_builder_uses_registry_truth(self) -> None:
         for ed in build_glibc_image.VALID_EDITIONS:
@@ -176,6 +208,40 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
             cur_link = rootfs / "var/lib/nilix/profiles/current"
             self.assertTrue(cur_link.is_symlink())
             self.assertEqual(os.readlink(cur_link), "p0001")
+
+            # CLI `lock` on the installed `/etc/nilix/system.toml` hashes its exact bytes
+            # (preserving `keep_generations = 5` and reflecting any edit to it).
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = distro_registry.main(
+                    [
+                        "lock",
+                        str(sys_toml_path),
+                        "--epoch",
+                        "1765843200",
+                        "--kernel-version",
+                        "1.5.0-test",
+                        "--kernel-sha256",
+                        "a" * 64,
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cli_lock = json.loads(buf.getvalue())
+            self.assertEqual(cli_lock["source_config_sha256"], expected_sha)
+
+            edited_path = td_p / "edited-system.toml"
+            edited_text = sys_toml_text.replace("keep_generations = 5", "keep_generations = 3")
+            edited_path.write_text(edited_text, encoding="utf-8")
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = distro_registry.main(["lock", str(edited_path), "--epoch", "1765843200"])
+            self.assertEqual(rc2, 0)
+            cli_lock_edited = json.loads(buf2.getvalue())
+            self.assertEqual(
+                cli_lock_edited["source_config_sha256"],
+                hashlib.sha256(edited_text.encode("utf-8")).hexdigest(),
+            )
+            self.assertNotEqual(cli_lock_edited["source_config_sha256"], expected_sha)
 
     def test_portable_render_omits_keep_generations(self) -> None:
         prof = self.reg.resolve_preset("glibc-base")
@@ -328,6 +394,31 @@ enable = ["desktop.gnome", "app.alpha"]
         # desktop.kde conflicts with explicit desktop.gnome; app.future exceeds ABI 14.
         self.assertNotIn("desktop.kde", prof.resolved_blocks)
         self.assertNotIn("app.future", prof.resolved_blocks)
+
+        # Explicit disable of a recommended block must survive render_system_toml round-trip.
+        cfg_dis = self._write(
+            "presets/rec-disable.toml",
+            """schema_version = 1
+[meta]
+name = "rec-disable"
+[userspace]
+substrate = "glibc-debian-trixie"
+recommends = true
+[blocks]
+enable = ["app.alpha"]
+disable = ["toolkit.rescue"]
+""",
+        )
+        prof_dis = reg.resolve_config(cfg_dis, kernel_abi_level=14)
+        self.assertNotIn("toolkit.rescue", prof_dis.resolved_blocks)
+        self.assertEqual(prof_dis.disabled_blocks, ("toolkit.rescue",))
+        prof_dis_extra = prof_dis.with_extra_install(("jq",))
+        self.assertEqual(prof_dis_extra.disabled_blocks, ("toolkit.rescue",))
+        rendered_dis = distro_registry.render_system_toml(prof_dis_extra, keep_generations=5)
+        rt_dis_path = self._write("presets/rec-disable-rt.toml", rendered_dis)
+        rt_dis = reg.resolve_config(rt_dis_path, kernel_abi_level=14)
+        self.assertNotIn("toolkit.rescue", rt_dis.resolved_blocks)
+        self.assertEqual(rt_dis.disabled_blocks, ("toolkit.rescue",))
 
     def test_rejects_conflicting_blocks(self) -> None:
         cfg = self._write(
@@ -588,6 +679,35 @@ enable = ["app.pina", "app.pinb"]
         reg = distro_registry.DistroRegistry(self.distro_dir)
         with self.assertRaisesRegex(ValueError, "conflicting version pins"):
             reg.resolve_config(pin_cfg)
+
+        # Single pinned block: `build_lockfile` must enforce pin version against resolved_packages.
+        pin_ok_cfg = self._write(
+            "presets/pin-single.toml",
+            """schema_version = 1
+[meta]
+name = "pin-single"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["app.pina"]
+""",
+        )
+        pin_prof = reg.resolve_config(pin_ok_cfg)
+        with self.assertRaisesRegex(ValueError, "version mismatch"):
+            distro_registry.build_lockfile(
+                pin_prof,
+                resolved_packages=[{"name": "curl", "version": "8.1.0", "arch": "amd64"}],
+            )
+        with self.assertRaisesRegex(ValueError, "missing from resolved packages"):
+            distro_registry.build_lockfile(
+                pin_prof,
+                resolved_packages=[{"name": "bash", "version": "5.2", "arch": "amd64"}],
+            )
+        good_lock = distro_registry.build_lockfile(
+            pin_prof,
+            resolved_packages=[{"name": "curl", "version": "8.0.0", "arch": "amd64"}],
+        )
+        self.assertEqual(good_lock["userspace"]["packages"][0]["version"], "8.0.0")
 
     def test_rejects_bool_as_int_bad_profile_id_and_unsafe_trim_globs(self) -> None:
         bad_bool = self._write(

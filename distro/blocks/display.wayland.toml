@@ -69,6 +69,14 @@ source = "overlays/display.wayland/etc/xdg/weston/weston.ini"
 target = "/etc/xdg/weston/weston.ini"
 mode = "0644"
 strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
+[[files]]
+source = "overlays/display.wayland/musl/etc/xdg/weston/weston.ini"
+target = "/etc/xdg/weston/weston.ini"
+mode = "0644"
+strategy = "if-unmodified"
+substrates = ["musl-alpine-3.22"]
 
 [services]
 enable = ["seatd", "nilix-session-wayland"]

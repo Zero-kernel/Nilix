@@ -79,6 +79,7 @@ _OVERLAY_MAP = {
     mf.target: mf.source_abs
     for blk in DISTRO_REGISTRY.blocks.values()
     for mf in blk.files
+    if not mf.substrates or _GLIBC_SUBSTRATE.id in mf.substrates
 }
 POLISHED_WESTON_INI = _OVERLAY_MAP["/etc/xdg/weston/weston.ini"].read_text(encoding="utf-8")
 GTK3_DARK_SETTINGS_INI = _OVERLAY_MAP["/etc/gtk-3.0/settings.ini"].read_text(encoding="utf-8")
@@ -213,6 +214,8 @@ def _record_stanza(
     packages[name] = {
         "Package": name,
         "Version": stanza.get("Version", ""),
+        "Architecture": stanza.get("Architecture", ""),
+        "Size": stanza.get("Size", "0"),
         "Filename": stanza["Filename"],
         "SHA256": stanza["SHA256"].lower(),
         "Pre-Depends": stanza.get("Pre-Depends", ""),
@@ -1523,7 +1526,7 @@ def build_glibc_edition(
                 {
                     "name": p["Package"],
                     "version": p.get("Version", ""),
-                    "arch": p.get("Architecture", arch),
+                    "arch": p.get("Architecture") or arch,
                     "sha256": p.get("SHA256", ""),
                     "size_bytes": int(p.get("Size", "0") or "0"),
                     "requested_by": list(preset_profile.package_requesters.get(p["Package"], ("dependency",))),
@@ -1538,7 +1541,7 @@ def build_glibc_edition(
                 esp_mb=None,
                 release_pubkey=release_pubkey,
             )
-            lock_doc = distro_registry.seed_declarative_profile(
+            portable_lock_doc = distro_registry.seed_declarative_profile(
                 rootfs,
                 preset_profile,
                 build_epoch=build_epoch,
@@ -1547,6 +1550,10 @@ def build_glibc_edition(
                 resolved_packages=lock_pkgs,
                 keep_generations=None,
             )
+            portable_lock_sha256 = hashlib.sha256(
+                (json.dumps(portable_lock_doc, indent=2) + "\n").encode("utf-8")
+            ).hexdigest()
+            disk_lock_sha256: str | None = None
             build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
             # 1. Deterministic rootfs tarball
@@ -1563,7 +1570,7 @@ def build_glibc_edition(
                     esp_mb=build_release_images.INSTALLED_ESP_MB,
                     release_pubkey=release_pubkey,
                 )
-                lock_doc = distro_registry.seed_declarative_profile(
+                disk_lock_doc = distro_registry.seed_declarative_profile(
                     rootfs,
                     preset_profile,
                     build_epoch=build_epoch,
@@ -1572,6 +1579,9 @@ def build_glibc_edition(
                     resolved_packages=lock_pkgs,
                     keep_generations=matched_keep,
                 )
+                disk_lock_sha256 = hashlib.sha256(
+                    (json.dumps(disk_lock_doc, indent=2) + "\n").encode("utf-8")
+                ).hexdigest()
                 build_release_images.seed_rolling_kernel_generation_index(
                     rootfs,
                     version=version,
@@ -1676,24 +1686,36 @@ def build_glibc_edition(
             digest = _sha256_file(path)
             size = path.stat().st_size
             checksum_lines.append(f"{digest}  {path.name}")
-            artifact_meta.append({"name": path.name, "size": size, "sha256": digest})
+            art_lock_sha = (
+                portable_lock_sha256
+                if path == rootfs_tar
+                else (disk_lock_sha256 or portable_lock_sha256)
+            )
+            artifact_meta.append(
+                {
+                    "name": path.name,
+                    "size": size,
+                    "sha256": digest,
+                    "system_lock_sha256": art_lock_sha,
+                }
+            )
 
         (out_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
-        manifest = {
+        manifest: dict[str, object] = {
             "name": "Nilix OS",
             "version": version,
             "edition": f"glibc-{edition}",
             "declarative_preset": preset_profile.name,
             "resolved_blocks": list(preset_profile.resolved_blocks),
-            "system_lock_sha256": hashlib.sha256(
-                (json.dumps(lock_doc, indent=2) + "\n").encode("utf-8")
-            ).hexdigest(),
+            "portable_system_lock_sha256": portable_lock_sha256,
             "libc": f"glibc (Debian {suite} {arch})",
             "build_epoch": build_epoch,
             "package_count": len(resolved),
             "disk_layout": layout,
             "artifacts": artifact_meta,
         }
+        if disk_lock_sha256 is not None:
+            manifest["disk_system_lock_sha256"] = disk_lock_sha256
         (out_dir / "MANIFEST.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
