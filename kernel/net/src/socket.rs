@@ -2877,37 +2877,70 @@ impl SocketState {
     /// `TCP_KEEPIDLE` option (seconds, 1..=32767).
     #[inline]
     pub fn tcp_keepidle(&self) -> u32 {
-        self.opt_tcp_keepidle.load(Ordering::Relaxed)
+        self.opt_tcp_keepidle.load(Ordering::Acquire)
     }
 
-    /// Set `TCP_KEEPIDLE` option (seconds).
-    #[inline]
+    /// Set `TCP_KEEPIDLE` option (seconds), updating live TCB state if attached.
     pub fn set_tcp_keepidle(&self, secs: u32) {
-        self.opt_tcp_keepidle.store(secs, Ordering::Relaxed);
+        self.opt_tcp_keepidle.store(secs, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
     }
 
     /// `TCP_KEEPINTVL` option (seconds, 1..=32767).
     #[inline]
     pub fn tcp_keepintvl(&self) -> u32 {
-        self.opt_tcp_keepintvl.load(Ordering::Relaxed)
+        self.opt_tcp_keepintvl.load(Ordering::Acquire)
     }
 
-    /// Set `TCP_KEEPINTVL` option (seconds).
-    #[inline]
+    /// Set `TCP_KEEPINTVL` option (seconds), updating live TCB state if attached.
     pub fn set_tcp_keepintvl(&self, secs: u32) {
-        self.opt_tcp_keepintvl.store(secs, Ordering::Relaxed);
+        self.opt_tcp_keepintvl.store(secs, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
     }
 
     /// `TCP_KEEPCNT` option (1..=127).
     #[inline]
     pub fn tcp_keepcnt(&self) -> u8 {
-        self.opt_tcp_keepcnt.load(Ordering::Relaxed)
+        self.opt_tcp_keepcnt.load(Ordering::Acquire)
     }
 
-    /// Set `TCP_KEEPCNT` option.
-    #[inline]
+    /// Set `TCP_KEEPCNT` option, updating live TCB state if attached.
     pub fn set_tcp_keepcnt(&self, count: u8) {
-        self.opt_tcp_keepcnt.store(count, Ordering::Relaxed);
+        self.opt_tcp_keepcnt.store(count, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
+    }
+
+    /// Apply this socket's `SO_KEEPALIVE` and `TCP_KEEP{IDLE,INTVL,CNT}`
+    /// configuration to a `TcpControlBlock`.
+    pub(crate) fn apply_keepalive_to_tcb(&self, tcb: &mut TcpControlBlock) {
+        let enabled = self.keepalive();
+        if !enabled {
+            tcb.keepalive_probes_sent = 0;
+        }
+        tcb.keepalive_enabled = enabled;
+        tcb.keepalive_idle_ms = (self.tcp_keepidle() as u64).saturating_mul(1000);
+        tcb.keepalive_interval_ms = (self.tcp_keepintvl() as u64).saturating_mul(1000);
+        tcb.keepalive_probes_max = self.tcp_keepcnt();
+    }
+
+    /// Synchronize keepalive socket options into an already-attached TCB.
+    fn sync_keepalive_to_attached_tcp(&self) {
+        let mut tcp_guard = self.tcp.lock();
+        if let Some(ref mut tcp_state) = *tcp_guard {
+            self.apply_keepalive_to_tcb(&mut tcp_state.control);
+        }
+    }
+
+    /// Inherit `SO_KEEPALIVE` and `TCP_KEEP{IDLE,INTVL,CNT}` from a listening socket.
+    pub(crate) fn inherit_keepalive_from(&self, listener: &SocketState) {
+        self.opt_keepalive
+            .store(listener.keepalive(), Ordering::Release);
+        self.opt_tcp_keepidle
+            .store(listener.tcp_keepidle(), Ordering::Release);
+        self.opt_tcp_keepintvl
+            .store(listener.tcp_keepintvl(), Ordering::Release);
+        self.opt_tcp_keepcnt
+            .store(listener.tcp_keepcnt(), Ordering::Release);
     }
 
     /// `TCP_USER_TIMEOUT` option (ms).
@@ -3156,13 +3189,13 @@ impl SocketState {
     /// SO_KEEPALIVE option.
     #[inline]
     pub fn keepalive(&self) -> bool {
-        self.opt_keepalive.load(Ordering::Relaxed)
+        self.opt_keepalive.load(Ordering::Acquire)
     }
 
-    /// Set SO_KEEPALIVE option.
-    #[inline]
+    /// Set SO_KEEPALIVE option, updating live TCB state if attached.
     pub fn set_keepalive(&self, enabled: bool) {
-        self.opt_keepalive.store(enabled, Ordering::Relaxed);
+        self.opt_keepalive.store(enabled, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
     }
 
     /// TCP_NODELAY option.
@@ -10320,10 +10353,14 @@ impl SocketTable {
 
         prepared_waiters.state_waiters.bind_socket_id(sock.id);
         prepared_waiters.data_waiters.bind_socket_id(sock.id);
-        *sock.tcp.lock() = Some(TcpSocketState::from_prepared(
-            prepared_tcb,
-            prepared_waiters,
-        ));
+        {
+            let mut tcp_guard = sock.tcp.lock();
+            sock.apply_keepalive_to_tcb(&mut prepared_tcb);
+            *tcp_guard = Some(TcpSocketState::from_prepared(
+                prepared_tcb,
+                prepared_waiters,
+            ));
+        }
         if from_deferred {
             // Clear the deferred destination strictly after publishing the active open
             // under the same operation guard so preparation failures preserve it, and
@@ -13828,9 +13865,10 @@ impl SocketTable {
                 // Generate server ISN using the secure ISN generator
                 let iss = generate_isn(dst_ip, header.dst_port, src_ip, header.src_port);
 
-                // Inherit listener's TCP congestion control algorithm and owner host UID
+                // Inherit listener's TCP congestion control algorithm, keepalive policy, and owner host UID
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
+                child.inherit_keepalive_from(&listener);
                 child.set_owner_host_uid(listener.owner_host_uid());
 
                 // Create server-side TCB in SynReceived state
@@ -13843,6 +13881,7 @@ impl SocketTable {
                     header.seq_num,
                 );
                 tcb.set_congestion_algorithm(inherited_cc);
+                child.apply_keepalive_to_tcb(&mut tcb);
 
                 // Set MSS from negotiated value
                 tcb.snd_mss = cookie_mss;
@@ -14243,6 +14282,7 @@ impl SocketTable {
 
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
+                child.inherit_keepalive_from(&listener);
                 child.set_owner_host_uid(listener.owner_host_uid());
                 child.bind_local(dst_ip, header.dst_port);
                 child.set_remote(src_ip, header.src_port);
@@ -14260,6 +14300,7 @@ impl SocketTable {
                     irs,
                 );
                 tcb.set_congestion_algorithm(inherited_cc);
+                child.apply_keepalive_to_tcb(&mut tcb);
 
                 // SYN cookie connections do not negotiate window
                 // scaling. Cap rcv_wnd to what can be advertised in the 16-bit
@@ -18795,6 +18836,20 @@ impl SocketTable {
     ///
     /// `true` only when every detected item was collected and processed.
     pub fn run_tcp_timers_blocking(&self, current_time_ms: u64, sweep_time_wait: bool) -> bool {
+        self.run_tcp_timers_blocking_with_keepalive(current_time_ms, sweep_time_wait, |work| {
+            self.finish_keepalive(work)
+        })
+    }
+
+    fn run_tcp_timers_blocking_with_keepalive<F>(
+        &self,
+        current_time_ms: u64,
+        sweep_time_wait: bool,
+        mut finish_keepalive: F,
+    ) -> bool
+    where
+        F: FnMut(KeepaliveWork) -> bool,
+    {
         // Update cached time so RX path can stamp new TIME_WAIT transitions
         self.time_wait_clock
             .store(current_time_ms, Ordering::Relaxed);
@@ -19530,7 +19585,7 @@ impl SocketTable {
         // Generic egress refreshes conntrack transactionally; no pre-seed is
         // allowed before the queue operation.
         while let Some(work) = keepalive_probes.pop() {
-            if !self.finish_keepalive(work) {
+            if !finish_keepalive(work) {
                 collection_complete = false;
             }
         }
@@ -21004,7 +21059,9 @@ impl SocketTable {
         );
         tcb.state = TcpState::SynSent;
         tcb.snd_nxt = iss.wrapping_add(1);
+        sock.apply_keepalive_to_tcb(&mut tcb);
         sock.attach_tcp(tcb)?;
+        sock.sync_keepalive_to_attached_tcp();
         sock.set_remote_v6(dst_ip6, dst_port);
 
         let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
@@ -21617,6 +21674,7 @@ impl SocketTable {
                     ) {
                         let inherited_cc = listener.tcp_congestion();
                         child.set_tcp_congestion(inherited_cc);
+                        child.inherit_keepalive_from(&listener);
                         child.set_owner_host_uid(listener.owner_host_uid());
                         let folded_local = fold_ipv6_for_isn(dst_ip6);
                         let folded_remote = fold_ipv6_for_isn(src_ip6);
@@ -21635,6 +21693,7 @@ impl SocketTable {
                             header.seq_num,
                         );
                         tcb.set_congestion_algorithm(inherited_cc);
+                        child.apply_keepalive_to_tcb(&mut tcb);
                         tcb.state = TcpState::SynReceived;
                         tcb.snd_nxt = iss.wrapping_add(1);
                         tcb.rcv_nxt = header.seq_num.wrapping_add(1);
@@ -26644,5 +26703,369 @@ mod tests {
         s1.ooo_bytes = 0;
         table.reconcile_ns_recv(ns, &mut s1);
         assert!(!table.per_ns_recv_bytes.lock().contains_key(&ns));
+    }
+
+    #[test]
+    fn tcp_keepalive_options_drive_probe_timer_and_timeout() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let local_ip = Ipv4Addr::LOCALHOST;
+        let remote_ip = Ipv4Addr::LOCALHOST;
+        let sock = test_socket(0x4201, SocketType::Stream, SocketProtocol::Tcp);
+        sock.bind_local(local_ip, 41_001);
+        sock.set_remote(remote_ip, 443);
+
+        let mut tcb = TcpControlBlock::new_client(local_ip, 41_001, remote_ip, 443, 100);
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 101;
+        tcb.snd_nxt = 101;
+        tcb.rcv_nxt = 201;
+        tcb.last_activity = 1_000;
+        sock.attach_tcp(tcb).expect("attach tcp");
+        {
+            let mut sockets = table.sockets.write();
+            sockets.ensure_capacity_for(1).expect("reserve sockets");
+            sockets
+                .insert_unique_reserved(sock.id, sock.clone())
+                .expect("insert socket");
+        }
+
+        // Apply SO_KEEPALIVE + TCP_KEEP{IDLE,INTVL,CNT} on an already-established socket.
+        sock.set_keepalive(true);
+        sock.set_tcp_keepidle(60);
+        sock.set_tcp_keepintvl(10);
+        sock.set_tcp_keepcnt(2);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 60_000);
+            assert_eq!(ctl.keepalive_interval_ms, 10_000);
+            assert_eq!(ctl.keepalive_probes_max, 2);
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+        }
+
+        let emitted_probes = AtomicUsize::new(0);
+        let run_at = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |_dst, packet, _ns| {
+                    let hdr = crate::tcp::parse_tcp_header(packet).expect("valid probe header");
+                    assert_eq!(
+                        hdr.seq_num, 100,
+                        "RFC 1122 keepalive probe uses snd_una - 1"
+                    );
+                    assert_eq!(hdr.flags & TCP_FLAG_ACK, TCP_FLAG_ACK);
+                    emitted_probes.fetch_add(1, Ordering::Relaxed);
+                    true
+                })
+            })
+        };
+
+        // Before idle threshold (59_999 ms elapsed): no probe sent.
+        assert!(run_at(60_999));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 0);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+
+        // At idle threshold (60_000 ms elapsed): first probe is triggered and
+        // recorded by finish_keepalive_with_queue.
+        assert!(run_at(61_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 1);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 1);
+            assert!(!ctl.keepalive_probe_in_flight);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+
+        // After 1 interval (70_000 ms elapsed): second probe sent.
+        assert!(run_at(71_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 2);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 2);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+
+        // Disabling SO_KEEPALIVE clears probe counter and suppresses timeout.
+        sock.set_keepalive(false);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert!(!ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+        }
+        assert!(run_at(90_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .expect("tcb survives")
+                .control
+                .state,
+            TcpState::Established
+        );
+
+        // Re-enable with TCP_KEEPCNT=1 and verify silent peer times out after
+        // idle (60s) + 1 interval (10s).
+        sock.set_tcp_keepcnt(1);
+        sock.set_keepalive(true);
+        assert!(run_at(61_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .expect("tcb")
+                .control
+                .keepalive_probes_sent,
+            1
+        );
+        assert!(run_at(71_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        assert!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .is_none_or(|ts| ts.control.state == TcpState::Closed),
+            "silent peer must time out once keepalive_probes_sent reaches TCP_KEEPCNT"
+        );
+    }
+
+    #[test]
+    fn tcp_keepalive_options_inherited_by_accepted_children() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7499);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // 1. IPv4 stateful SYN + ACK child inheritance
+        let v4_listener = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create v4 listener");
+        v4_listener.set_keepalive(true);
+        v4_listener.set_tcp_keepidle(60);
+        v4_listener.set_tcp_keepintvl(10);
+        v4_listener.set_tcp_keepcnt(5);
+        table
+            .bind_tcp(
+                &v4_listener,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(19_401),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind v4");
+        table
+            .listen(&v4_listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v4");
+
+        let syn_v4 = TcpHeader {
+            src_port: 49_401,
+            dst_port: 19_401,
+            seq_num: 1000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding = None;
+        let mut handshake_committed = false;
+        let mut ingress_closed = None;
+        let syn_ack_v4_raw = table
+            .process_tcp_segment(
+                ns,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                &syn_v4,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding,
+                &mut handshake_committed,
+                &mut ingress_closed,
+            )
+            .expect("v4 SYN-ACK");
+        let syn_ack_v4 = crate::tcp::parse_tcp_header(&syn_ack_v4_raw).expect("parse v4 SYN-ACK");
+        {
+            let mut op = table
+                .lock_tcp_reply_operation(
+                    reply_binding.as_ref().expect("v4 SYN-ACK reply binding"),
+                    &syn_ack_v4,
+                )
+                .expect("lock v4 SYN-ACK reply");
+            assert!(op.commit(&syn_ack_v4, 0));
+        }
+        let ack_v4 = TcpHeader {
+            src_port: 49_401,
+            dst_port: 19_401,
+            seq_num: 1001,
+            ack_num: syn_ack_v4.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.process_tcp_segment(
+            ns,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            &ack_v4,
+            &[],
+            &TcpOptions::default(),
+            &mut reply_binding,
+            &mut handshake_committed,
+            &mut ingress_closed,
+        );
+        let v4_child = v4_listener.pop_accept_ready().expect("accepted v4 child");
+        assert!(v4_child.keepalive());
+        assert_eq!(v4_child.tcp_keepidle(), 60);
+        assert_eq!(v4_child.tcp_keepintvl(), 10);
+        assert_eq!(v4_child.tcp_keepcnt(), 5);
+        {
+            let guard = v4_child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v4 child tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 60_000);
+            assert_eq!(ctl.keepalive_interval_ms, 10_000);
+            assert_eq!(ctl.keepalive_probes_max, 5);
+        }
+
+        // 2. IPv4 SYN-cookie child inheritance
+        let cookie_iss = crate::tcp::generate_syn_cookie_isn(
+            table.time_wait_now(),
+            ns.0,
+            Ipv4Addr::LOCALHOST,
+            19_401,
+            Ipv4Addr::LOCALHOST,
+            49_402,
+            2000,
+            2,
+        );
+        let cookie_ack = TcpHeader {
+            src_port: 49_402,
+            dst_port: 19_401,
+            seq_num: 2001,
+            ack_num: cookie_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut committed = false;
+        let _ = table.process_tcp_syn_cookie_ack(
+            ns,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            &cookie_ack,
+            &[],
+            &mut committed,
+        );
+        assert!(committed, "SYN-cookie ACK must commit child");
+        let cookie_child = v4_listener
+            .pop_accept_ready()
+            .expect("accepted SYN-cookie child");
+        assert!(cookie_child.keepalive());
+        assert_eq!(cookie_child.tcp_keepidle(), 60);
+        assert_eq!(cookie_child.tcp_keepintvl(), 10);
+        assert_eq!(cookie_child.tcp_keepcnt(), 5);
+        {
+            let guard = cookie_child.tcp.lock();
+            let ctl = &guard.as_ref().expect("cookie child tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 60_000);
+            assert_eq!(ctl.keepalive_interval_ms, 10_000);
+            assert_eq!(ctl.keepalive_probes_max, 5);
+        }
+
+        // 3. IPv6 passive child inheritance
+        let server_ip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let peer_ip6 = crate::ipv6::Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let v6_listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create v6 listener");
+        v6_listener.set_keepalive(true);
+        v6_listener.set_tcp_keepidle(90);
+        v6_listener.set_tcp_keepintvl(15);
+        v6_listener.set_tcp_keepcnt(4);
+        table
+            .bind_tcp_v6(
+                &v6_listener,
+                &ctx,
+                CapId::INVALID,
+                server_ip6,
+                Some(19_601),
+                true,
+            )
+            .expect("bind v6");
+        table
+            .listen(&v6_listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6");
+
+        let syn_v6 = TcpHeader {
+            src_port: 49_601,
+            dst_port: 19_601,
+            seq_num: 3000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_v6_raw) = table
+            .handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &syn_v6, &[])
+            .expect("v6 SYN-ACK");
+        let syn_ack_v6 = crate::tcp::parse_tcp_header(&syn_ack_v6_raw).expect("parse v6 SYN-ACK");
+        let ack_v6 = TcpHeader {
+            src_port: 49_601,
+            dst_port: 19_601,
+            seq_num: 3001,
+            ack_num: syn_ack_v6.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &ack_v6, &[]);
+        let v6_child = v6_listener.pop_accept_ready().expect("accepted v6 child");
+        assert!(v6_child.keepalive());
+        assert_eq!(v6_child.tcp_keepidle(), 90);
+        assert_eq!(v6_child.tcp_keepintvl(), 15);
+        assert_eq!(v6_child.tcp_keepcnt(), 4);
+        {
+            let guard = v6_child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v6 child tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 90_000);
+            assert_eq!(ctl.keepalive_interval_ms, 15_000);
+            assert_eq!(ctl.keepalive_probes_max, 4);
+        }
+
+        table.close(v4_child.id);
+        table.close(cookie_child.id);
+        table.close(v4_listener.id);
+        table.close(v6_child.id);
+        table.close(v6_listener.id);
     }
 }
