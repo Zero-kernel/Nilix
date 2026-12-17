@@ -21,9 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Serialize release builds through publication across all tags so rolling
-  # channel sequence allocation and publication can never race across tags.
-  group: release-iso-publish
+  group: release-iso-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -315,177 +313,34 @@ jobs:
           fi
           rm -f build/iso-stage/nkpkg-repro.tar.zst
 
-          # Sign channel index when NILIX_KERNEL_SIGNING_KEY is configured; otherwise
-          # run an ephemeral keygen + sign + verify self-check without publishing
-          # an untrusted ephemeral signature.
+          # Verify installed rootfs release.pub (when signing key is configured) and
+          # run an ephemeral nkpkg index + sign + verify self-check here. Actual
+          # release channel signing and draft retry recovery run in publish-release
+          # where contents:write can read/recover draft releases and publish atomically.
           nkpkg_sign_tmp="$(mktemp -d --tmpdir nilix-nkpkg-sign-XXXXXX)"
           trap 'rm -rf -- "$nkpkg_sign_tmp"' EXIT
           if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
-            # Verify the release public key installed into the rootfs payload matches the signing key.
-            installed_pub="${nkpkg_sign_tmp}/installed-release.pub"
+            installed_pub="dist/installed-release.pub"
             tar -xzOf "build/release-payloads/base/nilix-${RELEASE_VERSION}-glibc-base-x86_64-rootfs.tar.gz" \
               "./etc/nilix/keys/release.pub" > "$installed_pub" 2>/dev/null \
               || tar -xzOf "build/release-payloads/base/nilix-${RELEASE_VERSION}-glibc-base-x86_64-rootfs.tar.gz" \
                 "etc/nilix/keys/release.pub" > "$installed_pub"
             cmp -s build/release-keys/release.pub "$installed_pub"
-
-            # Query repository releases fail-closed (no swallowed API errors) so
-            # retry recovery and strictly increasing sequence allocation across tags
-            # are always reliable.
-            releases_json="${nkpkg_sign_tmp}/releases.json"
-            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              | jq 'add // []' > "$releases_json"
-
-            # On retry of an existing release for this tag + package digest:
-            #  1) If both index.json and .sig already exist and verify, reuse both verbatim.
-            #  2) If only index.json landed before a partial-upload failure, regenerate using
-            #     its exact sequence/published_at/ttl_days, confirm byte-for-byte identity
-            #     against the uploaded index.json, and emit the missing .sig so retry succeeds.
-            #  (publish-release uploads index.json strictly before .sig, SHA256SUMS.txt, and
-            #   RELEASE_MANIFEST.json, so .sig can never exist without index.json.)
-            reused_existing=0
-            mkdir -p "${nkpkg_sign_tmp}/existing"
-            tag_has_index="$(jq --arg t "$TAG_NAME" '[.[] | select(.tag_name == $t) | .assets[] | select(.name == "channel-rolling-index.json")] | length' "$releases_json")"
-            tag_has_sig="$(jq --arg t "$TAG_NAME" '[.[] | select(.tag_name == $t) | .assets[] | select(.name == "channel-rolling-index.json.sig")] | length' "$releases_json")"
-            if [[ "$tag_has_index" -gt 0 ]]; then
-              gh release download "$TAG_NAME" \
-                --repo "$GITHUB_REPOSITORY" \
-                --pattern "channel-rolling-index.json" \
-                --dir "${nkpkg_sign_tmp}/existing"
-            fi
-            if [[ "$tag_has_sig" -gt 0 ]]; then
-              gh release download "$TAG_NAME" \
-                --repo "$GITHUB_REPOSITORY" \
-                --pattern "channel-rolling-index.json.sig" \
-                --dir "${nkpkg_sign_tmp}/existing"
-            fi
-
-            if [[ -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" && -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" ]]; then
-              if python3 scripts/distro/nkpkg.py verify \
-                --index "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" \
-                --sig "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" \
-                --pubkey "$installed_pub" \
-                --package "${nkpkg_path}" \
-                --channel rolling \
-                --ignore-expiry; then
-                cp "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" dist/channel-rolling-index.json
-                cp "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" dist/channel-rolling-index.json.sig
-                reused_existing=1
-                echo "Reused existing verified signed channel-rolling-index.json + .sig for ${TAG_NAME}."
-              fi
-            elif [[ -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" ]]; then
-              printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${nkpkg_sign_tmp}/release.key"
-              chmod 0600 "${nkpkg_sign_tmp}/release.key"
-              read -r existing_seq existing_pub_at existing_ttl < <(
-                python3 - "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" "${nk_sha1}" "${RELEASE_VERSION}" "${nkpkg_name}" <<'PY'
-          import json, sys
-          from datetime import datetime, timezone
-          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
-          latest = doc.get("latest") or {}
-          if (
-              doc.get("channel") == "rolling"
-              and str(latest.get("sha256", "")).lower() == sys.argv[2].lower()
-              and latest.get("version") == sys.argv[3]
-              and latest.get("url") == sys.argv[4]
-          ):
-              pub = datetime.strptime(doc["published_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-              exp = datetime.strptime(doc["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-              ttl = max(1, int((exp - pub).total_seconds() // 86400))
-              print(f"{int(doc['sequence'])} {doc['published_at']} {ttl}")
-          PY
-              ) || true
-              if [[ -n "${existing_seq:-}" && -n "${existing_pub_at:-}" && -n "${existing_ttl:-}" ]]; then
-                python3 scripts/distro/nkpkg.py index \
-                  --channel rolling \
-                  --sequence "${existing_seq}" \
-                  --published-at "${existing_pub_at}" \
-                  --ttl-days "${existing_ttl}" \
-                  --package "${nkpkg_path}" \
-                  --key "${nkpkg_sign_tmp}/release.key" \
-                  --url "${nkpkg_name}" \
-                  --out-dir "${nkpkg_sign_tmp}/recovered"
-                if cmp -s "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" "${nkpkg_sign_tmp}/recovered/index.json"; then
-                  python3 scripts/distro/nkpkg.py verify \
-                    --index "${nkpkg_sign_tmp}/recovered/index.json" \
-                    --sig "${nkpkg_sign_tmp}/recovered/index.json.sig" \
-                    --pubkey "$installed_pub" \
-                    --package "${nkpkg_path}" \
-                    --channel rolling \
-                    --ignore-expiry
-                  cp "${nkpkg_sign_tmp}/recovered/index.json" dist/channel-rolling-index.json
-                  cp "${nkpkg_sign_tmp}/recovered/index.json.sig" dist/channel-rolling-index.json.sig
-                  reused_existing=1
-                  echo "Recovered byte-identical channel-rolling-index.json and signed missing .sig for ${TAG_NAME}."
-                fi
-              fi
-            fi
-
-            if [[ "$reused_existing" -eq 0 ]]; then
-              printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${nkpkg_sign_tmp}/release.key"
-              chmod 0600 "${nkpkg_sign_tmp}/release.key"
-              # Allocate a strictly increasing sequence across all prior published rolling
-              # releases so distinct tags on the same commit (e.g. rc1 -> final) never collide.
-              # Any lookup or parse error fails the job instead of silently reusing a sequence.
-              commit_seq="$(git show -s --format=%ct "${GIT_COMMIT}")"
-              max_prev_seq=0
-              mapfile -t prior_tags < <(
-                jq -r --arg cur "$TAG_NAME" \
-                  '.[] | select(.tag_name != $cur and (.assets | any(.name == "channel-rolling-index.json"))) | .tag_name' \
-                  "$releases_json"
-              )
-              for ptag in "${prior_tags[@]}"; do
-                [[ -z "$ptag" ]] && continue
-                rm -f "${nkpkg_sign_tmp}/prior-index.json"
-                gh release download "$ptag" \
-                  --repo "$GITHUB_REPOSITORY" \
-                  --pattern "channel-rolling-index.json" \
-                  --output "${nkpkg_sign_tmp}/prior-index.json"
-                pseq="$(jq -er '.sequence' "${nkpkg_sign_tmp}/prior-index.json")"
-                if [[ ! "$pseq" =~ ^[0-9]+$ ]]; then
-                  echo "ERROR: prior release '${ptag}' has non-numeric channel-rolling-index.json sequence '${pseq}'" >&2
-                  exit 1
-                fi
-                if (( pseq > max_prev_seq )); then
-                  max_prev_seq="$pseq"
-                fi
-              done
-              next_seq="$commit_seq"
-              if (( max_prev_seq >= next_seq )); then
-                next_seq="$((max_prev_seq + 1))"
-              fi
-              python3 scripts/distro/nkpkg.py index \
-                --channel rolling \
-                --sequence "${next_seq}" \
-                --package "${nkpkg_path}" \
-                --key "${nkpkg_sign_tmp}/release.key" \
-                --url "${nkpkg_name}" \
-                --out-dir "${nkpkg_sign_tmp}/channel"
-              python3 scripts/distro/nkpkg.py verify \
-                --index "${nkpkg_sign_tmp}/channel/index.json" \
-                --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
-                --pubkey "$installed_pub" \
-                --package "${nkpkg_path}" \
-                --channel rolling
-              cp "${nkpkg_sign_tmp}/channel/index.json" dist/channel-rolling-index.json
-              cp "${nkpkg_sign_tmp}/channel/index.json.sig" dist/channel-rolling-index.json.sig
-            fi
-          else
-            python3 scripts/distro/nkpkg.py keygen --out-dir "${nkpkg_sign_tmp}" --name ci-ephemeral
-            python3 scripts/distro/nkpkg.py index \
-              --channel rolling \
-              --sequence "${GITHUB_RUN_NUMBER}" \
-              --package "${nkpkg_path}" \
-              --key "${nkpkg_sign_tmp}/ci-ephemeral.key" \
-              --url "${nkpkg_name}" \
-              --out-dir "${nkpkg_sign_tmp}/channel"
-            python3 scripts/distro/nkpkg.py verify \
-              --index "${nkpkg_sign_tmp}/channel/index.json" \
-              --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
-              --pubkey "${nkpkg_sign_tmp}/ci-ephemeral.pub" \
-              --package "${nkpkg_path}" \
-              --channel rolling
-            echo "Note: NILIX_KERNEL_SIGNING_KEY secret not set; verified nkpkg signing pipeline with ephemeral key only."
           fi
+          python3 scripts/distro/nkpkg.py keygen --out-dir "${nkpkg_sign_tmp}" --name ci-ephemeral
+          python3 scripts/distro/nkpkg.py index \
+            --channel rolling \
+            --sequence "${GITHUB_RUN_NUMBER}" \
+            --package "${nkpkg_path}" \
+            --key "${nkpkg_sign_tmp}/ci-ephemeral.key" \
+            --url "${nkpkg_name}" \
+            --out-dir "${nkpkg_sign_tmp}/channel"
+          python3 scripts/distro/nkpkg.py verify \
+            --index "${nkpkg_sign_tmp}/channel/index.json" \
+            --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
+            --pubkey "${nkpkg_sign_tmp}/ci-ephemeral.pub" \
+            --package "${nkpkg_path}" \
+            --channel rolling
 
           # Generate unified RELEASE_MANIFEST.json + SHA256SUMS.txt and assert every ISO < 2 GiB
           python3 - dist build/iso-stage build/release-payloads "$RELEASE_VERSION" "$GIT_COMMIT" <<'PY'
@@ -707,6 +562,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout nkpkg signing helper
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/distro/nkpkg.py
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Download verified ISO release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -728,10 +593,13 @@ jobs:
           ISO_BYTES: ${{ needs.build-and-verify-iso.outputs.iso_bytes }}
           GIT_COMMIT: ${{ github.sha }}
           REF_TYPE: ${{ github.ref_type }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
           notes_file="$(mktemp --tmpdir nilix-release-notes-XXXXXX.md)"
           api_err="$(mktemp --tmpdir nilix-api-err-XXXXXX.txt)"
-          trap 'rm -f -- "$notes_file" "$api_err"' EXIT
+          sign_tmp="$(mktemp -d --tmpdir nilix-publish-sign-XXXXXX)"
+          trap 'rm -rf -- "$notes_file" "$api_err" "$sign_tmp"' EXIT
 
           resolve_tag_commit() {
             local ref_json obj_type obj_sha obj_json
@@ -789,6 +657,172 @@ jobs:
             prerelease_flag="--prerelease=true"
           else
             prerelease_flag="--prerelease=false"
+          fi
+
+          # Query existing draft/published release before signing so retries can
+          # recover any previously uploaded channel-rolling-index.json (+ .sig).
+          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
+            release_exists=1
+          elif grep -qi "release not found" "$api_err"; then
+            release_exists=0
+            release_json='{"assets":[],"isDraft":true}'
+          else
+            echo "ERROR: failed to query release '${TAG_NAME}':" >&2
+            cat "$api_err" >&2
+            exit 1
+          fi
+
+          # Sign or recover channel-rolling-index.json + .sig when signing key is set.
+          # Sequence uses GitHub's strictly monotonic per-workflow GITHUB_RUN_NUMBER
+          # (guaranteed unique & increasing across concurrent tags on the same commit).
+          if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
+            command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y zstd)
+            nkpkg_name="nilix-kernel-${RELEASE_VERSION}-x86_64.nkpkg.tar.zst"
+            nkpkg_path="dist/${nkpkg_name}"
+            nk_sha1="$(sha256sum "${nkpkg_path}" | awk '{print $1}')"
+            installed_pub="dist/installed-release.pub"
+            if [[ ! -f "$installed_pub" ]]; then
+              echo "ERROR: missing dist/installed-release.pub from build artifact" >&2
+              exit 1
+            fi
+            printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${sign_tmp}/release.key"
+            chmod 0600 "${sign_tmp}/release.key"
+            python3 scripts/distro/nkpkg.py pubkey \
+              --key "${sign_tmp}/release.key" \
+              --name release \
+              --out "${sign_tmp}/derived.pub"
+            cmp -s "$installed_pub" "${sign_tmp}/derived.pub"
+
+            reused_existing=0
+            mkdir -p "${sign_tmp}/existing"
+            has_idx="$(jq '[.assets[] | select(.name == "channel-rolling-index.json")] | length' <<<"$release_json")"
+            has_sig="$(jq '[.assets[] | select(.name == "channel-rolling-index.json.sig")] | length' <<<"$release_json")"
+            if [[ "$has_idx" -gt 0 ]]; then
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "channel-rolling-index.json" \
+                --dir "${sign_tmp}/existing"
+            fi
+            if [[ "$has_sig" -gt 0 ]]; then
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "channel-rolling-index.json.sig" \
+                --dir "${sign_tmp}/existing"
+            fi
+
+            if [[ -f "${sign_tmp}/existing/channel-rolling-index.json" && -f "${sign_tmp}/existing/channel-rolling-index.json.sig" ]]; then
+              if python3 scripts/distro/nkpkg.py verify \
+                --index "${sign_tmp}/existing/channel-rolling-index.json" \
+                --sig "${sign_tmp}/existing/channel-rolling-index.json.sig" \
+                --pubkey "$installed_pub" \
+                --package "${nkpkg_path}" \
+                --channel rolling \
+                --ignore-expiry; then
+                cp "${sign_tmp}/existing/channel-rolling-index.json" dist/channel-rolling-index.json
+                cp "${sign_tmp}/existing/channel-rolling-index.json.sig" dist/channel-rolling-index.json.sig
+                reused_existing=1
+                echo "Reused existing verified channel-rolling-index.json + .sig for ${TAG_NAME}."
+              fi
+            elif [[ -f "${sign_tmp}/existing/channel-rolling-index.json" ]]; then
+              read -r existing_seq existing_pub_at existing_ttl < <(
+                python3 - "${sign_tmp}/existing/channel-rolling-index.json" "${nk_sha1}" "${RELEASE_VERSION}" "${nkpkg_name}" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          latest = doc.get("latest") or {}
+          if (
+              doc.get("channel") == "rolling"
+              and str(latest.get("sha256", "")).lower() == sys.argv[2].lower()
+              and latest.get("version") == sys.argv[3]
+              and latest.get("url") == sys.argv[4]
+          ):
+              pub = datetime.strptime(doc["published_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              exp = datetime.strptime(doc["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              ttl = max(1, int((exp - pub).total_seconds() // 86400))
+              print(f"{int(doc['sequence'])} {doc['published_at']} {ttl}")
+          PY
+              ) || true
+              if [[ -n "${existing_seq:-}" && -n "${existing_pub_at:-}" && -n "${existing_ttl:-}" ]]; then
+                python3 scripts/distro/nkpkg.py index \
+                  --channel rolling \
+                  --sequence "${existing_seq}" \
+                  --published-at "${existing_pub_at}" \
+                  --ttl-days "${existing_ttl}" \
+                  --package "${nkpkg_path}" \
+                  --key "${sign_tmp}/release.key" \
+                  --url "${nkpkg_name}" \
+                  --out-dir "${sign_tmp}/recovered"
+                if cmp -s "${sign_tmp}/existing/channel-rolling-index.json" "${sign_tmp}/recovered/index.json"; then
+                  python3 scripts/distro/nkpkg.py verify \
+                    --index "${sign_tmp}/recovered/index.json" \
+                    --sig "${sign_tmp}/recovered/index.json.sig" \
+                    --pubkey "$installed_pub" \
+                    --package "${nkpkg_path}" \
+                    --channel rolling \
+                    --ignore-expiry
+                  cp "${sign_tmp}/recovered/index.json" dist/channel-rolling-index.json
+                  cp "${sign_tmp}/recovered/index.json.sig" dist/channel-rolling-index.json.sig
+                  reused_existing=1
+                  echo "Recovered byte-identical channel-rolling-index.json and signed missing .sig for ${TAG_NAME}."
+                fi
+              fi
+            fi
+
+            if [[ "$reused_existing" -eq 0 ]]; then
+              python3 scripts/distro/nkpkg.py index \
+                --channel rolling \
+                --sequence "${GITHUB_RUN_NUMBER}" \
+                --package "${nkpkg_path}" \
+                --key "${sign_tmp}/release.key" \
+                --url "${nkpkg_name}" \
+                --out-dir "${sign_tmp}/channel"
+              python3 scripts/distro/nkpkg.py verify \
+                --index "${sign_tmp}/channel/index.json" \
+                --sig "${sign_tmp}/channel/index.json.sig" \
+                --pubkey "$installed_pub" \
+                --package "${nkpkg_path}" \
+                --channel rolling
+              cp "${sign_tmp}/channel/index.json" dist/channel-rolling-index.json
+              cp "${sign_tmp}/channel/index.json.sig" dist/channel-rolling-index.json.sig
+            fi
+
+            python3 - dist <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          dist_dir = Path(sys.argv[1])
+          manifest_path = dist_dir / "RELEASE_MANIFEST.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          artifacts = [
+              a for a in manifest.get("artifacts", [])
+              if a.get("name") not in ("channel-rolling-index.json", "channel-rolling-index.json.sig")
+          ]
+          def sha256_file(p: Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          for fname, fmt, role, desc in (
+              ("channel-rolling-index.json", "json", "rolling-channel-index", "Signed rolling kernel channel index"),
+              ("channel-rolling-index.json.sig", "sig", "rolling-channel-sig", "Ed25519 detached signature for channel-rolling-index.json"),
+          ):
+              fp = dist_dir / fname
+              artifacts.append({
+                  "name": fname,
+                  "format": fmt,
+                  "role": role,
+                  "description": desc,
+                  "bytes": fp.stat().st_size,
+                  "sha256": sha256_file(fp),
+              })
+          manifest["artifacts"] = artifacts
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          (dist_dir / "SHA256SUMS.txt").write_text(
+              "".join(f"{a['sha256']}  {a['name']}\n" for a in artifacts),
+              encoding="utf-8",
+          )
+          PY
+            (cd dist && sha256sum -c SHA256SUMS.txt)
           fi
 
           artifact_table="$(python3 - dist/RELEASE_MANIFEST.json <<'PY'
@@ -875,20 +909,15 @@ jobs:
           PY
           )
 
-          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
-            :
-          elif grep -qi "release not found" "$api_err"; then
+          if [[ "$release_exists" -eq 0 ]]; then
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
+              --draft \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
               --target "$GIT_COMMIT" \
               "$prerelease_flag"
             release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft)"
-          else
-            echo "ERROR: failed to query release '${TAG_NAME}':" >&2
-            cat "$api_err" >&2
-            exit 1
           fi
 
           # Preserve already-published assets on retries (never --clobber a differing digest)
